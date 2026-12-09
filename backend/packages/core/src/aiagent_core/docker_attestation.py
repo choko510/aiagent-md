@@ -1883,6 +1883,7 @@ def write_revocation_atomically(target: Path, record: Mapping[str, Any]) -> bool
     except OSError:
         return False
 
+
 def build_generation_floor(
     min_generation: int,
     *,
@@ -1985,7 +1986,6 @@ def write_generation_floor_atomically(
     )
     _atomic_write_json(att_dir / ATTESTATION_FLOOR_FILENAME, record)
     return next_floor
-
 
 
 def handle_attestation_failure(

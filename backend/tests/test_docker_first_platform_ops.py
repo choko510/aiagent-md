@@ -1507,6 +1507,7 @@ def test_hotfix_item2_binding_verification_and_min_gen_env_propagation(tmp_path:
 def test_hotfix_item3_drift_immediate_revocation_before_stage_b(tmp_path: Path) -> None:
     """Item 3: On drift, isolation.json is REVOKED and admission is DENIED BEFORE Stage B probes execute."""
     from aiagent_core import config
+
     paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
     state = ops.DeploymentState(
         deploymentIdentity="dep-hf3-revoke",

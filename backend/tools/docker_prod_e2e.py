@@ -665,7 +665,9 @@ class ProdComposeE2EHarness:
             self._engine_identity = "e2e-local-engine"
         return self._engine_identity
 
-    def _attestation_runner(self, cmd: list[str] | tuple[str, ...], timeout_s: float) -> subprocess.CompletedProcess[str]:
+    def _attestation_runner(
+        self, cmd: list[str] | tuple[str, ...], timeout_s: float
+    ) -> subprocess.CompletedProcess[str]:
         return self._run(
             list(cmd),
             timeout_s=max(1, int(timeout_s)),
@@ -999,7 +1001,9 @@ class ProdComposeE2EHarness:
         signing_key, verify_key, _ = self._load_attestation_keys()
         signed_full = docker_attestation.sign_docker_attestation(full_att, signing_key)
         att_dir_iso = self.compose_dir / "attestation" / "isolation.json"
-        f_ok, f_failures = docker_attestation.write_attestation_atomically(att_dir_iso, signed_full, verify_key=verify_key)
+        f_ok, f_failures = docker_attestation.write_attestation_atomically(
+            att_dir_iso, signed_full, verify_key=verify_key
+        )
         if not f_ok:
             raise RuntimeError(f"full-runtime attestation upgrade invalid: {', '.join(f_failures)}")
         os.chmod(att_dir_iso, 0o644)
@@ -1842,16 +1846,14 @@ class ProdComposeE2EHarness:
                 self._psql(f"SELECT count(*) FROM agent.schedule_occurrences WHERE schedule_id = '{sched_id}';") or "0"
             )
             sched_task_count = int(
-                self._psql(f"SELECT count(*) FROM agent.tasks WHERE goal_text = '{sched_goal}';") or "0"
+                self._psql(f"SELECT count(*) FROM agent.tasks WHERE created_from_schedule_id = '{sched_id}';") or "0"
             )
             if sched_occ_count != 0 or sched_task_count != 0:
                 raise RuntimeError(
                     f"scheduler dispatched while revoked: occurrences={sched_occ_count}, tasks={sched_task_count}"
                 )
         finally:
-            self._psql(
-                f"UPDATE agent.schedules SET enabled = false, next_fire_at = NULL WHERE id = '{sched_id}';"
-            )
+            self._psql(f"UPDATE agent.schedules SET enabled = false, next_fire_at = NULL WHERE id = '{sched_id}';")
 
         # 7. Verify Running Agent Safe Cancellation (runtime detects revocation, releases claim, records ATTESTATION_REVOKED).
         cancelled_run_status = ""

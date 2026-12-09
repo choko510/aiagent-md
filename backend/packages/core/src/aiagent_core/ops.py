@@ -4787,9 +4787,7 @@ def install_renewal_schedule(
             "project": eff_project,
             "error": read_err,
         }
-    filtered_lines = [
-        line for line in existing_lines if (cron_marker not in line and drift_cron_marker not in line)
-    ]
+    filtered_lines = [line for line in existing_lines if (cron_marker not in line and drift_cron_marker not in line)]
     filtered_lines.append(cron_entry)
     filtered_lines.append(drift_cron_entry)
     ok_write, write_err = _write_user_crontab(filtered_lines, exec_cmd, eff_env)

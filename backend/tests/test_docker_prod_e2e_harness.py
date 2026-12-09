@@ -657,9 +657,7 @@ def test_mandatory_binding_env_parity_across_all_three_docker_harnesses(tmp_path
     assert bench_env["AIAGENT_ATTESTATION_HOST_DIR"] == str(bench_compose / "attestation")
 
 
-def test_step_20_live_revocation_and_recovery_report_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_step_20_live_revocation_and_recovery_report_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import subprocess
 
     from aiagent_core import docker_attestation, ops
@@ -703,7 +701,9 @@ def test_step_20_live_revocation_and_recovery_report_contract(
 
     req_counts = iter([2, 3, 3])
     monkeypatch.setattr(harness, "_count_e2e_world_requests", lambda: next(req_counts))
-    monkeypatch.setattr(harness, "_probe_tool_gateway_revoked", lambda: ("ATTESTATION_REQUIRED", "ATTESTATION_REQUIRED"))
+    monkeypatch.setattr(
+        harness, "_probe_tool_gateway_revoked", lambda: ("ATTESTATION_REQUIRED", "ATTESTATION_REQUIRED")
+    )
     monkeypatch.setattr(harness, "_check_cell_active_procs", lambda: {"browserProcs": [], "sandboxChildren": []})
 
     def _fake_psql(sql: str, *, timeout_s: int = 20) -> str:
@@ -716,7 +716,7 @@ def test_step_20_live_revocation_and_recovery_report_contract(
             return "01950000-0000-7000-8000-000000000099"
         if "INSERT INTO agent.schedules" in sql or "UPDATE agent.schedules" in sql:
             return ""
-        if "agent.schedule_occurrences" in sql or "WHERE goal_text =" in sql:
+        if "agent.schedule_occurrences" in sql or "WHERE created_from_schedule_id =" in sql:
             return "0"
         if "queue.job_attempts" in sql:
             return "RUNNING|true|ATTESTATION_REVOKED|ATTESTATION_REVOKED"
@@ -757,7 +757,9 @@ def test_step_20_live_revocation_and_recovery_report_contract(
     def _fake_dc(*args: str, timeout_s: int = 240) -> subprocess.CompletedProcess[str]:
         del timeout_s
         if "api" in args:
-            return subprocess.CompletedProcess(list(args), 0, stdout='["api_dsn", "attestation_verify_key"]\n', stderr="")
+            return subprocess.CompletedProcess(
+                list(args), 0, stdout='["api_dsn", "attestation_verify_key"]\n', stderr=""
+            )
         if "cell" in args:
             return subprocess.CompletedProcess(list(args), 0, stdout='["sandbox_rpc_key"]\n', stderr="")
         return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
