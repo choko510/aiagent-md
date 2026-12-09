@@ -4354,6 +4354,10 @@ pub mod wasm_net {
             let Ok(origin) = app_origin() else {
                 return;
             };
+            let mut epoch = 0u64;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
             if let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Get,
@@ -4364,14 +4368,21 @@ pub mod wasm_net {
             ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
                 && (200..300).contains(&status)
             {
-                let schema_version = val.get("schema_version").and_then(|v| v.as_i64());
-                let db_connected = val
-                    .get("db_connected")
+                let schema_obj = val.get("schema");
+                let schema_version = schema_obj
+                    .and_then(|s| s.get("schemaVersion"))
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| val.get("schema_version").and_then(|v| v.as_i64()));
+                let db_connected = schema_obj
+                    .and_then(|s| s.get("dbReachable"))
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                    .or_else(|| val.get("db_connected").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
                 with_ctrl(&mut |c| {
-                    c.state.workspace.system_status.schema_version = schema_version;
-                    c.state.workspace.system_status.db_connected = db_connected;
+                    if c.state.session.scope.session_epoch == epoch {
+                        c.state.workspace.system_status.schema_version = schema_version;
+                        c.state.workspace.system_status.db_connected = db_connected;
+                    }
                 });
             }
             if let Ok(req) = build_workspace_api_request(
@@ -4386,7 +4397,9 @@ pub mod wasm_net {
             {
                 let caps = crate::workspace_hub::parse_capabilities_json(&val.to_string());
                 with_ctrl(&mut |c| {
-                    c.state.workspace.capabilities = caps.clone();
+                    if c.state.session.scope.session_epoch == epoch {
+                        c.state.workspace.capabilities = caps.clone();
+                    }
                 });
             }
             patch_ui();
@@ -4399,8 +4412,10 @@ pub mod wasm_net {
                 return;
             };
             let mut sub = client_core::ConsoleSubTab::Tasks;
+            let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 sub = c.state.workspace.active_console_sub_tab;
+                epoch = c.state.session.scope.session_epoch;
             });
             let route = crate::workspace_hub::console_subtab_route(sub);
             if let Ok(req) =
@@ -4412,13 +4427,17 @@ pub mod wasm_net {
                 if sub == client_core::ConsoleSubTab::Tasks {
                     let tasks = crate::workspace_hub::parse_console_tasks_json(&raw);
                     with_ctrl(&mut |c| {
-                        c.state.workspace.console_tasks = tasks.clone();
+                        if c.state.session.scope.session_epoch == epoch {
+                            c.state.workspace.console_tasks = tasks.clone();
+                        }
                     });
                 } else {
                     let pretty = serde_json::to_string_pretty(&val).unwrap_or(raw);
                     let bounded: String = pretty.chars().take(4096).collect();
                     with_ctrl(&mut |c| {
-                        c.state.workspace.console_section_summary = Some(bounded.clone());
+                        if c.state.session.scope.session_epoch == epoch {
+                            c.state.workspace.console_section_summary = Some(bounded.clone());
+                        }
                     });
                 }
             }
@@ -4432,8 +4451,10 @@ pub mod wasm_net {
                 return;
             };
             let mut csrf = None;
+            let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
             });
             let body = serde_json::json!({ "goal": goal }).to_string();
             if let Ok(req) = build_workspace_api_request(
@@ -4446,7 +4467,13 @@ pub mod wasm_net {
             ) {
                 let _ = execute_api_json::<serde_json::Value>(&req).await;
             }
-            spawn_refresh_console_subtab(with_ctrl, patch_ui);
+            let mut still_same_epoch = false;
+            with_ctrl(&mut |c| {
+                still_same_epoch = c.state.session.scope.session_epoch == epoch;
+            });
+            if still_same_epoch {
+                spawn_refresh_console_subtab(with_ctrl, patch_ui);
+            }
         });
     }
 
@@ -4461,9 +4488,14 @@ pub mod wasm_net {
             let Ok(origin) = app_origin() else {
                 return;
             };
+            if validate_segment(&task_id).is_err() {
+                return;
+            }
             let mut csrf = None;
+            let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
             });
             let suffix = match action.as_str() {
                 "pause" => "pause",
@@ -4484,7 +4516,13 @@ pub mod wasm_net {
             ) {
                 let _ = execute_api_json::<serde_json::Value>(&req).await;
             }
-            spawn_refresh_console_subtab(with_ctrl, patch_ui);
+            let mut still_same_epoch = false;
+            with_ctrl(&mut |c| {
+                still_same_epoch = c.state.session.scope.session_epoch == epoch;
+            });
+            if still_same_epoch {
+                spawn_refresh_console_subtab(with_ctrl, patch_ui);
+            }
         });
     }
 
@@ -4494,19 +4532,64 @@ pub mod wasm_net {
                 return;
             };
             let mut csrf = None;
+            let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
                 c.state.workspace.safe_start.emergency_stopped = true;
             });
-            if let Ok(req) = build_workspace_api_request(
+            if let Ok(list_req) = build_workspace_api_request(
                 &origin,
-                HttpMethod::Post,
-                "/v1/devices/emergency-stop",
-                csrf.as_deref(),
+                HttpMethod::Get,
+                client_transport::routes::ROUTE_DEVICES,
                 None,
-                Some("{}".to_owned()),
-            ) {
-                let _ = execute_api_json::<serde_json::Value>(&req).await;
+                None,
+                None,
+            ) && let Ok((status, Some(val))) =
+                execute_api_json::<serde_json::Value>(&list_req).await
+                && (200..300).contains(&status)
+            {
+                let devices = val
+                    .get("devices")
+                    .or_else(|| val.get("items"))
+                    .and_then(|v| v.as_array())
+                    .or_else(|| val.as_array());
+                if let Some(arr) = devices {
+                    for dev in arr {
+                        let Some(dev_id) = dev
+                            .get("deviceId")
+                            .or_else(|| dev.get("device_id"))
+                            .or_else(|| dev.get("id"))
+                            .and_then(|v| v.as_str())
+                        else {
+                            continue;
+                        };
+                        if validate_segment(dev_id).is_err() {
+                            continue;
+                        }
+                        let mut still_same_epoch = false;
+                        with_ctrl(&mut |c| {
+                            still_same_epoch = c.state.session.scope.session_epoch == epoch;
+                        });
+                        if !still_same_epoch {
+                            return;
+                        }
+                        let stop_path = format!(
+                            "{}/{dev_id}/emergency-stop",
+                            client_transport::routes::ROUTE_DEVICES
+                        );
+                        if let Ok(req) = build_workspace_api_request(
+                            &origin,
+                            HttpMethod::Post,
+                            &stop_path,
+                            csrf.as_deref(),
+                            None,
+                            Some("{}".to_owned()),
+                        ) {
+                            let _ = execute_api_json::<serde_json::Value>(&req).await;
+                        }
+                    }
+                }
             }
             patch_ui();
         });
@@ -4517,6 +4600,10 @@ pub mod wasm_net {
             let Ok(origin) = app_origin() else {
                 return;
             };
+            let mut epoch = 0u64;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
             for (route, kind) in [
                 (
                     client_transport::routes::ROUTE_MARKETPLACE_CATALOG,
@@ -4536,19 +4623,25 @@ pub mod wasm_net {
                         "catalog" => {
                             let items = crate::workspace_hub::parse_marketplace_catalog_json(&raw);
                             with_ctrl(&mut |c| {
-                                c.state.workspace.marketplace_items = items.clone();
+                                if c.state.session.scope.session_epoch == epoch {
+                                    c.state.workspace.marketplace_items = items.clone();
+                                }
                             });
                         }
                         "skills" => {
                             let skills = crate::workspace_hub::parse_installed_skills_json(&raw);
                             with_ctrl(&mut |c| {
-                                c.state.workspace.installed_skills = skills.clone();
+                                if c.state.session.scope.session_epoch == epoch {
+                                    c.state.workspace.installed_skills = skills.clone();
+                                }
                             });
                         }
                         "mcp" => {
                             let providers = crate::workspace_hub::parse_mcp_providers_json(&raw);
                             with_ctrl(&mut |c| {
-                                c.state.workspace.mcp_providers = providers.clone();
+                                if c.state.session.scope.session_epoch == epoch {
+                                    c.state.workspace.mcp_providers = providers.clone();
+                                }
                             });
                         }
                         _ => {}
@@ -4564,6 +4657,10 @@ pub mod wasm_net {
             let Ok(origin) = app_origin() else {
                 return;
             };
+            let mut epoch = 0u64;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
             if let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Get,
@@ -4577,7 +4674,9 @@ pub mod wasm_net {
                 let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                 let bounded: String = pretty.chars().take(2048).collect();
                 with_ctrl(&mut |c| {
-                    c.state.workspace.console_section_summary = Some(bounded.clone());
+                    if c.state.session.scope.session_epoch == epoch {
+                        c.state.workspace.multimodal_status_summary = Some(bounded.clone());
+                    }
                 });
             }
             patch_ui();
@@ -4594,12 +4693,17 @@ pub mod wasm_net {
             let Ok(origin) = app_origin() else {
                 return;
             };
+            if validate_segment(&artifact_id).is_err() {
+                return;
+            }
             let mut csrf = None;
+            let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
             });
             let body = serde_json::json!({ "question": question }).to_string();
-            let path = format!("/v1/multimodal/artifacts/{artifact_id}/ask");
+            let path = client_transport::routes::route_multimodal_artifact_ask(&artifact_id);
             if let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Post,
@@ -4617,7 +4721,9 @@ pub mod wasm_net {
                     .to_owned();
                 if !answer.is_empty() {
                     with_ctrl(&mut |c| {
-                        if let Some(ref mut art) = c.state.workspace.multimodal_artifact {
+                        if c.state.session.scope.session_epoch == epoch
+                            && let Some(ref mut art) = c.state.workspace.multimodal_artifact
+                        {
                             art.last_answer = Some(answer.clone());
                         }
                     });

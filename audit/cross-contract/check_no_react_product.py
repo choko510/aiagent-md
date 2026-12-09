@@ -21,6 +21,7 @@ FORBIDDEN_JS_FRAMEWORKS = {
     "react",
     "react-dom",
     "@vitejs/plugin-react",
+    "vite",
     "vue",
     "svelte",
     "@angular/core",
@@ -37,6 +38,7 @@ FORBIDDEN_WORKFLOW_MARKERS = (
     "web/package-lock.json",
     "working-directory: web",
     "npm --prefix web",
+    "npm run build",
 )
 
 

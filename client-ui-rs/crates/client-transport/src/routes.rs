@@ -272,6 +272,8 @@ impl TransportIdentityEnvelope {
 // --- R10 Unified Rust-only Routes (Settings, Console, Marketplace, Extensions, Multimodal, Studio) ---
 pub const ROUTE_SYSTEM_STATUS: &str = "/v1/system/status";
 pub const ROUTE_STEP4_CAPABILITIES: &str = "/v1/step4/capabilities";
+pub const ROUTE_WEB_EXTRACTION_ARTIFACTS: &str = "/v1/web-extraction/artifacts";
+pub const ROUTE_INTELLIGENCE_STATUS: &str = "/v1/intelligence/status";
 pub const ROUTE_RESOURCES: &str = "/v1/resources";
 pub const ROUTE_TASKS: &str = "/v1/tasks";
 pub const ROUTE_CAMPAIGNS: &str = "/v1/campaigns";
@@ -282,13 +284,13 @@ pub const ROUTE_BROWSER_SESSIONS: &str = "/v1/browser/sessions";
 pub const ROUTE_NOTIFICATIONS_BINDINGS: &str = "/v1/notifications/bindings";
 pub const ROUTE_NOTIFICATIONS_OUTBOX: &str = "/v1/notifications/outbox";
 pub const ROUTE_DEVICES: &str = "/v1/devices";
-pub const ROUTE_CONNECTORS: &str = "/v1/connectors";
+pub const ROUTE_CONNECTORS: &str = "/v1/connectors/providers";
 pub const ROUTE_EVENTS_SUBSCRIPTIONS: &str = "/v1/events/subscriptions";
 pub const ROUTE_DEVELOPMENT_PROJECTS: &str = "/v1/development/projects";
 pub const ROUTE_DEVELOPMENT_CYCLES: &str = "/v1/development/cycles";
 pub const ROUTE_DEVELOPMENT_NTLINT_CANDIDATES: &str = "/v1/development/ntlint/candidates";
-pub const ROUTE_MARKETPLACE_CATALOG: &str = "/v1/marketplace/catalog";
-pub const ROUTE_EXTENSIONS_SKILLS: &str = "/v1/extensions/skills";
+pub const ROUTE_MARKETPLACE_CATALOG: &str = "/v1/marketplace/items";
+pub const ROUTE_EXTENSIONS_SKILLS: &str = "/v1/extensions/skills/installations";
 pub const ROUTE_MCP_PROVIDERS: &str = "/v1/mcp/providers";
 pub const ROUTE_MULTIMODAL_CAPABILITIES: &str = "/v1/multimodal/capabilities";
 pub const ROUTE_UI_ARTIFACTS: &str = "/v1/ui/artifacts";
@@ -371,7 +373,7 @@ pub fn route_multimodal_artifact_context(artifact_id: &str) -> String {
 
 #[must_use]
 pub fn route_multimodal_artifact_ask(artifact_id: &str) -> String {
-    format!("/v1/multimodal/artifacts/{artifact_id}/ask")
+    format!("/v1/multimodal/artifacts/{artifact_id}/answer")
 }
 
 #[must_use]

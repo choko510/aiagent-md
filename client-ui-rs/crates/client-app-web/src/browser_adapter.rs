@@ -10,7 +10,7 @@
 //! - Safe Object URL download (refuses raw HTML / SVG / JS / WASM execution + content sniffing)
 //! - Japanese IME (`compositionstart` / `compositionupdate` / `compositionend` + Enter guard)
 //! - Deep link `#space/...` / `#chat/...` parser
-//! - Browser capability detection and classic React `/` fallback decision
+//! - Browser capability detection and React-free `/recovery` fallback decision
 
 use client_core::{
     BrowserObserveState, Capabilities, ImeCompositionGuard, ObserveFrameMeta, ObserveFreshness,

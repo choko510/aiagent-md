@@ -462,7 +462,7 @@ impl ChatTimelineState {
     /// Merges a keyset-paged batch of messages with ID deduplication and stable `(created_at, id)` ordering.
     ///
     /// When `preserve_older` is `true`, already-loaded older messages are retained alongside the
-    /// newly fetched page (matching `web/src/spaces-v8/messageMerge.ts` contract).
+    /// newly fetched page (preserving canonical deduplication and ordering contract).
     pub fn merge_page(
         &mut self,
         incoming: Vec<ChatMessage>,
@@ -568,6 +568,7 @@ impl ChatTimelineState {
         self.messages.retain(|m| m.id != message_id);
         if self.messages.len() != before {
             self.rebuild_index();
+            self.management.search_matches.retain(|id| id != message_id);
         }
     }
 

@@ -810,7 +810,7 @@ def plan(
             },
             {
                 "step": "build_web_dist",
-                "action": "already_built" if web_built else "npm_ci_and_build",
+                "action": "already_built" if web_built else "build_rust_web_wasm",
                 "webDistDir": str(paths.web_dist_dir),
             },
             {
@@ -916,7 +916,7 @@ def install(
         steps["secrets"] = {"action": "verified_existing", "secretsDir": str(paths.secrets_dir)}
 
     if build_web:
-        bash_bin = shutil.which("bash") or shutil.which("sh")
+        bash_bin = shutil.which("bash")
         if not bash_bin:
             raise OpsError("bash is required to build Rust/WASM web dist")
         build_script = paths.repo_root / "client-ui-rs" / "scripts" / "build-web-wasm.sh"

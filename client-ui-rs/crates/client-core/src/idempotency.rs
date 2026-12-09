@@ -128,7 +128,7 @@ impl IdempotencyTracker {
         let payload_sha256 = sha256_hex(payload_bytes);
 
         if let Some(existing) = self.operations.get_mut(logical_op_id) {
-            if existing.payload_sha256 != payload_sha256 {
+            if existing.kind != kind || existing.payload_sha256 != payload_sha256 {
                 return Err(IdempotencyError::PayloadMismatch {
                     logical_op_id: logical_op_id.to_owned(),
                 });

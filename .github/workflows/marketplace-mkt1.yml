@@ -1,4 +1,4 @@
-name: Marketplace MKT-1 (offline contract and UI)
+name: Marketplace MKT-1 (offline contract)
 on:
   pull_request:
     paths:

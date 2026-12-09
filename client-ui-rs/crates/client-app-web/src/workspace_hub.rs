@@ -313,6 +313,11 @@ fn render_marketplace_tab_html(ws: &ProductWorkspaceState) -> String {
 }
 
 fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
+    let status_html = ws
+        .multimodal_status_summary
+        .as_deref()
+        .map(|s| format!("<pre class=\"v8-hub-meta\" data-testid=\"multimodal-status-summary\">{}</pre>", escape_html(s)))
+        .unwrap_or_default();
     let art_html = if let Some(ref art) = ws.multimodal_artifact {
         let chunks = if art.preview_chunks.is_empty() {
             "<li class=\"v8-muted\">チャンク未抽出</li>".to_owned()
@@ -361,7 +366,7 @@ fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
            <div class=\"v8-toolbar\">\
              <button type=\"button\" class=\"v8-btn\" data-workspace-refresh=\"multimodal\">マルチモーダル能力を再読込</button>\
            </div>\
-           {art_html}\
+           {status_html}{art_html}\
          </section>"
     )
 }

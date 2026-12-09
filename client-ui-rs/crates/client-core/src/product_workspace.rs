@@ -334,8 +334,8 @@ fn extract_json_string_array(raw: &str, key: &str) -> Vec<String> {
 }
 
 fn json_contains_secret_key(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    for secret in [
+    // Reject any JSON key containing sensitive substrings or \u escapes (fail-closed).
+    const FORBIDDEN_KEY_SUBSTRINGS: &[&str] = &[
         "token",
         "secret",
         "password",
@@ -343,20 +343,54 @@ fn json_contains_secret_key(raw: &str) -> bool {
         "authorization",
         "apikey",
         "api_key",
-    ] {
-        // Match any quoted JSON key containing a secret substring followed by `:`
-        let mut search = lower.as_str();
-        while let Some(idx) = search.find('"') {
-            let after_open = &search[idx + 1..];
-            let Some(end_q) = after_open.find('"') else {
+        "credential",
+        "bearer",
+    ];
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        i += 1;
+        let mut escaped = false;
+        let mut has_unicode_escape = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                if b == b'u' || b == b'U' {
+                    has_unicode_escape = true;
+                }
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
                 break;
-            };
-            let candidate = &after_open[..end_q];
-            let after_close = after_open[end_q + 1..].trim_start();
-            if after_close.starts_with(':') && candidate.contains(secret) {
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_slice = &raw[start..i];
+        i += 1;
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            if has_unicode_escape {
                 return true;
             }
-            search = &after_open[end_q + 1..];
+            let lower_key = key_slice.to_ascii_lowercase();
+            if FORBIDDEN_KEY_SUBSTRINGS
+                .iter()
+                .any(|sub| lower_key.contains(sub))
+            {
+                return true;
+            }
         }
     }
     false
@@ -498,28 +532,33 @@ fn is_safe_id(s: &str) -> bool {
 }
 
 fn decode_query_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'+' {
-            out.push(' ');
+            out.push(b' ');
             i += 1;
-        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &raw[i + 1..i + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                out.push(byte as char);
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(byte) = u8::from_str_radix(hex, 16)
+            {
+                out.push(byte);
                 i += 3;
                 continue;
             }
-            out.push('%');
+            out.push(b'%');
             i += 1;
         } else {
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Unified Rust-only state for Settings, Console (11 sub-tabs), Marketplace,
@@ -538,6 +577,7 @@ pub struct ProductWorkspaceState {
     pub installed_skills: Vec<InstalledSkillItem>,
     pub mcp_providers: Vec<McpProviderItem>,
     pub multimodal_artifact: Option<MultimodalArtifactSummary>,
+    pub multimodal_status_summary: Option<String>,
     pub safe_start: SafeStartState,
 }
 
@@ -555,6 +595,7 @@ impl ProductWorkspaceState {
         self.installed_skills.clear();
         self.mcp_providers.clear();
         self.multimodal_artifact = None;
+        self.multimodal_status_summary = None;
         self.safe_start.emergency_stopped = false;
     }
 }
@@ -630,5 +671,22 @@ mod tests {
         assert!(ws.console_tasks.is_empty());
         assert!(ws.multimodal_artifact.is_none());
         assert!(ws.system_status.schema_version.is_none());
+    }
+
+    #[test]
+    fn decode_query_handles_multibyte_utf8_without_panic() {
+        assert_eq!(decode_query_component("%E3%81%82"), "あ");
+        assert_eq!(decode_query_component("%あ"), "%あ");
+        let r = parse_legacy_url_query("?tab=%あ&chat=conv_1");
+        assert_eq!(r.chat_id.as_deref(), Some("conv_1"));
+    }
+
+    #[test]
+    fn legacy_safestart_migration_rejects_escaped_quote_and_unicode_secret_keys() {
+        let escaped_quote = r#"{"lkgThemeId":"a\"b","accessToken":"secret"}"#;
+        assert!(migrate_legacy_safestart_json(escaped_quote).is_none());
+
+        let unicode_key = r#"{"\u0074oken":"secret","lkgThemeId":"clean"}"#;
+        assert!(migrate_legacy_safestart_json(unicode_key).is_none());
     }
 }

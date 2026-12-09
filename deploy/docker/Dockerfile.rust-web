@@ -1,27 +1,35 @@
-# syntax=docker/dockerfile:1.7
-# Multi-stage React-free Rust/WASM Web UI builder (R10, compatible with Docker-first PR #169).
-# Builds client-app-web into static assets (/opt/aiagent/rust-web-dist) with zero Node.js/npm/React.
-
+# Multi-stage React-free Rust/WASM Web Client builder (R10)
+# Compatible with PR #169 Docker-first self-hosting (zero Node.js / npm / React).
+# Supports both linux/amd64 and linux/arm64 hosts via TARGETARCH.
 FROM rust:1.86-slim-bookworm AS rust-web-builder
 
 ARG WASM_BINDGEN_VERSION=0.2.130
+ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl pkg-config \
+      ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add wasm32-unknown-unknown \
-    && curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-       | tar -xz -C /tmp \
-    && mv "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen \
-    && rm -rf /tmp/wasm-bindgen-*
+    && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && if [ "${ARCH}" = "amd64" ]; then \
+         WB_TARGET="x86_64-unknown-linux-musl"; \
+       elif [ "${ARCH}" = "arm64" ]; then \
+         WB_TARGET="aarch64-unknown-linux-musl"; \
+       else \
+         WB_TARGET=""; \
+       fi \
+    && if [ -n "${WB_TARGET}" ] && curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TARGET}.tar.gz" \
+         | tar -xz -C /usr/local/bin --strip-components=1 "wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TARGET}/wasm-bindgen"; then \
+         true; \
+       else \
+         cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}" --root /usr/local; \
+       fi \
+    && wasm-bindgen --version
 
-WORKDIR /src/client-ui-rs
-COPY client-ui-rs/Cargo.toml client-ui-rs/Cargo.lock ./
-COPY client-ui-rs/crates ./crates
-COPY client-ui-rs/scripts ./scripts
+WORKDIR /src
+COPY client-ui-rs /src/client-ui-rs
 
-RUN ./scripts/build-web-wasm.sh --out-dir /opt/aiagent/rust-web-dist
+RUN bash /src/client-ui-rs/scripts/build-web-wasm.sh --out-dir /opt/aiagent/rust-web-dist
 
-# Minimal static asset artifact stage (copy into api runtime image via COPY --from=rust-web-dist)
 FROM scratch AS rust-web-dist
 COPY --from=rust-web-builder /opt/aiagent/rust-web-dist /opt/aiagent/rust-web-dist
