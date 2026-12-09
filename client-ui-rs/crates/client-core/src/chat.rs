@@ -852,6 +852,10 @@ pub struct ChatTimelineState {
     /// Layer 3: Eviction-advancing monotonic cursor floor populated ONLY when a Layer-2 entry
     /// carrying `last_cursor: Some(c)` is evicted past `MAX_RECENT_FINALIZED_RUNS`.
     pub evicted_finalized_cursor_floor: Option<StreamCursor>,
+    /// Set to `true` once any Layer-2 tombstone has been evicted in the current `stream_epoch`
+    /// (including cursor-less finalized runs). Prevents delayed cursor-less `run.state` events
+    /// from resurrecting evicted runs into `active_streams` until authoritative snapshot resync.
+    pub has_evicted_finalized_runs: bool,
     /// Layer 4: Monotonic stream epoch incremented on channel clear/switch or full snapshot resync.
     pub stream_epoch: u64,
     pub draft_text: String,
@@ -982,6 +986,7 @@ impl ChatTimelineState {
         self.finalized_run_ids.clear();
         self.finalized_run_order.clear();
         self.evicted_finalized_cursor_floor = None;
+        self.has_evicted_finalized_runs = false;
         let before = self.messages.len();
         self.messages.retain(|m| !m.id.starts_with("stream-"));
         if self.messages.len() != before {
@@ -1131,6 +1136,7 @@ impl ChatTimelineState {
         self.finalized_run_ids.clear();
         self.finalized_run_order.clear();
         self.evicted_finalized_cursor_floor = None;
+        self.has_evicted_finalized_runs = false;
         self.stream_epoch = self.stream_epoch.saturating_add(1);
     }
 
@@ -1263,6 +1269,7 @@ impl ChatTimelineState {
         while self.finalized_run_order.len() >= MAX_RECENT_FINALIZED_RUNS {
             if let Some(oldest) = self.finalized_run_order.pop_front() {
                 self.finalized_run_ids.remove(&oldest.run_id);
+                self.has_evicted_finalized_runs = true;
                 if let Some(evicted_cursor) = oldest.last_cursor {
                     let advance = match &self.evicted_finalized_cursor_floor {
                         None => true,
@@ -1403,22 +1410,80 @@ impl ChatTimelineState {
         self.apply_run_state(run_id, task_id, state);
     }
 
+    /// Applies a run state transition with an optional stream cursor only when
+    /// `expected_stream_epoch` matches `self.stream_epoch`.
+    pub fn apply_run_state_with_epoch_and_cursor(
+        &mut self,
+        expected_stream_epoch: u64,
+        run_id: String,
+        task_id: Option<String>,
+        state: String,
+        cursor: Option<String>,
+    ) {
+        if expected_stream_epoch != self.stream_epoch {
+            return;
+        }
+        self.apply_run_state_with_cursor(run_id, task_id, state, cursor);
+    }
+
+    /// Applies a cursor-less `run.state` transition.
+    ///
+    /// Once Layer-2 tombstone eviction has occurred in the current `stream_epoch`
+    /// (`has_evicted_finalized_runs || evicted_finalized_cursor_floor.is_some()`), a
+    /// non-terminal cursor-less `run.state` for an unknown `run_id` is rejected fail-closed
+    /// so delayed events for evicted finished runs cannot resurrect zombie entries in
+    /// `active_streams`. Legitimate active/new runs are admitted via authoritative
+    /// `hydrate_page` (`activeRuns`), cursor-bearing `apply_stream_delta`,
+    /// `apply_run_state_with_cursor`, or after `begin_full_snapshot_resync()`.
     pub fn apply_run_state(&mut self, run_id: String, task_id: Option<String>, state: String) {
+        self.apply_run_state_with_cursor(run_id, task_id, state, None);
+    }
+
+    /// Applies a `run.state` transition with an optional backend stream cursor.
+    pub fn apply_run_state_with_cursor(
+        &mut self,
+        run_id: String,
+        task_id: Option<String>,
+        state: String,
+        cursor: Option<String>,
+    ) {
         let parsed = RunStatus::parse(&state);
+        let decoded_cursor = cursor.as_deref().and_then(StreamCursor::decode_base64url);
+
         if self.is_run_finalized(&run_id) {
             return;
         }
         if parsed.is_terminal() {
             if let Some(existing) = self.active_streams.get(&run_id) {
-                let last_cursor = existing.last_decoded_cursor.clone();
+                let last_cursor = match (&existing.last_decoded_cursor, &decoded_cursor) {
+                    (Some(a), Some(b)) => Some(a.clone().max(b.clone())),
+                    (Some(a), None) => Some(a.clone()),
+                    (None, Some(b)) => Some(b.clone()),
+                    (None, None) => None,
+                };
                 if existing.accumulated_text.is_empty() {
                     self.active_streams.remove(&run_id);
                     self.record_finalized_run(&run_id, last_cursor);
                     return;
                 }
             } else {
-                self.record_finalized_run(&run_id, None);
+                self.record_finalized_run(&run_id, decoded_cursor);
                 return;
+            }
+        } else if !self.active_streams.contains_key(&run_id) {
+            let eviction_occurred =
+                self.has_evicted_finalized_runs || self.evicted_finalized_cursor_floor.is_some();
+            if eviction_occurred {
+                match (&decoded_cursor, &self.evicted_finalized_cursor_floor) {
+                    // Cursor-less non-terminal run.state for an unknown run after Layer-2
+                    // eviction: fail-closed to prevent zombie resurrection of evicted runs.
+                    (None, _) => return,
+                    // Cursor is at or below the evicted finalized cursor floor: stale -> reject.
+                    (Some(cur), Some(floor)) if cur <= floor => return,
+                    // Cursor is strictly above floor (or only cursor-less runs were evicted):
+                    // provably fresh cursor-bearing event -> allow admission.
+                    (Some(_), _) => {}
+                }
             }
         }
         let normalized_state = if parsed == RunStatus::Unknown {
@@ -1446,6 +1511,15 @@ impl ChatTimelineState {
                 entry.task_id = task_id;
             }
             entry.state = normalized_state;
+            if let Some(cur) = decoded_cursor
+                && entry
+                    .last_decoded_cursor
+                    .as_ref()
+                    .is_none_or(|prev| cur > *prev)
+            {
+                entry.last_decoded_cursor = Some(cur);
+                entry.last_cursor = cursor;
+            }
             if parsed.is_terminal() {
                 terminal_cursor = entry.last_decoded_cursor.clone();
             }
@@ -1565,6 +1639,7 @@ impl ChatTimelineState {
         self.finalized_run_ids.clear();
         self.finalized_run_order.clear();
         self.evicted_finalized_cursor_floor = None;
+        self.has_evicted_finalized_runs = false;
         self.stream_epoch = self.stream_epoch.saturating_add(1);
         self.draft_text.clear();
         self.ime_guard = ImeCompositionGuard::default();
@@ -2215,11 +2290,15 @@ mod r11_chat_tests {
         assert!(!tl.finalized_run_ids.contains("run-00000"));
         assert!(tl.evicted_finalized_cursor_floor.is_some());
 
-        // Stale non-terminal run.state creates an empty placeholder with no accepted cursor.
+        // Delayed cursor-less non-terminal run.state for an evicted run MUST be rejected
+        // immediately (fail-closed) without creating any zombie placeholder in active_streams.
         tl.apply_run_state("run-00000".to_owned(), None, "RUNNING".to_owned());
-        assert!(tl.active_streams.contains_key("run-00000"));
+        assert!(
+            !tl.active_streams.contains_key("run-00000"),
+            "delayed cursor-less run.state must not resurrect evicted finished run"
+        );
 
-        // Stale run.delta at or below the evicted floor must be rejected and clean up the placeholder.
+        // Stale run.delta at or below the evicted floor must also be rejected.
         let stale_cur = make_cursor(&ts_for_tick(1), "att-00000", 1);
         tl.apply_stream_delta(StreamDeltaInput {
             run_id: "run-00000".to_owned(),
@@ -2232,7 +2311,163 @@ mod r11_chat_tests {
         });
         assert!(
             !tl.active_streams.contains_key("run-00000"),
-            "stale run.delta <= floor must reject and remove empty run.state placeholder"
+            "stale run.delta <= floor must not resurrect evicted run"
         );
+    }
+
+    #[test]
+    fn r11_evicted_finished_run_cannot_resurrect_via_cursorless_run_state_with_or_without_cursor_floor() {
+        // Case A: 260 cursor-less runs finalized -> run-00000 evicted even with floor == None.
+        let mut tl_no_floor = ChatTimelineState::default();
+        for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 4) {
+            tl_no_floor.apply_run_state(format!("run-cl-{i:04}"), None, "SUCCEEDED".to_owned());
+        }
+        assert!(!tl_no_floor.finalized_run_ids.contains("run-cl-0000"));
+        assert!(tl_no_floor.has_evicted_finalized_runs);
+        assert!(tl_no_floor.evicted_finalized_cursor_floor.is_none());
+
+        // Delayed cursor-less RUNNING / QUEUED / STREAMING events MUST NOT resurrect run-cl-0000.
+        for state in ["RUNNING", "QUEUED", "STREAMING"] {
+            tl_no_floor.apply_run_state("run-cl-0000".to_owned(), None, state.to_owned());
+            assert!(
+                !tl_no_floor.active_streams.contains_key("run-cl-0000"),
+                "evicted cursor-less run resurrected on state {state}"
+            );
+        }
+
+        // Case B: 260 cursor-bearing runs finalized -> run-00000 evicted with cursor floor set.
+        let mut tl_with_floor = ChatTimelineState::default();
+        for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 4) {
+            let rid = format!("run-cb-{i:04}");
+            tl_with_floor.apply_stream_delta(StreamDeltaInput {
+                run_id: rid.clone(),
+                task_id: None,
+                reply_to_message_id: None,
+                chunk_id: format!("chk-{i}"),
+                seq: 1,
+                delta: String::new(),
+                cursor: Some(make_cursor(&ts_for_tick(i + 1), &format!("att-{i:04}"), 1)),
+            });
+            tl_with_floor.apply_run_state(rid, None, "FAILED".to_owned());
+        }
+        assert!(!tl_with_floor.finalized_run_ids.contains("run-cb-0000"));
+        assert!(tl_with_floor.has_evicted_finalized_runs);
+        assert!(tl_with_floor.evicted_finalized_cursor_floor.is_some());
+
+        // Delayed cursor-less run.state MUST NOT resurrect evicted run.
+        tl_with_floor.apply_run_state("run-cb-0000".to_owned(), Some("t-0".to_owned()), "RUNNING".to_owned());
+        assert!(!tl_with_floor.active_streams.contains_key("run-cb-0000"));
+
+        // Delayed cursor-bearing run.state <= floor MUST also be rejected.
+        tl_with_floor.apply_run_state_with_cursor(
+            "run-cb-0000".to_owned(),
+            Some("t-0".to_owned()),
+            "RUNNING".to_owned(),
+            Some(make_cursor(&ts_for_tick(1), "att-0000", 1)),
+        );
+        assert!(!tl_with_floor.active_streams.contains_key("run-cb-0000"));
+    }
+
+    #[test]
+    fn r11_legitimate_new_runs_accepted_via_delta_snapshot_and_resync_epoch_after_eviction() {
+        let mut tl = ChatTimelineState::default();
+        // Evict early runs past 256-entry Layer 2 ring.
+        for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 10) {
+            let rid = format!("run-old-{i:04}");
+            tl.apply_stream_delta(StreamDeltaInput {
+                run_id: rid.clone(),
+                task_id: None,
+                reply_to_message_id: None,
+                chunk_id: format!("c-{i}"),
+                seq: 1,
+                delta: String::new(),
+                cursor: Some(make_cursor(&ts_for_tick(i + 1), &format!("att-{i:04}"), 1)),
+            });
+            tl.apply_run_state(rid, None, "SUCCEEDED".to_owned());
+        }
+        assert!(tl.has_evicted_finalized_runs);
+
+        // 1. Legitimate new run admitted via cursor-bearing delta > floor, then updated via cursor-less run.state.
+        tl.apply_stream_delta(StreamDeltaInput {
+            run_id: "run-new-delta".to_owned(),
+            task_id: Some("t-new-1".to_owned()),
+            reply_to_message_id: None,
+            chunk_id: "c-new-1".to_owned(),
+            seq: 1,
+            delta: "hello".to_owned(),
+            cursor: Some(make_cursor(&ts_for_tick(500), "att-new-1", 1)),
+        });
+        assert!(tl.active_streams.contains_key("run-new-delta"));
+        tl.apply_run_state("run-new-delta".to_owned(), Some("t-new-1".to_owned()), "RUNNING".to_owned());
+        assert_eq!(tl.active_streams["run-new-delta"].state, "RUNNING");
+
+        // 2. Legitimate new run admitted via authoritative backend snapshot (`hydrate_page` active_runs),
+        //    then updated via cursor-less run.state.
+        let _ = tl.hydrate_page(
+            Vec::new(),
+            vec![ActiveRunSnapshot {
+                run_id: "run-new-snap".to_owned(),
+                task_id: Some("t-new-2".to_owned()),
+                reply_to_message_id: None,
+                status: "QUEUED".to_owned(),
+                provisional_content: String::new(),
+                chunk_ids: Vec::new(),
+                next_cursor: None,
+            }],
+            KeysetPageInfo::default(),
+            true,
+        );
+        assert_eq!(tl.active_streams["run-new-snap"].state, "QUEUED");
+        tl.apply_run_state("run-new-snap".to_owned(), Some("t-new-2".to_owned()), "RUNNING".to_owned());
+        assert_eq!(tl.active_streams["run-new-snap"].state, "RUNNING");
+
+        // 3. Legitimate new run admitted via cursor-bearing run.state > floor.
+        tl.apply_run_state_with_cursor(
+            "run-new-cur-state".to_owned(),
+            Some("t-new-3".to_owned()),
+            "RUNNING".to_owned(),
+            Some(make_cursor(&ts_for_tick(501), "att-new-3", 1)),
+        );
+        assert_eq!(tl.active_streams["run-new-cur-state"].state, "RUNNING");
+
+        // 4. Full snapshot resync bumps stream_epoch (fencing old epoch delayed cursor-less events)
+        //    and resets eviction state so fresh cursor-less runs in the new epoch are accepted.
+        let pre_epoch = tl.stream_epoch;
+        tl.begin_full_snapshot_resync();
+        assert_eq!(tl.stream_epoch, pre_epoch + 1);
+        assert!(!tl.has_evicted_finalized_runs);
+
+        // Pre-resync delayed cursor-less run.state is fenced by stream_epoch.
+        tl.apply_run_state_with_epoch(pre_epoch, "run-old-0000".to_owned(), None, "RUNNING".to_owned());
+        assert!(!tl.active_streams.contains_key("run-old-0000"));
+
+        // New-epoch legitimate cursor-less run.state is accepted cleanly.
+        let post_epoch = tl.stream_epoch;
+        tl.apply_run_state_with_epoch(post_epoch, "run-post-resync".to_owned(), None, "RUNNING".to_owned());
+        assert_eq!(tl.active_streams["run-post-resync"].state, "RUNNING");
+    }
+
+    #[test]
+    fn r11_cursorless_run_state_flood_keeps_history_strictly_bounded() {
+        let mut tl = ChatTimelineState::default();
+        for i in 0..2_000usize {
+            let rid = format!("run-flood-{i:05}");
+            tl.apply_run_state(rid.clone(), None, "SUCCEEDED".to_owned());
+            assert!(tl.finalized_run_ids.len() <= MAX_RECENT_FINALIZED_RUNS);
+            assert!(tl.finalized_run_order.len() <= MAX_RECENT_FINALIZED_RUNS);
+            assert!(tl.active_streams.is_empty());
+        }
+        assert_eq!(tl.finalized_run_ids.len(), MAX_RECENT_FINALIZED_RUNS);
+        assert_eq!(tl.finalized_run_order.len(), MAX_RECENT_FINALIZED_RUNS);
+        assert!(tl.has_evicted_finalized_runs);
+
+        // Delayed cursor-less RUNNING events for all evicted runs (0..1744) must never resurrect
+        // and must not grow active_streams or finalized_run_ids.
+        for i in 0..1_744usize {
+            tl.apply_run_state(format!("run-flood-{i:05}"), None, "RUNNING".to_owned());
+        }
+        assert!(tl.active_streams.is_empty());
+        assert_eq!(tl.finalized_run_ids.len(), MAX_RECENT_FINALIZED_RUNS);
+        assert_eq!(tl.finalized_run_order.len(), MAX_RECENT_FINALIZED_RUNS);
     }
 }

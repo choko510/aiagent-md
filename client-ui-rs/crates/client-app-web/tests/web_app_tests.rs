@@ -2135,3 +2135,340 @@ fn f2_04_web_watch_management_crud_pause_resume_delete_and_activity_linkage() {
             .contains("Watch permission denied (403)")
     );
 }
+
+
+// ============================================================================
+// R11-Final Objective 1 (P1): Prevent Idempotency Lock Bypass Regression Tests
+// ============================================================================
+
+fn authed_controller(tenant: &str, account: &str, workspace: &str) -> WebAppController {
+    let mut ctrl = WebAppController::new();
+    let dto = AuthSessionDto {
+        schema_version: Some("1.0".to_owned()),
+        authenticated: true,
+        auth_mode: Some("cookie".to_owned()),
+        user_id: Some(account.to_owned()),
+        tenant_id: Some(tenant.to_owned()),
+        workspace_id: Some(workspace.to_owned()),
+        csrf_token: Some("secret-csrf-token-must-never-persist".to_owned()),
+        expires_at: None,
+    };
+    assert!(apply_auth_session_response(&mut ctrl, &dto));
+    ctrl
+}
+
+#[test]
+fn r11_idem_backend_commit_response_lost_blocks_bypass_across_navigation_and_reconnect() {
+    use client_app_web::browser_executor::{
+        WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
+        build_workspace_action_logical_id, settle_workspace_idempotent_op,
+        workspace_operation_kind,
+    };
+    use client_core::IdempotencyError;
+
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    let (logical_id, payload) = build_workspace_action_logical_id(
+        "skill_revoke",
+        "inst-42",
+        None,
+        Some(r#"{"reason":"compromised"}"#),
+    );
+    assert!(!logical_id.contains("req_gen"));
+
+    // 1. Begin operation -> InFlight (Pending)
+    let handle = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &logical_id,
+        workspace_operation_kind("skill_revoke"),
+        payload.as_bytes(),
+        1_000,
+    )
+    .expect("first begin must succeed");
+
+    // 2. Double-click while InFlight -> blocked with AlreadyInFlight
+    let dup = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &logical_id,
+        workspace_operation_kind("skill_revoke"),
+        payload.as_bytes(),
+        1_010,
+    );
+    assert_eq!(
+        dup,
+        Err(IdempotencyError::AlreadyInFlight {
+            logical_op_id: handle.scoped_op.clone(),
+            idempotency_key: handle.key.clone(),
+        })
+    );
+
+    // 3. Backend commits, but response is lost (network drop -> OutcomeUnknown)
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &handle,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "network drop after dispatch".to_owned(),
+        },
+        1_500,
+    );
+
+    // 4. Screen navigation bumps active_request_generation multiple times -> MUST NOT bypass lock!
+    ctrl.state.workspace.bump_request_generation();
+    ctrl.state.workspace.bump_request_generation();
+    let after_nav = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &logical_id,
+        workspace_operation_kind("skill_revoke"),
+        payload.as_bytes(),
+        2_000,
+    );
+    assert_eq!(
+        after_nav,
+        Err(IdempotencyError::LockedUnknown {
+            logical_op_id: handle.scoped_op.clone(),
+            idempotency_key: handle.key.clone(),
+        })
+    );
+
+    // 5. Reconnect / re-auth bumps session_epoch -> MUST NOT bypass lock!
+    let prev_epoch = ctrl.state.session.scope.session_epoch;
+    let reauth_dto = AuthSessionDto {
+        schema_version: Some("1.0".to_owned()),
+        authenticated: true,
+        auth_mode: Some("cookie".to_owned()),
+        user_id: Some("user-1".to_owned()),
+        tenant_id: Some("tenant-a".to_owned()),
+        workspace_id: Some("ws-1".to_owned()),
+        csrf_token: Some("new-secret-csrf-token".to_owned()),
+        expires_at: None,
+    };
+    assert!(apply_auth_session_response(&mut ctrl, &reauth_dto));
+    ctrl.state.session.scope.session_epoch = prev_epoch.saturating_add(1);
+    assert!(ctrl.state.session.scope.session_epoch > prev_epoch);
+
+    let after_reconnect = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &logical_id,
+        workspace_operation_kind("skill_revoke"),
+        payload.as_bytes(),
+        2_500,
+    );
+    assert_eq!(
+        after_reconnect,
+        Err(IdempotencyError::LockedUnknown {
+            logical_op_id: handle.scoped_op.clone(),
+            idempotency_key: handle.key.clone(),
+        })
+    );
+}
+
+#[test]
+fn r11_idem_reload_and_multitab_restore_unresolved_snapshots_without_secrets() {
+    use client_app_web::browser_executor::{
+        WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
+        build_confirmed_intent_logical_id, build_form_submit_logical_id,
+        merge_and_encode_unresolved_snapshots, restore_unresolved_snapshots_from_json,
+        settle_workspace_idempotent_op, workspace_operation_kind,
+    };
+    use client_core::IdempotencyError;
+
+    // Tab A starts two operations:
+    // - op1 stays InFlight (Pending) when page reloads / Tab B opens
+    // - op2 transitions to ProtocolErrorAfterPossibleCommit (HTTP 200 truncated body)
+    let mut tab_a = authed_controller("tenant-a", "user-1", "ws-1");
+    let op1_payload = br#"{"secretPassword":"super-secret-value-123","target":"provider-1"}"#;
+    let op1_sha = client_transport::sha256_hex(op1_payload);
+    let op1_id = build_form_submit_logical_id("mcp_credentials", "/v1/mcp/credentials", &op1_sha);
+    let h1 = begin_workspace_idempotent_op(
+        &mut tab_a,
+        &op1_id,
+        workspace_operation_kind("mcp_credentials"),
+        op1_payload,
+        10_000,
+    )
+    .expect("op1 begin");
+
+    let op2_payload = br#"{"intent":"device_estop","deviceId":"dev-9"}"#;
+    let op2_sha = client_transport::sha256_hex(op2_payload);
+    let op2_id = build_confirmed_intent_logical_id("device_estop:dev-9:abc", &op2_sha);
+    let h2 = begin_workspace_idempotent_op(
+        &mut tab_a,
+        &op2_id,
+        workspace_operation_kind("device_estop"),
+        op2_payload,
+        10_100,
+    )
+    .expect("op2 begin");
+    settle_workspace_idempotent_op(
+        &mut tab_a,
+        &h2,
+        &WorkspaceIdempotencySettlement::ProtocolErrorAfterPossibleCommit {
+            http_status: 200,
+            reason: "truncated JSON body".to_owned(),
+        },
+        10_200,
+    );
+
+    // Persist secret-free snapshots to simulated localStorage
+    let persisted_json = merge_and_encode_unresolved_snapshots(None, &tab_a, None)
+        .expect("must produce non-empty unresolved JSON");
+
+    // ZERO SECRETS persisted check: no CSRF token, no raw password, no raw payload
+    assert!(!persisted_json.contains("secret-csrf-token"));
+    assert!(!persisted_json.contains("super-secret-value-123"));
+    assert!(!persisted_json.contains("secretPassword"));
+    assert!(persisted_json.contains(&h1.key));
+    assert!(persisted_json.contains(&h2.key));
+
+    // Simulate Page Reload (brand-new WebAppController) -> restore_unresolved_snapshots_from_json
+    let mut reloaded = authed_controller("tenant-a", "user-1", "ws-1");
+    let restored_count = restore_unresolved_snapshots_from_json(&mut reloaded, &persisted_json, 20_000);
+    assert_eq!(restored_count, 2);
+
+    // Previously Pending op1 is conservatively downgraded to LockedUnknown after reload
+    assert_eq!(
+        begin_workspace_idempotent_op(
+            &mut reloaded,
+            &op1_id,
+            workspace_operation_kind("mcp_credentials"),
+            op1_payload,
+            20_100,
+        ),
+        Err(IdempotencyError::LockedUnknown {
+            logical_op_id: h1.scoped_op.clone(),
+            idempotency_key: h1.key.clone(),
+        })
+    );
+
+    // Previously ProtocolErrorAfterPossibleCommit op2 remains ProtocolErrorLocked after reload
+    assert_eq!(
+        begin_workspace_idempotent_op(
+            &mut reloaded,
+            &op2_id,
+            workspace_operation_kind("device_estop"),
+            op2_payload,
+            20_200,
+        ),
+        Err(IdempotencyError::ProtocolErrorLocked {
+            logical_op_id: h2.scoped_op.clone(),
+            idempotency_key: h2.key.clone(),
+            http_status: 200,
+        })
+    );
+
+    // Simulate Multi-Tab (Tab B opens concurrently while Tab A has op1 in-flight)
+    let mut tab_b = authed_controller("tenant-a", "user-1", "ws-1");
+    assert_eq!(
+        restore_unresolved_snapshots_from_json(&mut tab_b, &persisted_json, 10_300),
+        2
+    );
+    assert!(matches!(
+        begin_workspace_idempotent_op(
+            &mut tab_b,
+            &op1_id,
+            workspace_operation_kind("mcp_credentials"),
+            op1_payload,
+            10_350,
+        ),
+        Err(IdempotencyError::LockedUnknown { .. })
+    ));
+
+    // When Tab A settles op1 as Succeeded, merged storage drops op1 while keeping op2
+    settle_workspace_idempotent_op(
+        &mut tab_a,
+        &h1,
+        &WorkspaceIdempotencySettlement::Succeeded,
+        10_500,
+    );
+    let after_settle_json =
+        merge_and_encode_unresolved_snapshots(Some(&persisted_json), &tab_a, Some(&h1.scoped_op))
+            .expect("op2 still unresolved");
+    assert!(!after_settle_json.contains(&h1.key));
+    assert!(after_settle_json.contains(&h2.key));
+}
+
+#[test]
+fn r11_idem_allows_legitimate_new_operations_different_payload_and_post_settled_repeats() {
+    use client_app_web::browser_executor::{
+        WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
+        build_create_task_logical_id, build_workspace_action_logical_id,
+        settle_workspace_idempotent_http_error, settle_workspace_idempotent_op,
+        workspace_operation_kind,
+    };
+
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+
+    // 1. Op A enters UnknownNeedsReconciliation
+    let (id_a, payload_a) =
+        build_workspace_action_logical_id("skill_enable", "inst-1", None, Some(r#"{"v":1}"#));
+    let h_a = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &id_a,
+        workspace_operation_kind("skill_enable"),
+        payload_a.as_bytes(),
+        1_000,
+    )
+    .expect("op A begin");
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h_a,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "timeout".to_owned(),
+        },
+        1_100,
+    );
+
+    // 2. Different payload (Op B) is NOT blocked even while Op A is Unknown
+    let (id_b, payload_b) =
+        build_workspace_action_logical_id("skill_enable", "inst-1", None, Some(r#"{"v":2}"#));
+    assert_ne!(id_a, id_b);
+    let h_b = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &id_b,
+        workspace_operation_kind("skill_enable"),
+        payload_b.as_bytes(),
+        1_200,
+    )
+    .expect("different payload must not be blocked");
+
+    // 3. Retryable HTTP 503 on Op B -> retry reuses the EXACT SAME idempotency_key
+    settle_workspace_idempotent_http_error(&mut ctrl, &h_b, 503, "service unavailable", 1_300);
+    let h_b_retry = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &id_b,
+        workspace_operation_kind("skill_enable"),
+        payload_b.as_bytes(),
+        1_400,
+    )
+    .expect("retry after 503 must succeed");
+    assert_eq!(h_b_retry.key, h_b.key);
+
+    // 4. After confirmed Succeeded, a legitimate repeat of the same task creation gets a fresh generation
+    let body = br#"{"schemaVersion":"1.0","goal":"daily report"}"#;
+    let body_sha = client_transport::sha256_hex(body);
+    let task_id = build_create_task_logical_id(&body_sha);
+    let h_t1 = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &task_id,
+        client_core::OperationKind::TaskCreate,
+        body,
+        2_000,
+    )
+    .expect("task 1 begin");
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h_t1,
+        &WorkspaceIdempotencySettlement::Succeeded,
+        2_100,
+    );
+
+    let h_t2 = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &task_id,
+        client_core::OperationKind::TaskCreate,
+        body,
+        2_200,
+    )
+    .expect("new operation after settled Succeeded must be allowed");
+    assert_ne!(h_t1.scoped_op, h_t2.scoped_op);
+    assert_ne!(h_t1.key, h_t2.key);
+}
