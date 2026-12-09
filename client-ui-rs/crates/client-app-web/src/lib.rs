@@ -3378,10 +3378,10 @@ mod wasm_entry {
                 clear_input(&doc, "v8-skill-github-url");
                 clear_input(&doc, "v8-skill-github-ref");
                 if !url.is_empty() {
+                    let locator = if git_ref.is_empty() { url } else { format!("{url}@{git_ref}") };
                     let body = serde_json::json!({
-                        "source_type": "github",
-                        "repository_url": url,
-                        "ref": if git_ref.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(git_ref) }
+                        "sourceKind": "github",
+                        "locator": locator
                     }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "github".to_owned(),
@@ -3403,11 +3403,13 @@ mod wasm_entry {
                 clear_input(&doc, "v8-skill-clawhub-slug");
                 clear_input(&doc, "v8-skill-clawhub-ver");
                 if !slug.is_empty() {
-                    let body = serde_json::json!({
-                        "source_type": "clawhub",
-                        "slug": slug,
-                        "version": if ver.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(ver) }
-                    }).to_string();
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("sourceKind".to_owned(), serde_json::Value::String("clawhub".to_owned()));
+                    obj.insert("slug".to_owned(), serde_json::Value::String(slug));
+                    if !ver.is_empty() {
+                        obj.insert("version".to_owned(), serde_json::Value::String(ver));
+                    }
+                    let body = serde_json::Value::Object(obj).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "clawhub".to_owned(),
                         "/v1/extensions/skills/ingest-source".to_owned(),
@@ -3429,20 +3431,13 @@ mod wasm_entry {
                 && let Some(file) = files.get(0)
             {
                 let fname = file.name();
-                let size = file.size() as u64;
-                let body = serde_json::json!({
-                    "filename": fname,
-                    "size_bytes": size,
-                    "source_type": "zip"
-                }).to_string();
-                wasm_net::spawn_workspace_json_post(
-                    "zip".to_owned(),
-                    "/v1/extensions/skills/ingest".to_owned(),
-                    body,
-                    "skill_job",
-                    with_controller,
-                    patch_dom,
-                );
+                let ab_promise = file.array_buffer();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(ab) = wasm_bindgen_futures::JsFuture::from(ab_promise).await {
+                        let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                        wasm_net::spawn_skill_zip_upload(fname, bytes, with_controller, patch_dom);
+                    }
+                });
             }
             return;
         }
@@ -3451,7 +3446,7 @@ mod wasm_entry {
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                 let url = read_input(&doc, "v8-mcp-discover-url");
                 if !url.is_empty() {
-                    let body = serde_json::json!({ "endpoint": url }).to_string();
+                    let body = serde_json::json!({ "endpointUrl": url }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "mcp_discover".to_owned(),
                         "/v1/mcp/providers/discover".to_owned(),
@@ -3473,10 +3468,17 @@ mod wasm_entry {
                 clear_input(&doc, "v8-mcp-reg-name");
                 clear_input(&doc, "v8-mcp-reg-url");
                 if !name.is_empty() && !url.is_empty() {
+                    let provider_id: String = name
+                        .chars()
+                        .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '_' })
+                        .collect();
+                    let provider_id = if provider_id.len() < 3 { format!("mcp_{provider_id}") } else { provider_id };
+                    let _ = transport;
                     let body = serde_json::json!({
-                        "name": name,
-                        "endpoint": url,
-                        "transport": if transport.is_empty() { "streamable_http" } else { &transport }
+                        "providerId": provider_id,
+                        "displayName": name,
+                        "sourceKind": "manual",
+                        "endpointUrl": url
                     }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "mcp_register".to_owned(),
@@ -3501,7 +3503,7 @@ mod wasm_entry {
                 // Immediately clear secret input from DOM
                 clear_input(&doc, "v8-mcp-cred-secret");
                 if !key.is_empty() && !secret.is_empty() {
-                    let body = serde_json::json!({ "key": key, "value": secret }).to_string();
+                    let body = serde_json::json!({ "headerName": key, "secret": secret }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "mcp_credentials".to_owned(),
                         client_transport::routes::route_mcp_provider_action(&pid, "credentials"),
@@ -3538,7 +3540,20 @@ mod wasm_entry {
                 let msg = read_input(&doc, "v8-console-steer-input");
                 clear_input(&doc, "v8-console-steer-input");
                 if !msg.is_empty() {
-                    let body = serde_json::json!({ "instruction": msg, "goal": msg }).to_string();
+                    let expected_rev = CONTROLLER.with(|c| {
+                        c.borrow()
+                            .state
+                            .workspace
+                            .selected_task_detail
+                            .as_ref()
+                            .map(|t| t.goal_revision.max(1))
+                            .unwrap_or(1)
+                    });
+                    let body = serde_json::json!({
+                        "schemaVersion": "1.0",
+                        "goal": msg,
+                        "expectedGoalRevision": expected_rev
+                    }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "task_steer".to_owned(),
                         client_transport::routes::route_task_steer(&tid),
@@ -3603,7 +3618,7 @@ mod wasm_entry {
                 clear_input(&doc, "v8-campaign-name");
                 clear_input(&doc, "v8-campaign-goal");
                 if !name.is_empty() && !goal.is_empty() {
-                    let body = serde_json::json!({ "name": name, "goal": goal }).to_string();
+                    let body = serde_json::json!({ "title": name, "goalText": goal }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "campaign_create".to_owned(),
                         client_transport::routes::ROUTE_CAMPAIGNS.to_owned(),
@@ -3623,9 +3638,10 @@ mod wasm_entry {
                 let target_val = read_input(&doc, "v8-notify-target");
                 clear_input(&doc, "v8-notify-target");
                 if !target_val.is_empty() {
+                    let ch = if channel.is_empty() { "webhook" } else { &channel };
                     let body = serde_json::json!({
-                        "channel_type": if channel.is_empty() { "webhook" } else { &channel },
-                        "target": target_val
+                        "channel": ch,
+                        "destination": { "target": target_val }
                     }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "notify_binding".to_owned(),
@@ -3645,7 +3661,7 @@ mod wasm_entry {
                 let name = read_input(&doc, "v8-device-name");
                 clear_input(&doc, "v8-device-name");
                 if !name.is_empty() {
-                    let body = serde_json::json!({ "name": name }).to_string();
+                    let body = serde_json::json!({ "displayName": name }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "device_pair".to_owned(),
                         "/v1/devices/pair/start".to_owned(),
@@ -3664,7 +3680,11 @@ mod wasm_entry {
                 let url = read_input(&doc, "v8-extraction-url");
                 clear_input(&doc, "v8-extraction-url");
                 if !url.is_empty() {
-                    let body = serde_json::json!({ "url": url }).to_string();
+                    let body = serde_json::json!({
+                        "baseUrl": url,
+                        "statusCode": 200,
+                        "html": "<html><body></body></html>"
+                    }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "extraction_create".to_owned(),
                         client_transport::routes::ROUTE_WEB_EXTRACTION_ARTIFACTS.to_owned(),
@@ -3686,10 +3706,17 @@ mod wasm_entry {
                 clear_input(&doc, "v8-artifact-title");
                 clear_input(&doc, "v8-artifact-prompt");
                 if !title.is_empty() && !prompt.is_empty() {
+                    let fmt = match kind.as_str() {
+                        "html" | "pdf" | "docx" | "xlsx" | "pptx" | "svg" | "png" => kind.as_str(),
+                        _ => "html",
+                    };
                     let body = serde_json::json!({
-                        "title": title,
-                        "kind": if kind.is_empty() { "markdown" } else { &kind },
-                        "prompt": prompt
+                        "format": fmt,
+                        "fileName": format!("{title}.{fmt}"),
+                        "plan": {
+                            "title": title,
+                            "sections": [{ "heading": title, "body": prompt }]
+                        }
                     }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "artifact_generate".to_owned(),
@@ -3712,7 +3739,7 @@ mod wasm_entry {
                 let prompt = read_input(&doc, "v8-artifact-revise-prompt");
                 clear_input(&doc, "v8-artifact-revise-prompt");
                 if !prompt.is_empty() {
-                    let body = serde_json::json!({ "instructions": prompt, "prompt": prompt }).to_string();
+                    let body = serde_json::json!({ "instruction": prompt }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "artifact_revise".to_owned(),
                         format!("{}/{aid}/revise", client_transport::routes::ROUTE_ARTIFACTS_GENERATED),
@@ -3735,9 +3762,11 @@ mod wasm_entry {
                 clear_input(&doc, "v8-connector-url");
                 if !name.is_empty() && !url.is_empty() {
                     let body = serde_json::json!({
-                        "name": name,
-                        "base_url": url,
-                        "auth_mode": if auth.is_empty() { "api_key" } else { &auth }
+                        "manifest": {
+                            "providerId": name,
+                            "baseUrl": url,
+                            "authMode": if auth.is_empty() { "api_key" } else { &auth }
+                        }
                     }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "connector_stage".to_owned(),
@@ -3758,7 +3787,7 @@ mod wasm_entry {
                 let secret = read_input(&doc, "v8-connector-cred-secret");
                 clear_input(&doc, "v8-connector-cred-secret");
                 if client_transport::routes::validate_segment(&pid).is_ok() && !secret.is_empty() {
-                    let body = serde_json::json!({ "apiKey": secret, "secret": secret }).to_string();
+                    let body = serde_json::json!({ "credentialType": "api_key", "apiKey": secret }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "connector_credentials".to_owned(),
                         format!("{}/{pid}/credentials", client_transport::routes::ROUTE_CONNECTORS),
@@ -3777,7 +3806,15 @@ mod wasm_entry {
                 let query = read_input(&doc, "v8-intelligence-query");
                 clear_input(&doc, "v8-intelligence-query");
                 if !query.is_empty() {
-                    let body = serde_json::json!({ "query": query, "topic": query }).to_string();
+                    let body = serde_json::json!({
+                        "records": [{
+                            "sourceKind": "user_provided",
+                            "title": query,
+                            "priceMinor": 1000,
+                            "currency": "JPY"
+                        }],
+                        "targetCurrency": "JPY"
+                    }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "intelligence_analyze".to_owned(),
                         "/v1/intelligence/analyze".to_owned(),
@@ -3796,7 +3833,15 @@ mod wasm_entry {
                 let topic = read_input(&doc, "v8-intelligence-radar-topic");
                 clear_input(&doc, "v8-intelligence-radar-topic");
                 if !topic.is_empty() {
-                    let body = serde_json::json!({ "topic": topic }).to_string();
+                    let body = serde_json::json!({
+                        "planId": "radar-ui-plan",
+                        "slots": [{
+                            "providerId": "search_router",
+                            "strategy": "search_expansion",
+                            "query": topic,
+                            "isExploration": true
+                        }]
+                    }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "intelligence_radar".to_owned(),
                         "/v1/intelligence/radar/plan".to_owned(),
@@ -3881,20 +3926,19 @@ mod wasm_entry {
                     let m = file.type_();
                     if m.is_empty() { "application/octet-stream".to_owned() } else { m }
                 };
-                let size = file.size() as u64;
-                let body = serde_json::json!({
-                    "filename": fname,
-                    "mime_type": mime,
-                    "size_bytes": size,
-                }).to_string();
-                wasm_net::spawn_workspace_json_post(
-                    "multimodal_upload_init".to_owned(),
-                    client_transport::routes::ROUTE_MULTIMODAL_UPLOADS.to_owned(),
-                    body,
-                    "multimodal",
-                    with_controller,
-                    patch_dom,
-                );
+                let ab_promise = file.array_buffer();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(ab) = wasm_bindgen_futures::JsFuture::from(ab_promise).await {
+                        let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                        wasm_net::spawn_multimodal_workspace_upload(
+                            fname,
+                            mime,
+                            bytes,
+                            with_controller,
+                            patch_dom,
+                        );
+                    }
+                });
             }
             return;
         }

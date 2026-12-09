@@ -3047,8 +3047,8 @@ impl IosSession {
     /// by the host. Rejects stale ACKs whose `generation` is older than the current
     /// `security_effects_generation` so a delayed ACK cannot erase a newer purge request.
     pub fn ack_security_effects(&mut self, ack: &IosSecurityEffectsAck) -> IosSecurityEffectsBatch {
-        if let Some(ack_gen) = ack.generation
-            && ack_gen < self.security_effects_generation
+        if self.security_effects_generation > 0
+            && ack.generation != Some(self.security_effects_generation)
         {
             return self.pending_security_effects();
         }

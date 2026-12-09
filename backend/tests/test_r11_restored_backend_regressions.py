@@ -6,14 +6,10 @@ import asyncio
 import datetime as dt
 import json
 import secrets
-import socket
-import threading
-import time
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-import uvicorn
 from aiagent_api.app import create_app
 from aiagent_api.system_status import build_system_status
 from aiagent_core import admin, commands, control, migrate, ops
@@ -21,28 +17,11 @@ from aiagent_core.commands import CommandError, Scope, _parse_deadline
 from aiagent_core.db import Database
 from aiagent_core.resources import ResourceGovernor
 from aiagent_domain import uuid7
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 
 def _run(coro: Any) -> Any:
     return asyncio.run(coro)
-
-
-def _start_uvicorn_thread(app: FastAPI) -> tuple[int, uvicorn.Server, threading.Thread, socket.socket]:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    sock.listen(128)
-    port = int(sock.getsockname()[1])
-    cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(cfg)
-    th = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True)
-    th.start()
-    deadline = time.time() + 10.0
-    while not server.started and time.time() < deadline:
-        time.sleep(0.05)
-    assert server.started, "uvicorn test server failed to start"
-    return port, server, th, sock
 
 
 def test_ux_backend_deadline_validation_and_system_status_secret_free() -> None:

@@ -4,14 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-import socket
-import threading
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
-import uvicorn
 from aiagent_api.app import create_app
 from aiagent_core import admin, control
 from aiagent_core.db import Database
@@ -64,22 +60,6 @@ def _valid_surface() -> dict[str, Any]:
             {"id": "txt-1", "kind": "Text", "props": {"text": "Studio card body"}},
         ],
     }
-
-
-def _start_uvicorn_thread(app: Any) -> tuple[int, uvicorn.Server, threading.Thread, socket.socket]:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    sock.listen(128)
-    port = int(sock.getsockname()[1])
-    cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(cfg)
-    th = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True)
-    th.start()
-    deadline = time.time() + 10.0
-    while not server.started and time.time() < deadline:
-        time.sleep(0.05)
-    assert server.started, "uvicorn server failed to start"
-    return port, server, th, sock
 
 
 def test_pg_chat_runtime_multi_turn_thread_isolation_spoof_idempotency_and_multimodal(
@@ -383,4 +363,3 @@ def test_pg_chat_runtime_multi_turn_thread_isolation_spoof_idempotency_and_multi
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-

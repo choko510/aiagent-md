@@ -7,6 +7,8 @@ on:
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
+      - "backend/tests/test_r11_product_parity_pg_e2e.py"
+      - "backend/tests/r11_required_flows.json"
       - "backend/tests/test_rust_web_scale_and_soak_pg.py"
       - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
       - ".github/workflows/rust-mobile-client-ci.yml"
@@ -18,6 +20,8 @@ on:
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
+      - "backend/tests/test_r11_product_parity_pg_e2e.py"
+      - "backend/tests/r11_required_flows.json"
       - "backend/tests/test_rust_web_scale_and_soak_pg.py"
       - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
       - ".github/workflows/rust-mobile-client-ci.yml"
@@ -123,6 +127,7 @@ jobs:
           uv run pytest tests/test_ui_wave4_mobile_and_policy_e2e.py -k "test_cui_t18_structured_dependency_audit_regressions" -v
           uv run playwright install chromium --with-deps
           uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
+          uv run pytest tests/test_r11_product_parity_pg_e2e.py -v -rs
           uv run python - << 'PYEOF'
           import json
           import pathlib

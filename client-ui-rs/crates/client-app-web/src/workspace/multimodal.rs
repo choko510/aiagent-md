@@ -10,7 +10,7 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
         .as_deref()
         .map(|s| {
             format!(
-                "<pre class=\"v8-hub-meta\" data-testid=\"multimodal-status-summary\">{}</pre>",
+                "<p class=\"v8-hub-meta\" data-testid=\"multimodal-status-summary\">{}</p>",
                 escape_html(s)
             )
         })

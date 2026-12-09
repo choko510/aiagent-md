@@ -1813,8 +1813,16 @@ fn r10_0_02_security_purge_and_revoke_effects_never_drop_past_64_and_require_ack
     assert_eq!(poll2.pending_security_effects.purge_kv_prefixes.len(), 100);
     assert_eq!(poll2.pending_security_effects.revoke_object_urls.len(), 100);
 
-    // Partial ACK clears only acknowledged entries
+    // Missing generation fails closed (never clears purge_secret_store)
+    let ignored = session.ack_security_effects(&IosSecurityEffectsAck {
+        purged_secret_store: true,
+        ..Default::default()
+    });
+    assert!(ignored.purge_secret_store);
+
+    // Partial ACK with matching generation clears only acknowledged entries
     let remaining = session.ack_security_effects(&IosSecurityEffectsAck {
+        generation: Some(poll2.pending_security_effects.generation),
         purged_secret_store: true,
         purged_all_kv: false,
         purged_kv_prefixes: (0..40).map(|i| format!("tenant-a:prefix-{i:03}")).collect(),
@@ -1837,6 +1845,7 @@ fn r10_0_02_security_purge_and_revoke_effects_never_drop_past_64_and_require_ack
 
     // Full ACK clears escalated purge_all_kv
     let cleared = session.ack_security_effects(&IosSecurityEffectsAck {
+        generation: Some(escalated.generation),
         purged_secret_store: false,
         purged_all_kv: true,
         purged_kv_prefixes: Vec::new(),

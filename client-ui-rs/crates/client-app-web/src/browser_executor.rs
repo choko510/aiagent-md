@@ -4732,8 +4732,15 @@ pub mod wasm_net {
             ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
                 && (200..300).contains(&status)
             {
-                let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-                let bounded: String = pretty.chars().take(2048).collect();
+                let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let max_bytes = val.get("maxUploadBytes").or_else(|| val.get("max_upload_bytes")).and_then(|v| v.as_u64()).unwrap_or(0);
+                let media_cnt = val.get("supportedMediaTypes").or_else(|| val.get("supported_media_types")).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                let bounded = format!(
+                    "Multimodal Ingestion: {} (media types: {}, max bytes: {})",
+                    if enabled { "enabled" } else { "disabled" },
+                    media_cnt,
+                    max_bytes
+                );
                 with_ctrl(&mut |c| {
                     if c.state.session.scope.session_epoch == epoch {
                         c.state.workspace.multimodal_status_summary = Some(bounded.clone());
@@ -4850,7 +4857,7 @@ pub mod wasm_net {
                     "mkt_stage_item" => (
                         HttpMethod::Post,
                         "/v1/marketplace/skills/stage".to_owned(),
-                        Some(serde_json::json!({ "item_id": target_id }).to_string()),
+                        Some(serde_json::json!({ "sourceKind": "clawhub", "slug": target_id }).to_string()),
                         "skill_job",
                     ),
                     "skill_poll_job" => {
@@ -4883,7 +4890,10 @@ pub mod wasm_net {
                     }
                     "skill_preview_file" => {
                         let fpath = extra.as_deref().unwrap_or("");
-                        if check_seg(&target_id).is_err() || fpath.is_empty() || fpath.contains("..") {
+                        let segs_ok = !fpath.is_empty()
+                            && !fpath.starts_with('/')
+                            && fpath.split('/').all(|seg| check_seg(seg).is_ok());
+                        if check_seg(&target_id).is_err() || !segs_ok {
                             return;
                         }
                         (
@@ -4896,7 +4906,7 @@ pub mod wasm_net {
                     "skill_approve" => (
                         HttpMethod::Post,
                         "/v1/extensions/skills/approvals".to_owned(),
-                        Some(serde_json::json!({ "release_id": target_id, "approved": true }).to_string()),
+                        Some(serde_json::json!({ "action": "install", "releaseId": target_id }).to_string()),
                         "skill_approved",
                     ),
                     "skill_install_release" => {
@@ -4907,7 +4917,7 @@ pub mod wasm_net {
                         (
                             HttpMethod::Post,
                             format!("/v1/extensions/skills/releases/{target_id}/install"),
-                            Some(serde_json::json!({ "approval_id": aid }).to_string()),
+                            Some(serde_json::json!({ "approvalId": aid }).to_string()),
                             "refresh_mkt",
                         )
                     }
@@ -4938,10 +4948,13 @@ pub mod wasm_net {
                         if check_seg(&target_id).is_err() {
                             return;
                         }
+                        let body = payload_json.clone().unwrap_or_else(|| {
+                            serde_json::json!({ "targetReleaseId": extra.as_deref().unwrap_or("") }).to_string()
+                        });
                         (
                             HttpMethod::Post,
                             format!("/v1/extensions/skills/installations/{target_id}/rollback"),
-                            Some(serde_json::json!({ "version": extra.as_deref().unwrap_or("") }).to_string()),
+                            Some(body),
                             "refresh_mkt",
                         )
                     }
@@ -4983,13 +4996,24 @@ pub mod wasm_net {
                         Some("{}".to_owned()),
                         "refresh_console",
                     ),
-                    "memory_consent_revoke" => {
+                    "memory_consent_revoke" | "memory_delete" => {
                         if check_seg(&target_id).is_err() {
                             return;
                         }
                         (
                             HttpMethod::Delete,
                             format!("{}/{target_id}", client_transport::routes::ROUTE_MEMORY_CONSENTS),
+                            None,
+                            "refresh_console",
+                        )
+                    }
+                    "memory_revisions" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Get,
+                            format!("{}/{target_id}/revisions", client_transport::routes::ROUTE_MEMORY_CONSENTS),
                             None,
                             "refresh_console",
                         )
@@ -5134,7 +5158,7 @@ pub mod wasm_net {
                         (
                             HttpMethod::Post,
                             format!("/v1/intelligence/mappings/{target_id}/override"),
-                            Some(serde_json::json!({ "override": true }).to_string()),
+                            Some(serde_json::json!({ "expectedRevision": 1, "action": "override", "reason": "operator_override" }).to_string()),
                             "refresh_console",
                         )
                     }
@@ -5171,7 +5195,7 @@ pub mod wasm_net {
                     "dev_start_cycle" => (
                         HttpMethod::Post,
                         client_transport::routes::ROUTE_DEVELOPMENT_CYCLES.to_owned(),
-                        Some(serde_json::json!({ "project_id": target_id }).to_string()),
+                        Some(serde_json::json!({ "projectId": target_id, "goal": "Run development cycle" }).to_string()),
                         "refresh_console",
                     ),
                     "dev_stop_cycle" => {
@@ -5232,8 +5256,10 @@ pub mod wasm_net {
                     _ => return,
                 };
 
+            static NEXT_WS_IDEM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let idem_key = if method != HttpMethod::Get {
-                Some(format!("r11-ws-{action}-{epoch}-{req_gen}"))
+                let seq = NEXT_WS_IDEM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(format!("r11-ws-{action}-{epoch}-{req_gen}-{seq}"))
             } else {
                 None
             };
@@ -5410,7 +5436,9 @@ pub mod wasm_net {
                         .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
                         .unwrap_or("request rejected");
                     with_ctrl(&mut |c| {
-                        if c.state.session.scope.session_epoch == epoch {
+                        if c.state.session.scope.session_epoch == epoch
+                            && c.state.workspace.active_request_generation == req_gen
+                        {
                             c.state.workspace.error_banner =
                                 Some(format!("{action} failed (HTTP {status}): {detail}"));
                         }
@@ -5419,7 +5447,9 @@ pub mod wasm_net {
                 }
                 Err(err) => {
                     with_ctrl(&mut |c| {
-                        if c.state.session.scope.session_epoch == epoch {
+                        if c.state.session.scope.session_epoch == epoch
+                            && c.state.workspace.active_request_generation == req_gen
+                        {
                             c.state.workspace.error_banner = Some(format!("{action} error: {err}"));
                         }
                     });
@@ -5451,7 +5481,9 @@ pub mod wasm_net {
                 req_gen = c.state.workspace.active_request_generation;
                 c.state.workspace.error_banner = None;
             });
-            let idem_key = format!("r11-form-{label}-{epoch}-{req_gen}");
+            static NEXT_FORM_IDEM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = NEXT_FORM_IDEM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let idem_key = format!("r11-form-{label}-{epoch}-{req_gen}-{seq}");
             let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Post,
@@ -5509,7 +5541,9 @@ pub mod wasm_net {
                         .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
                         .unwrap_or("request rejected");
                     with_ctrl(&mut |c| {
-                        if c.state.session.scope.session_epoch == epoch {
+                        if c.state.session.scope.session_epoch == epoch
+                            && c.state.workspace.active_request_generation == req_gen
+                        {
                             c.state.workspace.error_banner =
                                 Some(format!("{label} failed (HTTP {status}): {detail}"));
                         }
@@ -5518,13 +5552,185 @@ pub mod wasm_net {
                 }
                 Err(err) => {
                     with_ctrl(&mut |c| {
-                        if c.state.session.scope.session_epoch == epoch {
+                        if c.state.session.scope.session_epoch == epoch
+                            && c.state.workspace.active_request_generation == req_gen
+                        {
                             c.state.workspace.error_banner = Some(format!("{label} error: {err}"));
                         }
                     });
                     patch_ui();
                 }
             }
+        });
+    }
+
+
+    /// Real 3-step Multimodal workspace upload (`POST /v1/multimodal/uploads` -> chunks -> complete)
+    /// that populates `workspace.multimodal_artifact` so parse jobs, context, Q&A, and task handoff are reachable.
+    pub fn spawn_multimodal_workspace_upload(
+        file_name: String,
+        media_type: String,
+        bytes: Vec<u8>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            static NEXT_MM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            let mut req_gen = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                req_gen = c.state.workspace.active_request_generation;
+                c.state.workspace.error_banner = None;
+            });
+            let seq = NEXT_MM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let idem_key = format!("r11-mm-upload-{epoch}-{req_gen}-{seq}");
+            let Ok(init_req) = build_attachment_upload_init_request(
+                &origin,
+                csrf.as_deref(),
+                &file_name,
+                &media_type,
+                &bytes,
+                &idem_key,
+            ) else {
+                return;
+            };
+            let Ok((status, Some(init_resp))) =
+                execute_api_json::<AttachmentUploadInitResponse>(&init_req).await
+            else {
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == epoch
+                        && c.state.workspace.active_request_generation == req_gen
+                    {
+                        c.state.workspace.error_banner = Some("multimodal upload init failed".to_owned());
+                    }
+                });
+                patch_ui();
+                return;
+            };
+            if !(200..300).contains(&status) {
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == epoch
+                        && c.state.workspace.active_request_generation == req_gen
+                    {
+                        c.state.workspace.error_banner = Some(format!("multimodal upload init rejected (HTTP {status})"));
+                    }
+                });
+                patch_ui();
+                return;
+            }
+            let chunks = split_attachment_chunks(&bytes, init_resp.max_chunk_bytes);
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let Ok(chunk_plan) = build_attachment_upload_chunk_plan(
+                    &origin,
+                    csrf.as_deref(),
+                    &init_resp.upload_id,
+                    idx as u32,
+                    chunk,
+                ) else {
+                    return;
+                };
+                let Ok(resp) = execute_fetch_raw(&chunk_plan, None, Some(chunk)).await else {
+                    return;
+                };
+                if !(200..300).contains(&resp.status()) {
+                    return;
+                }
+            }
+            let Ok(complete_req) =
+                build_attachment_upload_complete_request(&origin, csrf.as_deref(), &init_resp.upload_id)
+            else {
+                return;
+            };
+            if let Ok((c_status, Some(val))) = execute_api_json::<serde_json::Value>(&complete_req).await
+                && (200..300).contains(&c_status)
+            {
+                let artifact_id = val
+                    .get("artifactId")
+                    .or_else(|| val.get("artifact_id"))
+                    .or_else(|| val.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&init_resp.upload_id)
+                    .to_owned();
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == epoch
+                        && c.state.workspace.active_request_generation == req_gen
+                    {
+                        c.state.workspace.multimodal_artifact = Some(client_core::MultimodalArtifactSummary {
+                            artifact_id: artifact_id.clone(),
+                            filename: file_name.clone(),
+                            mime_type: media_type.clone(),
+                            size_bytes: bytes.len() as u64,
+                            parse_status: "uploaded".to_owned(),
+                            anchored_count: 0,
+                                unverified_count: 0,
+                                preview_chunks: Vec::new(),
+                                last_answer: None,
+                        });
+                        c.state.workspace.feedback_banner = Some("Multimodal file uploaded and registered".to_owned());
+                    }
+                });
+            }
+            patch_ui();
+        });
+    }
+
+    /// Real binary `application/zip` upload for Skill ZIP ingestion (`POST /v1/extensions/skills/ingest`).
+    pub fn spawn_skill_zip_upload(
+        file_name: String,
+        bytes: Vec<u8>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            let mut req_gen = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                req_gen = c.state.workspace.active_request_generation;
+                c.state.workspace.error_banner = None;
+            });
+            let Ok(mut plan) = build_same_origin_fetch_plan(
+                &origin,
+                "/v1/extensions/skills/ingest",
+                HttpMethod::Post,
+                csrf.as_deref(),
+            ) else {
+                return;
+            };
+            plan.headers.insert("Content-Type".to_owned(), "application/zip".to_owned());
+            if let Ok(resp) = execute_fetch_raw(&plan, None, Some(&bytes)).await {
+                let status = resp.status();
+                let text = if let Ok(p) = resp.text() {
+                    JsFuture::from(p).await.ok().and_then(|v| v.as_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == epoch
+                        && c.state.workspace.active_request_generation == req_gen
+                    {
+                        if (200..300).contains(&status) {
+                            c.state.workspace.active_ingest_job =
+                                crate::workspace_hub::parse_skill_ingest_job_json(&text, &file_name);
+                            c.state.workspace.feedback_banner = Some(format!("Skill ZIP staged ({status})"));
+                        } else {
+                            c.state.workspace.error_banner = Some(format!("Skill ZIP upload failed (HTTP {status})"));
+                        }
+                    }
+                });
+            }
+            patch_ui();
         });
     }
 

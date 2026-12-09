@@ -463,10 +463,13 @@ fn render_artifacts_subtab(ws: &ProductWorkspaceState) -> String {
            <form id=\"v8-artifact-generate-form\" class=\"v8-inline-form\">\
              <input id=\"v8-artifact-title\" type=\"text\" placeholder=\"タイトル\" required />\
              <select id=\"v8-artifact-kind\" aria-label=\"Artifact Kind\">\
-               <option value=\"markdown\">Markdown</option>\
                <option value=\"html\">HTML Report</option>\
-               <option value=\"csv\">CSV</option>\
-               <option value=\"json\">JSON</option>\
+               <option value=\"pdf\">PDF</option>\
+               <option value=\"docx\">DOCX</option>\
+               <option value=\"xlsx\">XLSX</option>\
+               <option value=\"pptx\">PPTX</option>\
+               <option value=\"svg\">SVG</option>\
+               <option value=\"png\">PNG</option>\
              </select>\
              <input id=\"v8-artifact-prompt\" type=\"text\" placeholder=\"生成内容 / プロンプト\" required />\
              <button type=\"submit\" class=\"v8-btn\">アーティファクト生成</button>\
