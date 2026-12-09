@@ -70,6 +70,7 @@ jobs:
             tools/docker_soak_bench.py \
             tools/docker_compose_bench.py \
             tools/docker_prod_e2e.py \
+            tools/docker_installer_e2e.py \
             tools/mock_llm_provider.py \
             tests/test_docker_first_security.py \
             tests/test_docker_first_optimization.py \
@@ -125,7 +126,7 @@ jobs:
           sh deploy/scripts/install.sh --profile standard-4g --dry-run
 
   docker-first-prod-e2e-and-bench:
-    name: Real Production Compose E2E (20-step), 7-Image Build & Resource Benchmark
+    name: Real Production Compose E2E, User-Facing Installer E2E & Resource Benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -150,7 +151,16 @@ jobs:
             --port 18080 \
             --out /tmp/r1-04-prod-e2e-report.json
           cat /tmp/r1-04-prod-e2e-report.json
-      - name: Run Real Full-Stack Docker Compose Resource Benchmark (R1-07 — core-2g, standard-4g, expanded-8g)
+      - name: Run Real User-Facing Installer E2E (R2-05 — install.sh + aiagent-ops lifecycle)
+        run: |
+          backend/.venv/bin/python backend/tools/docker_installer_e2e.py \
+            --profile core-2g \
+            --image-prefix aiagent \
+            --tag ci \
+            --port 18081 \
+            --out /tmp/r2-05-installer-e2e-report.json
+          cat /tmp/r2-05-installer-e2e-report.json
+      - name: Run Real Full-Stack Docker Compose Mixed-Workload Benchmark (R1-07 / R2-06)
         run: |
           sudo sh deploy/scripts/gen-secrets.sh
           sudo sh -c "printf '%s' 'sk-ant-bench-local-only-00000000000000000000000000000000' > deploy/compose/secrets/anthropic_api_key && chown 0:10001 deploy/compose/secrets/anthropic_api_key && chmod 0440 deploy/compose/secrets/anthropic_api_key"
@@ -159,18 +169,21 @@ jobs:
           chmod 644 deploy/compose/isolation.json
           TAG=ci AIAGENT_IMAGE_PREFIX=aiagent backend/.venv/bin/python backend/tools/docker_compose_bench.py \
             --profiles core-2g,standard-4g,expanded-8g \
+            --workload-mode mixed \
             --duration-s 15 \
+            --sample-interval-s 1.5 \
             --idle-reclaim-wait-s 5 \
             --postgres-user postgres \
             --output-json /tmp/r1-07-compose-bench.json
           cat /tmp/r1-07-compose-bench.json
-      - name: Upload R1-04 E2E & R1-07 Benchmark Evidence
+      - name: Upload R1-04 E2E, R2-05 Installer E2E & R2-06 Benchmark Evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: docker-first-r1-evidence
           path: |
             /tmp/r1-04-prod-e2e-report.json
+            /tmp/r2-05-installer-e2e-report.json
             /tmp/r1-07-compose-bench.json
           if-no-files-found: warn
 

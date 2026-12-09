@@ -1,41 +1,79 @@
-"""Real Full-Stack Docker Compose Resource Benchmark Runner (R1-07).
+"""Real Full-Stack Docker Compose Resource Benchmark Runner (R1-07 / R2-06).
 
 Measures real resource consumption against a live Docker Compose stack across
-`core-2g`, `standard-4g`, and `expanded-8g` profiles (usable in CI on `ubuntu-latest`
+`core-2g`, `standard-4g`, and `expanded-8g` profiles (usable in CI on `ubuntu-24.04`
 and locally by operators):
 
+- Explicit benchmark classification enum/labels (`BenchmarkClass`) in JSON output
 - Startup latency to `/readyz`
-- Idle baseline, active workload, and post-idle reclaim snapshots
+- Idle baseline, continuous peak sampling (1-2s background thread during active
+  workload), active workload phases, and post-idle reclaim snapshots
+- Real mixed workload mode (`--workload-mode mixed`):
+  - Agent / API Task + Memory workload (owner bootstrap/auth, task create,
+    encrypted memory source artifact put via `api -> model-gateway` RPC,
+    memory create/retrieve/delete + tombstone log integrity)
+  - Sandbox workload (real `tool-gateway -> cell` signed `exec.run` + cleanup)
+  - Browser workload (real on-demand Chromium via `tool-gateway -> cell` with
+    cgroup v2, session close, and post-idle `chromiumInCell == 0` reclaim check)
+  - Concurrent workload (1 task, 2 concurrent tasks, and backpressure check
+    exceeding profile concurrency limit)
 - Per-container `docker stats` (CPU %, memory usage/limit, network Rx/Tx, block I/O, PIDs)
-- Per-container `/proc/1/smaps_rollup` / `/proc/1/status` RSS/PSS and cgroup v2 `memory.current`/`memory.peak`/`memory.max`
-- PostgreSQL container memory, active connections, and `pg_stat_database` query/transaction counters
-- Docker daemon (`dockerd`) host RSS if measurable, else explicitly `"unavailable_in_environment"` (never `0`)
-- Actual executed LLM calls & token counts from `agent.model_attempts` (or `/v1/tasks/{id}` when token is provided)
-- Actual Chromium process count (`tool-gateway` & `cell`) and Sandbox process count
-- Disk usage (`docker system df`) and exact image sizes (`docker image inspect`)
-- Container `OOMKilled` flags and `RestartCount` (`docker inspect`)
+- Per-container `/proc/1/smaps_rollup` / `/proc/1/status` RSS/PSS/Threads and
+  cgroup v2 `memory.current`/`memory.peak`/`memory.max`
+- PostgreSQL container memory, active connections, and `pg_stat_database` txns
+- Strict Honesty: any metric that cannot be measured emits `"NOT_VERIFIED"`
+  (or `UNAVAILABLE` for legacy parser compatibility) — NEVER padded with `0`.
 
-All parsers and aggregation functions are pure Python so unit tests can verify every
-parser, schema invariant, and zero-fabrication rule without requiring a Docker daemon.
+All parsers, sampler aggregation, and report builders are pure Python so unit
+tests verify every schema invariant and zero-fabrication rule without Docker.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import UTC, datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 UNAVAILABLE = "unavailable_in_environment"
+NOT_VERIFIED = "NOT_VERIFIED"
+
+
+class BenchmarkClass(StrEnum):
+    """Canonical benchmark workload classification labels (R2-06)."""
+
+    COMPONENT_MICROBENCHMARK = "COMPONENT_MICROBENCHMARK"
+    IDLE_STACK_BENCHMARK = "IDLE_STACK_BENCHMARK"
+    HTTP_READ_BENCHMARK = "HTTP_READ_BENCHMARK"
+    AGENT_WORKLOAD_BENCHMARK = "AGENT_WORKLOAD_BENCHMARK"
+    BROWSER_WORKLOAD_BENCHMARK = "BROWSER_WORKLOAD_BENCHMARK"
+    SANDBOX_WORKLOAD_BENCHMARK = "SANDBOX_WORKLOAD_BENCHMARK"
+    MEMORY_WORKLOAD_BENCHMARK = "MEMORY_WORKLOAD_BENCHMARK"
+    CONCURRENT_WORKLOAD_BENCHMARK = "CONCURRENT_WORKLOAD_BENCHMARK"
+    MIXED_WORKLOAD_SOAK = "MIXED_WORKLOAD_SOAK"
+
+
+BENCHMARK_CLASSIFICATIONS: tuple[str, ...] = tuple(c.value for c in BenchmarkClass)
+
+PROFILE_CONCURRENCY_LIMITS: dict[str, int] = {
+    "core-2g": 2,
+    "standard-4g": 4,
+    "expanded-8g": 8,
+}
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PROFILE_OVERLAY_MAP: dict[str, str] = {
@@ -64,7 +102,7 @@ _UNIT_MULTIPLIERS: dict[str, int] = {
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python parsers (unit-testable without Docker daemon)
+# Pure-Python parsers & peak aggregation (unit-testable without Docker daemon)
 # ---------------------------------------------------------------------------
 
 
@@ -187,6 +225,18 @@ def parse_proc_rss_pss(smaps_rollup_text: str | None, status_text: str | None) -
                     rss_bytes = int(parts[1]) * 1024
                     break
     return {"rssBytes": rss_bytes, "pssBytes": pss_bytes}
+
+
+def parse_proc_threads(status_text: str | None) -> int | None:
+    """Parse `Threads:` count from Linux `/proc/<pid>/status` without fabricating zeros."""
+    if not status_text:
+        return None
+    for line in status_text.splitlines():
+        if line.startswith("Threads:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1])
+    return None
 
 
 def parse_pg_stat_database_row(raw_line: str | None) -> dict[str, int | None]:
@@ -371,6 +421,286 @@ def parse_pgrep_count(stdout: str, returncode: int) -> int | str:
     return UNAVAILABLE
 
 
+def compute_latency_percentiles(latencies_ms: list[float]) -> dict[str, float | str]:
+    """Compute p50/p95 latencies in milliseconds, or NOT_VERIFIED if empty (never padded with 0)."""
+    if not latencies_ms:
+        return {"p50": NOT_VERIFIED, "p95": NOT_VERIFIED, "sampleCount": 0, "status": NOT_VERIFIED}
+    lats = sorted(latencies_ms)
+    p50 = round(lats[len(lats) // 2], 4)
+    p95 = round(lats[min(len(lats) - 1, int(len(lats) * 0.95))], 4)
+    return {"p50": p50, "p95": p95, "sampleCount": len(lats), "status": "VERIFIED"}
+
+
+def compute_task_success_rate(succeeded: int, attempted: int) -> float | str:
+    """Compute task success rate in [0.0, 1.0], or NOT_VERIFIED when zero tasks were attempted."""
+    if attempted <= 0:
+        return NOT_VERIFIED
+    return round(succeeded / attempted, 4)
+
+
+def _max_or_not_verified(values: list[int | float]) -> int | float | str:
+    if not values:
+        return NOT_VERIFIED
+    return max(values)
+
+
+def _is_real_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_real_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def aggregate_continuous_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate time-series resource samples into true peak metrics without fabricating zeros."""
+    if not samples:
+        return {
+            "status": NOT_VERIFIED,
+            "sampleCount": 0,
+            "peakTotalContainerMemUsedBytes": NOT_VERIFIED,
+            "peakTotalCgroupCurrentBytes": NOT_VERIFIED,
+            "peakTotalCgroupPeakBytes": NOT_VERIFIED,
+            "peakTotalRssBytes": NOT_VERIFIED,
+            "peakTotalPssBytes": NOT_VERIFIED,
+            "peakTotalCpuPercent": NOT_VERIFIED,
+            "peakTotalPids": NOT_VERIFIED,
+            "peakTotalThreads": NOT_VERIFIED,
+            "peakProcessCounts": {
+                "chromiumInToolGateway": NOT_VERIFIED,
+                "chromiumInCell": NOT_VERIFIED,
+                "sandboxSupervisorInCell": NOT_VERIFIED,
+            },
+            "peakPostgresActiveConnections": NOT_VERIFIED,
+            "postgresTxnsDelta": {
+                "xactCommit": NOT_VERIFIED,
+                "xactRollback": NOT_VERIFIED,
+            },
+            "ioDelta": {
+                "netRxBytes": NOT_VERIFIED,
+                "netTxBytes": NOT_VERIFIED,
+                "blockReadBytes": NOT_VERIFIED,
+                "blockWriteBytes": NOT_VERIFIED,
+            },
+            "perContainerPeaks": {},
+        }
+
+    total_mem_series: list[int] = []
+    total_cg_cur_series: list[int] = []
+    total_cg_peak_series: list[int] = []
+    total_rss_series: list[int] = []
+    total_pss_series: list[int] = []
+    total_cpu_series: list[float] = []
+    total_pids_series: list[int] = []
+    total_threads_series: list[int] = []
+
+    proc_peaks: dict[str, list[int]] = {
+        "chromiumInToolGateway": [],
+        "chromiumInCell": [],
+        "sandboxSupervisorInCell": [],
+    }
+    pg_conns: list[int] = []
+    pg_commits: list[int] = []
+    pg_rollbacks: list[int] = []
+
+    per_container_raw: dict[str, dict[str, list[int | float]]] = {}
+    io_first: dict[str, dict[str, int]] = {}
+    io_last: dict[str, dict[str, int]] = {}
+
+    for sample in samples:
+        containers = sample.get("containers") or []
+        s_mem: list[int] = []
+        s_cg_cur: list[int] = []
+        s_cg_peak: list[int] = []
+        s_rss: list[int] = []
+        s_pss: list[int] = []
+        s_cpu: list[float] = []
+        s_pids: list[int] = []
+        s_threads: list[int] = []
+
+        for c in containers:
+            if not isinstance(c, dict):
+                continue
+            cname = str(c.get("name") or c.get("containerId") or "unknown")
+            bucket = per_container_raw.setdefault(
+                cname,
+                {
+                    "memUsedBytes": [],
+                    "cgroupMemoryCurrentBytes": [],
+                    "cgroupMemoryPeakBytes": [],
+                    "rssBytes": [],
+                    "pssBytes": [],
+                    "cpuPercent": [],
+                    "pids": [],
+                    "threads": [],
+                },
+            )
+            mem_used = c.get("memUsedBytes")
+            if _is_real_int(mem_used):
+                s_mem.append(mem_used)
+                bucket["memUsedBytes"].append(mem_used)
+
+            cpu = c.get("cpuPercent")
+            if _is_real_num(cpu):
+                s_cpu.append(float(cpu))
+                bucket["cpuPercent"].append(float(cpu))
+
+            pids = c.get("pids")
+            if _is_real_int(pids):
+                s_pids.append(pids)
+                bucket["pids"].append(pids)
+
+            cg = c.get("cgroup") or {}
+            cg_cur = cg.get("memoryCurrentBytes")
+            if _is_real_int(cg_cur):
+                s_cg_cur.append(cg_cur)
+                bucket["cgroupMemoryCurrentBytes"].append(cg_cur)
+            cg_pk = cg.get("memoryPeakBytes")
+            if _is_real_int(cg_pk):
+                s_cg_peak.append(cg_pk)
+                bucket["cgroupMemoryPeakBytes"].append(cg_pk)
+
+            pr = c.get("proc") or {}
+            rss = pr.get("rssBytes")
+            if _is_real_int(rss):
+                s_rss.append(rss)
+                bucket["rssBytes"].append(rss)
+            pss = pr.get("pssBytes")
+            if _is_real_int(pss):
+                s_pss.append(pss)
+                bucket["pssBytes"].append(pss)
+            threads = pr.get("threads")
+            if _is_real_int(threads):
+                s_threads.append(threads)
+                bucket["threads"].append(threads)
+
+            for io_key in ("netRxBytes", "netTxBytes", "blockReadBytes", "blockWriteBytes"):
+                io_val = c.get(io_key)
+                if _is_real_int(io_val):
+                    io_first.setdefault(cname, {}).setdefault(io_key, io_val)
+                    io_last.setdefault(cname, {})[io_key] = io_val
+
+        if s_mem:
+            total_mem_series.append(sum(s_mem))
+        if s_cg_cur:
+            total_cg_cur_series.append(sum(s_cg_cur))
+        if s_cg_peak:
+            total_cg_peak_series.append(sum(s_cg_peak))
+        if s_rss:
+            total_rss_series.append(sum(s_rss))
+        if s_pss:
+            total_pss_series.append(sum(s_pss))
+        if s_cpu:
+            total_cpu_series.append(round(sum(s_cpu), 4))
+        if s_pids:
+            total_pids_series.append(sum(s_pids))
+        if s_threads:
+            total_threads_series.append(sum(s_threads))
+
+        pc = sample.get("processCounts") or {}
+        for k in ("chromiumInToolGateway", "chromiumInCell", "sandboxSupervisorInCell"):
+            v = pc.get(k)
+            if _is_real_int(v):
+                proc_peaks[k].append(v)
+
+        pg = sample.get("postgres") or {}
+        if _is_real_int(pg.get("activeConnections")):
+            pg_conns.append(pg["activeConnections"])
+        if _is_real_int(pg.get("xactCommit")):
+            pg_commits.append(pg["xactCommit"])
+        if _is_real_int(pg.get("xactRollback")):
+            pg_rollbacks.append(pg["xactRollback"])
+
+    io_delta: dict[str, int | str] = {}
+    for io_key in ("netRxBytes", "netTxBytes", "blockReadBytes", "blockWriteBytes"):
+        deltas: list[int] = []
+        for cname, first_map in io_first.items():
+            if io_key in first_map and io_key in io_last.get(cname, {}):
+                deltas.append(max(0, io_last[cname][io_key] - first_map[io_key]))
+        io_delta[io_key] = sum(deltas) if deltas else NOT_VERIFIED
+
+    per_container_peaks: dict[str, dict[str, int | float | str]] = {}
+    for cname, metrics in sorted(per_container_raw.items()):
+        per_container_peaks[cname] = {
+            k: (round(max(vals), 4) if k == "cpuPercent" and vals else _max_or_not_verified(vals))
+            for k, vals in metrics.items()
+        }
+
+    return {
+        "status": "VERIFIED",
+        "sampleCount": len(samples),
+        "peakTotalContainerMemUsedBytes": _max_or_not_verified(total_mem_series),
+        "peakTotalCgroupCurrentBytes": _max_or_not_verified(total_cg_cur_series),
+        "peakTotalCgroupPeakBytes": _max_or_not_verified(total_cg_peak_series),
+        "peakTotalRssBytes": _max_or_not_verified(total_rss_series),
+        "peakTotalPssBytes": _max_or_not_verified(total_pss_series),
+        "peakTotalCpuPercent": _max_or_not_verified(total_cpu_series),
+        "peakTotalPids": _max_or_not_verified(total_pids_series),
+        "peakTotalThreads": _max_or_not_verified(total_threads_series),
+        "peakProcessCounts": {k: _max_or_not_verified(v) for k, v in proc_peaks.items()},
+        "peakPostgresActiveConnections": _max_or_not_verified(pg_conns),
+        "postgresTxnsDelta": {
+            "xactCommit": (pg_commits[-1] - pg_commits[0]) if len(pg_commits) >= 2 else NOT_VERIFIED,
+            "xactRollback": (pg_rollbacks[-1] - pg_rollbacks[0]) if len(pg_rollbacks) >= 2 else NOT_VERIFIED,
+        },
+        "ioDelta": io_delta,
+        "perContainerPeaks": per_container_peaks,
+    }
+
+
+class ContinuousResourceSampler:
+    """Background thread that continuously polls live container/PG/process metrics during workload execution."""
+
+    def __init__(
+        self,
+        sample_fn: Callable[[], dict[str, Any]],
+        *,
+        interval_s: float = 1.5,
+    ) -> None:
+        self._sample_fn = sample_fn
+        self._interval_s = max(0.05, float(interval_s))
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._samples: list[dict[str, Any]] = []
+        self._errors: list[str] = []
+        self._thread: threading.Thread | None = None
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            t0 = time.monotonic()
+            try:
+                snap = self._sample_fn()
+                with self._lock:
+                    self._samples.append(snap)
+            except Exception as exc:
+                with self._lock:
+                    self._errors.append(f"{type(exc).__name__}: {exc}")
+            elapsed = time.monotonic() - t0
+            wait_s = max(0.01, self._interval_s - elapsed)
+            self._stop_event.wait(wait_s)
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, name="docker-bench-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> dict[str, Any]:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(5.0, self._interval_s * 3.0))
+        with self._lock:
+            samples_copy = list(self._samples)
+            errors_copy = list(self._errors)
+        agg = aggregate_continuous_samples(samples_copy)
+        agg["intervalSeconds"] = self._interval_s
+        agg["samplerErrorCount"] = len(errors_copy)
+        if errors_copy:
+            agg["samplerErrors"] = errors_copy[:5]
+        return agg
+
+
 def resolve_compose_files(profile: str, explicit_files: list[str] | None = None) -> list[Path]:
     """Resolve compose files for a given resource profile."""
     if explicit_files:
@@ -398,22 +728,45 @@ def aggregate_profile_report(
     disk_usage: list[dict[str, Any]],
     images: list[dict[str, Any]],
     containers: list[dict[str, Any]],
+    benchmark_classification: str = BenchmarkClass.IDLE_STACK_BENCHMARK,
+    executed_classifications: list[str] | None = None,
+    workload_mode: str = "idle",
+    continuous_peaks: dict[str, Any] | None = None,
+    workload_phases: dict[str, Any] | None = None,
+    task_success_rate: float | str = NOT_VERIFIED,
+    latency_ms: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical full-stack Docker Compose benchmark JSON payload for one profile."""
+    if benchmark_classification not in BENCHMARK_CLASSIFICATIONS:
+        raise ValueError(f"invalid benchmarkClassification: {benchmark_classification!r}")
     any_oom = any(bool(c.get("oomKilled")) for c in containers)
     total_restarts = sum(int(c.get("restartCount", 0) or 0) for c in containers)
+
+    post_chrom = (post_idle_reclaim.get("processCounts") or {}).get("chromiumInCell")
+    post_idle_reclaimed: bool | str = post_chrom == 0 if _is_real_int(post_chrom) else NOT_VERIFIED
+
     return {
-        "schemaVersion": "1.0",
+        "schemaVersion": "2.0",
         "benchmarkKind": "docker_compose_fullstack",
+        "benchmarkClassification": benchmark_classification,
+        "executedClassifications": executed_classifications or [benchmark_classification],
+        "workloadMode": workload_mode,
         "measuredAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "platform": sys.platform,
         "profile": profile,
         "project": project,
         "composeFiles": compose_files,
-        "startupReadyzSeconds": round(startup_readyz_seconds, 4) if startup_readyz_seconds is not None else UNAVAILABLE,
+        "startupReadyzSeconds": round(startup_readyz_seconds, 4) if startup_readyz_seconds is not None else NOT_VERIFIED,
         "dockerDaemonMemoryBytes": docker_daemon_rss_bytes,
         "idleBaseline": idle_baseline,
         "activeWorkload": active_workload,
+        "continuousPeakSampling": continuous_peaks if continuous_peaks is not None else aggregate_continuous_samples([]),
+        "workloadPhases": workload_phases if workload_phases is not None else {"status": NOT_VERIFIED},
+        "workloadMetrics": {
+            "taskSuccessRate": task_success_rate,
+            "latencyMs": latency_ms if latency_ms is not None else compute_latency_percentiles([]),
+            "postIdleChromiumReclaimed": post_idle_reclaimed,
+        },
         "postIdleReclaim": post_idle_reclaim,
         "postgresDelta": postgres_delta,
         "llmUsage": llm_usage,
@@ -445,19 +798,31 @@ def _compose_cmd(compose_files: list[Path], project: str, *args: str) -> list[st
     return cmd
 
 
-def _probe_http(url: str, *, headers: dict[str, str] | None = None, timeout: float = 5.0) -> tuple[int | None, float]:
+def _http_call(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+) -> tuple[int | None, float, bytes]:
     if not url.startswith(("http://", "https://")):
-        return None, 0.0
+        return None, 0.0, b""
     t0 = time.perf_counter()
-    req = urllib.request.Request(url, headers=headers or {}, method="GET")  # noqa: S310
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)  # noqa: S310
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-            _ = resp.read()
-            return int(resp.status), (time.perf_counter() - t0) * 1000.0
+            data = resp.read()
+            return int(resp.status), (time.perf_counter() - t0) * 1000.0, data
     except urllib.error.HTTPError as exc:
-        return int(exc.code), (time.perf_counter() - t0) * 1000.0
+        return int(exc.code), (time.perf_counter() - t0) * 1000.0, exc.read()
     except Exception:
-        return None, (time.perf_counter() - t0) * 1000.0
+        return None, (time.perf_counter() - t0) * 1000.0, b""
+
+
+def _probe_http(url: str, *, headers: dict[str, str] | None = None, timeout: float = 5.0) -> tuple[int | None, float]:
+    status, lat_ms, _ = _http_call(url, headers=headers, timeout=timeout)
+    return status, lat_ms
 
 
 def _wait_for_readyz(api_base_url: str, *, timeout_s: float = 180.0) -> float | None:
@@ -480,7 +845,7 @@ def _list_project_container_ids(compose_files: list[Path], project: str) -> list
 
 
 def _collect_container_proc_and_cgroup(container_id: str) -> dict[str, Any]:
-    """Read /proc/1/smaps_rollup, /proc/1/status, and /sys/fs/cgroup/memory.* inside a container."""
+    """Read /proc/1/smaps_rollup, /proc/1/status (RSS/PSS/Threads), and /sys/fs/cgroup/memory.* inside a container."""
     script = (
         "cat /sys/fs/cgroup/memory.current 2>/dev/null || echo ''; echo '---SEP---'; "
         "cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo ''; echo '---SEP---'; "
@@ -492,14 +857,15 @@ def _collect_container_proc_and_cgroup(container_id: str) -> dict[str, Any]:
     if res.returncode != 0:
         return {
             "cgroup": parse_cgroup_memory_metrics(None, None, None),
-            "proc": parse_proc_rss_pss(None, None),
+            "proc": {**parse_proc_rss_pss(None, None), "threads": None},
         }
     parts = res.stdout.split("---SEP---")
     while len(parts) < 5:
         parts.append("")
+    proc_info = parse_proc_rss_pss(parts[3], parts[4])
     return {
         "cgroup": parse_cgroup_memory_metrics(parts[0], parts[1], parts[2]),
-        "proc": parse_proc_rss_pss(parts[3], parts[4]),
+        "proc": {**proc_info, "threads": parse_proc_threads(parts[4])},
     }
 
 
@@ -683,13 +1049,532 @@ def _collect_containers_and_images(
     return containers, images
 
 
+# ---------------------------------------------------------------------------
+# Real Mixed Workload Phases (R2-06)
+# ---------------------------------------------------------------------------
+
+
+def _provision_bench_token(compose_files: list[Path], project: str) -> str | None:
+    """Provision an Owner/Tenant Bearer token via the `migrate` container when no token was supplied."""
+    prov = _run_cmd(
+        _compose_cmd(
+            compose_files,
+            project,
+            "run",
+            "--rm",
+            "--no-deps",
+            "--entrypoint",
+            "python",
+            "migrate",
+            "-m",
+            "aiagent_core.admin",
+            "tenant",
+        ),
+        timeout=60.0,
+    )
+    if prov.returncode != 0:
+        return None
+    token_line = next((ln for ln in prov.stdout.splitlines() if ln.startswith("token=")), "")
+    if not token_line:
+        return None
+    return token_line.split("=", 1)[1].split()[0].strip()
+
+
+def _run_agent_and_memory_workload(
+    compose_files: list[Path],
+    project: str,
+    api_base_url: str,
+    api_token: str | None,
+) -> tuple[dict[str, Any], list[float], int, int]:
+    """Execute real Agent/API Task + Memory lifecycle + tombstone log integrity verification."""
+    if not api_token:
+        return (
+            {
+                "classification": BenchmarkClass.AGENT_WORKLOAD_BENCHMARK,
+                "memoryClassification": BenchmarkClass.MEMORY_WORKLOAD_BENCHMARK,
+                "status": NOT_VERIFIED,
+                "reason": "no_api_token_available",
+            },
+            [],
+            0,
+            0,
+        )
+
+    base = api_base_url.rstrip("/")
+    auth_headers = {"Authorization": f"Bearer {api_token}"}
+    auth_json = {**auth_headers, "Content-Type": "application/json"}
+    latencies: list[float] = []
+    attempted = 0
+    succeeded = 0
+
+    # 1. Task creation
+    attempted += 1
+    t_code, t_lat, t_body = _http_call(
+        f"{base}/v1/tasks",
+        method="POST",
+        headers=auth_json,
+        body=json.dumps({"schemaVersion": "1.0", "goal": "R2-06 mixed workload agent task"}).encode("utf-8"),
+    )
+    latencies.append(t_lat)
+    if t_code not in (200, 201):
+        return (
+            {
+                "classification": BenchmarkClass.AGENT_WORKLOAD_BENCHMARK,
+                "memoryClassification": BenchmarkClass.MEMORY_WORKLOAD_BENCHMARK,
+                "status": "FAIL",
+                "error": f"POST /v1/tasks returned {t_code}",
+            },
+            latencies,
+            succeeded,
+            attempted,
+        )
+    succeeded += 1
+    task_id = str(json.loads(t_body.decode("utf-8"))["taskId"])
+
+    # 2. Encrypted memory source artifact put (`api -> model-gateway` RPC)
+    src_code, src_lat, src_body = _http_call(
+        f"{base}/v1/tasks/{task_id}/memory/source",
+        method="POST",
+        headers={**auth_headers, "Content-Type": "text/plain; charset=utf-8"},
+        body=b"R2-06 real mixed workload encrypted memory source artifact",
+    )
+    latencies.append(src_lat)
+    if src_code not in (200, 201):
+        return (
+            {
+                "classification": BenchmarkClass.AGENT_WORKLOAD_BENCHMARK,
+                "memoryClassification": BenchmarkClass.MEMORY_WORKLOAD_BENCHMARK,
+                "status": "FAIL",
+                "taskId": task_id,
+                "error": f"POST memory/source returned {src_code}",
+            },
+            latencies,
+            succeeded,
+            attempted,
+        )
+    artifact_id = str(json.loads(src_body.decode("utf-8"))["artifactId"])
+
+    # 3. Memory create
+    now = datetime.now(UTC)
+    mem_payload = {
+        "schemaVersion": "1.0",
+        "sourceArtifactRef": artifact_id,
+        "projectionArtifactRef": artifact_id,
+        "recipient": "anthropic",
+        "consentBasis": "user_explicit",
+        "observedAt": now.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "expiresAt": (now + timedelta(days=30)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    }
+    m_code, m_lat, m_body = _http_call(
+        f"{base}/v1/tasks/{task_id}/memory",
+        method="POST",
+        headers=auth_json,
+        body=json.dumps(mem_payload).encode("utf-8"),
+    )
+    latencies.append(m_lat)
+    if m_code not in (200, 201):
+        return (
+            {
+                "classification": BenchmarkClass.AGENT_WORKLOAD_BENCHMARK,
+                "memoryClassification": BenchmarkClass.MEMORY_WORKLOAD_BENCHMARK,
+                "status": "FAIL",
+                "taskId": task_id,
+                "artifactId": artifact_id,
+                "error": f"POST memory returned {m_code}",
+            },
+            latencies,
+            succeeded,
+            attempted,
+        )
+    memory_id = str(json.loads(m_body.decode("utf-8"))["memoryId"])
+
+    # 4. Memory retrieve
+    g_code, g_lat, g_body = _http_call(f"{base}/v1/tasks/{task_id}/memory", headers=auth_headers)
+    latencies.append(g_lat)
+    items = json.loads(g_body.decode("utf-8")).get("items") or [] if g_code == 200 else []
+    retrieved = any(str(it.get("id") or it.get("memoryId")) == memory_id for it in items)
+
+    # 5. Memory delete + tombstone log integrity check
+    d_code, d_lat, _ = _http_call(
+        f"{base}/v1/tasks/{task_id}/memory/{memory_id}",
+        method="DELETE",
+        headers=auth_headers,
+    )
+    latencies.append(d_lat)
+    deleted_ok = d_code in (200, 204)
+
+    tombstone_verified: bool | str = NOT_VERIFIED
+    tomb_check = _run_cmd(
+        _compose_cmd(
+            compose_files,
+            project,
+            "exec",
+            "-T",
+            "api",
+            "python",
+            "-c",
+            (
+                "import json\n"
+                "from pathlib import Path\n"
+                "d = Path('/var/lib/aiagent/memory-tombstones')\n"
+                "files = sorted(d.glob('*')) if d.is_dir() else []\n"
+                "lines = []\n"
+                "for f in files:\n"
+                "  if f.is_file():\n"
+                "    lines.extend([ln for ln in f.read_text(errors='ignore').splitlines() if ln.strip()])\n"
+                "print(json.dumps({'dirExists': d.is_dir(), 'fileCount': len(files), 'lineCount': len(lines)}))\n"
+            ),
+        ),
+        timeout=15.0,
+    )
+    tombstone_meta: dict[str, Any] = {}
+    if tomb_check.returncode == 0 and tomb_check.stdout.strip():
+        try:
+            tombstone_meta = json.loads(tomb_check.stdout.strip().splitlines()[-1])
+            tombstone_verified = bool(tombstone_meta.get("dirExists")) and int(tombstone_meta.get("fileCount", 0)) >= 1
+        except ValueError:
+            tombstone_verified = NOT_VERIFIED
+
+    ok = retrieved and deleted_ok
+    return (
+        {
+            "classification": BenchmarkClass.AGENT_WORKLOAD_BENCHMARK,
+            "memoryClassification": BenchmarkClass.MEMORY_WORKLOAD_BENCHMARK,
+            "status": "PASS" if ok else "FAIL",
+            "taskId": task_id,
+            "artifactId": artifact_id,
+            "memoryId": memory_id,
+            "memoryRetrieved": retrieved,
+            "memoryDeletedStatus": d_code,
+            "tombstoneLogVerified": tombstone_verified,
+            "tombstoneMeta": tombstone_meta,
+            "latencyMs": compute_latency_percentiles(latencies),
+        },
+        latencies,
+        succeeded,
+        attempted,
+    )
+
+
+def _run_sandbox_workload(compose_files: list[Path], project: str) -> tuple[dict[str, Any], float | None]:
+    """Execute real `tool-gateway -> cell` signed `exec.run` inside isolated sandbox workspace + cleanup."""
+    exec_script = (
+        "import asyncio, json, os, secrets, time\n"
+        "from pathlib import Path\n"
+        "from aiagent_core.rpc import RpcClient\n"
+        "from aiagent_domain import uuid7\n"
+        "from aiagent_sandbox.grant import Grant, sign\n"
+        "gk = bytes.fromhex(Path(os.environ['AIAGENT_SANDBOX_GRANT_KEY_FILE']).read_text().strip())\n"
+        "rk = bytes.fromhex(Path(os.environ['AIAGENT_SANDBOX_RPC_KEY_FILE']).read_text().strip())\n"
+        "ep = os.environ['AIAGENT_SANDBOX_ENDPOINT']\n"
+        "inner = (\n"
+        "  'import json, os, pathlib, socket\\n'\n"
+        "  'p = pathlib.Path(\"bench_probe.tmp\")\\n'\n"
+        "  'p.write_text(\"r2-06\", encoding=\"utf-8\")\\n'\n"
+        "  'val = p.read_text(encoding=\"utf-8\")\\n'\n"
+        "  'p.unlink()\\n'\n"
+        "  'net_blocked = False\\n'\n"
+        "  'try:\\n'\n"
+        "  '  socket.create_connection((\"1.1.1.1\", 443), timeout=2).close()\\n'\n"
+        "  'except OSError:\\n'\n"
+        "  '  net_blocked = True\\n'\n"
+        '  \'print(json.dumps({"uid": os.getuid(), "netBlocked": net_blocked, "cleaned": not p.exists(), "val": val}))\'\n'
+        ")\n"
+        "argv = ('python', '-c', inner)\n"
+        "g = Grant(\n"
+        "  grant_id=f'grt-{secrets.token_hex(8)}',\n"
+        "  tenant_id=uuid7(), task_id=uuid7(), run_id=uuid7(), intent_id=uuid7(),\n"
+        "  lease_epoch=1, argv=argv, cwd='.',\n"
+        "  wall_ms=15000, memory_bytes=256*1024*1024, expires=int(time.time())+60,\n"
+        "  attempt_id=f'att-{secrets.token_hex(6)}', attempt_binding_version=1,\n"
+        ")\n"
+        "signed = sign(gk, g)\n"
+        "async def run():\n"
+        "  cli = RpcClient(ep, 'tool_gateway', rk, timeout_s=30.0)\n"
+        "  return await cli.call('exec.run', {'grant': signed, 'argv': list(argv), 'cwdRelative': '.'})\n"
+        "print(json.dumps(asyncio.run(run())))\n"
+    )
+    t0 = time.perf_counter()
+    proc = _run_cmd(
+        _compose_cmd(compose_files, project, "exec", "-T", "tool-gateway", "python", "-c", exec_script),
+        timeout=60.0,
+    )
+    lat_ms = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        return (
+            {
+                "classification": BenchmarkClass.SANDBOX_WORKLOAD_BENCHMARK,
+                "status": "FAIL",
+                "error": proc.stderr.strip()[:400],
+                "latencyMs": round(lat_ms, 4),
+            },
+            lat_ms,
+        )
+    try:
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        inner = json.loads(res["stdout"].strip().splitlines()[-1])
+        ok = (
+            res.get("exitCode") == 0
+            and inner.get("uid") in (10002, 65534)
+            and inner.get("netBlocked") is True
+            and inner.get("cleaned") is True
+        )
+        return (
+            {
+                "classification": BenchmarkClass.SANDBOX_WORKLOAD_BENCHMARK,
+                "status": "PASS" if ok else "FAIL",
+                "exitCode": res.get("exitCode"),
+                "inner": inner,
+                "latencyMs": round(lat_ms, 4),
+            },
+            lat_ms,
+        )
+    except Exception as exc:
+        return (
+            {
+                "classification": BenchmarkClass.SANDBOX_WORKLOAD_BENCHMARK,
+                "status": "FAIL",
+                "error": f"{type(exc).__name__}: {exc}",
+                "latencyMs": round(lat_ms, 4),
+            },
+            lat_ms,
+        )
+
+
+def _run_browser_workload(compose_files: list[Path], project: str) -> tuple[dict[str, Any], float | None]:
+    """Launch real on-demand Chromium via `tool-gateway -> cell` with cgroup v2, then close & verify reclaim."""
+    sock_name = f"/var/lib/aiagent/cells/prv-bench-{secrets.token_hex(4)}.sock"
+    start_prv = _run_cmd(
+        _compose_cmd(
+            compose_files,
+            project,
+            "exec",
+            "-T",
+            "cell",
+            "python",
+            "-c",
+            (
+                "import json, os, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                f"sock = Path({sock_name!r})\n"
+                "sock.unlink(missing_ok=True)\n"
+                "code = '''\n"
+                "import asyncio, os\n"
+                "from pathlib import Path\n"
+                f"sock = Path({sock_name!r})\n"
+                "async def handle(r, w):\n"
+                "  try:\n"
+                "    await asyncio.wait_for(r.readuntil(b'\\\\r\\\\n\\\\r\\\\n'), timeout=5.0)\n"
+                "    html = b'<!doctype html><html><body><div>r2-06-browser-bench</div></body></html>'\n"
+                "    w.write(b'HTTP/1.1 200 OK\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-Length: %d\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\n%s' % (len(html), html))\n"
+                "    await w.drain()\n"
+                "  finally:\n"
+                "    w.close()\n"
+                "async def main():\n"
+                "  srv = await asyncio.start_unix_server(handle, path=str(sock))\n"
+                "  os.chmod(sock, 0o600)\n"
+                "  await asyncio.sleep(60)\n"
+                "  srv.close()\n"
+                "asyncio.run(main())\n"
+                "'''\n"
+                "p = subprocess.Popen([sys.executable, '-c', code], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                "for _ in range(50):\n"
+                "  if sock.exists(): break\n"
+                "  time.sleep(0.1)\n"
+                "st = os.lstat(sock)\n"
+                "print(json.dumps({'pid': p.pid, 'ino': st.st_ino, 'sock': str(sock)}))\n"
+            ),
+        ),
+        timeout=30.0,
+    )
+    if start_prv.returncode != 0:
+        return (
+            {
+                "classification": BenchmarkClass.BROWSER_WORKLOAD_BENCHMARK,
+                "status": "FAIL",
+                "error": f"failed starting preview server: {start_prv.stderr.strip()[:300]}",
+            },
+            None,
+        )
+    prv_meta = json.loads(start_prv.stdout.strip().splitlines()[-1])
+    endpoint_ref = f"unix://{prv_meta['sock']}?ino={prv_meta['ino']}&pid={prv_meta['pid']}"
+
+    try:
+        t0 = time.perf_counter()
+        dbg_proc = _run_cmd(
+            _compose_cmd(
+                compose_files,
+                project,
+                "exec",
+                "-T",
+                "tool-gateway",
+                "python",
+                "-c",
+                (
+                    "import asyncio, json, os, secrets, time\n"
+                    "from pathlib import Path\n"
+                    "from aiagent_core.rpc import RpcClient\n"
+                    "from aiagent_domain import uuid7\n"
+                    "from aiagent_sandbox.grant import PreviewCapability, sign_preview_capability\n"
+                    "pk = bytes.fromhex(Path(os.environ['AIAGENT_PREVIEW_CAPABILITY_KEY_FILE']).read_text().strip())\n"
+                    "rk = bytes.fromhex(Path(os.environ['AIAGENT_SANDBOX_RPC_KEY_FILE']).read_text().strip())\n"
+                    "ep = os.environ['AIAGENT_SANDBOX_ENDPOINT']\n"
+                    f"endpoint_ref = {endpoint_ref!r}\n"
+                    "cap = PreviewCapability(\n"
+                    "  capability_id=f'prvcap-{secrets.token_hex(12)}',\n"
+                    "  tenant_id=uuid7(), owner_user_id=uuid7(), project_id='bench-p1', cycle_id='bench-c1',\n"
+                    "  workspace_id=uuid7(), task_id=uuid7(), run_id=uuid7(), lease_id=uuid7(),\n"
+                    "  preview_instance_id=uuid7(), instance_generation=1, target_port=4173,\n"
+                    "  target_url='http://127.0.0.1:4173/', endpoint_ref=endpoint_ref, commit_sha='b'*40,\n"
+                    "  wall_ms=30000, memory_bytes=384*1024*1024, pids_max=256, cpu_quota_us=100000,\n"
+                    "  expires=int(time.time())+45, attempt_id='r2-bench-dbg',\n"
+                    ")\n"
+                    "signed = sign_preview_capability(pk, cap)\n"
+                    "async def run():\n"
+                    "  cli = RpcClient(ep, 'tool_gateway', rk, timeout_s=60.0)\n"
+                    "  return await cli.call('preview.debug', {'capability': signed})\n"
+                    "print(json.dumps(asyncio.run(run())))\n"
+                ),
+            ),
+            timeout=90.0,
+        )
+        lat_ms = (time.perf_counter() - t0) * 1000.0
+        if dbg_proc.returncode != 0:
+            return (
+                {
+                    "classification": BenchmarkClass.BROWSER_WORKLOAD_BENCHMARK,
+                    "status": "FAIL",
+                    "error": dbg_proc.stderr.strip()[:400],
+                    "latencyMs": round(lat_ms, 4),
+                },
+                lat_ms,
+            )
+        dbg = json.loads(dbg_proc.stdout.strip().splitlines()[-1])
+        report = json.loads(dbg.get("stdout") or "{}")
+        ok = dbg.get("status") == "EXITED" and dbg.get("exitCode") == 0 and dbg.get("cgroupEnforced") is True
+        return (
+            {
+                "classification": BenchmarkClass.BROWSER_WORKLOAD_BENCHMARK,
+                "status": "PASS" if ok else "FAIL",
+                "exitCode": dbg.get("exitCode"),
+                "cgroupEnforced": dbg.get("cgroupEnforced"),
+                "browserReportStatus": report.get("status", NOT_VERIFIED),
+                "latencyMs": round(lat_ms, 4),
+            },
+            lat_ms,
+        )
+    finally:
+        _run_cmd(
+            _compose_cmd(
+                compose_files,
+                project,
+                "exec",
+                "-T",
+                "cell",
+                "python",
+                "-c",
+                f"import os, signal; from pathlib import Path\ntry:\n os.kill({int(prv_meta['pid'])}, signal.SIGKILL)\nexcept OSError:\n pass\nPath({prv_meta['sock']!r}).unlink(missing_ok=True)\n",
+            ),
+            timeout=15.0,
+        )
+
+
+def _run_concurrent_workload(
+    api_base_url: str,
+    *,
+    profile: str,
+    api_token: str | None,
+) -> tuple[dict[str, Any], list[float], int, int]:
+    """Run 1 task, 2 concurrent tasks, and backpressure burst exceeding profile concurrency limit."""
+    if not api_token:
+        return (
+            {
+                "classification": BenchmarkClass.CONCURRENT_WORKLOAD_BENCHMARK,
+                "status": NOT_VERIFIED,
+                "reason": "no_api_token_available",
+            },
+            [],
+            0,
+            0,
+        )
+
+    base = api_base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
+    profile_limit = PROFILE_CONCURRENCY_LIMITS.get(profile, 2)
+    latencies: list[float] = []
+    attempted = 0
+    succeeded = 0
+
+    def _create_one(label: str) -> tuple[int | None, float]:
+        code, lat, _ = _http_call(
+            f"{base}/v1/tasks",
+            method="POST",
+            headers=headers,
+            body=json.dumps({"schemaVersion": "1.0", "goal": f"R2-06 concurrent {label}"}).encode("utf-8"),
+            timeout=15.0,
+        )
+        return code, lat
+
+    # 1. Single task
+    c1, l1 = _create_one("single-1")
+    attempted += 1
+    latencies.append(l1)
+    if c1 in (200, 201):
+        succeeded += 1
+
+    # 2. Two concurrent tasks
+    two_statuses: list[int | None] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_create_one, f"pair-{i}") for i in range(2)]
+        for fut in concurrent.futures.as_completed(futs):
+            c, lat = fut.result()
+            attempted += 1
+            latencies.append(lat)
+            two_statuses.append(c)
+            if c in (200, 201):
+                succeeded += 1
+
+    # 3. Backpressure burst exceeding profile concurrency limit (limit + 2)
+    burst_n = profile_limit + 2
+    burst_statuses: list[int | None] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=burst_n) as pool:
+        futs = [pool.submit(_create_one, f"burst-{i}") for i in range(burst_n)]
+        for fut in concurrent.futures.as_completed(futs):
+            c, lat = fut.result()
+            attempted += 1
+            latencies.append(lat)
+            burst_statuses.append(c)
+            if c in (200, 201):
+                succeeded += 1
+
+    backpressure_codes = [c for c in burst_statuses if c in (429, 503)]
+    all_burst_handled = all(c in (200, 201, 429, 503) for c in burst_statuses)
+    return (
+        {
+            "classification": BenchmarkClass.CONCURRENT_WORKLOAD_BENCHMARK,
+            "status": "PASS" if (c1 in (200, 201) and all_burst_handled) else "FAIL",
+            "profileConcurrencyLimit": profile_limit,
+            "singleTaskStatus": c1,
+            "twoConcurrentStatuses": two_statuses,
+            "overLimitBurstSize": burst_n,
+            "overLimitBurstStatuses": burst_statuses,
+            "backpressureRejectionCount": len(backpressure_codes),
+            "taskSuccessRate": compute_task_success_rate(succeeded, attempted),
+            "latencyMs": compute_latency_percentiles(latencies),
+        },
+        latencies,
+        succeeded,
+        attempted,
+    )
+
+
 def _run_active_workload(
     api_base_url: str,
     *,
     duration_s: float,
     api_token: str | None,
 ) -> dict[str, Any]:
-    """Drive real HTTP requests against the running stack during the active measurement window."""
+    """Drive real HTTP read requests against the running stack during the active measurement window."""
     headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
     latencies_ms: list[float] = []
     status_counts: dict[str, int] = {}
@@ -706,14 +1591,12 @@ def _run_active_workload(
         latencies_ms.append(lat_ms)
         idx += 1
         time.sleep(0.25)
-    lats = sorted(latencies_ms)
     return {
+        "classification": BenchmarkClass.HTTP_READ_BENCHMARK,
         "requestsSent": len(latencies_ms),
         "statusCounts": status_counts,
-        "latencyMs": {
-            "p50": round(lats[len(lats) // 2], 4) if lats else None,
-            "p95": round(lats[min(len(lats) - 1, int(len(lats) * 0.95))], 4) if lats else None,
-        },
+        "latencyMs": compute_latency_percentiles(latencies_ms),
+        "_rawLatenciesMs": latencies_ms,
     }
 
 
@@ -728,7 +1611,6 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         iso_path.write_text("{}\n", encoding="utf-8")
         os.chmod(iso_path, 0o644)
 
-    # Create containers without starting control services, then start cell for live probes.
     up_ns = _run_cmd(_compose_cmd(compose_files, project, "up", "--no-start"), timeout=120.0)
     if up_ns.returncode != 0:
         raise RuntimeError(f"cold-bootstrap up --no-start failed: {up_ns.stderr.strip()}")
@@ -815,7 +1697,7 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         landlock_enforced=probes["landlock_enforced"],
         cgroup_enforced=probes["cgroup_enforced"],
         workspace_isolated=probes["workspace_isolated"],
-        verifier="r1-07:bench-bootstrap",
+        verifier="r2-06:bench-bootstrap",
     )
     use_sudo = os.name == "posix" and os.geteuid() != 0 and shutil.which("sudo") is not None
     if use_sudo:
@@ -840,6 +1722,8 @@ def benchmark_profile(
     postgres_user: str,
     postgres_db: str,
     skip_up_down: bool,
+    workload_mode: str = "mixed",
+    sample_interval_s: float = 1.5,
 ) -> dict[str, Any]:
     """Run full lifecycle benchmark for one Docker Compose resource profile."""
     started_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -875,7 +1759,105 @@ def benchmark_profile(
             postgres_user=postgres_user,
             postgres_db=postgres_db,
         )
-        workload_summary = _run_active_workload(api_base_url, duration_s=duration_s, api_token=api_token)
+
+        # Start continuous background peak sampler during active workload execution.
+        sampler = ContinuousResourceSampler(
+            lambda: _collect_phase_snapshot(
+                compose_files,
+                project,
+                postgres_service=postgres_service,
+                postgres_user=postgres_user,
+                postgres_db=postgres_db,
+            ),
+            interval_s=sample_interval_s,
+        )
+        all_latencies: list[float] = []
+        tasks_succeeded = 0
+        tasks_attempted = 0
+        executed_classes: list[str] = [BenchmarkClass.IDLE_STACK_BENCHMARK]
+        workload_phases: dict[str, Any] = {}
+
+        effective_token = api_token
+        if workload_mode == "mixed" and not effective_token:
+            effective_token = _provision_bench_token(compose_files, project)
+
+        sampler.start()
+        try:
+            if workload_mode == "idle":
+                time.sleep(max(1.0, min(duration_s, 5.0)))
+                workload_summary: dict[str, Any] = {"status": NOT_VERIFIED, "reason": "idle_mode"}
+                workload_phases = {
+                    "agentMemory": {"status": NOT_VERIFIED},
+                    "sandbox": {"status": NOT_VERIFIED},
+                    "browser": {"status": NOT_VERIFIED},
+                    "concurrent": {"status": NOT_VERIFIED},
+                }
+                primary_class = BenchmarkClass.IDLE_STACK_BENCHMARK
+            elif workload_mode == "http":
+                workload_summary = _run_active_workload(api_base_url, duration_s=duration_s, api_token=effective_token)
+                all_latencies.extend(workload_summary.pop("_rawLatenciesMs", []))
+                executed_classes.append(BenchmarkClass.HTTP_READ_BENCHMARK)
+                workload_phases = {
+                    "httpRead": workload_summary,
+                    "agentMemory": {"status": NOT_VERIFIED},
+                    "sandbox": {"status": NOT_VERIFIED},
+                    "browser": {"status": NOT_VERIFIED},
+                    "concurrent": {"status": NOT_VERIFIED},
+                }
+                primary_class = BenchmarkClass.HTTP_READ_BENCHMARK
+            else:
+                # Real Mixed Workload Mode (R2-06)
+                agent_res, a_lats, a_ok, a_tot = _run_agent_and_memory_workload(
+                    compose_files, project, api_base_url, effective_token
+                )
+                all_latencies.extend(a_lats)
+                tasks_succeeded += a_ok
+                tasks_attempted += a_tot
+                if agent_res.get("status") != NOT_VERIFIED:
+                    executed_classes.extend(
+                        [BenchmarkClass.AGENT_WORKLOAD_BENCHMARK, BenchmarkClass.MEMORY_WORKLOAD_BENCHMARK]
+                    )
+
+                sandbox_res, sb_lat = _run_sandbox_workload(compose_files, project)
+                if sb_lat is not None:
+                    all_latencies.append(sb_lat)
+                executed_classes.append(BenchmarkClass.SANDBOX_WORKLOAD_BENCHMARK)
+
+                browser_res, br_lat = _run_browser_workload(compose_files, project)
+                if br_lat is not None:
+                    all_latencies.append(br_lat)
+                executed_classes.append(BenchmarkClass.BROWSER_WORKLOAD_BENCHMARK)
+
+                conc_res, c_lats, c_ok, c_tot = _run_concurrent_workload(
+                    api_base_url, profile=profile, api_token=effective_token
+                )
+                all_latencies.extend(c_lats)
+                tasks_succeeded += c_ok
+                tasks_attempted += c_tot
+                if conc_res.get("status") != NOT_VERIFIED:
+                    executed_classes.append(BenchmarkClass.CONCURRENT_WORKLOAD_BENCHMARK)
+
+                http_res = _run_active_workload(
+                    api_base_url,
+                    duration_s=min(duration_s, 8.0),
+                    api_token=effective_token,
+                )
+                all_latencies.extend(http_res.pop("_rawLatenciesMs", []))
+                executed_classes.append(BenchmarkClass.HTTP_READ_BENCHMARK)
+                executed_classes.append(BenchmarkClass.MIXED_WORKLOAD_SOAK)
+
+                workload_summary = http_res
+                workload_phases = {
+                    "agentMemory": agent_res,
+                    "sandbox": sandbox_res,
+                    "browser": browser_res,
+                    "concurrent": conc_res,
+                    "httpRead": http_res,
+                }
+                primary_class = BenchmarkClass.MIXED_WORKLOAD_SOAK
+        finally:
+            continuous_peaks = sampler.stop()
+
         active_snapshot = _collect_phase_snapshot(
             compose_files,
             project,
@@ -897,10 +1879,10 @@ def benchmark_profile(
 
         pg_idle = idle_baseline.get("postgres") or {}
         pg_post = post_idle.get("postgres") or {}
-        pg_delta: dict[str, int | None] = {}
+        pg_delta: dict[str, int | str] = {}
         for k in ("xactCommit", "xactRollback", "tupFetched", "blksRead", "blksHit"):
             a, b = pg_idle.get(k), pg_post.get(k)
-            pg_delta[k] = (b - a) if isinstance(a, int) and isinstance(b, int) else None
+            pg_delta[k] = (b - a) if isinstance(a, int) and isinstance(b, int) else NOT_VERIFIED
 
         llm_usage = _collect_llm_usage_from_pg(
             compose_files,
@@ -928,6 +1910,13 @@ def benchmark_profile(
             disk_usage=disk_usage,
             images=images,
             containers=containers,
+            benchmark_classification=primary_class,
+            executed_classifications=executed_classes,
+            workload_mode=workload_mode,
+            continuous_peaks=continuous_peaks,
+            workload_phases=workload_phases,
+            task_success_rate=compute_task_success_rate(tasks_succeeded, tasks_attempted),
+            latency_ms=compute_latency_percentiles(all_latencies),
         )
     finally:
         if not skip_up_down:
@@ -936,14 +1925,21 @@ def benchmark_profile(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Real Full-Stack Docker Compose Resource Benchmark Runner (benchmarkKind=docker_compose_fullstack)"
+        description="Real Full-Stack Docker Compose Resource Benchmark Runner (R2-06)"
     )
     parser.add_argument(
         "--profiles",
         default="core-2g",
         help="Comma-separated profiles (e.g. core-2g,standard-4g,expanded-8g)",
     )
+    parser.add_argument(
+        "--workload-mode",
+        choices=["idle", "http", "mixed"],
+        default="mixed",
+        help="Workload execution mode: idle, http, or mixed (real agent+memory+sandbox+browser+concurrent)",
+    )
     parser.add_argument("--duration-s", type=float, default=60.0)
+    parser.add_argument("--sample-interval-s", type=float, default=1.5)
     parser.add_argument("--idle-reclaim-wait-s", type=float, default=15.0)
     parser.add_argument("--compose-files", default=None, help="Comma-separated compose file overrides")
     parser.add_argument("--project", default="aiagent-bench")
@@ -977,12 +1973,26 @@ def main(argv: list[str] | None = None) -> int:
                 postgres_user=ns.postgres_user,
                 postgres_db=ns.postgres_db,
                 skip_up_down=ns.skip_up_down,
+                workload_mode=ns.workload_mode,
+                sample_interval_s=ns.sample_interval_s,
             )
         )
 
+    top_class = (
+        reports[0]["benchmarkClassification"]
+        if len(reports) == 1
+        else BenchmarkClass.MIXED_WORKLOAD_SOAK
+        if ns.workload_mode == "mixed"
+        else BenchmarkClass.HTTP_READ_BENCHMARK
+        if ns.workload_mode == "http"
+        else BenchmarkClass.IDLE_STACK_BENCHMARK
+    )
     payload: dict[str, Any] = {
-        "schemaVersion": "1.0",
+        "schemaVersion": "2.0",
         "benchmarkKind": "docker_compose_fullstack",
+        "benchmarkClassification": top_class,
+        "validClassifications": list(BENCHMARK_CLASSIFICATIONS),
+        "workloadMode": ns.workload_mode,
         "measuredAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "profiles": reports,
     }

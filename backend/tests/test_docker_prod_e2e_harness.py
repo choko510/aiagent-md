@@ -287,3 +287,300 @@ def test_mock_llm_provider_http_and_anthropic_streaming_protocol(tmp_path: Path)
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ------------------------------------------------------------------ R2-06 docker_compose_bench classification & peak sampling
+bench_mod = _load_tool_module("docker_compose_bench")
+installer_mod = _load_tool_module("docker_installer_e2e")
+
+
+def test_r2_06_benchmark_classification_enum_and_not_verified_honesty() -> None:
+    expected = {
+        "COMPONENT_MICROBENCHMARK",
+        "IDLE_STACK_BENCHMARK",
+        "HTTP_READ_BENCHMARK",
+        "AGENT_WORKLOAD_BENCHMARK",
+        "BROWSER_WORKLOAD_BENCHMARK",
+        "SANDBOX_WORKLOAD_BENCHMARK",
+        "MEMORY_WORKLOAD_BENCHMARK",
+        "CONCURRENT_WORKLOAD_BENCHMARK",
+        "MIXED_WORKLOAD_SOAK",
+    }
+    assert set(bench_mod.BENCHMARK_CLASSIFICATIONS) == expected
+    assert len(bench_mod.BENCHMARK_CLASSIFICATIONS) == 9
+    assert bench_mod.NOT_VERIFIED == "NOT_VERIFIED"
+
+    # Strict honesty: missing metrics emit NOT_VERIFIED, never padded with 0
+    empty_lat = bench_mod.compute_latency_percentiles([])
+    assert empty_lat["p50"] == "NOT_VERIFIED"
+    assert empty_lat["p95"] == "NOT_VERIFIED"
+    assert empty_lat["status"] == "NOT_VERIFIED"
+    assert bench_mod.compute_task_success_rate(0, 0) == "NOT_VERIFIED"
+    assert bench_mod.compute_task_success_rate(3, 4) == 0.75
+
+    lat = bench_mod.compute_latency_percentiles([10.0, 20.0, 30.0, 40.0, 100.0])
+    assert lat["status"] == "VERIFIED"
+    assert lat["p50"] == 30.0
+    assert lat["p95"] == 100.0
+
+    assert bench_mod.parse_proc_threads("Name:\tpython\nThreads:\t12\n") == 12
+    assert bench_mod.parse_proc_threads("Name:\tpython\n") is None
+    assert bench_mod.parse_proc_threads(None) is None
+
+    empty_agg = bench_mod.aggregate_continuous_samples([])
+    assert empty_agg["status"] == "NOT_VERIFIED"
+    assert empty_agg["peakTotalContainerMemUsedBytes"] == "NOT_VERIFIED"
+    assert empty_agg["peakTotalCgroupPeakBytes"] == "NOT_VERIFIED"
+    assert empty_agg["peakProcessCounts"]["chromiumInCell"] == "NOT_VERIFIED"
+    assert empty_agg["peakPostgresActiveConnections"] == "NOT_VERIFIED"
+
+
+def test_r2_06_continuous_peak_sampler_aggregates_true_peaks() -> None:
+    samples = [
+        {
+            "capturedAt": "2026-12-09T00:00:01Z",
+            "containers": [
+                {
+                    "name": "aiagent-api-1",
+                    "memUsedBytes": 100_000_000,
+                    "cpuPercent": 10.5,
+                    "pids": 12,
+                    "netRxBytes": 1000,
+                    "netTxBytes": 2000,
+                    "blockReadBytes": 4096,
+                    "blockWriteBytes": 8192,
+                    "cgroup": {"memoryCurrentBytes": 95_000_000, "memoryPeakBytes": 110_000_000},
+                    "proc": {"rssBytes": 90_000_000, "pssBytes": 75_000_000, "threads": 8},
+                },
+                {
+                    "name": "aiagent-cell-1",
+                    "memUsedBytes": 50_000_000,
+                    "cpuPercent": 2.0,
+                    "pids": 5,
+                    "netRxBytes": 100,
+                    "netTxBytes": 200,
+                    "blockReadBytes": 0,
+                    "blockWriteBytes": 0,
+                    "cgroup": {"memoryCurrentBytes": 48_000_000, "memoryPeakBytes": 60_000_000},
+                    "proc": {"rssBytes": 45_000_000, "pssBytes": 40_000_000, "threads": 4},
+                },
+            ],
+            "postgres": {"activeConnections": 5, "xactCommit": 100, "xactRollback": 0},
+            "processCounts": {
+                "chromiumInToolGateway": 0,
+                "chromiumInCell": 0,
+                "sandboxSupervisorInCell": 1,
+            },
+        },
+        {
+            "capturedAt": "2026-12-09T00:00:03Z",
+            "containers": [
+                {
+                    "name": "aiagent-api-1",
+                    "memUsedBytes": 160_000_000,
+                    "cpuPercent": 45.25,
+                    "pids": 20,
+                    "netRxBytes": 5500,
+                    "netTxBytes": 9000,
+                    "blockReadBytes": 12288,
+                    "blockWriteBytes": 20480,
+                    "cgroup": {"memoryCurrentBytes": 155_000_000, "memoryPeakBytes": 180_000_000},
+                    "proc": {"rssBytes": 140_000_000, "pssBytes": 120_000_000, "threads": 14},
+                },
+                {
+                    "name": "aiagent-cell-1",
+                    "memUsedBytes": 220_000_000,
+                    "cpuPercent": 80.0,
+                    "pids": 38,
+                    "netRxBytes": 100,
+                    "netTxBytes": 200,
+                    "blockReadBytes": 4096,
+                    "blockWriteBytes": 8192,
+                    "cgroup": {"memoryCurrentBytes": 215_000_000, "memoryPeakBytes": 250_000_000},
+                    "proc": {"rssBytes": 200_000_000, "pssBytes": 185_000_000, "threads": 28},
+                },
+            ],
+            "postgres": {"activeConnections": 11, "xactCommit": 165, "xactRollback": 2},
+            "processCounts": {
+                "chromiumInToolGateway": 0,
+                "chromiumInCell": 7,
+                "sandboxSupervisorInCell": 2,
+            },
+        },
+    ]
+
+    idx = {"n": 0}
+
+    def _fake_sample() -> dict[str, Any]:
+        i = min(idx["n"], len(samples) - 1)
+        idx["n"] += 1
+        return samples[i]
+
+    sampler = bench_mod.ContinuousResourceSampler(_fake_sample, interval_s=0.05)
+    sampler.start()
+    import time
+
+    time.sleep(0.18)
+    peaks = sampler.stop()
+
+    assert peaks["status"] == "VERIFIED"
+    assert peaks["sampleCount"] >= 2
+    assert peaks["peakTotalContainerMemUsedBytes"] == 380_000_000
+    assert peaks["peakTotalCgroupCurrentBytes"] == 370_000_000
+    assert peaks["peakTotalCgroupPeakBytes"] == 430_000_000
+    assert peaks["peakTotalRssBytes"] == 340_000_000
+    assert peaks["peakTotalPssBytes"] == 305_000_000
+    assert peaks["peakTotalCpuPercent"] == 125.25
+    assert peaks["peakTotalPids"] == 58
+    assert peaks["peakTotalThreads"] == 42
+    assert peaks["peakProcessCounts"]["chromiumInCell"] == 7
+    assert peaks["peakProcessCounts"]["sandboxSupervisorInCell"] == 2
+    assert peaks["peakPostgresActiveConnections"] == 11
+    assert peaks["postgresTxnsDelta"] == {"xactCommit": 65, "xactRollback": 2}
+    assert peaks["ioDelta"] == {
+        "netRxBytes": 4500,
+        "netTxBytes": 7000,
+        "blockReadBytes": 12288,
+        "blockWriteBytes": 20480,
+    }
+    assert peaks["perContainerPeaks"]["aiagent-cell-1"]["cgroupMemoryPeakBytes"] == 250_000_000
+
+    # Report builder validates classification and preserves post-idle reclaim check
+    report = bench_mod.aggregate_profile_report(
+        profile="core-2g",
+        project="aiagent-bench",
+        compose_files=["deploy/compose/compose.yaml"],
+        startup_readyz_seconds=None,
+        idle_baseline={},
+        active_workload={},
+        post_idle_reclaim={"processCounts": {"chromiumInCell": 0}},
+        postgres_delta={"xactCommit": 65},
+        llm_usage={"executedCalls": bench_mod.UNAVAILABLE},
+        docker_daemon_rss_bytes=bench_mod.UNAVAILABLE,
+        disk_usage=[],
+        images=[],
+        containers=[],
+        benchmark_classification=bench_mod.BenchmarkClass.MIXED_WORKLOAD_SOAK,
+        executed_classifications=[
+            bench_mod.BenchmarkClass.IDLE_STACK_BENCHMARK,
+            bench_mod.BenchmarkClass.AGENT_WORKLOAD_BENCHMARK,
+            bench_mod.BenchmarkClass.MIXED_WORKLOAD_SOAK,
+        ],
+        workload_mode="mixed",
+        continuous_peaks=peaks,
+        task_success_rate=1.0,
+        latency_ms=bench_mod.compute_latency_percentiles([12.0, 25.0]),
+    )
+    assert report["benchmarkClassification"] == "MIXED_WORKLOAD_SOAK"
+    assert report["startupReadyzSeconds"] == "NOT_VERIFIED"
+    assert report["workloadMetrics"]["postIdleChromiumReclaimed"] is True
+    assert report["workloadMetrics"]["taskSuccessRate"] == 1.0
+
+    with pytest.raises(ValueError, match="invalid benchmarkClassification"):
+        bench_mod.aggregate_profile_report(
+            profile="core-2g",
+            project="p",
+            compose_files=[],
+            startup_readyz_seconds=1.0,
+            idle_baseline={},
+            active_workload={},
+            post_idle_reclaim={},
+            postgres_delta={},
+            llm_usage={},
+            docker_daemon_rss_bytes=bench_mod.UNAVAILABLE,
+            disk_usage=[],
+            images=[],
+            containers=[],
+            benchmark_classification="FAKE_BENCH_TYPE",
+        )
+
+
+# ------------------------------------------------------------------ R2-05 User-Facing Installer E2E harness tests
+def test_r2_05_installer_manifest_and_invariants(tmp_path: Path) -> None:
+    manifest = installer_mod.INSTALLER_STEP_MANIFEST
+    assert len(manifest) == 7
+    assert [n for n, _ in manifest] == list(range(1, 8))
+    assert len({name for _, name in manifest}) == 7
+    assert installer_mod.EXPECTED_SCHEMA_VERSION == 62
+    assert installer_mod.LIVE_EXTERNAL_PROVIDER_VERIFIED is False
+
+    harness = installer_mod.UserFacingInstallerE2EHarness(repo_root=REPO_ROOT)
+    dispatch = harness._step_dispatch()
+    assert [(n, name) for n, name, _ in dispatch] == list(manifest)
+    assert all(callable(fn) for _, _, fn in dispatch)
+
+    # Clean-state invariant validator
+    clean_dir = tmp_path / "clean_repo"
+    (clean_dir / "deploy" / "compose").mkdir(parents=True)
+    res = installer_mod.verify_clean_repo_state(clean_dir)
+    assert res["cleanStateVerified"] is True
+
+    (clean_dir / "deploy" / "compose" / "isolation.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="NOT clean"):
+        installer_mod.verify_clean_repo_state(clean_dir)
+
+    # Secret hash idempotency validator
+    sec_dir = tmp_path / "secrets"
+    sec_dir.mkdir()
+    (sec_dir / "api_dsn").write_text("postgresql://a:b@postgres/aiagent", encoding="utf-8")
+    (sec_dir / "attestation_hmac_key").write_text("aa" * 32, encoding="utf-8")
+    h1 = installer_mod.hash_secrets_directory(sec_dir)
+    h2 = installer_mod.hash_secrets_directory(sec_dir)
+    idem = installer_mod.verify_secret_hashes_unchanged(h1, h2)
+    assert idem["idempotent"] is True
+    assert idem["secretsPreservedCount"] == 2
+
+    (sec_dir / "api_dsn").write_text("mutated", encoding="utf-8")
+    h3 = installer_mod.hash_secrets_directory(sec_dir)
+    with pytest.raises(ValueError, match="secrets mutated"):
+        installer_mod.verify_secret_hashes_unchanged(h1, h3)
+
+
+def test_r2_05_installer_harness_run_all_success_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = installer_mod.UserFacingInstallerE2EHarness(repo_root=REPO_ROOT, project="aiagent-r2inst-ok")
+    harness_fail = installer_mod.UserFacingInstallerE2EHarness(repo_root=REPO_ROOT, project="aiagent-r2inst-fail")
+    for _, _, fn in harness._step_dispatch():
+        monkeypatch.setattr(harness, fn.__name__, lambda: {"ok": True})
+
+    out_ok = tmp_path / "inst-ok.json"
+    monkeypatch.setattr(installer_mod, "UserFacingInstallerE2EHarness", lambda **_kw: harness)
+    rc_ok = installer_mod.main(["--out", str(out_ok)])
+    assert rc_ok == 0
+    rep_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+    assert rep_ok["campaign"] == "R2-05"
+    assert rep_ok["installerEntrypoint"] == "deploy/scripts/install.sh"
+    assert rep_ok["opsEntrypoint"] == "deploy/scripts/aiagent-ops"
+    assert rep_ok["ok"] is True
+    assert rep_ok["passedCount"] == 7
+
+    # Failure in step 3 still executes step 7 teardown and exits 1
+    teardown_ran = False
+    for num, _, fn in harness_fail._step_dispatch():
+        if num == 3:
+
+            def _fail() -> dict[str, Any]:
+                raise RuntimeError("schema mismatch")
+
+            monkeypatch.setattr(harness_fail, fn.__name__, _fail)
+        elif num == 7:
+
+            def _td() -> dict[str, Any]:
+                nonlocal teardown_ran
+                teardown_ran = True
+                return {"composeDownRc": 0, "workdirRemoved": True}
+
+            monkeypatch.setattr(harness_fail, fn.__name__, _td)
+        else:
+            monkeypatch.setattr(harness_fail, fn.__name__, lambda: {"ok": True})
+
+    out_fail = tmp_path / "inst-fail.json"
+    monkeypatch.setattr(installer_mod, "UserFacingInstallerE2EHarness", lambda **_kw: harness_fail)
+    rc_fail = installer_mod.main(["--out", str(out_fail)])
+    assert rc_fail == 1
+    assert teardown_ran is True
+    rep_fail = json.loads(out_fail.read_text(encoding="utf-8"))
+    assert rep_fail["ok"] is False
+    assert rep_fail["passedCount"] == 3  # steps 1, 2, 7
+    assert rep_fail["failedCount"] == 4  # steps 3..6
