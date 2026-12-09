@@ -1237,20 +1237,54 @@ def evaluate_features(
     return results
 
 
+@contextlib.contextmanager
+def _attestation_lifecycle_lock(
+    paths: DeployPaths,
+    *,
+    blocking: bool = True,
+) -> Iterator[bool]:
+    """Serialize lifecycle operations (bootstrap/start/stop/restart/update) against periodic drift/renewal timers."""
+    if fcntl is None:
+        yield True
+        return
+    lock_path = paths.effective_deploy_state_file.parent / ".aiagent-attest.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, flags)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 def verify_production_preflight(
     paths: DeployPaths,
     *,
     env: dict[str, str] | None = None,
     owner_dsn: str | None = None,
+    skip_attestation: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed validation for production start-up (DEP-02, DEP-T03)."""
     eff_env = env if env is not None else dict(os.environ)
     failures: list[str] = []
 
-    att = verify_attestation_file(paths.isolation_file, secrets_dir=paths.secrets_dir)
-    if not att["complete"]:
-        missing_att = [k for k, ok in att["checks"].items() if not ok]
-        failures.append(f"isolation attestation invalid ({att['status']}): {', '.join(missing_att)}")
+    att: dict[str, Any] | None = None
+    if not skip_attestation:
+        att = verify_attestation_file(paths.isolation_file, secrets_dir=paths.secrets_dir)
+        if not att["complete"]:
+            missing_att = [k for k, ok in att["checks"].items() if not ok]
+            failures.append(f"isolation attestation invalid ({att['status']}): {', '.join(missing_att)}")
 
     missing_secrets: list[str] = []
     for name in REQUIRED_PROD_SECRET_FILES:
@@ -2284,424 +2318,496 @@ def cold_bootstrap(
             "composeFiles": [str(p) for p in _compose_files_for(paths, prof, state=state)],
         }
 
-    history: list[dict[str, Any]] = []
+    with _attestation_lifecycle_lock(paths, blocking=True):
+        history: list[dict[str, Any]] = []
 
-    def transition(new_state: str, detail: dict[str, Any] | None = None) -> None:
-        nonlocal state
-        assert new_state in BOOTSTRAP_STATES
-        state = replace(state, bootstrapState=new_state)
-        ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        history.append({"state": new_state, "ts": ts, "detail": detail or {}})
-        save_deployment_state(paths.effective_deploy_state_file, state)
-        save_bootstrap_state(
-            paths.effective_bootstrap_state_file,
+        def transition(new_state: str, detail: dict[str, Any] | None = None) -> None:
+            nonlocal state
+            assert new_state in BOOTSTRAP_STATES
+            state = replace(state, bootstrapState=new_state)
+            ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            history.append({"state": new_state, "ts": ts, "detail": detail or {}})
+            save_deployment_state(paths.effective_deploy_state_file, state)
+            save_bootstrap_state(
+                paths.effective_bootstrap_state_file,
+                {
+                    "schemaVersion": "1.0",
+                    "deploymentIdentity": state.deploymentIdentity,
+                    "state": new_state,
+                    "updatedAt": ts,
+                    "history": history,
+                },
+            )
+
+        def exec_cmd(
+            cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
+        ) -> subprocess.CompletedProcess[str]:
+            if runner is not None:
+                return runner(cmd, cmd_env, timeout)
+            return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
+
+        builder = DockerCommandBuilder.from_state(
+            paths,
+            prof,
+            project=eff_project,
+            docker_context=eff_ctx,
+            state=state,
+        )
+        base_env = _compose_env_for(paths, prof, state=state, extra_env=env)
+        try:
+            eff_env = builder.build_env(base_env)
+        except OpsError as exc:
+            transition("BLOCKED", {"stage": "PRECHECK", "reason": str(exc)})
+            raise
+        compose_files = builder.compose_files
+
+        # 1. PRECHECK
+        if iso_target.is_dir():
+            msg = f"PRECHECK failed: {iso_target} is a directory; remove it and retry"
+            transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
+            raise OpsError(msg)
+        docker_ver = exec_cmd(builder.docker("compose", "version"), eff_env, 15)
+        if docker_ver.returncode != 0:
+            msg = f"PRECHECK failed: docker compose v2 unavailable: {docker_ver.stderr.strip()}"
+            transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
+            raise OpsError(msg)
+        usage = shutil.disk_usage(paths.repo_root)
+        if usage.free < min_disk_bytes:
+            msg = f"PRECHECK failed: insufficient free disk ({usage.free} < {min_disk_bytes})"
+            transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
+            raise OpsError(msg)
+        if not paths.egress_file.is_file():
+            example_egress = paths.compose_file.parent / "egress.json.example"
+            if example_egress.is_file():
+                shutil.copy2(example_egress, paths.egress_file)
+        transition(
+            "PRECHECK",
             {
-                "schemaVersion": "1.0",
-                "deploymentIdentity": state.deploymentIdentity,
-                "state": new_state,
-                "updatedAt": ts,
-                "history": history,
+                "diskFreeBytes": usage.free,
+                "composeVersion": docker_ver.stdout.strip(),
+                "dockerContext": eff_ctx,
             },
         )
 
-    def exec_cmd(
-        cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
-    ) -> subprocess.CompletedProcess[str]:
-        if runner is not None:
-            return runner(cmd, cmd_env, timeout)
-        return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
-
-    builder = DockerCommandBuilder.from_state(
-        paths,
-        prof,
-        project=eff_project,
-        docker_context=eff_ctx,
-        state=state,
-    )
-    base_env = _compose_env_for(paths, prof, state=state, extra_env=env)
-    try:
-        eff_env = builder.build_env(base_env)
-    except OpsError as exc:
-        transition("BLOCKED", {"stage": "PRECHECK", "reason": str(exc)})
-        raise
-    compose_files = builder.compose_files
-
-    # 1. PRECHECK
-    if iso_target.is_dir():
-        msg = f"PRECHECK failed: {iso_target} is a directory; remove it and retry"
-        transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
-        raise OpsError(msg)
-    docker_ver = exec_cmd(builder.docker("compose", "version"), eff_env, 15)
-    if docker_ver.returncode != 0:
-        msg = f"PRECHECK failed: docker compose v2 unavailable: {docker_ver.stderr.strip()}"
-        transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
-        raise OpsError(msg)
-    usage = shutil.disk_usage(paths.repo_root)
-    if usage.free < min_disk_bytes:
-        msg = f"PRECHECK failed: insufficient free disk ({usage.free} < {min_disk_bytes})"
-        transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
-        raise OpsError(msg)
-    if not paths.egress_file.is_file():
-        example_egress = paths.compose_file.parent / "egress.json.example"
-        if example_egress.is_file():
-            shutil.copy2(example_egress, paths.egress_file)
-    transition(
-        "PRECHECK",
-        {
-            "diskFreeBytes": usage.free,
-            "composeVersion": docker_ver.stdout.strip(),
-            "dockerContext": eff_ctx,
-        },
-    )
-
-    # 2. IMAGES_VERIFIED
-    if build_local:
-        build_script = paths.repo_root / "deploy" / "docker" / "build.sh"
-        sh_bin = shutil.which("sh") or shutil.which("bash") or "sh"
-        bld_cmd = [sh_bin, str(build_script)]
-        if prof != "production":
-            bld_cmd.append("--dev")
-        if eff_ctx and eff_ctx != "default":
-            bld_cmd.extend(["--docker-context", eff_ctx])
-        bld_res = exec_cmd(bld_cmd, eff_env, 900)
-        if bld_res.returncode != 0:
-            msg = f"IMAGES_VERIFIED failed: local build failed: {bld_res.stderr.strip()[-400:]}"
-            transition("FAILED", {"stage": "IMAGES_VERIFIED", "reason": msg})
-            raise OpsError(msg)
-        img_detail: dict[str, Any] = {"mode": "build_local"}
-    else:
-        missing_imgs: list[str] = []
-        for svc_img in BOOTSTRAP_REQUIRED_IMAGES:
-            full_ref = f"{image_prefix}/{svc_img}:{image_tag}"
-            insp = exec_cmd(builder.image_inspect(full_ref), eff_env, 20)
-            if insp.returncode != 0:
-                missing_imgs.append(full_ref)
-        if missing_imgs:
-            pull_cmd = builder.compose("pull")
-            pull_res = exec_cmd(pull_cmd, eff_env, 600)
-            if pull_res.returncode != 0:
-                msg = (
-                    f"IMAGES_VERIFIED failed: missing local images ({', '.join(missing_imgs)}) and pull failed: "
-                    f"{pull_res.stderr.strip()[-400:]}"
-                )
+        # 2. IMAGES_VERIFIED
+        if build_local:
+            build_script = paths.repo_root / "deploy" / "docker" / "build.sh"
+            sh_bin = shutil.which("sh") or shutil.which("bash") or "sh"
+            bld_cmd = [sh_bin, str(build_script)]
+            if prof != "production":
+                bld_cmd.append("--dev")
+            if eff_ctx and eff_ctx != "default":
+                bld_cmd.extend(["--docker-context", eff_ctx])
+            bld_res = exec_cmd(bld_cmd, eff_env, 900)
+            if bld_res.returncode != 0:
+                msg = f"IMAGES_VERIFIED failed: local build failed: {bld_res.stderr.strip()[-400:]}"
                 transition("FAILED", {"stage": "IMAGES_VERIFIED", "reason": msg})
                 raise OpsError(msg)
-        img_detail = {"mode": "verified_or_pulled", "pulledCount": len(missing_imgs)}
-    transition("IMAGES_VERIFIED", img_detail)
-
-    # 3. SECRETS_READY (R2-05: unified, non-root-safe, upgrade-safe, avoids double-run privilege conflicts)
-    secrets_complete, missing_sec = _all_required_secrets_present(paths.secrets_dir, mode=mode)
-    sec_action = "preserved_existing"
-    gen_script = paths.repo_root / "deploy" / "scripts" / "gen-secrets.sh"
-    if not (skip_secrets_if_present and secrets_complete) and gen_script.is_file():
-        sh_bin = shutil.which("sh") or shutil.which("bash") or "sh"
-        sec_env = {**eff_env, "AIAGENT_SECRETS_DIR": str(paths.secrets_dir)}
-        sec_res = exec_cmd([sh_bin, str(gen_script)], sec_env, 60)
-        if sec_res.returncode != 0:
-            msg = f"SECRETS_READY failed: gen-secrets.sh exited {sec_res.returncode}: {sec_res.stderr.strip()}"
-            transition("FAILED", {"stage": "SECRETS_READY", "reason": msg})
-            raise OpsError(msg)
-        sec_action = "generated_or_repaired"
-    if mode == "docker":
-        sign_key, verify_key = _resolve_signing_and_verify_keys(paths, eff_env)
-        if sign_key is None or verify_key is None:
-            msg = "SECRETS_READY failed: attestation_hmac_key (or signing/verify key pair) missing"
-            transition("BLOCKED", {"stage": "SECRETS_READY", "reason": msg})
-            raise OpsError(msg)
-    transition(
-        "SECRETS_READY", {"secretsDir": str(paths.secrets_dir), "action": sec_action, "missingBefore": len(missing_sec)}
-    )
-
-    # 4. ISOLATION_PROBE_RUNNING (probe-only: start ONLY cell + networks, NEVER control APIs)
-    transition("ISOLATION_PROBE_RUNNING", {"mode": mode, "phase": "bootstrap-probe"})
-    if mode == "docker":
-        (paths.compose_file.parent / "attestation").mkdir(parents=True, exist_ok=True)
-        probe_up = builder.compose("up", "-d", "--no-deps", "cell")
-        up_res = exec_cmd(probe_up, eff_env, 120)
-        if up_res.returncode != 0:
-            msg = f"ISOLATION_PROBE_RUNNING failed: could not start probe cell: {up_res.stderr.strip()[-400:]}"
-            transition("FAILED", {"stage": "ISOLATION_PROBE_RUNNING", "reason": msg})
-            raise OpsError(msg)
-
-        if attest_fn is not None:
-            att_res = attest_fn(
-                paths,
-                project=eff_project,
-                compose_files=compose_files,
-                target=iso_target,
-                phase="bootstrap-probe",
-                state=state,
-                env=eff_env,
-            )
+            img_detail: dict[str, Any] = {"mode": "build_local"}
         else:
-            att_res = run_docker_attest(
-                paths,
-                project=eff_project,
-                compose_files=compose_files,
-                target=iso_target,
-                phase="bootstrap-probe",
-                state=state,
-                docker_bin="docker" if runner is not None else None,
-                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
-                env=eff_env,
-            )
-        if not att_res.get("ok"):
-            msg = (
-                f"ISOLATION_PROBE_RUNNING failed (fail-closed): bootstrap-probe attestation failed: "
-                f"{', '.join(att_res.get('failures') or [])}"
-            )
-            transition("BLOCKED", {"stage": "ISOLATION_PROBE_RUNNING", "failures": att_res.get("failures") or []})
-            raise OpsError(msg)
-        if isinstance(att_res.get("attestationGeneration"), int):
-            state = replace(state, attestationGeneration=int(att_res["attestationGeneration"]))
-        if (
-            isinstance(att_res.get("engineIdentity"), str)
-            and att_res["engineIdentity"]
-            and not state.dockerEngineId
-            and att_res["engineIdentity"] != state.dockerContext
-        ):
-            state = replace(state, dockerEngineId=att_res["engineIdentity"])
-        if isinstance(att_res.get("effectiveComposeSha256"), str) and att_res["effectiveComposeSha256"]:
-            eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = att_res["effectiveComposeSha256"]
-        if isinstance(att_res.get("engineIdentity"), str) and att_res["engineIdentity"]:
-            eff_env["AIAGENT_ENGINE_IDENTITY"] = att_res["engineIdentity"]
+            missing_imgs: list[str] = []
+            for svc_img in BOOTSTRAP_REQUIRED_IMAGES:
+                full_ref = f"{image_prefix}/{svc_img}:{image_tag}"
+                insp = exec_cmd(builder.image_inspect(full_ref), eff_env, 20)
+                if insp.returncode != 0:
+                    missing_imgs.append(full_ref)
+            if missing_imgs:
+                pull_cmd = builder.compose("pull")
+                pull_res = exec_cmd(pull_cmd, eff_env, 600)
+                if pull_res.returncode != 0:
+                    msg = (
+                        f"IMAGES_VERIFIED failed: missing local images ({', '.join(missing_imgs)}) and pull failed: "
+                        f"{pull_res.stderr.strip()[-400:]}"
+                    )
+                    transition("FAILED", {"stage": "IMAGES_VERIFIED", "reason": msg})
+                    raise OpsError(msg)
+            img_detail = {"mode": "verified_or_pulled", "pulledCount": len(missing_imgs)}
+        transition("IMAGES_VERIFIED", img_detail)
 
-    # 5. ISOLATION_VERIFIED (strict fail-closed verification via config.verify_isolation_attestation)
-    verify_env = {
-        **eff_env,
-        "AIAGENT_ISOLATION_ATTESTATION_FILE": str(iso_target),
-        "AIAGENT_DEPLOYMENT_MODE": mode,
-        "AIAGENT_DEPLOYMENT_IDENTITY": state.deploymentIdentity,
-        "AIAGENT_COMPOSE_PROJECT": state.composeProject,
-    }
-    if state.dockerEngineId:
-        verify_env["AIAGENT_ENGINE_IDENTITY"] = state.dockerEngineId
-    if not verify_env.get("AIAGENT_ATTESTATION_VERIFY_KEY_FILE") and not verify_env.get(
-        "AIAGENT_ATTESTATION_HMAC_KEY_FILE"
-    ):
-        verify_cand = paths.secrets_dir / "attestation_verify_key"
-        hmac_cand = paths.secrets_dir / "attestation_hmac_key"
-        if verify_cand.is_file():
-            verify_env["AIAGENT_ATTESTATION_VERIFY_KEY_FILE"] = str(verify_cand)
-        elif hmac_cand.is_file():
-            verify_env["AIAGENT_ATTESTATION_HMAC_KEY_FILE"] = str(hmac_cand)
-    iso_ok, iso_failures = config.verify_isolation_attestation(verify_env, require_signature=True)
-    if not iso_ok:
-        msg = f"ISOLATION_VERIFIED failed (fail-closed): {', '.join(iso_failures)}"
-        transition("BLOCKED", {"stage": "ISOLATION_VERIFIED", "failures": list(iso_failures)})
-        raise OpsError(msg)
-    transition(
-        "ISOLATION_VERIFIED",
-        {"isolationFile": str(iso_target), "phase": "bootstrap-probe" if mode == "docker" else "kvm"},
-    )
-
-    if no_start:
-        result = {
-            "kind": "ops_bootstrap",
-            "ok": True,
-            "state": state.bootstrapState,
-            "noStart": True,
-            "deploymentState": state.to_dict(),
-            "history": history,
-        }
-        _record_ops_audit(paths, "bootstrap", result)
-        assert_secret_free_payload(result)
-        return result
-
-    # 6. DATABASE_READY (start postgres + run migrate)
-    pg_up = builder.compose("up", "-d", "--wait", "postgres")
-    pg_res = exec_cmd(pg_up, eff_env, 180)
-    if pg_res.returncode != 0:
-        msg = f"DATABASE_READY failed: postgres failed to become healthy: {pg_res.stderr.strip()[-400:]}"
-        transition("FAILED", {"stage": "DATABASE_READY", "reason": msg})
-        raise OpsError(msg)
-    mig_up = builder.compose("up", "--exit-code-from", "migrate", "migrate")
-    mig_res = exec_cmd(mig_up, eff_env, 180)
-    if mig_res.returncode != 0:
-        msg = f"DATABASE_READY failed: migrate exited {mig_res.returncode}: {mig_res.stderr.strip()[-400:]}"
-        transition("FAILED", {"stage": "DATABASE_READY", "reason": msg})
-        raise OpsError(msg)
-    transition("DATABASE_READY", {"postgres": "healthy", "migrate": "completed"})
-
-    # 7. CONTROL_SERVICES_STARTING
-    transition("CONTROL_SERVICES_STARTING", {"services": list(CONTROL_PLANE_SERVICES)})
-    ctrl_up = builder.compose("up", "-d", *CONTROL_PLANE_SERVICES)
-    ctrl_res = exec_cmd(ctrl_up, eff_env, 240)
-    if ctrl_res.returncode != 0:
-        diag_logs = exec_cmd(
-            builder.compose("logs", "--tail", "25", "model-gateway", "tool-gateway"),
-            eff_env,
-            20,
+        # 3. SECRETS_READY (R2-05: unified, non-root-safe, upgrade-safe, avoids double-run privilege conflicts)
+        secrets_complete, missing_sec = _all_required_secrets_present(paths.secrets_dir, mode=mode)
+        sec_action = "preserved_existing"
+        gen_script = paths.repo_root / "deploy" / "scripts" / "gen-secrets.sh"
+        if not (skip_secrets_if_present and secrets_complete) and gen_script.is_file():
+            sh_bin = shutil.which("sh") or shutil.which("bash") or "sh"
+            sec_env = {**eff_env, "AIAGENT_SECRETS_DIR": str(paths.secrets_dir)}
+            sec_res = exec_cmd([sh_bin, str(gen_script)], sec_env, 60)
+            if sec_res.returncode != 0:
+                msg = f"SECRETS_READY failed: gen-secrets.sh exited {sec_res.returncode}: {sec_res.stderr.strip()}"
+                transition("FAILED", {"stage": "SECRETS_READY", "reason": msg})
+                raise OpsError(msg)
+            sec_action = "generated_or_repaired"
+        if mode == "docker":
+            sign_key, verify_key = _resolve_signing_and_verify_keys(paths, eff_env)
+            if sign_key is None or verify_key is None:
+                msg = "SECRETS_READY failed: attestation_hmac_key (or signing/verify key pair) missing"
+                transition("BLOCKED", {"stage": "SECRETS_READY", "reason": msg})
+                raise OpsError(msg)
+        transition(
+            "SECRETS_READY",
+            {"secretsDir": str(paths.secrets_dir), "action": sec_action, "missingBefore": len(missing_sec)},
         )
-        diag_tail = (diag_logs.stdout or diag_logs.stderr or "").strip()[-800:]
-        msg = f"CONTROL_SERVICES_STARTING failed: {ctrl_res.stderr.strip()[-400:]}" + (
-            f" | gateway_logs: {diag_tail}" if diag_tail else ""
-        )
-        transition("FAILED", {"stage": "CONTROL_SERVICES_STARTING", "reason": msg})
-        raise OpsError(msg)
 
-    # 8. FULL_RUNTIME_VERIFIED
-    full_att_res: dict[str, Any] | None = None
-    if mode == "docker":
-        if attest_fn is not None:
-            full_att_res = attest_fn(
-                paths,
-                project=eff_project,
-                compose_files=compose_files,
-                target=iso_target,
-                phase="full-runtime",
-                state=state,
-                env=eff_env,
-            )
-        else:
-            full_att_res = run_docker_attest(
-                paths,
-                project=eff_project,
-                compose_files=compose_files,
-                target=iso_target,
-                phase="full-runtime",
-                state=state,
-                docker_bin="docker" if runner is not None else None,
-                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
-                env=eff_env,
-            )
-        if not full_att_res.get("ok"):
-            msg = (
-                f"FULL_RUNTIME_VERIFIED failed (fail-closed): full-runtime attestation failed: "
-                f"{', '.join(full_att_res.get('failures') or [])}"
-            )
-            transition("BLOCKED", {"stage": "FULL_RUNTIME_VERIFIED", "failures": full_att_res.get("failures") or []})
-            raise OpsError(msg)
-        if isinstance(full_att_res.get("attestationGeneration"), int):
-            state = replace(state, attestationGeneration=int(full_att_res["attestationGeneration"]))
-        if (
-            isinstance(full_att_res.get("engineIdentity"), str)
-            and full_att_res["engineIdentity"]
-            and not state.dockerEngineId
-            and full_att_res["engineIdentity"] != state.dockerContext
-        ):
-            state = replace(state, dockerEngineId=full_att_res["engineIdentity"])
-    transition(
-        "FULL_RUNTIME_VERIFIED",
-        {"phase": "full-runtime" if mode == "docker" else "kvm", "attested": True},
-    )
+        # 4. ISOLATION_PROBE_RUNNING (probe-only: start ONLY cell + networks, NEVER control APIs)
+        transition("ISOLATION_PROBE_RUNNING", {"mode": mode, "phase": "bootstrap-probe"})
+        if mode == "docker":
+            (paths.compose_file.parent / "attestation").mkdir(parents=True, exist_ok=True)
+            probe_up = builder.compose("up", "-d", "--no-deps", "cell")
+            up_res = exec_cmd(probe_up, eff_env, 120)
+            if up_res.returncode != 0:
+                msg = f"ISOLATION_PROBE_RUNNING failed: could not start probe cell: {up_res.stderr.strip()[-400:]}"
+                transition("FAILED", {"stage": "ISOLATION_PROBE_RUNNING", "reason": msg})
+                raise OpsError(msg)
 
-    warnings: list[str] = []
-    auto_renew_info: dict[str, Any] | None = None
-    if mode == "docker":
-        if auto_renew:
-            if schedule_install_fn is not None:
-                auto_renew_info = schedule_install_fn(
+            if attest_fn is not None:
+                att_res = attest_fn(
                     paths,
-                    state=state,
-                    fmt="auto",
-                    interval_hours=auto_renew_interval_hours,
                     project=eff_project,
-                    docker_context=eff_ctx,
-                    runner=exec_cmd,
+                    compose_files=compose_files,
+                    target=iso_target,
+                    phase="bootstrap-probe",
+                    state=state,
                     env=eff_env,
                 )
             else:
-                auto_renew_info = install_renewal_schedule(
+                att_res = run_docker_attest(
                     paths,
-                    state=state,
-                    fmt="auto",
-                    interval_hours=auto_renew_interval_hours,
                     project=eff_project,
-                    docker_context=eff_ctx,
-                    runner=exec_cmd,
+                    compose_files=compose_files,
+                    target=iso_target,
+                    phase="bootstrap-probe",
+                    state=state,
+                    docker_bin="docker" if runner is not None else None,
+                    runner=(lambda c, t: exec_cmd(c, eff_env, t)),
                     env=eff_env,
                 )
-            if auto_renew_info.get("ok"):
-                state = replace(
-                    state,
-                    autoRenewEnabled=True,
-                    autoRenewBackend=str(auto_renew_info.get("backend") or "unknown"),
-                    autoRenewIntervalHours=int(auto_renew_interval_hours),
+            if not att_res.get("ok"):
+                msg = (
+                    f"ISOLATION_PROBE_RUNNING failed (fail-closed): bootstrap-probe attestation failed: "
+                    f"{', '.join(att_res.get('failures') or [])}"
                 )
+                transition("BLOCKED", {"stage": "ISOLATION_PROBE_RUNNING", "failures": att_res.get("failures") or []})
+                raise OpsError(msg)
+            if isinstance(att_res.get("attestationGeneration"), int):
+                state = replace(state, attestationGeneration=int(att_res["attestationGeneration"]))
+            if (
+                isinstance(att_res.get("engineIdentity"), str)
+                and att_res["engineIdentity"]
+                and not state.dockerEngineId
+                and att_res["engineIdentity"] != state.dockerContext
+            ):
+                state = replace(state, dockerEngineId=att_res["engineIdentity"])
+            if isinstance(att_res.get("effectiveComposeSha256"), str) and att_res["effectiveComposeSha256"]:
+                eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = att_res["effectiveComposeSha256"]
+            if isinstance(att_res.get("engineIdentity"), str) and att_res["engineIdentity"]:
+                eff_env["AIAGENT_ENGINE_IDENTITY"] = att_res["engineIdentity"]
+
+        # 5. ISOLATION_VERIFIED (strict fail-closed verification via config.verify_isolation_attestation)
+        verify_env = {
+            **eff_env,
+            "AIAGENT_ISOLATION_ATTESTATION_FILE": str(iso_target),
+            "AIAGENT_DEPLOYMENT_MODE": mode,
+            "AIAGENT_DEPLOYMENT_IDENTITY": state.deploymentIdentity,
+            "AIAGENT_COMPOSE_PROJECT": state.composeProject,
+        }
+        if state.dockerEngineId:
+            verify_env["AIAGENT_ENGINE_IDENTITY"] = state.dockerEngineId
+        if not verify_env.get("AIAGENT_ATTESTATION_VERIFY_KEY_FILE") and not verify_env.get(
+            "AIAGENT_ATTESTATION_HMAC_KEY_FILE"
+        ):
+            verify_cand = paths.secrets_dir / "attestation_verify_key"
+            hmac_cand = paths.secrets_dir / "attestation_hmac_key"
+            if verify_cand.is_file():
+                verify_env["AIAGENT_ATTESTATION_VERIFY_KEY_FILE"] = str(verify_cand)
+            elif hmac_cand.is_file():
+                verify_env["AIAGENT_ATTESTATION_HMAC_KEY_FILE"] = str(hmac_cand)
+        iso_ok, iso_failures = config.verify_isolation_attestation(verify_env, require_signature=True)
+        if not iso_ok:
+            msg = f"ISOLATION_VERIFIED failed (fail-closed): {', '.join(iso_failures)}"
+            transition("BLOCKED", {"stage": "ISOLATION_VERIFIED", "failures": list(iso_failures)})
+            raise OpsError(msg)
+        transition(
+            "ISOLATION_VERIFIED",
+            {"isolationFile": str(iso_target), "phase": "bootstrap-probe" if mode == "docker" else "kvm"},
+        )
+
+        if no_start:
+            result = {
+                "kind": "ops_bootstrap",
+                "ok": True,
+                "state": state.bootstrapState,
+                "noStart": True,
+                "deploymentState": state.to_dict(),
+                "history": history,
+            }
+            _record_ops_audit(paths, "bootstrap", result)
+            assert_secret_free_payload(result)
+            return result
+
+        # 6. DATABASE_READY (start postgres + run migrate)
+        pg_up = builder.compose("up", "-d", "--wait", "postgres")
+        pg_res = exec_cmd(pg_up, eff_env, 180)
+        if pg_res.returncode != 0:
+            msg = f"DATABASE_READY failed: postgres failed to become healthy: {pg_res.stderr.strip()[-400:]}"
+            transition("FAILED", {"stage": "DATABASE_READY", "reason": msg})
+            raise OpsError(msg)
+        mig_up = builder.compose("up", "--exit-code-from", "migrate", "migrate")
+        mig_res = exec_cmd(mig_up, eff_env, 180)
+        if mig_res.returncode != 0:
+            msg = f"DATABASE_READY failed: migrate exited {mig_res.returncode}: {mig_res.stderr.strip()[-400:]}"
+            transition("FAILED", {"stage": "DATABASE_READY", "reason": msg})
+            raise OpsError(msg)
+        transition("DATABASE_READY", {"postgres": "healthy", "migrate": "completed"})
+
+        # 7. CONTROL_SERVICES_STARTING
+        transition("CONTROL_SERVICES_STARTING", {"services": list(CONTROL_PLANE_SERVICES)})
+        ctrl_up = builder.compose("up", "-d", *CONTROL_PLANE_SERVICES)
+        ctrl_res = exec_cmd(ctrl_up, eff_env, 240)
+        if ctrl_res.returncode != 0:
+            diag_logs = exec_cmd(
+                builder.compose("logs", "--tail", "25", "model-gateway", "tool-gateway"),
+                eff_env,
+                20,
+            )
+            diag_tail = (diag_logs.stdout or diag_logs.stderr or "").strip()[-800:]
+            msg = f"CONTROL_SERVICES_STARTING failed: {ctrl_res.stderr.strip()[-400:]}" + (
+                f" | gateway_logs: {diag_tail}" if diag_tail else ""
+            )
+            transition("FAILED", {"stage": "CONTROL_SERVICES_STARTING", "reason": msg})
+            raise OpsError(msg)
+
+        # 8. FULL_RUNTIME_VERIFIED
+        full_att_res: dict[str, Any] | None = None
+        if mode == "docker":
+            if attest_fn is not None:
+                full_att_res = attest_fn(
+                    paths,
+                    project=eff_project,
+                    compose_files=compose_files,
+                    target=iso_target,
+                    phase="full-runtime",
+                    state=state,
+                    env=eff_env,
+                )
+            else:
+                full_att_res = run_docker_attest(
+                    paths,
+                    project=eff_project,
+                    compose_files=compose_files,
+                    target=iso_target,
+                    phase="full-runtime",
+                    state=state,
+                    docker_bin="docker" if runner is not None else None,
+                    runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                    env=eff_env,
+                )
+            if not full_att_res.get("ok"):
+                msg = (
+                    f"FULL_RUNTIME_VERIFIED failed (fail-closed): full-runtime attestation failed: "
+                    f"{', '.join(full_att_res.get('failures') or [])}"
+                )
+                transition(
+                    "BLOCKED", {"stage": "FULL_RUNTIME_VERIFIED", "failures": full_att_res.get("failures") or []}
+                )
+                raise OpsError(msg)
+            if isinstance(full_att_res.get("attestationGeneration"), int):
+                state = replace(state, attestationGeneration=int(full_att_res["attestationGeneration"]))
+            if (
+                isinstance(full_att_res.get("engineIdentity"), str)
+                and full_att_res["engineIdentity"]
+                and not state.dockerEngineId
+                and full_att_res["engineIdentity"] != state.dockerContext
+            ):
+                state = replace(state, dockerEngineId=full_att_res["engineIdentity"])
+        transition(
+            "FULL_RUNTIME_VERIFIED",
+            {"phase": "full-runtime" if mode == "docker" else "kvm", "attested": True},
+        )
+
+        warnings: list[str] = []
+        auto_renew_info: dict[str, Any] | None = None
+        if mode == "docker":
+            if auto_renew:
+                if schedule_install_fn is not None:
+                    auto_renew_info = schedule_install_fn(
+                        paths,
+                        state=state,
+                        fmt="auto",
+                        interval_hours=auto_renew_interval_hours,
+                        project=eff_project,
+                        docker_context=eff_ctx,
+                        runner=exec_cmd,
+                        env=eff_env,
+                    )
+                else:
+                    auto_renew_info = install_renewal_schedule(
+                        paths,
+                        state=state,
+                        fmt="auto",
+                        interval_hours=auto_renew_interval_hours,
+                        project=eff_project,
+                        docker_context=eff_ctx,
+                        runner=exec_cmd,
+                        env=eff_env,
+                    )
+                if auto_renew_info.get("ok"):
+                    state = replace(
+                        state,
+                        autoRenewEnabled=True,
+                        autoRenewBackend=str(auto_renew_info.get("backend") or "unknown"),
+                        autoRenewIntervalHours=int(auto_renew_interval_hours),
+                    )
+                else:
+                    state = replace(
+                        state,
+                        autoRenewEnabled=False,
+                        autoRenewBackend="unavailable",
+                        autoRenewIntervalHours=int(auto_renew_interval_hours),
+                    )
+                    warnings.append(
+                        "WARNING: could not install automatic attestation renewal schedule; "
+                        "isolation.json expires in 24h and runtime will fail closed unless renewed via "
+                        "'aiagent-ops attest-renew' or 'aiagent-ops renew-schedule --install'."
+                    )
+                save_deployment_state(paths.effective_deploy_state_file, state)
             else:
                 state = replace(
                     state,
                     autoRenewEnabled=False,
-                    autoRenewBackend="unavailable",
+                    autoRenewBackend="disabled",
                     autoRenewIntervalHours=int(auto_renew_interval_hours),
                 )
+                save_deployment_state(paths.effective_deploy_state_file, state)
                 warnings.append(
-                    "WARNING: could not install automatic attestation renewal schedule; "
+                    "WARNING: automatic attestation renewal is disabled (--no-auto-renew); "
                     "isolation.json expires in 24h and runtime will fail closed unless renewed via "
                     "'aiagent-ops attest-renew' or 'aiagent-ops renew-schedule --install'."
                 )
-            save_deployment_state(paths.effective_deploy_state_file, state)
-        else:
-            state = replace(
-                state,
-                autoRenewEnabled=False,
-                autoRenewBackend="disabled",
-                autoRenewIntervalHours=int(auto_renew_interval_hours),
+                auto_renew_info = {
+                    "ok": True,
+                    "enabled": False,
+                    "backend": "disabled",
+                    "warning": warnings[-1],
+                }
+
+        # 9. Bounded readiness verification -> READY | SETUP_REQUIRED | DEGRADED | FAILED
+        ready_url = f"http://127.0.0.1:{int(port)}/readyz"
+        inspect_fn = container_health_fn or (
+            lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env)
+        )
+        readiness = wait_for_readiness(
+            ready_url,
+            timeout_s=readiness_timeout_s,
+            initial_backoff_s=readiness_initial_backoff_s,
+            max_backoff_s=readiness_max_backoff_s,
+            max_attempts=readiness_max_attempts,
+            probe_fn=readyz_probe_fn,
+            inspect_containers_fn=inspect_fn,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+        )
+        prov = _configured_providers(paths, eff_env)
+        raw_last_body = readiness.get("lastBody")
+        last_body: dict[str, Any] = raw_last_body if isinstance(raw_last_body, dict) else {}
+        raw_containers_diag = readiness.get("containers")
+        containers_diag: dict[str, Any] = raw_containers_diag if isinstance(raw_containers_diag, dict) else {}
+        containers_healthy = bool(containers_diag.get("healthy", True))
+
+        next_steps: list[str] = []
+        if not containers_healthy or (not readiness["ready"] and not readiness["setupRequired"]):
+            # NEVER transition to READY or return ok: true when /readyz or container health fails!
+            is_http_200_degraded = (
+                readiness["lastStatus"] == 200
+                and isinstance(readiness.get("lastBody"), dict)
+                and readiness["lastBody"].get("ready") is False
+                and containers_healthy
             )
-            save_deployment_state(paths.effective_deploy_state_file, state)
-            warnings.append(
-                "WARNING: automatic attestation renewal is disabled (--no-auto-renew); "
-                "isolation.json expires in 24h and runtime will fail closed unless renewed via "
-                "'aiagent-ops attest-renew' or 'aiagent-ops renew-schedule --install'."
+            final_state = "DEGRADED" if is_http_200_degraded else "FAILED"
+            next_steps.append(
+                f"Inspect container logs (`aiagent-ops logs`) and resolve readiness failure "
+                f"(reason={readiness['failureReason']}, status={readiness['lastStatus']}, err={readiness['lastError']})."
             )
-            auto_renew_info = {
-                "ok": True,
-                "enabled": False,
-                "backend": "disabled",
-                "warning": warnings[-1],
+            transition(
+                final_state,
+                {
+                    "readyzStatus": readiness["lastStatus"],
+                    "readyzReady": False,
+                    "failureReason": readiness["failureReason"],
+                    "containersHealthy": containers_healthy,
+                },
+            )
+            result = {
+                "kind": "ops_bootstrap",
+                "ok": False,
+                "ready": False,
+                "setupRequired": False,
+                "state": state.bootstrapState,
+                "deploymentState": state.to_dict(),
+                "readyzUrl": ready_url,
+                "readyzStatus": readiness["lastStatus"],
+                "readiness": readiness,
+                "realProviderConfigured": prov["realProviderConfigured"],
+                "nextSteps": next_steps,
+                "warnings": warnings,
+                "autoRenew": auto_renew_info,
+                "fullRuntimeAttestation": full_att_res,
+                "history": history,
             }
+            _record_ops_audit(paths, "bootstrap", result)
+            assert_secret_free_payload(result)
+            return result
 
-    # 9. Bounded readiness verification -> READY | SETUP_REQUIRED | DEGRADED | FAILED
-    ready_url = f"http://127.0.0.1:{int(port)}/readyz"
-    inspect_fn = container_health_fn or (
-        lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env)
-    )
-    readiness = wait_for_readiness(
-        ready_url,
-        timeout_s=readiness_timeout_s,
-        initial_backoff_s=readiness_initial_backoff_s,
-        max_backoff_s=readiness_max_backoff_s,
-        max_attempts=readiness_max_attempts,
-        probe_fn=readyz_probe_fn,
-        inspect_containers_fn=inspect_fn,
-        sleep_fn=sleep_fn,
-        monotonic_fn=monotonic_fn,
-    )
-    prov = _configured_providers(paths, eff_env)
-    raw_last_body = readiness.get("lastBody")
-    last_body: dict[str, Any] = raw_last_body if isinstance(raw_last_body, dict) else {}
-    raw_containers_diag = readiness.get("containers")
-    containers_diag: dict[str, Any] = raw_containers_diag if isinstance(raw_containers_diag, dict) else {}
-    containers_healthy = bool(containers_diag.get("healthy", True))
+        owner_unregistered = last_body.get("ownerRegistered") is False
+        needs_setup = readiness["setupRequired"] or not prov["realProviderConfigured"] or owner_unregistered
+        if needs_setup:
+            if not prov["realProviderConfigured"]:
+                next_steps.append(
+                    f"Populate an LLM API key file (e.g. {paths.secrets_dir / 'anthropic_api_key'}) and restart model-gateway."
+                )
+            if owner_unregistered:
+                next_steps.append("Complete initial owner registration via the setup console or `aiagent-admin`.")
+            transition(
+                "SETUP_REQUIRED",
+                {
+                    "readyzStatus": readiness["lastStatus"],
+                    "readyzReady": readiness["ready"],
+                    "realProviderConfigured": prov["realProviderConfigured"],
+                    "ownerRegistered": not owner_unregistered,
+                },
+            )
+            result = {
+                "kind": "ops_bootstrap",
+                "ok": True,
+                "ready": False,
+                "setupRequired": True,
+                "state": state.bootstrapState,
+                "deploymentState": state.to_dict(),
+                "readyzUrl": ready_url,
+                "readyzStatus": readiness["lastStatus"],
+                "readiness": readiness,
+                "realProviderConfigured": prov["realProviderConfigured"],
+                "nextSteps": next_steps,
+                "warnings": warnings,
+                "autoRenew": auto_renew_info,
+                "fullRuntimeAttestation": full_att_res,
+                "history": history,
+            }
+            _record_ops_audit(paths, "bootstrap", result)
+            assert_secret_free_payload(result)
+            return result
 
-    next_steps: list[str] = []
-    if not containers_healthy or (not readiness["ready"] and not readiness["setupRequired"]):
-        # NEVER transition to READY or return ok: true when /readyz or container health fails!
-        is_http_200_degraded = (
-            readiness["lastStatus"] == 200
-            and isinstance(readiness.get("lastBody"), dict)
-            and readiness["lastBody"].get("ready") is False
-            and containers_healthy
-        )
-        final_state = "DEGRADED" if is_http_200_degraded else "FAILED"
-        next_steps.append(
-            f"Inspect container logs (`aiagent-ops logs`) and resolve readiness failure "
-            f"(reason={readiness['failureReason']}, status={readiness['lastStatus']}, err={readiness['lastError']})."
-        )
         transition(
-            final_state,
+            "READY",
             {
                 "readyzStatus": readiness["lastStatus"],
-                "readyzReady": False,
-                "failureReason": readiness["failureReason"],
-                "containersHealthy": containers_healthy,
+                "readyzReady": True,
+                "realProviderConfigured": prov["realProviderConfigured"],
             },
         )
         result = {
             "kind": "ops_bootstrap",
-            "ok": False,
-            "ready": False,
+            "ok": True,
+            "ready": True,
             "setupRequired": False,
             "state": state.bootstrapState,
             "deploymentState": state.to_dict(),
@@ -2718,74 +2824,6 @@ def cold_bootstrap(
         _record_ops_audit(paths, "bootstrap", result)
         assert_secret_free_payload(result)
         return result
-
-    owner_unregistered = last_body.get("ownerRegistered") is False
-    needs_setup = readiness["setupRequired"] or not prov["realProviderConfigured"] or owner_unregistered
-    if needs_setup:
-        if not prov["realProviderConfigured"]:
-            next_steps.append(
-                f"Populate an LLM API key file (e.g. {paths.secrets_dir / 'anthropic_api_key'}) and restart model-gateway."
-            )
-        if owner_unregistered:
-            next_steps.append("Complete initial owner registration via the setup console or `aiagent-admin`.")
-        transition(
-            "SETUP_REQUIRED",
-            {
-                "readyzStatus": readiness["lastStatus"],
-                "readyzReady": readiness["ready"],
-                "realProviderConfigured": prov["realProviderConfigured"],
-                "ownerRegistered": not owner_unregistered,
-            },
-        )
-        result = {
-            "kind": "ops_bootstrap",
-            "ok": True,
-            "ready": False,
-            "setupRequired": True,
-            "state": state.bootstrapState,
-            "deploymentState": state.to_dict(),
-            "readyzUrl": ready_url,
-            "readyzStatus": readiness["lastStatus"],
-            "readiness": readiness,
-            "realProviderConfigured": prov["realProviderConfigured"],
-            "nextSteps": next_steps,
-            "warnings": warnings,
-            "autoRenew": auto_renew_info,
-            "fullRuntimeAttestation": full_att_res,
-            "history": history,
-        }
-        _record_ops_audit(paths, "bootstrap", result)
-        assert_secret_free_payload(result)
-        return result
-
-    transition(
-        "READY",
-        {
-            "readyzStatus": readiness["lastStatus"],
-            "readyzReady": True,
-            "realProviderConfigured": prov["realProviderConfigured"],
-        },
-    )
-    result = {
-        "kind": "ops_bootstrap",
-        "ok": True,
-        "ready": True,
-        "setupRequired": False,
-        "state": state.bootstrapState,
-        "deploymentState": state.to_dict(),
-        "readyzUrl": ready_url,
-        "readyzStatus": readiness["lastStatus"],
-        "readiness": readiness,
-        "realProviderConfigured": prov["realProviderConfigured"],
-        "nextSteps": next_steps,
-        "warnings": warnings,
-        "autoRenew": auto_renew_info,
-        "fullRuntimeAttestation": full_att_res,
-        "history": history,
-    }
-    _record_ops_audit(paths, "bootstrap", result)
-    assert_secret_free_payload(result)
-    return result
 
 
 def _ensure_dev_secrets(paths: DeployPaths) -> dict[str, Any]:
@@ -2942,56 +2980,104 @@ def start_services(
     state: DeploymentState | None = None,
 ) -> dict[str, Any]:
     """Start compose stack after enforcing fail-closed production preflight (DEP-02, DEP-07, R1-08)."""
-    eff_state = state if state is not None else load_deployment_state(paths.effective_deploy_state_file)
-    prof = resolve_profile(profile if profile is not None else (eff_state.profile if eff_state else "development"))
-    eff_project = project if project is not None else (eff_state.composeProject if eff_state else "aiagent")
-    is_prod = prof == "production"
-    eff_env = _compose_env_for(paths, prof, state=eff_state, extra_env=env)
+    with _attestation_lifecycle_lock(paths, blocking=True):
+        eff_state = state if state is not None else load_deployment_state(paths.effective_deploy_state_file)
+        prof = resolve_profile(profile if profile is not None else (eff_state.profile if eff_state else "development"))
+        eff_project = project if project is not None else (eff_state.composeProject if eff_state else "aiagent")
+        is_prod = prof == "production"
+        eff_env = _compose_env_for(paths, prof, state=eff_state, extra_env=env)
+        mode = eff_state.deploymentMode if eff_state is not None else config.deployment_mode(eff_env)
 
-    if is_prod:
-        verify_production_preflight(paths, env=eff_env, owner_dsn=owner_dsn)
-        # Ensure production hard-offs are never overridden via compose env (R6-A A-05: semantic_memory is conditional on opt-in + verified preconditions).
-        sem_ok, _ = config.semantic_memory_availability_decision(profile=prof, env=eff_env)
-        if not sem_ok:
-            eff_env["AIAGENT_MEMORY_SEMANTIC_ENABLED"] = "0"
-        auto_ok, _ = config.semantic_autosave_availability_decision(profile=prof, env=eff_env)
-        if not auto_ok:
-            eff_env["AIAGENT_MEMORY_AUTOSAVE_ENABLED"] = "0"
-        for hard_off in (
-            "AIAGENT_WATCH_AUTO_DISPATCH_ENABLED",
-            "AIAGENT_EVENT_INGESTION_ENABLED",
-            "AIAGENT_EVENT_INGESTION_AUTO_WORKER",
-            "AIAGENT_DEVICE_ENABLED",
-        ):
-            eff_env[hard_off] = "0"
+        builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
+        eff_env = builder.build_env(eff_env)
 
-    builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
-    eff_env = builder.build_env(eff_env)
+        if is_prod:
+            if eff_state is not None and mode == "docker":
+                verify_production_preflight(paths, env=eff_env, owner_dsn=owner_dsn, skip_attestation=True)
+                probe_up = _run_cmd(
+                    builder.compose("up", "-d", "--no-deps", "cell"),
+                    cwd=paths.repo_root,
+                    env=eff_env,
+                    timeout=120,
+                )
+                if probe_up.returncode != 0:
+                    raise OpsError(
+                        f"compose start probe cell failed (rc={probe_up.returncode}): {probe_up.stderr.strip()[-600:]}"
+                    )
+                probe_att = run_docker_attest(
+                    paths,
+                    project=eff_project,
+                    compose_files=builder.compose_files,
+                    target=paths.isolation_file,
+                    phase="bootstrap-probe",
+                    state=eff_state,
+                    env=eff_env,
+                )
+                if not probe_att.get("ok"):
+                    raise OpsError(
+                        f"start bootstrap-probe attestation failed: {', '.join(probe_att.get('failures') or [])}"
+                    )
+                if isinstance(probe_att.get("attestationGeneration"), int):
+                    eff_state = replace(eff_state, attestationGeneration=int(probe_att["attestationGeneration"]))
+                if isinstance(probe_att.get("effectiveComposeSha256"), str) and probe_att["effectiveComposeSha256"]:
+                    eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = probe_att["effectiveComposeSha256"]
+            verify_production_preflight(paths, env=eff_env, owner_dsn=owner_dsn)
+            # Ensure production hard-offs are never overridden via compose env (R6-A A-05: semantic_memory is conditional on opt-in + verified preconditions).
+            sem_ok, _ = config.semantic_memory_availability_decision(profile=prof, env=eff_env)
+            if not sem_ok:
+                eff_env["AIAGENT_MEMORY_SEMANTIC_ENABLED"] = "0"
+            auto_ok, _ = config.semantic_autosave_availability_decision(profile=prof, env=eff_env)
+            if not auto_ok:
+                eff_env["AIAGENT_MEMORY_AUTOSAVE_ENABLED"] = "0"
+            for hard_off in (
+                "AIAGENT_WATCH_AUTO_DISPATCH_ENABLED",
+                "AIAGENT_EVENT_INGESTION_ENABLED",
+                "AIAGENT_EVENT_INGESTION_AUTO_WORKER",
+                "AIAGENT_DEVICE_ENABLED",
+            ):
+                eff_env[hard_off] = "0"
 
-    vol_name = eff_env.get("AIAGENT_MEMORY_TOMBSTONE_VOLUME", "aiagent-memory-tombstones")
-    _run_cmd(builder.volume_create(vol_name), env=eff_env, timeout=30)
+        vol_name = eff_env.get("AIAGENT_MEMORY_TOMBSTONE_VOLUME", "aiagent-memory-tombstones")
+        _run_cmd(builder.volume_create(vol_name), env=eff_env, timeout=30)
 
-    args = ["up", "-d"]
-    if wait:
-        args.append("--wait")
-    cmd = builder.compose(*args)
-    res = _run_cmd(cmd, cwd=paths.repo_root, env=eff_env, timeout=300)
-    if res.returncode != 0:
-        raise OpsError(f"compose start failed (rc={res.returncode}): {res.stderr.strip()[-600:]}")
-    report = {
-        "kind": "ops_start",
-        "ok": True,
-        "profile": prof,
-        "environmentLabel": environment_label(prof, deployment_mode=eff_state.deploymentMode if eff_state else None),
-        "isProduction": is_prod,
-        "project": eff_project,
-        "resourceProfile": eff_state.resourceProfile if eff_state else None,
-        "deploymentMode": eff_state.deploymentMode if eff_state else config.deployment_mode(eff_env),
-        "composeFiles": [str(p) for p in _compose_files_for(paths, prof, state=eff_state)],
-        "features": evaluate_features(prof, eff_env, paths=paths),
-    }
-    _record_ops_audit(paths, "start", report)
-    return report
+        args = ["up", "-d"]
+        if wait:
+            args.append("--wait")
+        cmd = builder.compose(*args)
+        res = _run_cmd(cmd, cwd=paths.repo_root, env=eff_env, timeout=300)
+        if res.returncode != 0:
+            raise OpsError(f"compose start failed (rc={res.returncode}): {res.stderr.strip()[-600:]}")
+        if is_prod and eff_state is not None and mode == "docker" and wait:
+            full_att = run_docker_attest(
+                paths,
+                project=eff_project,
+                compose_files=builder.compose_files,
+                target=paths.isolation_file,
+                phase="full-runtime",
+                state=eff_state,
+                env=eff_env,
+            )
+            if not full_att.get("ok"):
+                raise OpsError(
+                    f"start failed (fail-closed): full-runtime attestation failed: "
+                    f"{', '.join(full_att.get('failures') or [])}"
+                )
+        report = {
+            "kind": "ops_start",
+            "ok": True,
+            "profile": prof,
+            "environmentLabel": environment_label(
+                prof, deployment_mode=eff_state.deploymentMode if eff_state else None
+            ),
+            "isProduction": is_prod,
+            "project": eff_project,
+            "resourceProfile": eff_state.resourceProfile if eff_state else None,
+            "deploymentMode": mode,
+            "composeFiles": [str(p) for p in _compose_files_for(paths, prof, state=eff_state)],
+            "features": evaluate_features(prof, eff_env, paths=paths),
+        }
+        _record_ops_audit(paths, "start", report)
+        return report
 
 
 def stop_services(
@@ -3005,26 +3091,27 @@ def stop_services(
     """Graceful drain & stop without removing persistent volumes (DEP-06, R1-08)."""
     if drain_seconds < 1 or drain_seconds > 600:
         raise OpsError("drain_seconds must be between 1 and 600")
-    eff_state = state if state is not None else load_deployment_state(paths.effective_deploy_state_file)
-    prof = resolve_profile(profile if profile is not None else (eff_state.profile if eff_state else "development"))
-    eff_project = project if project is not None else (eff_state.composeProject if eff_state else "aiagent")
-    builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
-    stop_env = builder.build_env(_compose_env_for(paths, prof, state=eff_state))
-    cmd = builder.compose("stop", "-t", str(drain_seconds))
-    res = _run_cmd(cmd, cwd=paths.repo_root, env=stop_env, timeout=drain_seconds + 60)
-    if res.returncode != 0:
-        raise OpsError(f"compose stop failed (rc={res.returncode}): {res.stderr.strip()[-500:]}")
-    report = {
-        "kind": "ops_stop",
-        "ok": True,
-        "profile": prof,
-        "project": eff_project,
-        "resourceProfile": eff_state.resourceProfile if eff_state else None,
-        "drainSeconds": drain_seconds,
-        "volumesPreserved": True,
-    }
-    _record_ops_audit(paths, "stop", report)
-    return report
+    with _attestation_lifecycle_lock(paths, blocking=True):
+        eff_state = state if state is not None else load_deployment_state(paths.effective_deploy_state_file)
+        prof = resolve_profile(profile if profile is not None else (eff_state.profile if eff_state else "development"))
+        eff_project = project if project is not None else (eff_state.composeProject if eff_state else "aiagent")
+        builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
+        stop_env = builder.build_env(_compose_env_for(paths, prof, state=eff_state))
+        cmd = builder.compose("stop", "-t", str(drain_seconds))
+        res = _run_cmd(cmd, cwd=paths.repo_root, env=stop_env, timeout=drain_seconds + 60)
+        if res.returncode != 0:
+            raise OpsError(f"compose stop failed (rc={res.returncode}): {res.stderr.strip()[-500:]}")
+        report = {
+            "kind": "ops_stop",
+            "ok": True,
+            "profile": prof,
+            "project": eff_project,
+            "resourceProfile": eff_state.resourceProfile if eff_state else None,
+            "drainSeconds": drain_seconds,
+            "volumesPreserved": True,
+        }
+        _record_ops_audit(paths, "stop", report)
+        return report
 
 
 def _probe_http_json(url: str, *, timeout: float = 2.5) -> tuple[int | None, dict[str, Any] | None, str | None]:
@@ -3908,6 +3995,53 @@ def renew_docker_attestation(
             "targetPath": str(eff_target),
         }
 
+    with _attestation_lifecycle_lock(paths, blocking=False) as lock_acquired:
+        if not lock_acquired:
+            return {
+                "kind": "ops_attest_renew",
+                "ok": True,
+                "skipped": True,
+                "reason": "lifecycle_operation_in_progress",
+                "renewed": False,
+                "driftDetected": False,
+                "path": str(eff_target),
+                "dockerContext": builder.docker_context,
+            }
+        return _renew_docker_attestation_locked(
+            paths=paths,
+            eff_state=eff_state,
+            prof=prof,
+            eff_project=eff_project,
+            builder=builder,
+            eff_target=eff_target,
+            expected_deployment_identity=expected_deployment_identity,
+            ttl_seconds=ttl_seconds,
+            min_remaining_seconds=min_remaining_seconds,
+            remaining=remaining,
+            docker_bin=docker_bin,
+            runner=runner,
+            probe_fn=probe_fn,
+            env=env,
+        )
+
+
+def _renew_docker_attestation_locked(
+    *,
+    paths: DeployPaths,
+    eff_state: DeploymentState | None,
+    prof: str,
+    eff_project: str,
+    builder: DockerCommandBuilder,
+    eff_target: Path,
+    expected_deployment_identity: str | None,
+    ttl_seconds: int,
+    min_remaining_seconds: int,
+    remaining: float | None,
+    docker_bin: str | None,
+    runner: docker_attestation.CommandRunner | None,
+    probe_fn: Callable[..., dict[str, Any]] | None,
+    env: dict[str, str] | None,
+) -> dict[str, Any]:
     # Stage A: ALWAYS run live drift check when not dry_run (never short-circuit solely on TTL!)
     drift = check_docker_attestation_drift(
         paths,
@@ -4073,6 +4207,55 @@ def run_drift_check(
             "elapsedMs": round((time.monotonic() - t0) * 1000.0, 2),
         }
 
+    with _attestation_lifecycle_lock(paths, blocking=False) as lock_acquired:
+        if not lock_acquired:
+            return {
+                "kind": "ops_attest_drift_check",
+                "ok": True,
+                "skipped": True,
+                "reason": "lifecycle_operation_in_progress",
+                "driftDetected": False,
+                "revoked": False,
+                "renewed": False,
+                "elapsedMs": round((time.monotonic() - t0) * 1000.0, 2),
+                "path": str(eff_target),
+                "dockerContext": builder.docker_context,
+            }
+        return _run_drift_check_locked(
+            paths=paths,
+            t0=t0,
+            eff_state=eff_state,
+            prof=prof,
+            eff_project=eff_project,
+            builder=builder,
+            eff_target=eff_target,
+            expected_deployment_identity=expected_deployment_identity,
+            ttl_seconds=ttl_seconds,
+            re_attest_on_drift=re_attest_on_drift,
+            docker_bin=docker_bin,
+            runner=runner,
+            probe_fn=probe_fn,
+            env=env,
+        )
+
+
+def _run_drift_check_locked(
+    *,
+    paths: DeployPaths,
+    t0: float,
+    eff_state: DeploymentState | None,
+    prof: str,
+    eff_project: str,
+    builder: DockerCommandBuilder,
+    eff_target: Path,
+    expected_deployment_identity: str | None,
+    ttl_seconds: int,
+    re_attest_on_drift: bool,
+    docker_bin: str | None,
+    runner: docker_attestation.CommandRunner | None,
+    probe_fn: Callable[..., dict[str, Any]] | None,
+    env: dict[str, str] | None,
+) -> dict[str, Any]:
     drift = check_docker_attestation_drift(
         paths,
         state=eff_state,
@@ -5066,120 +5249,122 @@ def restart_services(
             "renewsAttestation": (eff_state.deploymentMode if eff_state else "docker") == "docker",
         }
 
-    def exec_cmd(
-        cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
-    ) -> subprocess.CompletedProcess[str]:
-        if runner is not None:
-            return runner(cmd, cmd_env, timeout)
-        return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
+    with _attestation_lifecycle_lock(paths, blocking=True):
 
-    stop_res = exec_cmd(builder.compose("stop", "-t", str(drain_seconds)), eff_env, drain_seconds + 60)
-    if stop_res.returncode != 0:
-        raise OpsError(f"restart stop failed (rc={stop_res.returncode}): {stop_res.stderr.strip()[-400:]}")
+        def exec_cmd(
+            cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
+        ) -> subprocess.CompletedProcess[str]:
+            if runner is not None:
+                return runner(cmd, cmd_env, timeout)
+            return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
 
-    mode = eff_state.deploymentMode if eff_state is not None else "docker"
-    if eff_state is not None:
-        eff_state = replace(eff_state, deploymentGeneration=int(eff_state.deploymentGeneration) + 1)
-        save_deployment_state(paths.effective_deploy_state_file, eff_state)
-    if mode == "docker":
-        sign_key, verify_key = _resolve_signing_and_verify_keys(paths, eff_env)
-        docker_attestation.handle_attestation_failure(
-            paths.isolation_file,
-            verify_key=verify_key,
-            signing_key=sign_key,
-            reason=docker_attestation.AttestationFailureReason.CONTAINER_RECREATED,
-            diagnostic_summary="containers recreated during restart",
+        stop_res = exec_cmd(builder.compose("stop", "-t", str(drain_seconds)), eff_env, drain_seconds + 60)
+        if stop_res.returncode != 0:
+            raise OpsError(f"restart stop failed (rc={stop_res.returncode}): {stop_res.stderr.strip()[-400:]}")
+
+        mode = eff_state.deploymentMode if eff_state is not None else "docker"
+        if eff_state is not None:
+            eff_state = replace(eff_state, deploymentGeneration=int(eff_state.deploymentGeneration) + 1)
+            save_deployment_state(paths.effective_deploy_state_file, eff_state)
+        if mode == "docker":
+            sign_key, verify_key = _resolve_signing_and_verify_keys(paths, eff_env)
+            docker_attestation.handle_attestation_failure(
+                paths.isolation_file,
+                verify_key=verify_key,
+                signing_key=sign_key,
+                reason=docker_attestation.AttestationFailureReason.CONTAINER_RECREATED,
+                diagnostic_summary="containers recreated during restart",
+            )
+            # Re-establish bootstrap-probe (still denies all untrusted admission) so control services can boot cleanly
+            # before upgrading to full-runtime attestation.
+            if attest_fn is None:
+                probe_up = exec_cmd(builder.compose("up", "-d", "--no-deps", "cell"), eff_env, 120)
+                if probe_up.returncode != 0:
+                    raise OpsError(
+                        f"restart probe cell start failed (rc={probe_up.returncode}): {probe_up.stderr.strip()[-400:]}"
+                    )
+                probe_att = run_docker_attest(
+                    paths,
+                    project=eff_project,
+                    compose_files=builder.compose_files,
+                    target=paths.isolation_file,
+                    phase="bootstrap-probe",
+                    state=eff_state,
+                    docker_bin="docker" if runner is not None else None,
+                    runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                    env=eff_env,
+                )
+                if not probe_att.get("ok"):
+                    raise OpsError(
+                        f"restart bootstrap-probe attestation failed: {', '.join(probe_att.get('failures') or [])}"
+                    )
+                if eff_state is not None and isinstance(probe_att.get("attestationGeneration"), int):
+                    eff_state = replace(eff_state, attestationGeneration=int(probe_att["attestationGeneration"]))
+                if isinstance(probe_att.get("effectiveComposeSha256"), str) and probe_att["effectiveComposeSha256"]:
+                    eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = probe_att["effectiveComposeSha256"]
+
+        start_res = exec_cmd(builder.compose("up", "-d", "--wait"), eff_env, 240)
+        if start_res.returncode != 0:
+            raise OpsError(f"restart start failed (rc={start_res.returncode}): {start_res.stderr.strip()[-400:]}")
+
+        att_res: dict[str, Any] | None = None
+        if mode == "docker":
+            if attest_fn is not None:
+                att_res = attest_fn(
+                    paths,
+                    project=eff_project,
+                    compose_files=builder.compose_files,
+                    target=paths.isolation_file,
+                    phase="full-runtime",
+                    state=eff_state,
+                    env=eff_env,
+                )
+            else:
+                att_res = run_docker_attest(
+                    paths,
+                    project=eff_project,
+                    compose_files=builder.compose_files,
+                    target=paths.isolation_file,
+                    phase="full-runtime",
+                    state=eff_state,
+                    docker_bin="docker" if runner is not None else None,
+                    runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                    env=eff_env,
+                )
+            if not att_res.get("ok"):
+                raise OpsError(
+                    f"restart failed (fail-closed): attestation renewal failed: {', '.join(att_res.get('failures') or [])}"
+                )
+            if eff_state is not None and isinstance(att_res.get("attestationGeneration"), int):
+                eff_state = replace(eff_state, attestationGeneration=int(att_res["attestationGeneration"]))
+
+        port = eff_state.port if eff_state is not None else 8080
+        ready_url = f"http://127.0.0.1:{int(port)}/readyz"
+        readiness = wait_for_readiness(
+            ready_url,
+            timeout_s=readiness_timeout_s,
+            probe_fn=readyz_probe_fn,
+            inspect_containers_fn=lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env),
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
         )
-        # Re-establish bootstrap-probe (still denies all untrusted admission) so control services can boot cleanly
-        # before upgrading to full-runtime attestation.
-        if attest_fn is None:
-            probe_up = exec_cmd(builder.compose("up", "-d", "--no-deps", "cell"), eff_env, 120)
-            if probe_up.returncode != 0:
-                raise OpsError(
-                    f"restart probe cell start failed (rc={probe_up.returncode}): {probe_up.stderr.strip()[-400:]}"
-                )
-            probe_att = run_docker_attest(
-                paths,
-                project=eff_project,
-                compose_files=builder.compose_files,
-                target=paths.isolation_file,
-                phase="bootstrap-probe",
-                state=eff_state,
-                docker_bin="docker" if runner is not None else None,
-                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
-                env=eff_env,
-            )
-            if not probe_att.get("ok"):
-                raise OpsError(
-                    f"restart bootstrap-probe attestation failed: {', '.join(probe_att.get('failures') or [])}"
-                )
-            if eff_state is not None and isinstance(probe_att.get("attestationGeneration"), int):
-                eff_state = replace(eff_state, attestationGeneration=int(probe_att["attestationGeneration"]))
-            if isinstance(probe_att.get("effectiveComposeSha256"), str) and probe_att["effectiveComposeSha256"]:
-                eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = probe_att["effectiveComposeSha256"]
-
-    start_res = exec_cmd(builder.compose("up", "-d", "--wait"), eff_env, 240)
-    if start_res.returncode != 0:
-        raise OpsError(f"restart start failed (rc={start_res.returncode}): {start_res.stderr.strip()[-400:]}")
-
-    att_res: dict[str, Any] | None = None
-    if mode == "docker":
-        if attest_fn is not None:
-            att_res = attest_fn(
-                paths,
-                project=eff_project,
-                compose_files=builder.compose_files,
-                target=paths.isolation_file,
-                phase="full-runtime",
-                state=eff_state,
-                env=eff_env,
-            )
-        else:
-            att_res = run_docker_attest(
-                paths,
-                project=eff_project,
-                compose_files=builder.compose_files,
-                target=paths.isolation_file,
-                phase="full-runtime",
-                state=eff_state,
-                docker_bin="docker" if runner is not None else None,
-                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
-                env=eff_env,
-            )
-        if not att_res.get("ok"):
-            raise OpsError(
-                f"restart failed (fail-closed): attestation renewal failed: {', '.join(att_res.get('failures') or [])}"
-            )
-        if eff_state is not None and isinstance(att_res.get("attestationGeneration"), int):
-            eff_state = replace(eff_state, attestationGeneration=int(att_res["attestationGeneration"]))
-
-    port = eff_state.port if eff_state is not None else 8080
-    ready_url = f"http://127.0.0.1:{int(port)}/readyz"
-    readiness = wait_for_readiness(
-        ready_url,
-        timeout_s=readiness_timeout_s,
-        probe_fn=readyz_probe_fn,
-        inspect_containers_fn=lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env),
-        sleep_fn=sleep_fn,
-        monotonic_fn=monotonic_fn,
-    )
-    ok = bool(readiness["ready"] or readiness["setupRequired"])
-    report = {
-        "kind": "ops_restart",
-        "ok": ok,
-        "state": "READY" if readiness["ready"] else ("SETUP_REQUIRED" if readiness["setupRequired"] else "FAILED"),
-        "profile": prof,
-        "project": eff_project,
-        "dockerContext": builder.docker_context,
-        "resourceProfile": eff_state.resourceProfile if eff_state else None,
-        "composeFiles": [str(p) for p in builder.compose_files],
-        "deploymentGeneration": eff_state.deploymentGeneration if eff_state else None,
-        "attestation": att_res,
-        "readiness": readiness,
-    }
-    _record_ops_audit(paths, "restart", report)
-    assert_secret_free_payload(report)
-    return report
+        ok = bool(readiness["ready"] or readiness["setupRequired"])
+        report = {
+            "kind": "ops_restart",
+            "ok": ok,
+            "state": "READY" if readiness["ready"] else ("SETUP_REQUIRED" if readiness["setupRequired"] else "FAILED"),
+            "profile": prof,
+            "project": eff_project,
+            "dockerContext": builder.docker_context,
+            "resourceProfile": eff_state.resourceProfile if eff_state else None,
+            "composeFiles": [str(p) for p in builder.compose_files],
+            "deploymentGeneration": eff_state.deploymentGeneration if eff_state else None,
+            "attestation": att_res,
+            "readiness": readiness,
+        }
+        _record_ops_audit(paths, "restart", report)
+        assert_secret_free_payload(report)
+        return report
 
 
 def update_deployment(
@@ -5249,160 +5434,162 @@ def update_deployment(
             "autoRollback": False,
         }
 
-    def exec_cmd(
-        cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
-    ) -> subprocess.CompletedProcess[str]:
-        if runner is not None:
-            return runner(cmd, cmd_env, timeout)
-        return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
+    with _attestation_lifecycle_lock(paths, blocking=True):
 
-    # 1. Verify Docker Engine identity
-    engine_info = verify_docker_engine_identity(
-        builder,
-        expected_engine_id=eff_state.dockerEngineId if eff_state and eff_state.dockerEngineId else None,
-        runner=exec_cmd,
-        env=eff_env,
-    )
+        def exec_cmd(
+            cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
+        ) -> subprocess.CompletedProcess[str]:
+            if runner is not None:
+                return runner(cmd, cmd_env, timeout)
+            return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
 
-    # 2. Backup (when requested)
-    backup_info: dict[str, Any] | None = None
-    if backup_dir is not None and owner_dsn is not None:
-        bak = backup_fn or backup
-        backup_info = bak(paths, owner_dsn, backup_dir)
-
-    # 3. Pull & verify image identity
-    if not skip_pull:
-        pull_res = exec_cmd(builder.compose("pull"), eff_env, 600)
-        if pull_res.returncode != 0:
-            raise OpsError(f"update image pull failed: {pull_res.stderr.strip()[-400:]}")
-    image_prefix = eff_state.imagePrefix if eff_state else "aiagent"
-    image_tag = eff_state.imageTag if eff_state else "dev"
-    image_digests: dict[str, str] = {}
-    for svc_img in BOOTSTRAP_REQUIRED_IMAGES:
-        ref = f"{image_prefix}/{svc_img}:{image_tag}"
-        insp = exec_cmd(builder.image_inspect(ref, "--format", "{{.Id}}"), eff_env, 20)
-        if insp.returncode != 0:
-            raise OpsError(f"update image identity verification failed for {ref}: {insp.stderr.strip()}")
-        image_digests[ref] = insp.stdout.strip()
-
-    # 4. Graceful drain
-    stop_res = exec_cmd(builder.compose("stop", "-t", str(drain_seconds)), eff_env, drain_seconds + 60)
-    if stop_res.returncode != 0:
-        raise OpsError(f"update graceful drain failed: {stop_res.stderr.strip()[-400:]}")
-
-    # 5. Forward-only schema upgrade (fail closed if schema incompatible; NO unsafe auto-rollback)
-    schema_out: dict[str, Any] | None = None
-    if owner_dsn is not None:
-        upg = upgrade_fn or upgrade
-        schema_out = upg(paths, owner_dsn, mode=mode, dry_run=False)
-
-    # 6. Bump deploymentGeneration, revoke stale attestation (CONTAINER_RECREATED) & recreate containers
-    if eff_state is not None:
-        eff_state = replace(eff_state, deploymentGeneration=int(eff_state.deploymentGeneration) + 1)
-        save_deployment_state(paths.effective_deploy_state_file, eff_state)
-    if deploy_mode == "docker":
-        sign_key, verify_key = _resolve_signing_and_verify_keys(paths, eff_env)
-        docker_attestation.handle_attestation_failure(
-            paths.isolation_file,
-            verify_key=verify_key,
-            signing_key=sign_key,
-            reason=docker_attestation.AttestationFailureReason.CONTAINER_RECREATED,
-            diagnostic_summary="containers recreated during update",
+        # 1. Verify Docker Engine identity
+        engine_info = verify_docker_engine_identity(
+            builder,
+            expected_engine_id=eff_state.dockerEngineId if eff_state and eff_state.dockerEngineId else None,
+            runner=exec_cmd,
+            env=eff_env,
         )
-        if attest_fn is None:
-            probe_up = exec_cmd(builder.compose("up", "-d", "--no-deps", "cell"), eff_env, 120)
-            if probe_up.returncode != 0:
-                raise OpsError(
-                    f"update probe cell start failed (rc={probe_up.returncode}): {probe_up.stderr.strip()[-400:]}"
+
+        # 2. Backup (when requested)
+        backup_info: dict[str, Any] | None = None
+        if backup_dir is not None and owner_dsn is not None:
+            bak = backup_fn or backup
+            backup_info = bak(paths, owner_dsn, backup_dir)
+
+        # 3. Pull & verify image identity
+        if not skip_pull:
+            pull_res = exec_cmd(builder.compose("pull"), eff_env, 600)
+            if pull_res.returncode != 0:
+                raise OpsError(f"update image pull failed: {pull_res.stderr.strip()[-400:]}")
+        image_prefix = eff_state.imagePrefix if eff_state else "aiagent"
+        image_tag = eff_state.imageTag if eff_state else "dev"
+        image_digests: dict[str, str] = {}
+        for svc_img in BOOTSTRAP_REQUIRED_IMAGES:
+            ref = f"{image_prefix}/{svc_img}:{image_tag}"
+            insp = exec_cmd(builder.image_inspect(ref, "--format", "{{.Id}}"), eff_env, 20)
+            if insp.returncode != 0:
+                raise OpsError(f"update image identity verification failed for {ref}: {insp.stderr.strip()}")
+            image_digests[ref] = insp.stdout.strip()
+
+        # 4. Graceful drain
+        stop_res = exec_cmd(builder.compose("stop", "-t", str(drain_seconds)), eff_env, drain_seconds + 60)
+        if stop_res.returncode != 0:
+            raise OpsError(f"update graceful drain failed: {stop_res.stderr.strip()[-400:]}")
+
+        # 5. Forward-only schema upgrade (fail closed if schema incompatible; NO unsafe auto-rollback)
+        schema_out: dict[str, Any] | None = None
+        if owner_dsn is not None:
+            upg = upgrade_fn or upgrade
+            schema_out = upg(paths, owner_dsn, mode=mode, dry_run=False)
+
+        # 6. Bump deploymentGeneration, revoke stale attestation (CONTAINER_RECREATED) & recreate containers
+        if eff_state is not None:
+            eff_state = replace(eff_state, deploymentGeneration=int(eff_state.deploymentGeneration) + 1)
+            save_deployment_state(paths.effective_deploy_state_file, eff_state)
+        if deploy_mode == "docker":
+            sign_key, verify_key = _resolve_signing_and_verify_keys(paths, eff_env)
+            docker_attestation.handle_attestation_failure(
+                paths.isolation_file,
+                verify_key=verify_key,
+                signing_key=sign_key,
+                reason=docker_attestation.AttestationFailureReason.CONTAINER_RECREATED,
+                diagnostic_summary="containers recreated during update",
+            )
+            if attest_fn is None:
+                probe_up = exec_cmd(builder.compose("up", "-d", "--no-deps", "cell"), eff_env, 120)
+                if probe_up.returncode != 0:
+                    raise OpsError(
+                        f"update probe cell start failed (rc={probe_up.returncode}): {probe_up.stderr.strip()[-400:]}"
+                    )
+                probe_att = run_docker_attest(
+                    paths,
+                    project=eff_project,
+                    compose_files=builder.compose_files,
+                    target=paths.isolation_file,
+                    phase="bootstrap-probe",
+                    state=eff_state,
+                    docker_bin="docker" if runner is not None else None,
+                    runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                    env=eff_env,
                 )
-            probe_att = run_docker_attest(
-                paths,
-                project=eff_project,
-                compose_files=builder.compose_files,
-                target=paths.isolation_file,
-                phase="bootstrap-probe",
-                state=eff_state,
-                docker_bin="docker" if runner is not None else None,
-                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
-                env=eff_env,
-            )
-            if not probe_att.get("ok"):
-                raise OpsError(
-                    f"update bootstrap-probe attestation failed: {', '.join(probe_att.get('failures') or [])}"
+                if not probe_att.get("ok"):
+                    raise OpsError(
+                        f"update bootstrap-probe attestation failed: {', '.join(probe_att.get('failures') or [])}"
+                    )
+                if eff_state is not None and isinstance(probe_att.get("attestationGeneration"), int):
+                    eff_state = replace(eff_state, attestationGeneration=int(probe_att["attestationGeneration"]))
+                if isinstance(probe_att.get("effectiveComposeSha256"), str) and probe_att["effectiveComposeSha256"]:
+                    eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = probe_att["effectiveComposeSha256"]
+
+        up_res = exec_cmd(builder.compose("up", "-d"), eff_env, 240)
+        if up_res.returncode != 0:
+            raise OpsError(f"update container recreate failed: {up_res.stderr.strip()[-400:]}")
+
+        # 7. Re-verify live containers & issue fresh full-runtime attestation
+        att_res: dict[str, Any] | None = None
+        if deploy_mode == "docker":
+            if attest_fn is not None:
+                att_res = attest_fn(
+                    paths,
+                    project=eff_project,
+                    compose_files=builder.compose_files,
+                    target=paths.isolation_file,
+                    phase="full-runtime",
+                    state=eff_state,
+                    env=eff_env,
                 )
-            if eff_state is not None and isinstance(probe_att.get("attestationGeneration"), int):
-                eff_state = replace(eff_state, attestationGeneration=int(probe_att["attestationGeneration"]))
-            if isinstance(probe_att.get("effectiveComposeSha256"), str) and probe_att["effectiveComposeSha256"]:
-                eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = probe_att["effectiveComposeSha256"]
+            else:
+                att_res = run_docker_attest(
+                    paths,
+                    project=eff_project,
+                    compose_files=builder.compose_files,
+                    target=paths.isolation_file,
+                    phase="full-runtime",
+                    state=eff_state,
+                    docker_bin="docker" if runner is not None else None,
+                    runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                    env=eff_env,
+                )
+            if not att_res.get("ok"):
+                raise OpsError(
+                    f"update failed (fail-closed): post-update attestation failed: "
+                    f"{', '.join(att_res.get('failures') or [])}"
+                )
+            if eff_state is not None and isinstance(att_res.get("attestationGeneration"), int):
+                eff_state = replace(eff_state, attestationGeneration=int(att_res["attestationGeneration"]))
 
-    up_res = exec_cmd(builder.compose("up", "-d"), eff_env, 240)
-    if up_res.returncode != 0:
-        raise OpsError(f"update container recreate failed: {up_res.stderr.strip()[-400:]}")
-
-    # 7. Re-verify live containers & issue fresh full-runtime attestation
-    att_res: dict[str, Any] | None = None
-    if deploy_mode == "docker":
-        if attest_fn is not None:
-            att_res = attest_fn(
-                paths,
-                project=eff_project,
-                compose_files=builder.compose_files,
-                target=paths.isolation_file,
-                phase="full-runtime",
-                state=eff_state,
-                env=eff_env,
-            )
-        else:
-            att_res = run_docker_attest(
-                paths,
-                project=eff_project,
-                compose_files=builder.compose_files,
-                target=paths.isolation_file,
-                phase="full-runtime",
-                state=eff_state,
-                docker_bin="docker" if runner is not None else None,
-                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
-                env=eff_env,
-            )
-        if not att_res.get("ok"):
-            raise OpsError(
-                f"update failed (fail-closed): post-update attestation failed: "
-                f"{', '.join(att_res.get('failures') or [])}"
-            )
-        if eff_state is not None and isinstance(att_res.get("attestationGeneration"), int):
-            eff_state = replace(eff_state, attestationGeneration=int(att_res["attestationGeneration"]))
-
-    # 8. Wait for readiness (fail closed; no unsafe auto-rollback)
-    port = eff_state.port if eff_state is not None else 8080
-    ready_url = f"http://127.0.0.1:{int(port)}/readyz"
-    readiness = wait_for_readiness(
-        ready_url,
-        timeout_s=readiness_timeout_s,
-        probe_fn=readyz_probe_fn,
-        inspect_containers_fn=lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env),
-        sleep_fn=sleep_fn,
-        monotonic_fn=monotonic_fn,
-    )
-    ok = bool(readiness["ready"] or readiness["setupRequired"])
-    out = {
-        "kind": "ops_update",
-        "ok": ok,
-        "state": "READY" if readiness["ready"] else ("SETUP_REQUIRED" if readiness["setupRequired"] else "FAILED"),
-        "mode": mode,
-        "project": eff_project,
-        "dockerContext": builder.docker_context,
-        "engine": engine_info,
-        "backup": backup_info,
-        "imageDigests": image_digests,
-        "schemaUpgrade": schema_out,
-        "attestation": att_res,
-        "readiness": readiness,
-        "autoRollback": False,
-        "deploymentState": eff_state.to_dict() if eff_state else None,
-    }
-    _record_ops_audit(paths, "update", out)
-    assert_secret_free_payload(out)
-    return out
+        # 8. Wait for readiness (fail closed; no unsafe auto-rollback)
+        port = eff_state.port if eff_state is not None else 8080
+        ready_url = f"http://127.0.0.1:{int(port)}/readyz"
+        readiness = wait_for_readiness(
+            ready_url,
+            timeout_s=readiness_timeout_s,
+            probe_fn=readyz_probe_fn,
+            inspect_containers_fn=lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env),
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+        )
+        ok = bool(readiness["ready"] or readiness["setupRequired"])
+        out = {
+            "kind": "ops_update",
+            "ok": ok,
+            "state": "READY" if readiness["ready"] else ("SETUP_REQUIRED" if readiness["setupRequired"] else "FAILED"),
+            "mode": mode,
+            "project": eff_project,
+            "dockerContext": builder.docker_context,
+            "engine": engine_info,
+            "backup": backup_info,
+            "imageDigests": image_digests,
+            "schemaUpgrade": schema_out,
+            "attestation": att_res,
+            "readiness": readiness,
+            "autoRollback": False,
+            "deploymentState": eff_state.to_dict() if eff_state else None,
+        }
+        _record_ops_audit(paths, "update", out)
+        assert_secret_free_payload(out)
+        return out
 
 
 def _default_repo_root() -> Path:

@@ -283,20 +283,20 @@ def test_r1_03_cold_bootstrap_state_machine_non_circular_lifecycle(tmp_path: Pat
             assert not started_services
             assert not (compose_dir / "isolation.json").exists()
             started_services.append("cell")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "up" in cmd and "postgres" in cmd:
             # Verify signed bootstrap-probe isolation.json ALREADY exists before DB/control services start!
             assert (compose_dir / "isolation.json").is_file()
             iso_data = json.loads((compose_dir / "isolation.json").read_text(encoding="utf-8"))
             assert iso_data["attestationPhase"] == "bootstrap-probe"
             started_services.append("postgres")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "up" in cmd and "migrate" in cmd:
             started_services.append("migrate")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "up" in cmd and "sentinel" in cmd:
             started_services.extend(ops.CONTROL_PLANE_SERVICES)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "ps" in cmd and "-q" in cmd:
             ids = [f"{s}-id" for s in started_services if s not in ("postgres", "migrate", "edge")]
             return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(ids) + "\n", stderr="")
@@ -345,7 +345,7 @@ def test_r1_03_cold_bootstrap_state_machine_non_circular_lifecycle(tmp_path: Pat
             else:
                 out = "{}"
             return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     res = ops.cold_bootstrap(
         paths,
@@ -532,18 +532,18 @@ def _make_healthy_mock_runner(compose_dir: Path, *, fail_migrate: bool = False, 
             return subprocess.CompletedProcess(cmd, 0, stdout=_make_mock_compose_config_json(), stderr="")
         if "up" in norm and "--no-deps" in norm and "cell" in norm:
             started_services.append("cell")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "up" in norm and "postgres" in norm:
             started_services.append("postgres")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "up" in norm and "migrate" in norm:
             if fail_migrate:
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="migration 0042 failed: syntax error")
             started_services.append("migrate")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "up" in norm and "sentinel" in norm:
             started_services.extend(ops.CONTROL_PLANE_SERVICES)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "ps" in norm and "--format" in norm and "json" in norm:
             if ps_json is not None:
                 return subprocess.CompletedProcess(cmd, 0, stdout=ps_json, stderr="")
@@ -597,7 +597,7 @@ def _make_healthy_mock_runner(compose_dir: Path, *, fail_migrate: bool = False, 
             else:
                 out = "{}"
             return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     return runner, commands_seen
 
@@ -975,7 +975,7 @@ def _make_drift_mock_runner(
             else:
                 out = "{}"
             return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     return runner, commands_seen
 
@@ -1228,7 +1228,7 @@ def test_r3_03_renew_schedule_systemd_user_and_crontab_idempotent(tmp_path: Path
             return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
         if cmd[:2] == ["crontab", "-l"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no crontab for user")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     inst_sys = ops.install_renewal_schedule(
         paths,
@@ -1270,8 +1270,8 @@ def test_r3_03_renew_schedule_systemd_user_and_crontab_idempotent(tmp_path: Path
             return subprocess.CompletedProcess(cmd, 0, stdout=crontab_store["text"], stderr="")
         if len(cmd) == 2 and cmd[0] == "crontab":
             crontab_store["text"] = Path(cmd[1]).read_text(encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     c1 = ops.install_renewal_schedule(
         paths, state=state, fmt="auto", interval_hours=6, runner=cron_runner, env=test_env
@@ -1698,7 +1698,7 @@ def test_hotfix_item3_separated_drift_and_renewal_schedules(tmp_path: Path) -> N
             return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
         if cmd[:2] == ["crontab", "-l"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no crontab for user")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     inst = ops.install_renewal_schedule(
         paths, state=state, fmt="auto", interval_hours=6, drift_interval_minutes=2, runner=sys_runner, env=test_env
@@ -1725,8 +1725,8 @@ def test_hotfix_item3_separated_drift_and_renewal_schedules(tmp_path: Path) -> N
             return subprocess.CompletedProcess(cmd, 0, stdout=crontab_store["text"], stderr="")
         if len(cmd) == 2 and cmd[0] == "crontab":
             crontab_store["text"] = Path(cmd[1]).read_text(encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     ops.install_renewal_schedule(paths, state=state, fmt="auto", runner=cron_runner, env=test_env)
     ops.install_renewal_schedule(paths, state=state, fmt="auto", runner=cron_runner, env=test_env)
@@ -1742,3 +1742,106 @@ def test_hotfix_item3_separated_drift_and_renewal_schedules(tmp_path: Path) -> N
     # CLI attest-drift-check --dry-run
     rc = ops.main(["--repo-root", str(paths.repo_root), "attest-drift-check", "--dry-run"])
     assert rc == 0
+
+
+def test_hotfix_lifecycle_lock_skips_drift_and_renewal_without_revoking(tmp_path: Path) -> None:
+    """Lifecycle lock prevents periodic drift/renewal timers from revoking mid-stop/start/restart."""
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-hf-lock",
+        composeProject="aiagent",
+        dockerContext="default",
+        dockerEngineId="engine-lock",
+        profile="production",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    runner_v1, _ = _make_drift_mock_runner(engine_id="engine-lock", cid_suffix="1111111111111111")
+    assert (
+        ops.run_docker_attest(
+            paths, project="aiagent", phase="full-runtime", state=state, docker_bin="docker", runner=runner_v1
+        )["ok"]
+        is True
+    )
+
+    with ops._attestation_lifecycle_lock(paths, blocking=True):
+        drift_out = ops.run_drift_check(paths, docker_bin="docker", runner=runner_v1)
+        assert drift_out["ok"] is True
+        assert drift_out["skipped"] is True
+        assert drift_out["reason"] == "lifecycle_operation_in_progress"
+        assert drift_out["revoked"] is False
+
+        renew_out = ops.renew_docker_attestation(paths, docker_bin="docker", runner=runner_v1)
+        assert renew_out["ok"] is True
+        assert renew_out["skipped"] is True
+        assert renew_out["reason"] == "lifecycle_operation_in_progress"
+
+    assert json.loads(paths.isolation_file.read_text(encoding="utf-8"))["attestationPhase"] == "full-runtime"
+
+
+def test_hotfix_start_services_recovers_from_revoked_attestation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """start_services re-establishes bootstrap-probe before up --wait and upgrades to full-runtime."""
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    paths.egress_file.write_text('{"destinations":{"api":{}}}\n', encoding="utf-8")
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-hf-start",
+        composeProject="aiagent",
+        dockerContext="default",
+        dockerEngineId="engine-start",
+        profile="production",
+        deploymentMode="docker",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    # Simulate a REVOKED attestation (e.g. drift timer ran while services were stopped)
+    sign_key, verify_key = ops._resolve_signing_and_verify_keys(paths)
+    runner_v1, _ = _make_drift_mock_runner(engine_id="engine-start", cid_suffix="2222222222222222")
+    ops.run_docker_attest(
+        paths, project="aiagent", phase="full-runtime", state=state, docker_bin="docker", runner=runner_v1
+    )
+    docker_attestation.handle_attestation_failure(
+        paths.isolation_file,
+        verify_key=verify_key,
+        signing_key=sign_key,
+        reason=docker_attestation.AttestationFailureReason.CONTAINER_RECREATED,
+        failures=["container_missing:sentinel"],
+        diagnostic_summary="stopped",
+    )
+    assert json.loads(paths.isolation_file.read_text(encoding="utf-8"))["attestationPhase"] == "REVOKED"
+
+    events: list[str] = []
+
+    def fake_run_cmd(cmd: list[str], **kwargs: object) -> object:
+        joined = " ".join(cmd)
+        if "up -d --no-deps cell" in joined:
+            events.append("up_cell")
+        elif "up -d --wait" in joined:
+            events.append("up_wait")
+        elif "volume create" in joined:
+            events.append("volume_create")
+        return ops.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def fake_attest(p: ops.DeployPaths, *, phase: str = "full-runtime", **kwargs: object) -> dict[str, object]:
+        events.append(f"attest:{phase}")
+        # Write valid signed attestation directly using runner_v1
+        return orig_attest(
+            p,
+            project=kwargs.get("project", "aiagent"),
+            compose_files=kwargs.get("compose_files"),
+            target=kwargs.get("target"),
+            phase=phase,
+            state=kwargs.get("state"),
+            docker_bin="docker",
+            runner=runner_v1,
+            env=kwargs.get("env"),
+        )
+
+    orig_attest = ops.run_docker_attest
+    monkeypatch.setattr(ops, "_run_cmd", fake_run_cmd)
+    monkeypatch.setattr(ops, "run_docker_attest", fake_attest)
+
+    out = ops.start_services(paths, state=state)
+    assert out["ok"] is True
+    assert events == ["up_cell", "attest:bootstrap-probe", "volume_create", "up_wait", "attest:full-runtime"]
