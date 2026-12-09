@@ -1,16 +1,24 @@
-"""R11-Final Mechanical Cross-Language API Contract Verification.
+"""R11-Final & HF-06 Mechanical Cross-Language API Contract Verification.
 
-Validates the exact JSON request contracts emitted by Rust `workspace_contracts.rs`
-against real Backend Pydantic models (`aiagent_api.skills`, `aiagent_api.marketplace_routes`,
-`aiagent_multimodal.contracts`, `aiagent_domain.generated`) and proves fail-closed
-rejection when required digest, revision, approvalId, tool schema, or idempotencyKey fields
-are omitted or forbidden fields (`artifact_ids`) are injected.
+Validates:
+1. Exact JSON request contracts emitted by Rust `workspace_contracts.rs` against real
+   Backend Pydantic models (`aiagent_api.skills`, `aiagent_api.marketplace_routes`,
+   `aiagent_multimodal.contracts`, `aiagent_domain.generated`), asserting exact
+   `EXPECTED_OPERATION_IDS` parity (no weak `>= N` count checks).
+2. Response contract verification for both valid backend-shaped JSON envelopes and
+   malformed/missing-required-field envelopes (`approvalId`, `recordVersion`,
+   `contentDigest`, `schemaDigest`, `manifestDigest`, `jobId`, `tools`) in both
+   Python Pydantic models and Rust `workspace_contracts` response parser tests.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from aiagent_api.marketplace_routes import (
@@ -34,11 +42,127 @@ from aiagent_api.skills import (
 from aiagent_artifact_generation.contracts import GenerationRequestV1, RevisionRequestV1
 from aiagent_domain.generated import ApprovalDecisionCommandV1, TaskSteerCommandV1, TaskSubmitCommandV1
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 SAMPLE_SHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 SAMPLE_SHA_2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 R11_MANIFEST_PATH = Path(__file__).resolve().parent / "r11_required_flows.json"
+
+EXPECTED_OPERATION_IDS: frozenset[str] = frozenset(
+    {
+        "skill_ingest_github",
+        "skill_ingest_clawhub",
+        "skill_approval",
+        "skill_install",
+        "skill_enable",
+        "skill_disable",
+        "skill_update",
+        "mcp_discover",
+        "mcp_register",
+        "mcp_approve",
+        "mcp_pin",
+        "mcp_disable",
+        "mcp_upgrade",
+        "mm_handoff",
+        "approval_decision",
+        "task_steer",
+        "artifact_html",
+        "artifact_revise",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Strict Backend Response Envelope Contracts (HF-06)
+# ---------------------------------------------------------------------------
+
+
+class _SkillApprovalResult(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    approvalId: str = Field(min_length=1)
+    policyRevision: str | None = None
+    expiresAt: str | None = None
+
+
+class _SkillApprovalReceipt(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    result: _SkillApprovalResult
+
+
+class SkillApprovalResponseEnvelope(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    receipt: _SkillApprovalReceipt
+
+
+class SkillInstallationResponseItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str = Field(min_length=1)
+    releaseId: str = Field(min_length=1)
+    recordVersion: int = Field(ge=1)
+    contentDigest: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    effective: str = Field(min_length=1)
+
+
+class SkillInstallationsResponseEnvelope(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    installations: list[SkillInstallationResponseItem]
+
+
+class SkillHistoryReleaseItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str = Field(min_length=1)
+    contentDigest: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    state: str = Field(min_length=1)
+
+
+class SkillHistoryResponseEnvelope(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    releases: list[SkillHistoryReleaseItem]
+
+
+class McpProviderResponseItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    providerId: str = Field(min_length=1)
+    recordVersion: int = Field(ge=1)
+    manifestDigest: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    schemaDigest: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    effectiveState: str = Field(min_length=1)
+
+
+class McpProvidersResponseEnvelope(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    providers: list[McpProviderResponseItem]
+
+
+class McpDiscoverToolItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    name: str = Field(min_length=1)
+    inputSchema: dict[str, Any]
+
+
+class McpDiscoverResponseEnvelope(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    providerId: str = Field(min_length=1)
+    endpointUrl: str = Field(min_length=1)
+    schemaDigest: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    tools: list[McpDiscoverToolItem]
+
+
+class MultimodalJobResponseEnvelope(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    jobId: str = Field(min_length=1)
+    status: str = Field(min_length=1)
+
+
+def _cargo_bin_and_env() -> tuple[str, Path, dict[str, str]]:
+    cargo = shutil.which("cargo") or "/usr/local/cargo/bin/cargo"
+    if not Path(cargo).exists() and shutil.which("cargo") is None:
+        pytest.fail("cargo binary not found; cannot verify Rust-emitted contracts")
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["PATH"] = f"/usr/local/cargo/bin:{Path.home() / '.cargo/bin'}:{env.get('PATH', '')}"
+    env.setdefault("CARGO_TARGET_DIR", "/tmp/r11-contract-target")
+    return cargo, repo_root, env
 
 
 def test_skill_request_contracts_match_pydantic_and_reject_omissions() -> None:
@@ -212,25 +336,15 @@ def test_r11_manifest_has_no_form_existence_only_flow_ids() -> None:
     manifest = json.loads(R11_MANIFEST_PATH.read_text(encoding="utf-8"))
     flow_ids = manifest["requiredFlowIds"]
     assert len(flow_ids) == manifest["requiredFlowCount"]
+    assert len(set(flow_ids)) == len(flow_ids), "Duplicate flow IDs in r11_required_flows.json"
     for fid in flow_ids:
         assert not fid.endswith("-FORMS"), f"Form-existence-only flow ID is prohibited in R11-Final: {fid}"
 
 
 def test_rust_emitted_contract_samples_validate_against_pydantic() -> None:
     """Invoke Rust workspace_contracts unit test and validate EVERY Rust-emitted JSON
-    directly against Backend Pydantic models (zero hardcoded-only drift)."""
-    import os
-    import shutil
-    import subprocess
-
-    cargo = shutil.which("cargo") or "/usr/local/cargo/bin/cargo"
-    if not Path(cargo).exists() and shutil.which("cargo") is None:
-        pytest.fail("cargo binary not found; cannot verify Rust-emitted contracts")
-
-    repo_root = Path(__file__).resolve().parents[2]
-    env = os.environ.copy()
-    env["PATH"] = f"/usr/local/cargo/bin:{Path.home() / '.cargo/bin'}:{env.get('PATH', '')}"
-    env.setdefault("CARGO_TARGET_DIR", "/tmp/r11-contract-target")
+    directly against Backend Pydantic models with exact EXPECTED_OPERATION_IDS parity."""
+    cargo, repo_root, env = _cargo_bin_and_env()
     proc = subprocess.run(
         [
             cargo,
@@ -248,14 +362,17 @@ def test_rust_emitted_contract_samples_validate_against_pydantic() -> None:
         text=True,
         check=True,
     )
-    samples: dict[str, dict] = {}
+    samples: dict[str, dict[str, Any]] = {}
     for line in proc.stdout.splitlines():
         if line.startswith("R11_CONTRACT_SAMPLE:"):
             rest = line[len("R11_CONTRACT_SAMPLE:") :]
             name, raw = rest.split("=", 1)
             samples[name] = json.loads(raw)
 
-    assert len(samples) >= 14, f"Expected >= 14 Rust contract samples, got {sorted(samples)}"
+    assert set(samples.keys()) == EXPECTED_OPERATION_IDS, (
+        f"Exact operation ID mismatch: missing={sorted(EXPECTED_OPERATION_IDS - set(samples))}, "
+        f"unexpected={sorted(set(samples) - EXPECTED_OPERATION_IDS)}"
+    )
 
     IngestSourceRequest.model_validate(samples["skill_ingest_github"])
     IngestSourceRequest.model_validate(samples["skill_ingest_clawhub"])
@@ -280,3 +397,181 @@ def test_rust_emitted_contract_samples_validate_against_pydantic() -> None:
     TaskSteerCommandV1.model_validate(samples["task_steer"])
     GenerationRequestV1.model_validate(samples["artifact_html"])
     RevisionRequestV1.model_validate(samples["artifact_revise"])
+
+
+def test_response_contracts_validate_backend_envelopes_and_reject_malformed_payloads() -> None:
+    """HF-06 Response Contract Verification: validate both valid backend-shaped JSON
+    envelopes and fail-closed rejection of missing/malformed required fields across
+    Python Pydantic models AND Rust `workspace_contracts` response parsers."""
+    # 1. Skill approval receipt envelope: valid vs missing approvalId
+    SkillApprovalResponseEnvelope.model_validate(
+        {
+            "receipt": {
+                "receiptId": "rcpt-1",
+                "status": "APPROVED",
+                "result": {
+                    "approvalId": "apr-123",
+                    "policyRevision": "pol-v1",
+                    "expiresAt": "2026-12-10T00:00:00Z",
+                },
+            }
+        }
+    )
+    with pytest.raises(ValidationError):
+        SkillApprovalResponseEnvelope.model_validate({"receipt": {"result": {}}})
+    with pytest.raises(ValidationError):
+        SkillApprovalResponseEnvelope.model_validate({"receipt": {"result": {"approvalId": ""}}})
+
+    # 2. Skill installations envelope: valid vs missing recordVersion / contentDigest
+    SkillInstallationsResponseEnvelope.model_validate(
+        {
+            "installations": [
+                {
+                    "id": "inst-1",
+                    "skillName": "demo-skill",
+                    "releaseId": "rel-1",
+                    "recordVersion": 1,
+                    "contentDigest": SAMPLE_SHA,
+                    "effective": "enabled",
+                }
+            ]
+        }
+    )
+    with pytest.raises(ValidationError):
+        SkillInstallationsResponseEnvelope.model_validate(
+            {
+                "installations": [
+                    {
+                        "id": "inst-1",
+                        "releaseId": "rel-1",
+                        "contentDigest": SAMPLE_SHA,
+                        "effective": "enabled",
+                    }
+                ]
+            }
+        )
+    with pytest.raises(ValidationError):
+        SkillInstallationsResponseEnvelope.model_validate(
+            {
+                "installations": [
+                    {
+                        "id": "inst-1",
+                        "releaseId": "rel-1",
+                        "recordVersion": 0,
+                        "contentDigest": SAMPLE_SHA,
+                        "effective": "enabled",
+                    }
+                ]
+            }
+        )
+    with pytest.raises(ValidationError):
+        SkillInstallationsResponseEnvelope.model_validate(
+            {
+                "installations": [
+                    {
+                        "id": "inst-1",
+                        "releaseId": "rel-1",
+                        "recordVersion": 1,
+                        "effective": "enabled",
+                    }
+                ]
+            }
+        )
+
+    # 3. Skill history envelope: valid vs missing contentDigest / state
+    SkillHistoryResponseEnvelope.model_validate(
+        {
+            "releases": [
+                {
+                    "id": "rel-1",
+                    "contentDigest": SAMPLE_SHA,
+                    "state": "installed",
+                }
+            ]
+        }
+    )
+    with pytest.raises(ValidationError):
+        SkillHistoryResponseEnvelope.model_validate({"releases": [{"id": "rel-1", "state": "installed"}]})
+    with pytest.raises(ValidationError):
+        SkillHistoryResponseEnvelope.model_validate(
+            {"releases": [{"id": "rel-1", "contentDigest": "not-a-sha", "state": "installed"}]}
+        )
+
+    # 4. MCP providers list envelope: valid vs missing recordVersion / manifestDigest / schemaDigest
+    McpProvidersResponseEnvelope.model_validate(
+        {
+            "providers": [
+                {
+                    "providerId": "demo-mcp",
+                    "recordVersion": 2,
+                    "manifestDigest": SAMPLE_SHA,
+                    "schemaDigest": SAMPLE_SHA_2,
+                    "effectiveState": "approved",
+                }
+            ]
+        }
+    )
+    for omitted in ("recordVersion", "manifestDigest", "schemaDigest"):
+        bad_item: dict[str, Any] = {
+            "providerId": "demo-mcp",
+            "recordVersion": 2,
+            "manifestDigest": SAMPLE_SHA,
+            "schemaDigest": SAMPLE_SHA_2,
+            "effectiveState": "approved",
+        }
+        del bad_item[omitted]
+        with pytest.raises(ValidationError):
+            McpProvidersResponseEnvelope.model_validate({"providers": [bad_item]})
+
+    # 5. MCP discover response envelope: valid vs missing schemaDigest / tools
+    McpDiscoverResponseEnvelope.model_validate(
+        {
+            "providerId": "demo-mcp",
+            "endpointUrl": "http://127.0.0.1:9999/mcp",
+            "schemaDigest": SAMPLE_SHA_2,
+            "tools": [{"name": "alpha_tool", "inputSchema": {"type": "object"}}],
+        }
+    )
+    with pytest.raises(ValidationError):
+        McpDiscoverResponseEnvelope.model_validate(
+            {
+                "providerId": "demo-mcp",
+                "endpointUrl": "http://127.0.0.1:9999/mcp",
+                "tools": [{"name": "alpha_tool", "inputSchema": {"type": "object"}}],
+            }
+        )
+    with pytest.raises(ValidationError):
+        McpDiscoverResponseEnvelope.model_validate(
+            {
+                "providerId": "demo-mcp",
+                "endpointUrl": "http://127.0.0.1:9999/mcp",
+                "schemaDigest": SAMPLE_SHA_2,
+            }
+        )
+
+    # 6. Multimodal parse job response envelope: valid vs missing jobId / status
+    MultimodalJobResponseEnvelope.model_validate({"jobId": "job-123", "status": "QUEUED"})
+    with pytest.raises(ValidationError):
+        MultimodalJobResponseEnvelope.model_validate({"artifactId": "art-456", "status": "QUEUED"})
+    with pytest.raises(ValidationError):
+        MultimodalJobResponseEnvelope.model_validate({"jobId": "job-123"})
+
+    # 7. Execute Rust host-side response parser & integrity tests directly via cargo
+    cargo, repo_root, env = _cargo_bin_and_env()
+    proc = subprocess.run(
+        [
+            cargo,
+            "test",
+            "-p",
+            "client-app-web",
+            "workspace_contracts::tests::",
+            "--locked",
+        ],
+        cwd=repo_root / "client-ui-rs",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "test result: ok." in proc.stdout
+    assert "0 failed" in proc.stdout

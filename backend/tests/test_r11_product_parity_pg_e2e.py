@@ -1,14 +1,21 @@
-"""R11 Real PostgreSQL 15 + Chromium Product Feature Parity & Negative Control E2E Suite.
+"""R11 + HF-06 Real PostgreSQL 15 + Chromium Product Feature Parity & Negative Control E2E Suite.
 
-Verifies real UI -> Backend -> PostgreSQL 15 mutations, confirmation dialogs, reload persistence,
-zero raw-JSON-only Console degradation, strict CSP (zero inline style/script), zero React revival,
-and real negative controls (401 unauthenticated, 403 missing CSRF).
+Verifies real UI -> Backend -> PostgreSQL 15 mutations, confirmation dialogs with summary/SHA-256
+and TOCTOU generation fencing, 2-skill update picker & rollback, full MCP lifecycle through a
+deterministic local HTTP MCP server + Sentinel + EgressProxy (loopback test allowance via
+`allow_loopback_for_tests=True` and `allow_marketplace_loopback_for_tests=True` under
+`AIAGENT_PROFILE=test`), multimodal grounded Q&A citations, reload persistence, zero
+raw-JSON-only Console degradation, strict CSP, zero React revival, and real negative controls.
 """
 
 from __future__ import annotations
 
+import asyncio
+import http.server
 import json
 import os
+import re
+import secrets
 import shutil
 import socket
 import threading
@@ -24,8 +31,12 @@ from aiagent_api.app import create_app
 from aiagent_api.mcp_registry import PostgresMcpRegistryStore
 from aiagent_core import admin
 from aiagent_core.db import Database
+from aiagent_core.rpc import parse_keys
 from aiagent_gateways.mcp_authority import PostgresMcpAuthority
 from aiagent_multimodal.pipeline import InProcessParserExecutor
+from aiagent_sentinel.authority import EgressConfig, Sentinel
+from aiagent_sentinel.egress import EgressProxy
+from aiagent_sentinel.main import build_server as build_sentinel_rpc_server
 
 try:
     from conftest import PgEnv
@@ -35,6 +46,7 @@ except ModuleNotFoundError:
 pytestmark = pytest.mark.pg
 
 R11_MANIFEST_PATH = Path(__file__).resolve().parent / "r11_required_flows.json"
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def _resolve_rust_web_dist() -> Path:
@@ -42,6 +54,176 @@ def _resolve_rust_web_dist() -> Path:
     if env_dir:
         return Path(env_dir)
     return Path(__file__).resolve().parents[2] / "client-ui-rs" / "dist" / "rust-web"
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _BgLoop:
+    """Background asyncio event loop thread for Sentinel RPC server & EgressProxy."""
+
+    def __init__(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def call(self, coro: Any, timeout: float = 10.0) -> Any:
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=timeout)
+
+    def close(self) -> None:
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=5.0)
+        self._loop.close()
+
+
+def _start_deterministic_mcp_server() -> tuple[http.server.ThreadingHTTPServer, int, threading.Thread]:
+    """Start a deterministic local HTTP MCP server on 127.0.0.1:<ephemeral_port>.
+
+    - `/mcp` serves JSON-RPC `initialize` + `tools/list` with `[alpha_tool]`.
+    - `/mcp-v2` serves JSON-RPC `initialize` + `tools/list` with `[alpha_tool, beta_tool]`.
+    """
+
+    class _McpHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            del fmt, args
+
+        def do_DELETE(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            rid = req.get("id")
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            is_v2 = self.path.rstrip("/") == "/mcp-v2"
+            if method == "initialize":
+                res: dict[str, Any] = {
+                    "protocolVersion": "2025-11-25",
+                    "serverInfo": {
+                        "name": "hf05-local-mcp",
+                        "version": "2.0.0" if is_v2 else "1.0.0",
+                    },
+                    "capabilities": {"tools": {}},
+                }
+            elif method == "tools/list":
+                tools: list[dict[str, Any]] = [
+                    {
+                        "name": "alpha_tool",
+                        "description": "Deterministic alpha tool",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}},
+                            "required": ["query"],
+                            "additionalProperties": False,
+                        },
+                        "annotations": {"readOnlyHint": True},
+                    }
+                ]
+                if is_v2:
+                    tools.append(
+                        {
+                            "name": "beta_tool",
+                            "description": "Deterministic beta tool added in v2",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"target": {"type": "string"}},
+                                "required": ["target"],
+                                "additionalProperties": False,
+                            },
+                            "annotations": {"readOnlyHint": True},
+                        }
+                    )
+                res = {"tools": tools}
+            else:
+                res = {}
+            payload = json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Mcp-Session-Id", "sess-hf05-local")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpHandler)
+    port = int(httpd.server_address[1])
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, port, thread
+
+
+def _make_skill_zip(
+    path: Path,
+    *,
+    name: str,
+    version: str,
+    description: str,
+    allowed_tools: str = "tool:web.search",
+    body: str = "Safe read-only instructions.",
+) -> Path:
+    skill_md = (
+        "---\n"
+        f"name: {name}\n"
+        f"version: {version}\n"
+        f"description: {description}\n"
+        f"allowed-tools: {allowed_tools}\n"
+        "---\n"
+        f"# {name} v{version}\n"
+        f"{body}\n"
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("SKILL.md", skill_md)
+    return path
+
+
+def _assert_confirm_modal_has_summary_and_sha256(page: Any) -> str:
+    page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+    assert page.locator("#v8-workspace-confirm-dialog dl.v8-confirm-summary").count() == 1
+    sha_loc = page.locator("#v8-workspace-confirm-dialog [data-testid='confirm-payload-sha256']")
+    assert sha_loc.count() == 1
+    sha_text = sha_loc.inner_text()
+    match = _SHA256_RE.search(sha_text)
+    assert match is not None, f"Confirm modal missing 64-hex SHA-256: {sha_text!r}"
+    return match.group(0)
+
+
+def _stage_skill_zip(page: Any, zip_path: Path) -> None:
+    page.set_input_files("#v8-skill-zip-file", str(zip_path))
+    with page.expect_response(
+        lambda r: "/v1/extensions/skills/ingest" in r.url and r.request.method == "POST",
+        timeout=15_000,
+    ) as zip_resp:
+        page.click("#v8-skill-stage-zip-form button[type='submit']")
+    assert zip_resp.value.status in (200, 201, 202), (
+        f"Skill ZIP ingest failed: {zip_resp.value.status} {zip_resp.value.text()}"
+    )
+    page.wait_for_selector("#v8-skill-ingest-job", timeout=15_000)
+    assert page.locator("#v8-marketplace-view .v8-error-banner").count() == 0
+
+
+def _stage_approve_and_install_skill(page: Any, zip_path: Path, skill_name: str) -> None:
+    _stage_skill_zip(page, zip_path)
+    page.click("button[data-ws-confirm-kind='skill_approve']")
+    _assert_confirm_modal_has_summary_and_sha256(page)
+    page.click("button[data-ws-confirm-execute='1']")
+    page.wait_for_selector("#v8-skill-ingest-job:has-text('APPROVED')", timeout=15_000)
+    page.click("button[data-ws-action='skill_install_release']")
+    page.wait_for_selector(f"li.v8-skill-row:has-text('{skill_name}')", timeout=15_000)
 
 
 def _start_uvicorn_thread(app: Any) -> tuple[int, uvicorn.Server, threading.Thread, socket.socket]:
@@ -60,7 +242,21 @@ def _start_uvicorn_thread(app: Any) -> tuple[int, uvicorn.Server, threading.Thre
     return port, server, th, sock
 
 
-def _make_app(pg: PgEnv, dbs: dict[str, Database], tmp_path: Path) -> tuple[Any, Database, str, str]:
+class _StubMarketplaceCatalogTransport:
+    async def get(self, source: str, path: str, params: Any) -> dict[str, Any]:
+        del path, params
+        if source == "mcp":
+            return {"servers": [], "metadata": {}}
+        return {"items": []}
+
+
+def _make_app(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+    *,
+    allow_loopback_for_tests: bool = False,
+) -> tuple[Any, Database, str, str]:
     t1 = admin.provision_tenant(pg.owner)
     owner_db = Database(pg.owner)
     app = create_app(
@@ -69,7 +265,13 @@ def _make_app(pg: PgEnv, dbs: dict[str, Database], tmp_path: Path) -> tuple[Any,
         rust_web_enabled=True,
         multimodal_blob_root=tmp_path / "mmi-blobs",
         multimodal_executor=InProcessParserExecutor(),
-        mcp_registry_store=PostgresMcpRegistryStore(dbs["api"], authority=PostgresMcpAuthority(dbs["tool_gateway"])),
+        mcp_registry_store=PostgresMcpRegistryStore(
+            dbs["api"],
+            authority=PostgresMcpAuthority(dbs["tool_gateway"]),
+            allow_loopback_for_tests=allow_loopback_for_tests,
+        ),
+        marketplace_transport=_StubMarketplaceCatalogTransport() if allow_loopback_for_tests else None,
+        allow_marketplace_loopback_for_tests=allow_loopback_for_tests,
     )
     return app, owner_db, str(t1["tenantId"]), str(t1["token"])
 
@@ -126,8 +328,10 @@ def test_r11_negative_controls_auth_csrf_and_zero_react(pg: PgEnv, dbs: dict[str
 def test_r11_full_product_parity_real_chromium_and_pg15(
     pg: PgEnv, dbs: dict[str, Database], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Real Chromium + PG15 full UI parity test covering Console 11 subtabs, Marketplace/Skills/MCP,
-    Multimodal, Artifacts, confirmation dialogs, DB persistence, and reload survival."""
+    """Real Chromium + PG15 full UI parity test covering Console 11 subtabs, HF-02 2-skill
+    update/rollback, HF-03 TOCTOU confirmation fencing, HF-05 full MCP lifecycle via real
+    Sentinel + EgressProxy + local HTTP MCP server, Multimodal grounded Q&A citations,
+    Artifacts, confirmation dialogs, DB persistence, and reload survival."""
     dist_dir = _resolve_rust_web_dist()
     wasm_present = (dist_dir / "pkg" / "client_app_web_bg.wasm").is_file()
     if not wasm_present:
@@ -142,14 +346,64 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
     manifest = json.loads(R11_MANIFEST_PATH.read_text(encoding="utf-8"))
     passed_flows: set[str] = set()
 
+    # Deterministic local HTTP MCP server + Sentinel + EgressProxy for HF-05 real MCP discovery
+    # Test-only loopback allowance: backend SSRF guard blocks 127.0.0.1/http unless
+    # AIAGENT_PROFILE=test + PostgresMcpRegistryStore(allow_loopback_for_tests=True) +
+    # create_app(allow_marketplace_loopback_for_tests=True) + EgressConfig allow_private=["127.0.0.1"].
+    mcp_httpd, mcp_port, mcp_thread = _start_deterministic_mcp_server()
+    bg = _BgLoop()
+    egress_cfg = EgressConfig.from_json(
+        json.dumps(
+            {
+                "destinations": {
+                    "hf05-local-mcp": {
+                        "scheme": "http",
+                        "host": "127.0.0.1",
+                        "port": mcp_port,
+                        "methods": ["GET", "POST", "DELETE"],
+                        "needs_permit": True,
+                        "identities": ["tool_gateway"],
+                        "allow_private": ["127.0.0.1"],
+                    }
+                }
+            }
+        ),
+        production=False,
+    )
+    permit_key = secrets.token_bytes(32)
+    api_sentinel_key = secrets.token_bytes(32)
+    tool_sentinel_key = secrets.token_bytes(32)
+    sentinel_core = Sentinel(dbs["sentinel"], egress_cfg, permit_key)
+    sentinel_ep = f"tcp:127.0.0.1:{_free_port()}"
+    rpc_keys = parse_keys(f"api={api_sentinel_key.hex()},tool_gateway={tool_sentinel_key.hex()}")
+    sentinel_srv = build_sentinel_rpc_server(rpc_keys, sentinel_ep, sentinel_core)
+
+    async def _loopback_resolver(host: str, port: int) -> list[str]:
+        del host, port
+        return ["127.0.0.1"]
+
+    proxy = EgressProxy(sentinel_core, egress_cfg, resolver=_loopback_resolver)
+    proxy_port = bg.call(proxy.start("127.0.0.1", 0))
+    bg.call(sentinel_srv.start())
+
     monkeypatch.setenv("AIAGENT_PROFILE", "test")
     monkeypatch.setenv("AIAGENT_EVENT_INGESTION_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_SKILLS_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_MARKETPLACE_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ENABLED", "1")
-    app, db, tenant_id, token = _make_app(pg, dbs, tmp_path)
+    monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
+    monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_MCP_KEY", "44" * 32)
+    monkeypatch.delenv("AIAGENT_MCP_PROVIDERS_JSON", raising=False)
+    monkeypatch.setenv("AIAGENT_SENTINEL_ENDPOINT", sentinel_ep)
+    monkeypatch.setenv("AIAGENT_API_SENTINEL_RPC_KEY", api_sentinel_key.hex())
+    monkeypatch.setenv("AIAGENT_EGRESS_PROXY", f"http://127.0.0.1:{proxy_port}")
+
+    app, db, tenant_id, token = _make_app(pg, dbs, tmp_path, allow_loopback_for_tests=True)
     port, server, th, sock = _start_uvicorn_thread(app)
     base_url = f"http://127.0.0.1:{port}"
+    mcp_v1_url = f"http://127.0.0.1:{mcp_port}/mcp"
+    mcp_v2_url = f"http://127.0.0.1:{mcp_port}/mcp-v2"
     try:
         with playwright_sync.sync_playwright() as p:
             launch_kwargs: dict[str, Any] = {
@@ -221,7 +475,6 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.click("#v8-console-create-task-form button[type='submit']")
             page.wait_for_selector(f"li.v8-task-row:has-text('{unique_goal}')", timeout=15_000)
 
-            # Verify directly in PostgreSQL 15
             with db.conn() as conn:
                 row = conn.execute(
                     "SELECT t.id, t.status_code FROM agent.tasks t "
@@ -233,7 +486,6 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
                 assert row is not None, "Task created in UI was not persisted to PostgreSQL 15"
                 task_id = str(row["id"])
 
-            # Inspect task detail, submit Steer, and exercise Cancel control
             page.click(f"li.v8-task-row[data-task-id='{task_id}'] button[data-ws-action='task_inspect']")
             page.wait_for_selector("#v8-task-detail-card", timeout=10_000)
             assert page.locator("#v8-console-steer-task-form").count() == 1
@@ -245,7 +497,6 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
                 page.click(f"li.v8-task-row[data-task-id='{task_id}'] button[data-console-task-action='cancel']")
             assert cancel_resp.value.status in (200, 202), f"Cancel failed: {cancel_resp.value.status}"
 
-            # Reload page and confirm task persists from PG15
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
             page.click("button[data-workspace-tab='console']")
@@ -260,7 +511,6 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.fill("#v8-memory-consent-recipient", "r11-audit-partner")
             page.click("#v8-memory-consent-form button[type='submit']")
             page.wait_for_selector("li:has-text('r11-audit-partner')", timeout=15_000)
-            # Trigger confirmation dialog & cancel first, then confirm
             page.click("li:has-text('r11-audit-partner') button[data-ws-confirm-kind='memory_consent_revoke']")
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
             page.click("button[data-ws-confirm-cancel='1']")
@@ -270,7 +520,6 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("#v8-workspace-confirm-dialog", state="detached", timeout=10_000)
             page.wait_for_timeout(600)
-            # Verify no unhandled error banner and confirm revocation persists across reload
             assert page.locator("#v8-console-view .v8-error-banner").count() == 0
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
@@ -318,7 +567,7 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             assert page.locator("#v8-artifacts-panel .v8-error-banner").count() == 0
             passed_flows.add("R11-CONSOLE-ARTIFACTS-GENERATOR-UI")
 
-            # 10. Marketplace: Catalog search + REAL Skill Lifecycle E2E (ZIP -> Files -> Preview -> Approve -> Install -> Disable -> Enable -> Reload -> Remove)
+            # 10. Marketplace: Catalog search + REAL Skill Lifecycle E2E (unconditional Enable)
             page.click("button[data-workspace-tab='marketplace']")
             page.wait_for_selector("#v8-marketplace-view", timeout=10_000)
             page.fill("#v8-mkt-query", "github")
@@ -329,41 +578,23 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             assert page.locator("#v8-marketplace-view .v8-error-banner").count() == 0
             passed_flows.add("R11-MARKETPLACE-CATALOG-SEARCH")
 
-            # Build a real minimal Skill ZIP archive with SKILL.md
-            skill_zip = tmp_path / "r11-demo-skill.zip"
-            skill_md = (
-                "---\n"
-                "name: r11-demo-skill\n"
-                "version: 1.0.0\n"
-                "description: R11-Final executable E2E demo skill\n"
-                "allowed-tools: tool:web.search\n"
-                "---\n"
-                "# R11 Demo Skill\n"
-                "Safe read-only instructions for R11-Final E2E verification.\n"
+            skill_zip = _make_skill_zip(
+                tmp_path / "r11-demo-skill.zip",
+                name="r11-demo-skill",
+                version="1.0.0",
+                description="R11-Final executable E2E demo skill",
+                body="Safe read-only instructions for R11-Final E2E verification.",
             )
-            with zipfile.ZipFile(skill_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr("SKILL.md", skill_md)
-
-            page.set_input_files("#v8-skill-zip-file", str(skill_zip))
-            with page.expect_response(
-                lambda r: "/v1/extensions/skills/ingest" in r.url and r.request.method == "POST",
-                timeout=15_000,
-            ) as zip_resp:
-                page.click("#v8-skill-stage-zip-form button[type='submit']")
-            assert zip_resp.value.status in (200, 201, 202), (
-                f"Skill ZIP ingest failed: {zip_resp.value.status} {zip_resp.value.text()}"
-            )
-            page.wait_for_selector("#v8-skill-ingest-job", timeout=15_000)
-            assert page.locator("#v8-marketplace-view .v8-error-banner").count() == 0
+            _stage_skill_zip(page, skill_zip)
 
             # List staged files & preview SKILL.md (raw text/plain)
             page.click("button[data-ws-action='skill_list_files']")
             page.wait_for_selector("button[data-ws-action='skill_preview_file']", timeout=10_000)
             page.click("button[data-ws-action='skill_preview_file']")
             page.wait_for_selector("#v8-skill-file-preview", timeout=10_000)
-            assert "R11 Demo Skill" in page.inner_text("#v8-skill-file-preview")
+            assert "r11-demo-skill" in page.inner_text("#v8-skill-file-preview")
 
-            # Confirm-Dialog Cancel MUST fire 0 network requests (deleted React regression test recovery)
+            # Confirm-Dialog Cancel MUST fire 0 network requests
             cancel_requests: list[str] = []
 
             def _track_cancel(req: Any) -> None:
@@ -378,30 +609,33 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.remove_listener("request", _track_cancel)
             assert len(cancel_requests) == 0, f"Confirm Cancel fired unexpected network requests: {cancel_requests}"
 
-            # Approve (acquires real receipt.result.approvalId with expectedContentDigest) -> Install
+            # Approve -> Install -> UNCONDITIONAL Enable -> Disable -> Reload -> Remove
             page.click("button[data-ws-confirm-kind='skill_approve']")
-            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            _assert_confirm_modal_has_summary_and_sha256(page)
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("#v8-skill-ingest-job:has-text('APPROVED')", timeout=15_000)
             page.click("button[data-ws-action='skill_install_release']")
             page.wait_for_selector("li.v8-skill-row:has-text('r11-demo-skill')", timeout=15_000)
 
-            # Enable (2-step approval + enable) -> Disable (expectedRevision) -> Reload -> Remove
-            skill_row = page.locator("li.v8-skill-row:has-text('r11-demo-skill')").first
-            if skill_row.locator("button[data-ws-confirm-kind='skill_enable']").count() > 0:
-                skill_row.locator("button[data-ws-confirm-kind='skill_enable']").click()
-                page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
-                page.click("button[data-ws-confirm-execute='1']")
-                page.wait_for_selector(
-                    "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-action='skill_disable']", timeout=15_000
-                )
+            # Unconditional Skill Enable (no `if` skip)
+            page.wait_for_selector(
+                "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_enable']",
+                timeout=15_000,
+            )
+            page.locator(
+                "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_enable']"
+            ).click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector(
+                "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-action='skill_disable']", timeout=15_000
+            )
 
             page.locator("li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-action='skill_disable']").click()
             page.wait_for_selector(
                 "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_enable']", timeout=15_000
             )
 
-            # Reload persistence check for installed & disabled skill, then remove
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
             page.click("button[data-workspace-tab='marketplace']")
@@ -412,65 +646,376 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.locator(
                 "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_remove']"
             ).click()
-            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            _assert_confirm_modal_has_summary_and_sha256(page)
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("li.v8-skill-row:has-text('r11-demo-skill'):has-text('removed')", timeout=15_000)
             passed_flows.add("R11-MARKETPLACE-SKILL-LIFECYCLE-E2E")
 
-            # 10b. REAL MCP Lifecycle E2E: Register (pinnedVersion=1.0.0) -> Approve (CAS + digests) -> Reload -> Revoke
-            page.fill("#v8-mcp-reg-name", "R11 Demo MCP")
-            page.fill("#v8-mcp-reg-url", "https://mcp.example.test/r11")
+            # 10a. HF-02: 2-Skill Update Picker & Rollback E2E through real Rust/WASM UI
+            skill_a_v1 = _make_skill_zip(
+                tmp_path / "hf02-skill-a-v1.zip",
+                name="hf02-skill-a",
+                version="1.0.0",
+                description="HF-02 Skill A v1.0.0",
+                body="Skill A version 1.0.0 instructions.",
+            )
+            skill_b_v1 = _make_skill_zip(
+                tmp_path / "hf02-skill-b-v1.zip",
+                name="hf02-skill-b",
+                version="1.0.0",
+                description="HF-02 Skill B v1.0.0",
+                body="Skill B version 1.0.0 instructions.",
+            )
+            skill_a_v2 = _make_skill_zip(
+                tmp_path / "hf02-skill-a-v2.zip",
+                name="hf02-skill-a",
+                version="1.1.0",
+                description="HF-02 Skill A v1.1.0",
+                body="Skill A version 1.1.0 upgraded instructions.",
+            )
+
+            _stage_approve_and_install_skill(page, skill_a_v1, "hf02-skill-a")
+            _stage_approve_and_install_skill(page, skill_b_v1, "hf02-skill-b")
+            # Stage Skill A v1.1.0 (do not install as a new installation)
+            _stage_skill_zip(page, skill_a_v2)
+
+            # Open Skill A's update picker -> Skill A v1.1.0 selectable, Skill B NOT listed
+            page.locator(
+                "li.v8-skill-row:has-text('hf02-skill-a') button[data-ws-action='skill_open_update_picker']"
+            ).click()
+            page.wait_for_selector("#v8-skill-update-picker", timeout=10_000)
+            picker_text = page.inner_text("#v8-skill-update-picker")
+            assert "v1.1.0" in picker_text, f"Expected v1.1.0 in update picker: {picker_text}"
+            assert "hf02-skill-b" not in picker_text, f"Skill B leaked into Skill A update picker: {picker_text}"
+            assert page.locator("#v8-skill-update-picker li.v8-skill-update-candidate:has-text('v1.1.0')").count() == 1
+
+            # Click Skill A v1.1.0 update -> confirm modal summary + SHA-256 -> execute
+            skill_a_rev_before = int(
+                page.locator("li.v8-skill-row:has-text('hf02-skill-a')").first.get_attribute("data-record-version")
+                or "0"
+            )
+            skill_b_rev_before = int(
+                page.locator("li.v8-skill-row:has-text('hf02-skill-b')").first.get_attribute("data-record-version")
+                or "0"
+            )
+            page.locator(
+                "#v8-skill-update-picker li.v8-skill-update-candidate:has-text('v1.1.0') "
+                "button[data-ws-confirm-kind='skill_update']"
+            ).click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            with page.expect_response(
+                lambda r: "/v1/extensions/skills/installations/" in r.url and r.url.endswith("/update"),
+                timeout=15_000,
+            ) as skill_upd_resp:
+                page.click("button[data-ws-confirm-execute='1']")
+            assert skill_upd_resp.value.status == 200, f"Skill update failed: {skill_upd_resp.value.text()}"
+            page.wait_for_selector(
+                f"li.v8-skill-row[data-record-version='{skill_a_rev_before + 1}']:has-text('hf02-skill-a')",
+                timeout=15_000,
+            )
+            assert (
+                page.locator(
+                    f"li.v8-skill-row[data-record-version='{skill_b_rev_before}']:has-text('hf02-skill-b')"
+                ).count()
+                == 1
+            )
+
+            # Open Skill A history -> verify v1.1.0 is [Active] -> Rollback to v1.0.0 -> confirm modal -> reload
+            page.locator("li.v8-skill-row:has-text('hf02-skill-a') button[data-ws-action='skill_history']").click()
+            page.wait_for_selector("#v8-skill-history-card li:has-text('v1.1.0'):has-text('[Active]')", timeout=10_000)
+            page.locator(
+                "#v8-skill-history-card li:has-text('v1.0.0') button[data-ws-confirm-kind='skill_rollback']"
+            ).click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            with page.expect_response(
+                lambda r: "/v1/extensions/skills/installations/" in r.url and r.url.endswith("/rollback"),
+                timeout=15_000,
+            ) as skill_rb_resp:
+                page.click("button[data-ws-confirm-execute='1']")
+            assert skill_rb_resp.value.status == 200, f"Skill rollback failed: {skill_rb_resp.value.text()}"
+            page.wait_for_selector(
+                f"li.v8-skill-row[data-record-version='{skill_a_rev_before + 2}']:has-text('hf02-skill-a')",
+                timeout=15_000,
+            )
+
+            page.reload(wait_until="networkidle", timeout=30_000)
+            page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
+            page.click("button[data-workspace-tab='marketplace']")
+            page.wait_for_selector(
+                f"li.v8-skill-row[data-record-version='{skill_a_rev_before + 2}']:has-text('hf02-skill-a')",
+                timeout=15_000,
+            )
+            page.locator("li.v8-skill-row:has-text('hf02-skill-a') button[data-ws-action='skill_history']").click()
+            page.wait_for_selector("#v8-skill-history-card li:has-text('v1.0.0'):has-text('[Active]')", timeout=10_000)
+            assert (
+                page.locator(
+                    f"li.v8-skill-row[data-record-version='{skill_b_rev_before}']:has-text('hf02-skill-b')"
+                ).count()
+                == 1
+            )
+            passed_flows.add("HF02-SKILL-2SKILL-UPDATE-PICKER-AND-ROLLBACK-E2E")
+
+            # 10b. HF-03: Confirmation TOCTOU Negative Control (tab switch bumps active_request_generation)
+            toctou_mutations: list[str] = []
+
+            def _track_toctou(req: Any) -> None:
+                if req.method in ("POST", "PUT", "DELETE") and "/extensions/skills/" in req.url:
+                    toctou_mutations.append(f"{req.method} {req.url}")
+
+            page.on("request", _track_toctou)
+            page.locator(
+                "li.v8-skill-row:has-text('hf02-skill-a') button[data-ws-confirm-kind='skill_remove']"
+            ).click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            # Switch workspace tab -> bumps active_request_generation and clears pending_confirmation fail-closed
+            page.click("button[data-workspace-tab='settings']")
+            page.wait_for_selector("#v8-settings-view", timeout=10_000)
+            assert page.locator("#v8-workspace-confirm-dialog").count() == 0
+            page.click("button[data-workspace-tab='marketplace']")
+            page.wait_for_selector("#v8-marketplace-view", timeout=10_000)
+            assert page.locator("#v8-workspace-confirm-dialog").count() == 0
+            page.remove_listener("request", _track_toctou)
+            assert not toctou_mutations, f"Stale confirmation fired unexpected mutations: {toctou_mutations}"
+            assert page.locator("li.v8-skill-row:has-text('hf02-skill-a'):has-text('removed')").count() == 0
+            passed_flows.add("HF03-CONFIRMATION-TOCTOU-STALE-GENERATION-NEG")
+
+            # 10c. HF-05: Full MCP Lifecycle E2E via deterministic local HTTP MCP server + Sentinel + EgressProxy
+            # Discover /mcp (alpha_tool)
+            page.fill("#v8-mcp-discover-url", mcp_v1_url)
+            with page.expect_response(
+                lambda r: r.url.endswith("/v1/mcp/providers/discover") and r.request.method == "POST",
+                timeout=15_000,
+            ) as disc_v1_resp:
+                page.click("#v8-mcp-discover-form button[type='submit']")
+            assert disc_v1_resp.value.status == 200, f"MCP discover failed: {disc_v1_resp.value.text()}"
+            page.wait_for_selector("#v8-mcp-discovery-card:has-text('alpha_tool')", timeout=15_000)
+
+            # Register (pinnedVersion=1.0.0)
+            page.fill("#v8-mcp-reg-name", "HF05 Local MCP")
+            page.fill("#v8-mcp-reg-url", mcp_v1_url)
             page.fill("#v8-mcp-reg-version", "1.0.0")
             page.click("#v8-mcp-register-form button[type='submit']")
-            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP')", timeout=15_000)
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP')", timeout=15_000)
 
-            # Approve via real CAS expectedRecordVersion + expectedManifestDigest + expectedSchemaDigest
-            page.locator("li.v8-mcp-row:has-text('R11 Demo MCP') button[data-ws-confirm-kind='mcp_approve']").click()
-            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            # Approve -> Pin -> Enable -> Disable
+            page.locator(
+                "li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_approve']"
+            ).click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
             page.click("button[data-ws-confirm-execute='1']")
-            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('approved')", timeout=15_000)
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('approved')", timeout=15_000)
 
-            # Reload persistence check for MCP provider (approved), then Revoke, then Reload (revoked)
+            mcp_row_v1 = page.locator("li.v8-mcp-row:has-text('HF05 Local MCP')").first
+            rev_before_pin_v1 = int(mcp_row_v1.get_attribute("data-record-version") or "0")
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/" in r.url and r.url.endswith("/discover"), timeout=15_000
+            ) as disc_prov_v1:
+                mcp_row_v1.locator("button[data-ws-action='mcp_verify']").click()
+            assert disc_prov_v1.value.status == 200, f"Per-provider discover v1 failed: {disc_prov_v1.value.text()}"
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_pin']").click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/" in r.url and r.url.endswith("/pin"), timeout=15_000
+            ) as pin_v1_resp:
+                page.click("button[data-ws-confirm-execute='1']")
+            assert pin_v1_resp.value.status == 200, f"MCP pin failed: {pin_v1_resp.value.text()}"
+            page.wait_for_selector(
+                f"li.v8-mcp-row[data-record-version='{rev_before_pin_v1 + 1}']:has-text('HF05 Local MCP')",
+                timeout=15_000,
+            )
+
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_enable']").click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/" in r.url and r.url.endswith("/enable"), timeout=15_000
+            ) as en_v1_resp:
+                page.click("button[data-ws-confirm-execute='1']")
+            assert en_v1_resp.value.status == 200, f"MCP enable failed: {en_v1_resp.value.text()}"
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('[enabled]')", timeout=15_000)
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/" in r.url and r.url.endswith("/discover"), timeout=15_000
+            ) as verify_v1_resp:
+                page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-action='mcp_verify']").click()
+            assert verify_v1_resp.value.status == 200, f"MCP v1 verify failed: {verify_v1_resp.value.text()}"
+            assert verify_v1_resp.value.json().get("matchesPinnedSchema") is True
+            page.click("button[data-workspace-refresh='marketplace']")
+            page.wait_for_selector(
+                "li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-action='mcp_disable']", timeout=15_000
+            )
+
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-action='mcp_disable']").click()
+            page.wait_for_selector(
+                "li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_enable']", timeout=15_000
+            )
+
+            # Open Upgrade -> Discover /mcp-v2 -> Verify schema diff (beta_tool) -> Submit -> Confirm Upgrade
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-action='mcp_open_upgrade']").click()
+            page.wait_for_selector("#v8-mcp-upgrade-form", timeout=10_000)
+            page.fill("#v8-mcp-upgrade-endpoint", mcp_v2_url)
+            page.fill("#v8-mcp-upgrade-version", "2.0.0")
+            with page.expect_response(
+                lambda r: r.url.endswith("/v1/mcp/providers/discover") and r.request.method == "POST",
+                timeout=15_000,
+            ) as disc_v2_resp:
+                page.click("button[data-ws-action='mcp_upgrade_discover']")
+            assert disc_v2_resp.value.status == 200, f"MCP v2 discover failed: {disc_v2_resp.value.text()}"
+            page.wait_for_selector("[data-testid='mcp-upgrade-schema-diff']:has-text('beta_tool')", timeout=15_000)
+
+            page.click("#v8-mcp-upgrade-form button[type='submit']")
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/" in r.url and r.url.endswith("/upgrade"), timeout=15_000
+            ) as upg_resp:
+                page.click("button[data-ws-confirm-execute='1']")
+            assert upg_resp.value.status == 200, f"MCP upgrade failed: {upg_resp.value.text()}"
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('v2.0.0')", timeout=15_000)
+            # Reload to clear stale v1 per-provider discovery cache and verify v2 upgrade persisted in PG15
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
             page.click("button[data-workspace-tab='marketplace']")
-            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('approved')", timeout=15_000)
-            page.locator("li.v8-mcp-row:has-text('R11 Demo MCP') button[data-ws-confirm-kind='mcp_revoke']").click()
-            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('v2.0.0')", timeout=15_000)
+
+            # Re-approve -> Re-enable (clears upgrade Sentinel revocation) -> Verify (mcp_verify) -> Re-pin
+            page.locator(
+                "li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_approve']"
+            ).click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
             page.click("button[data-ws-confirm-execute='1']")
-            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('revoked')", timeout=15_000)
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('approved')", timeout=15_000)
+
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_enable']").click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/" in r.url and r.url.endswith("/enable"), timeout=15_000
+            ) as en_v2_resp:
+                page.click("button[data-ws-confirm-execute='1']")
+            assert en_v2_resp.value.status == 200, f"MCP re-enable failed: {en_v2_resp.value.text()}"
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('[enabled]')", timeout=15_000)
+
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/" in r.url and r.url.endswith("/discover"), timeout=15_000
+            ) as verify_resp:
+                page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-action='mcp_verify']").click()
+            assert verify_resp.value.status == 200, f"MCP verify failed: {verify_resp.value.text()}"
+            assert verify_resp.value.json().get("matchesPinnedSchema") is True
+
+            mcp_row_v2 = page.locator("li.v8-mcp-row:has-text('HF05 Local MCP')").first
+            rev_before_pin_v2 = int(mcp_row_v2.get_attribute("data-record-version") or "0")
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_pin']").click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/" in r.url and r.url.endswith("/pin"), timeout=15_000
+            ) as pin_v2_resp:
+                page.click("button[data-ws-confirm-execute='1']")
+            assert pin_v2_resp.value.status == 200, f"MCP re-pin failed: {pin_v2_resp.value.text()}"
+            page.wait_for_selector(
+                f"li.v8-mcp-row[data-record-version='{rev_before_pin_v2 + 1}']:has-text('HF05 Local MCP')",
+                timeout=15_000,
+            )
+
+            # Credential Binding (#v8-mcp-cred-form): register bearer-auth provider, bind secret via UI,
+            # assert HTTP 201, #v8-mcp-cred-secret cleared, and secret value never appears in DOM.
+            with httpx.Client(base_url=base_url, timeout=10.0) as api_client:
+                bearer_reg = api_client.post(
+                    "/v1/mcp/providers",
+                    headers={"Authorization": f"Bearer {token}", "Idempotency-Key": "hf05-bearer-reg"},
+                    json={
+                        "providerId": "hf05-bearer-mcp",
+                        "displayName": "HF05 Bearer MCP",
+                        "endpointUrl": mcp_v2_url,
+                        "pinnedVersion": "2.0.0",
+                        "authMode": "bearer",
+                        "allowedTools": ["alpha_tool"],
+                    },
+                )
+                assert bearer_reg.status_code == 201, bearer_reg.text
+            page.click("button[data-workspace-refresh='marketplace']")
+            page.wait_for_selector("li.v8-mcp-row[data-mcp-id='hf05-bearer-mcp']", timeout=15_000)
+            page.locator(
+                "li.v8-mcp-row[data-mcp-id='hf05-bearer-mcp'] button[data-ws-action='mcp_select_cred']"
+            ).click()
+            page.wait_for_selector("#v8-mcp-cred-form", timeout=10_000)
+            cred_secret = "hf05-vault-secret-never-in-dom-999"
+            page.fill("#v8-mcp-cred-key", "Authorization")
+            page.fill("#v8-mcp-cred-secret", cred_secret)
+            with page.expect_response(
+                lambda r: "/v1/mcp/providers/hf05-bearer-mcp/credentials" in r.url and r.request.method == "POST",
+                timeout=15_000,
+            ) as cred_resp:
+                page.click("#v8-mcp-cred-form button[type='submit']")
+            assert cred_resp.value.status == 201, f"MCP credential bind failed: {cred_resp.value.text()}"
+            assert cred_secret not in cred_resp.value.text()
+            if page.locator("#v8-mcp-cred-secret").count() > 0:
+                assert page.input_value("#v8-mcp-cred-secret") == ""
+            assert cred_secret not in page.content()
+            assert cred_secret not in page.inner_text("body")
+
+            # Revoke HF05 Local MCP -> Reload persistence check
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_revoke']").click()
+            _assert_confirm_modal_has_summary_and_sha256(page)
+            page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('revoked')", timeout=15_000)
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
             page.click("button[data-workspace-tab='marketplace']")
-            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('revoked')", timeout=15_000)
+            page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('revoked')", timeout=15_000)
             passed_flows.add("R11-MARKETPLACE-MCP-LIFECYCLE-E2E")
+            passed_flows.add("HF05-MCP-FULL-DISCOVER-PIN-ENABLE-UPGRADE-CRED-VERIFY-REVOKE-E2E")
 
-            # 11. REAL Multimodal E2E: Upload -> Create Job (idempotencyKey + camelCase jobId) -> Run Job -> Context -> Grounded Q&A -> Handoff -> Revoke
+            # 11. REAL Multimodal E2E: Upload -> Create Job -> Run Job -> Context -> Grounded Q&A (+ citations) -> Handoff -> Revoke
             page.click("button[data-workspace-tab='multimodal']")
             page.wait_for_selector("#v8-multimodal-upload-form", timeout=10_000)
             page.wait_for_selector("[data-testid='multimodal-status-summary']", timeout=10_000)
             sample_file = tmp_path / "r11-sample.csv"
-            sample_file.write_text("item,price\nrust_parity,4200\n", encoding="utf-8")
+            sample_file.write_text("item,price\nrustparity,\u00a54200\n", encoding="utf-8")
             page.set_input_files("#v8-multimodal-file-input", str(sample_file))
             page.click("#v8-multimodal-upload-form button[type='submit']")
             page.wait_for_selector("#v8-multimodal-ask-form", timeout=15_000)
 
-            # Create Parse Job -> verify real job row appears with real jobId
             page.click("button[data-ws-action='mm_create_job']")
             page.wait_for_selector("li[data-mm-job-id]", timeout=15_000)
             assert page.locator("#v8-multimodal-view .v8-error-banner").count() == 0
 
-            # Run Parse Job -> Load Context -> Grounded Q&A
             page.click("button[data-ws-action='mm_run_job']")
             page.wait_for_timeout(800)
+
+            # UI mm_create_job requests ["summary"] (unverifiable free-text); run an ["amount"]
+            # parse job on the same artifact so grounded Q&A produces independently anchored citations.
+            mm_artifact_id = page.locator(".v8-mm-artifact").first.get_attribute("data-artifact-id")
+            assert mm_artifact_id, "Missing data-artifact-id on .v8-mm-artifact"
+            with httpx.Client(base_url=base_url, timeout=10.0) as api_client:
+                amt_job = api_client.post(
+                    f"/v1/multimodal/artifacts/{mm_artifact_id}/jobs",
+                    headers={"Authorization": f"Bearer {token}", "Idempotency-Key": "hf06-mm-amount-job"},
+                    json={"fields": ["amount"], "allowOcr": False, "idempotencyKey": "hf06-mm-amount-job"},
+                )
+                assert amt_job.status_code in (200, 201, 202), amt_job.text
+                amt_job_data = amt_job.json()
+                amt_job_id = amt_job_data.get("jobId") or amt_job_data["job"]["jobId"]
+                amt_run = api_client.post(
+                    f"/v1/multimodal/jobs/{amt_job_id}/run",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert amt_run.status_code == 200, amt_run.text
+
             page.click("button[data-ws-action='mm_load_context']")
-            page.wait_for_selector(".v8-mm-artifact:has-text('rust_parity')", timeout=15_000)
-            page.fill("#v8-multimodal-question", "What is the price of rust_parity?")
+            page.wait_for_selector(".v8-mm-artifact:has-text('rustparity')", timeout=15_000)
+            page.fill("#v8-multimodal-question", "What is the price of rustparity?")
             page.click("#v8-multimodal-ask-form button[type='submit']")
             page.wait_for_selector(".v8-mm-answer", timeout=15_000)
-            assert len(page.inner_text(".v8-mm-answer").strip()) > 0
+            answer_text = page.locator(".v8-mm-answer p").first.inner_text().strip()
+            assert "4200" in answer_text, f"Expected grounded price 4200 in answer, got: {answer_text!r}"
+            # Verify citation/anchor rendered in DOM (either .v8-mm-citations li or anchored count > 0)
+            citation_count = page.locator(".v8-mm-citations li").count()
+            artifact_header = page.locator(".v8-mm-artifact p").first.inner_text()
+            assert citation_count >= 1, (
+                f"Expected >= 1 grounded citation rendered in .v8-mm-citations, got {citation_count} "
+                f"(answer={answer_text!r}, header={artifact_header!r})"
+            )
+            assert len(page.locator(".v8-mm-citations li").first.inner_text().strip()) > 0
+            passed_flows.add("HF06-MULTIMODAL-GROUNDED-QA-CITATION-DOM")
 
-            # Handoff to Task (must succeed with strict TaskSubmitCommandV1, HTTP 200/201, persisted in PG15!)
+            # Handoff to Task (strict TaskSubmitCommandV1, HTTP 200/201, persisted in PG15)
             with page.expect_response(
                 lambda r: r.url.endswith("/v1/tasks") and r.request.method == "POST", timeout=15_000
             ) as handoff_resp:
@@ -498,7 +1043,7 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             assert "v8-json-preview" not in page.inner_html("#v8-multimodal-view")
             passed_flows.add("R11-MULTIMODAL-E2E-JOB-CONTEXT-QA-HANDOFF-REVOKE")
 
-            # 12. Deleted-test regression recovery: Mobile 390x844 viewport layout
+            # 12. Mobile 390x844 viewport layout check
             page.set_viewport_size({"width": 390, "height": 844})
             page.wait_for_timeout(300)
             overflow_x = page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 24")
@@ -510,9 +1055,18 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
         # Verify all UI flows from manifest (excluding standalone negative control test)
         expected_ui_flows = {f for f in manifest["requiredFlowIds"] if f != "R11-NEG-UNAUTH-401-AND-CSRF-403"}
         missing = expected_ui_flows - passed_flows
-        assert not missing, f"Missing required R11 flows: {sorted(missing)}"
+        extra = passed_flows - expected_ui_flows
+        assert not missing and not extra, (
+            f"Flow manifest mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
+        )
     finally:
         server.should_exit = True
         th.join(timeout=5.0)
         sock.close()
         db.close()
+        bg.call(sentinel_srv.close())
+        bg.call(proxy.close())
+        bg.close()
+        mcp_httpd.shutdown()
+        mcp_httpd.server_close()
+        mcp_thread.join(timeout=5.0)

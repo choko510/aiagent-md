@@ -10,6 +10,7 @@ on:
       - "backend/tests/test_r11_final_api_contracts.py"
       - "backend/tests/test_r11_product_parity_pg_e2e.py"
       - "backend/tests/r11_required_flows.json"
+      - "deploy/docker/Dockerfile"
       - "deploy/docker/Dockerfile.rust-web"
       - "backend/tests/test_rust_web_scale_and_soak_pg.py"
       - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
@@ -25,6 +26,7 @@ on:
       - "backend/tests/test_r11_final_api_contracts.py"
       - "backend/tests/test_r11_product_parity_pg_e2e.py"
       - "backend/tests/r11_required_flows.json"
+      - "deploy/docker/Dockerfile"
       - "deploy/docker/Dockerfile.rust-web"
       - "backend/tests/test_rust_web_scale_and_soak_pg.py"
       - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
@@ -196,7 +198,7 @@ jobs:
           ls -lh "$APK"
 
   docker-rust-web-smoke:
-    name: Docker Real Build (Dockerfile.rust-web) & Clean Self-Host Smoke (Linux)
+    name: Docker WASM Builder Artifact Check (Dockerfile.rust-web)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -218,6 +220,192 @@ jobs:
           ! grep -qi "react-dom" "$DIST/index.html"
           ! grep -q "/assets/index-" "$DIST/index.html"
           gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c
+
+  docker-selfhosting-smoke:
+    name: Clean Self-hosting Docker Smoke (PG15 + Backend Container + Rust/WASM + Restart Persistence)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Rust/WASM dist & backend container images
+        run: |
+          mkdir -p /tmp/docker-selfhost-wasm
+          DOCKER_BUILDKIT=1 docker build \
+            -f deploy/docker/Dockerfile.rust-web \
+            --target rust-web-dist \
+            --output type=local,dest=/tmp/docker-selfhost-wasm \
+            .
+          test -f /tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist/pkg/client_app_web_bg.wasm
+          DOCKER_BUILDKIT=1 docker build \
+            -f deploy/docker/Dockerfile \
+            --target runtime-base \
+            --build-arg PACKAGES="aiagent-api aiagent-core" \
+            -t aiagent/api:ci-smoke \
+            .
+      - name: Start fresh PG15, run migrations, launch backend container & verify restart persistence
+        run: |
+          set -euo pipefail
+          docker network create aiagent-smoke-net
+
+          docker run -d \
+            --name aiagent-smoke-pg \
+            --network aiagent-smoke-net \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=smoke_pg_pw \
+            -e POSTGRES_DB=aiagent \
+            pgvector/pgvector:pg15
+
+          for i in $(seq 1 30); do
+            if docker exec aiagent-smoke-pg pg_isready -U postgres -d aiagent >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec aiagent-smoke-pg pg_isready -U postgres -d aiagent
+
+          OWNER_DSN="postgresql://postgres:smoke_pg_pw@aiagent-smoke-pg:5432/aiagent"
+          API_PW="smoke_api_login_pw"
+          API_DSN="postgresql://aiagent_api:${API_PW}@aiagent-smoke-pg:5432/aiagent"
+
+          docker run --rm \
+            --network aiagent-smoke-net \
+            -e AIAGENT_PROFILE=dev \
+            -e AIAGENT_MIGRATE_DSN="${OWNER_DSN}" \
+            -e AIAGENT_LOGIN_API_PASSWORD="${API_PW}" \
+            aiagent/api:ci-smoke \
+            sh -c "python -m aiagent_core.migrate up && python -m aiagent_core.admin logins"
+
+          TENANT_OUT="$(docker run --rm \
+            --network aiagent-smoke-net \
+            -e AIAGENT_PROFILE=dev \
+            -e AIAGENT_MIGRATE_DSN="${OWNER_DSN}" \
+            aiagent/api:ci-smoke \
+            python -m aiagent_core.admin tenant)"
+          SMOKE_TOKEN="$(printf '%s\n' "${TENANT_OUT}" | sed -n 's/^token=\([^[:space:]]*\).*/\1/p')"
+          test -n "${SMOKE_TOKEN}"
+
+          docker run -d \
+            --name aiagent-smoke-api \
+            --network aiagent-smoke-net \
+            -p 127.0.0.1:18080:8080 \
+            -v /tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist:/opt/aiagent/rust-web-dist:ro \
+            -e AIAGENT_PROFILE=dev \
+            -e AIAGENT_API_DSN="${API_DSN}" \
+            -e AIAGENT_API_HOST=0.0.0.0 \
+            -e AIAGENT_API_PORT=8080 \
+            -e AIAGENT_RUST_WEB_DIST_DIR=/opt/aiagent/rust-web-dist \
+            aiagent/api:ci-smoke \
+            python -m aiagent_api.app
+
+          SMOKE_TOKEN="${SMOKE_TOKEN}" python3 - << 'PYEOF'
+          import http.cookiejar
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.error
+          import urllib.request
+
+          BASE = "http://127.0.0.1:18080"
+          TOKEN = os.environ["SMOKE_TOKEN"]
+          PROBE_TEXT = "HF-08 clean Docker self-hosting restart persistence probe"
+
+          def wait_ready(timeout_s: float = 30.0) -> None:
+              deadline = time.time() + timeout_s
+              while time.time() < deadline:
+                  try:
+                      with urllib.request.urlopen(f"{BASE}/readyz", timeout=3) as resp:
+                          if resp.status == 200:
+                              return
+                  except Exception:
+                      pass
+                  time.sleep(0.5)
+              raise RuntimeError("Backend container did not become ready on /readyz")
+
+          def verify_root_rust_wasm_and_csp() -> None:
+              with urllib.request.urlopen(f"{BASE}/", timeout=10) as resp:
+                  assert resp.status == 200, f"GET / returned {resp.status}"
+                  html = resp.read().decode("utf-8", errors="replace")
+                  csp = resp.headers.get("Content-Security-Policy", "")
+                  assert "bootstrap.mjs" in html, "GET / missing Rust/WASM bootstrap.mjs"
+                  assert "react-dom" not in html.lower(), "GET / leaked react-dom"
+                  assert "/assets/index-" not in html, "GET / leaked React Vite bundle"
+                  assert "'wasm-unsafe-eval'" in csp, f"Strict CSP missing wasm-unsafe-eval: {csp}"
+                  assert "'unsafe-eval'" not in csp, f"CSP unexpectedly allows unsafe-eval: {csp}"
+              with urllib.request.urlopen(f"{BASE}/pkg/client_app_web_bg.wasm", timeout=10) as wresp:
+                  assert wresp.status == 200
+                  assert len(wresp.read()) > 1024
+
+          wait_ready()
+          verify_root_rust_wasm_and_csp()
+
+          # Unauthenticated /v1/auth/session must return 401
+          try:
+              urllib.request.urlopen(f"{BASE}/v1/auth/session", timeout=5)
+              raise AssertionError("Expected 401 for unauthenticated /v1/auth/session")
+          except urllib.error.HTTPError as err:
+              assert err.code == 401, f"Expected 401, got {err.code}"
+
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+          def req_json(method: str, path: str, payload: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              hdrs = {"Content-Type": "application/json"}
+              if headers:
+                  hdrs.update(headers)
+              r = urllib.request.Request(f"{BASE}{path}", data=data, headers=hdrs, method=method)
+              with opener.open(r, timeout=15) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+
+          status, sess = req_json("POST", "/v1/auth/session", {"token": TOKEN})
+          assert status in (200, 201), f"POST /v1/auth/session failed: {status}"
+          csrf = sess.get("csrfToken") or ""
+          if not csrf:
+              for c in jar:
+                  if c.name == "aiagent_csrf":
+                      csrf = c.value
+                      break
+          assert csrf, "Missing CSRF token from /v1/auth/session"
+
+          status, sess_check = req_json("GET", "/v1/auth/session")
+          assert status == 200 and sess_check.get("authenticated") is not False
+
+          status, chat_res = req_json("POST", "/v1/ui/chats", {"title": "HF-08 Docker Smoke Chat"}, {"X-CSRF-Token": csrf})
+          assert status == 201, f"POST /v1/ui/chats failed: {status}"
+          chat_obj = chat_res.get("chat") or chat_res
+          channel_id = chat_obj.get("channelId") or chat_obj.get("id")
+          assert channel_id, f"Missing channelId in chat response: {chat_res}"
+
+          status, msg_res = req_json(
+              "POST",
+              f"/v1/ui/channels/{channel_id}/messages",
+              {"content": PROBE_TEXT},
+              {"X-CSRF-Token": csrf},
+          )
+          assert status == 201, f"POST message failed: {status}"
+
+          status, before_msgs = req_json("GET", f"/v1/ui/channels/{channel_id}/messages")
+          assert status == 200 and PROBE_TEXT in json.dumps(before_msgs), "Message not found before restart"
+
+          # Restart backend container and verify persistence survives restart
+          subprocess.run(["docker", "restart", "aiagent-smoke-api"], check=True)
+          wait_ready()
+          verify_root_rust_wasm_and_csp()
+
+          status, sess_after = req_json("GET", "/v1/auth/session")
+          assert status == 200, f"Session did not survive container restart: {status}"
+
+          status, after_msgs = req_json("GET", f"/v1/ui/channels/{channel_id}/messages")
+          assert status == 200 and PROBE_TEXT in json.dumps(after_msgs), "Chat message did not survive container restart"
+
+          print(f"DOCKER_SELFHOSTING_SMOKE_PASS channel_id={channel_id} restart_persisted=true")
+          PYEOF
+      - name: Cleanup Docker smoke containers & network
+        if: always()
+        run: |
+          docker logs --tail 50 aiagent-smoke-api || true
+          docker rm -f aiagent-smoke-api aiagent-smoke-pg || true
+          docker network rm aiagent-smoke-net || true
 
   rust-windows-release:
     name: Windows Release Build & Unsigned Packaging (Opt-in / Dispatch)

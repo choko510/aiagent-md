@@ -1,0 +1,94 @@
+{
+  "campaign": "R11-HF08",
+  "kind": "isolated_pr169_integration_verification",
+  "verified_at": "2026-12-09T10:07:38+00:00",
+  "base_branch_head_sha": "01975edd8590f6588e320f9ee11963b19afda611",
+  "pr169_ref": "refs/remotes/origin/pr-169",
+  "pr169_head_sha": "f286d37bb1d02598922a075e0c95b0dcb2b42ed8",
+  "pr169_modified": false,
+  "worktree_path": "/tmp/wt-pr169-integ",
+  "worktree_removed": true,
+  "overlapping_files_count": 8,
+  "auto_merged_files": [
+    {
+      "path": "backend/packages/core/src/aiagent_core/commands.py",
+      "status": "auto_merged_cleanly",
+      "notes": "Preserves PR #168 command flows and PR #169 runtime admission checks."
+    },
+    {
+      "path": "backend/packages/core/src/aiagent_core/control.py",
+      "status": "auto_merged_cleanly",
+      "notes": "Preserves PR #168 run control and PR #169 AttestationRevoked enforcement."
+    },
+    {
+      "path": "backend/packages/gateways/src/aiagent_gateways/model_gateway.py",
+      "status": "auto_merged_cleanly",
+      "notes": "Preserves PR #168 streaming gateway hooks and PR #169 admission checks."
+    },
+    {
+      "path": "deploy/compose/compose.dev.yaml",
+      "status": "auto_merged_cleanly",
+      "notes": "Preserves Docker-first dev compose updates cleanly."
+    }
+  ],
+  "conflicted_files": [
+    {
+      "path": ".gitignore",
+      "conflict_type": "content",
+      "resolution_strategy": "Keep both PR #168 (`client-ui-rs/dist/`) and PR #169 (`deploy/compose/.aiagent-deploy.json`, `deploy/compose/.aiagent-bootstrap.json`)."
+    },
+    {
+      "path": "backend/packages/api/src/aiagent_api/app.py",
+      "conflict_type": "content",
+      "resolution_strategy": "In `GET /v1/system/status`, preserve PR #168 Rust-only `_resolve_rust_web_dist_dir(rust_web_dist_dir, web_dist_dir)` while keeping PR #169's `status['attestation'] = config.check_untrusted_admission_allowed('api').to_audit_record()`."
+    },
+    {
+      "path": "backend/packages/core/src/aiagent_core/ops.py",
+      "conflict_type": "content",
+      "resolution_strategy": "Keep PR #169's `state_file`, `boot_file`, and deployment-state-aware `isolation_file` resolution, while preserving PR #168's Rust-only default web dist (`root / 'client-ui-rs' / 'dist' / 'rust-web'`) instead of deleted `web/dist`."
+    },
+    {
+      "path": "backend/packages/runtime/src/aiagent_runtime/worker.py",
+      "conflict_type": "content",
+      "resolution_strategy": "Move PR #168's `on_delta` SSE streaming loop inside PR #169's `_exec_segment()` coroutine and retain PR #169's `AttestationRevoked` / `asyncio.CancelledError` fail-closed re-raise."
+    }
+  ],
+  "preserved_invariants": {
+    "pr168_rust_only_root_delivery": true,
+    "pr168_zero_react_guard_pass": true,
+    "pr168_schema_version": 65,
+    "pr169_docker_attestation_and_admission": true,
+    "pr169_platform_ops_and_resource_profiles": true
+  },
+  "verification_runs": [
+    {
+      "command": "python audit/cross-contract/check_no_react_product.py",
+      "exit_code": 0,
+      "summary": "PASS: Zero React product code, dependencies, fallbacks, or CI builds detected."
+    },
+    {
+      "command": "pytest backend/tests/test_rust_web_route.py backend/tests/test_docker_first_security.py backend/tests/test_docker_first_platform_ops.py backend/tests/test_docker_first_optimization.py -v",
+      "collected": 65,
+      "passed": 64,
+      "failed": 1,
+      "skipped": 0,
+      "breakdown": {
+        "test_rust_web_route.py": "2/2 passed",
+        "test_docker_first_security.py": "22/22 passed",
+        "test_docker_first_platform_ops.py": "27/27 passed",
+        "test_docker_first_optimization.py": "13/14 passed (1 expected rebase note: test_r3_05_dynamic_schema_version_discovery asserts == 62 while dynamic discovery correctly returned 65 after PR #168 migrations 0063-0065)"
+      }
+    },
+    {
+      "command": "pytest backend/tests/test_r11_final_api_contracts.py -v (against real PG15)",
+      "collected": 5,
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    }
+  ],
+  "rebase_followups_for_pr169": [
+    "Update hardcoded assertion `assert prod_e2e.discover_expected_schema_version(REPO_ROOT) == 62` in `backend/tests/test_docker_first_optimization.py:995` to `65` (or `>= 62`) when PR #169 rebases onto PR #168."
+  ],
+  "verdict": "COMPATIBLE_WITH_DOCUMENTED_REBASE_NOTE"
+}
