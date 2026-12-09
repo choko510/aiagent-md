@@ -2236,14 +2236,45 @@ def _run_active_workload(
     }
 
 
+def _load_bench_attestation_keys(compose_dir: Path) -> tuple[bytes, bytes] | None:
+    """Load Ed25519 signing/verify PEM keys if present, else HMAC hex key."""
+    secrets_dir = compose_dir / "secrets"
+    signing_p = secrets_dir / "attestation_signing_key"
+    verify_p = secrets_dir / "attestation_verify_key"
+    if signing_p.exists() and verify_p.exists():
+        def _read_bytes(p: Path) -> bytes:
+            try:
+                return p.read_bytes().strip()
+            except PermissionError:
+                return _run_cmd(["sudo", "cat", str(p)], timeout=15.0).stdout.encode("utf-8").strip()
+        return _read_bytes(signing_p), _read_bytes(verify_p)
+    hmac_p = secrets_dir / "attestation_hmac_key"
+    if not hmac_p.exists():
+        return None
+    try:
+        raw_hex = hmac_p.read_text(encoding="utf-8").strip()
+    except PermissionError:
+        raw_hex = _run_cmd(["sudo", "cat", str(hmac_p)], timeout=15.0).stdout.strip()
+    key = bytes.fromhex(raw_hex)
+    return key, key
+
+
+def _query_bench_engine_identity() -> str:
+    proc = _run_cmd(["docker", "info", "--format", "{{.ID}}"], timeout=15.0)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().splitlines()[0].strip()
+    return "bench-local-engine"
+
+
 def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: str) -> None:
     """Perform non-circular cold bootstrap isolation attestation before production `compose up`."""
     compose_dir = compose_files[0].resolve().parent
     (compose_dir / "attestation").mkdir(parents=True, exist_ok=True)
     iso_path = compose_dir / "isolation.json"
-    key_path = compose_dir / "secrets" / "attestation_hmac_key"
-    if not key_path.exists():
+    keys = _load_bench_attestation_keys(compose_dir)
+    if keys is None:
         return
+    signing_key, verify_key = keys
     if not iso_path.exists():
         iso_path.write_text("{}\n", encoding="utf-8")
         os.chmod(iso_path, 0o644)
@@ -2327,6 +2358,11 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         compose_files=tuple(compose_files),
         run_live_rpc_probe=False,
     )
+    effective_sha, _, _ = docker_attestation.inspect_effective_compose_config(
+        project,
+        compose_files=tuple(compose_files),
+    )
+    engine_id = _query_bench_engine_identity()
     att = docker_attestation.evaluate_container_posture(
         containers,
         internal_networks=internal_nets,
@@ -2335,18 +2371,18 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         landlock_enforced=probes["landlock_enforced"],
         cgroup_enforced=probes["cgroup_enforced"],
         workspace_isolated=probes["workspace_isolated"],
-        verifier="r2-06:bench-bootstrap",
+        verifier="r3:bench-bootstrap",
+        deployment_identity=f"bench-{project}",
+        engine_identity=engine_id,
         compose_project=project,
+        effective_compose_sha256=effective_sha,
         attestation_phase=docker_attestation.AttestationPhase.BOOTSTRAP_PROBE.value,
+        attestation_generation=1,
+        deployment_generation=1,
         probe_details=probes.get("details") if isinstance(probes.get("details"), dict) else None,
     )
-    try:
-        raw_hex = key_path.read_text(encoding="utf-8").strip()
-    except PermissionError:
-        raw_hex = _run_cmd(["sudo", "cat", str(key_path)], timeout=15.0).stdout.strip()
-    hmac_key = bytes.fromhex(raw_hex)
-    signed_att = docker_attestation.sign_docker_attestation(att, hmac_key)
-    ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=hmac_key)
+    signed_att = docker_attestation.sign_docker_attestation(att, signing_key)
+    ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=verify_key)
     if not ok:
         raise RuntimeError(f"bench bootstrap attestation invalid: {', '.join(failures)}")
     os.chmod(iso_path, 0o644)
@@ -2356,9 +2392,10 @@ def _upgrade_full_runtime_attestation(compose_files: list[Path], project: str) -
     """Upgrade bootstrap attestation to FULL_RUNTIME_VERIFIED once all containers are running."""
     compose_dir = compose_files[0].resolve().parent
     iso_path = compose_dir / "isolation.json"
-    key_path = compose_dir / "secrets" / "attestation_hmac_key"
-    if not key_path.exists():
+    keys = _load_bench_attestation_keys(compose_dir)
+    if keys is None:
         return
+    signing_key, verify_key = keys
     pkg_dir = _REPO_ROOT / "backend" / "packages"
     for p in sorted(pkg_dir.iterdir()):
         src = p / "src"
@@ -2377,6 +2414,11 @@ def _upgrade_full_runtime_attestation(compose_files: list[Path], project: str) -
         compose_files=tuple(compose_files),
         run_live_rpc_probe=True,
     )
+    effective_sha, _, _ = docker_attestation.inspect_effective_compose_config(
+        project,
+        compose_files=tuple(compose_files),
+    )
+    engine_id = _query_bench_engine_identity()
     att = docker_attestation.evaluate_container_posture(
         containers,
         internal_networks=internal_nets,
@@ -2385,18 +2427,18 @@ def _upgrade_full_runtime_attestation(compose_files: list[Path], project: str) -
         landlock_enforced=probes["landlock_enforced"],
         cgroup_enforced=probes["cgroup_enforced"],
         workspace_isolated=probes["workspace_isolated"],
-        verifier="r2-06:bench-full-runtime",
+        verifier="r3:bench-full-runtime",
+        deployment_identity=f"bench-{project}",
+        engine_identity=engine_id,
         compose_project=project,
+        effective_compose_sha256=effective_sha,
         attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+        attestation_generation=2,
+        deployment_generation=1,
         probe_details=probes.get("details") if isinstance(probes.get("details"), dict) else None,
     )
-    try:
-        raw_hex = key_path.read_text(encoding="utf-8").strip()
-    except PermissionError:
-        raw_hex = _run_cmd(["sudo", "cat", str(key_path)], timeout=15.0).stdout.strip()
-    hmac_key = bytes.fromhex(raw_hex)
-    signed_att = docker_attestation.sign_docker_attestation(att, hmac_key)
-    ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=hmac_key)
+    signed_att = docker_attestation.sign_docker_attestation(att, signing_key)
+    ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=verify_key)
     if not ok:
         raise RuntimeError(f"bench full-runtime attestation invalid: {', '.join(failures)}")
 

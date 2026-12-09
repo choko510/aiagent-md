@@ -585,6 +585,39 @@ class ProdComposeE2EHarness:
             "egressAttachedServices": egress_attached,
         }
 
+    def _load_attestation_keys(self) -> tuple[bytes, bytes, str]:
+        """Load Ed25519 signing/verify PEM keys if present, else HMAC hex key."""
+        assert self.compose_dir is not None
+        secrets_dir = self.compose_dir / "secrets"
+        signing_p = secrets_dir / "attestation_signing_key"
+        verify_p = secrets_dir / "attestation_verify_key"
+        if signing_p.exists() and verify_p.exists():
+            return (
+                self._read_secret_file(signing_p).strip(),
+                self._read_secret_file(verify_p).strip(),
+                "ed25519",
+            )
+        hmac_p = secrets_dir / "attestation_hmac_key"
+        raw_hex = self._read_secret_file(hmac_p).decode("utf-8").strip()
+        key = bytes.fromhex(raw_hex)
+        return key, key, "hmac-sha256"
+
+    def _query_engine_identity(self) -> str:
+        proc = self._run([self.docker_bin, "info", "--format", "{{.ID}}"], timeout_s=15)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().splitlines()[0].strip()
+        return "e2e-local-engine"
+
+    def _effective_compose_sha256(self) -> str:
+        from aiagent_core import docker_attestation
+
+        sha, _, _ = docker_attestation.inspect_effective_compose_config(
+            self.project,
+            compose_files=self.compose_files,
+            docker_bin=self.docker_bin,
+        )
+        return sha
+
     def step_05_cold_bootstrap_isolation_attestation(self) -> dict[str, Any]:
         assert self.compose_dir is not None
         iso_path = self.compose_dir / "isolation.json"
@@ -694,6 +727,8 @@ class ProdComposeE2EHarness:
             docker_bin=self.docker_bin,
             run_live_rpc_probe=False,
         )
+        engine_id = self._query_engine_identity()
+        effective_sha = self._effective_compose_sha256()
         att = docker_attestation.evaluate_container_posture(
             containers,
             internal_networks=internal_nets,
@@ -702,22 +737,20 @@ class ProdComposeE2EHarness:
             landlock_enforced=probes["landlock_enforced"],
             cgroup_enforced=probes["cgroup_enforced"],
             workspace_isolated=probes["workspace_isolated"],
-            verifier="r2:cold-bootstrap",
+            verifier="r3:cold-bootstrap",
+            deployment_identity=f"e2e-{self.project}",
+            engine_identity=engine_id,
             compose_project=self.project,
+            effective_compose_sha256=effective_sha,
             attestation_phase=docker_attestation.AttestationPhase.BOOTSTRAP_PROBE.value,
+            attestation_generation=1,
+            deployment_generation=1,
             probe_details=probes.get("details") if isinstance(probes.get("details"), dict) else None,
         )
 
-        # Read HMAC key and sign attestation.
-        key_path = self.compose_dir / "secrets" / "attestation_hmac_key"
-        try:
-            raw_hex = key_path.read_text(encoding="utf-8").strip()
-        except PermissionError:
-            k_proc = self._run(["sudo", "cat", str(key_path)], timeout_s=15)
-            raw_hex = k_proc.stdout.strip()
-        hmac_key = bytes.fromhex(raw_hex)
-        signed_att = docker_attestation.sign_docker_attestation(att, hmac_key)
-        ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=hmac_key)
+        signing_key, verify_key, sig_alg = self._load_attestation_keys()
+        signed_att = docker_attestation.sign_docker_attestation(att, signing_key)
+        ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=verify_key)
         if not ok:
             raise RuntimeError(
                 f"signed cold-bootstrap attestation invalid: {', '.join(failures)} | probes={json.dumps(probes)}"
@@ -742,7 +775,7 @@ class ProdComposeE2EHarness:
         return {
             "failClosedOnEmptyVerified": True,
             "probes": probes,
-            "signatureAlgorithm": "hmac-sha256",
+            "signatureAlgorithm": sig_alg,
             "containerCount": len(containers),
             "apiAcceptedSignedAttestation": True,
         }
@@ -866,6 +899,8 @@ class ProdComposeE2EHarness:
             docker_bin=self.docker_bin,
             run_live_rpc_probe=True,
         )
+        engine_id = self._query_engine_identity()
+        effective_sha = self._effective_compose_sha256()
         full_att = docker_attestation.evaluate_container_posture(
             full_containers,
             internal_networks=full_internal_nets,
@@ -874,19 +909,19 @@ class ProdComposeE2EHarness:
             landlock_enforced=full_probes["landlock_enforced"],
             cgroup_enforced=full_probes["cgroup_enforced"],
             workspace_isolated=full_probes["workspace_isolated"],
-            verifier="r2:full-runtime",
+            verifier="r3:full-runtime",
+            deployment_identity=f"e2e-{self.project}",
+            engine_identity=engine_id,
             compose_project=self.project,
+            effective_compose_sha256=effective_sha,
             attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+            attestation_generation=2,
+            deployment_generation=1,
             probe_details=full_probes.get("details") if isinstance(full_probes.get("details"), dict) else None,
         )
-        key_path = self.compose_dir / "secrets" / "attestation_hmac_key"
-        try:
-            raw_hex = key_path.read_text(encoding="utf-8").strip()
-        except PermissionError:
-            raw_hex = self._run(["sudo", "cat", str(key_path)], timeout_s=15).stdout.strip()
-        hmac_key = bytes.fromhex(raw_hex)
-        signed_full = docker_attestation.sign_docker_attestation(full_att, hmac_key)
-        f_ok, f_failures = docker_attestation.write_attestation_atomically(iso_path, signed_full, verify_key=hmac_key)
+        signing_key, verify_key, _ = self._load_attestation_keys()
+        signed_full = docker_attestation.sign_docker_attestation(full_att, signing_key)
+        f_ok, f_failures = docker_attestation.write_attestation_atomically(iso_path, signed_full, verify_key=verify_key)
         if not f_ok:
             raise RuntimeError(f"full-runtime attestation upgrade invalid: {', '.join(f_failures)}")
         return {
@@ -1468,19 +1503,8 @@ class ProdComposeE2EHarness:
 
         att_dir_iso = self.compose_dir / "attestation" / "isolation.json"
         root_iso = self.compose_dir / "isolation.json"
-        secrets_dir = self.compose_dir / "secrets"
-
-        # Support Ed25519 signing key if present alongside HMAC fallback.
-        signing_key_path = secrets_dir / "attestation_signing_key"
-        verify_key_path = secrets_dir / "attestation_verify_key"
-        hmac_key_path = secrets_dir / "attestation_hmac_key"
-
-        use_ed25519 = (
-            signing_key_path.exists()
-            and verify_key_path.exists()
-            and hasattr(docker_attestation, "load_ed25519_private_key")
-        )
-        hmac_key = bytes.fromhex(self._read_secret_file(hmac_key_path).decode("utf-8").strip())
+        signing_key, verify_key, sig_alg = self._load_attestation_keys()
+        use_ed25519 = sig_alg == "ed25519"
 
         existing_att: dict[str, Any] = {}
         for cand in (att_dir_iso, root_iso):
@@ -1496,15 +1520,14 @@ class ProdComposeE2EHarness:
             "MANUAL_OPERATOR_REVOCATION",
             failures=("r3_live_revocation_e2e_test",),
             existing=existing_att,
-            signing_key=None if use_ed25519 else hmac_key,
+            signing_key=signing_key,
             verifier="r3:live-revocation-e2e",
             diagnostic_summary="R3 live revocation and fail-closed recovery E2E check",
+            attestation_generation=3,
+            deployment_generation=1,
         )
-        if use_ed25519:
-            priv_key = docker_attestation.load_ed25519_private_key(self._read_secret_file(signing_key_path))
-            revoked_rec = docker_attestation.sign_docker_attestation(revoked_rec, priv_key)
 
-        wrote_rev = docker_attestation.write_revocation_atomically(att_dir_iso, revoked_rec)
+        wrote_rev = docker_attestation.write_revocation_atomically(root_iso, revoked_rec)
         if not wrote_rev:
             raise RuntimeError("failed atomically writing REVOKED attestation")
         os.chmod(att_dir_iso, 0o644)
@@ -1553,6 +1576,8 @@ class ProdComposeE2EHarness:
             docker_bin=self.docker_bin,
             run_live_rpc_probe=True,
         )
+        engine_id = self._query_engine_identity()
+        effective_sha = self._effective_compose_sha256()
         full_att = docker_attestation.evaluate_container_posture(
             full_containers,
             internal_networks=full_internal_nets,
@@ -1562,22 +1587,19 @@ class ProdComposeE2EHarness:
             cgroup_enforced=full_probes["cgroup_enforced"],
             workspace_isolated=full_probes["workspace_isolated"],
             verifier="r3:live-recovery-e2e",
+            deployment_identity=f"e2e-{self.project}",
+            engine_identity=engine_id,
             compose_project=self.project,
+            effective_compose_sha256=effective_sha,
             attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+            attestation_generation=4,
+            deployment_generation=1,
             probe_details=full_probes.get("details") if isinstance(full_probes.get("details"), dict) else None,
         )
-        if use_ed25519:
-            priv_key = docker_attestation.load_ed25519_private_key(self._read_secret_file(signing_key_path))
-            pub_key = docker_attestation.load_ed25519_public_key(self._read_secret_file(verify_key_path))
-            signed_full = docker_attestation.sign_docker_attestation(full_att, priv_key)
-            f_ok, f_failures = docker_attestation.write_attestation_atomically(
-                att_dir_iso, signed_full, verify_key=pub_key
-            )
-        else:
-            signed_full = docker_attestation.sign_docker_attestation(full_att, hmac_key)
-            f_ok, f_failures = docker_attestation.write_attestation_atomically(
-                att_dir_iso, signed_full, verify_key=hmac_key
-            )
+        signed_full = docker_attestation.sign_docker_attestation(full_att, signing_key)
+        f_ok, f_failures = docker_attestation.write_attestation_atomically(
+            root_iso, signed_full, verify_key=verify_key
+        )
         if not f_ok:
             raise RuntimeError(f"failed re-attesting FULL_RUNTIME_VERIFIED: {', '.join(f_failures)}")
         os.chmod(att_dir_iso, 0o644)
