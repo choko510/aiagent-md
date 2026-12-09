@@ -6,12 +6,16 @@ use crate::authority_gate::{
     DriverOperation, DriverRuntimeStatus, DriverScopeBinding, EffectFencePort, GateError,
     SignedDriverEnvelope, WindowBinding,
 };
+use crate::project_adb::TrustedProjectRoot;
 use crate::runtime::RealDriverContext;
 use aiagent_device_core::identity::DeviceIdentity;
 use aiagent_device_core::protocol::{hex_digest, Epoch};
+use aiagent_device_exec::{CancelToken, ScopedWorkspaceCache};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const MAX_CACHED_RECEIPTS: usize = 512;
 
@@ -55,22 +59,232 @@ fn non_empty_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, GateError> {
         .ok_or(GateError::Invalid("INVALID_DISPATCH_FIELD"))
 }
 
+/// Lock-free live control handle for cancelling in-flight native work and updating
+/// runtime liveness flags (`Local Stop`, `Revoke`, `Disconnect`, `Pause`) even while
+/// a dispatch call is actively executing on another thread.
+#[derive(Clone)]
+pub struct GatewayControlHandle {
+    live_cancel: Arc<Mutex<CancelToken>>,
+    live_cache: Arc<Mutex<Arc<ScopedWorkspaceCache>>>,
+    stopped: Arc<AtomicBool>,
+    revoked: Arc<AtomicBool>,
+    online: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+}
+
+impl GatewayControlHandle {
+    fn from_parts(status: &DriverRuntimeStatus, ctx: &RealDriverContext) -> Self {
+        Self {
+            live_cancel: Arc::new(Mutex::new(ctx.cancel_token.clone())),
+            live_cache: Arc::new(Mutex::new(Arc::clone(&ctx.workspace_cache))),
+            stopped: Arc::new(AtomicBool::new(status.stopped || status.emergency_stopped)),
+            revoked: Arc::new(AtomicBool::new(status.revoked)),
+            online: Arc::new(AtomicBool::new(status.online)),
+            paused: Arc::new(AtomicBool::new(status.paused)),
+        }
+    }
+
+    /// Immediately cancels any in-flight native execution, purges the active workspace cache,
+    /// and latches the live stopped flag without blocking on the dispatch mutex.
+    pub fn trigger_local_stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.paused.store(true, Ordering::SeqCst);
+        if let Ok(tok) = self.live_cancel.lock() {
+            tok.cancel();
+        }
+        if let Ok(cache) = self.live_cache.lock() {
+            cache.invalidate_all();
+        }
+    }
+
+    /// Immediately cancels any in-flight native execution, purges the active workspace cache,
+    /// and latches the permanent revoked flag without blocking on the dispatch mutex.
+    pub fn trigger_revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+        self.stopped.store(true, Ordering::SeqCst);
+        self.paused.store(true, Ordering::SeqCst);
+        self.online.store(false, Ordering::SeqCst);
+        if let Ok(tok) = self.live_cancel.lock() {
+            tok.cancel();
+        }
+        if let Ok(cache) = self.live_cache.lock() {
+            cache.invalidate_all();
+        }
+    }
+
+    /// Immediately cancels any in-flight native execution, purges the active workspace cache,
+    /// and marks the gateway link offline without blocking on the dispatch mutex.
+    pub fn trigger_disconnect(&self) {
+        self.online.store(false, Ordering::SeqCst);
+        self.paused.store(true, Ordering::SeqCst);
+        if let Ok(tok) = self.live_cancel.lock() {
+            tok.cancel();
+        }
+        if let Ok(cache) = self.live_cache.lock() {
+            cache.invalidate_all();
+        }
+    }
+
+    /// Updates the live pause flag; pausing immediately cancels in-flight native work
+    /// and invalidates the active workspace cache. Unpausing is refused while stopped,
+    /// revoked, or offline.
+    pub fn set_paused(&self, paused: bool) {
+        if paused {
+            self.paused.store(true, Ordering::SeqCst);
+            if let Ok(tok) = self.live_cancel.lock() {
+                tok.cancel();
+            }
+            if let Ok(cache) = self.live_cache.lock() {
+                cache.invalidate_all();
+            }
+        } else if let Ok(_guard) = self.live_cancel.lock() {
+            if self.online.load(Ordering::SeqCst)
+                && !self.stopped.load(Ordering::SeqCst)
+                && !self.revoked.load(Ordering::SeqCst)
+            {
+                self.paused.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Atomically swaps in a fresh `CancelToken` and clears `paused` only if the handle
+    /// is still online and neither stopped nor revoked under the cancel lock.
+    fn try_resume_with_token(&self, token: CancelToken) -> bool {
+        if let Ok(mut guard) = self.live_cancel.lock() {
+            if !self.online.load(Ordering::SeqCst)
+                || self.stopped.load(Ordering::SeqCst)
+                || self.revoked.load(Ordering::SeqCst)
+            {
+                guard.cancel();
+                self.paused.store(true, Ordering::SeqCst);
+                return false;
+            }
+            *guard = token;
+            self.paused.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns true only when the authenticated gateway link is online and not paused,
+    /// stopped, revoked, or cancelled.
+    pub fn is_online_and_active(&self) -> bool {
+        let not_cancelled = self
+            .live_cancel
+            .lock()
+            .map(|t| !t.is_cancelled())
+            .unwrap_or(false);
+        self.online.load(Ordering::SeqCst)
+            && !self.stopped.load(Ordering::SeqCst)
+            && !self.revoked.load(Ordering::SeqCst)
+            && !self.paused.load(Ordering::SeqCst)
+            && not_cancelled
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.live_cancel
+            .lock()
+            .map(|t| t.is_cancelled())
+            .unwrap_or(true)
+    }
+
+    fn swap_cache(&self, cache: Arc<ScopedWorkspaceCache>) {
+        if let Ok(mut guard) = self.live_cache.lock() {
+            *guard = cache;
+        }
+    }
+}
+
+/// Identity and receipt-signing interface required by `GatewayDispatchHandler`.
+/// Implemented for `DeviceIdentity` in production and by test signers in cross-platform E2E tests.
+pub trait DispatchIdentity {
+    fn device_id(&self) -> &str;
+    fn owner_user_id(&self) -> &str;
+    fn tenant_id(&self) -> &str;
+    fn device_identity_id(&self) -> &str;
+    fn os_user_sid(&self) -> &str;
+    fn revocation_generation(&self) -> u64;
+    fn sign_receipt_bytes(&self, payload: &[u8]) -> [u8; 64];
+}
+
+impl DispatchIdentity for DeviceIdentity {
+    fn device_id(&self) -> &str {
+        DeviceIdentity::device_id(self)
+    }
+
+    fn owner_user_id(&self) -> &str {
+        DeviceIdentity::owner_user_id(self)
+    }
+
+    fn tenant_id(&self) -> &str {
+        DeviceIdentity::tenant_id(self)
+    }
+
+    fn device_identity_id(&self) -> &str {
+        DeviceIdentity::device_identity_id(self)
+    }
+
+    fn os_user_sid(&self) -> &str {
+        DeviceIdentity::os_user_sid(self)
+    }
+
+    fn revocation_generation(&self) -> u64 {
+        DeviceIdentity::revocation_generation(self)
+    }
+
+    fn sign_receipt_bytes(&self, payload: &[u8]) -> [u8; 64] {
+        DeviceIdentity::sign_receipt_bytes(self, payload)
+    }
+}
+
 pub struct GatewayDispatchHandler<E: EffectFencePort> {
     pub status: DriverRuntimeStatus,
     pub context: RealDriverContext,
     pub fence: E,
+    control: GatewayControlHandle,
     receipts: HashMap<String, Value>,
     receipt_order: VecDeque<String>,
 }
 
 impl<E: EffectFencePort> GatewayDispatchHandler<E> {
     pub fn new(status: DriverRuntimeStatus, context: RealDriverContext, fence: E) -> Self {
+        let control = GatewayControlHandle::from_parts(&status, &context);
         Self {
             status,
             context,
             fence,
+            control,
             receipts: HashMap::new(),
             receipt_order: VecDeque::new(),
+        }
+    }
+
+    /// Returns a lock-free control handle that can abort in-flight work even while
+    /// `handle_dispatch` is executing.
+    pub fn control_handle(&self) -> GatewayControlHandle {
+        self.control.clone()
+    }
+
+    /// Synchronizes any out-of-band atomic control signals (`Local Stop`, `Revoke`,
+    /// `Disconnect`, `Pause`) into `self.status`.
+    pub fn sync_live_status(&mut self) {
+        if self.control.revoked.load(Ordering::SeqCst) {
+            self.status.revoked = true;
+            self.status.stopped = true;
+            self.status.paused = true;
+            self.status.online = false;
+        }
+        if self.control.stopped.load(Ordering::SeqCst) {
+            self.status.stopped = true;
+            self.status.paused = true;
+        }
+        if !self.control.online.load(Ordering::SeqCst) {
+            self.status.online = false;
+            self.status.paused = true;
+        }
+        if self.control.paused.load(Ordering::SeqCst) {
+            self.status.paused = true;
         }
     }
 
@@ -82,21 +296,123 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
     /// and purges all scoped workspace cache entries.
     pub fn trigger_local_stop(&mut self) {
         self.status.stopped = true;
+        self.status.paused = true;
         self.context.trigger_local_stop();
+        self.control.trigger_local_stop();
     }
 
     /// Enforces immediate Revoke: marks runtime revoked, cancels in-flight native work,
     /// and purges all scoped workspace cache entries.
     pub fn trigger_revoke(&mut self) {
         self.status.revoked = true;
+        self.status.stopped = true;
+        self.status.paused = true;
+        self.status.online = false;
         self.context.trigger_local_stop();
+        self.control.trigger_revoke();
     }
 
     /// Enforces immediate Disconnect cleanup: marks runtime offline, cancels in-flight native work,
     /// and purges all scoped workspace cache entries.
     pub fn trigger_disconnect(&mut self) {
         self.status.online = false;
+        self.status.paused = true;
         self.context.trigger_disconnect();
+        self.control.trigger_disconnect();
+    }
+
+    /// Pauses execution and cancels in-flight native work.
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused {
+            self.status.paused = true;
+            self.context.trigger_local_stop();
+            self.control.set_paused(true);
+        } else {
+            self.sync_live_status();
+            if self.status.online
+                && !self.status.stopped
+                && !self.status.revoked
+                && !self.status.emergency_stopped
+            {
+                let fresh = CancelToken::new();
+                if self.control.try_resume_with_token(fresh.clone()) {
+                    self.context.cancel_token = fresh;
+                    self.status.paused = false;
+                } else {
+                    self.sync_live_status();
+                }
+            }
+        }
+    }
+
+    /// Updates native workspace configuration on the live runtime context and refreshes
+    /// the scoped in-memory cache handle.
+    pub fn update_native_exec_config(
+        &mut self,
+        enabled: bool,
+        workspace: Option<TrustedProjectRoot>,
+        cache_enabled: bool,
+        max_cache_bytes: Option<usize>,
+    ) {
+        self.context.build_workspace = workspace;
+        self.context.config.native_exec.enabled = enabled;
+        self.context.config.native_exec.cache_enabled = cache_enabled;
+        if let Some(cap) = max_cache_bytes {
+            self.context.config.native_exec.max_cache_bytes = cap;
+        }
+        self.context.rebuild_workspace_cache();
+        self.control
+            .swap_cache(Arc::clone(&self.context.workspace_cache));
+    }
+
+    /// Dynamically computes currently usable capabilities based on live connection,
+    /// authorization/control state, permitted workspace, and active execution engine.
+    /// Unavailable capabilities are never advertised.
+    pub fn advertised_capabilities(&self) -> Vec<&'static str> {
+        let mut caps = Vec::new();
+        let runtime_ready = self.status.real_drivers_enabled
+            && self.status.online
+            && !self.status.paused
+            && !self.status.stopped
+            && !self.status.emergency_stopped
+            && !self.status.revoked
+            && self.control.is_online_and_active()
+            && !self.context.cancel_token.is_cancelled()
+            && self.context.config.is_active();
+        if runtime_ready
+            && self.context.config.native_exec.enabled
+            && self.context.build_workspace.is_some()
+        {
+            caps.push("workspace_read_native");
+        }
+        caps
+    }
+
+    /// Convenience JSON-string entrypoint for callers (such as `src-tauri`) that do not depend
+    /// directly on `serde_json`.
+    pub fn handle_dispatch_json_str<I: DispatchIdentity>(
+        &mut self,
+        identity: &I,
+        envelope_json: &str,
+        now_ms: u64,
+    ) -> String {
+        match serde_json::from_str::<Value>(envelope_json) {
+            Ok(env) => self.handle_dispatch(identity, &env, now_ms).to_string(),
+            Err(_) => json!({
+                "version": "1.2",
+                "kind": "DISPATCH_RESULT",
+                "dispatchId": "",
+                "toolIntentId": "",
+                "status": "REJECTED_PRE_SEND",
+                "error": "INVALID_DISPATCH_JSON",
+            })
+            .to_string(),
+        }
+    }
+
+    /// Convenience JSON-string entrypoint for `RECEIPT_QUERY`.
+    pub fn handle_receipt_query_json_str(&self, tool_intent_id: &str) -> String {
+        self.handle_receipt_query(tool_intent_id).to_string()
     }
 
     fn record_cached_receipt(&mut self, tool_intent_id: &str, receipt_frame: Value) {
@@ -124,9 +440,9 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
         })
     }
 
-    pub fn handle_dispatch(
+    pub fn handle_dispatch<I: DispatchIdentity>(
         &mut self,
-        identity: &DeviceIdentity,
+        identity: &I,
         envelope: &Value,
         now_ms: u64,
     ) -> Value {
@@ -194,12 +510,13 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
         }
     }
 
-    fn execute_dispatch_inner(
+    fn execute_dispatch_inner<I: DispatchIdentity>(
         &mut self,
-        identity: &DeviceIdentity,
+        identity: &I,
         envelope: &Value,
         now_ms: u64,
     ) -> Result<(String, String, String, Value), GateError> {
+        self.sync_live_status();
         if envelope.get("schemaVersion").and_then(Value::as_str) != Some("device-action/1") {
             return Err(GateError::Invalid("UNSUPPORTED_SCHEMA_VERSION"));
         }

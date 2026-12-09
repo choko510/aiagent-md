@@ -204,6 +204,9 @@ fn validate_and_prepare(
     if spec.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(ProcessError::Cancelled);
     }
+    // Reject forbidden shells/script interpreters before opening or sealing the binary,
+    // and re-check the normalized path after pinning.
+    reject_shell_executable(&spec.executable.path)?;
     // Verify pinned binary SHA-256 and no reparse/symlink ancestors (also enforces absolute path -> no PATH lookup).
     let verified_exe = spec.executable.verify_and_pin()?;
     reject_shell_executable(verified_exe.path())?;
@@ -337,7 +340,11 @@ mod tests {
             }
             "descendant_pipe_holder" => {
                 // Spawn a background grandchild inheriting stdout/stderr, then exit immediately!
-                let exe = std::env::current_exe().unwrap();
+                let exe = std::env::args_os()
+                    .next()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| std::env::current_exe().unwrap());
                 let _grandchild = std::process::Command::new(exe)
                     .args([
                         "--exact",
@@ -357,11 +364,13 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     fn self_pinned() -> PinnedExecutable {
         let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
         PinnedExecutable::pin_for_test(exe).unwrap()
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     fn helper_spec(cwd: PathBuf, mode: &str) -> ProcessSpec {
         ProcessSpec::pinned(self_pinned(), cwd)
             .args([
@@ -372,6 +381,24 @@ mod tests {
             .env("AIAGENT_EXEC_HELPER_MODE", mode)
     }
 
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn non_linux_unix_process_runner_fails_closed_external_gate() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let fake_bin = cwd.join("tool_bin");
+        std::fs::write(&fake_bin, b"binary-placeholder").unwrap();
+        let pin = PinnedExecutable::pin_for_test(fake_bin).unwrap();
+        let err = ProcessRunner::run(&ProcessSpec::pinned(pin, cwd)).unwrap_err();
+        assert_eq!(
+            err,
+            ProcessError::Security(ExecSecurityError::BinaryVerificationFailed(
+                "NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE".into()
+            ))
+        );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn normal_exit_and_nonzero_exit() {
         let dir = tempdir().unwrap();
@@ -390,6 +417,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&err_out.stderr).contains("failing-as-requested"));
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn timeout_terminates_child_cleanly() {
         let dir = tempdir().unwrap();
@@ -401,6 +429,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn cancellation_aborts_running_child() {
         let dir = tempdir().unwrap();
@@ -420,6 +449,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn large_stdout_stderr_is_bounded_and_marked_truncated() {
         let dir = tempdir().unwrap();
@@ -433,6 +463,7 @@ mod tests {
         assert!(out.stderr_truncated);
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn descendant_holding_pipes_is_reaped_without_hanging() {
         let dir = tempdir().unwrap();
@@ -448,6 +479,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn env_allowlist_blocks_host_secrets_and_supports_unicode_paths() {
         let dir = tempdir().unwrap();

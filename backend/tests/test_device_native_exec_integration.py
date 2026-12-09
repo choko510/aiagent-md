@@ -453,3 +453,254 @@ def test_r5_product_path_rejects_unsigned_receipt_when_rpc_dispatcher_requires_s
     }
     with pytest.raises(ExecutorFailed, match="DEVICE_RECEIPT_KEY_MISSING"):
         asyncio.run(executor.execute(effect_key, args, permit=None))
+
+
+def test_r7_full_product_path_hmac_rpc_signed_dispatch_replay_auth_stop_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """R7-3 E2E: real HMAC-authenticated TCP RpcServer <-> RpcDeviceDispatcher <-> DeviceExecutor
+    with real Ed25519 CLOUD_GRANT/START_PERMIT verification, Ed25519 receipt verification,
+    duplicate execution prevention, authorization denial, Local Stop, and Disconnect."""
+    import secrets
+    import socket
+
+    from aiagent_core.rpc import Endpoint, RpcServer
+    from aiagent_gateways.device_dispatch import (
+        DRIVER_AUTHORITY_DOMAIN,
+        RpcDeviceDispatcher,
+    )
+
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setattr(control, "check_current", lambda _c, _claim: None)
+    monkeypatch.setattr(control, "scope_active", lambda _c, _t, _u, _w: True)
+
+    ws_dir = tmp_path / "ws_r7"
+    ws_dir.mkdir()
+    (ws_dir / "hello.txt").write_text("hello-from-r7-product-e2e\n", encoding="utf-8")
+
+    rpc_key = secrets.token_bytes(32)
+    signer = DeviceAuthoritySigner()
+    server_verify_key = signer.public_key()
+
+    device_priv = Ed25519PrivateKey.generate()
+    device_pub = device_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    ws_id = uuid7()
+    dev_id = uuid7()
+    db = _ProductPathDb(workspace_id=ws_id, device_pubkey=device_pub)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+
+    mode_box = {"mode": "ok"}
+    dispatch_calls: list[dict[str, Any]] = []
+
+    async def _handle_device_dispatch(_caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        env = body["envelope"]
+        dispatch_calls.append(env)
+
+        # Verify real Ed25519 signatures on BOTH CLOUD_GRANT and START_PERMIT
+        for key_name, expected_kind in (("grant", "CLOUD_GRANT"), ("startPermit", "START_PERMIT")):
+            signed = env[key_name]
+            payload_str = signed["payload"]
+            sig_bytes = bytes.fromhex(signed["signatureHex"])
+            server_verify_key.verify(sig_bytes, DRIVER_AUTHORITY_DOMAIN + payload_str.encode("utf-8"))
+            parsed_env = json.loads(payload_str)
+            assert parsed_env["kind"] == expected_kind
+            assert parsed_env["operation"] == env["operation"]
+            assert parsed_env["argsDigest"] == env["argsSha256"]
+
+        if mode_box["mode"] == "local_stop":
+            return {"outcome": "REJECTED_PRE_SEND", "error": "DEVICE_LOCAL_STOP"}
+        if mode_box["mode"] == "disconnect":
+            return {"outcome": "UNKNOWN", "error": "DEVICE_DISCONNECTED_IN_FLIGHT"}
+
+        # Execute bounded read against real workspace file
+        args = env["arguments"]
+        if env["operation"] == "native_read_file":
+            rel = str(args["nativePayload"]["path"])
+            content = (ws_dir / rel).read_text(encoding="utf-8")
+            result_obj: dict[str, Any] = {"ok": True, "operation": "native_read_file", "content": content}
+        else:
+            item_rel = str(args["nativePayload"]["items"][0]["operation"]["path"])
+            content = (ws_dir / item_rel).read_text(encoding="utf-8")
+            result_obj = {"ok": True, "operation": "native_batch_readonly", "succeeded": 1, "content": content}
+
+        receipt_id = f"devrec:{env['dispatchId']}"
+        payload_obj = {
+            "version": "1.0",
+            "tenantId": body["tenantId"],
+            "ownerUserId": body["ownerUserId"],
+            "deviceId": body["deviceId"],
+            "toolIntentId": env["toolIntentId"],
+            "dispatchId": env["dispatchId"],
+            "status": "COMPLETED",
+            "receipt": receipt_id,
+            "operation": env["operation"],
+            "argsSha256": env["argsSha256"],
+        }
+        payload_raw = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"))
+        receipt_sig_buf = bytearray(device_priv.sign(DEVICE_RECEIPT_DOMAIN + payload_raw.encode("utf-8")))
+        if mode_box["mode"] == "forged_receipt":
+            receipt_sig_buf[0] ^= 0xFF
+        sig_hex = bytes(receipt_sig_buf).hex()
+        return {
+            "outcome": "COMPLETED",
+            "response": {
+                "status": "COMPLETED",
+                "receipt": receipt_id,
+                "receiptPayload": payload_raw,
+                "receiptSignatureHex": sig_hex,
+                "result": result_obj,
+            },
+        }
+
+    async def _run_e2e() -> None:
+        srv = RpcServer(
+            name="device-gateway-r7-e2e",
+            endpoint=Endpoint(f"tcp:127.0.0.1:{port}"),
+            keys={"tool_gateway": rpc_key},
+        )
+        srv.register("device.dispatch", _handle_device_dispatch, {"tool_gateway"})
+        await srv.start()
+        try:
+            dispatcher = RpcDeviceDispatcher(f"tcp:127.0.0.1:{port}", rpc_key, caller="tool_gateway")
+            executor = DeviceExecutor(
+                db,  # type: ignore[arg-type]
+                dispatcher=dispatcher,
+                signer=signer,
+            )
+            claim = _sample_claim()
+
+            def _prep(
+                op: str,
+                payload: dict[str, Any],
+                *,
+                workspace: str | None = None,
+                intent_id: str | None = None,
+                attempt_id: str | None = None,
+            ) -> tuple[str, dict[str, Any]]:
+                args: dict[str, Any] = {
+                    "deviceId": dev_id,
+                    "operation": op,
+                    "workspaceId": workspace or ws_id,
+                    "nativePayload": payload,
+                }
+                bound = executor.bind_request("device_inspect_readonly", args, claim=claim)
+                effect_key = f"{claim.tenant_id}:{uuid7()}"
+                executor.context[effect_key] = {
+                    "tenant_id": claim.tenant_id,
+                    "owner_user_id": claim.owner_user_id,
+                    "task_id": claim.task_id,
+                    "run_id": claim.run_id,
+                    "lease_epoch": claim.lease_epoch,
+                    "goal_revision": claim.goal_revision,
+                    "worker_ref": claim.worker_ref,
+                    "restore_incarnation": claim.restore_incarnation,
+                    "intent_id": intent_id or uuid7(),
+                    "attempt_id": attempt_id or uuid7(),
+                    "bound_form": bound,
+                }
+                return effect_key, args
+
+            # 1. Success path: native_read_file over real HMAC RPC + signed Ed25519 grant/permit/receipt
+            intent_read = uuid7()
+            attempt_read = uuid7()
+            ek_read, args_read = _prep(
+                "native_read_file",
+                {"op": "read_file", "path": "hello.txt"},
+                intent_id=intent_read,
+                attempt_id=attempt_read,
+            )
+            out_read = await executor.execute(ek_read, args_read, permit=None)
+            assert out_read["operation"] == "native_read_file"
+            assert out_read["result"]["content"] == "hello-from-r7-product-e2e\n"
+            assert len(dispatch_calls) == 1
+
+            # 2. Duplicate execution prevention: replaying the same (intent_id, attempt_id) is rejected pre-dispatch
+            ek_dup, args_dup = _prep(
+                "native_read_file",
+                {"op": "read_file", "path": "hello.txt"},
+                intent_id=intent_read,
+                attempt_id=attempt_read,
+            )
+            with pytest.raises(ExecutorFailed, match="DISPATCH_REPLAY_REJECTED"):
+                await executor.execute(ek_dup, args_dup, permit=None)
+            assert len(dispatch_calls) == 1, "duplicate dispatch must not re-dispatch to device"
+
+            # 3. Success path: native_batch_readonly over real HMAC RPC
+            ek_batch, args_batch = _prep(
+                "native_batch_readonly",
+                {
+                    "items": [{"id": "b1", "operation": {"op": "read_file", "path": "hello.txt"}, "after": []}],
+                    "maxConcurrency": 2,
+                    "failFast": False,
+                },
+            )
+            out_batch = await executor.execute(ek_batch, args_batch, permit=None)
+            assert out_batch["operation"] == "native_batch_readonly"
+            assert out_batch["result"]["succeeded"] == 1
+            assert len(dispatch_calls) == 2
+
+            # 4. Authorization denial: disallowed workspace fails closed BEFORE RPC dispatch
+            ek_bad_ws, args_bad_ws = _prep(
+                "native_read_file",
+                {"op": "read_file", "path": "hello.txt"},
+                workspace="ws-unauthorized",
+            )
+            with pytest.raises(ExecutorFailed, match="WORKSPACE_NOT_PERMITTED"):
+                await executor.execute(ek_bad_ws, args_bad_ws, permit=None)
+            assert len(dispatch_calls) == 2
+
+            # 5. In-flight Local Stop: rejected pre-send -> ExecutorFailed + FAILED status
+            mode_box["mode"] = "local_stop"
+            ek_stop, args_stop = _prep("native_read_file", {"op": "read_file", "path": "hello.txt"})
+            with pytest.raises(ExecutorFailed, match="DEVICE_LOCAL_STOP"):
+                await executor.execute(ek_stop, args_stop, permit=None)
+            assert db.dispatches_by_id[dispatch_calls[-1]["dispatchId"]]["status"] == "FAILED"
+
+            # 6. In-flight Disconnect: fail-closed ExecutorUnknown + UNKNOWN status
+            mode_box["mode"] = "disconnect"
+            ek_disc, args_disc = _prep("native_read_file", {"op": "read_file", "path": "hello.txt"})
+            with pytest.raises(ExecutorUnknown, match="DEVICE_DISCONNECTED_IN_FLIGHT"):
+                await executor.execute(ek_disc, args_disc, permit=None)
+            assert db.dispatches_by_id[dispatch_calls[-1]["dispatchId"]]["status"] == "UNKNOWN"
+
+            # 6b. Forged Ed25519 device receipt signature rejected fail-closed (never COMPLETED)
+            mode_box["mode"] = "forged_receipt"
+            ek_forge, args_forge = _prep("native_read_file", {"op": "read_file", "path": "hello.txt"})
+            with pytest.raises((ExecutorFailed, ExecutorUnknown)):
+                await executor.execute(ek_forge, args_forge, permit=None)
+            assert db.dispatches_by_id[dispatch_calls[-1]["dispatchId"]]["status"] != "COMPLETED"
+
+            # 6c. Wrong RPC HMAC key rejected by live RpcServer before handler executes
+            mode_box["mode"] = "ok"
+            bad_dispatcher = RpcDeviceDispatcher(
+                f"tcp:127.0.0.1:{port}",
+                b"wrong-hmac-key-00000000000000000",
+                caller="tool_gateway",
+            )
+            bad_executor = DeviceExecutor(
+                db,  # type: ignore[arg-type]
+                dispatcher=bad_dispatcher,
+                signer=signer,
+            )
+            ek_bad_hmac, args_bad_hmac = _prep("native_read_file", {"op": "read_file", "path": "hello.txt"})
+            bad_executor.context[ek_bad_hmac] = executor.context[ek_bad_hmac]
+            calls_before_bad_hmac = len(dispatch_calls)
+            with pytest.raises((ExecutorFailed, ExecutorUnknown)):
+                await bad_executor.execute(ek_bad_hmac, args_bad_hmac, permit=None)
+            assert len(dispatch_calls) == calls_before_bad_hmac, "invalid HMAC must be rejected before handler"
+
+            # 7. Revoked device rejected fail-closed BEFORE RPC dispatch
+            count_before_revoke = len(dispatch_calls)
+            db.device_row["revoked"] = True
+            with pytest.raises(ExecutorFailed):
+                _prep("native_read_file", {"op": "read_file", "path": "hello.txt"})
+            assert len(dispatch_calls) == count_before_revoke
+        finally:
+            await srv.close()
+
+    asyncio.run(_run_e2e())

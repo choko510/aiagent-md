@@ -441,3 +441,414 @@ fn product_path_concurrent_local_stop_aborts_in_flight_native_batch() {
         other => panic!("unexpected outcome: {other:?}"),
     }
 }
+
+#[test]
+fn r7_gateway_dispatch_handler_live_capabilities_concurrent_revoke_and_disconnect() {
+    use aiagent_device_core::protocol::hex_digest;
+    use aiagent_device_drivers::authority_gate::{verify_dispatch_receipt, SignedDispatchReceipt};
+    use aiagent_device_drivers::gateway_dispatch::{DispatchIdentity, GatewayDispatchHandler};
+    use ed25519_dalek::Signer;
+
+    struct TestDispatchIdentity {
+        device_id: String,
+        user_id: String,
+        tenant_id: String,
+        device_identity_id: String,
+        os_user_sid: String,
+        revocation_generation: u64,
+        key: SigningKey,
+    }
+
+    impl DispatchIdentity for TestDispatchIdentity {
+        fn device_id(&self) -> &str {
+            &self.device_id
+        }
+        fn owner_user_id(&self) -> &str {
+            &self.user_id
+        }
+        fn tenant_id(&self) -> &str {
+            &self.tenant_id
+        }
+        fn device_identity_id(&self) -> &str {
+            &self.device_identity_id
+        }
+        fn os_user_sid(&self) -> &str {
+            &self.os_user_sid
+        }
+        fn revocation_generation(&self) -> u64 {
+            self.revocation_generation
+        }
+        fn sign_receipt_bytes(&self, payload: &[u8]) -> [u8; 64] {
+            let mut msg = Vec::with_capacity(26 + payload.len());
+            msg.extend_from_slice(b"aiagent-device-receipt-v1\0");
+            msg.extend_from_slice(payload);
+            self.key.sign(&msg).to_bytes()
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().join("workspace_r7_gw");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws_canonical = ws_root.canonicalize().unwrap();
+    std::fs::write(
+        ws_canonical.join("readme.txt"),
+        "r7-verified-wire-content\n",
+    )
+    .unwrap();
+    for i in 0..16 {
+        std::fs::write(
+            ws_canonical.join(format!("item_{i}.txt")),
+            "r7 product e2e line\n".repeat(120_000),
+        )
+        .unwrap();
+    }
+
+    let server_key = SigningKey::from_bytes(&[99u8; 32]);
+    let device_key = SigningKey::from_bytes(&[77u8; 32]);
+    let identity = TestDispatchIdentity {
+        device_id: "dev-r7-1".to_owned(),
+        user_id: "user-r7-1".to_owned(),
+        tenant_id: "tenant-r7-1".to_owned(),
+        device_identity_id: "dev-id-r7-1".to_owned(),
+        os_user_sid: "r7-user".to_owned(),
+        revocation_generation: 0,
+        key: device_key,
+    };
+    let scope = DriverScopeBinding {
+        device_id: identity.device_id.clone(),
+        user_id: identity.user_id.clone(),
+        tenant_id: identity.tenant_id.clone(),
+        workspace_id: "ws-r7-1".to_owned(),
+        device_identity_id: identity.device_identity_id.clone(),
+        os_user: identity.os_user_sid.clone(),
+        run_id: "run-r7-1".to_owned(),
+        task_id: "task-r7-1".to_owned(),
+        attempt_id: "att-r7-1".to_owned(),
+        device_claim_epoch: Epoch(1),
+        lease_epoch: Epoch(1),
+        goal_revision: Epoch(1),
+        restore_incarnation: Epoch(0),
+        connection_generation: Epoch(1),
+        policy_revision: Epoch(1),
+        revocation_generation: Epoch(0),
+    };
+
+    let make_wire_json = |dispatch_id: &str,
+                          intent_id: &str,
+                          op: DriverOperation,
+                          op_str: &str,
+                          nonce_char: &str,
+                          args: serde_json::Value,
+                          tamper_args: Option<serde_json::Value>,
+                          tamper_grant_sig: bool| {
+        let (intent, grant, permit) =
+            make_signed_dispatch(&server_key, &scope, intent_id, op, nonce_char, args.clone());
+        let mut grant_sig = grant.signature;
+        if tamper_grant_sig {
+            grant_sig[0] ^= 0xFF;
+        }
+        serde_json::json!({
+            "schemaVersion": "device-action/1",
+            "dispatchId": dispatch_id,
+            "deviceId": scope.device_id,
+            "toolIntentId": intent_id,
+            "attemptId": scope.attempt_id,
+            "operation": op_str,
+            "argsSha256": intent.args_digest,
+            "arguments": tamper_args.unwrap_or(args),
+            "grant": {
+                "payload": String::from_utf8(grant.raw_payload).unwrap(),
+                "signatureHex": hex_digest(&grant_sig),
+            },
+            "startPermit": {
+                "payload": String::from_utf8(permit.raw_payload).unwrap(),
+                "signatureHex": hex_digest(&permit.signature),
+            }
+        })
+        .to_string()
+    };
+
+    let journal_path = dir.path().join("r7_gw_journal.db");
+    let core_scope = scope.to_core_scope();
+    let mut journal = LocalJournal::open(&journal_path, &core_scope).unwrap();
+    journal
+        .save_control(&ControlRecord {
+            stopped: false,
+            revoked: false,
+            audit: vec![],
+        })
+        .unwrap();
+
+    let mut cfg = RealDriverConfig::disabled();
+    cfg.enabled = true;
+    cfg.native_exec.enabled = false; // starts disabled -> capability must not advertise
+    let ctx = RealDriverContext {
+        config: cfg,
+        build_workspace: None,
+        ..Default::default()
+    };
+    let status = DriverRuntimeStatus {
+        real_drivers_enabled: true,
+        online: true,
+        paused: false,
+        stopped: false,
+        emergency_stopped: false,
+        revoked: false,
+        server_verifying_key: server_key.verifying_key().to_bytes(),
+        active_scope: scope.clone(),
+    };
+
+    let mut handler = GatewayDispatchHandler::new(status, ctx, LocalJournalFence::new(journal));
+    assert!(
+        handler.advertised_capabilities().is_empty(),
+        "must not advertise workspace_read_native when disabled or without workspace"
+    );
+
+    // Enable native exec + permitted workspace -> capability advertised
+    handler.update_native_exec_config(
+        true,
+        Some(
+            TrustedProjectRoot::open_permitted("ws-r7-1".to_owned(), &ws_canonical, false).unwrap(),
+        ),
+        true,
+        Some(16 * 1024 * 1024),
+    );
+    assert_eq!(
+        handler.advertised_capabilities(),
+        vec!["workspace_read_native"]
+    );
+
+    // Pause drops capability, resume restores it
+    handler.set_paused(true);
+    assert!(handler.advertised_capabilities().is_empty());
+    handler.set_paused(false);
+    assert_eq!(
+        handler.advertised_capabilities(),
+        vec!["workspace_read_native"]
+    );
+
+    // 1. Tampered arguments rejected pre-send via handle_dispatch_json_str
+    let read_args = json!({
+        "workspaceId": "ws-r7-1",
+        "nativePayload": {
+            "op": "read_file",
+            "path": "readme.txt"
+        }
+    });
+    let tampered_wire = make_wire_json(
+        "disp-r7-tamper",
+        "intent-r7-tamper",
+        DriverOperation::NativeReadFile,
+        "native_read_file",
+        "1",
+        read_args.clone(),
+        Some(json!({"workspaceId": "ws-r7-1", "path": "other.txt"})),
+        false,
+    );
+    let tampered_resp: serde_json::Value =
+        serde_json::from_str(&handler.handle_dispatch_json_str(&identity, &tampered_wire, 2_000))
+            .unwrap();
+    assert_eq!(tampered_resp["status"], "REJECTED_PRE_SEND");
+    assert_eq!(tampered_resp["error"], "ARGS_DIGEST_MISMATCH");
+
+    // 2. Forged grant signature rejected pre-send
+    let bad_sig_wire = make_wire_json(
+        "disp-r7-badsig",
+        "intent-r7-badsig",
+        DriverOperation::NativeReadFile,
+        "native_read_file",
+        "2",
+        read_args.clone(),
+        None,
+        true,
+    );
+    let bad_sig_resp: serde_json::Value =
+        serde_json::from_str(&handler.handle_dispatch_json_str(&identity, &bad_sig_wire, 2_000))
+            .unwrap();
+    assert_eq!(bad_sig_resp["status"], "REJECTED_PRE_SEND");
+
+    // 3. Expired START_PERMIT rejected pre-send (permit expires_at_ms == 10_000)
+    let expired_wire = make_wire_json(
+        "disp-r7-expired",
+        "intent-r7-expired",
+        DriverOperation::NativeReadFile,
+        "native_read_file",
+        "3",
+        read_args.clone(),
+        None,
+        false,
+    );
+    let expired_resp: serde_json::Value =
+        serde_json::from_str(&handler.handle_dispatch_json_str(&identity, &expired_wire, 25_000))
+            .unwrap();
+    assert_eq!(expired_resp["status"], "REJECTED_PRE_SEND");
+
+    // 4. Disallowed workspace rejected
+    let bad_ws_wire = make_wire_json(
+        "disp-r7-badws",
+        "intent-r7-badws",
+        DriverOperation::NativeReadFile,
+        "native_read_file",
+        "4",
+        json!({"workspaceId": "ws-evil", "nativePayload": {"op": "read_file", "path": "readme.txt"}}),
+        None,
+        false,
+    );
+    let bad_ws_resp: serde_json::Value =
+        serde_json::from_str(&handler.handle_dispatch_json_str(&identity, &bad_ws_wire, 2_000))
+            .unwrap();
+    assert_ne!(bad_ws_resp["status"], "COMPLETED");
+
+    // 5. Valid signed native_read_file over wire JSON -> COMPLETED + verifiable Ed25519 receipt
+    let valid_read_wire = make_wire_json(
+        "disp-r7-read-ok",
+        "intent-r7-read-ok",
+        DriverOperation::NativeReadFile,
+        "native_read_file",
+        "5",
+        read_args,
+        None,
+        false,
+    );
+    let ok_resp: serde_json::Value =
+        serde_json::from_str(&handler.handle_dispatch_json_str(&identity, &valid_read_wire, 2_000))
+            .unwrap();
+    assert_eq!(ok_resp["status"], "COMPLETED", "resp={ok_resp}");
+    assert!(ok_resp["result"]
+        .to_string()
+        .contains("r7-verified-wire-content"));
+    let verified = verify_dispatch_receipt(
+        identity.key.verifying_key().to_bytes(),
+        &SignedDispatchReceipt {
+            receipt_id: ok_resp["receipt"].as_str().unwrap().to_owned(),
+            payload_json: ok_resp["receiptPayload"].as_str().unwrap().to_owned(),
+            signature_hex: ok_resp["receiptSignatureHex"].as_str().unwrap().to_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(verified.operation, "native_read_file");
+
+    // 6. RECEIPT_QUERY returns cached signed receipt without re-executing
+    let receipt_q: serde_json::Value =
+        serde_json::from_str(&handler.handle_receipt_query_json_str("intent-r7-read-ok")).unwrap();
+    assert_eq!(receipt_q["sent"], true);
+    assert_eq!(receipt_q["receipt"], ok_resp["receipt"]);
+
+    // 7. Lock-free control handle aborts an in-flight wire batch via Revoke without waiting
+    let ctrl = handler.control_handle();
+    let items: Vec<BatchItem> = (0..16)
+        .map(|i| BatchItem {
+            id: format!("item_{i}"),
+            operation: NativeOperation::CountLines(CountLinesRequest {
+                path: format!("item_{i}.txt"),
+            }),
+            after: if i == 0 {
+                vec![]
+            } else {
+                vec![format!("item_{}", i - 1)]
+            },
+            target_lock_key: None,
+            timeout_ms: None,
+        })
+        .collect();
+    let batch_args = json!({
+        "workspaceId": "ws-r7-1",
+        "nativePayload": BatchRequest {
+            items,
+            max_concurrency: Some(1),
+            fail_fast: false,
+        },
+    });
+    let batch_wire = make_wire_json(
+        "disp-r7-revoke-batch",
+        "intent-r7-revoke-batch",
+        DriverOperation::NativeBatchReadonly,
+        "native_batch_readonly",
+        "e",
+        batch_args,
+        None,
+        false,
+    );
+
+    let ctrl_trigger = ctrl.clone();
+    let revoker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        ctrl_trigger.trigger_revoke();
+    });
+
+    let batch_resp: serde_json::Value =
+        serde_json::from_str(&handler.handle_dispatch_json_str(&identity, &batch_wire, 2_000))
+            .unwrap();
+    revoker.join().unwrap();
+    assert!(
+        batch_resp["status"] == "FAILED"
+            || batch_resp["result"]["batch"]["status"] == "cancelled"
+            || batch_resp["result"]["batch"]["cancelled"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
+        "expected mid-flight revoke cancellation, got {batch_resp}"
+    );
+
+    // After revoke, sync_live_status marks handler revoked+paused and rejects post-revoke dispatch
+    handler.sync_live_status();
+    assert!(handler.status.revoked);
+    assert!(handler.status.stopped);
+    assert!(handler.status.paused);
+    assert!(!handler.status.online);
+    assert!(handler.advertised_capabilities().is_empty());
+
+    let post_revoke_wire = make_wire_json(
+        "disp-r7-after-revoke",
+        "intent-r7-after-revoke",
+        DriverOperation::NativeReadFile,
+        "native_read_file",
+        "f",
+        json!({"workspaceId": "ws-r7-1", "nativePayload": {"op": "read_file", "path": "readme.txt"}}),
+        None,
+        false,
+    );
+    let post_revoke_resp: serde_json::Value = serde_json::from_str(
+        &handler.handle_dispatch_json_str(&identity, &post_revoke_wire, 2_000),
+    )
+    .unwrap();
+    assert_eq!(post_revoke_resp["status"], "REJECTED_PRE_SEND");
+
+    // 8. Separate handler verifies lock-free trigger_disconnect drops capabilities & rejects dispatch
+    let journal_disc = LocalJournal::open(&dir.path().join("r7_disc.db"), &core_scope).unwrap();
+    let mut cfg_disc = RealDriverConfig::disabled();
+    cfg_disc.enabled = true;
+    cfg_disc.native_exec.enabled = true;
+    let ctx_disc = RealDriverContext {
+        config: cfg_disc,
+        build_workspace: Some(
+            TrustedProjectRoot::open_permitted("ws-r7-1".to_owned(), &ws_canonical, false).unwrap(),
+        ),
+        ..Default::default()
+    };
+    let status_disc = DriverRuntimeStatus {
+        real_drivers_enabled: true,
+        online: true,
+        paused: false,
+        stopped: false,
+        emergency_stopped: false,
+        revoked: false,
+        server_verifying_key: server_key.verifying_key().to_bytes(),
+        active_scope: scope.clone(),
+    };
+    let mut disc_handler =
+        GatewayDispatchHandler::new(status_disc, ctx_disc, LocalJournalFence::new(journal_disc));
+    assert_eq!(
+        disc_handler.advertised_capabilities(),
+        vec!["workspace_read_native"]
+    );
+    disc_handler.control_handle().trigger_disconnect();
+    assert!(disc_handler.advertised_capabilities().is_empty());
+    let post_disc_resp: serde_json::Value = serde_json::from_str(
+        &disc_handler.handle_dispatch_json_str(&identity, &post_revoke_wire, 2_000),
+    )
+    .unwrap();
+    assert_eq!(post_disc_resp["status"], "REJECTED_PRE_SEND");
+    assert!(!disc_handler.status.online);
+    assert!(disc_handler.status.paused);
+}

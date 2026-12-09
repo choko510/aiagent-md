@@ -330,10 +330,85 @@ fn hash_open_file_bounded(file: &mut File, max_bytes: u64) -> Result<String, Exe
     Ok(hex_lower(&hasher.finalize()))
 }
 
+#[cfg(target_os = "linux")]
+fn copy_and_seal_verified_binary_linux(
+    src: &mut File,
+    max_bytes: u64,
+) -> Result<(File, String), ExecSecurityError> {
+    use std::ffi::CString;
+    use std::io::{Seek, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let name = CString::new("device-exec-pinned").expect("static cstr");
+    let raw_memfd =
+        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if raw_memfd < 0 {
+        return Err(ExecSecurityError::BinaryVerificationFailed(format!(
+            "MEMFD_CREATE_FAILED:{}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let memfd_owned = unsafe { OwnedFd::from_raw_fd(raw_memfd) };
+    let mut mem_file = File::from(memfd_owned);
+
+    src.rewind()
+        .map_err(|e| ExecSecurityError::BinaryVerificationFailed(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ExecSecurityError::BinaryVerificationFailed(e.to_string())),
+        };
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(ExecSecurityError::BinaryVerificationFailed(
+                "BINARY_TOO_LARGE".into(),
+            ));
+        }
+        hasher.update(&buf[..n]);
+        mem_file
+            .write_all(&buf[..n])
+            .map_err(|e| ExecSecurityError::BinaryVerificationFailed(e.to_string()))?;
+    }
+    if total == 0 {
+        return Err(ExecSecurityError::BinaryVerificationFailed(
+            "INVALID_FILE_TYPE_OR_SIZE".into(),
+        ));
+    }
+
+    // Seal the anonymous memfd against any future write, shrink, grow, or seal modification.
+    // This completely eliminates same-inode write races between SHA-256 verification and execve.
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    let rc = unsafe { libc::fcntl(mem_file.as_raw_fd(), libc::F_ADD_SEALS, seals) };
+    if rc < 0 {
+        return Err(ExecSecurityError::BinaryVerificationFailed(format!(
+            "MEMFD_SEAL_FAILED:{}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    // Re-open the sealed memfd read-only and close the writable fd so execve never hits ETXTBSY.
+    let ro_path = format!("/proc/self/fd/{}", mem_file.as_raw_fd());
+    let mut ro_opts = OpenOptions::new();
+    ro_opts.read(true).custom_flags(libc::O_CLOEXEC);
+    let ro_file = ro_opts.open(&ro_path).map_err(|e| {
+        ExecSecurityError::BinaryVerificationFailed(format!("MEMFD_RO_OPEN_FAILED:{e}"))
+    })?;
+    drop(mem_file);
+
+    Ok((ro_file, hex_lower(&hasher.finalize())))
+}
+
 fn open_pinned_binary_file(
     path: &Path,
     max_bytes: u64,
-) -> Result<(File, PathBuf, String), ExecSecurityError> {
+    seal_for_exec: bool,
+) -> Result<(File, PathBuf, String, FileIdentity), ExecSecurityError> {
     verify_no_reparse_ancestors(path)?;
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -363,6 +438,7 @@ fn open_pinned_binary_file(
             "INVALID_FILE_TYPE_OR_SIZE".into(),
         ));
     }
+    let identity = file_identity_from_file(&file)?;
     #[cfg(windows)]
     let locked_path: PathBuf = {
         use std::os::windows::io::AsRawHandle;
@@ -394,13 +470,30 @@ fn open_pinned_binary_file(
     #[cfg(not(windows))]
     let locked_path: PathBuf = path.to_path_buf();
 
+    #[cfg(target_os = "linux")]
+    if seal_for_exec {
+        let (sealed_file, digest) = copy_and_seal_verified_binary_linux(&mut file, max_bytes)?;
+        return Ok((sealed_file, locked_path, digest, identity));
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if seal_for_exec {
+        // Non-Linux Unix (e.g., macOS/BSD) lacks kernel-sealed immutable fd execution
+        // (`memfd_create` + `F_ADD_SEALS`), so same-inode write races cannot be prevented.
+        // Fail closed and treat non-Linux Unix pinned execution as an explicit external gate.
+        return Err(ExecSecurityError::BinaryVerificationFailed(
+            "NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE".into(),
+        ));
+    }
+
+    let _ = seal_for_exec;
     let digest = hash_open_file_bounded(&mut file, max_bytes)?;
-    Ok((file, locked_path, digest))
+    Ok((file, locked_path, digest, identity))
 }
 
 /// Computes bounded lowercase hex SHA-256 of a regular non-reparse file.
 pub fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, ExecSecurityError> {
-    let (_file, _locked_path, digest) = open_pinned_binary_file(path, max_bytes)?;
+    let (_file, _locked_path, digest, _identity) = open_pinned_binary_file(path, max_bytes, false)?;
     Ok(digest)
 }
 
@@ -409,8 +502,10 @@ pub fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, ExecSe
 /// Keeping this handle open across process spawn eliminates binary-swap TOCTOU:
 /// - On Windows, the handle is opened with `FILE_SHARE_READ` only (no write/delete/rename share),
 ///   preventing any other process from modifying, deleting, or renaming the binary until spawn completes.
-/// - On Linux, the process runner executes `/proc/self/fd/<fd>` directly from this verified inode.
-/// - On other Unix platforms, the identity `(dev, ino)` is pinned and re-checked against this open fd.
+/// - On Linux, the verified binary is copied into a read-only, kernel-sealed `memfd`
+///   (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) and executed via `/proc/self/fd/<fd>`,
+///   blocking both path replacement and same-inode write races.
+/// - On non-Linux Unix (e.g., macOS/BSD), pinned binary execution fails closed as an external gate.
 #[derive(Debug)]
 pub struct VerifiedExecutableHandle {
     path: PathBuf,
@@ -434,30 +529,6 @@ impl VerifiedExecutableHandle {
 
     pub fn file(&self) -> &File {
         &self.file
-    }
-
-    /// Re-verifies that the filesystem entry at `self.path` still refers to the exact same
-    /// open file identity (used on non-Linux Unix where `/proc/self/fd` execution is unavailable).
-    #[cfg(all(unix, not(target_os = "linux")))]
-    pub fn verify_path_still_matches(&self) -> Result<(), ExecSecurityError> {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let probe = opts
-            .open(&self.path)
-            .map_err(|e| ExecSecurityError::BinaryVerificationFailed(e.to_string()))?;
-        let probe_id = file_identity_from_file(&probe)?;
-        if probe_id.dev_or_vol != self.identity.dev_or_vol
-            || probe_id.inode_or_index != self.identity.inode_or_index
-            || probe_id.size != self.identity.size
-            || probe_id.mtime_ns != self.identity.mtime_ns
-        {
-            return Err(ExecSecurityError::BinaryVerificationFailed(
-                "PINNED_BINARY_MODIFIED_BEFORE_SPAWN".into(),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -490,14 +561,13 @@ impl PinnedExecutable {
             ));
         }
         let verified = verify_no_reparse_ancestors(&self.path)?;
-        let (file, locked_path, actual) =
-            open_pinned_binary_file(&verified, MAX_PINNED_BINARY_BYTES)?;
+        let (file, locked_path, actual, identity) =
+            open_pinned_binary_file(&verified, MAX_PINNED_BINARY_BYTES, true)?;
         if actual != self.expected_sha256 {
             return Err(ExecSecurityError::BinaryVerificationFailed(
                 "PINNED_BINARY_DIGEST_MISMATCH".into(),
             ));
         }
-        let identity = file_identity_from_file(&file)?;
         Ok(VerifiedExecutableHandle {
             path: locked_path,
             file,
@@ -1216,6 +1286,23 @@ mod tests {
         }
     }
 
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn non_linux_unix_pinned_executable_fails_closed_external_gate() {
+        let dir = tempdir().unwrap();
+        let fake_bin = dir.path().canonicalize().unwrap().join("tool");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        let pin = PinnedExecutable::pin_for_test(fake_bin).unwrap();
+        let err = pin.verify_and_pin().unwrap_err();
+        assert_eq!(
+            err,
+            ExecSecurityError::BinaryVerificationFailed(
+                "NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE".into()
+            )
+        );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn pinned_executable_verify_and_pin_holds_identity() {
         let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
@@ -1224,5 +1311,34 @@ mod tests {
         assert_eq!(handle.path().canonicalize().unwrap(), exe);
         assert_eq!(handle.sha256(), pin.expected_sha256);
         assert!(handle.identity().size > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sealed_memfd_blocks_same_inode_overwrite_after_verification() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let dir = tempdir().unwrap();
+        let bin_path = dir.path().join("pinned_payload.bin");
+        let original = b"verified-immutable-binary-bytes-v1";
+        std::fs::write(&bin_path, original).unwrap();
+        let canon = bin_path.canonicalize().unwrap();
+
+        let pin = PinnedExecutable::pin_for_test(canon.clone()).unwrap();
+        let handle = pin.verify_and_pin().unwrap();
+
+        // Overwrite the exact same inode in place after verification (simulating a same-inode write race).
+        {
+            let mut f = OpenOptions::new().write(true).open(&canon).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(b"ATTACKER_IN_PLACE_INODE_OVERWRITE!").unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // The sealed memfd held by VerifiedExecutableHandle still contains the exact verified bytes.
+        let mut sealed = handle.file().try_clone().unwrap();
+        sealed.seek(SeekFrom::Start(0)).unwrap();
+        let mut got = Vec::new();
+        sealed.read_to_end(&mut got).unwrap();
+        assert_eq!(got.as_slice(), original);
     }
 }

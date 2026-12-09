@@ -1,20 +1,28 @@
 //! Portable Unix process runner with dedicated process-group containment (`setsid` + `killpg`),
-//! handle-pinned binary execution (`/proc/self/fd/<fd>` on Linux, `(dev, ino)` re-verification on
-//! other Unix), concurrent bounded stdout/stderr pipes, timeout, cancellation, and descendant
-//! pipe-holder reaping.
+//! sealed immutable binary execution (`/proc/self/fd/<fd>` backed by sealed `memfd` on Linux,
+//! fail-closed external gate on non-Linux Unix), concurrent bounded stdout/stderr pipes,
+//! timeout, cancellation, and descendant pipe-holder reaping.
 
 use super::{ProcessError, ProcessOutput};
 use crate::config::CancelToken;
 use crate::security::VerifiedExecutableHandle;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+
+#[cfg(target_os = "linux")]
 fn kill_process_group(pgid: u32) {
     if pgid > 0 && pgid <= i32::MAX as u32 {
         unsafe {
@@ -23,6 +31,7 @@ fn kill_process_group(pgid: u32) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_bounded_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_bytes: usize,
@@ -60,6 +69,7 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     rx
 }
 
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_pinned_unix(
     verified_exe: &VerifiedExecutableHandle,
@@ -71,28 +81,14 @@ pub(crate) fn run_pinned_unix(
     max_stderr_bytes: usize,
     cancel: Option<&CancelToken>,
 ) -> Result<ProcessOutput, ProcessError> {
-    // Eliminate SHA-256 -> spawn TOCTOU:
-    // - On Linux, execute `/proc/self/fd/<fd>` directly from the already-opened, SHA-256-verified
-    //   inode (with `arg0` set to the verified path). Even if the path on disk is unlinked or
-    //   replaced after verification, the kernel execs the exact verified inode.
-    // - On non-Linux Unix, keep the verified fd open and re-verify `(dev, ino, size, mtime)`
-    //   immediately before spawn.
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
-        use std::os::fd::AsRawFd;
-        let fd_path = format!("/proc/self/fd/{}", verified_exe.file().as_raw_fd());
-        let mut c = Command::new(&fd_path);
-        c.arg0(verified_exe.path());
-        c
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let mut cmd = {
-        verified_exe.verify_path_still_matches()?;
-        Command::new(verified_exe.path())
-    };
-
-    cmd.args(args)
+    // Execute `/proc/self/fd/<fd>` backed by a read-only, kernel-sealed anonymous `memfd`
+    // (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) copied and hashed in one
+    // bounded pass. Neither path replacement nor same-inode writes can mutate the binary.
+    use std::os::fd::AsRawFd;
+    let fd_path = format!("/proc/self/fd/{}", verified_exe.file().as_raw_fd());
+    let mut cmd = Command::new(&fd_path);
+    cmd.arg0(verified_exe.path())
+        .args(args)
         .current_dir(verified_cwd)
         .env_clear()
         .stdin(Stdio::null())
@@ -182,4 +178,26 @@ pub(crate) fn run_pinned_unix(
         cancelled: false,
         reaped_helpers,
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pinned_unix(
+    _verified_exe: &VerifiedExecutableHandle,
+    _args: &[OsString],
+    _verified_cwd: &Path,
+    _env_map: &HashMap<OsString, OsString>,
+    _timeout: Duration,
+    _max_stdout_bytes: usize,
+    _max_stderr_bytes: usize,
+    _cancel: Option<&CancelToken>,
+) -> Result<ProcessOutput, ProcessError> {
+    // Non-Linux Unix (e.g., macOS/BSD) lacks kernel-sealed immutable fd execution
+    // (`memfd_create` + `F_ADD_SEALS`), so same-inode write races cannot be prevented.
+    // Fail closed and treat non-Linux Unix pinned execution as an explicit external gate.
+    Err(ProcessError::Security(
+        crate::security::ExecSecurityError::BinaryVerificationFailed(
+            "NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE".into(),
+        ),
+    ))
 }
