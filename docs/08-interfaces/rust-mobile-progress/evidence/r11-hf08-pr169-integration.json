@@ -1,13 +1,13 @@
 {
-  "campaign": "R11-HF08",
+  "campaign": "R11-Final-HF08",
   "kind": "isolated_pr169_integration_verification",
-  "verified_at": "2026-12-09T10:07:38+00:00",
-  "base_branch_head_sha": "01975edd8590f6588e320f9ee11963b19afda611",
+  "verified_at": "2026-12-09T11:43:22+00:00",
+  "base_branch_head_sha": "07f88d9a32986d589752060e628a95b694826060",
   "pr169_ref": "refs/remotes/origin/pr-169",
-  "pr169_head_sha": "f286d37bb1d02598922a075e0c95b0dcb2b42ed8",
+  "pr169_head_sha": "f071ed6de7033cc5b9efc68efa90b4e465b1b71a",
   "pr169_modified": false,
-  "worktree_path": "/tmp/wt-pr169-integ",
-  "worktree_removed": true,
+  "worktree_path": "/working_dir/c_c1aa04f7e0c41b44/wt-agent-c",
+  "worktree_branch": "tmp/agent-c-pr169",
   "overlapping_files_count": 8,
   "auto_merged_files": [
     {
@@ -28,7 +28,7 @@
     {
       "path": "deploy/compose/compose.dev.yaml",
       "status": "auto_merged_cleanly",
-      "notes": "Preserves Docker-first dev compose updates cleanly."
+      "notes": "Preserves PR #168 AIAGENT_RUST_WEB_DIST_DIR and PR #169 Docker-first dev compose updates cleanly."
     }
   ],
   "conflicted_files": [
@@ -56,39 +56,100 @@
   "preserved_invariants": {
     "pr168_rust_only_root_delivery": true,
     "pr168_zero_react_guard_pass": true,
+    "pr168_migrations_0001_to_0062_untouched": true,
     "pr168_schema_version": 65,
     "pr169_docker_attestation_and_admission": true,
-    "pr169_platform_ops_and_resource_profiles": true
+    "pr169_platform_ops_and_resource_profiles": true,
+    "pr169_prod_e2e_harness_compatible": true
   },
-  "verification_runs": [
-    {
-      "command": "python audit/cross-contract/check_no_react_product.py",
-      "exit_code": 0,
-      "summary": "PASS: Zero React product code, dependencies, fallbacks, or CI builds detected."
+  "local_isolated_verification": {
+    "environment": {
+      "os": "linux-x86_64-sandbox",
+      "postgres": "PostgreSQL 15.20 (local ephemeral instance on 127.0.0.1:55432)",
+      "docker_daemon_available": false
     },
-    {
-      "command": "pytest backend/tests/test_rust_web_route.py backend/tests/test_docker_first_security.py backend/tests/test_docker_first_platform_ops.py backend/tests/test_docker_first_optimization.py -v",
-      "collected": 65,
-      "passed": 64,
-      "failed": 1,
-      "skipped": 0,
-      "breakdown": {
-        "test_rust_web_route.py": "2/2 passed",
-        "test_docker_first_security.py": "22/22 passed",
-        "test_docker_first_platform_ops.py": "27/27 passed",
-        "test_docker_first_optimization.py": "13/14 passed (1 expected rebase note: test_r3_05_dynamic_schema_version_discovery asserts == 62 while dynamic discovery correctly returned 65 after PR #168 migrations 0063-0065)"
+    "runs": [
+      {
+        "command": "python audit/cross-contract/check_no_react_product.py",
+        "exit_code": 0,
+        "summary": "PASS: Zero React product code, dependencies, fallbacks, or CI builds detected."
+      },
+      {
+        "command": "pytest backend/tests/test_rust_web_route.py backend/tests/test_docker_first_security.py backend/tests/test_docker_first_platform_ops.py backend/tests/test_docker_first_optimization.py backend/tests/test_docker_prod_e2e_harness.py -v",
+        "collected": 88,
+        "passed": 87,
+        "failed": 1,
+        "skipped": 0,
+        "breakdown": {
+          "test_rust_web_route.py": "2/2 passed",
+          "test_docker_first_security.py": "27/27 passed",
+          "test_docker_first_platform_ops.py": "31/31 passed",
+          "test_docker_first_optimization.py": "13/14 passed (1 expected rebase note: test_r3_05_dynamic_schema_version_discovery asserts == 62 at lines 995-996 while dynamic discovery correctly returned 65 after PR #168 migrations 0063-0065)",
+          "test_docker_prod_e2e_harness.py": "14/14 passed"
+        }
+      },
+      {
+        "command": "pytest backend/tests/test_db_migrations.py backend/tests/test_deployment_ops.py backend/tests/test_r11_final_api_contracts.py backend/tests/test_wave8_security_reliability.py backend/tests/test_contracts.py backend/tests/test_control.py backend/tests/test_command_authority.py -v (against real local PG15)",
+        "collected": 89,
+        "passed": 89,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "command": "pytest backend/tests/test_gateways.py backend/tests/test_runtime_faults.py backend/tests/test_runtime_pause_revocation.py backend/tests/test_ui_chat_runtime_pg_e2e.py -v (against real local PG15)",
+        "collected": 67,
+        "passed": 66,
+        "failed": 1,
+        "skipped": 0,
+        "notes": "1 transient timing failure in test_t01_model_gateway_killed_after_provider_answer during combined run; re-ran standalone immediately after and passed (1/1 passed in 18.20s)."
+      },
+      {
+        "command": "pytest backend/tests/test_runtime_faults.py::test_t01_model_gateway_killed_after_provider_answer -vv",
+        "collected": 1,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "command": "ruff check on all 4 resolved + 4 auto-merged + PR #169 Docker-first modules and tests",
+        "exit_code": 0,
+        "summary": "All checks passed."
+      },
+      {
+        "command": "python3 -m json.tool deploy/docker/seccomp-cell.json && sh -n deploy/scripts/gen-secrets.sh deploy/scripts/install.sh deploy/docker/build.sh && python backend/tools/docker_soak_bench.py --profile core-2g --mode smoke --burst-tasks 50",
+        "exit_code": 0,
+        "summary": "PASS: seccomp JSON valid, all shell scripts syntax-valid, core-2g microbenchmark smoke passed (50 ops, p50=3.53ms, p95=3.73ms)."
+      },
+      {
+        "command": "bash scripts/verify_pr169_docker_integration.sh --pr168-sha 07f88d9a32986d589752060e628a95b694826060 --pr169-sha f071ed6de7033cc5b9efc68efa90b4e465b1b71a --skip-docker",
+        "exit_code": 0,
+        "summary": "PASS: Isolated worktree fetch, merge, 4-file conflict resolution, migration 0001..0062 invariance check, and Zero-React guard verified."
       }
-    },
-    {
-      "command": "pytest backend/tests/test_r11_final_api_contracts.py -v (against real PG15)",
-      "collected": 5,
-      "passed": 5,
-      "failed": 0,
-      "skipped": 0
-    }
-  ],
+    ],
+    "status": "PASSED_WITH_DOCUMENTED_REBASE_NOTE"
+  },
+  "real_docker_ci_verification": {
+    "status": "PENDING_GITHUB_ACTIONS_UBUNTU_LATEST",
+    "reason": "Local sandbox VM has no Docker daemon; real Docker execution is wired to run on GitHub Actions free ubuntu-latest.",
+    "verification_script": "scripts/verify_pr169_docker_integration.sh",
+    "recommended_ci_workflow": ".github/workflows/rust-mobile-client-ci.yml",
+    "recommended_ci_job": "docker-pr169-integration",
+    "planned_checks": [
+      "Read-only fetch of pinned PR #169 commit f071ed6de7033cc5b9efc68efa90b4e465b1b71a into isolated temp worktree",
+      "Clean merge + 4-file conflict resolution + schema-version test reconciliation (62 -> 65)",
+      "docker compose config validation across all 7 PR #169 profiles",
+      "Real Docker image build & entrypoint checks (api, runtime, gateways, sentinel, migrate, cell) + Rust/WASM dist build",
+      "Real PG15 container migrations 0001..0065 (schema_migrations max=65, count=65)",
+      "Production fail-closed empty attestation rejection + real Ed25519 signed Docker isolation attestation + live atomic revocation & recovery",
+      "Real Production Compose stack startup (sentinel, model-gateway, tool-gateway, relay, runtime, api, edge, cell)",
+      "GET / Rust/WASM delivery with strict CSP ('wasm-unsafe-eval', no 'unsafe-eval', zero React)",
+      "Authenticated SSE stream check (/v1/tasks/{task_id}/events/stream -> text/event-stream)",
+      "Container restart persistence (docker compose restart api runtime -> session & chat messages preserved)"
+    ]
+  },
   "rebase_followups_for_pr169": [
-    "Update hardcoded assertion `assert prod_e2e.discover_expected_schema_version(REPO_ROOT) == 62` in `backend/tests/test_docker_first_optimization.py:995` to `65` (or `>= 62`) when PR #169 rebases onto PR #168."
+    "Update hardcoded assertions `assert prod_e2e.discover_expected_schema_version(REPO_ROOT) == 62` and `assert inst_e2e.discover_expected_schema_version(REPO_ROOT) == 62` in `backend/tests/test_docker_first_optimization.py:995-996` to `65` (or `>= 62` matching `test_docker_prod_e2e_harness.py:54,506`) when PR #169 rebases onto PR #168.",
+    "In `deploy/compose/compose.yaml`, optionally wire `AIAGENT_RUST_WEB_DIST_DIR` and read-only Rust/WASM dist mount on `api` once PR #168 lands."
   ],
-  "verdict": "COMPATIBLE_WITH_DOCUMENTED_REBASE_NOTE"
+  "verdict": "LOCAL_ISOLATED_COMPATIBLE_PENDING_REAL_DOCKER_CI"
 }
