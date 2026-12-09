@@ -608,26 +608,45 @@ impl WebCustomizationV2Runtime {
         }
     }
 
-    /// Dispatches `data-v2-mgr-action` (`enable`, `disable`, `rollback`, `sync`, `install_marketplace`).
+    /// Dispatches `data-v2-mgr-action` (`enable`, `disable`, `toggle`, `revoke`, `promote-lkg`, `rollback`, `sync`, `install-pkg` / `install_marketplace`).
     pub fn handle_manager_action(
         &mut self,
         action: &str,
         ext_id: Option<&str>,
     ) -> Result<String, String> {
         match action {
-            "enable" | "disable" => {
+            "enable" | "disable" | "toggle" | "revoke" => {
                 let id = ext_id.ok_or_else(|| "extension_id required".to_string())?;
-                let enable = action == "enable";
                 let mut found = false;
+                let mut next_enabled = action == "enable";
+                if action == "toggle" {
+                    if let Some(c) = self.candidates.iter().find(|c| c.manifest.extension_id == id) {
+                        next_enabled = !c.enabled;
+                        found = true;
+                    } else if let Some(inst) = self
+                        .manager
+                        .installations
+                        .iter()
+                        .find(|i| i.extension_id == id)
+                    {
+                        next_enabled = !inst.enabled;
+                        found = true;
+                    }
+                } else if action == "revoke" {
+                    next_enabled = false;
+                }
                 for c in &mut self.candidates {
                     if c.manifest.extension_id == id {
-                        c.enabled = enable;
+                        c.enabled = next_enabled;
                         found = true;
                     }
                 }
                 for inst in &mut self.manager.installations {
                     if inst.extension_id == id {
-                        inst.enabled = enable;
+                        inst.enabled = next_enabled;
+                        if action == "revoke" {
+                            inst.quarantined = true;
+                        }
                         found = true;
                     }
                 }
@@ -639,15 +658,22 @@ impl WebCustomizationV2Runtime {
                     ..Default::default()
                 };
                 self.composition_plan = CompatibilityEngine::compose(&self.candidates, &ctx);
-                Ok(format!("{action}:{id}"))
+                Ok(format!("{action}:{id}:enabled={next_enabled}"))
+            }
+            "promote-lkg" | "promote_lkg" => {
+                let rev = self.manager.head.as_ref().map_or(0, |h| h.config_revision);
+                Ok(format!("promoted_lkg:rev={rev}"))
             }
             "rollback" => {
                 self.safe_mode.safe_mode_active = false;
                 self.safe_mode.reason = None;
                 Ok("rolled_back_to_lkg".to_string())
             }
-            "sync" => Ok(format!("synced:rev={}", self.manager.head.as_ref().map_or(0, |h| h.config_revision))),
-            "install_marketplace" => {
+            "sync" => Ok(format!(
+                "synced:rev={}",
+                self.manager.head.as_ref().map_or(0, |h| h.config_revision)
+            )),
+            "install_marketplace" | "install-pkg" => {
                 let id = ext_id.ok_or_else(|| "extension_id required".to_string())?;
                 Ok(format!("installed_marketplace:{id}"))
             }
@@ -655,7 +681,7 @@ impl WebCustomizationV2Runtime {
         }
     }
 
-    /// Dispatches `data-v2-safe-action` (`enter`, `exit`, `rollback_lkg`).
+    /// Dispatches `data-v2-safe-action` (`enter`, `exit`, `restore-standard`, `rollback-lkg` / `rollback_lkg`).
     pub fn handle_safe_mode_action(&mut self, action: &str) -> Result<String, String> {
         match action {
             "enter" => {
@@ -671,7 +697,26 @@ impl WebCustomizationV2Runtime {
                 self.safe_mode.reason = None;
                 Ok("safe_mode_exited".to_string())
             }
-            "rollback_lkg" => {
+            "restore-standard" | "restore_standard" => {
+                self.safe_mode.safe_mode_active = false;
+                self.safe_mode.reason = None;
+                let (default_theme, _) =
+                    resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+                self.resolved_theme_v2 = default_theme;
+                for c in &mut self.candidates {
+                    c.enabled = false;
+                }
+                for inst in &mut self.manager.installations {
+                    inst.enabled = false;
+                }
+                let ctx = CompositionContext {
+                    platform: "web".to_string(),
+                    ..Default::default()
+                };
+                self.composition_plan = CompatibilityEngine::compose(&self.candidates, &ctx);
+                Ok("restored_standard_ui".to_string())
+            }
+            "rollback_lkg" | "rollback-lkg" => {
                 self.safe_mode.safe_mode_active = false;
                 self.safe_mode.reason = None;
                 Ok("safe_mode_rollback_lkg".to_string())
@@ -680,7 +725,7 @@ impl WebCustomizationV2Runtime {
         }
     }
 
-    /// Dispatches `data-v2-bisect-action` (`start`, `good`, `bad`, `reset`).
+    /// Dispatches `data-v2-bisect-action` (`start`, `good`, `bad`, `abort`, `reset`).
     pub fn handle_bisect_action(&mut self, action: &str) -> Result<String, String> {
         match action {
             "start" => {
@@ -692,7 +737,10 @@ impl WebCustomizationV2Runtime {
                     .map(|c| c.manifest.extension_id.clone())
                     .collect();
                 self.safe_mode.bisect_culprit = None;
-                Ok(format!("bisect_started:{}", self.safe_mode.bisect_testing_extensions.len()))
+                Ok(format!(
+                    "bisect_started:{}",
+                    self.safe_mode.bisect_testing_extensions.len()
+                ))
             }
             "good" | "bad" => {
                 if !self.safe_mode.bisect_active {
@@ -708,15 +756,19 @@ impl WebCustomizationV2Runtime {
                     }
                 }
                 if self.safe_mode.bisect_testing_extensions.len() == 1 {
-                    self.safe_mode.bisect_culprit = self.safe_mode.bisect_testing_extensions.first().cloned();
+                    self.safe_mode.bisect_culprit =
+                        self.safe_mode.bisect_testing_extensions.first().cloned();
                 }
-                Ok(format!("bisect_{action}:remaining={}", self.safe_mode.bisect_testing_extensions.len()))
+                Ok(format!(
+                    "bisect_{action}:remaining={}",
+                    self.safe_mode.bisect_testing_extensions.len()
+                ))
             }
-            "reset" => {
+            "reset" | "abort" => {
                 self.safe_mode.bisect_active = false;
                 self.safe_mode.bisect_testing_extensions.clear();
                 self.safe_mode.bisect_culprit = None;
-                Ok("bisect_reset".to_string())
+                Ok(format!("bisect_{action}"))
             }
             other => Err(format!("unsupported bisect action: {other}")),
         }

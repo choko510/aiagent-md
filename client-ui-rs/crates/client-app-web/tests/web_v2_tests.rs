@@ -489,3 +489,91 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
     assert!(cap_json.contains("capabilityId"));
     assert!(cap_json.contains("userConfirmed"));
 }
+
+#[test]
+fn rendered_html_v2_action_attributes_match_runtime_dispatchers_100_percent() {
+    use client_app_web::WebAppController;
+    use client_transport::customization_v2::{
+        ExtensionInstallationDto, MarketplacePackageV2Dto, WorkspaceConfigHeadDto,
+    };
+
+    let mut ctrl = WebAppController::new();
+    ctrl.customization_v2.manager.head = Some(WorkspaceConfigHeadDto {
+        config_revision: 3,
+        revocation_epoch: 1,
+        active_snapshot_id: Some("snap-3".to_string()),
+        lkg_snapshot_id: Some("snap-2".to_string()),
+        host_policy_version: "2.0.0".to_string(),
+        updated_at: Some("2026-12-10T00:00:00Z".to_string()),
+    });
+    let inst: ExtensionInstallationDto = serde_json::from_value(serde_json::json!({
+        "extensionId": "ext.cost-tracker",
+        "packageKind": "ui-extension",
+        "enabled": true,
+        "quarantined": false, "autoUpdatePolicy": "manual", "installSource": "marketplace", "revision": 3, "installedAt": "2026-12-10T00:00:00Z", "updatedAt": "2026-12-10T00:00:00Z"
+    }))
+    .expect("valid ExtensionInstallationDto");
+    ctrl.customization_v2.manager.installations.push(inst);
+
+    let pkg: MarketplacePackageV2Dto = serde_json::from_value(serde_json::json!({
+        "id": "pkg-1",
+        "extensionId": "ext.quick-prompts",
+        "version": "1.0.0",
+        "packageKind": "ui-extension",
+        "visibility": "public",
+        "publisher": "official",
+        "artifactSha256": "a".repeat(64), "license": "MIT", "manifest": {}
+    }))
+    .expect("valid MarketplacePackageV2Dto");
+    ctrl.customization_v2.manager.marketplace_packages.push(pkg);
+
+    ctrl.customization_v2.safe_mode.safe_mode_active = true;
+    ctrl.customization_v2.safe_mode.bisect_active = true;
+    ctrl.customization_v2.safe_mode.bisect_testing_extensions = vec![
+        "ext.cost-tracker".to_string(),
+        "ext.quick-prompts".to_string(),
+    ];
+
+    let html = ctrl.customization_v2.render_full_panel_html();
+
+    fn extract_attr_values(html: &str, attr_prefix: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = html;
+        while let Some(idx) = rest.find(attr_prefix) {
+            let after = &rest[idx + attr_prefix.len()..];
+            if let Some(end) = after.find('"') {
+                out.push(after[..end].to_string());
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    let mgr_actions = extract_attr_values(&html, "data-v2-mgr-action=\"");
+    assert!(!mgr_actions.is_empty());
+    for act in &mgr_actions {
+        let res = ctrl.handle_v2_manager_action(act, Some("ext.cost-tracker"));
+        assert!(res.is_ok(), "data-v2-mgr-action={act} failed: {res:?}");
+    }
+
+    let safe_actions = extract_attr_values(&html, "data-v2-safe-action=\"");
+    assert!(!safe_actions.is_empty());
+    for act in &safe_actions {
+        let res = ctrl.handle_v2_safe_mode_action(act);
+        assert!(res.is_ok(), "data-v2-safe-action={act} failed: {res:?}");
+    }
+
+    let bisect_actions = extract_attr_values(&html, "data-v2-bisect-action=\"");
+    assert!(!bisect_actions.is_empty());
+    for act in &bisect_actions {
+        ctrl.customization_v2.safe_mode.bisect_active = true;
+        ctrl.customization_v2.safe_mode.bisect_testing_extensions = vec![
+            "ext.cost-tracker".to_string(),
+            "ext.quick-prompts".to_string(),
+        ];
+        let res = ctrl.handle_v2_bisect_action(act);
+        assert!(res.is_ok(), "data-v2-bisect-action={act} failed: {res:?}");
+    }
+}
