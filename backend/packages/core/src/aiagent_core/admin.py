@@ -19,6 +19,7 @@ import argparse
 import os
 import secrets
 import sys
+from pathlib import Path
 from typing import Any
 
 from aiagent_domain import uuid7
@@ -368,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 k, val = line.split("=", 1)
                 k = k.strip()
-                val = val.strip().strip("'"")
+                val = val.strip().strip("'\"")
                 for short in GROUPS:
                     if k == f"AIAGENT_LOGIN_{short.upper()}_PASSWORD" and val:
                         pw[short] = val
