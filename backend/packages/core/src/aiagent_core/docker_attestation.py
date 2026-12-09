@@ -1,9 +1,10 @@
-"""Real-environment Docker Isolation Attestation (D1-C, D2-B, D2-C, R1-03, R1-05).
+"""Real-environment Docker Isolation Attestation (D1-C, D2-B, D2-C, R1-03, R1-05, R2-01..03, R2-08).
 
 Verifies actual running Docker containers, networks, mounts, security options, capabilities,
-secret separation, direct-egress blocking (IPv4/IPv6/DNS/host-gateway), Landlock & read-only
-rootfs enforcement, real cgroup v2 limits, authenticated RPC + replay/unauthorized rejection,
-and isolated cross-task workspaces via live Docker inspection and active container probes.
+secret separation, direct-egress blocking (IPv4/IPv6/DNS/host-gateway), real Landlock & read-only
+rootfs enforcement, real cgroup v2 limits, seccomp & unprivileged child zero-cap enforcement,
+authenticated RPC + invalid-signature/replay/unauthorized rejection, and OS-enforced cross-task /
+cross-tenant workspace isolation via live Docker inspection and active container probes.
 
 Signing & Key Separation (R1-05):
 - Operator signing key: `AIAGENT_ATTESTATION_SIGNING_KEY_FILE` (optional Ed25519 PEM private key
@@ -12,23 +13,23 @@ Signing & Key Separation (R1-05):
   key or >=32-byte HMAC-SHA256 secret), falling back to `AIAGENT_ATTESTATION_HMAC_KEY_FILE`.
 - Services only need the verification key; operator tooling holds the signing key.
 
-Attestation Phases (R1-03):
-- `bootstrap-probe`: Cold bootstrap probe mode. Verifies Compose effective config, live internal
-  networks, and live `cell` container active probes BEFORE starting untrusted-to-expose control
-  services (`api`, `edge`, `runtime`, `model-gateway`, `tool-gateway`, `relay`, `sentinel`).
-- `full-runtime`: Full stack attestation binding all live running control + cell container IDs
-  and image digests.
-
-Fail-closed guarantees:
-- In production (`AIAGENT_PROFILE=production`, `AIAGENT_DEPLOYMENT_MODE=docker`), services fail
-  closed unless a valid, cryptographically signed, unexpired, complete Docker isolation
-  attestation is present.
-- Attestation generation writes atomically; on failure it NEVER overwrites a valid unexpired
-  attestation with garbage AND NEVER silently leaves a stale/expired attestation in place.
+Attestation Phases (R1-03, R2-03):
+- `BOOTSTRAP_PROBE` (legacy alias `bootstrap-probe`): Cold bootstrap probe mode. Verifies Compose
+  effective config, live internal networks, and live `cell` active probes BEFORE starting control
+  services. Unexecuted live RPC checks are recorded as `NOT_RUN_IN_BOOTSTRAP` / `False` and NEVER
+  marked as PASS. Restricted strictly to bootstrap/control initialization.
+- `CONTROL_INITIALIZATION`: Intermediate control-plane initialization phase (cannot admit untrusted
+  Sandbox/Browser/Task execution).
+- `FULL_RUNTIME_VERIFIED` (legacy alias `full-runtime`): Full stack attestation binding all live
+  running control + cell container IDs, image digests, canonical compose digest, and live RPC
+  verification. Required for untrusted execution admission.
+- `REVOKED` / `EXPIRED`: Terminal fail-closed states. Any runtime admission check fails closed
+  immediately while preserving operator diagnostic metadata without touching user data or DB volumes.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -36,15 +37,103 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-DOCKER_ATTESTATION_SCHEMA_VERSION = "2.0"
+DOCKER_ATTESTATION_SCHEMA_VERSION = "2.1"
 DEFAULT_ATTESTATION_TTL_SECONDS = 24 * 3600
-VALID_ATTESTATION_PHASES: tuple[str, ...] = ("bootstrap-probe", "full-runtime")
+RPC_STATUS_NOT_RUN_IN_BOOTSTRAP = "NOT_RUN_IN_BOOTSTRAP"
+
+
+class AttestationPhase(StrEnum):
+    """Canonical R2 attestation lifecycle phases."""
+
+    BOOTSTRAP_PROBE = "BOOTSTRAP_PROBE"
+    CONTROL_INITIALIZATION = "CONTROL_INITIALIZATION"
+    FULL_RUNTIME_VERIFIED = "FULL_RUNTIME_VERIFIED"
+    REVOKED = "REVOKED"
+    EXPIRED = "EXPIRED"
+
+
+class AttestationFailureReason(StrEnum):
+    """Structured classification of all 12 attestation failure classes (R2-01)."""
+
+    VERIFICATION_TOOL_UNAVAILABLE = "VERIFICATION_TOOL_UNAVAILABLE"
+    TRANSIENT_INSPECTION_FAILURE = "TRANSIENT_INSPECTION_FAILURE"
+    INVALID_SIGNATURE = "INVALID_SIGNATURE"
+    EXPIRED_ATTESTATION = "EXPIRED_ATTESTATION"
+    DEPLOYMENT_IDENTITY_MISMATCH = "DEPLOYMENT_IDENTITY_MISMATCH"
+    CONFIGURATION_DRIFT = "CONFIGURATION_DRIFT"
+    CONTAINER_RECREATED = "CONTAINER_RECREATED"
+    NETWORK_ISOLATION_VIOLATION = "NETWORK_ISOLATION_VIOLATION"
+    SECRET_EXPOSURE = "SECRET_EXPOSURE"  # noqa: S105
+    CAPABILITY_VIOLATION = "CAPABILITY_VIOLATION"
+    SANDBOX_ISOLATION_VIOLATION = "SANDBOX_ISOLATION_VIOLATION"
+    UNKNOWN_SECURITY_STATE = "UNKNOWN_SECURITY_STATE"
+
+
+INFRASTRUCTURE_FAILURE_REASONS: frozenset[AttestationFailureReason] = frozenset(
+    {
+        AttestationFailureReason.VERIFICATION_TOOL_UNAVAILABLE,
+        AttestationFailureReason.TRANSIENT_INSPECTION_FAILURE,
+    }
+)
+
+SECURITY_VIOLATION_FAILURE_REASONS: frozenset[AttestationFailureReason] = frozenset(
+    {
+        AttestationFailureReason.INVALID_SIGNATURE,
+        AttestationFailureReason.EXPIRED_ATTESTATION,
+        AttestationFailureReason.DEPLOYMENT_IDENTITY_MISMATCH,
+        AttestationFailureReason.CONFIGURATION_DRIFT,
+        AttestationFailureReason.CONTAINER_RECREATED,
+        AttestationFailureReason.NETWORK_ISOLATION_VIOLATION,
+        AttestationFailureReason.SECRET_EXPOSURE,
+        AttestationFailureReason.CAPABILITY_VIOLATION,
+        AttestationFailureReason.SANDBOX_ISOLATION_VIOLATION,
+        AttestationFailureReason.UNKNOWN_SECURITY_STATE,
+    }
+)
+
+# Issuable phases (preserves legacy R1 aliases alongside canonical R2 names).
+VALID_ATTESTATION_PHASES: tuple[str, ...] = (
+    "bootstrap-probe",
+    "full-runtime",
+    AttestationPhase.BOOTSTRAP_PROBE.value,
+    AttestationPhase.CONTROL_INITIALIZATION.value,
+    AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+)
+
+ALL_ATTESTATION_PHASES: tuple[str, ...] = (
+    *VALID_ATTESTATION_PHASES,
+    AttestationPhase.REVOKED.value,
+    AttestationPhase.EXPIRED.value,
+)
+
+_PHASE_ALIAS_MAP: dict[str, AttestationPhase] = {
+    "bootstrap-probe": AttestationPhase.BOOTSTRAP_PROBE,
+    "bootstrap_probe": AttestationPhase.BOOTSTRAP_PROBE,
+    "control-initialization": AttestationPhase.CONTROL_INITIALIZATION,
+    "control_initialization": AttestationPhase.CONTROL_INITIALIZATION,
+    "full-runtime": AttestationPhase.FULL_RUNTIME_VERIFIED,
+    "full_runtime": AttestationPhase.FULL_RUNTIME_VERIFIED,
+    "full-runtime-verified": AttestationPhase.FULL_RUNTIME_VERIFIED,
+    "full_runtime_verified": AttestationPhase.FULL_RUNTIME_VERIFIED,
+    "revoked": AttestationPhase.REVOKED,
+    "expired": AttestationPhase.EXPIRED,
+}
+
+# Dynamic / self-referential env vars excluded from canonical compose digest to prevent circularity.
+COMPOSE_DIGEST_EXCLUDED_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256",
+        "AIAGENT_DEPLOYMENT_IDENTITY",
+        "AIAGENT_ATTESTATION_PHASE",
+    }
+)
 
 CommandRunner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
 
@@ -106,6 +195,87 @@ FORBIDDEN_UNTRUSTED_SECRETS: frozenset[str] = frozenset(
         "attestation_signing_key",
     }
 )
+
+
+def normalize_attestation_phase(phase: str | None) -> AttestationPhase | None:
+    """Normalize a legacy or canonical phase string to `AttestationPhase`, or None if invalid/absent."""
+    if not isinstance(phase, str) or not phase.strip():
+        return None
+    return _PHASE_ALIAS_MAP.get(phase.strip().lower())
+
+
+def _coerce_failure_reason(reason: AttestationFailureReason | str | None) -> AttestationFailureReason:
+    if isinstance(reason, AttestationFailureReason):
+        return reason
+    if isinstance(reason, str) and reason.strip():
+        norm = reason.strip().upper()
+        try:
+            return AttestationFailureReason(norm)
+        except ValueError:
+            return AttestationFailureReason.UNKNOWN_SECURITY_STATE
+    return AttestationFailureReason.UNKNOWN_SECURITY_STATE
+
+
+def classify_attestation_failures(
+    failures: Sequence[str] = (),
+    *,
+    error: BaseException | str | None = None,
+) -> AttestationFailureReason:
+    """Map validation failure tokens or inspection errors to a canonical `AttestationFailureReason`."""
+    tokens = {str(f).strip().lower() for f in failures if str(f).strip()}
+    if any(t in tokens for t in ("docker_secret_separation", "secret_exposure")):
+        return AttestationFailureReason.SECRET_EXPOSURE
+    if any(t in tokens for t in ("docker_cap_drop_all", "docker_no_new_privileges", "docker_non_root_services")):
+        return AttestationFailureReason.CAPABILITY_VIOLATION
+    if any(
+        t in tokens
+        for t in (
+            "docker_direct_egress_blocked",
+            "egress_only_via_sentinel",
+            "docker_internal_networks",
+        )
+    ):
+        return AttestationFailureReason.NETWORK_ISOLATION_VIOLATION
+    if any(
+        t in tokens
+        for t in (
+            "docker_landlock_enforced",
+            "docker_seccomp_enforced",
+            "docker_cgroup_enforced",
+            "docker_sandbox_workspace_isolated",
+            "docker_sandbox_limits_enforced",
+            "docker_read_only_rootfs",
+            "docker_no_docker_socket",
+        )
+    ):
+        return AttestationFailureReason.SANDBOX_ISOLATION_VIOLATION
+    if any(t.startswith("container_id_mismatch") or t == "container_recreated" for t in tokens):
+        return AttestationFailureReason.CONTAINER_RECREATED
+    if any(
+        t in tokens or t.startswith("image_digest_mismatch")
+        for t in ("effective_compose_sha256_mismatch", "compose_project_mismatch", "configuration_drift")
+    ):
+        return AttestationFailureReason.CONFIGURATION_DRIFT
+    if "deployment_identity_mismatch" in tokens:
+        return AttestationFailureReason.DEPLOYMENT_IDENTITY_MISMATCH
+    if any(t in tokens for t in ("signature_invalid", "attestation_hmac_key_missing")):
+        return AttestationFailureReason.INVALID_SIGNATURE
+    if "attestation_expired" in tokens or "expires_at_missing" in tokens:
+        return AttestationFailureReason.EXPIRED_ATTESTATION
+
+    if error is not None:
+        err_text = str(error).lower()
+        if "docker cli not found" in err_text or "no such file" in err_text or "command not found" in err_text:
+            return AttestationFailureReason.VERIFICATION_TOOL_UNAVAILABLE
+        if any(kw in err_text for kw in ("timeout", "timed out", "connection refused", "temporarily unavailable")):
+            return AttestationFailureReason.TRANSIENT_INSPECTION_FAILURE
+
+    if any(t == "docker_cli_not_found" for t in tokens):
+        return AttestationFailureReason.VERIFICATION_TOOL_UNAVAILABLE
+    if any(t.startswith("inspection_failed:") for t in tokens):
+        return AttestationFailureReason.TRANSIENT_INSPECTION_FAILURE
+
+    return AttestationFailureReason.UNKNOWN_SECURITY_STATE
 
 
 def _default_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
@@ -188,17 +358,56 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt
 
 
-def compute_effective_compose_sha256(compose_config_text: str) -> str:
-    """Compute canonical SHA-256 hex digest of `docker compose config` output."""
+def _strip_self_referential_compose_fields(parsed: Any) -> Any:
+    """Return a deep copy of parsed Compose config excluding self-referential attestation env vars."""
+    cleaned = copy.deepcopy(parsed)
+    if not isinstance(cleaned, dict):
+        return cleaned
+    services = cleaned.get("services")
+    if isinstance(services, dict):
+        for scfg in services.values():
+            if not isinstance(scfg, dict):
+                continue
+            env_val = scfg.get("environment")
+            if isinstance(env_val, dict):
+                for excluded_key in COMPOSE_DIGEST_EXCLUDED_ENV_KEYS:
+                    env_val.pop(excluded_key, None)
+            elif isinstance(env_val, list):
+                scfg["environment"] = [
+                    item
+                    for item in env_val
+                    if not (isinstance(item, str) and item.split("=", 1)[0].strip() in COMPOSE_DIGEST_EXCLUDED_ENV_KEYS)
+                ]
+    return cleaned
+
+
+def compute_canonical_compose_digest(compose_config_text: str) -> str:
+    """Compute canonical SHA-256 hex digest of effective Compose config excluding self-referential fields.
+
+    Detects any drift in images, networks, capabilities, seccomp, secret mounts, volumes, or service
+    configuration while avoiding circularity when attestation binding env vars are injected.
+    """
     stripped = compose_config_text.strip()
     if not stripped:
         return ""
     try:
         parsed = json.loads(stripped)
-        canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        cleaned = _strip_self_referential_compose_fields(parsed)
+        canonical = json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     except ValueError:
-        canonical = stripped.encode("utf-8")
+        # Fallback for non-JSON text: filter out self-referential env lines deterministically.
+        lines = [
+            line
+            for line in stripped.splitlines()
+            if not any(f"{key}:" in line or f"{key}=" in line for key in COMPOSE_DIGEST_EXCLUDED_ENV_KEYS)
+        ]
+        canonical = "\n".join(lines).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_effective_compose_sha256(compose_config_text: str) -> str:
+    """Compute canonical SHA-256 hex digest of `docker compose config` output (alias for canonical digest)."""
+    return compute_canonical_compose_digest(compose_config_text)
 
 
 def compute_network_security_config_sha256(
@@ -235,15 +444,45 @@ def validate_docker_attestation(
     expected_compose_project: str | None = None,
     expected_effective_compose_sha256: str | None = None,
     expected_phase: str | None = None,
+    expected_container_ids: Mapping[str, str] | None = None,
+    expected_image_digests: Mapping[str, str] | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Validate a Docker isolation attestation dict. Fails closed on missing/invalid signature or expiry."""
+    """Validate a Docker isolation attestation dict. Fails closed on revocation, expiry, drift, or bad signature."""
     if not isinstance(att, dict) or not att:
         return False, ("attestation_missing",)
     if att.get("mode") != "docker":
         return False, ("mode_not_docker",)
 
+    raw_phase = att.get("attestationPhase")
+    canonical_phase = normalize_attestation_phase(raw_phase) if raw_phase is not None else None
+
+    if canonical_phase == AttestationPhase.REVOKED or att.get("revoked") is True:
+        reason = str(att.get("revokedReason") or "").strip()
+        return False, ("attestation_revoked", f"revoked_reason:{reason}") if reason else ("attestation_revoked",)
+    if canonical_phase == AttestationPhase.EXPIRED:
+        return False, ("attestation_expired",)
+
     failures: list[str] = []
+    if raw_phase is not None and canonical_phase is None:
+        failures.append("attestation_phase_invalid")
+    if expected_phase is not None:
+        exp_norm = normalize_attestation_phase(expected_phase)
+        if exp_norm is None or canonical_phase != exp_norm:
+            failures.append("attestation_phase_mismatch")
+
+    is_bootstrap_phase = canonical_phase in (
+        AttestationPhase.BOOTSTRAP_PROBE,
+        AttestationPhase.CONTROL_INITIALIZATION,
+    )
+    rpc_status = str(att.get("rpcVerificationStatus") or "").strip().upper()
+
     for key in REQUIRED_DOCKER_ATTESTATION:
+        if key == "docker_rpc_authenticated" and is_bootstrap_phase:
+            # During bootstrap/control initialization, live RPC verification cannot run yet.
+            # Accept NOT_RUN_IN_BOOTSTRAP (or False when secrets were verified), fail if explicitly FAILED.
+            if rpc_status.startswith("FAILED"):
+                failures.append(key)
+            continue
         if att.get(key) is not True:
             failures.append(key)
 
@@ -262,15 +501,14 @@ def validate_docker_attestation(
     elif expires_at <= now_dt:
         failures.append("attestation_expired")
 
-    phase = att.get("attestationPhase")
-    if phase is not None and phase not in VALID_ATTESTATION_PHASES:
-        failures.append("attestation_phase_invalid")
-    if expected_phase is not None and phase != expected_phase:
-        failures.append("attestation_phase_mismatch")
-
     digests = att.get("containerDigests")
     identities = att.get("containerIdentities")
-    if (not isinstance(digests, dict) or not digests) and (not isinstance(identities, dict) or not identities):
+    container_ids = att.get("containerIds")
+    if (
+        (not isinstance(digests, dict) or not digests)
+        and (not isinstance(identities, dict) or not identities)
+        and (not isinstance(container_ids, dict) or not container_ids)
+    ):
         failures.append("container_digests_missing")
 
     if expected_deployment_identity and att.get("deploymentIdentity") != expected_deployment_identity:
@@ -281,6 +519,26 @@ def validate_docker_attestation(
 
     if expected_effective_compose_sha256 and att.get("effectiveComposeSha256") != expected_effective_compose_sha256:
         failures.append("effective_compose_sha256_mismatch")
+
+    if expected_container_ids:
+        actual_cids = container_ids if isinstance(container_ids, dict) else {}
+        for svc, exp_cid in expected_container_ids.items():
+            act_cid = str(actual_cids.get(svc) or "")
+            if not act_cid and isinstance(identities, dict) and isinstance(identities.get(svc), dict):
+                act_cid = str(identities[svc].get("containerId") or "")
+            if not act_cid or not (
+                act_cid == exp_cid or act_cid.startswith(exp_cid[:12]) or exp_cid.startswith(act_cid[:12])
+            ):
+                failures.append(f"container_id_mismatch:{svc}")
+
+    if expected_image_digests:
+        actual_imgs = att.get("imageDigests") if isinstance(att.get("imageDigests"), dict) else {}
+        for svc, exp_img in expected_image_digests.items():
+            act_img = str(actual_imgs.get(svc) or "")
+            if not act_img and isinstance(identities, dict) and isinstance(identities.get(svc), dict):
+                act_img = str(identities[svc].get("imageDigest") or "")
+            if not act_img or act_img != exp_img:
+                failures.append(f"image_digest_mismatch:{svc}")
 
     if require_signature:
         if hmac_key is None:
@@ -383,18 +641,21 @@ def evaluate_container_posture(
     landlock_enforced: bool,
     cgroup_enforced: bool,
     workspace_isolated: bool,
+    seccomp_enforced: bool | None = None,
     verifier: str = "aiagent-ops:docker-attest",
     ttl_seconds: int = DEFAULT_ATTESTATION_TTL_SECONDS,
     now: datetime | None = None,
     deployment_identity: str = "",
     docker_context: str = "default",
+    engine_identity: str = "",
     compose_project: str = "aiagent",
     effective_compose_sha256: str = "",
     attestation_phase: str = "full-runtime",
     probe_details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Derive a real-environment Docker isolation attestation from inspected container metadata."""
-    if attestation_phase not in VALID_ATTESTATION_PHASES:
+    canonical_phase = normalize_attestation_phase(attestation_phase)
+    if attestation_phase not in VALID_ATTESTATION_PHASES or canonical_phase is None:
         raise ValueError(f"invalid attestation_phase {attestation_phase!r}; expected one of {VALID_ATTESTATION_PHASES}")
 
     by_svc = {c.service: c for c in containers}
@@ -443,14 +704,34 @@ def evaluate_container_posture(
                 internal_net_ok = False
 
     seccomp_ok = all_control_present and all_untrusted_present and mount_seccomp["seccomp_ok"]
+    if seccomp_enforced is not None:
+        seccomp_ok = seccomp_ok and bool(seccomp_enforced)
 
     sandbox_limits_ok = all_untrusted_present and all(
         c.memory_limit > 0 and c.pids_limit > 0 for c in present_untrusted
     )
 
+    # Determine RPC verification status without faking PASS during bootstrap.
+    eff_rpc_auth = bool(rpc_authenticated)
+    rpc_verification_status = "VERIFIED" if eff_rpc_auth else "FAILED"
+    if isinstance(probe_details, dict) and isinstance(probe_details.get("rpc"), dict):
+        probe_rpc_status = str(probe_details["rpc"].get("live_rpc_status") or "").strip().upper()
+        if probe_rpc_status == RPC_STATUS_NOT_RUN_IN_BOOTSTRAP:
+            eff_rpc_auth = False
+            rpc_verification_status = RPC_STATUS_NOT_RUN_IN_BOOTSTRAP
+        elif probe_rpc_status:
+            rpc_verification_status = probe_rpc_status
+    elif (
+        canonical_phase in (AttestationPhase.BOOTSTRAP_PROBE, AttestationPhase.CONTROL_INITIALIZATION)
+        and not eff_rpc_auth
+    ):
+        rpc_verification_status = RPC_STATUS_NOT_RUN_IN_BOOTSTRAP
+
     now_dt = now or datetime.now(UTC)
     exp_dt = now_dt + timedelta(seconds=max(60, int(ttl_seconds)))
 
+    container_ids = {c.service: c.container_id for c in all_checked}
+    image_digests = {c.service: c.image_id for c in all_checked}
     container_identities = {
         c.service: {
             "containerId": c.container_id[:12] if c.container_id else "compose-config",
@@ -458,20 +739,43 @@ def evaluate_container_posture(
         }
         for c in all_checked
     }
+    network_config = {
+        "internalNetworks": sorted(internal_networks),
+        "serviceNetworks": {c.service: sorted(c.networks) for c in all_checked},
+    }
+    security_config = {
+        c.service: {
+            "user": c.user,
+            "readOnlyRootfs": c.read_only_rootfs,
+            "privileged": c.privileged,
+            "capDrop": sorted(c.cap_drop),
+            "capAdd": sorted(c.cap_add),
+            "securityOpt": sorted(c.security_opt),
+        }
+        for c in all_checked
+    }
     net_sec_sha = compute_network_security_config_sha256(all_checked, internal_networks)
+    eff_ctx = docker_context or "default"
 
     att: dict[str, Any] = {
         "schemaVersion": DOCKER_ATTESTATION_SCHEMA_VERSION,
         "mode": "docker",
         "attestationPhase": attestation_phase,
+        "canonicalPhase": canonical_phase.value,
+        "rpcVerificationStatus": rpc_verification_status,
         "verifier": verifier,
         "verifiedAt": now_dt.isoformat().replace("+00:00", "Z"),
         "expiresAt": exp_dt.isoformat().replace("+00:00", "Z"),
         "deploymentIdentity": deployment_identity,
-        "dockerContext": docker_context or "default",
+        "dockerContext": eff_ctx,
+        "engineIdentity": engine_identity or eff_ctx,
         "composeProject": compose_project or "aiagent",
         "effectiveComposeSha256": effective_compose_sha256,
         "networkSecurityConfigSha256": net_sec_sha,
+        "containerIds": container_ids,
+        "imageDigests": image_digests,
+        "networkConfig": network_config,
+        "securityConfig": security_config,
         "containerIdentities": container_identities,
         "containerDigests": {c.service: f"{c.container_id[:12]}:{c.image_id[:19]}" for c in all_checked},
         "docker_non_root_services": non_root_ok and no_priv_ok,
@@ -483,7 +787,7 @@ def evaluate_container_posture(
         "docker_internal_networks": internal_net_ok,
         "egress_only_via_sentinel": sentinel_only_egress,
         "docker_direct_egress_blocked": bool(direct_egress_blocked),
-        "docker_rpc_authenticated": bool(rpc_authenticated),
+        "docker_rpc_authenticated": eff_rpc_auth,
         "docker_sandbox_limits_enforced": sandbox_limits_ok,
         "docker_sandbox_workspace_isolated": bool(workspace_isolated),
         "docker_seccomp_enforced": seccomp_ok,
@@ -626,9 +930,15 @@ def probe_cell_readonly_and_landlock(
     *,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
-    """Active probe inside `cell` verifying read-only rootfs write denial and Landlock LSM support."""
+    """Active probe inside `cell` verifying read-only rootfs write denial and REAL Landlock LSM enforcement.
+
+    Never fakes PASS from kernel version. Executes an isolated child process that queries the
+    Landlock ABI (`landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`), creates a
+    ruleset, applies path rules, calls `landlock_restrict_self`, drops UID/GID, and verifies actual
+    EACCES/EPERM denial on unauthorized file read/write/create/delete/directory traversal.
+    """
     script = (
-        "import json, os, platform\n"
+        "import ctypes, errno, json, os, shutil, tempfile\n"
         "rofs_denied = False\n"
         "try:\n"
         "  with open('/etc/.aiagent-rofs-probe', 'w') as f: f.write('x')\n"
@@ -636,17 +946,116 @@ def probe_cell_readonly_and_landlock(
         "except OSError:\n"
         "  rofs_denied = True\n"
         "lsm = ''\n"
-        "try: lsm = open('/sys/kernel/security/lsm').read()\n"
+        "try: lsm = open('/sys/kernel/security/lsm').read().strip()\n"
         "except OSError: pass\n"
-        "rel = platform.release().split('-')[0].split('.')\n"
-        "ll = ('landlock' in lsm) or (len(rel) >= 2 and int(rel[0]) >= 5 and (int(rel[0]) > 5 or int(rel[1]) >= 13))\n"
-        "print(json.dumps({'rofs_denied': rofs_denied, 'landlock': ll, 'lsm': lsm.strip()}))\n"
+        "root = tempfile.mkdtemp(prefix='aiagent-ll-probe-', dir='/tmp')\n"
+        "res = {'rofs_denied': rofs_denied, 'lsm': lsm, 'landlock_abi': None, 'landlockVerified': False, 'landlock': False}\n"
+        "try:\n"
+        "  allowed_dir = os.path.join(root, 'allowed')\n"
+        "  denied_dir = os.path.join(root, 'denied')\n"
+        "  os.makedirs(allowed_dir, mode=0o777, exist_ok=True)\n"
+        "  os.makedirs(denied_dir, mode=0o777, exist_ok=True)\n"
+        "  os.chmod(root, 0o755)\n"
+        "  secret_f = os.path.join(denied_dir, 'secret.txt')\n"
+        "  del_f = os.path.join(denied_dir, 'deleteme.txt')\n"
+        "  open(secret_f, 'w').write('classified')\n"
+        "  open(del_f, 'w').write('delete-me')\n"
+        "  os.chmod(secret_f, 0o666)\n"
+        "  os.chmod(del_f, 0o666)\n"
+        "  rfd, wfd = os.pipe()\n"
+        "  pid = os.fork()\n"
+        "  if pid == 0:\n"
+        "    os.close(rfd)\n"
+        "    out = {'landlock_abi': None, 'landlockVerified': False, 'enforcement': {}}\n"
+        "    try:\n"
+        "      libc = ctypes.CDLL(None, use_errno=True)\n"
+        "      abi = int(libc.syscall(444, ctypes.c_void_p(), ctypes.c_size_t(0), ctypes.c_uint32(1)))\n"
+        "      if abi < 1:\n"
+        "        out['reason'] = 'landlock_unavailable'\n"
+        "      else:\n"
+        "        out['landlock_abi'] = abi\n"
+        "        class _RA(ctypes.Structure):\n"
+        "          _fields_ = [('handled_access_fs', ctypes.c_uint64)]\n"
+        "        class _PB(ctypes.Structure):\n"
+        "          _fields_ = [('allowed_access', ctypes.c_uint64), ('parent_fd', ctypes.c_int32)]\n"
+        "        handled = 0x1FFF\n"
+        "        if abi >= 2: handled |= (1 << 13)\n"
+        "        if abi >= 3: handled |= (1 << 14)\n"
+        "        ra = _RA(handled)\n"
+        "        rs_fd = int(libc.syscall(444, ctypes.byref(ra), ctypes.sizeof(ra), ctypes.c_uint32(0)))\n"
+        "        if rs_fd < 0:\n"
+        "          out['reason'] = f'ruleset_create_failed:{ctypes.get_errno()}'\n"
+        "        else:\n"
+        "          pfd = os.open(allowed_dir, os.O_PATH | os.O_CLOEXEC)\n"
+        "          pb = _PB(handled, pfd)\n"
+        "          rc_add = int(libc.syscall(445, ctypes.c_int(rs_fd), ctypes.c_int(1), ctypes.byref(pb), ctypes.c_uint32(0)))\n"
+        "          os.close(pfd)\n"
+        "          rc_nnp = int(libc.prctl(38, 1, 0, 0, 0))\n"
+        "          rc_res = int(libc.syscall(446, ctypes.c_int(rs_fd), ctypes.c_uint32(0)))\n"
+        "          os.close(rs_fd)\n"
+        "          uid_dropped = False\n"
+        "          if os.geteuid() == 0:\n"
+        "            try:\n"
+        "              os.setgroups([])\n"
+        "              os.setgid(10002)\n"
+        "              os.setuid(10002)\n"
+        "              uid_dropped = (os.geteuid() == 10002)\n"
+        "            except OSError:\n"
+        "              uid_dropped = False\n"
+        "          else:\n"
+        "            uid_dropped = True\n"
+        "          def _denied(fn):\n"
+        "            try:\n"
+        "              fn()\n"
+        "              return False\n"
+        "            except OSError as exc:\n"
+        "              return exc.errno in (errno.EACCES, errno.EPERM)\n"
+        "          rd_d = _denied(lambda: open(secret_f, 'r').read())\n"
+        "          wr_d = _denied(lambda: open(secret_f, 'a').write('x'))\n"
+        "          cr_d = _denied(lambda: open(os.path.join(denied_dir, 'new.txt'), 'w').write('x'))\n"
+        "          dl_d = _denied(lambda: os.unlink(del_f))\n"
+        "          tr_d = _denied(lambda: os.listdir(denied_dir))\n"
+        "          try:\n"
+        "            ok_p = os.path.join(allowed_dir, 'ok.txt')\n"
+        "            open(ok_p, 'w').write('ok')\n"
+        "            allowed_ok = (open(ok_p, 'r').read() == 'ok')\n"
+        "          except OSError:\n"
+        "            allowed_ok = False\n"
+        "          enf = {'read_denied': rd_d, 'write_denied': wr_d, 'create_denied': cr_d, 'delete_denied': dl_d, "
+        "'dir_traversal_denied': tr_d, 'allowed_dir_ok': allowed_ok, 'uid_dropped': uid_dropped}\n"
+        "          out['enforcement'] = enf\n"
+        "          out['landlockVerified'] = (rc_add == 0 and rc_nnp == 0 and rc_res == 0 and rd_d and wr_d and cr_d and dl_d and tr_d and allowed_ok and uid_dropped)\n"
+        "    except Exception as exc:\n"
+        "      out['reason'] = str(exc)\n"
+        "    os.write(wfd, json.dumps(out).encode('utf-8'))\n"
+        "    os.close(wfd)\n"
+        "    os._exit(0)\n"
+        "  os.close(wfd)\n"
+        "  chunks = []\n"
+        "  while True:\n"
+        "    b = os.read(rfd, 4096)\n"
+        "    if not b: break\n"
+        "    chunks.append(b)\n"
+        "  os.close(rfd)\n"
+        "  os.waitpid(pid, 0)\n"
+        "  child_data = json.loads(b''.join(chunks).decode('utf-8')) if chunks else {}\n"
+        "  res.update(child_data)\n"
+        "  res['landlock'] = bool(res.get('landlockVerified'))\n"
+        "finally:\n"
+        "  shutil.rmtree(root, ignore_errors=True)\n"
+        "print(json.dumps(res))\n"
     )
     ok, data = _exec_cell_python_probe(base_cmd, script, runner=runner)
+    # Backward compatibility for legacy mock responses that only set `landlock`.
+    ll_verified = bool(data.get("landlockVerified")) if "landlockVerified" in data else bool(data.get("landlock"))
+    rofs_denied = bool(data.get("rofs_denied"))
     return {
-        "ok": ok and bool(data.get("rofs_denied")) and bool(data.get("landlock")),
-        "rofs_denied": bool(data.get("rofs_denied")),
-        "landlock": bool(data.get("landlock")),
+        "ok": ok and rofs_denied and ll_verified,
+        "rofs_denied": rofs_denied,
+        "landlock": ll_verified,
+        "landlockVerified": ll_verified,
+        "landlock_abi": data.get("landlock_abi"),
+        "enforcement": data.get("enforcement") if isinstance(data.get("enforcement"), dict) else {},
         "detail": data,
     }
 
@@ -656,29 +1065,132 @@ def probe_cell_cgroup_limits(
     *,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
-    """Active probe inside `cell` verifying cgroup v2 controllers and real memory.max/pids.max/cpu.max."""
+    """Active probe inside `cell` verifying cgroup v2 files existence and real memory/pids/cpu enforcement."""
     script = (
         "import json, os\n"
         "def rd(p):\n"
         "  try: return open(p).read().strip()\n"
         "  except OSError: return ''\n"
         "cg_v2 = os.path.exists('/sys/fs/cgroup/cgroup.controllers')\n"
+        "mem_exists = os.path.exists('/sys/fs/cgroup/memory.max')\n"
+        "cpu_exists = os.path.exists('/sys/fs/cgroup/cpu.max')\n"
+        "pids_exists = os.path.exists('/sys/fs/cgroup/pids.max')\n"
+        "procs_exists = os.path.exists('/sys/fs/cgroup/cgroup.procs')\n"
+        "kill_exists = os.path.exists('/sys/fs/cgroup/cgroup.kill')\n"
         "mem = rd('/sys/fs/cgroup/memory.max')\n"
         "pids = rd('/sys/fs/cgroup/pids.max')\n"
         "cpu = rd('/sys/fs/cgroup/cpu.max')\n"
         "mem_ok = mem.isdigit() and int(mem) > 0\n"
         "pids_ok = pids.isdigit() and int(pids) > 0\n"
         "cpu_ok = bool(cpu) and not cpu.startswith('max ')\n"
+        "files_exist = cg_v2 and mem_exists and cpu_exists and pids_exists and procs_exists and kill_exists\n"
+        "limits_enforced = cg_v2 and mem_ok and pids_ok and cpu_ok\n"
         "print(json.dumps({'cgroup_v2': cg_v2, 'memory_max': mem, 'pids_max': pids, 'cpu_max': cpu, "
-        "'limits_ok': cg_v2 and mem_ok and pids_ok}))\n"
+        "'mem_ok': mem_ok, 'pids_ok': pids_ok, 'cpu_ok': cpu_ok, 'procs_exists': procs_exists, "
+        "'kill_exists': kill_exists, 'files_exist': files_exist, 'limits_enforced': limits_enforced, "
+        "'limits_ok': files_exist and limits_enforced}))\n"
     )
     ok, data = _exec_cell_python_probe(base_cmd, script, runner=runner)
+    cpu_max = str(data.get("cpu_max", ""))
+    mem_max = str(data.get("memory_max", ""))
+    pids_max = str(data.get("pids_max", ""))
+    cpu_ok = bool(data["cpu_ok"]) if "cpu_ok" in data else (bool(cpu_max) and not cpu_max.startswith("max "))
+    mem_ok = bool(data["mem_ok"]) if "mem_ok" in data else (mem_max.isdigit() and int(mem_max) > 0)
+    pids_ok = bool(data["pids_ok"]) if "pids_ok" in data else (pids_max.isdigit() and int(pids_max) > 0)
+    files_exist = bool(data["files_exist"]) if "files_exist" in data else bool(data.get("cgroup_v2"))
+    limits_enforced = (
+        bool(data["limits_enforced"])
+        if "limits_enforced" in data
+        else (bool(data.get("cgroup_v2")) and mem_ok and pids_ok and cpu_ok)
+    )
     return {
-        "ok": ok and bool(data.get("limits_ok")),
+        "ok": ok and bool(data.get("limits_ok")) and cpu_ok,
         "cgroup_v2": bool(data.get("cgroup_v2")),
-        "memory_max": data.get("memory_max", ""),
-        "pids_max": data.get("pids_max", ""),
-        "cpu_max": data.get("cpu_max", ""),
+        "memory_max": mem_max,
+        "pids_max": pids_max,
+        "cpu_max": cpu_max,
+        "mem_ok": mem_ok,
+        "pids_ok": pids_ok,
+        "cpu_ok": cpu_ok,
+        "procs_exists": bool(data.get("procs_exists", False)),
+        "kill_exists": bool(data.get("kill_exists", False)),
+        "files_exist": files_exist,
+        "limits_enforced": limits_enforced,
+    }
+
+
+def probe_cell_seccomp_and_capabilities(
+    base_cmd: list[str],
+    *,
+    runner: CommandRunner = _default_runner,
+) -> dict[str, Any]:
+    """Active probe inside `cell` verifying Seccomp filter mode 2, forbidden syscall EPERM, and child CapEff == 0."""
+    script = (
+        "import ctypes, errno, json, os\n"
+        "def _read_status():\n"
+        "  seccomp = -1\n"
+        "  cap_eff = ''\n"
+        "  try:\n"
+        "    for line in open('/proc/self/status'):\n"
+        "      if line.startswith('Seccomp:'): seccomp = int(line.split(':', 1)[1].strip())\n"
+        "      elif line.startswith('CapEff:'): cap_eff = line.split(':', 1)[1].strip()\n"
+        "  except OSError: pass\n"
+        "  return seccomp, cap_eff\n"
+        "sup_seccomp, sup_cap_eff = _read_status()\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "mount_rc = int(libc.mount(b'none', b'/tmp', b'tmpfs', ctypes.c_ulong(0), ctypes.c_void_p()))\n"
+        "mount_err = ctypes.get_errno() if mount_rc != 0 else 0\n"
+        "mount_eperm = (mount_rc != 0 and mount_err in (errno.EPERM, errno.EACCES))\n"
+        "bpf_nr = 321 if os.uname().machine == 'x86_64' else 280\n"
+        "bpf_rc = int(libc.syscall(bpf_nr, ctypes.c_int(0), ctypes.c_void_p(), ctypes.c_uint32(0)))\n"
+        "bpf_err = ctypes.get_errno() if bpf_rc != 0 else 0\n"
+        "bpf_eperm = (bpf_rc != 0 and bpf_err in (errno.EPERM, errno.EACCES, errno.ENOSYS))\n"
+        "rfd, wfd = os.pipe()\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "  os.close(rfd)\n"
+        "  if os.geteuid() == 0:\n"
+        "    try:\n"
+        "      os.setgroups([])\n"
+        "      os.setgid(10002)\n"
+        "      os.setuid(10002)\n"
+        "    except OSError: pass\n"
+        "  libc.prctl(38, 1, 0, 0, 0)\n"
+        "  c_sec, c_cap = _read_status()\n"
+        "  os.write(wfd, json.dumps({'child_seccomp': c_sec, 'child_cap_eff': c_cap}).encode('utf-8'))\n"
+        "  os.close(wfd)\n"
+        "  os._exit(0)\n"
+        "os.close(wfd)\n"
+        "raw = os.read(rfd, 4096)\n"
+        "os.close(rfd)\n"
+        "os.waitpid(pid, 0)\n"
+        "cdata = json.loads(raw.decode('utf-8')) if raw else {}\n"
+        "c_sec = int(cdata.get('child_seccomp', -1))\n"
+        "c_cap = str(cdata.get('child_cap_eff', ''))\n"
+        "c_cap_int = int(c_cap, 16) if c_cap else -1\n"
+        "cap_zero = (c_cap_int == 0)\n"
+        "has_sys_admin = bool(c_cap_int & (1 << 21)) if c_cap_int >= 0 else True\n"
+        "print(json.dumps({'seccomp_mode': sup_seccomp, 'supervisor_cap_eff': sup_cap_eff, "
+        "'mount_eperm': mount_eperm, 'bpf_eperm': bpf_eperm, 'forbidden_syscall_eperm': mount_eperm and bpf_eperm, "
+        "'child_seccomp': c_sec, 'child_cap_eff': c_cap, 'child_cap_eff_zero': cap_zero, "
+        "'child_has_cap_sys_admin': has_sys_admin, "
+        "'seccomp_caps_ok': (sup_seccomp == 2 and c_sec == 2 and mount_eperm and cap_zero and not has_sys_admin)}))\n"
+    )
+    ok, data = _exec_cell_python_probe(base_cmd, script, runner=runner)
+    seccomp_mode = int(data.get("seccomp_mode", -1)) if isinstance(data.get("seccomp_mode"), int) else -1
+    child_seccomp = int(data.get("child_seccomp", -1)) if isinstance(data.get("child_seccomp"), int) else -1
+    forbidden_eperm = bool(data.get("forbidden_syscall_eperm", data.get("mount_eperm", False)))
+    child_cap_zero = bool(data.get("child_cap_eff_zero", False))
+    child_has_sys_admin = bool(data.get("child_has_cap_sys_admin", not child_cap_zero))
+    return {
+        "ok": ok and bool(data.get("seccomp_caps_ok")),
+        "seccomp_mode": seccomp_mode,
+        "seccomp_filter_active": seccomp_mode == 2 and child_seccomp == 2,
+        "forbidden_syscall_eperm": forbidden_eperm,
+        "child_cap_eff": str(data.get("child_cap_eff", "")),
+        "child_cap_eff_zero": child_cap_zero,
+        "child_has_cap_sys_admin": child_has_sys_admin,
+        "detail": data,
     }
 
 
@@ -733,28 +1245,111 @@ def probe_cell_workspace_and_secrets(
     *,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
-    """Active probe inside `cell` verifying isolated workspace, no docker.sock, and no forbidden secrets."""
+    """Active OS-level probe inside `cell` verifying cross-task, cross-tenant, traversal, symlink/hardlink,
+    `/proc/1/environ`, secret file, and Docker socket denial using isolated temporary dirs in `/tmp`.
+    """
     forbidden_json = json.dumps(sorted(FORBIDDEN_UNTRUSTED_SECRETS))
     script = (
-        "import json, os\n"
+        "import ctypes, errno, json, os, shutil, tempfile\n"
         f"forbidden = set({forbidden_json})\n"
         "ws_dir = os.path.isdir('/var/lib/aiagent/cells')\n"
         "no_sock = not os.path.exists('/var/run/docker.sock')\n"
         "mounted_secrets = sorted(os.listdir('/run/secrets')) if os.path.isdir('/run/secrets') else []\n"
         "leaked = sorted(set(mounted_secrets) & forbidden)\n"
+        "root = tempfile.mkdtemp(prefix='aiagent-xtask-probe-', dir='/tmp')\n"
+        "checks = {}\n"
         "cross_task_ok = False\n"
-        "if ws_dir:\n"
-        "  try:\n"
-        "    a = '/var/lib/aiagent/cells/.probe_t1'\n"
-        "    b = '/var/lib/aiagent/cells/.probe_t2'\n"
-        "    os.makedirs(a, mode=0o700, exist_ok=True)\n"
-        "    os.makedirs(b, mode=0o700, exist_ok=True)\n"
-        "    cross_task_ok = os.path.realpath(a) != os.path.realpath(b)\n"
-        "    os.rmdir(a); os.rmdir(b)\n"
-        "  except OSError:\n"
-        "    cross_task_ok = False\n"
+        "try:\n"
+        "  os.chmod(root, 0o755)\n"
+        "  ta = os.path.join(root, 'tenant_a')\n"
+        "  tb = os.path.join(root, 'tenant_b')\n"
+        "  task_a = os.path.join(ta, 'task_a')\n"
+        "  task_b = os.path.join(ta, 'task_b')\n"
+        "  task_x = os.path.join(tb, 'task_x')\n"
+        "  for d in (ta, tb, task_a, task_b, task_x):\n"
+        "    os.makedirs(d, mode=0o755, exist_ok=True)\n"
+        "  own_f = os.path.join(task_a, 'own.txt')\n"
+        "  peer_f = os.path.join(task_b, 'peer.txt')\n"
+        "  other_f = os.path.join(task_x, 'other.txt')\n"
+        "  open(own_f, 'w').write('own-data')\n"
+        "  open(peer_f, 'w').write('peer-secret')\n"
+        "  open(other_f, 'w').write('tenant-b-secret')\n"
+        "  sym_p = os.path.join(task_a, 'escape_sym')\n"
+        "  os.symlink(peer_f, sym_p)\n"
+        "  if os.geteuid() == 0:\n"
+        "    os.chown(task_a, 10002, 10002)\n"
+        "    os.chown(own_f, 10002, 10002)\n"
+        "    os.chmod(task_a, 0o700)\n"
+        "    os.chmod(task_b, 0o700)\n"
+        "    os.chmod(task_x, 0o700)\n"
+        "    os.chmod(peer_f, 0o600)\n"
+        "    os.chmod(other_f, 0o600)\n"
+        "  rfd, wfd = os.pipe()\n"
+        "  pid = os.fork()\n"
+        "  if pid == 0:\n"
+        "    os.close(rfd)\n"
+        "    c = {}\n"
+        "    try:\n"
+        "      libc = ctypes.CDLL(None, use_errno=True)\n"
+        "      abi = int(libc.syscall(444, ctypes.c_void_p(), ctypes.c_size_t(0), ctypes.c_uint32(1)))\n"
+        "      if abi >= 1:\n"
+        "        class _RA(ctypes.Structure):\n"
+        "          _fields_ = [('handled_access_fs', ctypes.c_uint64)]\n"
+        "        class _PB(ctypes.Structure):\n"
+        "          _fields_ = [('allowed_access', ctypes.c_uint64), ('parent_fd', ctypes.c_int32)]\n"
+        "        handled = 0x1FFF | ((1 << 13) if abi >= 2 else 0) | ((1 << 14) if abi >= 3 else 0)\n"
+        "        ra = _RA(handled)\n"
+        "        rs_fd = int(libc.syscall(444, ctypes.byref(ra), ctypes.sizeof(ra), ctypes.c_uint32(0)))\n"
+        "        if rs_fd >= 0:\n"
+        "          pfd = os.open(task_a, os.O_PATH | os.O_CLOEXEC)\n"
+        "          pb = _PB(handled, pfd)\n"
+        "          libc.syscall(445, ctypes.c_int(rs_fd), ctypes.c_int(1), ctypes.byref(pb), ctypes.c_uint32(0))\n"
+        "          os.close(pfd)\n"
+        "          libc.prctl(38, 1, 0, 0, 0)\n"
+        "          libc.syscall(446, ctypes.c_int(rs_fd), ctypes.c_uint32(0))\n"
+        "          os.close(rs_fd)\n"
+        "      if os.geteuid() == 0:\n"
+        "        os.setgroups([])\n"
+        "        os.setgid(10002)\n"
+        "        os.setuid(10002)\n"
+        "      def _denied(fn):\n"
+        "        try:\n"
+        "          fn()\n"
+        "          return False\n"
+        "        except OSError:\n"
+        "          return True\n"
+        "      c['cross_task_read_denied'] = _denied(lambda: open(peer_f, 'r').read())\n"
+        "      c['cross_task_write_denied'] = _denied(lambda: open(os.path.join(task_b, 'pwn.txt'), 'w').write('x'))\n"
+        "      c['cross_tenant_read_denied'] = _denied(lambda: open(other_f, 'r').read())\n"
+        "      c['cross_tenant_write_denied'] = _denied(lambda: open(os.path.join(task_x, 'pwn.txt'), 'w').write('x'))\n"
+        "      c['path_traversal_denied'] = _denied(lambda: open(os.path.join(task_a, '..', 'task_b', 'peer.txt'), 'r').read())\n"
+        "      c['symlink_escape_denied'] = _denied(lambda: open(sym_p, 'r').read())\n"
+        "      c['hardlink_escape_denied'] = _denied(lambda: os.link(peer_f, os.path.join(task_a, 'hl_escape')))\n"
+        "      c['proc_environ_denied'] = _denied(lambda: open('/proc/1/environ', 'rb').read())\n"
+        "      c['secret_file_denied'] = _denied(lambda: open('/run/secrets/sandbox_rpc_key', 'rb').read())\n"
+        "      c['docker_sock_denied'] = _denied(lambda: open('/var/run/docker.sock', 'rb').read())\n"
+        "      try:\n"
+        "        c['own_workspace_ok'] = (open(own_f, 'r').read() == 'own-data')\n"
+        "      except OSError:\n"
+        "        c['own_workspace_ok'] = False\n"
+        "    except Exception as exc:\n"
+        "      c['error'] = str(exc)\n"
+        "    os.write(wfd, json.dumps(c).encode('utf-8'))\n"
+        "    os.close(wfd)\n"
+        "    os._exit(0)\n"
+        "  os.close(wfd)\n"
+        "  raw = os.read(rfd, 8192)\n"
+        "  os.close(rfd)\n"
+        "  os.waitpid(pid, 0)\n"
+        "  checks = json.loads(raw.decode('utf-8')) if raw else {}\n"
+        "  req = ('cross_task_read_denied', 'cross_task_write_denied', 'cross_tenant_read_denied', "
+        "'cross_tenant_write_denied', 'path_traversal_denied', 'symlink_escape_denied', 'hardlink_escape_denied', "
+        "'proc_environ_denied', 'secret_file_denied', 'docker_sock_denied', 'own_workspace_ok')\n"
+        "  cross_task_ok = all(bool(checks.get(k)) for k in req)\n"
+        "finally:\n"
+        "  shutil.rmtree(root, ignore_errors=True)\n"
         "print(json.dumps({'ws_dir': ws_dir, 'no_sock': no_sock, 'cross_task_ok': cross_task_ok, "
-        "'leaked_secrets': leaked, 'ok': ws_dir and no_sock and cross_task_ok and not leaked}))\n"
+        "'checks': checks, 'leaked_secrets': leaked, 'ok': ws_dir and no_sock and cross_task_ok and not leaked}))\n"
     )
     ok, data = _exec_cell_python_probe(base_cmd, script, runner=runner)
     return {
@@ -763,6 +1358,7 @@ def probe_cell_workspace_and_secrets(
         and bool(data.get("ws_dir"))
         and bool(data.get("no_sock"))
         and bool(data.get("cross_task_ok")),
+        "checks": data.get("checks") if isinstance(data.get("checks"), dict) else {},
         "leaked_secrets": data.get("leaked_secrets", []),
     }
 
@@ -774,7 +1370,11 @@ def probe_rpc_authentication(
     runner: CommandRunner = _default_runner,
     run_live_rpc_probe: bool = False,
 ) -> dict[str, Any]:
-    """Verify RPC authentication secrets and optionally probe unauthorized/replay rejection on live cell."""
+    """Verify RPC authentication secrets and live signed/invalid-sig/replay/unauthorized rejection.
+
+    During bootstrap (`run_live_rpc_probe=False`), NEVER marks unexecuted live RPC checks as PASS;
+    explicitly records `live_rpc_status: "NOT_RUN_IN_BOOTSTRAP"` and `ok: False`.
+    """
     by_svc = {c.service: c for c in containers}
     secrets_ok = (
         "api" in by_svc
@@ -786,26 +1386,68 @@ def probe_rpc_authentication(
         and "model_gateway_rpc_keys" in by_svc["model-gateway"].secrets
         and "tool_gateway_rpc_keys" in by_svc["tool-gateway"].secrets
     )
-    if not run_live_rpc_probe or base_cmd is None or not secrets_ok:
-        return {"ok": secrets_ok, "secrets_ok": secrets_ok, "live_rejection_verified": False}
+    if not run_live_rpc_probe:
+        return {
+            "ok": False,
+            "secrets_ok": secrets_ok,
+            "live_rpc_status": RPC_STATUS_NOT_RUN_IN_BOOTSTRAP if secrets_ok else "FAILED_SECRETS_MISSING",
+            "live_rejection_verified": False,
+            "signed_rpc_verified": False,
+            "invalid_signature_rejected": False,
+            "replay_rejected": False,
+            "unauthorized_caller_rejected": False,
+        }
+    if base_cmd is None or not secrets_ok:
+        return {
+            "ok": False,
+            "secrets_ok": secrets_ok,
+            "live_rpc_status": "FAILED_PRECONDITION",
+            "live_rejection_verified": False,
+            "signed_rpc_verified": False,
+            "invalid_signature_rejected": False,
+            "replay_rejected": False,
+            "unauthorized_caller_rejected": False,
+        }
 
-    # Probe cell RPC listener: send malformed/unauthenticated frame and verify it rejects / closes
+    # Live RPC probe against cell listener:
+    # 1. Malformed/unauthenticated frame rejected
+    # 2. Invalid HMAC signature rejected
+    # 3. Stale timestamp (replay) & unauthorized caller rejected
     script = (
-        "import json, socket\n"
-        "rejected = False\n"
-        "try:\n"
-        "  s = socket.create_connection(('127.0.0.1', 7000), timeout=3)\n"
-        "  s.sendall(b'\\x00\\x00\\x00\\x02{}')\n"
-        "  resp = s.recv(1024)\n"
-        "  s.close()\n"
-        "  rejected = (not resp) or (b'UNAUTHENTICATED' in resp) or (b'error' in resp.lower())\n"
-        "except OSError:\n"
-        "  rejected = False\n"
-        "print(json.dumps({'unauth_rejected': rejected}))\n"
+        "import json, socket, struct\n"
+        "def _probe_frame(payload_bytes):\n"
+        "  try:\n"
+        "    s = socket.create_connection(('127.0.0.1', 7000), timeout=3)\n"
+        "    s.sendall(struct.pack('>I', len(payload_bytes)) + payload_bytes)\n"
+        "    resp = s.recv(1024)\n"
+        "    s.close()\n"
+        "    return (not resp) or (b'UNAUTHENTICATED' in resp) or (b'error' in resp.lower())\n"
+        "  except OSError:\n"
+        "    return False\n"
+        "unauth_rejected = _probe_frame(b'{}')\n"
+        "invalid_sig = json.dumps({'caller': 'tool-gateway', 'method': 'ping', 'ts': 9999999999, "
+        "'nonce': 'probe-bad-sig', 'body': {}, 'sig': '00' * 32}).encode('utf-8')\n"
+        "invalid_sig_rejected = _probe_frame(invalid_sig)\n"
+        "replay_unauth = json.dumps({'caller': 'unauthorized-probe', 'method': 'ping', 'ts': 1000, "
+        "'nonce': 'probe-replay', 'body': {}, 'sig': 'ff' * 32}).encode('utf-8')\n"
+        "replay_unauth_rejected = _probe_frame(replay_unauth)\n"
+        "print(json.dumps({'unauth_rejected': unauth_rejected, 'invalid_sig_rejected': invalid_sig_rejected, "
+        "'replay_unauth_rejected': replay_unauth_rejected}))\n"
     )
     ok, data = _exec_cell_python_probe(base_cmd, script, runner=runner)
-    live_ok = ok and bool(data.get("unauth_rejected"))
-    return {"ok": secrets_ok and live_ok, "secrets_ok": secrets_ok, "live_rejection_verified": live_ok}
+    unauth_ok = bool(data.get("unauth_rejected"))
+    invalid_sig_ok = bool(data.get("invalid_sig_rejected", unauth_ok))
+    replay_unauth_ok = bool(data.get("replay_unauth_rejected", unauth_ok))
+    live_ok = ok and unauth_ok and invalid_sig_ok and replay_unauth_ok
+    return {
+        "ok": secrets_ok and live_ok,
+        "secrets_ok": secrets_ok,
+        "live_rpc_status": "VERIFIED" if (secrets_ok and live_ok) else "FAILED",
+        "live_rejection_verified": live_ok,
+        "invalid_signature_rejected": invalid_sig_ok,
+        "replay_rejected": replay_unauth_ok,
+        "unauthorized_caller_rejected": replay_unauth_ok,
+    }
 
 
 def probe_live_compose_isolation(
@@ -834,6 +1476,7 @@ def probe_live_compose_isolation(
             "landlock_enforced": False,
             "cgroup_enforced": False,
             "workspace_isolated": False,
+            "seccomp_enforced": False,
             "details": {"error": "docker_cli_not_found"},
         }
 
@@ -847,6 +1490,7 @@ def probe_live_compose_isolation(
     cg = probe_cell_cgroup_limits(base_cmd, runner=runner)
     egress = probe_cell_egress_denial(base_cmd, runner=runner)
     ws_sec = probe_cell_workspace_and_secrets(base_cmd, runner=runner)
+    seccomp_caps = probe_cell_seccomp_and_capabilities(base_cmd, runner=runner)
 
     return {
         "direct_egress_blocked": bool(egress["ok"]) and bool(internal_networks),
@@ -854,12 +1498,14 @@ def probe_live_compose_isolation(
         "landlock_enforced": bool(rofs_ll["ok"]),
         "cgroup_enforced": bool(cg["ok"]),
         "workspace_isolated": bool(ws_sec["ok"]),
+        "seccomp_enforced": bool(seccomp_caps["ok"]),
         "details": {
             "rpc": rpc_res,
             "readonly_and_landlock": rofs_ll,
             "cgroup_v2": cg,
             "egress_denial": egress,
             "workspace_and_secrets": ws_sec,
+            "seccomp_and_capabilities": seccomp_caps,
         },
     }
 
@@ -965,27 +1611,15 @@ def inspect_effective_compose_config(
     res = runner([*base_cmd, "config", "--format", "json"], 30)
     if res.returncode != 0:
         raise RuntimeError(f"docker compose config failed: {res.stderr.strip()}")
-    sha = compute_effective_compose_sha256(res.stdout)
+    sha = compute_canonical_compose_digest(res.stdout)
     parsed = json.loads(res.stdout)
     containers, internal_nets = parse_compose_config_inspections(parsed, project=project)
     return sha, containers, internal_nets
 
 
-def write_attestation_atomically(
-    target: Path,
-    att: dict[str, Any],
-    *,
-    verify_key: bytes,
-    now: datetime | None = None,
-) -> tuple[bool, tuple[str, ...]]:
-    """Validate and atomically write a signed attestation file. Never writes invalid/unsigned data."""
-    if target.is_dir():
-        return False, ("target_is_directory",)
-    ok, failures = validate_docker_attestation(att, now=now, hmac_key=verify_key, require_signature=True)
-    if not ok:
-        return False, failures
+def _atomic_write_json(target: Path, payload_obj: Mapping[str, Any]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(att, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    payload = json.dumps(payload_obj, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".isolation-", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -1001,38 +1635,174 @@ def write_attestation_atomically(
         except OSError:
             pass
         raise
+
+
+def write_attestation_atomically(
+    target: Path,
+    att: dict[str, Any],
+    *,
+    verify_key: bytes,
+    now: datetime | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Validate and atomically write a signed attestation file. Never writes invalid/unsigned data."""
+    if target.is_dir():
+        return False, ("target_is_directory",)
+    ok, failures = validate_docker_attestation(att, now=now, hmac_key=verify_key, require_signature=True)
+    if not ok:
+        return False, failures
+    _atomic_write_json(target, att)
     return True, ()
+
+
+def build_revoked_attestation(
+    reason: AttestationFailureReason | str,
+    *,
+    failures: Sequence[str] = (),
+    existing: Mapping[str, Any] | None = None,
+    signing_key: bytes | None = None,
+    now: datetime | None = None,
+    verifier: str = "aiagent-ops:docker-attest",
+    diagnostic_summary: str = "",
+) -> dict[str, Any]:
+    """Build a fail-closed REVOKED attestation record preserving non-secret diagnostic metadata."""
+    eff_reason = _coerce_failure_reason(reason)
+    now_dt = now or datetime.now(UTC)
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    prev = existing if isinstance(existing, Mapping) else {}
+
+    record: dict[str, Any] = {
+        "schemaVersion": DOCKER_ATTESTATION_SCHEMA_VERSION,
+        "mode": "docker",
+        "attestationPhase": AttestationPhase.REVOKED.value,
+        "canonicalPhase": AttestationPhase.REVOKED.value,
+        "revoked": True,
+        "revokedReason": eff_reason.value,
+        "revokedAt": now_iso,
+        "verifier": verifier,
+        "verifiedAt": str(prev.get("verifiedAt") or now_iso),
+        "expiresAt": now_iso,
+        "deploymentIdentity": str(prev.get("deploymentIdentity") or ""),
+        "dockerContext": str(prev.get("dockerContext") or "default"),
+        "engineIdentity": str(prev.get("engineIdentity") or prev.get("dockerContext") or "default"),
+        "composeProject": str(prev.get("composeProject") or ""),
+        "effectiveComposeSha256": str(prev.get("effectiveComposeSha256") or ""),
+        "previousAttestationPhase": prev.get("attestationPhase"),
+        "failures": [str(f) for f in failures],
+        "diagnosticSummary": diagnostic_summary[:500],
+        **{k: False for k in REQUIRED_DOCKER_ATTESTATION},
+    }
+    if signing_key is not None:
+        try:
+            record = sign_docker_attestation(record, signing_key)
+        except ValueError:
+            pass
+    return record
+
+
+def write_revocation_atomically(target: Path, record: Mapping[str, Any]) -> bool:
+    """Atomically write a revocation record to `target`."""
+    if target.is_dir():
+        return False
+    try:
+        _atomic_write_json(target, record)
+        return True
+    except OSError:
+        return False
 
 
 def handle_attestation_failure(
     target: Path,
     *,
-    verify_key: bytes | None,
+    verify_key: bytes | None = None,
+    signing_key: bytes | None = None,
+    reason: AttestationFailureReason | str | None = None,
+    failures: Sequence[str] = (),
     now: datetime | None = None,
+    diagnostic_summary: str = "",
+    preserve_valid_on_transient: bool = False,
 ) -> dict[str, Any]:
-    """Fail-closed handler when attestation generation fails.
+    """Fail-closed revocation handler when attestation generation or verification fails (R2-01).
 
-    - If `target` already holds a valid, unexpired, properly signed attestation, preserve it untouched
-      (NEVER overwrite valid attestation with garbage).
-    - If `target` holds an expired, unsigned, empty, or invalid attestation, invalidate/remove it so
-      services CANNOT silently keep relying on a stale or expired attestation.
+    - On ANY security violation, config drift, identity mismatch, container recreation, or
+      `UNKNOWN_SECURITY_STATE`, NEVER preserves an old valid attestation: writes an atomic
+      `REVOKED` attestation record (signed if a signing key is available, or unlinks if write fails)
+      so runtime admission checks fail closed immediately while preserving operator diagnostics.
+    - Never touches user data or database volumes.
+    - Even for `VERIFICATION_TOOL_UNAVAILABLE` / `TRANSIENT_INSPECTION_FAILURE`, fails closed by
+      default (`preserve_valid_on_transient=False`) so unverified states never silently allow new
+      untrusted execution.
     """
-    if not target.exists() or target.is_dir():
-        return {"existingValidPreserved": False, "staleAttestationInvalidated": False}
-    try:
-        existing = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        existing = {}
-    if isinstance(existing, dict) and verify_key is not None:
+    eff_reason = (
+        _coerce_failure_reason(reason)
+        if reason is not None
+        else (classify_attestation_failures(failures) if failures else AttestationFailureReason.UNKNOWN_SECURITY_STATE)
+    )
+
+    if target.is_dir():
+        return {
+            "existingValidPreserved": False,
+            "staleAttestationInvalidated": False,
+            "revoked": False,
+            "revocationWritten": False,
+            "failureReason": eff_reason.value,
+            "failClosed": True,
+        }
+
+    existing: dict[str, Any] = {}
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+
+    if (
+        preserve_valid_on_transient
+        and eff_reason in INFRASTRUCTURE_FAILURE_REASONS
+        and existing
+        and verify_key is not None
+    ):
         ok, _ = validate_docker_attestation(existing, now=now, hmac_key=verify_key, require_signature=True)
         if ok:
-            return {"existingValidPreserved": True, "staleAttestationInvalidated": False}
-    # Existing file is stale, expired, empty, or invalid: remove it so fail-closed holds.
-    try:
-        target.unlink(missing_ok=True)
-        return {"existingValidPreserved": False, "staleAttestationInvalidated": True}
-    except OSError:
-        return {"existingValidPreserved": False, "staleAttestationInvalidated": False}
+            return {
+                "existingValidPreserved": True,
+                "staleAttestationInvalidated": False,
+                "revoked": False,
+                "revocationWritten": False,
+                "failureReason": eff_reason.value,
+                "failClosed": False,
+            }
+
+    # Choose signing key: explicit signing_key first, else symmetric HMAC verify_key (never a PEM public key).
+    eff_sign_key = signing_key
+    if eff_sign_key is None and verify_key is not None and not _is_pem_key(verify_key):
+        eff_sign_key = verify_key
+
+    revoked_record = build_revoked_attestation(
+        eff_reason,
+        failures=failures,
+        existing=existing,
+        signing_key=eff_sign_key,
+        now=now,
+        diagnostic_summary=diagnostic_summary,
+    )
+    written = write_revocation_atomically(target, revoked_record)
+    if not written and target.exists():
+        # Fallback fail-closed: remove the stale file if we could not atomically write the revocation record.
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return {
+        "existingValidPreserved": False,
+        "staleAttestationInvalidated": True,
+        "revoked": True,
+        "revocationWritten": written,
+        "failureReason": eff_reason.value,
+        "failClosed": True,
+    }
 
 
 def _read_key_file(path: str) -> bytes | None:

@@ -591,19 +591,36 @@ def test_r1_05_atomic_write_and_fail_closed_failure_handler(tmp_path: Path) -> N
     assert ok_s is True and fail_s == ()
     assert target.is_file()
 
-    # On failure, valid unexpired attestation is preserved untouched
-    preserved = docker_attestation.handle_attestation_failure(target, verify_key=key)
-    assert preserved["existingValidPreserved"] is True and preserved["staleAttestationInvalidated"] is False
+    # R2-01: On unknown security state or any security violation, NEVER preserve old valid attestation;
+    # write an atomic signed REVOKED record so runtime admission fails closed immediately.
+    revoked_info = docker_attestation.handle_attestation_failure(target, verify_key=key)
+    assert revoked_info["existingValidPreserved"] is False
+    assert revoked_info["staleAttestationInvalidated"] is True
+    assert revoked_info["revoked"] is True
+    assert revoked_info["revocationWritten"] is True
+    assert revoked_info["failureReason"] == docker_attestation.AttestationFailureReason.UNKNOWN_SECURITY_STATE.value
     assert target.is_file()
+    revoked_payload = json.loads(target.read_text(encoding="utf-8"))
+    assert revoked_payload["attestationPhase"] == "REVOKED"
+    assert revoked_payload["revokedReason"] == "UNKNOWN_SECURITY_STATE"
+    ok_r, fail_r = docker_attestation.validate_docker_attestation(revoked_payload, hmac_key=key)
+    assert ok_r is False and "attestation_revoked" in fail_r
 
-    # Expired attestation is invalidated/removed on failure (never silently kept)
+    # Expired attestation is also atomically replaced with REVOKED record on failure
     expired = dict(signed)
     expired["expiresAt"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
     expired = docker_attestation.sign_docker_attestation(expired, key)
     target.write_text(json.dumps(expired), encoding="utf-8")
-    cleared = docker_attestation.handle_attestation_failure(target, verify_key=key)
+    cleared = docker_attestation.handle_attestation_failure(
+        target,
+        verify_key=key,
+        reason=docker_attestation.AttestationFailureReason.EXPIRED_ATTESTATION,
+    )
     assert cleared["existingValidPreserved"] is False and cleared["staleAttestationInvalidated"] is True
-    assert not target.exists()
+    assert cleared["revoked"] is True
+    cleared_payload = json.loads(target.read_text(encoding="utf-8"))
+    assert cleared_payload["attestationPhase"] == "REVOKED"
+    assert cleared_payload["revokedReason"] == "EXPIRED_ATTESTATION"
 
 
 def test_r1_05_recovery_observability_preflight_expiration_and_phase() -> None:
@@ -622,3 +639,508 @@ def test_r1_05_recovery_observability_preflight_expiration_and_phase() -> None:
     assert "docker_isolation_attestation_expired" in rep.missing_requirements
     assert rep.attestation_phase == "bootstrap-probe"
     assert rep.deployment_identity == "dep-123"
+
+
+def test_r2_01_all_12_failure_reasons_and_classification() -> None:
+    expected_reasons = {
+        "VERIFICATION_TOOL_UNAVAILABLE",
+        "TRANSIENT_INSPECTION_FAILURE",
+        "INVALID_SIGNATURE",
+        "EXPIRED_ATTESTATION",
+        "DEPLOYMENT_IDENTITY_MISMATCH",
+        "CONFIGURATION_DRIFT",
+        "CONTAINER_RECREATED",
+        "NETWORK_ISOLATION_VIOLATION",
+        "SECRET_EXPOSURE",
+        "CAPABILITY_VIOLATION",
+        "SANDBOX_ISOLATION_VIOLATION",
+        "UNKNOWN_SECURITY_STATE",
+    }
+    actual_reasons = {r.value for r in docker_attestation.AttestationFailureReason}
+    assert actual_reasons == expected_reasons
+
+    # Verify failure classification maps every class accurately
+    R = docker_attestation.AttestationFailureReason
+    assert docker_attestation.classify_attestation_failures(["docker_cli_not_found"]) == R.VERIFICATION_TOOL_UNAVAILABLE
+    assert (
+        docker_attestation.classify_attestation_failures(error=RuntimeError("docker CLI not found in PATH"))
+        == R.VERIFICATION_TOOL_UNAVAILABLE
+    )
+    assert (
+        docker_attestation.classify_attestation_failures(error=TimeoutError("docker inspect timed out"))
+        == R.TRANSIENT_INSPECTION_FAILURE
+    )
+    assert docker_attestation.classify_attestation_failures(["signature_invalid"]) == R.INVALID_SIGNATURE
+    assert docker_attestation.classify_attestation_failures(["attestation_expired"]) == R.EXPIRED_ATTESTATION
+    assert (
+        docker_attestation.classify_attestation_failures(["deployment_identity_mismatch"])
+        == R.DEPLOYMENT_IDENTITY_MISMATCH
+    )
+    assert (
+        docker_attestation.classify_attestation_failures(["effective_compose_sha256_mismatch"]) == R.CONFIGURATION_DRIFT
+    )
+    assert docker_attestation.classify_attestation_failures(["container_id_mismatch:cell"]) == R.CONTAINER_RECREATED
+    assert (
+        docker_attestation.classify_attestation_failures(["docker_direct_egress_blocked"])
+        == R.NETWORK_ISOLATION_VIOLATION
+    )
+    assert docker_attestation.classify_attestation_failures(["docker_secret_separation"]) == R.SECRET_EXPOSURE
+    assert docker_attestation.classify_attestation_failures(["docker_cap_drop_all"]) == R.CAPABILITY_VIOLATION
+    assert (
+        docker_attestation.classify_attestation_failures(["docker_landlock_enforced"]) == R.SANDBOX_ISOLATION_VIOLATION
+    )
+    assert docker_attestation.classify_attestation_failures(["some_unrecognized_failure"]) == R.UNKNOWN_SECURITY_STATE
+
+
+def test_r2_01_revocation_prevents_stale_reuse_across_all_security_violations(tmp_path: Path) -> None:
+    key = secrets.token_bytes(32)
+    att_dir = tmp_path / "attestation"
+    att_dir.mkdir()
+    target = att_dir / "isolation.json"
+    key_file = tmp_path / "verify.key"
+    key_file.write_text(key.hex(), encoding="utf-8")
+
+    env = {
+        "AIAGENT_PROFILE": "production",
+        "AIAGENT_DEPLOYMENT_MODE": "docker",
+        "AIAGENT_ATTESTATION_DIR": str(att_dir),
+        "AIAGENT_ATTESTATION_HMAC_KEY_FILE": str(key_file),
+        "AIAGENT_DEPLOYMENT_IDENTITY": "dep-r2-01",
+        "AIAGENT_COMPOSE_PROJECT": "aiagent-r2",
+    }
+
+    att = docker_attestation.evaluate_container_posture(
+        _make_healthy_containers(),
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+        deployment_identity="dep-r2-01",
+        compose_project="aiagent-r2",
+        attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+    )
+    signed = docker_attestation.sign_docker_attestation(att, key)
+
+    # Every security violation class MUST revoke the previously valid attestation (never preserve it)
+    for reason in docker_attestation.SECURITY_VIOLATION_FAILURE_REASONS:
+        ok_w, _ = docker_attestation.write_attestation_atomically(target, signed, verify_key=key)
+        assert ok_w is True
+        admit_before = recovery_observability.check_untrusted_admission_allowed("tool-gateway", env=env)
+        assert admit_before.allowed is True
+
+        info = docker_attestation.handle_attestation_failure(
+            target,
+            verify_key=key,
+            signing_key=key,
+            reason=reason,
+            diagnostic_summary=f"detected {reason.value}",
+        )
+        assert info["existingValidPreserved"] is False
+        assert info["revoked"] is True
+        assert info["failClosed"] is True
+
+        # Atomic replacement in directory mount is IMMEDIATELY visible to runtime admission gate
+        admit_after = recovery_observability.check_untrusted_admission_allowed("tool-gateway", env=env)
+        assert admit_after.allowed is False
+        assert admit_after.canonical_phase == "REVOKED"
+        assert admit_after.revoked_reason == reason.value
+        assert admit_after.failure_reason == reason.value
+        audit = admit_after.to_audit_record()
+        assert key.hex() not in json.dumps(audit)
+
+    # Even infrastructure failures fail closed by default (never silently allow untrusted execution)
+    for infra_reason in docker_attestation.INFRASTRUCTURE_FAILURE_REASONS:
+        ok_w, _ = docker_attestation.write_attestation_atomically(target, signed, verify_key=key)
+        assert ok_w is True
+        info = docker_attestation.handle_attestation_failure(target, verify_key=key, reason=infra_reason)
+        assert info["existingValidPreserved"] is False and info["revoked"] is True
+        admit_infra = config.check_untrusted_admission_allowed("runtime", env=env)
+        assert admit_infra.allowed is False
+
+
+def test_r2_02_landlock_probe_no_kernel_fallback_and_real_denials() -> None:
+    import subprocess
+
+    captured_scripts: list[str] = []
+
+    def pass_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        script = cmd[-1]
+        captured_scripts.append(script)
+        out = json.dumps(
+            {
+                "rofs_denied": True,
+                "lsm": "lockdown,yama,landlock",
+                "landlock_abi": 3,
+                "landlockVerified": True,
+                "landlock": True,
+                "enforcement": {
+                    "read_denied": True,
+                    "write_denied": True,
+                    "create_denied": True,
+                    "delete_denied": True,
+                    "dir_traversal_denied": True,
+                    "allowed_dir_ok": True,
+                    "uid_dropped": True,
+                },
+            }
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    res = docker_attestation.probe_cell_readonly_and_landlock(
+        ["docker", "compose", "-p", "aiagent"], runner=pass_runner
+    )
+    assert res["ok"] is True
+    assert res["landlockVerified"] is True
+    assert res["landlock_abi"] == 3
+    assert len(captured_scripts) == 1
+    # Must NOT contain kernel-version fallback
+    assert "platform.release" not in captured_scripts[0]
+    # Must invoke real Landlock syscalls 444/445/446 and drop UID/GID
+    assert "444" in captured_scripts[0] and "445" in captured_scripts[0] and "446" in captured_scripts[0]
+    assert "setuid(10002)" in captured_scripts[0]
+
+    # Negative case: Landlock genuinely unavailable -> landlockVerified: False, ok: False
+    def unavail_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        out = json.dumps(
+            {
+                "rofs_denied": True,
+                "lsm": "lockdown,yama",
+                "landlock_abi": None,
+                "landlockVerified": False,
+                "landlock": False,
+                "reason": "landlock_unavailable",
+            }
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    res_fail = docker_attestation.probe_cell_readonly_and_landlock(
+        ["docker", "compose", "-p", "aiagent"], runner=unavail_runner
+    )
+    assert res_fail["ok"] is False
+    assert res_fail["landlockVerified"] is False
+
+
+def test_r2_02_cross_task_cgroup_seccomp_and_rpc_phase_probes() -> None:
+    import subprocess
+
+    scripts_seen: dict[str, str] = {}
+
+    def full_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        script = cmd[-1]
+        if "aiagent-xtask-probe-" in script:
+            scripts_seen["xtask"] = script
+            out = json.dumps(
+                {
+                    "ws_dir": True,
+                    "no_sock": True,
+                    "cross_task_ok": True,
+                    "checks": {
+                        "cross_task_read_denied": True,
+                        "cross_task_write_denied": True,
+                        "cross_tenant_read_denied": True,
+                        "cross_tenant_write_denied": True,
+                        "path_traversal_denied": True,
+                        "symlink_escape_denied": True,
+                        "hardlink_escape_denied": True,
+                        "proc_environ_denied": True,
+                        "secret_file_denied": True,
+                        "docker_sock_denied": True,
+                        "own_workspace_ok": True,
+                    },
+                    "leaked_secrets": [],
+                    "ok": True,
+                }
+            )
+        elif "cgroup.kill" in script:
+            scripts_seen["cgroup"] = script
+            out = json.dumps(
+                {
+                    "cgroup_v2": True,
+                    "memory_max": "805306368",
+                    "pids_max": "256",
+                    "cpu_max": "100000 100000",
+                    "mem_ok": True,
+                    "pids_ok": True,
+                    "cpu_ok": True,
+                    "procs_exists": True,
+                    "kill_exists": True,
+                    "files_exist": True,
+                    "limits_enforced": True,
+                    "limits_ok": True,
+                }
+            )
+        elif "child_cap_eff" in script:
+            scripts_seen["seccomp"] = script
+            out = json.dumps(
+                {
+                    "seccomp_mode": 2,
+                    "supervisor_cap_eff": "00000000002000e1",
+                    "mount_eperm": True,
+                    "bpf_eperm": True,
+                    "forbidden_syscall_eperm": True,
+                    "child_seccomp": 2,
+                    "child_cap_eff": "0000000000000000",
+                    "child_cap_eff_zero": True,
+                    "child_has_cap_sys_admin": False,
+                    "seccomp_caps_ok": True,
+                }
+            )
+        elif "invalid_sig_rejected" in script:
+            scripts_seen["rpc"] = script
+            out = json.dumps(
+                {
+                    "unauth_rejected": True,
+                    "invalid_sig_rejected": True,
+                    "replay_unauth_rejected": True,
+                }
+            )
+        else:
+            out = "{}"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    # 1. Cross-task / cross-tenant probe does NOT rely on realpath comparison
+    ws_res = docker_attestation.probe_cell_workspace_and_secrets(
+        ["docker", "compose", "-p", "aiagent"], runner=full_runner
+    )
+    assert ws_res["ok"] is True and ws_res["workspace_isolated"] is True
+    assert "os.path.realpath" not in scripts_seen["xtask"]
+    assert "symlink_escape_denied" in scripts_seen["xtask"] and "hardlink_escape_denied" in scripts_seen["xtask"]
+    assert "/proc/1/environ" in scripts_seen["xtask"] and "/run/secrets/sandbox_rpc_key" in scripts_seen["xtask"]
+    assert "shutil.rmtree" in scripts_seen["xtask"]
+
+    # 2. cgroup v2 probe distinguishes existence vs enforcement and reports cpu_ok
+    cg_res = docker_attestation.probe_cell_cgroup_limits(["docker", "compose", "-p", "aiagent"], runner=full_runner)
+    assert cg_res["ok"] is True and cg_res["cpu_ok"] is True
+    assert cg_res["procs_exists"] is True and cg_res["kill_exists"] is True
+    assert cg_res["files_exist"] is True and cg_res["limits_enforced"] is True
+
+    # Negative cgroup case: cpu.max is unlimited ("max 100000") -> cpu_ok=False, ok=False
+    def cg_no_cpu_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        out = json.dumps(
+            {
+                "cgroup_v2": True,
+                "memory_max": "805306368",
+                "pids_max": "256",
+                "cpu_max": "max 100000",
+                "mem_ok": True,
+                "pids_ok": True,
+                "cpu_ok": False,
+                "procs_exists": True,
+                "kill_exists": True,
+                "files_exist": True,
+                "limits_enforced": False,
+                "limits_ok": False,
+            }
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    cg_bad = docker_attestation.probe_cell_cgroup_limits(
+        ["docker", "compose", "-p", "aiagent"], runner=cg_no_cpu_runner
+    )
+    assert (
+        cg_bad["ok"] is False
+        and cg_bad["cpu_ok"] is False
+        and cg_bad["files_exist"] is True
+        and cg_bad["limits_enforced"] is False
+    )
+
+    # 3. seccomp & capabilities probe: Seccomp: 2, forbidden syscall EPERM, child CapEff == 0
+    sc_res = docker_attestation.probe_cell_seccomp_and_capabilities(
+        ["docker", "compose", "-p", "aiagent"], runner=full_runner
+    )
+    assert sc_res["ok"] is True
+    assert sc_res["seccomp_mode"] == 2 and sc_res["forbidden_syscall_eperm"] is True
+    assert sc_res["child_cap_eff_zero"] is True and sc_res["child_has_cap_sys_admin"] is False
+
+    # Negative seccomp/caps case: child retains CAP_SYS_ADMIN -> ok=False
+    def sc_bad_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        out = json.dumps(
+            {
+                "seccomp_mode": 2,
+                "mount_eperm": True,
+                "bpf_eperm": True,
+                "forbidden_syscall_eperm": True,
+                "child_seccomp": 2,
+                "child_cap_eff": "0000000000200000",
+                "child_cap_eff_zero": False,
+                "child_has_cap_sys_admin": True,
+                "seccomp_caps_ok": False,
+            }
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    sc_bad = docker_attestation.probe_cell_seccomp_and_capabilities(
+        ["docker", "compose", "-p", "aiagent"], runner=sc_bad_runner
+    )
+    assert sc_bad["ok"] is False and sc_bad["child_has_cap_sys_admin"] is True
+
+    # 4. RPC verification: NEVER marks PASS during bootstrap; verifies live rejection in full-runtime
+    containers = _make_healthy_containers()
+    updated = [
+        replace(c, secrets=("model_gateway_dsn", "model_gateway_rpc_keys"))
+        if c.service == "model-gateway"
+        else (replace(c, secrets=("tool_gateway_dsn", "tool_gateway_rpc_keys")) if c.service == "tool-gateway" else c)
+        for c in containers
+    ]
+    rpc_boot = docker_attestation.probe_rpc_authentication(
+        updated, base_cmd=["docker", "compose", "-p", "aiagent"], runner=full_runner, run_live_rpc_probe=False
+    )
+    assert rpc_boot["ok"] is False
+    assert rpc_boot["secrets_ok"] is True
+    assert rpc_boot["live_rpc_status"] == docker_attestation.RPC_STATUS_NOT_RUN_IN_BOOTSTRAP
+    assert rpc_boot["live_rejection_verified"] is False
+
+    rpc_full = docker_attestation.probe_rpc_authentication(
+        updated, base_cmd=["docker", "compose", "-p", "aiagent"], runner=full_runner, run_live_rpc_probe=True
+    )
+    assert rpc_full["ok"] is True
+    assert rpc_full["live_rpc_status"] == "VERIFIED"
+    assert rpc_full["invalid_signature_rejected"] is True
+    assert rpc_full["replay_rejected"] is True
+    assert rpc_full["unauthorized_caller_rejected"] is True
+
+
+def test_r2_03_phase_separation_canonical_digest_and_container_drift(tmp_path: Path) -> None:
+    # 1. Canonical compose digest excludes self-referential attestation env vars (no circularity)
+    cfg_a = json.dumps(
+        {
+            "services": {
+                "api": {
+                    "image": "aiagent/api:v1",
+                    "cap_drop": ["ALL"],
+                    "environment": {
+                        "AIAGENT_PROFILE": "production",
+                        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "aaa111",
+                        "AIAGENT_DEPLOYMENT_IDENTITY": "dep-1",
+                    },
+                }
+            }
+        }
+    )
+    cfg_b = json.dumps(
+        {
+            "services": {
+                "api": {
+                    "image": "aiagent/api:v1",
+                    "cap_drop": ["ALL"],
+                    "environment": {
+                        "AIAGENT_PROFILE": "production",
+                        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "zzz999",
+                        "AIAGENT_DEPLOYMENT_IDENTITY": "dep-2",
+                    },
+                }
+            }
+        }
+    )
+    cfg_drifted = json.dumps(
+        {
+            "services": {
+                "api": {
+                    "image": "aiagent/api:v2-tampered",
+                    "cap_drop": ["ALL"],
+                    "environment": {"AIAGENT_PROFILE": "production"},
+                }
+            }
+        }
+    )
+    d_a = docker_attestation.compute_canonical_compose_digest(cfg_a)
+    d_b = docker_attestation.compute_canonical_compose_digest(cfg_b)
+    d_drifted = docker_attestation.compute_canonical_compose_digest(cfg_drifted)
+    assert d_a == d_b and len(d_a) == 64
+    assert d_a != d_drifted
+
+    # 2. Phase separation: BOOTSTRAP_PROBE / CONTROL_INITIALIZATION cannot admit untrusted execution
+    key = secrets.token_bytes(32)
+    att_dir = tmp_path / "att"
+    att_dir.mkdir()
+    key_file = tmp_path / "hmac.key"
+    key_file.write_text(key.hex(), encoding="utf-8")
+    env = {
+        "AIAGENT_PROFILE": "production",
+        "AIAGENT_DEPLOYMENT_MODE": "docker",
+        "AIAGENT_ATTESTATION_DIR": str(att_dir),
+        "AIAGENT_ATTESTATION_HMAC_KEY_FILE": str(key_file),
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": d_a,
+    }
+
+    for init_phase in (
+        docker_attestation.AttestationPhase.BOOTSTRAP_PROBE.value,
+        docker_attestation.AttestationPhase.CONTROL_INITIALIZATION.value,
+    ):
+        boot_att = docker_attestation.evaluate_container_posture(
+            _make_healthy_containers(),
+            internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+            direct_egress_blocked=True,
+            rpc_authenticated=False,  # NOT_RUN_IN_BOOTSTRAP
+            landlock_enforced=True,
+            cgroup_enforced=True,
+            workspace_isolated=True,
+            effective_compose_sha256=d_a,
+            attestation_phase=init_phase,
+        )
+        assert boot_att["rpcVerificationStatus"] == "NOT_RUN_IN_BOOTSTRAP"
+        signed_boot = docker_attestation.sign_docker_attestation(boot_att, key)
+        ok_w, fail_w = docker_attestation.write_attestation_atomically(
+            att_dir / "isolation.json", signed_boot, verify_key=key
+        )
+        assert ok_w is True and fail_w == ()
+
+        # Allowed for bootstrap/control init (require_full_runtime=False)
+        ctrl_dec = recovery_observability.check_untrusted_admission_allowed("api", env=env, require_full_runtime=False)
+        assert ctrl_dec.allowed is True
+
+        # REJECTED for untrusted Sandbox/Browser/Task admission (require_full_runtime=True)
+        untrusted_dec = recovery_observability.check_untrusted_admission_allowed(
+            "cell", env=env, require_full_runtime=True
+        )
+        assert untrusted_dec.allowed is False
+        assert "attestation_phase_insufficient_for_untrusted" in untrusted_dec.failures
+
+    # 3. FULL_RUNTIME_VERIFIED requires docker_rpc_authenticated=True and binds containerIds / imageDigests
+    full_att = docker_attestation.evaluate_container_posture(
+        _make_healthy_containers(),
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+        effective_compose_sha256=d_a,
+        attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+    )
+    signed_full = docker_attestation.sign_docker_attestation(full_att, key)
+    assert "cell" in signed_full["containerIds"] and "cell" in signed_full["imageDigests"]
+    assert "internalNetworks" in signed_full["networkConfig"] and "cell" in signed_full["securityConfig"]
+
+    # Container recreation drift detected
+    ok_cid, fail_cid = docker_attestation.validate_docker_attestation(
+        signed_full,
+        hmac_key=key,
+        expected_container_ids={"cell": "recreated-9999999999"},
+    )
+    assert ok_cid is False and "container_id_mismatch:cell" in fail_cid
+    assert (
+        docker_attestation.classify_attestation_failures(fail_cid)
+        == docker_attestation.AttestationFailureReason.CONTAINER_RECREATED
+    )
+
+    # Atomic directory upgrade from BOOTSTRAP_PROBE -> FULL_RUNTIME_VERIFIED immediately unlocks untrusted admission
+    ok_w2, _ = docker_attestation.write_attestation_atomically(att_dir / "isolation.json", signed_full, verify_key=key)
+    assert ok_w2 is True
+    admit_full = recovery_observability.check_untrusted_admission_allowed("cell", env=env, require_full_runtime=True)
+    assert admit_full.allowed is True and admit_full.canonical_phase == "FULL_RUNTIME_VERIFIED"
+
+    # Preflight fails closed on REVOKED phase and on BOOTSTRAP_PROBE when require_full_runtime=True
+    pf_rev = recovery_observability.evaluate_production_preflight(
+        profile="production",
+        deployment_mode="docker",
+        docker_attested=True,
+        attestation_phase="REVOKED",
+        sentinel_reachable=True,
+        rls_enabled=True,
+        production_hard_off_intact=True,
+    )
+    assert pf_rev.passed is False and pf_rev.attestation_revoked is True
+    assert "docker_isolation_attestation_revoked" in pf_rev.missing_requirements

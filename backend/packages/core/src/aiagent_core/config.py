@@ -7,10 +7,14 @@ Deployment modes (ADR-043):
 - `docker` (default): Docker-first standard production deployment with real-environment Docker isolation attestation.
 - `kvm` (legacy): Legacy two-VM KVM/QEMU isolation profile (ADR-018), retained for migration compatibility.
 
-Attestation key separation (R1-05):
+Attestation key separation & runtime admission (R1-05, R2-01, R2-03, R2-08):
 - Runtime services verify attestations using `AIAGENT_ATTESTATION_VERIFY_KEY_FILE` (read-only Ed25519 public key or
   HMAC verification key), falling back to `AIAGENT_ATTESTATION_HMAC_KEY_FILE`.
 - Operator tooling signs attestations using `AIAGENT_ATTESTATION_SIGNING_KEY_FILE` (or `AIAGENT_ATTESTATION_HMAC_KEY_FILE`).
+- Supports atomic directory mounts (`AIAGENT_ATTESTATION_DIR/isolation.json`) alongside legacy
+  `AIAGENT_ISOLATION_ATTESTATION_FILE` so host-side `os.replace()` is immediately visible inside containers.
+- Untrusted Sandbox/Browser/Task admission requires `FULL_RUNTIME_VERIFIED` (never `BOOTSTRAP_PROBE`,
+  `CONTROL_INITIALIZATION`, `REVOKED`, or `EXPIRED`).
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from . import docker_attestation
@@ -44,8 +49,9 @@ PROFILES = ("production", "development", "test")
 DEPLOYMENT_MODES = ("docker", "kvm")
 
 
-def profile() -> str:
-    p = os.environ.get("AIAGENT_PROFILE", "production")
+def profile(env: Mapping[str, str] | None = None) -> str:
+    e = env if env is not None else os.environ
+    p = e.get("AIAGENT_PROFILE", "production")
     if p not in PROFILES:
         raise ConfigError(f"unknown AIAGENT_PROFILE {p!r}")
     return p
@@ -114,17 +120,38 @@ def require_production_safety(component: str, checks: dict[str, bool]) -> None:
         raise ConfigError(f"{component}: production safety requirements not met: {', '.join(missing)}")
 
 
-def isolation_attestation(env: Mapping[str, str] | None = None) -> dict[str, object]:
-    """Read the verified isolation attestation file.
+def resolve_attestation_file_path(env: Mapping[str, str] | None = None) -> str:
+    """Resolve the active isolation attestation file path.
 
-    In Docker-first mode (`mode == "docker"`), produced by `aiagent-ops docker-attest` from live container,
-    network, secret, and sandbox inspection. In Legacy KVM mode (`mode == "kvm"` or legacy 4-key format),
-    produced by `deploy/kvm/verify-topology.sh`.
+    Prefers `<AIAGENT_ATTESTATION_DIR>/isolation.json` when present (atomic directory mount so
+    host-side `os.replace()` is immediately visible inside running containers), falling back to
+    `AIAGENT_ISOLATION_ATTESTATION_FILE` and `/etc/aiagent/isolation.json`.
     """
+    e = env if env is not None else os.environ
+    att_dir = e.get("AIAGENT_ATTESTATION_DIR", "").strip()
+    if att_dir:
+        candidate = Path(att_dir) / "isolation.json"
+        if candidate.is_file():
+            return str(candidate)
+    explicit = e.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
+    if explicit:
+        p = Path(explicit)
+        if p.is_dir():
+            return str(p / "isolation.json")
+        return explicit
+    if att_dir:
+        return str(Path(att_dir) / "isolation.json")
+    default_dir_file = Path("/run/aiagent/attestation/isolation.json")
+    if default_dir_file.is_file():
+        return str(default_dir_file)
+    return "/etc/aiagent/isolation.json"
+
+
+def isolation_attestation(env: Mapping[str, str] | None = None) -> dict[str, object]:
+    """Read the live verified isolation attestation file from disk (never cached)."""
     import json
 
-    e = env if env is not None else os.environ
-    path = e.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "/etc/aiagent/isolation.json")
+    path = resolve_attestation_file_path(env)
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -144,8 +171,6 @@ REQUIRED_DOCKER_ATTESTATION = docker_attestation.REQUIRED_DOCKER_ATTESTATION
 
 
 def _is_valid_legacy_kvm_attestation(att: dict[str, object]) -> bool:
-    from datetime import UTC, datetime
-
     if not att or not all(att.get(k) is True for k in REQUIRED_ATTESTATION):
         return False
     exp_raw = att.get("expiresAt") if "expiresAt" in att else att.get("expires_at")
@@ -167,8 +192,11 @@ def verify_isolation_attestation(
     env: Mapping[str, str] | None = None,
     *,
     require_signature: bool = True,
+    expected_phase: str | None = None,
+    require_full_runtime: bool = False,
+    now: datetime | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Verify the isolation attestation file against mode, signature, expiry, and optional deployment bindings."""
+    """Verify the isolation attestation file against mode, signature, expiry, phase, revocation, and bindings."""
     e = env if env is not None else os.environ
     att = isolation_attestation(e)
     if not att:
@@ -190,17 +218,148 @@ def verify_isolation_attestation(
     expected_identity = e.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None
     expected_project = e.get("AIAGENT_COMPOSE_PROJECT", "").strip() or None
     expected_compose_sha = e.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "").strip() or None
-    return docker_attestation.validate_docker_attestation(
+    ok, failures = docker_attestation.validate_docker_attestation(
         att,
+        now=now,
         hmac_key=verify_key,
         require_signature=require_signature,
         expected_deployment_identity=expected_identity,
         expected_compose_project=expected_project,
         expected_effective_compose_sha256=expected_compose_sha,
+        expected_phase=expected_phase,
+    )
+    if ok and require_full_runtime:
+        raw_phase = att.get("attestationPhase")
+        canonical = (
+            docker_attestation.normalize_attestation_phase(str(raw_phase))
+            if raw_phase is not None
+            else docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED
+        )
+        if canonical != docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED:
+            return False, ("attestation_phase_insufficient_for_untrusted",)
+    return ok, failures
+
+
+@dataclass(frozen=True)
+class UntrustedAdmissionDecision:
+    """Structured runtime admission audit record (contains zero secret material)."""
+
+    allowed: bool
+    service_name: str
+    profile: str
+    deployment_mode: str
+    attestation_phase: str | None = None
+    canonical_phase: str | None = None
+    failure_reason: str | None = None
+    failures: tuple[str, ...] = field(default_factory=tuple)
+    revoked_reason: str | None = None
+    deployment_identity: str | None = None
+    checked_at: str = ""
+
+    def to_audit_record(self) -> dict[str, object]:
+        return {
+            "allowed": self.allowed,
+            "serviceName": self.service_name,
+            "profile": self.profile,
+            "deploymentMode": self.deployment_mode,
+            "attestationPhase": self.attestation_phase,
+            "canonicalPhase": self.canonical_phase,
+            "failureReason": self.failure_reason,
+            "failures": list(self.failures),
+            "revokedReason": self.revoked_reason,
+            "deploymentIdentity": self.deployment_identity,
+            "checkedAt": self.checked_at,
+        }
+
+
+def check_untrusted_admission_allowed(
+    service_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    require_full_runtime: bool = True,
+    now: datetime | None = None,
+) -> UntrustedAdmissionDecision:
+    """Check whether live attestation permits untrusted Sandbox/Browser/Task admission (R2-01, R2-03).
+
+    - In `production` + `docker`:
+      - Fails closed immediately on missing, unsigned, tampered, expired, drifted, or `REVOKED` attestation.
+      - When `require_full_runtime=True` (default for untrusted Sandbox/Browser/Task admission), requires
+        `FULL_RUNTIME_VERIFIED`; rejects `BOOTSTRAP_PROBE` and `CONTROL_INITIALIZATION`.
+      - When `require_full_runtime=False` (bootstrap/control initialization only), permits `BOOTSTRAP_PROBE`
+        and `CONTROL_INITIALIZATION` while still rejecting `REVOKED`, `EXPIRED`, invalid signature, or drift.
+    - Emits a structured `UntrustedAdmissionDecision` audit record with zero secret material.
+    """
+    e = env if env is not None else os.environ
+    eff_profile = profile(e)
+    eff_mode = deployment_mode(e)
+    now_dt = now or datetime.now(UTC)
+    checked_at = now_dt.isoformat().replace("+00:00", "Z")
+
+    att = isolation_attestation(e)
+    raw_phase = str(att.get("attestationPhase")) if isinstance(att.get("attestationPhase"), str) else None
+    canonical = docker_attestation.normalize_attestation_phase(raw_phase) if raw_phase is not None else None
+    deploy_id = (
+        str(att.get("deploymentIdentity"))
+        if isinstance(att.get("deploymentIdentity"), str) and att.get("deploymentIdentity")
+        else None
+    )
+    revoked_reason = (
+        str(att.get("revokedReason"))
+        if isinstance(att.get("revokedReason"), str) and att.get("revokedReason")
+        else None
+    )
+
+    if eff_profile != "production":
+        return UntrustedAdmissionDecision(
+            allowed=True,
+            service_name=service_name,
+            profile=eff_profile,
+            deployment_mode=eff_mode,
+            attestation_phase=raw_phase,
+            canonical_phase=canonical.value if canonical else None,
+            deployment_identity=deploy_id,
+            checked_at=checked_at,
+        )
+
+    ok, failures = verify_isolation_attestation(
+        e,
+        require_signature=True,
+        require_full_runtime=require_full_runtime,
+        now=now_dt,
+    )
+    if ok:
+        return UntrustedAdmissionDecision(
+            allowed=True,
+            service_name=service_name,
+            profile=eff_profile,
+            deployment_mode=eff_mode,
+            attestation_phase=raw_phase,
+            canonical_phase=canonical.value if canonical else None,
+            deployment_identity=deploy_id,
+            checked_at=checked_at,
+        )
+
+    failure_reason = (
+        revoked_reason
+        if (canonical == docker_attestation.AttestationPhase.REVOKED and revoked_reason)
+        else docker_attestation.classify_attestation_failures(failures).value
+    )
+    return UntrustedAdmissionDecision(
+        allowed=False,
+        service_name=service_name,
+        profile=eff_profile,
+        deployment_mode=eff_mode,
+        attestation_phase=raw_phase,
+        canonical_phase=canonical.value if canonical else None,
+        failure_reason=failure_reason,
+        failures=failures,
+        revoked_reason=revoked_reason,
+        deployment_identity=deploy_id,
+        checked_at=checked_at,
     )
 
 
-def require_isolation(component: str) -> None:
+def require_isolation(component: str, *, require_full_runtime: bool = False) -> None:
     att = isolation_attestation()
     explicit_mode = os.environ.get("AIAGENT_DEPLOYMENT_MODE", "").strip().lower()
     mode = deployment_mode()
@@ -217,17 +376,10 @@ def require_isolation(component: str) -> None:
             raise ConfigError(f"{component}: production safety requirements not met: isolation attestation expired")
         return
 
-    verify_key = docker_attestation.load_attestation_verify_key()
-    expected_identity = os.environ.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None
-    expected_project = os.environ.get("AIAGENT_COMPOSE_PROJECT", "").strip() or None
-    expected_compose_sha = os.environ.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "").strip() or None
-    ok, failures = docker_attestation.validate_docker_attestation(
-        att,
-        hmac_key=verify_key,
+    ok, failures = verify_isolation_attestation(
+        os.environ,
         require_signature=(profile() == "production"),
-        expected_deployment_identity=expected_identity,
-        expected_compose_project=expected_project,
-        expected_effective_compose_sha256=expected_compose_sha,
+        require_full_runtime=require_full_runtime,
     )
     checks = {f"docker isolation attestation: {k}": (k not in failures) for k in REQUIRED_DOCKER_ATTESTATION}
     for f in failures:
@@ -306,7 +458,7 @@ def _has_valid_32byte_encryption_key(env: dict[str, str] | None = None) -> bool:
 
 def _is_valid_isolation_attestation(env: dict[str, str] | None = None) -> bool:
     e = env if env is not None else os.environ
-    att_path = e.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
+    att_path = resolve_attestation_file_path(e)
     if not att_path or not os.path.isfile(att_path):
         return False
     ok, _failures = verify_isolation_attestation(e, require_signature=True)
