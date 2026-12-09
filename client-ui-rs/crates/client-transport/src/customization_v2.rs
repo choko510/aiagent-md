@@ -1,5 +1,6 @@
 //! Typed route constants, path builders, and request/response DTOs for all
-//! AI Customization Platform 2.0 `/v1/ui/v2/*` endpoints.
+//! AI Customization Platform 2.0 `/v1/ui/v2/*` endpoints, aligned 100% with
+//! `backend/packages/api/src/aiagent_api/ui_customization_v2_routes.py`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,14 +11,19 @@ use std::collections::BTreeMap;
 // ============================================================================
 
 pub const ROUTE_UI_V2_STATE: &str = "/v1/ui/v2/state";
-pub const ROUTE_UI_V2_INSTALLATIONS: &str = "/v1/ui/v2/installations";
-pub const ROUTE_UI_V2_COMPOSE: &str = "/v1/ui/v2/compose";
-pub const ROUTE_UI_V2_ACTIVATE: &str = "/v1/ui/v2/activate";
-pub const ROUTE_UI_V2_PROMOTE_LKG: &str = "/v1/ui/v2/promote-lkg";
+pub const ROUTE_UI_V2_REFERENCE_EXTENSIONS: &str = "/v1/ui/v2/reference-extensions";
+pub const ROUTE_UI_V2_RELEASES: &str = "/v1/ui/v2/releases";
+pub const ROUTE_UI_V2_INSTALLATIONS: &str = "/v1/ui/v2/state";
+pub const ROUTE_UI_V2_COMPOSE: &str = "/v1/ui/v2/compose/preview";
+pub const ROUTE_UI_V2_COMPOSE_PREVIEW: &str = "/v1/ui/v2/compose/preview";
+pub const ROUTE_UI_V2_ACTIVATE: &str = "/v1/ui/v2/releases/{release_id}/activate";
+pub const ROUTE_UI_V2_PROMOTE_LKG: &str = "/v1/ui/v2/lkg/promote";
 pub const ROUTE_UI_V2_ROLLBACK: &str = "/v1/ui/v2/rollback";
 pub const ROUTE_UI_V2_STUDIO_GENERATE: &str = "/v1/ui/v2/studio/generate";
 pub const ROUTE_UI_V2_STUDIO_PATCH: &str = "/v1/ui/v2/studio/patch";
-pub const ROUTE_UI_V2_IMPORT: &str = "/v1/ui/v2/import";
+pub const ROUTE_UI_V2_IMPORT: &str = "/v1/ui/v2/releases/import";
+pub const ROUTE_UI_V2_DEVICES_SYNC: &str = "/v1/ui/v2/devices/sync";
+pub const ROUTE_UI_V2_MARKETPLACE_PUBLISH: &str = "/v1/ui/v2/marketplace/publish";
 pub const ROUTE_UI_V2_MARKETPLACE_PACKAGES: &str = "/v1/ui/v2/marketplace/packages";
 pub const ROUTE_UI_V2_CAPABILITIES_EXECUTE: &str = "/v1/ui/v2/capabilities/execute";
 
@@ -27,13 +33,28 @@ pub fn route_ui_v2_release_approve(release_id: &str) -> String {
 }
 
 #[must_use]
-pub fn route_ui_v2_release_disable(release_id: &str) -> String {
-    format!("/v1/ui/v2/releases/{release_id}/disable")
+pub fn route_ui_v2_release_activate(release_id: &str) -> String {
+    format!("/v1/ui/v2/releases/{release_id}/activate")
 }
 
 #[must_use]
-pub fn route_ui_v2_release_quarantine(release_id: &str) -> String {
-    format!("/v1/ui/v2/releases/{release_id}/quarantine")
+pub fn route_ui_v2_extension_disable(ext_id: &str) -> String {
+    format!("/v1/ui/v2/extensions/{ext_id}/disable")
+}
+
+#[must_use]
+pub fn route_ui_v2_release_disable(ext_id: &str) -> String {
+    route_ui_v2_extension_disable(ext_id)
+}
+
+#[must_use]
+pub fn route_ui_v2_extension_quarantine(ext_id: &str) -> String {
+    format!("/v1/ui/v2/extensions/{ext_id}/quarantine")
+}
+
+#[must_use]
+pub fn route_ui_v2_release_quarantine(ext_id: &str) -> String {
+    route_ui_v2_extension_quarantine(ext_id)
 }
 
 #[must_use]
@@ -47,13 +68,23 @@ pub fn route_ui_v2_release_export(release_id: &str) -> String {
 }
 
 #[must_use]
-pub fn route_ui_v2_sync_device(device_id: &str) -> String {
-    format!("/v1/ui/v2/sync/{device_id}")
+pub fn route_ui_v2_sync_device(_device_id: &str) -> String {
+    ROUTE_UI_V2_DEVICES_SYNC.to_string()
+}
+
+#[must_use]
+pub fn route_ui_v2_kv_list(ext_id: &str) -> String {
+    format!("/v1/ui/v2/kv/{ext_id}")
 }
 
 #[must_use]
 pub fn route_ui_v2_extension_storage_key(ext_id: &str, key: &str) -> String {
-    format!("/v1/ui/v2/extensions/{ext_id}/storage/{key}")
+    format!("/v1/ui/v2/kv/{ext_id}/{key}")
+}
+
+#[must_use]
+pub fn route_ui_v2_marketplace_install(package_id: &str) -> String {
+    format!("/v1/ui/v2/marketplace/packages/{package_id}/install")
 }
 
 // ============================================================================
@@ -153,12 +184,12 @@ pub struct PlatformV2StateDto {
 #[serde(rename_all = "camelCase")]
 pub struct ComposeV2Request {
     pub platform: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport_width_px: Option<u32>,
     #[serde(default)]
-    pub candidate_release_ids: Vec<String>,
+    pub release_ids: Vec<String>,
     #[serde(default)]
-    pub exclusive_slot_owners: BTreeMap<String, String>,
+    pub exclusive_owners: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,28 +209,30 @@ pub struct ComposeV2Response {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivateV2Request {
-    pub expected_config_revision: u64,
-    pub expected_snapshot_sha256: String,
+    pub expected_artifact_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_config_revision: Option<u64>,
     #[serde(default)]
-    pub release_ids: Vec<String>,
-    #[serde(default)]
-    pub exclusive_slot_owners: BTreeMap<String, String>,
+    pub exclusive_owners: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromoteLkgV2Request {
-    pub expected_config_revision: u64,
-    pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_config_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RollbackV2Request {
-    pub expected_config_revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_snapshot_id: Option<String>,
     pub confirm_reauth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_config_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,7 +245,11 @@ pub struct StudioV2GenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation_mode: Option<String>,
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_capabilities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -223,6 +260,10 @@ pub struct StudioV2PatchRequest {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_capabilities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -252,7 +293,8 @@ pub struct ReleaseApproveV2Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseReasonV2Request {
-    pub expected_config_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_config_revision: Option<u64>,
     #[serde(default)]
     pub reason: String,
 }
@@ -279,6 +321,7 @@ pub struct ImportExtensionV2Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSyncV2Request {
+    pub device_id: String,
     pub platform: String,
     pub applied_config_revision: u64,
     pub applied_revocation_epoch: u64,
@@ -346,6 +389,8 @@ pub struct CapabilityExecuteV2Request {
     pub revocation_epoch: u64,
     #[serde(default)]
     pub payload: Value,
+    #[serde(default)]
+    pub user_confirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

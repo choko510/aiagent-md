@@ -343,6 +343,16 @@ html, body {{
     return true;
   }};
 
+  (function applyInitialThemeV2Cssom() {{
+    var host = document.getElementById('v8-customization-v2-host');
+    if (!host) return;
+    var raw = host.getAttribute('data-theme-v2-cssom');
+    if (!raw) return;
+    try {{
+      window.aiagentApplyThemeV2Cssom(JSON.parse(raw));
+    }} catch (_e) {{}}
+  }})();
+
   // Incremental DOM patch entrypoint: updates ONLY changed regions and shell attributes
   // without reloading the WebView or touching #v8-composer / #v8-input (preserving focus,
   // caret, text selection, Japanese IME composition, and timeline scroll position).
@@ -498,19 +508,14 @@ pub fn render_ios_shell_html_with_customization_v2(
     session: &IosSession,
     v2_state: &MobileCustomizationV2State,
 ) -> String {
-    let mut html = render_ios_shell_html(session);
-    let v2_theme_css = theme_v2_root_css_vars(&v2_state.theme, &v2_state.env);
+    let html = render_ios_shell_html(session);
+    let cssom_json = render_ios_theme_v2_cssom_json(v2_state);
+    let cssom_esc = escape_html(&cssom_json);
     let v2_html = render_ios_extensions_html(v2_state);
-    html = html.replace(
-        "<style id=\"rust-theme-tokens\">",
-        &format!(
-            "<style id=\"rust-theme-v2-tokens\">\n{v2_theme_css}</style>\n<style id=\"rust-theme-tokens\">"
-        ),
-    );
     html.replace(
         "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>",
         &format!(
-            "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\">{v2_html}</div>"
+            "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\" data-theme-v2-cssom=\"{cssom_esc}\">{v2_html}</div>"
         ),
     )
 }

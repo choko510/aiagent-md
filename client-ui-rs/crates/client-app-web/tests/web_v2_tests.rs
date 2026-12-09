@@ -17,9 +17,8 @@ use client_theme::{SemanticTokensV2, ThemeLayerPatchV2, resolve_theme_v2};
 use client_transport::{
     ActivateV2Request, CapabilityExecuteV2Request, ComposeV2Request, DeviceSyncV2Request,
     ExtensionInstallationDto, ExtensionStoragePutRequest, ImportExtensionV2Request,
-    MarketplacePackageV2Dto, PromoteLkgV2Request, ROUTE_UI_V2_ACTIVATE,
-    ROUTE_UI_V2_CAPABILITIES_EXECUTE, ROUTE_UI_V2_COMPOSE, ROUTE_UI_V2_IMPORT,
-    ROUTE_UI_V2_INSTALLATIONS, ROUTE_UI_V2_MARKETPLACE_PACKAGES, ROUTE_UI_V2_PROMOTE_LKG,
+    MarketplacePackageV2Dto, PromoteLkgV2Request, ROUTE_UI_V2_CAPABILITIES_EXECUTE, ROUTE_UI_V2_COMPOSE, ROUTE_UI_V2_IMPORT,
+    ROUTE_UI_V2_MARKETPLACE_PACKAGES, ROUTE_UI_V2_PROMOTE_LKG,
     ROUTE_UI_V2_ROLLBACK, ROUTE_UI_V2_STATE, ROUTE_UI_V2_STUDIO_GENERATE, ROUTE_UI_V2_STUDIO_PATCH,
     ReleaseApproveV2Request, ReleaseReasonV2Request, RollbackV2Request, StudioV2GenerateRequest,
     StudioV2PatchRequest, WorkspaceConfigHeadDto, route_ui_v2_extension_storage_key,
@@ -243,16 +242,110 @@ fn studio_v2_extension_manager_and_safe_mode_bisect_html_pass_strict_csp() {
 }
 
 #[test]
+fn studio_v2_preview_html_blocks_script_event_handler_and_inline_style() {
+    let policy = CuiT18Policy::default();
+    let payloads = [
+        "<script>alert(1)</script>",
+        r#"<button onclick="steal()">Click</button>"#,
+        r#"<div style="position:fixed;inset:0">Overlay</div>"#,
+    ];
+    for payload in payloads {
+        let state = StudioV2WebState {
+            prompt: "Malicious preview test".to_string(),
+            preview_html: payload.to_string(),
+            ..Default::default()
+        };
+        let html = render_studio_v2_html(&state);
+        assert!(
+            html.contains("v2-preview-blocked"),
+            "expected blocked preview notice for payload: {payload}"
+        );
+        assert!(
+            !html.contains(payload),
+            "raw unsafe payload leaked into Studio HTML: {payload}"
+        );
+        assert!(
+            policy.audit_strict_csp_html(&html).is_ok(),
+            "Studio HTML with blocked preview must remain strict-CSP clean"
+        );
+    }
+}
+
+#[test]
+fn live_web_app_controller_mounts_v2_slots_panel_and_dispatches_actions() {
+    let mut ctrl = WebAppController::new();
+    let policy = CuiT18Policy::default();
+    ctrl.customization_v2
+        .load_reference_extensions(&policy)
+        .expect("reference extensions pass CUI-T18");
+
+    let shell_html = ctrl.render_app_shell_html();
+    assert!(shell_html.contains(r#"id="v8-customization-v2-slots""#));
+    assert!(shell_html.contains("ext.context-meter"));
+
+    let studio_html = ctrl.render_studio_body_html();
+    assert!(studio_html.contains(r#"id="v8-customization-v2-panel""#));
+    assert!(studio_html.contains("Customization Studio 2.0"));
+
+    // Dispatch Studio generate -> CAS patch -> approve
+    let gen_res = ctrl
+        .handle_v2_studio_action("generate", Some("Add compact cost badge"), None)
+        .expect("generate succeeds");
+    assert!(gen_res.starts_with("generated:"));
+    let sha = ctrl
+        .customization_v2
+        .studio
+        .candidate_artifact_sha256
+        .clone()
+        .unwrap();
+    let approve_res = ctrl
+        .handle_v2_studio_action("approve", None, Some(&sha))
+        .expect("approve with matching digest succeeds");
+    assert!(approve_res.starts_with("approved:"));
+
+    // Manager disable/enable
+    assert!(
+        ctrl.handle_v2_manager_action("disable", Some("ext.cost-tracker"))
+            .is_ok()
+    );
+    assert!(
+        ctrl.handle_v2_manager_action("enable", Some("ext.cost-tracker"))
+            .is_ok()
+    );
+
+    // Safe Mode enter/exit and Bisect start/bad/reset
+    assert!(ctrl.handle_v2_safe_mode_action("enter").is_ok());
+    assert!(ctrl.customization_v2.safe_mode.safe_mode_active);
+    assert!(ctrl.handle_v2_safe_mode_action("exit").is_ok());
+    assert!(!ctrl.customization_v2.safe_mode.safe_mode_active);
+
+    assert!(ctrl.handle_v2_bisect_action("start").is_ok());
+    assert!(ctrl.customization_v2.safe_mode.bisect_active);
+    assert!(ctrl.handle_v2_bisect_action("bad").is_ok());
+    assert!(ctrl.handle_v2_bisect_action("reset").is_ok());
+    assert!(!ctrl.customization_v2.safe_mode.bisect_active);
+}
+
+#[test]
 fn transport_v2_routes_and_dtos_serialize_cleanly() {
+    use client_transport::customization_v2::{
+        ROUTE_UI_V2_COMPOSE_PREVIEW, ROUTE_UI_V2_DEVICES_SYNC, route_ui_v2_extension_disable,
+        route_ui_v2_extension_quarantine, route_ui_v2_release_activate,
+    };
+
     assert_eq!(ROUTE_UI_V2_STATE, "/v1/ui/v2/state");
-    assert_eq!(ROUTE_UI_V2_INSTALLATIONS, "/v1/ui/v2/installations");
-    assert_eq!(ROUTE_UI_V2_COMPOSE, "/v1/ui/v2/compose");
-    assert_eq!(ROUTE_UI_V2_ACTIVATE, "/v1/ui/v2/activate");
-    assert_eq!(ROUTE_UI_V2_PROMOTE_LKG, "/v1/ui/v2/promote-lkg");
+    assert_eq!(ROUTE_UI_V2_COMPOSE, "/v1/ui/v2/compose/preview");
+    assert_eq!(ROUTE_UI_V2_COMPOSE_PREVIEW, "/v1/ui/v2/compose/preview");
+    assert_eq!(
+        route_ui_v2_release_activate("r1"),
+        "/v1/ui/v2/releases/r1/activate"
+    );
+    assert_eq!(ROUTE_UI_V2_PROMOTE_LKG, "/v1/ui/v2/lkg/promote");
     assert_eq!(ROUTE_UI_V2_ROLLBACK, "/v1/ui/v2/rollback");
     assert_eq!(ROUTE_UI_V2_STUDIO_GENERATE, "/v1/ui/v2/studio/generate");
     assert_eq!(ROUTE_UI_V2_STUDIO_PATCH, "/v1/ui/v2/studio/patch");
-    assert_eq!(ROUTE_UI_V2_IMPORT, "/v1/ui/v2/import");
+    assert_eq!(ROUTE_UI_V2_IMPORT, "/v1/ui/v2/releases/import");
+    assert_eq!(ROUTE_UI_V2_DEVICES_SYNC, "/v1/ui/v2/devices/sync");
     assert_eq!(
         ROUTE_UI_V2_MARKETPLACE_PACKAGES,
         "/v1/ui/v2/marketplace/packages"
@@ -267,12 +360,20 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
         "/v1/ui/v2/releases/r1/approve"
     );
     assert_eq!(
-        route_ui_v2_release_disable("r1"),
-        "/v1/ui/v2/releases/r1/disable"
+        route_ui_v2_extension_disable("ext.cost-tracker"),
+        "/v1/ui/v2/extensions/ext.cost-tracker/disable"
     );
     assert_eq!(
-        route_ui_v2_release_quarantine("r1"),
-        "/v1/ui/v2/releases/r1/quarantine"
+        route_ui_v2_release_disable("ext.cost-tracker"),
+        "/v1/ui/v2/extensions/ext.cost-tracker/disable"
+    );
+    assert_eq!(
+        route_ui_v2_extension_quarantine("ext.cost-tracker"),
+        "/v1/ui/v2/extensions/ext.cost-tracker/quarantine"
+    );
+    assert_eq!(
+        route_ui_v2_release_quarantine("ext.cost-tracker"),
+        "/v1/ui/v2/extensions/ext.cost-tracker/quarantine"
     );
     assert_eq!(
         route_ui_v2_release_revoke("r1"),
@@ -282,48 +383,54 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
         route_ui_v2_release_export("r1"),
         "/v1/ui/v2/releases/r1/export"
     );
-    assert_eq!(route_ui_v2_sync_device("dev-1"), "/v1/ui/v2/sync/dev-1");
+    assert_eq!(route_ui_v2_sync_device("dev-1"), "/v1/ui/v2/devices/sync");
     assert_eq!(
         route_ui_v2_extension_storage_key("ext.quick-prompts", "prefs"),
-        "/v1/ui/v2/extensions/ext.quick-prompts/storage/prefs"
+        "/v1/ui/v2/kv/ext.quick-prompts/prefs"
     );
 
-    // Round-trip key request DTOs
+    // Round-trip key request DTOs aligned with backend ui_customization_v2_routes.py
     let compose_json = serde_json::to_string(&ComposeV2Request {
         platform: "web".to_string(),
         viewport_width_px: Some(1280),
-        candidate_release_ids: vec!["rel-1".to_string()],
-        exclusive_slot_owners: BTreeMap::new(),
+        release_ids: vec!["rel-1".to_string()],
+        exclusive_owners: BTreeMap::new(),
     })
     .unwrap();
-    assert!(compose_json.contains("candidateReleaseIds"));
+    assert!(compose_json.contains("releaseIds"));
+    assert!(compose_json.contains("exclusiveOwners"));
 
     let activate_json = serde_json::to_string(&ActivateV2Request {
-        expected_config_revision: 1,
-        expected_snapshot_sha256: "a".repeat(64),
-        release_ids: vec!["rel-1".to_string()],
-        exclusive_slot_owners: BTreeMap::new(),
+        expected_artifact_sha256: "a".repeat(64),
+        expected_config_revision: Some(1),
+        exclusive_owners: BTreeMap::new(),
+        platform: Some("web".to_string()),
     })
     .unwrap();
+    assert!(activate_json.contains("expectedArtifactSha256"));
     assert!(activate_json.contains("expectedConfigRevision"));
 
     let _ = serde_json::to_string(&PromoteLkgV2Request {
-        expected_config_revision: 2,
-        snapshot_id: "snap-2".to_string(),
+        expected_config_revision: Some(2),
     })
     .unwrap();
-    let _ = serde_json::to_string(&RollbackV2Request {
-        expected_config_revision: 2,
-        target_snapshot_id: Some("snap-1".to_string()),
+    let rollback_json = serde_json::to_string(&RollbackV2Request {
         confirm_reauth: true,
+        target_revision: Some(1),
+        expected_config_revision: Some(2),
     })
     .unwrap();
+    assert!(rollback_json.contains("targetRevision"));
+    assert!(rollback_json.contains("confirmReauth"));
+
     let _ = serde_json::to_string(&StudioV2GenerateRequest {
         package_kind: "client-ui".to_string(),
         prompt: "Build cost tracker".to_string(),
         extension_id: Some("ext.cost-tracker".to_string()),
         version: Some("1.0.0".to_string()),
-        generation_mode: Some("llm".to_string()),
+        title: Some("Cost Tracker".to_string()),
+        target_slot: Some("chat.header.widgets".to_string()),
+        requested_capabilities: Some(vec!["usage.summary.read".to_string()]),
     })
     .unwrap();
     let _ = serde_json::to_string(&StudioV2PatchRequest {
@@ -331,6 +438,8 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
         expected_base_artifact_sha256: "b".repeat(64),
         prompt: "Add compact toggle".to_string(),
         version: Some("1.1.0".to_string()),
+        title: None,
+        add_capabilities: None,
     })
     .unwrap();
     let _ = serde_json::to_string(&ReleaseApproveV2Request {
@@ -339,7 +448,7 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
     })
     .unwrap();
     let _ = serde_json::to_string(&ReleaseReasonV2Request {
-        expected_config_revision: 2,
+        expected_config_revision: Some(2),
         reason: "quarantine".to_string(),
     })
     .unwrap();
@@ -349,7 +458,8 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
         expected_artifact_sha256: None,
     })
     .unwrap();
-    let _ = serde_json::to_string(&DeviceSyncV2Request {
+    let sync_json = serde_json::to_string(&DeviceSyncV2Request {
+        device_id: "dev-1".to_string(),
         platform: "web".to_string(),
         applied_config_revision: 2,
         applied_revocation_epoch: 1,
@@ -358,6 +468,8 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
         device_overrides: BTreeMap::new(),
     })
     .unwrap();
+    assert!(sync_json.contains("deviceId"));
+
     let _ = serde_json::to_string(&ExtensionStoragePutRequest {
         value: json!({"compact": true}),
         expected_revision: Some(0),
@@ -369,9 +481,11 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
         capability_id: "context.usage.read".to_string(),
         revocation_epoch: 1,
         payload: json!({}),
+        user_confirmed: true,
         idempotency_key: Some("idem-1".to_string()),
         approval_binding_sha256: None,
     })
     .unwrap();
     assert!(cap_json.contains("capabilityId"));
+    assert!(cap_json.contains("userConfirmed"));
 }

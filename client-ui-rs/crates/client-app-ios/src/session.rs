@@ -4,7 +4,9 @@
 
 use crate::dom_patch::{MobileDomPatch, MobileDomPatchTracker, build_ios_dom_snapshot};
 use crate::routes::{SessionInstanceId, TransportIdentityEnvelope};
-use crate::shell_html::render_ios_shell_html;
+use crate::shell_html::render_ios_shell_html_with_customization_v2;
+use client_mobile_shell::MobilePlatform;
+use client_mobile_shell::customization_v2::MobileCustomizationV2State;
 use crate::transport_policy::{
     IOS_APP_SCHEME, IosKeychainContract, is_allowed_webview_navigation, validate_session_origin,
 };
@@ -569,6 +571,7 @@ pub struct IosSession {
     pub notices: Vec<String>,
     pub task_controls: BTreeMap<String, IosTaskControlRecord>,
     pub parity: crate::parity::IosParityController,
+    pub customization_v2: MobileCustomizationV2State,
     draft_identity: String,
     dom_patch_tracker: MobileDomPatchTracker,
     logged_out: bool,
@@ -641,6 +644,7 @@ impl IosSession {
             notices: Vec::new(),
             task_controls: BTreeMap::new(),
             parity: parity_ctrl,
+            customization_v2: MobileCustomizationV2State::default_for_platform(MobilePlatform::Ios),
             draft_identity: next_draft_identity(),
             dom_patch_tracker: MobileDomPatchTracker::default(),
             logged_out: false,
@@ -891,7 +895,7 @@ impl IosSession {
     /// Renders the zero-React Rust-authored HTML shell for `aiagent-app://`.
     #[must_use]
     pub fn render_shell_html(&self) -> String {
-        render_ios_shell_html(self)
+        render_ios_shell_html_with_customization_v2(self, &self.customization_v2)
     }
 
     /// Polls queued HTTP/SSE requests for execution by Swift `URLSession`.
@@ -1597,6 +1601,8 @@ impl IosSession {
             }
             IosAction::LogoutAndPurge { reason } => {
                 self.logged_out = true;
+                self.customization_v2 =
+                    MobileCustomizationV2State::default_for_platform(MobilePlatform::Ios);
                 self.cancel_all_transport();
                 effects = reduce(&mut self.app, Action::LogoutAndPurge { reason });
                 let next_epoch = self.app.session.scope.session_epoch;

@@ -32,8 +32,8 @@ impl StudioPackageKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ClientTheme => "Client Theme (Tier 1)",
-            Self::UiWidget => "UI Widget (Tier 2)",
+            Self::ClientTheme => "Client Theme (Tier 0)",
+            Self::UiWidget => "UI Widget (Tier 1)",
         }
     }
 }
@@ -1057,6 +1057,8 @@ pub struct DesktopStudioV2Controller {
     pub surface_preview_state: SurfaceV2RenderState,
     pub status_message: Option<String>,
     pub config_revision: u64,
+    pub prompt_input: String,
+    pub expected_base_artifact_sha256: String,
 }
 
 impl Default for DesktopStudioV2Controller {
@@ -1094,6 +1096,8 @@ impl DesktopStudioV2Controller {
             surface_preview_state: SurfaceV2RenderState::default(),
             status_message: None,
             config_revision: 1,
+            prompt_input: String::new(),
+            expected_base_artifact_sha256: String::new(),
         };
         ctrl.recompose();
         ctrl.record_healthy_lkg();
@@ -1181,6 +1185,38 @@ impl DesktopStudioV2Controller {
             self.status_message = Some("Studio 2.0 draft patched and validated".to_string());
         }
         ok
+    }
+
+    /// Studio 2.0 CAS Patch: verifies `expected_base_artifact_sha256` matches the active draft
+    /// before applying the patched manifest JSON (fail-closed on stale base digest).
+    pub fn patch_draft_cas(
+        &mut self,
+        expected_base_artifact_sha256: &str,
+        patched_manifest_json: impl Into<String>,
+    ) -> Result<(), String> {
+        let Some(existing) = &self.draft else {
+            return Err("no active draft to patch".to_string());
+        };
+        if existing.artifact_sha256 != expected_base_artifact_sha256 {
+            return Err(format!(
+                "CAS base digest mismatch: expected {}, actual {}",
+                expected_base_artifact_sha256, existing.artifact_sha256
+            ));
+        }
+        if self.patch_draft(patched_manifest_json) {
+            Ok(())
+        } else {
+            Err("patched manifest failed validation".to_string())
+        }
+    }
+
+    /// Enters Safe Mode and resets `theme_v2` to built-in defaults.
+    pub fn enter_safe_mode(&mut self, reason: impl Into<String>) {
+        self.safe_start.in_safe_mode = true;
+        self.safe_mode_reason = Some(reason.into());
+        let (builtin, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        self.theme_v2 = builtin;
     }
 
     /// Studio 2.0 Step 3: Enter read-only preview mode and run full-config compatibility diagnostics.
@@ -1351,6 +1387,10 @@ impl DesktopStudioV2Controller {
             self.safe_mode_reason = None;
             telemetry.safe_mode_active = false;
         }
+        if protected_events.run_bisect_clicked {
+            let outcome = self.run_bisect(|_| ProbeResult::Pass);
+            telemetry.last_bisect_summary = Some(format!("{outcome:?}"));
+        }
 
         ui.heading("Studio 2.0 & Extension Manager");
         if let Some(msg) = &self.status_message {
@@ -1374,9 +1414,65 @@ impl DesktopStudioV2Controller {
             for (ext_id, enabled) in toggles {
                 self.set_extension_enabled(&ext_id, enabled);
             }
-            if ui.button("Rollback to LKG").clicked() {
-                telemetry.rollback_performed = self.rollback_to_lkg();
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Rollback to LKG").clicked() {
+                    telemetry.rollback_performed = self.rollback_to_lkg();
+                }
+                if ui.button("Run Extension Bisect").clicked() {
+                    let outcome = self.run_bisect(|_| ProbeResult::Pass);
+                    telemetry.last_bisect_summary = Some(format!("{outcome:?}"));
+                }
+            });
+        });
+
+        // Studio 2.0 Authoring Controls (Prompt Input, Generate, CAS Patch, Approve)
+        ui.group(|ui| {
+            ui.label(RichText::new("Studio 2.0 Authoring (Tier 0 / Tier 1 Declarative)").strong());
+            ui.horizontal(|ui| {
+                ui.label("Prompt:");
+                ui.text_edit_singleline(&mut self.prompt_input);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Base SHA-256 (CAS):");
+                ui.text_edit_singleline(&mut self.expected_base_artifact_sha256);
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Generate Draft").clicked() {
+                    let prompt = if self.prompt_input.trim().is_empty() {
+                        "Generate context meter widget".to_string()
+                    } else {
+                        self.prompt_input.clone()
+                    };
+                    let _ = self.generate_draft(prompt, client_core::EXT_CONTEXT_METER_JSON);
+                    if let Some(d) = &self.draft {
+                        self.expected_base_artifact_sha256 = d.artifact_sha256.clone();
+                    }
+                }
+                if ui.button("CAS Patch Draft").clicked() {
+                    let expected = self.expected_base_artifact_sha256.clone();
+                    match self.patch_draft_cas(&expected, client_core::EXT_COST_TRACKER_JSON) {
+                        Ok(()) => {
+                            if let Some(d) = &self.draft {
+                                self.expected_base_artifact_sha256 = d.artifact_sha256.clone();
+                            }
+                        }
+                        Err(err) => {
+                            self.status_message = Some(format!("CAS Patch rejected: {err}"));
+                        }
+                    }
+                }
+                let approve_digest = self.draft.as_ref().map(|d| d.artifact_sha256.clone());
+                if let Some(digest) = approve_digest
+                    && ui.button("Approve Draft").clicked()
+                {
+                    match self.approve_draft(&digest) {
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.status_message = Some(format!("Approve blocked: {err}"));
+                        }
+                    }
+                }
+            });
         });
 
         // Studio 2.0 Draft Preview section

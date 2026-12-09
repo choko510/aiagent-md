@@ -166,6 +166,37 @@ char *aiagent_ios_on_resume(AiAgentIosSession *session);
  * sensitive in-memory state. Safe to call with NULL or repeatedly (idempotent).
  * Destroyed handles are never reused.
  */
+/**
+ * Applies a Customization Platform 2.0 JSON payload (Theme v2 patch, active Tier 1 extensions,
+ * Studio 2.0 sheet state, or Safe Mode flags) to the live iOS session.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param payload_json NUL-terminated UTF-8 JSON payload.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_apply_customization_v2_json(
+    AiAgentIosSession *session,
+    const char *payload_json
+);
+
+/**
+ * Renders the current iOS Customization Platform 2.0 adaptive HTML fragment (16 slots,
+ * active Tier 1 extensions, Studio 2.0 sheet, Extension Manager, and Safe Mode bar).
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @return Heap-allocated NUL-terminated UTF-8 HTML string. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_render_extensions_html(AiAgentIosSession *session);
+
+/**
+ * Immediately activates Safe Mode on the live iOS session, independent of the Extension Host.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param reason Optional NUL-terminated UTF-8 reason string (or NULL).
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_enter_safe_mode(AiAgentIosSession *session, const char *reason);
+
 void aiagent_ios_destroy_session(AiAgentIosSession *session);
 
 /**

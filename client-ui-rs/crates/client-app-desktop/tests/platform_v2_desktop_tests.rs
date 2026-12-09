@@ -164,3 +164,63 @@ fn studio_v2_bisect_isolates_faulty_extension() {
         other => panic!("expected Isolated culprit, got {other:?}"),
     }
 }
+
+#[test]
+fn desktop_safe_mode_resets_theme_v2_to_builtin_defaults_and_tier_labels_are_0_and_1() {
+    use client_app_desktop::shell::DesktopPlatformV2ShellState;
+    use client_app_desktop::studio_panel::StudioPackageKind;
+    use client_theme::{EffectiveColorScheme, SemanticTokensV2, ThemeLayerPatchV2};
+
+    assert_eq!(StudioPackageKind::ClientTheme.label(), "Client Theme (Tier 0)");
+    assert_eq!(StudioPackageKind::UiWidget.label(), "UI Widget (Tier 1)");
+
+    let mut shell = DesktopPlatformV2ShellState::with_reference_extensions(EffectiveColorScheme::Dark);
+    let patch = ThemeLayerPatchV2 {
+        accent: Some("#7C3AED".to_string()),
+        ..Default::default()
+    };
+    shell.apply_theme_patch(Some(&patch), None, EffectiveColorScheme::Dark);
+    assert_eq!(shell.theme_v2.tokens.accent, "#7C3AED");
+
+    shell.enter_safe_mode("crash watchdog");
+    assert!(shell.safe_start.in_safe_mode);
+    assert_eq!(
+        shell.theme_v2.tokens.accent,
+        SemanticTokensV2::builtin_dark().accent
+    );
+}
+
+#[test]
+fn desktop_studio_v2_cas_patch_enforces_base_digest_and_live_app_state_wires_v2() {
+    use client_app_desktop::cli::CliConfig;
+    use client_app_desktop::fonts::LoadedFontInfo;
+    use client_app_desktop::state::{CenterView, DesktopAppState};
+    use client_app_desktop::studio_panel::DesktopStudioV2Controller;
+
+    let mut ctrl = DesktopStudioV2Controller::new_with_reference_extensions();
+    assert!(ctrl.generate_draft("Create meter", client_core::EXT_CONTEXT_METER_JSON));
+    let base_sha = ctrl.draft.as_ref().unwrap().artifact_sha256.clone();
+
+    // Stale CAS digest must fail closed
+    assert!(
+        ctrl.patch_draft_cas("0".repeat(64).as_str(), client_core::EXT_COST_TRACKER_JSON)
+            .is_err()
+    );
+    // Matching CAS digest succeeds
+    assert!(
+        ctrl.patch_draft_cas(&base_sha, client_core::EXT_COST_TRACKER_JSON)
+            .is_ok()
+    );
+
+    // Live DesktopAppState owns and renders platform_v2_shell and studio_v2 in CenterView::Studio
+    let ctx = egui::Context::default();
+    let cli = CliConfig::default();
+    let mut app = DesktopAppState::new(&cli, &ctx, LoadedFontInfo::default());
+    app.center_view = CenterView::Studio;
+    assert_eq!(app.platform_v2_shell.candidates.len(), 6);
+    assert_eq!(app.studio_v2.candidates.len(), 6);
+    let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_ui(ui);
+    });
+    full_out.textures_delta.clear();
+}

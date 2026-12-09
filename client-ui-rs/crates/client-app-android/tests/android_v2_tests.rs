@@ -59,7 +59,8 @@ fn android_renders_all_6_reference_extensions_theme_v2_and_safe_mode() {
     assert_eq!(cssom["properties"]["--aiagent-protected-fg"], "#FFFFFF");
 
     let full_html = render_skeleton_with_customization_v2(&session, &v2_state);
-    assert!(full_html.contains("id=\"rust-theme-v2-tokens\""));
+    assert!(!full_html.contains("id=\"rust-theme-v2-tokens\""), "inline <style id=rust-theme-v2-tokens> is forbidden (P1-3)");
+    assert!(full_html.contains("data-theme-v2-cssom="), "Theme v2 tokens must be delivered via CSSOM JSON attribute");
     assert!(full_html.contains("id=\"v8-customization-v2-host\""));
     assert!(full_html.contains("data-platform=\"android\""));
     assert!(full_html.contains("id=\"v8-safe-mode-bar\""));
@@ -123,4 +124,51 @@ fn android_bridge_contract_registers_v2_actions_as_native_only_and_validates_pay
     let spoof = r#"{"contributions":[{"extensionId":"ext.bad","displayName":"Bad","contributionId":"c1","slot":"trusted_shell.auth","title":"Auth","summary":"Spoof","requiresConfirmation":false,"priority":1,"enabled":true}]}"#;
     let err = validate_customization_v2_bridge_json(spoof).unwrap_err();
     assert!(err.contains("protected_slot_rejected"));
+}
+
+#[test]
+fn android_live_session_wires_customization_v2_actions_and_skeleton_render() {
+    use client_app_android::{
+        create_session, destroy_session, dispatch_json, render_extensions_v2_html,
+        render_skeleton_html,
+    };
+
+    let handle = create_session();
+    // Apply reference extensions via native dispatch_json
+    let apply_cmd = serde_json::json!({
+        "type": "apply_customization_v2",
+        "payload_json": serde_json::json!({
+            "loadReferenceExtensions": true,
+            "configRevision": 4
+        }).to_string()
+    })
+    .to_string();
+    let apply_resp: serde_json::Value =
+        serde_json::from_str(&dispatch_json(handle, &apply_cmd)).expect("valid json");
+    assert_eq!(apply_resp["ok"], true);
+
+    // Live render_skeleton_html must mount customization_v2 with zero inline <style id="rust-theme-v2-tokens">
+    let skel = render_skeleton_html(handle);
+    assert!(skel.contains("data-theme-v2-cssom="));
+    assert!(!skel.contains(r#"id="rust-theme-v2-tokens""#));
+    assert!(skel.contains("ext.context-meter"));
+    assert!(skel.contains("cui-surface cui-v2"));
+
+    // Dispatch remaining 6 v2 commands
+    for cmd in [
+        r#"{"type":"render_extensions_v2"}"#,
+        r#"{"type":"studio_v2_generate","prompt":"Add cost badge"}"#,
+        r#"{"type":"studio_v2_patch","base_release_id":"rel-1","prompt":"Make compact"}"#,
+        r#"{"type":"enter_safe_mode_v2","reason":"watchdog"}"#,
+        r#"{"type":"exit_safe_mode_v2"}"#,
+        r#"{"type":"studio_v2_rollback"}"#,
+    ] {
+        let resp: serde_json::Value =
+            serde_json::from_str(&dispatch_json(handle, cmd)).expect("valid json");
+        assert_eq!(resp["ok"], true, "command failed: {cmd} -> {resp}");
+    }
+
+    let ext_html = render_extensions_v2_html(handle);
+    assert!(ext_html.contains("ext.cost-tracker"));
+    destroy_session(handle);
 }

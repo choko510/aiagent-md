@@ -21,8 +21,8 @@ use crate::product_bridge::{
     load_persisted_ui_state, make_login_action, save_persisted_ui_state,
 };
 use crate::sample_data::{build_offline_dataset, sample_preview_surface};
-use crate::shell::{DesktopShellRenderTelemetry, render_trusted_desktop_shell_bar};
-use crate::studio_panel::StudioPanelState;
+use crate::shell::{DesktopPlatformV2ShellState, DesktopShellRenderTelemetry, render_desktop_platform_v2_shell, render_trusted_desktop_shell_bar};
+use crate::studio_panel::{DesktopStudioV2Controller, StudioPanelState};
 use crate::virtualizer::MessageVirtualizer;
 use crate::workspace_links::{
     WorkspaceLinksAction, WorkspaceLinksState, render_workspace_links_panel,
@@ -109,6 +109,8 @@ pub struct DesktopAppState {
     pub artifact_panel: ArtifactPanelState,
     pub workspace_links: WorkspaceLinksState,
     pub studio_panel: StudioPanelState,
+    pub platform_v2_shell: DesktopPlatformV2ShellState,
+    pub studio_v2: DesktopStudioV2Controller,
     bridge: ProductBridge,
     live_sync_pending: bool,
     state_dir: PathBuf,
@@ -310,6 +312,8 @@ impl DesktopAppState {
                 wl
             },
             studio_panel: StudioPanelState::default(),
+            platform_v2_shell: DesktopPlatformV2ShellState::default(),
+            studio_v2: DesktopStudioV2Controller::default(),
             bridge,
             live_sync_pending,
             state_dir: theme_dir,
@@ -1390,6 +1394,14 @@ impl DesktopAppState {
                         let _art_tel = render_artifact_panel(ui, &self.artifact_panel, &self.invariants);
                     }
                     CenterView::Studio => {
+                        let _v2_shell_tel = render_desktop_platform_v2_shell(
+                            &ctx,
+                            ui,
+                            &mut self.platform_v2_shell,
+                        );
+                        ui.separator();
+                        let _v2_studio_tel = self.studio_v2.render(ui);
+                        ui.separator();
                         let studio_tel = self.studio_panel.render(ui, &self.theme, &self.invariants);
                         for cmd in studio_tel.emitted_commands {
                             if self.is_live_mode {
