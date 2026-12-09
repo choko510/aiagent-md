@@ -41,7 +41,7 @@ services:
       AIAGENT_DB_POOL_MAX: "4"
     deploy:
       resources:
-        limits: {cpus: "0.5", memory: 192m, pids: 128}
+        limits: {cpus: "0.5", memory: 224m, pids: 128}
 
   edge:
     deploy:
@@ -64,7 +64,7 @@ services:
     deploy:
       replicas: 1
       resources:
-        limits: {cpus: "0.75", memory: 320m, pids: 128}
+        limits: {cpus: "0.75", memory: 224m, pids: 128}
 
   model-gateway:
     environment:
@@ -81,7 +81,7 @@ services:
       AIAGENT_BROWSER_IDLE_TIMEOUT_S: "90"
     deploy:
       resources:
-        limits: {cpus: "0.5", memory: 160m, pids: 128}
+        limits: {cpus: "0.5", memory: 224m, pids: 128}
 
   sentinel:
     environment:
