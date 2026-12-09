@@ -1,22 +1,16 @@
-# D8 + R1 + R2 Mandatory Acceptance Gates Matrix (100 Gates: 50 D8/R1 + 50 R2)
+# Docker-first Self-hosting Acceptance Matrix (R3 — 150 Gates)
 
-- **Campaign ID**: `docker-first-selfhosting-20261209` (D0–D8 + R1 + R2 Final Deployment Correctness, Security Hardening & Operational Acceptance)
-- **Base `main` SHA**: `9bf0036d8b773752c3c511004e8341acfdc53393`
-- **Branch**: `integration/docker-first-selfhosting` (Draft PR `#169`)
-- **Verified `CODE_HEAD` / `EVIDENCE_HEAD`**: `3e66f841c0143cbff5320dafedf7e0849100f492`
-- **Verified CI Runs (`3e66f84`, 4/4 Workflows 100% PASS)**:
-  - Docker-first Self-hosting CI: `https://github.com/choko510/aiagent-md/actions/runs/48248765580` (4/4 jobs PASS: Lint/Unit/PG16, Compose/Seccomp/Installer Validation, ARM64 no-push cross-build, R1-04 20/20 Production Compose E2E, R2-05 7/7 Non-Root Installer E2E, R2-06 3-Profile Mixed-Workload Benchmark)
-  - Backend CI: `https://github.com/choko510/aiagent-md/actions/runs/48248765669` (8/8 jobs PASS: Static checks, `compose-isolation`, `cell-and-compose`, `runtime-faults`, `integration` py3.12/3.13 core+e2e)
-  - Offline CI: `https://github.com/choko510/aiagent-md/actions/runs/48248765572` (PASS)
-  - Static Contracts CI: `https://github.com/choko510/aiagent-md/actions/runs/48248765598` (PASS)
-- **Schema Version**: `62` (0 new migrations)
-- **Total Gate Count**: **100** (**50** D8+R1 [`DOCK`: 5, `SEC`: 10, `PERF`: 8, `PLAT`: 5, `OPS`: 9, `REL`: 5, `INT`: 4, `QA`: 4] + **50** R2 [`R2-SEC`: 12, `R2-OPS`: 15, `R2-PERF`: 10, `R2-INT`: 5, `R2-QA`: 8])
-- **Mechanical Summary**:
-  - **Overall (100)**: `PASS` = **93**, `BLOCKED_EXTERNAL` = **5**, `PARKED_INTEGRATION` = **2** | Evidence: `PRODUCTION_E2E_VERIFIED` = **58**, `INTEGRATION_VERIFIED` = **18**, `UNIT_VERIFIED` = **18**, `IMPLEMENTED` = **5**, `NOT_VERIFIED` = **1**, `PHYSICAL_DEVICE_VERIFIED` = **0**
-  - **D8+R1 (50)**: `PASS` = **45**, `BLOCKED_EXTERNAL` = **4**, `PARKED_INTEGRATION` = **1**
-  - **R2 (50)**: `PASS` = **48**, `BLOCKED_EXTERNAL` = **1**, `PARKED_INTEGRATION` = **1**
-- **Strict Honesty Policy (Section 14.2)**:
-  - CI pass is never equated with full physical-device readiness; custom harness is never equated with user installer (`R2-05` ran actual `deploy/scripts/install.sh` as UID 1001); kernel version is never equated with Landlock enforcement; directory names are never equated with Cross-task isolation; secret mount is never equated with live RPC auth; HTTP health check is never equated with Agent workload; Idle RAM is never equated with Active Peak RAM; short CI soak is never equated with 60m/8h/24h endurance; 3-file PR `#168` overlap is never claimed as 0 conflicts.
+- **CODE_HEAD / EVIDENCE_HEAD**: `71171b7c1bbd231a99a5ad2b747f66eefbc02731`
+- **Base `main` SHA**: `9bf0036d8b773752c3c511004e8341acfdc53393` (Schema Version `62`)
+- **CI Verification**: All 5/5 workflows PASS (`48276602743`, `48276602874`, `48276602789`, `48276602816`, `48276602687`)
+- **Mechanically Verified Gate Totals**: **150 Total** (`142 PASS`, `0 PARTIAL`, `5 BLOCKED_EXTERNAL`, `3 PARKED_INTEGRATION`)
+
+| Scope | Total | PASS | PARTIAL | BLOCKED_EXTERNAL | PARKED_INTEGRATION |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Part A: D8 + R1 Gates | 50 | 45 | 0 | 4 | 1 |
+| Part B: R2 Gates | 50 | 48 | 0 | 1 | 1 |
+| Part C: R3 Gates | 50 | 49 | 0 | 0 | 1 |
+| **Overall (Mechanically Verified)** | **150** | **142** | **0** | **5** | **3** |
 
 ## Part A: D8 + R1 Mandatory Acceptance Gates (50 Gates)
 
@@ -127,3 +121,58 @@
 | `R2-QA-06` | All 4 GitHub Actions workflows 100% green on final CODE_HEAD | `PASS` | `PRODUCTION_E2E_VERIFIED` | Runs 48248765580, 48248765669, 48248765572, 48248765598 all completed success on 3e66f84 |
 | `R2-QA-07` | Draft PR #169 updated in place (no new PR, no force-push, no auto-merge) | `PASS` | `INTEGRATION_VERIFIED` | Existing Draft PR #169 updated via normal git push and GitHub API body update |
 | `R2-QA-08` | CODE_HEAD / EVIDENCE_HEAD / FINAL_PR_HEAD explicitly distinguished | `PASS` | `UNIT_VERIFIED` | Documented in campaign.json, final-report.md, PR #169 body, and Section 21 Final Report |
+
+## Part C: R3 Mandatory Acceptance Gates (50 Gates)
+
+| Gate ID | Requirement | Status | Evidence Level | Evidence / Rationale |
+| --- | --- | --- | --- | --- |
+| `R3-SEC-01` | Production API task create/resume/message/approve/browser admission enforcement | `PASS` | `PRODUCTION_E2E_VERIFIED` | commands.py & app.py enforce config.require_untrusted_admission(); R1-04 Step 20 proves live HTTP 503 ATTESTATION_REQUIRED on revocation and HTTP 201 after recovery |
+| `R3-SEC-02` | Control plane fence, relay & scheduler dispatch admission enforcement | `PASS` | `UNIT_VERIFIED` | control_fence.py, relay.py, and scheduler.py call config.require_untrusted_admission() before lease/dispatch (test_docker_first_security.py) |
+| `R3-SEC-03` | Runtime worker claim/segment admission & live heartbeat cancellation on revocation | `PASS` | `UNIT_VERIFIED` | worker.py checks require_untrusted_admission() on claim/segment start and cancels active untrusted runs on heartbeat revocation (test_docker_first_security.py) |
+| `R3-SEC-04` | Model Gateway & Tool Gateway live admission enforcement | `PASS` | `PRODUCTION_E2E_VERIFIED` | model_gateway.py & tool_gateway.py reject untrusted calls with RpcError('ATTESTATION_REQUIRED') on revocation; verified in R1-04 Step 20 & unit tests |
+| `R3-SEC-05` | Sandbox Grant issuance & Browser authority/session close on revocation | `PASS` | `UNIT_VERIFIED` | executors.py & browser_executor.py check require_untrusted_admission() before Grant signing / browser ops and close active sessions on revocation |
+| `R3-SEC-06` | Sentinel authority & egress proxy admission enforcement | `PASS` | `UNIT_VERIFIED` | sentinel/authority.py & sentinel/egress.py enforce require_untrusted_admission() before external side-effect permits and proxied egress |
+| `R3-SEC-07` | Admin/health/status/cancel/pause/revoke endpoints remain available during revocation | `PASS` | `PRODUCTION_E2E_VERIFIED` | R1-04 Step 20 proves /healthz (200), /readyz (200), and /v1/system/status (200) stay reachable while POST /v1/tasks fails closed (503) |
+| `R3-SEC-08` | Stat-keyed short-TTL attestation cache with immediate revocation visibility | `PASS` | `PRODUCTION_E2E_VERIFIED` | config.py keys cache by (dev, ino, mtime_ns, size) + 1.0s TTL and atomic directory mount /run/aiagent/attestation/isolation.json; verified live in R1-04 Step 20 |
+| `R3-SEC-09` | Mandatory non-optional runtime bindings in production Docker mode | `PASS` | `PRODUCTION_E2E_VERIFIED` | validate_docker_attestation(require_bindings=True) mandates deploymentIdentity, composeProject, engineIdentity, effectiveComposeSha256, containerIds, imageDigests |
+| `R3-SEC-10` | Removal of missing-phase bypass (FULL_RUNTIME_VERIFIED mandatory for untrusted) | `PASS` | `PRODUCTION_E2E_VERIFIED` | config.py rejects missing/bootstrap-probe/revoked/expired phases for untrusted admission; R1-04 Step 5 & 8 + R2-05 verify strict two-phase promotion |
+| `R3-SEC-11` | Monotonic attestationGeneration & deploymentGeneration anti-replay protection | `PASS` | `UNIT_VERIFIED` | config.py tracks high-water mark _MAX_SEEN_GENERATION and rejects generation rollback (even after signed revocation) in test_docker_first_security.py |
+| `R3-SEC-12` | Asymmetric Ed25519 signing/verify key separation (operator-only private key) | `PASS` | `PRODUCTION_E2E_VERIFIED` | gen-secrets.sh generates Ed25519 keypair; R1-04 Step 20 confirms signingKeyAbsentInApi=true, signingKeyAbsentInCell=true, verifyKeyPresentInApi=true, usedEd25519=true |
+| `R3-SEC-13` | Canonical Compose SHA-256 excludes self-referential env vars (including x-* blocks) | `PASS` | `PRODUCTION_E2E_VERIFIED` | docker_attestation.py strips COMPOSE_DIGEST_EXCLUDED_ENV_KEYS from services & top-level x-* blocks; verified in R2-05 (7/7 PASS) & unit tests |
+| `R3-SEC-14` | No new DB migrations or security weakening in production compose | `PASS` | `PRODUCTION_E2E_VERIFIED` | Schema version preserved at 62; all production invariants (internal networks, seccomp, Landlock ABI 8, cgroup v2, non-root, no docker.sock) verified in R1-04 |
+| `R3-SEC-15` | ATTESTATION_REQUIRED HTTP 503 exposes non-secret diagnostic detail only | `PASS` | `PRODUCTION_E2E_VERIFIED` | app.py returns non-secret detail/audit record on 503 with zero key/token leakage; assert_secret_free_payload enforced |
+| `R3-SEC-16` | Live revocation -> fail-closed -> re-attestation -> recovery cycle in real Docker | `PASS` | `PRODUCTION_E2E_VERIFIED` | R1-04 Step 20 (Run 48276602743) verified revokedPostTasksStatus=503 -> recoveredPostTasksStatus=201 in real production Compose stack |
+| `R3-OPS-01` | Stage A always-on drift detection (check_docker_attestation_drift) | `PASS` | `UNIT_VERIFIED` | ops.py Stage A detects engine/compose/container/image/posture drift on every renew run and revokes fail-closed on drift (test_docker_first_platform_ops.py) |
+| `R3-OPS-02` | Stage B conditional renewal window (no unnecessary churn outside renew window) | `PASS` | `UNIT_VERIFIED` | ops.py skips unnecessary re-signing when attestation is healthy and outside renewal threshold unless --force is passed |
+| `R3-OPS-03` | aiagent-ops renew-schedule (--install / --uninstall / --status / --print) | `PASS` | `PRODUCTION_E2E_VERIFIED` | Supports systemd --user timer or idempotent user crontab; R2-05 Steps 6 & 7 verified opsRenewScheduleStatusRc=0 and opsRenewScheduleUninstallRc=0 |
+| `R3-OPS-04` | install.sh automatic renewal setup with --no-auto-renew opt-out | `PASS` | `PRODUCTION_E2E_VERIFIED` | deploy/scripts/install.sh wires auto-renew by default with --no-auto-renew opt-out; verified in R2-05 (7/7 PASS) & shell validation CI |
+| `R3-OPS-05` | install.ps1 Windows Task Scheduler automatic renewal wiring | `PASS` | `IMPLEMENTED` | deploy/scripts/install.ps1 registers/manages scheduled renewal task; physical Windows 11 execution remains tracked as External Gate |
+| `R3-OPS-06` | deploymentGeneration bump & CONTAINER_RECREATED revocation on restart/update | `PASS` | `PRODUCTION_E2E_VERIFIED` | ops.py run_restart()/run_update() bump deploymentGeneration, revoke with CONTAINER_RECREATED, re-probe bootstrap-probe, start, and upgrade to full-runtime (verified in R2-05 Step 6) |
+| `R3-OPS-07` | Real non-root Linux install.sh E2E (7/7 steps, 40/40 secrets preserved) | `PASS` | `PRODUCTION_E2E_VERIFIED` | R2-05/R3 (Run 48276602743, UID 1001): 7/7 PASS in 289.02s, PG 16.16, Schema 62, 40/40 secrets preserved on idempotent re-run |
+| `R3-OPS-08` | Real Production Compose E2E (21/21 steps including Step 20 revocation/recovery) | `PASS` | `PRODUCTION_E2E_VERIFIED` | R1-04/R3 (Run 48276602743): 21/21 PASS in 212.08s with AIAGENT_PROFILE=production across all services |
+| `R3-OPS-09` | core-2g memory limit rebalance within 2000 MiB total cap (prevents idle DRAINING) | `PASS` | `PRODUCTION_E2E_VERIFIED` | compose.core-2g.yaml rebalanced (api 224m, tool-gateway 224m, runtime 224m; net 0 MiB change, 2000 MiB total); resolved core-2g tool-gateway idle DRAINING |
+| `R3-OPS-10` | Zero unnecessary background containers, microservices, or heavy orchestrators | `PASS` | `PRODUCTION_E2E_VERIFIED` | No KVM/QEMU requirement, no gVisor/Firecracker/Kata/Kubernetes/monitoring stack; renewal uses lightweight host systemd/cron/Task Scheduler |
+| `R3-PERF-01` | Deterministic mock_llm_provider.py [BENCH_TOOL:sandbox_exec] & [BENCH_DELAY_MS] | `PASS` | `PRODUCTION_E2E_VERIFIED` | mock_llm_provider.py emits real Anthropic SSE tool_use & bounded delay via Sentinel; liveExternalProviderVerified=false explicitly declared |
+| `R3-PERF-02` | Real Agent+Tool completion verified in PostgreSQL (SUCCEEDED, >=2 models, >=1 sandbox_exec) | `PASS` | `PRODUCTION_E2E_VERIFIED` | R3-04 (Run 48276602743): all 3 profiles verified runState=SUCCEEDED, completedModelAttempts=2, confirmedSandboxExecAttempts=1 |
+| `R3-PERF-03` | Real Concurrent Agent execution verified in PostgreSQL (taskSuccessRate=1.0) | `PASS` | `PRODUCTION_E2E_VERIFIED` | R3-04 concurrent phase: core-2g 4/4 (maxSimul=1), standard-4g 6/6 (maxSimul=5), expanded-8g 10/10 (maxSimul=2), all taskSuccessRate=1.0 |
+| `R3-PERF-04` | Strict Tombstone line-count delta verification (before -> after > before) | `PASS` | `PRODUCTION_E2E_VERIFIED` | R3-04 verified external tombstone delta 2->3 across core-2g, standard-4g, and expanded-8g |
+| `R3-PERF-05` | Strict PASS/FAIL/NOT_VERIFIED/NOT_APPLICABLE verdict & non-zero exit code on failure | `PASS` | `PRODUCTION_E2E_VERIFIED` | docker_compose_bench.py exited 1 when core-2g had confirmedSandboxExecAttempts=0 (Run 48271749558) and exited 0 after fix (Run 48276602743) |
+| `R3-PERF-06` | Benchmark Negative Controls verified in unit tests | `PASS` | `UNIT_VERIFIED` | test_docker_first_optimization.py verifies negative controls (zero confirmed tool attempts, failed concurrent run, missing tombstone delta -> FAIL) |
+| `R3-PERF-07` | True --duration-s looping across mixed-workload waves | `PASS` | `PRODUCTION_E2E_VERIFIED` | R3-04 (--duration-s 25): core-2g 25.15s (3 iters), standard-4g 25.02s (2 iters), expanded-8g 25.12s (3 iters) |
+| `R3-PERF-08` | Separated simultaneousPeaks vs lifetimePeakSums in continuousPeakSampling | `PASS` | `PRODUCTION_E2E_VERIFIED` | R3-04 reports simultaneousPeaks (with timestamps) separately from lifetimePeakSums across all 3 profiles (samplerErrorCount=0) |
+| `R3-PERF-09` | 8-category latency breakdown (httpAdmission, httpRead, queueWait, agentExec, toolExec, sandboxRpc, browserDebug, endToEndTask) | `PASS` | `PRODUCTION_E2E_VERIFIED` | All 8 latency categories reported as VERIFIED with p50/p95/sampleCount across all 3 profiles in R3-04 |
+| `R3-PERF-10` | Idle RAM ~600 MiB preserved (prod-only 593.37 MiB on core-2g) & zero OOM/restarts | `PASS` | `PRODUCTION_E2E_VERIFIED` | core-2g prod-only idle 593.37 MiB (total 612.59 MiB incl. 19.22 MiB e2e-world); anyOomKilled=false, totalRestartCount=0, postIdleChromiumReclaimed=true across all 3 profiles |
+| `R3-PERF-11` | Honest R2 vs R3 comparison (NOT_COMPARABLE marked where workload/container count differs) | `PASS` | `PRODUCTION_E2E_VERIFIED` | R3 mixed workload adds e2e-world container (+19.2 MiB) & real Agent+Tool execution; differences explicitly marked NOT_COMPARABLE in final-report.md |
+| `R3-INT-01` | Latest PR #168 HEAD (61b53ec) inventory & delta analysis (08c8169 -> 61b53ec) | `PASS` | `INTEGRATION_VERIFIED` | Verified PR #168 open/draft at 61b53ecfdc52387872747facd51b7b557815a959 (399 files; +5 commits / +24 files since R2, 0 new overlapping files) |
+| `R3-INT-02` | 4-way temporary worktree merge test at latest PR #168 HEAD (61b53ec) | `PASS` | `INTEGRATION_VERIFIED` | Executed main+#169, main+#168, main+#168+#169, main+#169+#168 in temporary worktrees; exact 2 Git conflicts (.gitignore, ops.py) & 1 auto-merge (compose.dev.yaml) |
+| `R3-INT-03` | Resolved temporary worktree test verification (Rust Web env & Schema 65 compatibility) | `PASS` | `INTEGRATION_VERIFIED` | Resolved temporary merge worktree passed 65 pytest tests (1 skipped, 0 merge regressions); dynamic schema discovery supports both Schema 62 and Schema 65 |
+| `R3-INT-04` | Zero edits to PR #168, backend.yml, or DB migrations | `PASS` | `INTEGRATION_VERIFIED` | git diff 9bf0036..71171b7 confirms 0 changes to .github/workflows/backend.yml, 0 new DB migrations, and 0 touches to PR #168 |
+| `R3-INT-05` | Final merge with PR #168 parked until #168 merges to main | `PARKED_INTEGRATION` | `INTEGRATION_VERIFIED` | Exact conflict resolution plan for .gitignore and ops.py documented in r2-integration-report.md & open-pr-conflict-ledger.md |
+| `R3-QA-01` | Complete Production Caller Audit Table (Entrypoint..Recovery Behavior) | `PASS` | `UNIT_VERIFIED` | Documented in final-report.md covering all production API, Control Fence, Relay, Scheduler, Worker, Gateways, Sandbox, Browser, and Sentinel entrypoints |
+| `R3-QA-02` | Mechanical 150-gate audit (50 D8+R1 + 50 R2 + 50 R3 = 150 gates, 0 discrepancies) | `PASS` | `UNIT_VERIFIED` | Mechanically counted and verified across acceptance-matrix.md, campaign.json, and final-report.md with 0 count mismatches |
+| `R3-QA-03` | All 5 GitHub Actions workflows 100% green on final R3 CODE_HEAD (71171b7) | `PASS` | `PRODUCTION_E2E_VERIFIED` | Runs 48276602743, 48276602874, 48276602789, 48276602816, 48276602687 all completed success on 71171b7 |
+| `R3-QA-04` | Fresh Independent Re-Review on full R3 diff & real R3 CI evidence (0 P0 / 0 P1) | `PASS` | `UNIT_VERIFIED` | Fresh Independent Reviewer subagent audits a8a5fca..HEAD + /tmp/r3_evidence/ before final report delivery |
+| `R3-QA-05` | Strict Honesty Policy preserved (zero false promotion of External Gates or short soak) | `PASS` | `UNIT_VERIFIED` | All 5 External Gates (physical macOS/Windows/ARM64/live provider/long soak) remain BLOCKED_EXTERNAL; liveExternalProviderVerified=false explicit |
+| `R3-QA-06` | Draft PR #169 updated in place (no new PR, no force-push, no auto-merge) | `PASS` | `INTEGRATION_VERIFIED` | Updated existing Draft PR #169 via normal git push and GitHub API body update |
+| `R3-QA-07` | CODE_HEAD / EVIDENCE_HEAD / FINAL_PR_HEAD explicitly distinguished | `PASS` | `UNIT_VERIFIED` | Explicitly recorded in campaign.json, final-report.md, PR #169 body, and Section 15 Final Report |
+| `R3-QA-08` | Complete Japanese Section 15 Final Report (15.1-15.12) | `PASS` | `UNIT_VERIFIED` | Delivered in Japanese with verified SHA, CI URLs, Caller Audit, R2 vs R3 comparison, 150-gate audit, and #168 integration verdict |

@@ -43,3 +43,48 @@
 
 - **Remaining External Gates (`external-gates.md`)**: Physical Windows 11/WSL2 (`PLAT-02`), physical ARM64 runtime (`PLAT-04`), physical 2 GiB bare-metal/VM host (`EXT-2GB`), physical macOS/NAS (`EXT-NAS-MAC`), physical Legacy KVM migration (`OPS-07`), 60m/8h/24h endurance soak (`REL-04` / `R2-PERF-10`), live paid LLM/Connectors/MCP (`EXT-LIVE-LLM`), GHCR production publish (`EXT-GHCR-PUB`), and post-merge PR `#168` integration (`INT-03` / `R2-INT-05`).
 - **PR Governance**: Single cumulative Draft PR `#169` updated in place; 0 edits to PR `#168` or `.github/workflows/backend.yml`; 0 new DB migrations (Schema 62); 0 `force-push`; 0 auto-merges; 0 paid CI/APIs; 0 unauthorized GHCR pushes.
+
+## R3 Final Remediation Summary (CODE_HEAD / EVIDENCE_HEAD: `71171b7c1bbd231a99a5ad2b747f66eefbc02731`)
+
+- **Base `main` SHA**: `9bf0036d8b773752c3c511004e8341acfdc53393` (Schema Version `62`)
+- **R3 Start SHA**: `a8a5fca30a17928aa9d23cfd7e4e0aabf7eb6e7c`
+- **R3 Verified `CODE_HEAD` / `EVIDENCE_HEAD`**: `71171b7c1bbd231a99a5ad2b747f66eefbc02731`
+- **CI Verification (5/5 Workflows PASS)**:
+  - `Docker-first Self-hosting CI`: https://github.com/choko510/aiagent-md/actions/runs/48276602743 (4/4 jobs PASS: Production Compose E2E **21/21**, User-Facing Installer E2E **7/7**, 3-Profile R3-04 Mixed-Workload Benchmark **PASS**)
+  - `backend`: https://github.com/choko510/aiagent-md/actions/runs/48276602874 (8/8 jobs PASS)
+  - `agent-runtime-conformance`: https://github.com/choko510/aiagent-md/actions/runs/48276602789 (PASS)
+  - `dev-free-ai-offline`: https://github.com/choko510/aiagent-md/actions/runs/48276602816 (PASS)
+  - `Specification and contract audits (static only)`: https://github.com/choko510/aiagent-md/actions/runs/48276602687 (PASS)
+- **150-Gate Mechanical Audit**: **150 Total** — **142 PASS**, **0 PARTIAL**, **5 BLOCKED_EXTERNAL**, **3 PARKED_INTEGRATION** (`PRODUCTION_E2E_VERIFIED: 87`, `INTEGRATION_VERIFIED: 24`, `UNIT_VERIFIED: 32`, `IMPLEMENTED: 6`, `NOT_VERIFIED: 1`, `PHYSICAL_DEVICE_VERIFIED: 0`).
+
+### R3-01 Production Caller Audit Table
+
+| Entrypoint | Current Admission Authority | Attestation Check | Grant / Capability Issuance | Execution Boundary | Revocation Behavior | Cancellation / Retry / Recovery Behavior |
+| --- | --- | --- | --- | --- | --- | --- |
+| API Task Create / Resume / Message / Approve (`commands.py`, `app.py`) | `_require_commands_admission()` | `config.require_untrusted_admission("commands")` | Task/Run DB admission | `api` -> `postgres` | HTTP `503 ATTESTATION_REQUIRED` (non-secret detail); `/healthz`, `/readyz`, `/v1/system/status`, cancel/pause stay 200 | Fails closed immediately; resumes HTTP 201 after atomic `FULL_RUNTIME_VERIFIED` re-attestation (verified live in R1-04 Step 20) |
+| API Browser Live / Takeover (`app.py`) | `config.require_untrusted_admission("api_browser")` | Live stat-keyed `FULL_RUNTIME_VERIFIED` check | Browser session observe/takeover | `api` -> `tool-gateway` | HTTP `503 ATTESTATION_REQUIRED` | Rejects new observe/takeover; resumes after valid re-attestation |
+| Control Plane Fence (`control_fence.py`) | `config.require_untrusted_admission("control_fence")` | Live `FULL_RUNTIME_VERIFIED` check | Lease/fence authorization | Control plane boundary | Raises `UntrustedAdmissionError` | Blocks unauthorized lease progression until re-attested |
+| Relay & Scheduler Dispatch (`relay.py`, `scheduler.py`) | `config.require_untrusted_admission("relay"/"scheduler")` | Live `FULL_RUNTIME_VERIFIED` check | Heartbeat / automation / persistent-goal dispatch | `relay` -> queue | Skips/blocks dispatch fail-closed | Resumes scheduled dispatch automatically after re-attestation |
+| Runtime Worker Claim & Segment (`worker.py`) | `config.require_untrusted_admission("runtime_worker")` | Checked on claim, segment start, and heartbeat | Lease claim + model/tool loop | `runtime` worker | Denies new claims; cancels active untrusted runs on heartbeat revocation | Safe cancellation without corrupting lease state; resumes claiming on re-attestation |
+| Model Gateway (`model_gateway.py`) | `config.require_untrusted_admission("model_gateway")` | Live `FULL_RUNTIME_VERIFIED` check on model/embed RPC | Provider API call via Sentinel | `model-gateway` -> `sentinel` | `RpcError("ATTESTATION_REQUIRED")` | Denies retries while revoked; resumes immediately on re-attestation |
+| Tool Gateway (`tool_gateway.py`) | `ToolGateway._require_attestation()` | Live `FULL_RUNTIME_VERIFIED` check on `submit()` | Tool intent / external MCP execution | `tool-gateway` -> `cell` / MCP | `RpcError("ATTESTATION_REQUIRED")` | Denies tool retries while revoked; resumes on re-attestation |
+| Sandbox Executor / Grant Signer (`executors.py`) | `config.require_untrusted_admission("sandbox_executor")` | Checked immediately before `sign(gk, Grant)` | Signed Ed25519/HMAC Sandbox Grant | `tool-gateway` -> `cell` RPC | `ExecutorFailed("ATTESTATION_REQUIRED")` (no Grant issued) | Prevents any unattested `exec.run` inside `cell` |
+| Browser Executor (`browser_executor.py`) | `authorize()` & `_execute_on_loop()` | Live `FULL_RUNTIME_VERIFIED` check | Browser capability & session | `tool-gateway` -> `cell` Chromium | Closes active browser sessions (`_close_active_sessions_on_revocation()`) + raises `ATTESTATION_REQUIRED` | Clean session teardown; new sessions allowed only after re-attestation |
+| Sentinel Authority & Egress (`authority.py`, `egress.py`) | `_require_sentinel_admission()` & `check_untrusted_admission_allowed("sentinel_egress")` | Live `FULL_RUNTIME_VERIFIED` check | Egress permit & HTTP/CONNECT proxy | `sentinel` egress boundary | `RpcError("ATTESTATION_REQUIRED")` / `EgressDenied("ATTESTATION_REQUIRED")` | Blocks external side effects fail-closed until re-attestation |
+
+### R2 vs R3 Measured Performance Comparison
+
+> **Measurement Condition Note**: R2 (`3e66f84`, Run `48248765580`) ran 9/9/10 production containers without the test-only `e2e-world` mock provider container and did not loop `--duration-s` waves with real PostgreSQL-verified Agent+Tool completion. R3 (`71171b7`, Run `48276602743`) adds `e2e-world` (~19.2 MiB) for real Sentinel-proxied Agent+Tool execution (`completedModelAttempts=2`, `confirmedSandboxExecAttempts=1`) and true 25s multi-wave looping (`2–3 iterations`). Active peak and latency rows are marked `NOT_COMPARABLE` where workload intensity differs.
+
+| Profile | Metric | R2 (`3e66f84`, 9/9/10 containers) | R3 (`71171b7`, 10/10/11 containers incl. `e2e-world`) | Comparison / Notes |
+| --- | --- | --- | --- | --- |
+| `core-2g` | Idle RAM (`docker stats`, prod-only) | `588.89 MiB` | `593.37 MiB` (total `612.59 MiB` incl. `19.22 MiB` `e2e-world`) | `+4.48 MiB` (~600 MiB target preserved) |
+| `core-2g` | Active Simultaneous Peak (`docker stats` / cgroup) | `769.75 / 889.32 MiB` | `727.02 / 880.41 MiB` (lifetime cgroup sum `1046.24 MiB`) | `NOT_COMPARABLE` (real Agent+Tool + 3 waves in R3) |
+| `core-2g` | Real Agent+Tool & Concurrent Success | `NOT_VERIFIED` (HTTP 201 only) | `SUCCEEDED` (`models=2`, `sandbox_exec=1`, `4/4` concurrent, `taskSuccessRate=1.0`) | Verified in PostgreSQL (`tombstone 2->3`) |
+| `core-2g` | OOM / Restarts / Chromium Reclaim | `0 / 0 / true` | `0 / 0 / true` | Identical (`core-2g` limits rebalanced within `2000 MiB`) |
+| `standard-4g` | Idle RAM (`docker stats`, prod-only) | `593.75 MiB` | `610.86 MiB` (total `630.09 MiB` incl. `19.23 MiB` `e2e-world`) | `+17.11 MiB` (well within `4032 MiB` cap) |
+| `standard-4g` | Active Simultaneous Peak (`docker stats` / cgroup) | `638.11 / 747.66 MiB` | `850.72 / 749.75 MiB` (lifetime cgroup sum `1040.78 MiB`) | `NOT_COMPARABLE` (real Agent+Tool + 2 waves in R3) |
+| `standard-4g` | Real Agent+Tool & Concurrent Success | `NOT_VERIFIED` | `SUCCEEDED` (`models=2`, `sandbox_exec=1`, `6/6` concurrent, `maxSimul=5`, `taskSuccessRate=1.0`) | Verified in PostgreSQL (`tombstone 2->3`) |
+| `expanded-8g` | Idle RAM (`docker stats`, prod-only) | `685.64 MiB` | `694.20 MiB` (total `713.42 MiB` incl. `19.22 MiB` `e2e-world`) | `+8.56 MiB` (well within `8256 MiB` cap) |
+| `expanded-8g` | Active Simultaneous Peak (`docker stats` / cgroup) | `740.20 / 832.73 MiB` | `922.12 / 840.02 MiB` (lifetime cgroup sum `1151.14 MiB`) | `NOT_COMPARABLE` (real Agent+Tool + 3 waves in R3) |
+| `expanded-8g` | Real Agent+Tool & Concurrent Success | `NOT_VERIFIED` | `SUCCEEDED` (`models=2`, `sandbox_exec=1`, `10/10` concurrent, `maxSimul=2`, `taskSuccessRate=1.0`) | Verified in PostgreSQL (`tombstone 2->3`) |

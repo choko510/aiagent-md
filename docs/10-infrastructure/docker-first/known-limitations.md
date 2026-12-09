@@ -20,3 +20,5 @@
    R1-04 (`20/20 PASS`) and R2-05 (`7/7 PASS`) verify real HTTPS TLS egress through Sentinel and production auth using local fixtures (`liveExternalProviderVerified: false`). Live paid Anthropic/OpenAI/Connector/MCP calls remain an external operator gate (`EXT-LIVE-LLM`).
 9. **Unmerged Rust/Mobile PR (`#168`) Overlap**:
    PR `#168` (`08c8169`, 388 files) overlaps PR `#169` on 3 files (`.gitignore`, `backend/packages/core/src/aiagent_core/ops.py`, `deploy/compose/compose.dev.yaml`), causing 2 deterministic Git merge conflicts and 1 clean auto-merge in temporary worktree tests (`r2-integration-report.md`). Final post-merge integration is parked until `#168` merges into `main`.
+
+> **R3 Status (`71171b7`, 2026-12-09)**: All 5 External Gates (physical macOS, physical Windows 11, physical ARM64, live external LLM provider, and 60m/8h/24h endurance soak) remain honestly classified as `BLOCKED_EXTERNAL` (`PHYSICAL_DEVICE_VERIFIED: 0`, `liveExternalProviderVerified: false`).

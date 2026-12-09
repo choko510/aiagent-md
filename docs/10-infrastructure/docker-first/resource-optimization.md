@@ -48,3 +48,12 @@ Measured inside real `AIAGENT_PROFILE=production` Compose stacks with continuous
 cd backend
 uv run python tools/docker_compose_bench.py --profiles core-2g --workload-mode mixed --duration-s 3600 --output-json soak-60m.json
 ```
+
+## R3 `core-2g` Memory Limit Rebalance & Verified Measurements (`71171b7`)
+
+- During R3-04 real Agent+Tool execution benchmarking (`Run 48271749558`), `core-2g` `tool-gateway` idled at `129.8 MiB / 160 MiB` (`81.1%`), tripping `ResourceGovernor` `DRAINING` (`85%`) during `sandbox_exec`.
+- Rebalanced `deploy/compose/compose.core-2g.yaml` with **zero net budget change (`2000 MiB` total preserved)**:
+  - `api`: `192m -> 224m` (`+32m`)
+  - `tool-gateway`: `160m -> 224m` (`+64m`)
+  - `runtime`: `320m -> 224m` (`-96m`)
+- Verified on `71171b7` (`Run 48276602743`): all 3 profiles (`core-2g`, `standard-4g`, `expanded-8g`) passed `MIXED_WORKLOAD_SOAK` (`taskSuccessRate=1.0`, `anyOomKilled=false`, `totalRestartCount=0`, `postIdleChromiumReclaimed=true`), with `core-2g` production-only Idle RAM at **`593.37 MiB`** (`612.59 MiB` including the `19.22 MiB` test-only `e2e-world` container).

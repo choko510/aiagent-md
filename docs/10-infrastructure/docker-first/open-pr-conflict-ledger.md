@@ -29,3 +29,16 @@ Full temporary worktree merge verification (`main + #169`, `main + #168`, `main 
 - **API / RPC Contracts**: Preserved verbatim. Docker-first adds authenticated TCP hardening and two-phase Docker attestation without altering existing wire frame schemas, Grant/Receipt formats, or REST routes.
 - **CI Workflows**: New standalone `.github/workflows/docker-first-ci.yml`; **0 edits** to `.github/workflows/backend.yml`.
 - **Merged Worktree Verification**: Post-resolution pytest in the temporary merged worktree achieved `82 passed, 19 skipped, 3 failed` (only PG-unavailable assertions in `test_deployment_ops.py`; 0 merge regressions). Final post-merge integration (`INT-03` / `R2-INT-05`) remains `PARKED_INTEGRATION` until PR `#168` merges.
+
+## R3-05 Final PR #168 Integration Audit (`61b53ecfdc52387872747facd51b7b557815a959`)
+
+- **Re-verified PR #168 State**: Open Draft PR (`merged: false`), HEAD `61b53ecfdc52387872747facd51b7b557815a959`, `399` changed files (`+5` commits / `+24` files since R2's `08c8169`, `0` new overlapping files).
+- **Overlapping Files (3)**: `.gitignore`, `backend/packages/core/src/aiagent_core/ops.py`, `deploy/compose/compose.dev.yaml`.
+- **4-Way Temporary Worktree Merge Test**:
+  - `main + #169`: CLEAN
+  - `main + #168`: CLEAN
+  - `main + #168 + #169` and `main + #169 + #168`: Exact **2 Git merge conflicts** (`.gitignore` lines 8–13, `ops.py` lines 738–759); `deploy/compose/compose.dev.yaml` auto-merged cleanly.
+- **Semantic Compatibility Verified**:
+  - `AIAGENT_RUST_WEB_DIST_DIR` (`client-ui-rs/dist/rust-web`) vs `AIAGENT_WEB_DIST_DIR` coexistence preserved.
+  - Dynamic schema discovery in E2E harnesses supports both Schema `62` (`main`/`#169`) and Schema `65` (`#168`'s `0063`–`0065`).
+  - Resolved temporary merge worktree passed `65 passed, 1 skipped, 0 merge regressions` in pytest.

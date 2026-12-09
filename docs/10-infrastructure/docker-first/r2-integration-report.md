@@ -152,3 +152,16 @@ pytest -q \
    - Verify `deploy/compose/compose.dev.yaml` retains both `#168`'s `AIAGENT_RUST_WEB_DIST_DIR` mount and `#169`'s `cell` hardening overrides (`cgroup: private`, `security_opt: !override`).
    - Update `EXPECTED_SCHEMA_VERSION` in `backend/tools/docker_prod_e2e.py`, `backend/tools/docker_installer_e2e.py`, and `backend/tests/test_docker_prod_e2e_harness.py` from `62` to `65` (matching `aiagent_core.migrate.APP_SCHEMA_VERSION` after `#168` merges).
    - Re-run `docker-first-ci.yml` (including PG16 migrations + Real Production Compose E2E + Installer E2E) on the merged branch to promote from `TEMPORARY_INTEGRATION_VERIFIED` to full CI verification.
+
+## R3-05 Final PR #168 Integration Audit (`61b53ecfdc52387872747facd51b7b557815a959`)
+
+- **Re-verified PR #168 State**: Open Draft PR (`merged: false`), HEAD `61b53ecfdc52387872747facd51b7b557815a959`, `399` changed files (`+5` commits / `+24` files since R2's `08c8169`, `0` new overlapping files).
+- **Overlapping Files (3)**: `.gitignore`, `backend/packages/core/src/aiagent_core/ops.py`, `deploy/compose/compose.dev.yaml`.
+- **4-Way Temporary Worktree Merge Test**:
+  - `main + #169`: CLEAN
+  - `main + #168`: CLEAN
+  - `main + #168 + #169` and `main + #169 + #168`: Exact **2 Git merge conflicts** (`.gitignore` lines 8–13, `ops.py` lines 738–759); `deploy/compose/compose.dev.yaml` auto-merged cleanly.
+- **Semantic Compatibility Verified**:
+  - `AIAGENT_RUST_WEB_DIST_DIR` (`client-ui-rs/dist/rust-web`) vs `AIAGENT_WEB_DIST_DIR` coexistence preserved.
+  - Dynamic schema discovery in E2E harnesses supports both Schema `62` (`main`/`#169`) and Schema `65` (`#168`'s `0063`–`0065`).
+  - Resolved temporary merge worktree passed `65 passed, 1 skipped, 0 merge regressions` in pytest.
