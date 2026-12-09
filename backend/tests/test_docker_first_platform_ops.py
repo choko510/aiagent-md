@@ -259,6 +259,7 @@ def test_r1_03_cold_bootstrap_state_machine_non_circular_lifecycle(tmp_path: Pat
     sec_dir.mkdir()
     key = secrets.token_bytes(32)
     (sec_dir / "attestation_hmac_key").write_text(key.hex(), encoding="utf-8")
+    (sec_dir / "anthropic_api_key").write_text("test-provider-key-configured", encoding="utf-8")
 
     paths = ops.DeployPaths.from_repo(
         tmp_path,
@@ -367,6 +368,7 @@ def test_r1_03_cold_bootstrap_state_machine_non_circular_lifecycle(tmp_path: Pat
         "ISOLATION_VERIFIED",
         "DATABASE_READY",
         "CONTROL_SERVICES_STARTING",
+        "FULL_RUNTIME_VERIFIED",
         "READY",
     ]
     # Final isolation.json was upgraded to full-runtime
@@ -481,3 +483,531 @@ def test_r1_08_deployment_state_prevents_profile_and_tier_drift(
     )
     cmd = ops._compose_cmd(paths, "production", "aiagent-kvm", "up", "-d", state=kvm_state)
     assert any("compose.kvm-legacy.yaml" in arg for arg in cmd)
+
+
+# ==============================================================================
+# R2-04: Bootstrap Readiness State Machine & Failure Scenarios
+# ==============================================================================
+
+
+def _setup_bootstrap_fixture(
+    tmp_path: Path, *, with_provider_key: bool = True, populate_all_secrets: bool = False
+) -> ops.DeployPaths:
+    compose_dir = tmp_path / "deploy" / "compose"
+    compose_dir.mkdir(parents=True, exist_ok=True)
+    (compose_dir / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (compose_dir / "compose.core-2g.yaml").write_text("services: {}\n", encoding="utf-8")
+    (compose_dir / "compose.standard-4g.yaml").write_text("services: {}\n", encoding="utf-8")
+    (compose_dir / "egress.json.example").write_text('{"destinations":{"api":{}}}\n', encoding="utf-8")
+    sec_dir = compose_dir / "secrets"
+    sec_dir.mkdir(exist_ok=True)
+    key = secrets.token_bytes(32)
+    (sec_dir / "attestation_hmac_key").write_text(key.hex(), encoding="utf-8")
+    if populate_all_secrets:
+        for fname in ops.REQUIRED_PROD_SECRET_FILES:
+            (sec_dir / fname).write_text("placeholder-secret-value", encoding="utf-8")
+    if with_provider_key:
+        (sec_dir / "anthropic_api_key").write_text("provider-configured-value", encoding="utf-8")
+    return ops.DeployPaths.from_repo(tmp_path, secrets_dir=sec_dir, isolation_file=compose_dir / "isolation.json")
+
+
+def _make_healthy_mock_runner(compose_dir: Path, *, fail_migrate: bool = False, ps_json: str | None = None):
+    import subprocess
+
+    started_services: list[str] = []
+    commands_seen: list[list[str]] = []
+
+    def runner(cmd: list[str], env: dict[str, str] | None, timeout: int) -> subprocess.CompletedProcess[str]:
+        commands_seen.append(cmd)
+        norm = [cmd[0], *cmd[3:]] if len(cmd) >= 3 and cmd[1] == "--context" else cmd
+        if norm[:3] == ["docker", "compose", "version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Docker Compose version v2.29.0\n", stderr="")
+        if norm[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="sha256:abcdef123456\n", stderr="")
+        if norm[:2] == ["docker", "info"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"ID": "engine-1234", "Name": "docker-host", "OSType": "linux"}), stderr=""
+            )
+        if "config" in norm and "--format" in norm:
+            return subprocess.CompletedProcess(cmd, 0, stdout=_make_mock_compose_config_json(), stderr="")
+        if "up" in norm and "--no-deps" in norm and "cell" in norm:
+            started_services.append("cell")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "up" in norm and "postgres" in norm:
+            started_services.append("postgres")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "up" in norm and "migrate" in norm:
+            if fail_migrate:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="migration 0042 failed: syntax error")
+            started_services.append("migrate")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "up" in norm and "sentinel" in norm:
+            started_services.extend(ops.CONTROL_PLANE_SERVICES)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "ps" in norm and "--format" in norm and "json" in norm:
+            if ps_json is not None:
+                return subprocess.CompletedProcess(cmd, 0, stdout=ps_json, stderr="")
+            rows = [{"Service": s, "State": "running", "Health": "healthy"} for s in ops.REQUIRED_RUNTIME_CONTAINERS]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows), stderr="")
+        if "ps" in norm and "-q" in norm:
+            ids = [f"{s}-id" for s in started_services if s not in ("postgres", "migrate", "edge")]
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(ids) + "\n", stderr="")
+        if len(norm) >= 2 and norm[1] == "inspect":
+            svcs = tuple(s for s in started_services if s not in ("postgres", "migrate", "edge"))
+            return subprocess.CompletedProcess(cmd, 0, stdout=_make_docker_inspect_json(svcs), stderr="")
+        if len(norm) >= 3 and norm[1] == "network" and norm[2] == "inspect":
+            nets = [
+                {"Name": "aiagent_db", "Internal": True},
+                {"Name": "aiagent_rpc", "Internal": True},
+                {"Name": "aiagent_sandbox_rpc", "Internal": True},
+                {"Name": "aiagent_egress", "Internal": False},
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(nets), stderr="")
+        if "exec" in norm and "cell" in norm:
+            script = norm[-1]
+            if "rofs_denied" in script:
+                out = json.dumps({"rofs_denied": True, "landlock": True, "lsm": "landlock"})
+            elif "memory_max" in script:
+                out = json.dumps(
+                    {
+                        "cgroup_v2": True,
+                        "memory_max": "805306368",
+                        "pids_max": "256",
+                        "cpu_max": "100000 100000",
+                        "limits_ok": True,
+                    }
+                )
+            elif "ipv6_blocked" in script:
+                out = json.dumps(
+                    {
+                        "ipv4_blocked": True,
+                        "ipv6_blocked": True,
+                        "dns_blocked": True,
+                        "metadata_blocked": True,
+                        "host_gateway_blocked": True,
+                        "all_blocked": True,
+                    }
+                )
+            elif "cross_task_ok" in script:
+                out = json.dumps(
+                    {"ws_dir": True, "no_sock": True, "cross_task_ok": True, "leaked_secrets": [], "ok": True}
+                )
+            elif "unauth_rejected" in script:
+                out = json.dumps({"unauth_rejected": True})
+            else:
+                out = "{}"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    return runner, commands_seen
+
+
+@pytest.mark.parametrize(
+    ("probe_result", "expected_state", "expected_reason"),
+    [
+        ((503, {"ready": False}, "HTTP_503"), "FAILED", "HTTP_503"),
+        ((500, None, "HTTP_500"), "FAILED", "HTTP_500"),
+        ((None, None, "ConnectionRefusedError"), "FAILED", "ConnectionRefusedError"),
+        ((None, None, "TimeoutError"), "FAILED", "TimeoutError"),
+        ((200, None, "INVALID_JSON"), "FAILED", "INVALID_JSON"),
+        ((200, {"ready": False, "checks": {"db": "down"}}, None), "DEGRADED", "READYZ_FALSE"),
+    ],
+)
+def test_r2_04_cold_bootstrap_never_ready_on_readiness_failures(
+    tmp_path: Path,
+    probe_result: tuple[int | None, dict[str, object] | None, str | None],
+    expected_state: str,
+    expected_reason: str,
+) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    runner, _ = _make_healthy_mock_runner(tmp_path / "deploy" / "compose")
+    sleeps: list[float] = []
+    clock = [0.0]
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        clock[0] += dt
+
+    res = ops.cold_bootstrap(
+        paths,
+        min_disk_bytes=1,
+        readiness_timeout_s=5.0,
+        readiness_initial_backoff_s=0.5,
+        readiness_max_backoff_s=2.0,
+        readiness_max_attempts=3,
+        runner=runner,
+        readyz_probe_fn=lambda _url: probe_result,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
+    )
+    assert res["ok"] is False
+    assert res["ready"] is False
+    assert res["state"] == expected_state
+    assert res["state"] != "READY"
+    assert res["readiness"]["failureReason"] == expected_reason
+    assert res["readiness"]["attempts"] == 3
+    assert sleeps == [0.5, 1.0]
+    saved = ops.load_deployment_state(paths.effective_deploy_state_file)
+    assert saved is not None and saved.bootstrapState == expected_state
+
+
+@pytest.mark.parametrize("stopped_svc", ["postgres", "model-gateway"])
+def test_r2_04_cold_bootstrap_fails_when_required_container_stopped(tmp_path: Path, stopped_svc: str) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    rows = [
+        {
+            "Service": s,
+            "State": "exited" if s == stopped_svc else "running",
+            "Health": "unhealthy" if s == stopped_svc else "healthy",
+        }
+        for s in ops.REQUIRED_RUNTIME_CONTAINERS
+    ]
+    runner, _ = _make_healthy_mock_runner(tmp_path / "deploy" / "compose", ps_json=json.dumps(rows))
+    res = ops.cold_bootstrap(
+        paths,
+        min_disk_bytes=1,
+        readiness_max_attempts=1,
+        runner=runner,
+        readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+    )
+    assert res["ok"] is False
+    assert res["state"] == "FAILED"
+    assert stopped_svc in res["readiness"]["containers"]["stopped"]
+
+
+def test_r2_04_cold_bootstrap_setup_required_vs_ready_and_cli_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Provider unconfigured -> SETUP_REQUIRED (not READY, ok=True, exit code 0)
+    paths_setup = _setup_bootstrap_fixture(tmp_path / "setup", with_provider_key=False, populate_all_secrets=True)
+    runner_s, _ = _make_healthy_mock_runner(tmp_path / "setup" / "deploy" / "compose")
+    res_setup = ops.cold_bootstrap(
+        paths_setup,
+        min_disk_bytes=1,
+        runner=runner_s,
+        readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+    )
+    assert res_setup["ok"] is True
+    assert res_setup["state"] == "SETUP_REQUIRED"
+    assert res_setup["setupRequired"] is True
+    assert res_setup["ready"] is False
+
+    # 2. Migration failure -> FAILED persisted & raises OpsError
+    paths_mig = _setup_bootstrap_fixture(tmp_path / "mig", with_provider_key=True, populate_all_secrets=True)
+    runner_m, _ = _make_healthy_mock_runner(tmp_path / "mig" / "deploy" / "compose", fail_migrate=True)
+    with pytest.raises(ops.OpsError, match="DATABASE_READY failed: migrate exited 1"):
+        ops.cold_bootstrap(paths_mig, min_disk_bytes=1, runner=runner_m)
+    saved_mig = ops.load_deployment_state(paths_mig.effective_deploy_state_file)
+    assert saved_mig is not None and saved_mig.bootstrapState == "FAILED"
+
+    # 3. Full-runtime attestation failure -> BLOCKED persisted & raises OpsError
+    paths_att = _setup_bootstrap_fixture(tmp_path / "att", with_provider_key=True, populate_all_secrets=True)
+    runner_a, _ = _make_healthy_mock_runner(tmp_path / "att" / "deploy" / "compose")
+
+    def attest_only_probe(p, **kw):
+        if kw.get("phase") == "bootstrap-probe":
+            return ops.run_docker_attest(
+                p, docker_bin="docker", runner=(lambda c, t: runner_a(c, kw.get("env"), t)), **kw
+            )
+        return {"ok": False, "failures": ["docker_rpc_authenticated"]}
+
+    with pytest.raises(ops.OpsError, match="full-runtime attestation failed"):
+        ops.cold_bootstrap(paths_att, min_disk_bytes=1, runner=runner_a, attest_fn=attest_only_probe)
+    saved_att = ops.load_deployment_state(paths_att.effective_deploy_state_file)
+    assert saved_att is not None and saved_att.bootstrapState == "BLOCKED"
+
+    # 4. CLI exit code is non-zero (2) when cold_bootstrap returns FAILED
+    monkeypatch.setattr(
+        ops, "cold_bootstrap", lambda *a, **kw: {"kind": "ops_bootstrap", "ok": False, "state": "FAILED"}
+    )
+    rc_fail = ops.main(["--repo-root", str(tmp_path / "setup"), "bootstrap", "--json"])
+    assert rc_fail == 2
+    capsys.readouterr()
+
+    # 5. CLI exit code is 0 when cold_bootstrap returns READY
+    monkeypatch.setattr(ops, "cold_bootstrap", lambda *a, **kw: {"kind": "ops_bootstrap", "ok": True, "state": "READY"})
+    rc_ok = ops.main(["--repo-root", str(tmp_path / "setup"), "bootstrap", "--json"])
+    assert rc_ok == 0
+    capsys.readouterr()
+
+
+# ==============================================================================
+# R2-05: Non-Root Secret Generation & Skip-If-Present Idempotency
+# ==============================================================================
+
+
+def test_r2_05_gen_secrets_non_root_permissions_and_bootstrap_skip_if_present(tmp_path: Path) -> None:
+    import stat
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "deploy" / "scripts" / "gen-secrets.sh"
+    sec_dir = tmp_path / "secrets"
+
+    # Non-root execution works WITHOUT needing AIAGENT_GEN_SECRETS_ALLOW_NON_ROOT=1
+    env = {k: v for k, v in os.environ.items() if k != "AIAGENT_GEN_SECRETS_ALLOW_NON_ROOT"}
+    env["AIAGENT_SECRETS_DIR"] = str(sec_dir)
+    r1 = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, check=False)
+    assert r1.returncode == 0, r1.stderr
+
+    # Verify NO secret file is world-readable (0o007 must be 0)
+    for f in sec_dir.iterdir():
+        if f.is_file():
+            mode = stat.S_IMODE(f.stat().st_mode)
+            assert (mode & 0o007) == 0, f"{f.name} has world-accessible permissions {oct(mode)}"
+
+    # Verify cold_bootstrap with skip_secrets_if_present=True does NOT re-invoke gen-secrets.sh
+    paths = _setup_bootstrap_fixture(tmp_path / "boot", with_provider_key=True, populate_all_secrets=True)
+    scripts_dir = tmp_path / "boot" / "deploy" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "gen-secrets.sh").write_text("#!/usr/bin/env sh\nexit 99\n", encoding="utf-8")
+
+    runner, cmds = _make_healthy_mock_runner(tmp_path / "boot" / "deploy" / "compose")
+    res = ops.cold_bootstrap(
+        paths,
+        min_disk_bytes=1,
+        skip_secrets_if_present=True,
+        runner=runner,
+        readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+    )
+    assert res["ok"] is True
+    assert res["state"] == "READY"
+    assert not any("gen-secrets.sh" in " ".join(c) for c in cmds)
+
+
+# ==============================================================================
+# R2-07: Single DockerCommandBuilder, Context Propagation, Conflict & State Hardening
+# ==============================================================================
+
+
+def test_r2_07_docker_command_builder_propagates_context_everywhere(tmp_path: Path) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-ctx-01",
+        dockerContext="prod-remote",
+        composeProject="prod-stack",
+        composeOverlays=("compose.core-2g.yaml",),
+        profile="production",
+    )
+    b = ops.DockerCommandBuilder.from_state(paths, "production", state=state)
+    subcommands = [
+        b.image_inspect("aiagent/api:dev"),
+        b.volume_create("aiagent-memory-tombstones"),
+        b.build("-t", "aiagent/api:dev", "."),
+        b.pull("aiagent/api:dev"),
+        b.inspect("container-1"),
+        b.network_inspect("aiagent_db"),
+        b.stats("--no-stream"),
+        b.logs("--tail=50", "api"),
+        b.compose("up", "-d"),
+        b.info("--format", "{{json .}}"),
+        b.ps("-q"),
+    ]
+    for cmd in subcommands:
+        assert cmd[:3] == ["docker", "--context", "prod-remote"], f"missing --context in {cmd}"
+
+    # DOCKER_HOST vs DOCKER_CONTEXT conflict must fail closed
+    with pytest.raises(ops.OpsError, match="DOCKER_HOST.*conflicts with DOCKER_CONTEXT"):
+        b.build_env({"DOCKER_HOST": "unix:///var/run/docker.sock"})
+
+    # Platform Doctor also flags DOCKER_HOST vs DOCKER_CONTEXT conflict
+    rep = platform_doctor.run_platform_doctor(
+        secrets_dir=paths.secrets_dir,
+        port=59993,
+        min_disk_gib=0.1,
+        docker_context="prod-remote",
+        env={"DOCKER_HOST": "tcp://127.0.0.1:2375"},
+    )
+    by_name = {c["name"]: c for c in rep["checks"]}
+    assert by_name["docker_context"]["status"] == "BLOCKED_BY_ENVIRONMENT"
+
+
+def test_r2_07_precedence_no_silent_switch_and_state_validation(tmp_path: Path) -> None:
+    import stat
+    import subprocess
+
+    saved = ops.DeploymentState(
+        deploymentIdentity="dep-prod-123",
+        deploymentMode="docker",
+        resourceProfile="core-2g",
+        composeProject="prod-alpha",
+        composeOverlays=("compose.core-2g.yaml",),
+        dockerContext="prod-ctx",
+        port=9090,
+        dataVolume="pgdata_prod",
+        profile="production",
+    )
+
+    # Env vars & defaults MUST NOT downgrade saved production state
+    eff = ops.resolve_effective_deployment_config(
+        saved_state=saved,
+        env={"AIAGENT_PROFILE": "development", "AIAGENT_COMPOSE_PROJECT": "dev-proj", "AIAGENT_PORT": "8080"},
+        default_profile="development",
+    )
+    assert eff["profile"] == "production"
+    assert eff["project"] == "prod-alpha"
+    assert eff["dockerContext"] == "prod-ctx"
+    assert eff["port"] == 9090
+
+    # Explicit CLI refuses silent switch when allow_switch=False
+    with pytest.raises(ops.OpsError, match="refusing to silently switch composeProject"):
+        ops.resolve_effective_deployment_config(saved_state=saved, cli_project="other-proj", allow_switch=False)
+    with pytest.raises(ops.OpsError, match="refusing to silently switch profile"):
+        ops.resolve_effective_deployment_config(saved_state=saved, cli_profile="development", allow_switch=False)
+    with pytest.raises(ops.OpsError, match="refusing to silently switch dataVolume"):
+        ops.resolve_effective_deployment_config(saved_state=saved, cli_data_volume="other_vol", allow_switch=False)
+
+    switched = ops.resolve_effective_deployment_config(
+        saved_state=saved, cli_project="other-proj", cli_profile="development", allow_switch=True
+    )
+    assert switched["project"] == "other-proj" and switched["profile"] == "development"
+
+    # Atomic save enforces 0600 permissions and validates against path traversal / bad project names
+    state_file = tmp_path / ".aiagent-deploy.json"
+    ops.save_deployment_state(state_file, saved)
+    assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+
+    for bad_data in (
+        {"composeProject": "../escape"},
+        {"composeProject": "UPPER_BAD"},
+        {"dataVolume": "vol/../bad"},
+        {"composeOverlays": ["../../etc/passwd"]},
+        {"isolationAttestationPath": "../../../etc/shadow"},
+        {"dockerContext": "ctx;rm -rf /"},
+        {"port": 99999},
+    ):
+        with pytest.raises(ops.OpsError):
+            ops.DeploymentState.from_dict(bad_data)
+
+    # Docker Engine identity verification refuses mismatched ID
+    paths = _setup_bootstrap_fixture(tmp_path)
+    builder = ops.DockerCommandBuilder.from_state(paths, "production", state=saved)
+
+    def mismatch_runner(cmd, env, timeout):
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"ID": "engine-WRONG", "OSType": "linux"}), stderr=""
+        )
+
+    with pytest.raises(ops.OpsError, match="Docker Engine identity mismatch"):
+        ops.verify_docker_engine_identity(builder, expected_engine_id="engine-EXPECTED", runner=mismatch_runner)
+
+
+# ==============================================================================
+# R2-08: Attestation Renewal, Renewal Schedule, Restart & Update Lifecycle
+# ==============================================================================
+
+
+def test_r2_08_attest_renew_and_renewal_schedule(tmp_path: Path) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    containers = [
+        docker_attestation.ContainerInspection(
+            service=svc,
+            container_id=f"{svc}-111111111111",
+            image_id="sha256:1234567890abcdef",
+            user="10001:10001" if svc != "cell" else "0:0",
+            privileged=False,
+            read_only_rootfs=True,
+            cap_drop=("ALL",),
+            cap_add=() if svc != "cell" else ("SETUID", "SETGID", "SYS_ADMIN", "CHOWN", "KILL"),
+            security_opt=("no-new-privileges:true",) if svc != "cell" else ("seccomp=../docker/seccomp-cell.json",),
+            pid_mode="",
+            ipc_mode="",
+            network_mode="aiagent_rpc",
+            networks=("aiagent_db", "aiagent_rpc", "aiagent_egress")
+            if svc == "sentinel"
+            else (("aiagent_sandbox_rpc",) if svc == "cell" else ("aiagent_db", "aiagent_rpc")),
+            mounts=(),
+            secrets=("sandbox_rpc_key",) if svc == "cell" else (),
+            memory_limit=512 * 1024 * 1024,
+            pids_limit=256,
+        )
+        for svc in (*docker_attestation.CONTROL_SERVICES, "cell")
+    ]
+    att = docker_attestation.evaluate_container_posture(
+        containers,
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+        ttl_seconds=86400,
+    )
+    key = bytes.fromhex((paths.secrets_dir / "attestation_hmac_key").read_text(encoding="utf-8").strip())
+    signed = docker_attestation.sign_docker_attestation(att, key)
+    paths.isolation_file.write_text(json.dumps(signed), encoding="utf-8")
+
+    # Skip renewal when remaining TTL >= min_remaining_seconds
+    skipped = ops.renew_docker_attestation(paths, min_remaining_seconds=3600)
+    assert skipped["ok"] is True and skipped["renewed"] is False and skipped["reason"] == "ttl_sufficient"
+
+    # Generate host-side renewal schedule snippets (systemd, cron, windows)
+    sched = ops.generate_renewal_schedule(paths, fmt="all", interval_hours=6, min_remaining_seconds=7200)
+    assert sched["ok"] is True
+    assert sched["agentDockerAccessGranted"] is False
+    assert "aiagent-ops attest-renew" in sched["snippets"]["systemd"]["serviceUnit"]
+    assert "OnUnitActiveSec=6h" in sched["snippets"]["systemd"]["timerUnit"]
+    assert "0 */6 * * *" in sched["snippets"]["cron"]["entry"]
+    assert "Register-ScheduledTask" in sched["snippets"]["windows"]["powershell"]
+
+
+def test_r2_08_restart_and_update_lifecycle_fail_closed(tmp_path: Path) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-r208",
+        deploymentMode="docker",
+        resourceProfile="core-2g",
+        composeProject="prod-r208",
+        composeOverlays=("compose.core-2g.yaml",),
+        dockerContext="prod-ctx",
+        port=8095,
+        profile="production",
+        dockerEngineId="engine-1234",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    runner, cmds = _make_healthy_mock_runner(tmp_path / "deploy" / "compose")
+    # 1. Restart re-verifies attestation and waits for readiness with saved --context
+    rst = ops.restart_services(
+        paths,
+        state=state,
+        runner=runner,
+        attest_fn=lambda *a, **kw: {"ok": True, "phase": "full-runtime", "failures": []},
+        readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+    )
+    assert rst["ok"] is True and rst["state"] == "READY"
+    assert any(c[:3] == ["docker", "--context", "prod-ctx"] and "stop" in c for c in cmds)
+    assert any(c[:3] == ["docker", "--context", "prod-ctx"] and "up" in c for c in cmds)
+
+    # 2. Update lifecycle: verify engine -> backup -> image digests -> drain -> schema upgrade -> re-attest -> readiness
+    events: list[str] = []
+    upd = ops.update_deployment(
+        paths,
+        owner_dsn="postgresql://user:pass@localhost:5432/aiagent",
+        backup_dir=tmp_path / "bak",
+        state=state,
+        runner=runner,
+        backup_fn=lambda *a, **kw: events.append("backup") or {"backupSucceeded": True},
+        upgrade_fn=lambda *a, **kw: events.append("upgrade") or {"readyToStartServices": True},
+        attest_fn=lambda *a, **kw: events.append("attest") or {"ok": True, "phase": "full-runtime", "failures": []},
+        readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+    )
+    assert upd["ok"] is True and upd["state"] == "READY" and upd["autoRollback"] is False
+    assert events == ["backup", "upgrade", "attest"]
+    assert len(upd["imageDigests"]) == len(ops.BOOTSTRAP_REQUIRED_IMAGES)
+
+    # 3. Update fails closed when schema is incompatible (no unsafe auto-rollback, containers NOT recreated)
+    recreate_cmds_before = len([c for c in cmds if "up" in c])
+    with pytest.raises(ops.OpsError, match="schema incompatible"):
+        ops.update_deployment(
+            paths,
+            owner_dsn="postgresql://user:pass@localhost:5432/aiagent",
+            state=state,
+            runner=runner,
+            upgrade_fn=lambda *a, **kw: (_ for _ in ()).throw(ops.OpsError("schema incompatible: downgrade forbidden")),
+            attest_fn=lambda *a, **kw: {"ok": True, "phase": "full-runtime", "failures": []},
+            readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+        )
+    assert len([c for c in cmds if "up" in c]) == recreate_cmds_before

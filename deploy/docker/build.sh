@@ -1,21 +1,24 @@
 #!/usr/bin/env sh
-# Build aiagent-md Docker images (D3-F, D4-D, D5-B, R1-01, R1-09).
+# Build aiagent-md Docker images (D3-F, D4-D, D5-B, R1-01, R1-09, R2-07).
 #
 # Usage:
 #   sh deploy/docker/build.sh [--dev] [--all] [--prefix aiagent|ghcr.io/choko510/aiagent]
 #                             [--tag dev] [--platform linux/amd64,linux/arm64]
+#                             [--docker-context default]
 #                             [--verify-entrypoints] [--push]
 #
 # Image naming contract (unified across local builds, GHCR, and deploy/compose/compose.yaml):
 #   ${AIAGENT_IMAGE_PREFIX:-aiagent}/<service>:${TAG:-dev}
 #   Services (7 total): api, runtime, gateways, sentinel, migrate, cell, all
 #
+# Respects DOCKER_CONTEXT / AIAGENT_DOCKER_CONTEXT / --docker-context consistently.
 # Never pushes to any remote registry unless --push is explicitly passed by an operator.
 set -eu
 cd "$(dirname "$0")/../.."
 TAG=${TAG:-dev}
 IMAGE_PREFIX=${AIAGENT_IMAGE_PREFIX:-aiagent}
 PLATFORM=${PLATFORM:-}
+DOCKER_CTX=${DOCKER_CONTEXT:-${AIAGENT_DOCKER_CONTEXT:-}}
 BUILD_DEV=0
 BUILD_ALL=${BUILD_ALL:-0}
 VERIFY_ENTRYPOINTS=0
@@ -31,10 +34,11 @@ while [ $# -gt 0 ]; do
     --registry) shift; IMAGE_PREFIX="${1%/}/aiagent" ;;
     --tag) shift; TAG="$1" ;;
     --platform) shift; PLATFORM="$1" ;;
+    --docker-context) shift; DOCKER_CTX="$1" ;;
     --verify-entrypoints) VERIFY_ENTRYPOINTS=1 ;;
     --push) PUSH=1 ;;
     -h|--help)
-      echo "Usage: sh deploy/docker/build.sh [--dev] [--all] [--prefix aiagent] [--tag dev] [--platform linux/amd64,linux/arm64] [--verify-entrypoints] [--push]"
+      echo "Usage: sh deploy/docker/build.sh [--dev] [--all] [--prefix aiagent] [--tag dev] [--platform linux/amd64,linux/arm64] [--docker-context ctx] [--verify-entrypoints] [--push]"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -42,15 +46,28 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ -n "${DOCKER_HOST:-}" ] && [ -n "$DOCKER_CTX" ] && [ "$DOCKER_CTX" != "default" ]; then
+  echo "build.sh: ERROR: both DOCKER_HOST and DOCKER_CONTEXT ($DOCKER_CTX) are set; unset one to avoid targeting the wrong Docker daemon" >&2
+  exit 2
+fi
+
 img_name() {
   printf '%s/%s:%s' "${IMAGE_PREFIX%/}" "$1" "$TAG"
+}
+
+run_docker() {
+  if [ -n "$DOCKER_CTX" ] && [ "$DOCKER_CTX" != "default" ]; then
+    docker --context "$DOCKER_CTX" "$@"
+  else
+    docker "$@"
+  fi
 }
 
 run_build() {
   dockerfile="$1"; target="$2"; name="$3"; packages="$4"; install_browser="$5"
   tag_ref=$(img_name "$name")
   if [ -n "$PLATFORM" ]; then
-    set -- docker buildx build --platform "$PLATFORM" -f "$dockerfile" \
+    set -- buildx build --platform "$PLATFORM" -f "$dockerfile" \
       --build-arg OCI_REVISION="$REV" \
       --build-arg OCI_CREATED="$CREATED" \
       -t "$tag_ref"
@@ -63,15 +80,15 @@ run_build() {
     else
       set -- "$@" --load
     fi
-    "$@" .
+    run_docker "$@" .
   else
-    set -- docker build -f "$dockerfile" \
+    set -- build -f "$dockerfile" \
       --build-arg OCI_REVISION="$REV" \
       --build-arg OCI_CREATED="$CREATED" \
       -t "$tag_ref"
     if [ -n "$target" ]; then set -- "$@" --target "$target"; fi
     if [ -n "$packages" ]; then set -- "$@" --build-arg PACKAGES="$packages" --build-arg INSTALL_BROWSER="$install_browser"; fi
-    "$@" .
+    run_docker "$@" .
   fi
 }
 
@@ -79,7 +96,7 @@ verify_entrypoint() {
   svc="$1"; check_cmd="$2"
   tag_ref=$(img_name "$svc")
   echo "[verify-entrypoint] $tag_ref"
-  docker run --rm --network none --entrypoint python "$tag_ref" -c "$check_cmd"
+  run_docker run --rm --network none --entrypoint python "$tag_ref" -c "$check_cmd"
 }
 
 if [ "$BUILD_DEV" = "1" ]; then
