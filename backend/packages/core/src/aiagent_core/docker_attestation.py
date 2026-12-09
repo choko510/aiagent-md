@@ -47,6 +47,7 @@ from typing import Any
 DOCKER_ATTESTATION_SCHEMA_VERSION = "2.1"
 DEFAULT_ATTESTATION_TTL_SECONDS = 24 * 3600
 RPC_STATUS_NOT_RUN_IN_BOOTSTRAP = "NOT_RUN_IN_BOOTSTRAP"
+ATTESTATION_FLOOR_FILENAME = "attestation_floor.json"
 
 
 class AttestationPhase(StrEnum):
@@ -258,13 +259,16 @@ def classify_attestation_failures(
         for t in (
             "effective_compose_sha256_mismatch",
             "effective_compose_sha256_missing",
+            "expected_effective_compose_sha256_unset",
             "compose_project_mismatch",
             "compose_project_missing",
             "expected_compose_project_unset",
             "network_security_config_sha256_mismatch",
+            "network_security_config_sha256_missing",
             "deployment_generation_mismatch",
             "attestation_generation_rollback",
             "attestation_generation_missing",
+            "attestation_floor_corrupted",
             "configuration_drift",
         )
     ):
@@ -277,10 +281,20 @@ def classify_attestation_failures(
             "expected_deployment_identity_unset",
             "engine_identity_mismatch",
             "engine_identity_missing",
+            "expected_engine_identity_unset",
+            "attestation_floor_deployment_identity_mismatch",
         )
     ):
         return AttestationFailureReason.DEPLOYMENT_IDENTITY_MISMATCH
-    if any(t in tokens for t in ("signature_invalid", "attestation_hmac_key_missing")):
+    if any(
+        t in tokens
+        for t in (
+            "signature_invalid",
+            "attestation_hmac_key_missing",
+            "attestation_floor_signature_invalid",
+            "attestation_floor_verify_key_missing",
+        )
+    ):
         return AttestationFailureReason.INVALID_SIGNATURE
     if "attestation_expired" in tokens or "expires_at_missing" in tokens:
         return AttestationFailureReason.EXPIRED_ATTESTATION
@@ -562,6 +576,11 @@ def validate_docker_attestation(
             failures.append("effective_compose_sha256_missing")
         if not isinstance(att.get("engineIdentity"), str) or not str(att.get("engineIdentity")).strip():
             failures.append("engine_identity_missing")
+        if (
+            not isinstance(att.get("networkSecurityConfigSha256"), str)
+            or not str(att.get("networkSecurityConfigSha256")).strip()
+        ):
+            failures.append("network_security_config_sha256_missing")
         if not isinstance(container_ids, dict) or not container_ids:
             failures.append("container_ids_missing")
         raw_imgs_req = att.get("imageDigests")
@@ -576,6 +595,10 @@ def validate_docker_attestation(
             failures.append("expected_deployment_identity_unset")
         if not expected_compose_project or not str(expected_compose_project).strip():
             failures.append("expected_compose_project_unset")
+        if not expected_engine_identity or not str(expected_engine_identity).strip():
+            failures.append("expected_engine_identity_unset")
+        if not expected_effective_compose_sha256 or not str(expected_effective_compose_sha256).strip():
+            failures.append("expected_effective_compose_sha256_unset")
 
     if expected_deployment_identity and att.get("deploymentIdentity") != expected_deployment_identity:
         failures.append("deployment_identity_mismatch")
@@ -1860,6 +1883,110 @@ def write_revocation_atomically(target: Path, record: Mapping[str, Any]) -> bool
     except OSError:
         return False
 
+def build_generation_floor(
+    min_generation: int,
+    *,
+    deployment_identity: str = "",
+    signing_key: bytes | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build a signed monotonic attestation generation floor record for restart-safe anti-rollback."""
+    now_dt = now or datetime.now(UTC)
+    record: dict[str, Any] = {
+        "schemaVersion": DOCKER_ATTESTATION_SCHEMA_VERSION,
+        "kind": "attestation_generation_floor",
+        "minAttestationGeneration": max(1, int(min_generation)),
+        "deploymentIdentity": str(deployment_identity or ""),
+        "updatedAt": now_dt.isoformat().replace("+00:00", "Z"),
+    }
+    if signing_key is not None:
+        record = sign_docker_attestation(record, signing_key)
+    return record
+
+
+def verify_generation_floor(
+    floor_data: Mapping[str, Any],
+    *,
+    verify_key: bytes | None,
+    expected_deployment_identity: str | None = None,
+) -> tuple[bool, int | None, tuple[str, ...]]:
+    """Verify a signed attestation generation floor record (fail-closed on tampering or missing key)."""
+    if not isinstance(floor_data, Mapping) or not floor_data:
+        return False, None, ("attestation_floor_corrupted",)
+    raw_gen = floor_data.get("minAttestationGeneration")
+    if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 1:
+        return False, None, ("attestation_floor_corrupted",)
+    if verify_key is None:
+        return False, None, ("attestation_floor_verify_key_missing",)
+    if not verify_docker_attestation_signature(dict(floor_data), verify_key):
+        return False, None, ("attestation_floor_signature_invalid",)
+    floor_dep = str(floor_data.get("deploymentIdentity") or "").strip()
+    if expected_deployment_identity and floor_dep and floor_dep != expected_deployment_identity:
+        return False, None, ("attestation_floor_deployment_identity_mismatch",)
+    return True, raw_gen, ()
+
+
+def read_generation_floor(
+    att_dir: Path,
+    *,
+    verify_key: bytes | None = None,
+    expected_deployment_identity: str | None = None,
+) -> tuple[bool, int | None, tuple[str, ...]]:
+    """Read and cryptographically verify `<att_dir>/attestation_floor.json` if present."""
+    floor_path = att_dir / ATTESTATION_FLOOR_FILENAME
+    if not floor_path.exists():
+        return True, None, ()
+    try:
+        loaded = json.loads(floor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None, ("attestation_floor_corrupted",)
+    if not isinstance(loaded, dict):
+        return False, None, ("attestation_floor_corrupted",)
+    return verify_generation_floor(
+        loaded,
+        verify_key=verify_key,
+        expected_deployment_identity=expected_deployment_identity,
+    )
+
+
+def read_generation_floor_raw(att_dir: Path) -> int:
+    """Read raw `minAttestationGeneration` from `<att_dir>/attestation_floor.json` (0 if absent/unreadable)."""
+    floor_path = att_dir / ATTESTATION_FLOOR_FILENAME
+    if not floor_path.is_file():
+        return 0
+    try:
+        loaded = json.loads(floor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(loaded, dict):
+        return 0
+    raw = loaded.get("minAttestationGeneration")
+    return raw if (isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1) else 0
+
+
+def write_generation_floor_atomically(
+    att_dir: Path,
+    min_generation: int,
+    deployment_identity: str = "",
+    signing_key: bytes | None = None,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Monotonically advance and atomically write signed `<att_dir>/attestation_floor.json`."""
+    if signing_key is None:
+        raise ValueError("signing_key is required to write attestation_floor.json")
+    existing_gen = read_generation_floor_raw(att_dir)
+    next_floor = max(1, int(min_generation), existing_gen)
+    record = build_generation_floor(
+        next_floor,
+        deployment_identity=deployment_identity,
+        signing_key=signing_key,
+        now=now,
+    )
+    _atomic_write_json(att_dir / ATTESTATION_FLOOR_FILENAME, record)
+    return next_floor
+
+
 
 def handle_attestation_failure(
     target: Path,
@@ -1931,11 +2058,17 @@ def handle_attestation_failure(
         eff_sign_key = verify_key
 
     prev_att_gen = existing.get("attestationGeneration")
-    next_att_gen = (
-        (prev_att_gen + 1)
+    prev_gen_val = (
+        prev_att_gen
         if (isinstance(prev_att_gen, int) and not isinstance(prev_att_gen, bool) and prev_att_gen >= 1)
-        else 1
+        else 0
     )
+    mirror = _mirror_attestation_target(target)
+    floor_gen = read_generation_floor_raw(target.parent)
+    if mirror is not None and mirror.parent.is_dir():
+        floor_gen = max(floor_gen, read_generation_floor_raw(mirror.parent))
+    base_gen = max(prev_gen_val, floor_gen)
+    next_att_gen = (base_gen + 1) if base_gen >= 1 else 1
     prev_dep_gen = existing.get("deploymentGeneration")
     eff_dep_gen = (
         prev_dep_gen
@@ -1953,6 +2086,26 @@ def handle_attestation_failure(
         deployment_generation=eff_dep_gen,
     )
     written = write_revocation_atomically(target, revoked_record)
+    if written and eff_sign_key is not None:
+        dep_id = str(existing.get("deploymentIdentity") or "")
+        try:
+            write_generation_floor_atomically(
+                target.parent,
+                next_att_gen,
+                deployment_identity=dep_id,
+                signing_key=eff_sign_key,
+                now=now,
+            )
+            if mirror is not None and mirror.parent.is_dir():
+                write_generation_floor_atomically(
+                    mirror.parent,
+                    next_att_gen,
+                    deployment_identity=dep_id,
+                    signing_key=eff_sign_key,
+                    now=now,
+                )
+        except (OSError, ValueError):
+            pass
     if not written and target.exists():
         # Fallback fail-closed: remove the stale file if we could not atomically write the revocation record.
         try:
@@ -1965,6 +2118,7 @@ def handle_attestation_failure(
         "staleAttestationInvalidated": True,
         "revoked": True,
         "revocationWritten": written,
+        "attestationGeneration": next_att_gen,
         "failureReason": eff_reason.value,
         "failClosed": True,
     }

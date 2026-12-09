@@ -125,17 +125,34 @@ def require_production_safety(component: str, checks: dict[str, bool]) -> None:
 def resolve_attestation_file_path(env: Mapping[str, str] | None = None) -> str:
     """Resolve the active isolation attestation file path.
 
-    Prefers `<AIAGENT_ATTESTATION_DIR>/isolation.json` when present (atomic directory mount so
-    host-side `os.replace()` is immediately visible inside running containers), falling back to
-    `AIAGENT_ISOLATION_ATTESTATION_FILE` and `/etc/aiagent/isolation.json`.
+    In Docker Production (`AIAGENT_PROFILE=production` and `AIAGENT_DEPLOYMENT_MODE=docker`),
+    `AIAGENT_ATTESTATION_DIR` (or `/run/aiagent/attestation` when present as a directory) is the
+    SOLE source of truth with NO fallback to legacy bind-mounted files when missing or corrupted.
+    Legacy KVM, development, and test profiles retain full backward compatibility.
     """
     e = env if env is not None else os.environ
     att_dir = e.get("AIAGENT_ATTESTATION_DIR", "").strip()
+    explicit = e.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
+    eff_profile = e.get("AIAGENT_PROFILE", "production").strip().lower() or "production"
+    eff_mode = e.get("AIAGENT_DEPLOYMENT_MODE", "docker").strip().lower() or "docker"
+
+    if eff_profile == "production" and eff_mode == "docker":
+        if att_dir:
+            return str(Path(att_dir) / "isolation.json")
+        default_dir = Path("/run/aiagent/attestation")
+        if default_dir.is_dir():
+            return str(default_dir / "isolation.json")
+        if explicit:
+            p = Path(explicit)
+            if p.is_dir():
+                return str(p / "isolation.json")
+            return explicit
+        return "/etc/aiagent/isolation.json"
+
     if att_dir:
         candidate = Path(att_dir) / "isolation.json"
         if candidate.is_file():
             return str(candidate)
-    explicit = e.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
     if explicit:
         p = Path(explicit)
         if p.is_dir():
@@ -212,6 +229,32 @@ def _resolve_verify_key_path(e: Mapping[str, str]) -> str:
     )
 
 
+def _read_persisted_hwm(hwm_path: str) -> int:
+    if not hwm_path:
+        return 0
+    try:
+        raw = Path(hwm_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return 0
+    return int(raw) if raw.isdigit() and int(raw) >= 1 else 0
+
+
+def _write_persisted_hwm(hwm_path: str, generation: int) -> None:
+    if not hwm_path or generation < 1:
+        return
+    p = Path(hwm_path)
+    try:
+        current = _read_persisted_hwm(hwm_path)
+        if generation <= current:
+            return
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
+        tmp.write_text(f"{int(generation)}\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
 def _stat_cache_key(
     e: Mapping[str, str],
     *,
@@ -238,6 +281,21 @@ def _stat_cache_key(
             key_mtime_ns = os.stat(key_path).st_mtime_ns
         except OSError:
             key_mtime_ns = -1
+    floor_path = Path(path).parent / docker_attestation.ATTESTATION_FLOOR_FILENAME
+    try:
+        fst = os.stat(floor_path)
+        floor_sig = (fst.st_mtime_ns, fst.st_size)
+    except OSError:
+        floor_sig = (0, 0)
+    hwm_path = e.get("AIAGENT_ATTESTATION_HWM_FILE", "").strip()
+    if hwm_path:
+        try:
+            hst = os.stat(hwm_path)
+            hwm_sig = (hwm_path, hst.st_mtime_ns, hst.st_size)
+        except OSError:
+            hwm_sig = (hwm_path, 0, 0)
+    else:
+        hwm_sig = ("", 0, 0)
     return (
         path,
         st.st_dev,
@@ -246,6 +304,8 @@ def _stat_cache_key(
         st.st_size,
         key_path,
         key_mtime_ns,
+        floor_sig,
+        hwm_sig,
         require_full_runtime,
         require_signature,
         expected_phase,
@@ -281,6 +341,7 @@ def verify_isolation_attestation(
     expected_engine_identity = e.get("AIAGENT_ENGINE_IDENTITY", "").strip() or None
     raw_min_gen = e.get("AIAGENT_MIN_ATTESTATION_GENERATION", "").strip()
     env_min_gen = int(raw_min_gen) if raw_min_gen.isdigit() and int(raw_min_gen) > 0 else None
+    hwm_file = e.get("AIAGENT_ATTESTATION_HWM_FILE", "").strip()
 
     cache_key: tuple[object, ...] | None = None
     if now is None:
@@ -324,15 +385,19 @@ def verify_isolation_attestation(
         return True, ()
 
     verify_key = docker_attestation.load_attestation_verify_key(e)
+    floor_ok, floor_gen, floor_failures = docker_attestation.read_generation_floor(
+        Path(path).parent,
+        verify_key=verify_key,
+        expected_deployment_identity=expected_identity,
+    )
+    if not floor_ok:
+        return False, floor_failures
+
     with _ATTESTATION_CACHE_LOCK:
         seen_hwm = _MAX_SEEN_GENERATION.get(path, 0)
-    eff_min_gen: int | None = None
-    if env_min_gen is not None and seen_hwm > 0:
-        eff_min_gen = max(env_min_gen, seen_hwm)
-    elif env_min_gen is not None:
-        eff_min_gen = env_min_gen
-    elif seen_hwm > 0:
-        eff_min_gen = seen_hwm
+    persisted_hwm = _read_persisted_hwm(hwm_file)
+    floor_candidates = [g for g in (env_min_gen, seen_hwm, floor_gen, persisted_hwm) if g is not None and g > 0]
+    eff_min_gen: int | None = max(floor_candidates) if floor_candidates else None
 
     require_bindings = is_prod and mode == "docker"
     ok, failures = docker_attestation.validate_docker_attestation(
@@ -365,6 +430,8 @@ def verify_isolation_attestation(
             with _ATTESTATION_CACHE_LOCK:
                 if att_gen > _MAX_SEEN_GENERATION.get(path, 0):
                     _MAX_SEEN_GENERATION[path] = att_gen
+            if hwm_file:
+                _write_persisted_hwm(hwm_file, att_gen)
         elif (
             "attestation_revoked" in failures
             and verify_key is not None
@@ -374,6 +441,8 @@ def verify_isolation_attestation(
             with _ATTESTATION_CACHE_LOCK:
                 if att_gen > _MAX_SEEN_GENERATION.get(path, 0):
                     _MAX_SEEN_GENERATION[path] = att_gen
+            if hwm_file:
+                _write_persisted_hwm(hwm_file, att_gen)
 
     if cache_key is not None:
         exp_dt = docker_attestation._parse_iso_utc(att.get("expiresAt") or att.get("expires_at"))
@@ -470,7 +539,7 @@ def check_untrusted_admission_allowed(
         e,
         require_signature=True,
         require_full_runtime=require_full_runtime,
-        now=now_dt,
+        now=now,
     )
     if ok:
         return UntrustedAdmissionDecision(

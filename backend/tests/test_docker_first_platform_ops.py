@@ -1177,10 +1177,12 @@ def test_r3_03_two_stage_renew_drift_triggers_renewal_and_inspection_error_revok
     assert renewed["renewed"] is True
     assert renewed["driftDetected"] is True
     assert renewed["reason"] == "drift_detected"
-    assert renewed["attestation"]["attestationGeneration"] == 2
+    assert renewed["revokedBeforeReattest"] is True
+    # Gen 1 -> immediately revoked at Gen 2 -> Stage B re-attested at Gen 3
+    assert renewed["attestation"]["attestationGeneration"] == 3
     assert any("exec" in c for c in cmds_drift), "Stage B active probes must run on drift"
     saved_after_renew = ops.load_deployment_state(paths.effective_deploy_state_file)
-    assert saved_after_renew is not None and saved_after_renew.attestationGeneration == 2
+    assert saved_after_renew is not None and saved_after_renew.attestationGeneration == 3
 
     # 3. Live inspection failure MUST fail closed and write REVOKED (TRANSIENT_INSPECTION_FAILURE)
     runner_err, _ = _make_drift_mock_runner(fail_inspect=True)
@@ -1438,3 +1440,304 @@ def test_r3_03_repair_runs_renew_unconditionally_and_uninstall_revokes(
     assert uni_out["attestationRevocation"]["revoked"] is True
     iso_revoked = json.loads(paths.isolation_file.read_text(encoding="utf-8"))
     assert iso_revoked["revoked"] is True
+
+
+def test_hotfix_item2_binding_verification_and_min_gen_env_propagation(tmp_path: Path) -> None:
+    """Item 2: bindingVerification distinguishes file-only presence vs live Docker match; min gen propagated."""
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-hf2-bind",
+        composeProject="aiagent",
+        dockerContext="default",
+        dockerEngineId="engine-hf2",
+        profile="production",
+        attestationGeneration=4,
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    cenv = ops._compose_env_for(paths, "production", state=state)
+    assert cenv["AIAGENT_MIN_ATTESTATION_GENERATION"] == "4"
+
+    runner_ok, _ = _make_drift_mock_runner(engine_id="engine-hf2", cid_suffix="1111111111111111")
+    att_res = ops.run_docker_attest(
+        paths,
+        project="aiagent",
+        phase="full-runtime",
+        state=state,
+        docker_bin="docker",
+        runner=runner_ok,
+    )
+    assert att_res["ok"] is True
+    assert att_res["attestationGeneration"] == 5
+
+    # Signed floor file written alongside isolation.json and in attestation/ mirror
+    floor_path = paths.isolation_file.parent / docker_attestation.ATTESTATION_FLOOR_FILENAME
+    assert floor_path.is_file()
+    _, verify_key = ops._resolve_signing_and_verify_keys(paths)
+    ok_fl, fl_gen, fl_fail = docker_attestation.read_generation_floor(
+        paths.isolation_file.parent,
+        verify_key=verify_key,
+        expected_deployment_identity="dep-hf2-bind",
+    )
+    assert ok_fl is True and fl_gen == 5 and fl_fail == ()
+
+    # File-only verification reports fieldPresenceVerified=True, liveEnvironmentMatched=False
+    file_ver = ops.verify_attestation_file(paths.isolation_file, secrets_dir=paths.secrets_dir)
+    assert file_ver["complete"] is True
+    assert file_ver["bindingVerification"]["fieldPresenceVerified"] is True
+    assert file_ver["bindingVerification"]["liveEnvironmentMatched"] is False
+    assert file_ver["bindingVerification"]["verificationScope"] == "file_only"
+
+    # Live drift check with matching environment reports liveEnvironmentMatched=True
+    drift_ok = ops.check_docker_attestation_drift(paths, docker_bin="docker", runner=runner_ok)
+    assert drift_ok["driftDetected"] is False
+    assert drift_ok["bindingVerification"]["fieldPresenceVerified"] is True
+    assert drift_ok["bindingVerification"]["liveEnvironmentMatched"] is True
+    assert drift_ok["bindingVerification"]["checks"]["containerIdsMatched"] is True
+
+    # Live drift check with recreated container reports fieldPresenceVerified=True, liveEnvironmentMatched=False
+    runner_drift, _ = _make_drift_mock_runner(engine_id="engine-hf2", cid_suffix="9999999999999999")
+    drift_bad = ops.check_docker_attestation_drift(paths, docker_bin="docker", runner=runner_drift)
+    assert drift_bad["driftDetected"] is True
+    assert drift_bad["bindingVerification"]["fieldPresenceVerified"] is True
+    assert drift_bad["bindingVerification"]["liveEnvironmentMatched"] is False
+    assert drift_bad["bindingVerification"]["checks"]["containerIdsMatched"] is False
+
+
+def test_hotfix_item3_drift_immediate_revocation_before_stage_b(tmp_path: Path) -> None:
+    """Item 3: On drift, isolation.json is REVOKED and admission is DENIED BEFORE Stage B probes execute."""
+    from aiagent_core import config
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-hf3-revoke",
+        composeProject="aiagent",
+        dockerContext="default",
+        dockerEngineId="engine-hf3",
+        profile="production",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    runner_v1, _ = _make_drift_mock_runner(engine_id="engine-hf3", cid_suffix="1111111111111111")
+    init_res = ops.run_docker_attest(
+        paths,
+        project="aiagent",
+        phase="full-runtime",
+        state=state,
+        ttl_seconds=86400,
+        docker_bin="docker",
+        runner=runner_v1,
+    )
+    assert init_res["ok"] is True
+
+    att_dir = paths.isolation_file.parent / "attestation"
+    att_file = att_dir / "isolation.json"
+    assert att_file.is_file()
+    eff_sha = json.loads(att_file.read_text(encoding="utf-8"))["effectiveComposeSha256"]
+    verify_key_file = paths.secrets_dir / "attestation_verify_key"
+    if not verify_key_file.is_file():
+        verify_key_file = paths.secrets_dir / "attestation_hmac_key"
+
+    runtime_env = {
+        "AIAGENT_PROFILE": "production",
+        "AIAGENT_DEPLOYMENT_MODE": "docker",
+        "AIAGENT_ATTESTATION_DIR": str(att_dir),
+        "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(verify_key_file),
+        "AIAGENT_DEPLOYMENT_IDENTITY": "dep-hf3-revoke",
+        "AIAGENT_COMPOSE_PROJECT": "aiagent",
+        "AIAGENT_ENGINE_IDENTITY": "engine-hf3",
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": eff_sha,
+    }
+    config.clear_attestation_cache()
+    assert config.check_untrusted_admission_allowed("tool-gateway", env=runtime_env).allowed is True
+
+    # Hook Stage B probe_fn to verify disk state & live admission DURING Stage B
+    observed_during_stage_b: dict[str, object] = {}
+
+    def stage_b_probe_hook(project: str, **kwargs: object) -> dict[str, object]:
+        disk_att = json.loads(att_file.read_text(encoding="utf-8"))
+        dec_during = config.check_untrusted_admission_allowed("tool-gateway", env=runtime_env)
+        observed_during_stage_b["phase"] = disk_att.get("attestationPhase")
+        observed_during_stage_b["revoked"] = disk_att.get("revoked")
+        observed_during_stage_b["admission_allowed"] = dec_during.allowed
+        return {
+            "direct_egress_blocked": True,
+            "rpc_authenticated": True,
+            "landlock_enforced": True,
+            "cgroup_enforced": True,
+            "workspace_isolated": True,
+            "seccomp_enforced": True,
+        }
+
+    runner_drifted, _ = _make_drift_mock_runner(engine_id="engine-hf3", cid_suffix="8888888888888888")
+    renewed = ops.renew_docker_attestation(
+        paths,
+        min_remaining_seconds=3600,
+        docker_bin="docker",
+        runner=runner_drifted,
+        probe_fn=stage_b_probe_hook,
+    )
+    assert renewed["ok"] is True
+    assert renewed["revokedBeforeReattest"] is True
+    assert observed_during_stage_b == {
+        "phase": "REVOKED",
+        "revoked": True,
+        "admission_allowed": False,
+    }
+    # After Stage B succeeds, admission is restored with FULL_RUNTIME_VERIFIED
+    dec_after = config.check_untrusted_admission_allowed("tool-gateway", env=runtime_env)
+    assert dec_after.allowed is True
+    assert dec_after.canonical_phase == "FULL_RUNTIME_VERIFIED"
+
+
+def test_hotfix_item3_run_drift_check_fast_path_and_drift_path(tmp_path: Path) -> None:
+    """Item 3: run_drift_check fast-paths when no drift (zero Stage B probes) and revokes immediately on drift."""
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-hf3-dc",
+        composeProject="aiagent",
+        dockerContext="default",
+        dockerEngineId="engine-dc",
+        profile="production",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    runner_v1, _ = _make_drift_mock_runner(engine_id="engine-dc", cid_suffix="1111111111111111")
+    assert (
+        ops.run_docker_attest(
+            paths, project="aiagent", phase="full-runtime", state=state, docker_bin="docker", runner=runner_v1
+        )["ok"]
+        is True
+    )
+
+    stage_b_called = {"count": 0}
+
+    def counting_probe(*args: object, **kwargs: object) -> dict[str, object]:
+        stage_b_called["count"] += 1
+        return {
+            "direct_egress_blocked": True,
+            "rpc_authenticated": True,
+            "landlock_enforced": True,
+            "cgroup_enforced": True,
+            "workspace_isolated": True,
+            "seccomp_enforced": True,
+        }
+
+    # 1. Fast path: no drift -> zero Stage B probes, low latency
+    fast = ops.run_drift_check(paths, docker_bin="docker", runner=runner_v1, probe_fn=counting_probe)
+    assert fast["ok"] is True
+    assert fast["driftDetected"] is False
+    assert fast["revoked"] is False
+    assert fast["renewed"] is False
+    assert isinstance(fast["elapsedMs"], float) and fast["elapsedMs"] >= 0.0
+    assert stage_b_called["count"] == 0
+
+    # 2. Drift path with re_attest_on_drift=False -> immediate revoke, no Stage B
+    runner_v2, _ = _make_drift_mock_runner(engine_id="engine-dc", cid_suffix="7777777777777777")
+    rev_only = ops.run_drift_check(
+        paths,
+        re_attest_on_drift=False,
+        docker_bin="docker",
+        runner=runner_v2,
+        probe_fn=counting_probe,
+    )
+    assert rev_only["ok"] is False
+    assert rev_only["driftDetected"] is True
+    assert rev_only["revoked"] is True
+    assert rev_only["renewed"] is False
+    assert stage_b_called["count"] == 0
+    assert json.loads(paths.isolation_file.read_text(encoding="utf-8"))["attestationPhase"] == "REVOKED"
+
+    # 3. Drift path with re_attest_on_drift=True -> immediate revoke then Stage B re-attest
+    reattested = ops.run_drift_check(
+        paths,
+        re_attest_on_drift=True,
+        docker_bin="docker",
+        runner=runner_v2,
+        probe_fn=counting_probe,
+    )
+    assert reattested["ok"] is True
+    assert reattested["driftDetected"] is True
+    assert reattested["revokedBeforeReattest"] is True
+    assert reattested["renewed"] is True
+    assert stage_b_called["count"] == 1
+
+
+def test_hotfix_item3_separated_drift_and_renewal_schedules(tmp_path: Path) -> None:
+    """Item 3: Separated drift check (1m) and full renewal (6h) schedules across systemd, cron, and windows."""
+    import subprocess
+
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-hf3-sched",
+        composeProject="proj-sep",
+        dockerContext="prod-ctx",
+        profile="production",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    sched = ops.generate_renewal_schedule(paths, fmt="all", interval_hours=6, drift_interval_minutes=1, state=state)
+    assert sched["intervalHours"] == 6
+    assert sched["driftIntervalMinutes"] == 1
+    assert "OnUnitActiveSec=6h" in sched["snippets"]["systemd"]["timerUnit"]
+    assert "OnUnitActiveSec=1min" in sched["snippets"]["systemd"]["driftTimerUnit"]
+    assert "attest-drift-check" in sched["snippets"]["systemd"]["driftServiceUnit"]
+    assert sched["snippets"]["systemd"]["driftUnitName"] == "aiagent-attest-drift-proj-sep"
+    assert "* * * * *" in sched["snippets"]["cron"]["driftEntry"]
+    assert "# aiagent-attest-drift:proj-sep" in sched["snippets"]["cron"]["driftEntry"]
+    assert sched["snippets"]["windows"]["driftTaskName"] == "AIAgentAttestationDrift-proj-sep"
+    assert "New-TimeSpan -Minutes 1" in sched["snippets"]["windows"]["driftPowershell"]
+
+    xdg_dir = tmp_path / "xdg"
+    test_env = {"XDG_CONFIG_HOME": str(xdg_dir), "HOME": str(tmp_path)}
+
+    def sys_runner(cmd: list[str], env: dict[str, str] | None, timeout: int) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["systemctl", "--user", "show-environment"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="HOME=/tmp/t\n", stderr="")
+        if cmd[:3] == ["systemctl", "--user", "is-active"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+        if cmd[:2] == ["crontab", "-l"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no crontab for user")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    inst = ops.install_renewal_schedule(
+        paths, state=state, fmt="auto", interval_hours=6, drift_interval_minutes=2, runner=sys_runner, env=test_env
+    )
+    assert inst["ok"] is True and inst["backend"] == "systemd-user"
+    assert Path(inst["driftServicePath"]).is_file() and Path(inst["driftTimerPath"]).is_file()
+    assert "OnUnitActiveSec=2min" in Path(inst["driftTimerPath"]).read_text(encoding="utf-8")
+
+    st = ops.renewal_schedule_status(paths, state=state, runner=sys_runner, env=test_env)
+    assert st["installed"] is True and st["driftInstalled"] is True
+    assert st["systemd"]["driftInstalled"] is True and st["systemd"]["driftActive"] is True
+
+    uni = ops.uninstall_renewal_schedule(paths, state=state, fmt="auto", runner=sys_runner, env=test_env)
+    assert uni["ok"] is True
+    assert not Path(inst["driftServicePath"]).exists() and not Path(inst["driftTimerPath"]).exists()
+
+    # Crontab idempotent install/uninstall of both markers
+    crontab_store = {"text": ""}
+
+    def cron_runner(cmd: list[str], env: dict[str, str] | None, timeout: int) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "systemctl":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no bus")
+        if cmd == ["crontab", "-l"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=crontab_store["text"], stderr="")
+        if len(cmd) == 2 and cmd[0] == "crontab":
+            crontab_store["text"] = Path(cmd[1]).read_text(encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    ops.install_renewal_schedule(paths, state=state, fmt="auto", runner=cron_runner, env=test_env)
+    ops.install_renewal_schedule(paths, state=state, fmt="auto", runner=cron_runner, env=test_env)
+    assert crontab_store["text"].count("# aiagent-attest-renew:proj-sep") == 1
+    assert crontab_store["text"].count("# aiagent-attest-drift:proj-sep") == 1
+    st_c = ops.renewal_schedule_status(paths, state=state, runner=cron_runner, env=test_env)
+    assert st_c["crontab"]["entryCount"] == 1 and st_c["crontab"]["driftEntryCount"] == 1
+
+    ops.uninstall_renewal_schedule(paths, state=state, fmt="auto", runner=cron_runner, env=test_env)
+    assert "# aiagent-attest-renew:proj-sep" not in crontab_store["text"]
+    assert "# aiagent-attest-drift:proj-sep" not in crontab_store["text"]
+
+    # CLI attest-drift-check --dry-run
+    rc = ops.main(["--repo-root", str(paths.repo_root), "attest-drift-check", "--dry-run"])
+    assert rc == 0

@@ -54,6 +54,13 @@ UNAVAILABLE = "unavailable_in_environment"
 NOT_VERIFIED = "NOT_VERIFIED"
 NOT_APPLICABLE = "NOT_APPLICABLE"
 
+REQUIRED_BINDING_ENV_VARS: tuple[str, ...] = (
+    "AIAGENT_DEPLOYMENT_IDENTITY",
+    "AIAGENT_COMPOSE_PROJECT",
+    "AIAGENT_ENGINE_IDENTITY",
+    "AIAGENT_EFFECTIVE_COMPOSE_SHA256",
+)
+
 PROVIDER_MODE_FIXTURE = "local_test_fixture_via_sentinel"
 PROVIDER_MODE_UNCONFIGURED = "unconfigured_or_external"
 LIVE_EXTERNAL_PROVIDER_VERIFIED = False
@@ -2260,6 +2267,23 @@ def _load_bench_attestation_keys(compose_dir: Path) -> tuple[bytes, bytes] | Non
     return key, key
 
 
+def build_bench_binding_env(
+    *,
+    project: str,
+    compose_dir: Path,
+    engine_identity: str,
+    effective_compose_sha256: str = "",
+) -> dict[str, str]:
+    """Build the canonical binding environment variables for Docker Compose production benchmarks."""
+    return {
+        "AIAGENT_DEPLOYMENT_IDENTITY": f"bench-{project}",
+        "AIAGENT_COMPOSE_PROJECT": project,
+        "AIAGENT_ENGINE_IDENTITY": engine_identity,
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": effective_compose_sha256,
+        "AIAGENT_ATTESTATION_HOST_DIR": str(compose_dir / "attestation"),
+    }
+
+
 def _query_bench_engine_identity() -> str:
     proc = _run_cmd(["docker", "info", "--format", "{{.ID}}"], timeout=15.0)
     if proc.returncode == 0 and proc.stdout.strip():
@@ -2270,12 +2294,17 @@ def _query_bench_engine_identity() -> str:
 def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: str) -> None:
     """Perform non-circular cold bootstrap isolation attestation before production `compose up`."""
     compose_dir = compose_files[0].resolve().parent
-    (compose_dir / "attestation").mkdir(parents=True, exist_ok=True)
+    att_dir = compose_dir / "attestation"
+    att_dir.mkdir(parents=True, exist_ok=True)
+    att_dir_iso = att_dir / "isolation.json"
     iso_path = compose_dir / "isolation.json"
     keys = _load_bench_attestation_keys(compose_dir)
     if keys is None:
         return
     signing_key, verify_key = keys
+    if not att_dir_iso.exists():
+        att_dir_iso.write_text("{}\n", encoding="utf-8")
+        os.chmod(att_dir_iso, 0o644)
     if not iso_path.exists():
         iso_path.write_text("{}\n", encoding="utf-8")
         os.chmod(iso_path, 0o644)
@@ -2364,8 +2393,14 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         compose_files=tuple(compose_files),
     )
     engine_id = _query_bench_engine_identity()
-    os.environ["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = effective_sha
-    os.environ["AIAGENT_ENGINE_IDENTITY"] = engine_id
+    os.environ.update(
+        build_bench_binding_env(
+            project=project,
+            compose_dir=compose_dir,
+            engine_identity=engine_id,
+            effective_compose_sha256=effective_sha,
+        )
+    )
     att = docker_attestation.evaluate_container_posture(
         containers,
         internal_networks=internal_nets,
@@ -2385,15 +2420,20 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         probe_details=probes.get("details") if isinstance(probes.get("details"), dict) else None,
     )
     signed_att = docker_attestation.sign_docker_attestation(att, signing_key)
-    ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=verify_key)
+    ok, failures = docker_attestation.write_attestation_atomically(att_dir_iso, signed_att, verify_key=verify_key)
     if not ok:
         raise RuntimeError(f"bench bootstrap attestation invalid: {', '.join(failures)}")
-    os.chmod(iso_path, 0o644)
+    os.chmod(att_dir_iso, 0o644)
+    if iso_path.exists():
+        os.chmod(iso_path, 0o644)
 
 
 def _upgrade_full_runtime_attestation(compose_files: list[Path], project: str) -> None:
     """Upgrade bootstrap attestation to FULL_RUNTIME_VERIFIED once all containers are running."""
     compose_dir = compose_files[0].resolve().parent
+    att_dir = compose_dir / "attestation"
+    att_dir.mkdir(parents=True, exist_ok=True)
+    att_dir_iso = att_dir / "isolation.json"
     iso_path = compose_dir / "isolation.json"
     keys = _load_bench_attestation_keys(compose_dir)
     if keys is None:
@@ -2422,8 +2462,14 @@ def _upgrade_full_runtime_attestation(compose_files: list[Path], project: str) -
         compose_files=tuple(compose_files),
     )
     engine_id = _query_bench_engine_identity()
-    os.environ["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = effective_sha
-    os.environ["AIAGENT_ENGINE_IDENTITY"] = engine_id
+    os.environ.update(
+        build_bench_binding_env(
+            project=project,
+            compose_dir=compose_dir,
+            engine_identity=engine_id,
+            effective_compose_sha256=effective_sha,
+        )
+    )
     att = docker_attestation.evaluate_container_posture(
         containers,
         internal_networks=internal_nets,
@@ -2443,9 +2489,12 @@ def _upgrade_full_runtime_attestation(compose_files: list[Path], project: str) -
         probe_details=probes.get("details") if isinstance(probes.get("details"), dict) else None,
     )
     signed_att = docker_attestation.sign_docker_attestation(att, signing_key)
-    ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=verify_key)
+    ok, failures = docker_attestation.write_attestation_atomically(att_dir_iso, signed_att, verify_key=verify_key)
     if not ok:
         raise RuntimeError(f"bench full-runtime attestation invalid: {', '.join(failures)}")
+    os.chmod(att_dir_iso, 0o644)
+    if iso_path.exists():
+        os.chmod(iso_path, 0o644)
 
 
 def _stage_provider_fixture(compose_dir: Path) -> tuple[Path, dict[str, str], Path]:
@@ -2589,10 +2638,21 @@ def benchmark_profile(
         "AIAGENT_EFFECTIVE_COMPOSE_SHA256",
     ):
         prev_env[extra_k] = os.environ.get(extra_k)
-    os.environ["AIAGENT_DEPLOYMENT_IDENTITY"] = f"bench-{project}"
-    os.environ["AIAGENT_COMPOSE_PROJECT"] = project
-    os.environ["AIAGENT_ENGINE_IDENTITY"] = _query_bench_engine_identity()
-    os.environ["AIAGENT_ATTESTATION_HOST_DIR"] = str(compose_dir / "attestation")
+    existing_sha = ""
+    att_iso_cand = compose_dir / "attestation" / "isolation.json"
+    if att_iso_cand.is_file():
+        try:
+            existing_sha = str(json.loads(att_iso_cand.read_text(encoding="utf-8")).get("effectiveComposeSha256") or "")
+        except ValueError:
+            existing_sha = ""
+    os.environ.update(
+        build_bench_binding_env(
+            project=project,
+            compose_dir=compose_dir,
+            engine_identity=_query_bench_engine_identity(),
+            effective_compose_sha256=existing_sha,
+        )
+    )
 
     fixture_tmp: Path | None = None
     provider_mode = PROVIDER_MODE_FIXTURE if provider_fixture else PROVIDER_MODE_UNCONFIGURED

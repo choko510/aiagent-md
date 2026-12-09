@@ -14,9 +14,9 @@
 # No service mounts /var/run/docker.sock. Control services run non-root (10001), read-only rootfs,
 # cap_drop ALL, no-new-privileges, with explicit CPU/RAM/PID limits.
 # Production start-up fails closed without a verified Docker isolation attestation (`aiagent-ops docker-attest`).
-# Directory mount `/run/aiagent/attestation:ro` ensures host-side atomic `os.replace()` updates and
-# revocations are immediately visible inside running containers (with legacy `/run/aiagent/isolation.json`
-# fallback preserved for compose.prod-e2e.test.yaml and compose.kvm-legacy.yaml).
+# Directory mount `/run/aiagent/attestation:ro` is the sole attestation source of truth in Docker Production,
+# ensuring host-side atomic `os.replace()` updates and revocations are immediately visible inside running containers
+# (legacy `/run/aiagent/isolation.json` is configured exclusively by compose.kvm-legacy.yaml).
 name: aiagent
 
 x-hardening: &hardening
@@ -34,15 +34,14 @@ x-hardening: &hardening
     AIAGENT_HEALTH_HOST: 0.0.0.0
     AIAGENT_HEALTH_PORT: "9100"
     AIAGENT_ATTESTATION_DIR: /run/aiagent/attestation
-    AIAGENT_ISOLATION_ATTESTATION_FILE: /run/aiagent/isolation.json
     AIAGENT_ATTESTATION_VERIFY_KEY_FILE: /run/secrets/attestation_verify_key
     AIAGENT_DEPLOYMENT_IDENTITY: ${AIAGENT_DEPLOYMENT_IDENTITY:-}
     AIAGENT_COMPOSE_PROJECT: ${AIAGENT_COMPOSE_PROJECT:-aiagent}
     AIAGENT_EFFECTIVE_COMPOSE_SHA256: ${AIAGENT_EFFECTIVE_COMPOSE_SHA256:-}
     AIAGENT_ENGINE_IDENTITY: ${AIAGENT_ENGINE_IDENTITY:-}
+    AIAGENT_MIN_ATTESTATION_GENERATION: ${AIAGENT_MIN_ATTESTATION_GENERATION:-1}
   volumes:
     - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
-    - ${AIAGENT_ISOLATION_HOST_FILE:-./isolation.json}:/run/aiagent/isolation.json:ro
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9100/readyz', timeout=3).status == 200 else 1)"]
     interval: 15s
@@ -190,7 +189,6 @@ services:
       AIAGENT_API_PORT: "8080"
     volumes:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
-      - ${AIAGENT_ISOLATION_HOST_FILE:-./isolation.json}:/run/aiagent/isolation.json:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones
     command: ["python", "-m", "aiagent_api.app"]
     healthcheck:
@@ -274,7 +272,6 @@ services:
       MEM0_TELEMETRY: "false"
     volumes:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
-      - ${AIAGENT_ISOLATION_HOST_FILE:-./isolation.json}:/run/aiagent/isolation.json:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones:ro
     command: ["python", "-m", "aiagent_gateways.servers", "model"]
     deploy: {resources: {limits: {cpus: "0.75", memory: 384m, pids: 256}}}
@@ -329,7 +326,6 @@ services:
       AIAGENT_EGRESS_STATIC_TOKENS_FILE: /run/secrets/egress_static_tokens
     volumes:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
-      - ${AIAGENT_ISOLATION_HOST_FILE:-./isolation.json}:/run/aiagent/isolation.json:ro
       - ./egress.json:/run/aiagent/egress.json:ro
     command: ["python", "-m", "aiagent_sentinel.main"]
     deploy: {resources: {limits: {cpus: "0.5", memory: 192m, pids: 128}}}

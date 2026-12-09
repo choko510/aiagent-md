@@ -16,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("doctor", "bootstrap", "install", "start", "stop", "restart", "status", "logs", "update", "backup", "restore", "attest-renew", "renew-schedule")]
+    [ValidateSet("doctor", "bootstrap", "install", "start", "stop", "restart", "status", "logs", "update", "backup", "restore", "attest-renew", "attest-drift-check", "renew-schedule")]
     [string]$Action = "doctor",
 
     [ValidateSet("", "core-2g", "standard-4g", "expanded-8g")]
@@ -37,6 +37,7 @@ param(
     [ValidateSet("print", "install", "uninstall", "status")]
     [string]$ScheduleAction = "print",
     [int]$IntervalHours = 6,
+    [int]$DriftIntervalMinutes = 1,
     [int]$MinRemainingSeconds = 7200,
     [string]$BackupFile = ""
 )
@@ -235,12 +236,20 @@ try {
         return "AIAgentAttestationRenew-$EffProject"
     }
 
+    function Get-DriftTaskName {
+        return "AIAgentAttestationDrift-$EffProject"
+    }
+
     function Register-RenewalScheduledTask {
         param([string]$EffectiveContext = "default", [string]$DeploymentIdentity = "")
         if ($IntervalHours -lt 1 -or $IntervalHours -gt 24) {
             throw "Invalid IntervalHours '$IntervalHours': must be between 1 and 24."
         }
+        if ($DriftIntervalMinutes -lt 1 -or $DriftIntervalMinutes -gt 60) {
+            throw "Invalid DriftIntervalMinutes '$DriftIntervalMinutes': must be between 1 and 60."
+        }
         $taskName = Get-RenewalTaskName
+        $driftTaskName = Get-DriftTaskName
         $pyExe = Resolve-PythonExe
         $opsScript = Join-Path $PSScriptRoot "aiagent-ops.py"
         $argList = @(
@@ -255,38 +264,60 @@ try {
         }
         $argList += @("--min-remaining-seconds", "$MinRemainingSeconds")
         $argString = ($argList -join " ")
+
+        $driftArgList = @(
+            "`"$opsScript`"",
+            "attest-drift-check",
+            "--repo-root", "`"$RepoRoot`"",
+            "--project", $EffProject,
+            "--docker-context", $EffectiveContext
+        )
+        if ($DeploymentIdentity) {
+            $driftArgList += @("--expected-deployment-identity", $DeploymentIdentity)
+        }
+        $driftArgString = ($driftArgList -join " ")
+
         if ($DryRun) {
             Write-Host "[aiagent-win] [dry-run] Would register ScheduledTask '$taskName' every ${IntervalHours}h: $pyExe $argString"
+            Write-Host "[aiagent-win] [dry-run] Would register ScheduledTask '$driftTaskName' every ${DriftIntervalMinutes}m: $pyExe $driftArgString"
             return
         }
         $actionObj = New-ScheduledTaskAction -Execute $pyExe -Argument $argString -WorkingDirectory $RepoRoot
         $triggerObj = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours $IntervalHours)
         Register-ScheduledTask -TaskName $taskName -Action $actionObj -Trigger $triggerObj -Description "Periodic aiagent-md Docker isolation attestation renewal ($EffProject)" -Force | Out-Null
-        Write-Host "[aiagent-win] Registered ScheduledTask '$taskName' (interval=${IntervalHours}h, minRemaining=${MinRemainingSeconds}s)."
+
+        $driftActionObj = New-ScheduledTaskAction -Execute $pyExe -Argument $driftArgString -WorkingDirectory $RepoRoot
+        $driftTriggerObj = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes $DriftIntervalMinutes)
+        Register-ScheduledTask -TaskName $driftTaskName -Action $driftActionObj -Trigger $driftTriggerObj -Description "High-frequency aiagent-md Docker attestation drift check ($EffProject)" -Force | Out-Null
+        Write-Host "[aiagent-win] Registered ScheduledTasks '$taskName' (${IntervalHours}h) and '$driftTaskName' (${DriftIntervalMinutes}m)."
     }
 
     function Unregister-RenewalScheduledTask {
         $taskName = Get-RenewalTaskName
+        $driftTaskName = Get-DriftTaskName
         if ($DryRun) {
-            Write-Host "[aiagent-win] [dry-run] Would unregister ScheduledTask '$taskName'"
+            Write-Host "[aiagent-win] [dry-run] Would unregister ScheduledTasks '$taskName' and '$driftTaskName'"
             return
         }
-        $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($existing) {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
-            Write-Host "[aiagent-win] Unregistered ScheduledTask '$taskName'."
-        } else {
-            Write-Host "[aiagent-win] ScheduledTask '$taskName' is not installed."
+        foreach ($name in @($taskName, $driftTaskName)) {
+            $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            if ($existing) {
+                Unregister-ScheduledTask -TaskName $name -Confirm:$false
+                Write-Host "[aiagent-win] Unregistered ScheduledTask '$name'."
+            } else {
+                Write-Host "[aiagent-win] ScheduledTask '$name' is not installed."
+            }
         }
     }
 
     function Get-RenewalScheduledTaskStatus {
-        $taskName = Get-RenewalTaskName
-        $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($existing) {
-            Write-Host "[aiagent-win] ScheduledTask '$taskName': installed (State=$($existing.State))."
-        } else {
-            Write-Host "[aiagent-win] ScheduledTask '$taskName': not installed."
+        foreach ($name in @((Get-RenewalTaskName), (Get-DriftTaskName))) {
+            $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            if ($existing) {
+                Write-Host "[aiagent-win] ScheduledTask '$name': installed (State=$($existing.State))."
+            } else {
+                Write-Host "[aiagent-win] ScheduledTask '$name': not installed."
+            }
         }
     }
 
@@ -295,7 +326,7 @@ try {
         $depId = if ($SavedState -and $SavedState.deploymentIdentity) { "$($SavedState.deploymentIdentity)" } else { "" }
         switch ($ScheduleAction) {
             "print" {
-                $printArgs = @("renew-schedule", "--format", "windows", "--project", $EffProject, "--interval-hours", "$IntervalHours", "--min-remaining-seconds", "$MinRemainingSeconds", "--print")
+                $printArgs = @("renew-schedule", "--format", "windows", "--project", $EffProject, "--interval-hours", "$IntervalHours", "--drift-interval-minutes", "$DriftIntervalMinutes", "--min-remaining-seconds", "$MinRemainingSeconds", "--print")
                 if ($EffContext) { $printArgs += @("--docker-context", $EffContext) }
                 Invoke-AiagentOps -OpsArgs $printArgs
             }
@@ -425,6 +456,11 @@ try {
             $attArgs = @("attest-renew", "--project", $EffProject)
             if ($DryRun) { $attArgs += "--dry-run" }
             Invoke-AiagentOps -OpsArgs $attArgs
+        }
+        "attest-drift-check" {
+            $driftArgs = @("attest-drift-check", "--project", $EffProject)
+            if ($DryRun) { $driftArgs += "--dry-run" }
+            Invoke-AiagentOps -OpsArgs $driftArgs
         }
         "update" {
             Write-Host "[aiagent-win] Running operator-controlled update lifecycle via aiagent-ops (no unattended auto-updates)..."

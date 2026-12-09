@@ -106,6 +106,8 @@ def test_docker_attestation_valid_and_signed(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setenv("AIAGENT_ATTESTATION_HMAC_KEY_FILE", str(key_file))
     monkeypatch.setenv("AIAGENT_DEPLOYMENT_IDENTITY", "dep-valid-001")
     monkeypatch.setenv("AIAGENT_COMPOSE_PROJECT", "aiagent")
+    monkeypatch.setenv("AIAGENT_ENGINE_IDENTITY", "default")
+    monkeypatch.setenv("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "a" * 64)
     config.clear_attestation_cache()
     config.require_isolation("api")  # must not raise
 
@@ -447,6 +449,8 @@ def test_r1_05_attestation_binding_fields_and_mismatch_rejection(
         "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(key_file),
         "AIAGENT_DEPLOYMENT_IDENTITY": "deploy-id-001",
         "AIAGENT_COMPOSE_PROJECT": "aiagent-prod",
+        "AIAGENT_ENGINE_IDENTITY": "desktop-linux",
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": compose_sha,
     }
     v_ok, v_fail = config.verify_isolation_attestation(env_ok)
     assert v_ok is True and v_fail == ()
@@ -500,6 +504,8 @@ def test_r1_05_key_separation_ed25519_and_verify_key_file(tmp_path: Path, monkey
     monkeypatch.setenv("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", str(verify_file))
     monkeypatch.setenv("AIAGENT_DEPLOYMENT_IDENTITY", "dep-ed25519-001")
     monkeypatch.setenv("AIAGENT_COMPOSE_PROJECT", "aiagent")
+    monkeypatch.setenv("AIAGENT_ENGINE_IDENTITY", "default")
+    monkeypatch.setenv("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "b" * 64)
     monkeypatch.delenv("AIAGENT_ATTESTATION_HMAC_KEY_FILE", raising=False)
     config.clear_attestation_cache()
     config.require_isolation("api")
@@ -720,6 +726,8 @@ def test_r2_01_revocation_prevents_stale_reuse_across_all_security_violations(tm
         "AIAGENT_ATTESTATION_HMAC_KEY_FILE": str(key_file),
         "AIAGENT_DEPLOYMENT_IDENTITY": "dep-r2-01",
         "AIAGENT_COMPOSE_PROJECT": "aiagent-r2",
+        "AIAGENT_ENGINE_IDENTITY": "default",
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "c" * 64,
     }
 
     att = docker_attestation.evaluate_container_posture(
@@ -1081,6 +1089,7 @@ def test_r2_03_phase_separation_canonical_digest_and_container_drift(tmp_path: P
         "AIAGENT_ATTESTATION_HMAC_KEY_FILE": str(key_file),
         "AIAGENT_DEPLOYMENT_IDENTITY": "dep-r2-03",
         "AIAGENT_COMPOSE_PROJECT": "aiagent",
+        "AIAGENT_ENGINE_IDENTITY": "default",
         "AIAGENT_EFFECTIVE_COMPOSE_SHA256": d_a,
     }
 
@@ -1680,3 +1689,243 @@ def test_canonical_compose_digest_strips_top_level_x_extension_self_referential_
     d1 = docker_attestation.compute_canonical_compose_digest(json.dumps(base))
     d2 = docker_attestation.compute_canonical_compose_digest(json.dumps(hydrated))
     assert d1 == d2
+
+
+def test_hotfix_item1_docker_prod_no_legacy_fallback_and_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 1: Docker Production NEVER falls back to legacy bind-mount file when AIAGENT_ATTESTATION_DIR is set."""
+    att_dir = tmp_path / "attestation"
+    att_dir.mkdir()
+    legacy_file = tmp_path / "legacy_isolation.json"
+
+    key = secrets.token_bytes(32)
+    key_file = tmp_path / "verify.key"
+    key_file.write_text(key.hex(), encoding="utf-8")
+
+    att = docker_attestation.evaluate_container_posture(
+        _make_healthy_containers(),
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+        deployment_identity="dep-hf1",
+        compose_project="aiagent-hf1",
+        engine_identity="eng-hf1",
+        effective_compose_sha256="f" * 64,
+        attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+    )
+    signed = docker_attestation.sign_docker_attestation(att, key)
+    # Place a VALID signed attestation ONLY in the legacy file, NOT in att_dir!
+    legacy_file.write_text(json.dumps(signed), encoding="utf-8")
+
+    prod_env = {
+        "AIAGENT_PROFILE": "production",
+        "AIAGENT_DEPLOYMENT_MODE": "docker",
+        "AIAGENT_ATTESTATION_DIR": str(att_dir),
+        "AIAGENT_ISOLATION_ATTESTATION_FILE": str(legacy_file),
+        "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(key_file),
+        "AIAGENT_DEPLOYMENT_IDENTITY": "dep-hf1",
+        "AIAGENT_COMPOSE_PROJECT": "aiagent-hf1",
+        "AIAGENT_ENGINE_IDENTITY": "eng-hf1",
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "f" * 64,
+    }
+    config.clear_attestation_cache()
+    assert config.resolve_attestation_file_path(prod_env) == str(att_dir / "isolation.json")
+    dec_missing = config.check_untrusted_admission_allowed("api", env=prod_env)
+    assert dec_missing.allowed is False
+    assert "attestation_missing" in dec_missing.failures
+
+    # Atomic replace into att_dir -> immediate visibility
+    ok_w, fail_w = docker_attestation.write_attestation_atomically(att_dir / "isolation.json", signed, verify_key=key)
+    assert ok_w is True and fail_w == ()
+    dec_ok = config.check_untrusted_admission_allowed("api", env=prod_env)
+    assert dec_ok.allowed is True
+
+    # Delete attestation from att_dir -> fail-closed immediately (NO fallback to valid legacy_file!)
+    (att_dir / "isolation.json").unlink()
+    dec_del = config.check_untrusted_admission_allowed("api", env=prod_env)
+    assert dec_del.allowed is False
+    assert "attestation_missing" in dec_del.failures
+
+    # Legacy KVM, development, and test profiles retain full fallback compatibility
+    kvm_file = tmp_path / "kvm_iso.json"
+    kvm_file.write_text(
+        json.dumps(
+            {
+                "mode": "kvm",
+                "trusted_control_vm": True,
+                "untrusted_execution_vm_separate_kernel": True,
+                "egress_only_via_sentinel": True,
+                "no_docker_socket": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    kvm_env = {
+        "AIAGENT_PROFILE": "production",
+        "AIAGENT_DEPLOYMENT_MODE": "kvm",
+        "AIAGENT_ATTESTATION_DIR": str(att_dir),
+        "AIAGENT_ISOLATION_ATTESTATION_FILE": str(kvm_file),
+    }
+    assert config.resolve_attestation_file_path(kvm_env) == str(kvm_file)
+    ok_kvm, fail_kvm = config.verify_isolation_attestation(kvm_env)
+    assert ok_kvm is True and fail_kvm == ()
+
+    for non_prod in ("development", "test"):
+        np_env = {
+            "AIAGENT_PROFILE": non_prod,
+            "AIAGENT_DEPLOYMENT_MODE": "docker",
+            "AIAGENT_ATTESTATION_DIR": str(att_dir),
+            "AIAGENT_ISOLATION_ATTESTATION_FILE": str(legacy_file),
+        }
+        assert config.resolve_attestation_file_path(np_env) == str(legacy_file)
+
+
+def test_hotfix_item1_compose_files_enforce_directory_mount_only() -> None:
+    """Item 1: Compose files mount only attestation directory in Docker Production and preserve KVM legacy."""
+    compose_dir = Path(__file__).resolve().parents[2] / "deploy" / "compose"
+    prod_compose = (compose_dir / "compose.yaml").read_text(encoding="utf-8")
+    assert "AIAGENT_ISOLATION_ATTESTATION_FILE:" not in prod_compose
+    assert "AIAGENT_ISOLATION_HOST_FILE" not in prod_compose
+    assert "AIAGENT_ATTESTATION_DIR: /run/aiagent/attestation" in prod_compose
+    assert "AIAGENT_MIN_ATTESTATION_GENERATION: ${AIAGENT_MIN_ATTESTATION_GENERATION:-1}" in prod_compose
+
+    e2e_compose = (compose_dir / "compose.prod-e2e.test.yaml").read_text(encoding="utf-8")
+    assert "AIAGENT_ISOLATION_HOST_FILE" not in e2e_compose
+    assert "${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro" in e2e_compose
+
+    kvm_compose = (compose_dir / "compose.kvm-legacy.yaml").read_text(encoding="utf-8")
+    assert kvm_compose.count('AIAGENT_ATTESTATION_DIR: ""') == 6
+    assert kvm_compose.count("AIAGENT_ISOLATION_ATTESTATION_FILE: /run/aiagent/isolation.json") == 6
+
+
+def test_hotfix_item2_all_four_bindings_and_restart_safe_anti_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 2: All 4 expected bindings + networkSecurityConfigSha256 fail closed; signed floor + HWM survive restarts."""
+    target, priv_pem, pub_pem, base_att = _setup_ed25519_env(tmp_path, monkeypatch, generation=3)
+    signed = docker_attestation.sign_docker_attestation(base_att, priv_pem)
+
+    # All 4 expected bindings unset -> all 4 failure tokens emitted
+    ok_u, fail_u = docker_attestation.validate_docker_attestation(
+        signed,
+        hmac_key=pub_pem,
+        require_bindings=True,
+        expected_deployment_identity=None,
+        expected_compose_project=None,
+        expected_engine_identity=None,
+        expected_effective_compose_sha256=None,
+    )
+    assert ok_u is False
+    assert "expected_deployment_identity_unset" in fail_u
+    assert "expected_compose_project_unset" in fail_u
+    assert "expected_engine_identity_unset" in fail_u
+    assert "expected_effective_compose_sha256_unset" in fail_u
+
+    # Classification checks
+    assert (
+        docker_attestation.classify_attestation_failures(["expected_engine_identity_unset"])
+        == docker_attestation.AttestationFailureReason.DEPLOYMENT_IDENTITY_MISMATCH
+    )
+    assert (
+        docker_attestation.classify_attestation_failures(["expected_effective_compose_sha256_unset"])
+        == docker_attestation.AttestationFailureReason.CONFIGURATION_DRIFT
+    )
+    assert (
+        docker_attestation.classify_attestation_failures(["network_security_config_sha256_missing"])
+        == docker_attestation.AttestationFailureReason.CONFIGURATION_DRIFT
+    )
+
+    # Missing networkSecurityConfigSha256 fails closed under require_bindings=True
+    no_net_sha = dict(base_att)
+    no_net_sha.pop("networkSecurityConfigSha256", None)
+    signed_no_net = docker_attestation.sign_docker_attestation(no_net_sha, priv_pem)
+    ok_ns, fail_ns = docker_attestation.validate_docker_attestation(
+        signed_no_net,
+        hmac_key=pub_pem,
+        require_bindings=True,
+        expected_deployment_identity="dep-r3-01",
+        expected_compose_project="aiagent-r3",
+        expected_engine_identity="engine-r3-host",
+        expected_effective_compose_sha256="e" * 64,
+    )
+    assert ok_ns is False and "network_security_config_sha256_missing" in fail_ns
+
+    # Restart-safe anti-rollback via signed attestation_floor.json
+    att_dir = target.parent
+    floor_gen = docker_attestation.write_generation_floor_atomically(
+        att_dir,
+        3,
+        deployment_identity="dep-r3-01",
+        signing_key=priv_pem,
+    )
+    assert floor_gen == 3
+    assert config.check_untrusted_admission_allowed("api").allowed is True
+
+    # Simulate process restart + rollback of isolation.json to generation 2
+    config.clear_attestation_cache()
+    older_g2 = docker_attestation.sign_docker_attestation({**base_att, "attestationGeneration": 2}, priv_pem)
+    docker_attestation.write_attestation_atomically(target, older_g2, verify_key=pub_pem)
+    dec_rb = config.check_untrusted_admission_allowed("api")
+    assert dec_rb.allowed is False
+    assert "attestation_generation_rollback" in dec_rb.failures
+
+    # Tampered attestation_floor.json fails closed immediately (even with valid gen 3 isolation.json)
+    docker_attestation.write_attestation_atomically(target, signed, verify_key=pub_pem)
+    floor_path = att_dir / docker_attestation.ATTESTATION_FLOOR_FILENAME
+    tampered_floor = json.loads(floor_path.read_text(encoding="utf-8"))
+    tampered_floor["minAttestationGeneration"] = 1
+    floor_path.write_text(json.dumps(tampered_floor), encoding="utf-8")
+    dec_tampered = config.check_untrusted_admission_allowed("api")
+    assert dec_tampered.allowed is False
+    assert "attestation_floor_signature_invalid" in dec_tampered.failures
+
+    # Persisted local HWM file (AIAGENT_ATTESTATION_HWM_FILE) survives restart even if floor file is deleted
+    floor_path.unlink()
+    hwm_file = tmp_path / "local_hwm.txt"
+    monkeypatch.setenv("AIAGENT_ATTESTATION_HWM_FILE", str(hwm_file))
+    config.clear_attestation_cache()
+    assert config.check_untrusted_admission_allowed("api").allowed is True
+    assert hwm_file.read_text(encoding="utf-8").strip() == "3"
+
+    # Simulate restart + replay of gen 2
+    config.clear_attestation_cache()
+    docker_attestation.write_attestation_atomically(target, older_g2, verify_key=pub_pem)
+    dec_hwm_rb = config.check_untrusted_admission_allowed("api")
+    assert dec_hwm_rb.allowed is False
+    assert "attestation_generation_rollback" in dec_hwm_rb.failures
+
+    # AIAGENT_MIN_ATTESTATION_GENERATION also blocks rollback across restarts
+    monkeypatch.delenv("AIAGENT_ATTESTATION_HWM_FILE", raising=False)
+    monkeypatch.setenv("AIAGENT_MIN_ATTESTATION_GENERATION", "3")
+    config.clear_attestation_cache()
+    dec_env_rb = config.check_untrusted_admission_allowed("api")
+    assert dec_env_rb.allowed is False
+    assert "attestation_generation_rollback" in dec_env_rb.failures
+
+
+def test_hotfix_item1_p2_1_admission_uses_stat_cache_with_zero_revocation_lag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1: check_untrusted_admission_allowed() populates stat-keyed cache when now=None with zero revocation lag."""
+    target, priv_pem, pub_pem, _base_att = _setup_ed25519_env(tmp_path, monkeypatch, generation=1)
+    assert len(config._ATTESTATION_CACHE) == 0
+
+    dec1 = config.check_untrusted_admission_allowed("api")
+    assert dec1.allowed is True
+    # P2-1 fix: now=None is forwarded to verify_isolation_attestation so stat-keyed cache is populated
+    assert len(config._ATTESTATION_CACHE) == 1
+
+    # Immediate revocation via atomic replace invalidates cache with zero lag
+    docker_attestation.handle_attestation_failure(
+        target,
+        verify_key=pub_pem,
+        signing_key=priv_pem,
+        reason=docker_attestation.AttestationFailureReason.CONFIGURATION_DRIFT,
+    )
+    dec2 = config.check_untrusted_admission_allowed("api")
+    assert dec2.allowed is False
+    assert "attestation_revoked" in dec2.failures

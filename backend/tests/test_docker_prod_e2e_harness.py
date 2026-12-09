@@ -50,7 +50,8 @@ def test_step_manifest_covers_all_20_mandatory_steps() -> None:
 
 def test_required_production_images_and_honesty_constants() -> None:
     assert set(e2e_mod.REQUIRED_IMAGES) == {"api", "runtime", "gateways", "sentinel", "migrate", "cell"}
-    assert e2e_mod.EXPECTED_SCHEMA_VERSION == 62
+    assert e2e_mod.EXPECTED_SCHEMA_VERSION == e2e_mod.discover_expected_schema_version()
+    assert e2e_mod.EXPECTED_SCHEMA_VERSION >= 62
     assert e2e_mod.PROVIDER_MODE == "local_test_fixture_via_sentinel"
     assert e2e_mod.LIVE_EXTERNAL_PROVIDER_VERIFIED is False
 
@@ -501,7 +502,8 @@ def test_r2_05_installer_manifest_and_invariants(tmp_path: Path) -> None:
     assert len(manifest) == 7
     assert [n for n, _ in manifest] == list(range(1, 8))
     assert len({name for _, name in manifest}) == 7
-    assert installer_mod.EXPECTED_SCHEMA_VERSION == 62
+    assert installer_mod.EXPECTED_SCHEMA_VERSION == installer_mod.discover_expected_schema_version()
+    assert installer_mod.EXPECTED_SCHEMA_VERSION >= 62
     assert installer_mod.LIVE_EXTERNAL_PROVIDER_VERIFIED is False
 
     harness = installer_mod.UserFacingInstallerE2EHarness(repo_root=REPO_ROOT)
@@ -582,3 +584,236 @@ def test_r2_05_installer_harness_run_all_success_and_failure(tmp_path: Path, mon
     assert rep_fail["ok"] is False
     assert rep_fail["passedCount"] == 3  # steps 1, 2, 7
     assert rep_fail["failedCount"] == 4  # steps 3..6
+
+
+# ------------------------------------------------------------------ Hotfix Item 4: Binding Env Parity & Step 20 Live Revocation
+def test_mandatory_binding_env_parity_across_all_three_docker_harnesses(tmp_path: Path) -> None:
+    expected_keys = (
+        "AIAGENT_DEPLOYMENT_IDENTITY",
+        "AIAGENT_COMPOSE_PROJECT",
+        "AIAGENT_ENGINE_IDENTITY",
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256",
+    )
+    assert e2e_mod.REQUIRED_BINDING_ENV_VARS == expected_keys
+    assert installer_mod.REQUIRED_BINDING_ENV_VARS == expected_keys
+    assert bench_mod.REQUIRED_BINDING_ENV_VARS == expected_keys
+
+    # 1. docker_prod_e2e
+    prod_h = e2e_mod.ProdComposeE2EHarness(repo_root=REPO_ROOT, project="aiagent-parity-prod")
+    prod_h.compose_dir = tmp_path / "prod" / "deploy" / "compose"
+    prod_h._engine_identity = "eng-prod-123"
+    prod_h._effective_compose_sha = "a" * 64
+    prod_env = prod_h._compose_env()
+    for k in expected_keys:
+        assert prod_env.get(k), f"docker_prod_e2e missing {k}"
+    assert prod_env["AIAGENT_DEPLOYMENT_IDENTITY"] == "e2e-aiagent-parity-prod"
+    assert prod_env["AIAGENT_COMPOSE_PROJECT"] == "aiagent-parity-prod"
+    assert prod_env["AIAGENT_ENGINE_IDENTITY"] == "eng-prod-123"
+    assert prod_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] == "a" * 64
+    assert prod_env["AIAGENT_ATTESTATION_HOST_DIR"] == str(prod_h.compose_dir / "attestation")
+
+    # 2. docker_installer_e2e (synced from .aiagent-deploy.json and attestation/isolation.json)
+    inst_h = installer_mod.UserFacingInstallerE2EHarness(repo_root=REPO_ROOT, project="aiagent-parity-inst")
+    inst_h.workdir = tmp_path / "inst"
+    inst_compose = inst_h.workdir / "deploy" / "compose"
+    (inst_compose / "attestation").mkdir(parents=True)
+    (inst_compose / ".aiagent-deploy.json").write_text(
+        json.dumps({"deploymentIdentity": "dep-inst-uuid", "dockerEngineId": "eng-inst-456"}),
+        encoding="utf-8",
+    )
+    (inst_compose / "attestation" / "isolation.json").write_text(
+        json.dumps(
+            {
+                "deploymentIdentity": "dep-inst-uuid",
+                "engineIdentity": "eng-inst-456",
+                "effectiveComposeSha256": "b" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+    inst_env = inst_h._base_env()
+    for k in expected_keys:
+        assert inst_env.get(k), f"docker_installer_e2e missing {k}"
+    assert inst_env["AIAGENT_DEPLOYMENT_IDENTITY"] == "dep-inst-uuid"
+    assert inst_env["AIAGENT_COMPOSE_PROJECT"] == "aiagent-parity-inst"
+    assert inst_env["AIAGENT_ENGINE_IDENTITY"] == "eng-inst-456"
+    assert inst_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] == "b" * 64
+    assert inst_env["AIAGENT_ATTESTATION_HOST_DIR"] == str(inst_compose / "attestation")
+
+    # 3. docker_compose_bench
+    bench_compose = tmp_path / "bench" / "deploy" / "compose"
+    bench_env = bench_mod.build_bench_binding_env(
+        project="aiagent-parity-bench",
+        compose_dir=bench_compose,
+        engine_identity="eng-bench-789",
+        effective_compose_sha256="c" * 64,
+    )
+    for k in expected_keys:
+        assert bench_env.get(k), f"docker_compose_bench missing {k}"
+    assert bench_env["AIAGENT_DEPLOYMENT_IDENTITY"] == "bench-aiagent-parity-bench"
+    assert bench_env["AIAGENT_COMPOSE_PROJECT"] == "aiagent-parity-bench"
+    assert bench_env["AIAGENT_ENGINE_IDENTITY"] == "eng-bench-789"
+    assert bench_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] == "c" * 64
+    assert bench_env["AIAGENT_ATTESTATION_HOST_DIR"] == str(bench_compose / "attestation")
+
+
+def test_step_20_live_revocation_and_recovery_report_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from aiagent_core import docker_attestation, ops
+
+    workdir = tmp_path / "e2e-work"
+    compose_dir = workdir / "deploy" / "compose"
+    att_dir = compose_dir / "attestation"
+    att_dir.mkdir(parents=True)
+    att_dir_iso = att_dir / "isolation.json"
+    root_iso = compose_dir / "isolation.json"
+
+    initial_att = {
+        "schemaVersion": "1.0",
+        "mode": "docker",
+        "attestationPhase": "full-runtime",
+        "deploymentIdentity": "e2e-aiagent-step20",
+        "engineIdentity": "eng-step20",
+        "composeProject": "aiagent-step20",
+        "effectiveComposeSha256": "d" * 64,
+    }
+    att_dir_iso.write_text(json.dumps(initial_att), encoding="utf-8")
+    root_iso.write_text(json.dumps(initial_att), encoding="utf-8")
+
+    harness = e2e_mod.ProdComposeE2EHarness(repo_root=REPO_ROOT, project="aiagent-step20")
+    harness.workdir = workdir
+    harness.compose_dir = compose_dir
+    harness.compose_files = (
+        compose_dir / "compose.yaml",
+        compose_dir / "compose.core-2g.yaml",
+        compose_dir / "compose.prod-e2e.test.yaml",
+    )
+    harness.bearer_token = "tok-step20-unit"
+    harness.task_id = "01950000-0000-7000-8000-000000000010"
+    harness._engine_identity = "eng-step20"
+    harness._effective_compose_sha = "d" * 64
+
+    monkeypatch.setattr(harness, "_load_attestation_keys", lambda: (b"k" * 32, b"k" * 32, "ed25519"))
+    monkeypatch.setattr(harness, "_query_engine_identity", lambda: "eng-step20")
+    monkeypatch.setattr(harness, "_effective_compose_sha256", lambda: "d" * 64)
+    monkeypatch.setattr(e2e_mod.time, "sleep", lambda _s: None)
+
+    req_counts = iter([2, 3, 3])
+    monkeypatch.setattr(harness, "_count_e2e_world_requests", lambda: next(req_counts))
+    monkeypatch.setattr(harness, "_probe_tool_gateway_revoked", lambda: ("ATTESTATION_REQUIRED", "ATTESTATION_REQUIRED"))
+    monkeypatch.setattr(harness, "_check_cell_active_procs", lambda: {"browserProcs": [], "sandboxChildren": []})
+
+    def _fake_psql(sql: str, *, timeout_s: int = 20) -> str:
+        del timeout_s
+        if "started_at IS NOT NULL" in sql:
+            return "01950000-0000-7000-8000-000000000021|RUNNING|true"
+        if "owner_user_id" in sql and "workspace_id" in sql and "FROM agent.tasks" in sql:
+            return "01950000-0000-7000-8000-000000000001|01950000-0000-7000-8000-000000000002|01950000-0000-7000-8000-000000000003"
+        if "gen_random_uuid()" in sql:
+            return "01950000-0000-7000-8000-000000000099"
+        if "INSERT INTO agent.schedules" in sql or "UPDATE agent.schedules" in sql:
+            return ""
+        if "agent.schedule_occurrences" in sql or "WHERE goal_text =" in sql:
+            return "0"
+        if "queue.job_attempts" in sql:
+            return "RUNNING|true|ATTESTATION_REVOKED|ATTESTATION_REVOKED"
+        if "SELECT status_code FROM agent.runs" in sql:
+            return "SUCCEEDED"
+        raise AssertionError(f"unexpected SQL in test: {sql}")
+
+    monkeypatch.setattr(harness, "_psql", _fake_psql)
+
+    post_tasks_calls = {"n": 0}
+
+    def _fake_http(
+        url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_s: float = 15.0,
+    ) -> tuple[int, dict[str, str], bytes]:
+        del headers, body, timeout_s
+        if method == "POST" and url.endswith("/v1/tasks"):
+            post_tasks_calls["n"] += 1
+            n = post_tasks_calls["n"]
+            if n == 1:
+                return 201, {}, json.dumps({"taskId": "01950000-0000-7000-8000-000000000020"}).encode("utf-8")
+            if n == 2:
+                return 503, {}, json.dumps({"code": "ATTESTATION_REQUIRED"}).encode("utf-8")
+            if n == 3:
+                # Legacy fallback prohibition check: attestation/isolation.json must have been unlinked!
+                assert not att_dir_iso.exists()
+                assert root_iso.exists()
+                return 503, {}, json.dumps({"code": "ATTESTATION_REQUIRED"}).encode("utf-8")
+            return 201, {}, json.dumps({"taskId": "01950000-0000-7000-8000-000000000030"}).encode("utf-8")
+        return 200, {}, b"{}"
+
+    monkeypatch.setattr(e2e_mod, "_http_request", _fake_http)
+
+    def _fake_dc(*args: str, timeout_s: int = 240) -> subprocess.CompletedProcess[str]:
+        del timeout_s
+        if "api" in args:
+            return subprocess.CompletedProcess(list(args), 0, stdout='["api_dsn", "attestation_verify_key"]\n', stderr="")
+        if "cell" in args:
+            return subprocess.CompletedProcess(list(args), 0, stdout='["sandbox_rpc_key"]\n', stderr="")
+        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(harness, "_dc", _fake_dc)
+    monkeypatch.setattr(docker_attestation, "inspect_running_compose_project", lambda *_a, **_kw: ([], set()))
+    monkeypatch.setattr(
+        docker_attestation,
+        "probe_live_compose_isolation",
+        lambda *_a, **_kw: {
+            "direct_egress_blocked": True,
+            "rpc_authenticated": True,
+            "landlock_enforced": True,
+            "cgroup_enforced": True,
+            "workspace_isolated": True,
+            "details": {},
+        },
+    )
+    monkeypatch.setattr(docker_attestation, "evaluate_container_posture", lambda *_a, **_kw: dict(initial_att))
+    monkeypatch.setattr(docker_attestation, "sign_docker_attestation", lambda att, _k: {**att, "signature": "sig"})
+
+    def _fake_write_att(target: Path, att: dict[str, Any], **_kw: Any) -> tuple[bool, tuple[str, ...]]:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(att), encoding="utf-8")
+        return True, ()
+
+    monkeypatch.setattr(docker_attestation, "write_attestation_atomically", _fake_write_att)
+    monkeypatch.setattr(
+        ops,
+        "check_docker_attestation_drift",
+        lambda *_a, **_kw: {"ok": True, "driftDetected": False, "reasons": []},
+    )
+
+    evidence = harness.step_20_verify_live_revocation_and_recovery()
+    for key in e2e_mod.STEP_20_REQUIRED_EVIDENCE_KEYS:
+        assert key in evidence, f"missing Step 20 evidence key: {key}"
+
+    assert evidence["revokedPostTasksStatus"] == 503
+    assert evidence["revokedPostTasksErrorCode"] == "ATTESTATION_REQUIRED"
+    assert evidence["revokedGetTaskStatus"] == 200
+    assert evidence["revocationAuditCode"] == "ATTESTATION_REVOKED"
+    assert evidence["schedulerRejectedWhileRevoked"] is True
+    assert evidence["schedulerOccurrencesWhileRevoked"] == 0
+    assert evidence["toolGatewayBrowserCapRejectedCode"] == "ATTESTATION_REQUIRED"
+    assert evidence["toolGatewaySandboxSubmitRejectedCode"] == "ATTESTATION_REQUIRED"
+    assert evidence["cellActiveBrowserProcs"] == 0
+    assert evidence["cellOrphanedSandboxProcs"] == 0
+    assert evidence["noDuplicateExternalSideEffects"] is True
+    assert evidence["legacyFallbackBlockedStatus"] == 503
+    assert evidence["legacyFallbackProhibited"] is True
+    assert evidence["recoveredPostTasksStatus"] == 201
+    assert evidence["recoveredRunStatus"] == "SUCCEEDED"
+    assert evidence["recoveredTaskCompleted"] is True
+    assert evidence["driftDetected"] is False
+    assert evidence["driftCheckElapsedMs"] >= 0.0
+    assert evidence["signingKeyAbsentInApi"] is True
+    assert evidence["signingKeyAbsentInCell"] is True
+    assert evidence["verifyKeyPresentInApi"] is True
+    assert evidence["usedEd25519"] is True

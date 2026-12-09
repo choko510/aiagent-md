@@ -69,8 +69,16 @@ def discover_expected_schema_version(repo_root: Path | None = None, *, fallback:
 
 EXPECTED_SCHEMA_VERSION = discover_expected_schema_version()
 
+REQUIRED_BINDING_ENV_VARS: tuple[str, ...] = (
+    "AIAGENT_DEPLOYMENT_IDENTITY",
+    "AIAGENT_COMPOSE_PROJECT",
+    "AIAGENT_ENGINE_IDENTITY",
+    "AIAGENT_EFFECTIVE_COMPOSE_SHA256",
+)
+
 CLEAN_STATE_FORBIDDEN_PATHS: tuple[str, ...] = (
     "deploy/compose/secrets",
+    "deploy/compose/attestation",
     "deploy/compose/isolation.json",
     "deploy/compose/egress.json",
     "deploy/compose/.aiagent-deploy.json",
@@ -274,9 +282,60 @@ class UserFacingInstallerE2EHarness:
         self.bearer_token: str | None = None
         self.task_id: str | None = None
         self.base_url = f"http://127.0.0.1:{self.port}"
+        self._deployment_identity: str | None = None
+        self._engine_identity: str | None = None
+        self._effective_compose_sha: str | None = None
+
+    def _query_engine_identity(self) -> str:
+        if self._engine_identity:
+            return self._engine_identity
+        proc = self._run([self.docker_bin, "info", "--format", "{{.ID}}"], timeout_s=15)
+        if proc.returncode == 0 and proc.stdout.strip():
+            self._engine_identity = proc.stdout.strip().splitlines()[0].strip()
+        else:
+            self._engine_identity = "installer-local-engine"
+        return self._engine_identity
+
+    def _sync_binding_metadata_from_workdir(self) -> None:
+        """Load deploymentIdentity, engineIdentity, and effectiveComposeSha256 from installer state/attestation."""
+        if self.workdir is None:
+            return
+        compose_dir = self.workdir / "deploy" / "compose"
+        deploy_state_path = compose_dir / ".aiagent-deploy.json"
+        if deploy_state_path.is_file():
+            try:
+                state = json.loads(deploy_state_path.read_text(encoding="utf-8"))
+                if isinstance(state, dict):
+                    dep_id = str(state.get("deploymentIdentity") or "").strip()
+                    if dep_id:
+                        self._deployment_identity = dep_id
+                    eng_id = str(state.get("dockerEngineId") or "").strip()
+                    if eng_id:
+                        self._engine_identity = eng_id
+            except ValueError:
+                pass
+        for cand in (compose_dir / "attestation" / "isolation.json", compose_dir / "isolation.json"):
+            if cand.is_file():
+                try:
+                    att = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(att, dict):
+                        dep_id = str(att.get("deploymentIdentity") or "").strip()
+                        if dep_id:
+                            self._deployment_identity = dep_id
+                        eng_id = str(att.get("engineIdentity") or "").strip()
+                        if eng_id:
+                            self._engine_identity = eng_id
+                        sha = str(att.get("effectiveComposeSha256") or "").strip()
+                        if sha:
+                            self._effective_compose_sha = sha
+                        break
+                except ValueError:
+                    pass
 
     def _base_env(self) -> dict[str, str]:
+        self._sync_binding_metadata_from_workdir()
         env = dict(os.environ)
+        att_host_dir = str(self.workdir / "deploy" / "compose" / "attestation") if self.workdir is not None else ""
         env.update(
             {
                 "AIAGENT_PROFILE": "production",
@@ -286,7 +345,11 @@ class UserFacingInstallerE2EHarness:
                 "TAG": self.tag,
                 "AIAGENT_PORT": str(self.port),
                 "AIAGENT_BIND_HOST": "127.0.0.1",
+                "AIAGENT_DEPLOYMENT_IDENTITY": self._deployment_identity or f"inst-{self.project}",
                 "AIAGENT_COMPOSE_PROJECT": self.project,
+                "AIAGENT_ENGINE_IDENTITY": self._engine_identity or "",
+                "AIAGENT_EFFECTIVE_COMPOSE_SHA256": self._effective_compose_sha or "",
+                "AIAGENT_ATTESTATION_HOST_DIR": att_host_dir,
             }
         )
         return env
@@ -411,22 +474,48 @@ class UserFacingInstallerE2EHarness:
                 f"{full_proc.stderr.strip()[-500:]}\n{full_proc.stdout.strip()[-500:]}"
             )
 
+        self._sync_binding_metadata_from_workdir()
+        compose_dir = self.workdir / "deploy" / "compose"
         return {
             "noStartRc": no_start_proc.returncode,
             "fullInstallRc": full_proc.returncode,
-            "deployStateExists": (self.workdir / "deploy" / "compose" / ".aiagent-deploy.json").is_file(),
-            "isolationJsonExists": (self.workdir / "deploy" / "compose" / "isolation.json").is_file(),
+            "deployStateExists": (compose_dir / ".aiagent-deploy.json").is_file(),
+            "attestationDirIsolationJsonExists": (compose_dir / "attestation" / "isolation.json").is_file(),
+            "isolationJsonExists": (compose_dir / "isolation.json").is_file(),
         }
 
     def step_03_verify_bootstrap_schema_and_health(self) -> dict[str, Any]:
         assert self.workdir is not None
         compose_dir = self.workdir / "deploy" / "compose"
-        iso_path = compose_dir / "isolation.json"
-        if not iso_path.is_file():
-            raise RuntimeError("isolation.json was not created by install.sh")
-        iso_data = json.loads(iso_path.read_text(encoding="utf-8"))
+        att_dir_iso = compose_dir / "attestation" / "isolation.json"
+        if not att_dir_iso.is_file():
+            raise RuntimeError("attestation/isolation.json was not created by install.sh")
+        iso_data = json.loads(att_dir_iso.read_text(encoding="utf-8"))
         if not iso_data.get("signature"):
-            raise RuntimeError("isolation.json is missing cryptographic signature")
+            raise RuntimeError("attestation/isolation.json is missing cryptographic signature")
+        self._sync_binding_metadata_from_workdir()
+
+        # Verify running production `api` container received all 4 mandatory binding env vars.
+        env_proc = self._dc(
+            "exec",
+            "-T",
+            "api",
+            "python",
+            "-c",
+            (
+                "import json, os; "
+                "keys = ('AIAGENT_DEPLOYMENT_IDENTITY', 'AIAGENT_COMPOSE_PROJECT', "
+                "'AIAGENT_ENGINE_IDENTITY', 'AIAGENT_EFFECTIVE_COMPOSE_SHA256'); "
+                "print(json.dumps({k: os.environ.get(k, '') for k in keys}))"
+            ),
+            timeout_s=20,
+        )
+        if env_proc.returncode != 0:
+            raise RuntimeError(f"failed inspecting api binding env vars: {env_proc.stderr.strip()}")
+        api_binding_env = json.loads(env_proc.stdout.strip().splitlines()[-1])
+        missing_bindings = [k for k in REQUIRED_BINDING_ENV_VARS if not str(api_binding_env.get(k) or "").strip()]
+        if missing_bindings:
+            raise RuntimeError(f"api container missing mandatory binding env vars: {', '.join(missing_bindings)}")
 
         # Verify PostgreSQL 16 + Schema 62
         ver = self._dc(
@@ -472,6 +561,8 @@ class UserFacingInstallerE2EHarness:
             "postgresVersion": ver.stdout.strip(),
             "schemaVersion": int(mig.stdout.strip()),
             "isolationSigned": True,
+            "attestationDirVerified": True,
+            "bindingEnvVarsVerified": True,
             "healthzStatus": h_code,
             "readyzStatus": r_code,
             "readyz": r_json,

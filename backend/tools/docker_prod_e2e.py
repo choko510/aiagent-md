@@ -53,6 +53,49 @@ from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
+REQUIRED_BINDING_ENV_VARS: tuple[str, ...] = (
+    "AIAGENT_DEPLOYMENT_IDENTITY",
+    "AIAGENT_COMPOSE_PROJECT",
+    "AIAGENT_ENGINE_IDENTITY",
+    "AIAGENT_EFFECTIVE_COMPOSE_SHA256",
+)
+
+STEP_20_REQUIRED_EVIDENCE_KEYS: tuple[str, ...] = (
+    "revokedPostTasksStatus",
+    "revokedPostTasksErrorCode",
+    "revokedHealthzStatus",
+    "revokedReadyzStatus",
+    "revokedSystemStatusCode",
+    "revokedGetTaskStatus",
+    "cancelledTaskId",
+    "cancelledRunId",
+    "cancelledRunStatus",
+    "revocationAuditCode",
+    "cancelElapsedS",
+    "schedulerRejectedWhileRevoked",
+    "schedulerOccurrencesWhileRevoked",
+    "toolGatewayBrowserCapRejectedCode",
+    "toolGatewaySandboxSubmitRejectedCode",
+    "cellActiveBrowserProcs",
+    "cellOrphanedSandboxProcs",
+    "e2eWorldRequestsBefore",
+    "e2eWorldRequestsAtRevoke",
+    "e2eWorldRequestsAfterRevoked",
+    "noDuplicateExternalSideEffects",
+    "legacyFallbackBlockedStatus",
+    "legacyFallbackProhibited",
+    "recoveredPostTasksStatus",
+    "recoveredTaskId",
+    "recoveredRunStatus",
+    "recoveredTaskCompleted",
+    "driftDetected",
+    "driftCheckElapsedMs",
+    "signingKeyAbsentInApi",
+    "signingKeyAbsentInCell",
+    "verifyKeyPresentInApi",
+    "usedEd25519",
+)
+
 PROVIDER_MODE = "local_test_fixture_via_sentinel"
 LIVE_EXTERNAL_PROVIDER_VERIFIED = False
 REQUIRED_IMAGES: tuple[str, ...] = ("api", "runtime", "gateways", "sentinel", "migrate", "cell")
@@ -492,8 +535,13 @@ class ProdComposeE2EHarness:
         egress_path.write_text(json.dumps(egress_cfg, indent=2) + "\n", encoding="utf-8")
         os.chmod(egress_path, 0o644)
 
-        # Pre-create attestation directory and regular isolation.json file (empty `{}` initially for Step 5 fail-closed test).
-        (compose_dir / "attestation").mkdir(parents=True, exist_ok=True)
+        # Pre-create attestation directory (sole source of truth in Docker Production) and legacy isolation.json.
+        att_dir = compose_dir / "attestation"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(att_dir, 0o755)  # noqa: S103
+        att_iso = att_dir / "isolation.json"
+        att_iso.write_text("{}\n", encoding="utf-8")
+        os.chmod(att_iso, 0o644)
         iso_path = compose_dir / "isolation.json"
         iso_path.write_text("{}\n", encoding="utf-8")
         os.chmod(iso_path, 0o644)
@@ -617,6 +665,14 @@ class ProdComposeE2EHarness:
             self._engine_identity = "e2e-local-engine"
         return self._engine_identity
 
+    def _attestation_runner(self, cmd: list[str] | tuple[str, ...], timeout_s: float) -> subprocess.CompletedProcess[str]:
+        return self._run(
+            list(cmd),
+            timeout_s=max(1, int(timeout_s)),
+            cwd=self.compose_dir,
+            env=self._compose_env(),
+        )
+
     def _effective_compose_sha256(self) -> str:
         from aiagent_core import docker_attestation
 
@@ -624,6 +680,7 @@ class ProdComposeE2EHarness:
             self.project,
             compose_files=self.compose_files,
             docker_bin=self.docker_bin,
+            runner=self._attestation_runner,
         )
         self._effective_compose_sha = sha
         return sha
@@ -760,12 +817,15 @@ class ProdComposeE2EHarness:
 
         signing_key, verify_key, sig_alg = self._load_attestation_keys()
         signed_att = docker_attestation.sign_docker_attestation(att, signing_key)
-        ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=verify_key)
+        att_dir_iso = att_dir / "isolation.json"
+        ok, failures = docker_attestation.write_attestation_atomically(att_dir_iso, signed_att, verify_key=verify_key)
         if not ok:
             raise RuntimeError(
                 f"signed cold-bootstrap attestation invalid: {', '.join(failures)} | probes={json.dumps(probes)}"
             )
-        os.chmod(iso_path, 0o644)
+        os.chmod(att_dir_iso, 0o644)
+        if iso_path.exists():
+            os.chmod(iso_path, 0o644)
 
         # Verify `api` container now accepts the signed attestation in production profile!
         verify_proc = self._dc(
@@ -868,6 +928,13 @@ class ProdComposeE2EHarness:
         return f"\n--- ps -a ---\n{ps.stdout.strip()}\n--- logs ---\n{(logs.stdout + logs.stderr).strip()}"
 
     def step_08_start_production_services(self) -> dict[str, Any]:
+        env_check = self._compose_env()
+        missing_bindings = [k for k in REQUIRED_BINDING_ENV_VARS if not env_check.get(k, "").strip()]
+        if missing_bindings or not env_check.get("AIAGENT_ATTESTATION_HOST_DIR", "").strip():
+            raise RuntimeError(
+                f"missing mandatory binding env vars before production up: {missing_bindings}, "
+                f"attestationHostDir={env_check.get('AIAGENT_ATTESTATION_HOST_DIR', '')!r}"
+            )
         up = self._dc("up", "-d", "--wait", *ALL_RUNTIME_SERVICES, timeout_s=300)
         if up.returncode != 0:
             raise RuntimeError(f"production stack failed to start: {up.stderr.strip()}{self._diag_logs()}")
@@ -931,9 +998,13 @@ class ProdComposeE2EHarness:
         )
         signing_key, verify_key, _ = self._load_attestation_keys()
         signed_full = docker_attestation.sign_docker_attestation(full_att, signing_key)
-        f_ok, f_failures = docker_attestation.write_attestation_atomically(iso_path, signed_full, verify_key=verify_key)
+        att_dir_iso = self.compose_dir / "attestation" / "isolation.json"
+        f_ok, f_failures = docker_attestation.write_attestation_atomically(att_dir_iso, signed_full, verify_key=verify_key)
         if not f_ok:
             raise RuntimeError(f"full-runtime attestation upgrade invalid: {', '.join(f_failures)}")
+        os.chmod(att_dir_iso, 0o644)
+        if iso_path.exists():
+            os.chmod(iso_path, 0o644)
         return {
             "servicesStarted": list(ALL_RUNTIME_SERVICES),
             "profiles": profiles,
@@ -1506,10 +1577,132 @@ class ProdComposeE2EHarness:
                 raise RuntimeError(f"failed reading secret {path.name}: {proc.stderr.strip()}") from None
             return proc.stdout.encode("utf-8")
 
+    def _psql(self, sql: str, *, timeout_s: int = 20) -> str:
+        proc = self._dc(
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "aiagent",
+            "-tAc",
+            sql,
+            timeout_s=timeout_s,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"psql query failed: {proc.stderr.strip()} | sql={sql[:120]}")
+        return proc.stdout.strip()
+
+    def _count_e2e_world_requests(self) -> int:
+        proc = self._dc(
+            "exec",
+            "-T",
+            "e2e-world",
+            "python",
+            "-c",
+            (
+                "from pathlib import Path; "
+                "p = Path('/tmp/e2e-world-requests.jsonl'); "
+                "print(len([ln for ln in p.read_text(encoding='utf-8').splitlines() if ln.strip()]) if p.is_file() else 0)"
+            ),
+            timeout_s=15,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"failed reading e2e-world request log: {proc.stderr.strip()}")
+        return int(proc.stdout.strip().splitlines()[-1])
+
+    def _check_cell_active_procs(self) -> dict[str, Any]:
+        proc_script = (
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "me, ppid = os.getpid(), os.getppid()\n"
+            "browser_procs, sandbox_children = [], []\n"
+            "for entry in Path('/proc').iterdir():\n"
+            "  if not entry.name.isdigit(): continue\n"
+            "  pid = int(entry.name)\n"
+            "  if pid in (1, me, ppid): continue\n"
+            "  try:\n"
+            "    cmd = (entry / 'cmdline').read_bytes().replace(b'\\x00', b' ').decode('utf-8', 'replace').strip()\n"
+            "  except OSError:\n"
+            "    continue\n"
+            "  if not cmd: continue\n"
+            "  low = cmd.lower()\n"
+            "  if 'aiagent_sandbox.supervisor' in low or 'socket.create_connection' in low: continue\n"
+            "  if any(tok in low for tok in ('chromium', 'chrome', 'playwright', 'browser_debug_worker')):\n"
+            "    browser_procs.append({'pid': pid, 'cmd': cmd[:120]})\n"
+            "  else:\n"
+            "    sandbox_children.append({'pid': pid, 'cmd': cmd[:120]})\n"
+            "print(json.dumps({'browserProcs': browser_procs, 'sandboxChildren': sandbox_children}))\n"
+        )
+        proc = self._dc("exec", "-T", "cell", "python", "-c", proc_script, timeout_s=20)
+        if proc.returncode != 0:
+            raise RuntimeError(f"failed inspecting active processes in cell: {proc.stderr.strip()}")
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def _probe_tool_gateway_revoked(self) -> tuple[str, str]:
+        """Verify tool-gateway rejects both Browser Capability (api) and Sandbox Grant (runtime) with ATTESTATION_REQUIRED."""
+        api_browser_script = (
+            "import asyncio, json, os\n"
+            "from pathlib import Path\n"
+            "from aiagent_core.rpc import RpcClient\n"
+            "from aiagent_domain.rpcwire import RpcAuthError, RpcError\n"
+            "ep = os.environ['AIAGENT_TOOL_GATEWAY_ENDPOINT']\n"
+            "key = bytes.fromhex(Path(os.environ['AIAGENT_API_TOOL_RPC_KEY_FILE']).read_text().strip())\n"
+            "async def main():\n"
+            "  cli = RpcClient(ep, 'api', key, timeout_s=10.0)\n"
+            "  try:\n"
+            "    await cli.call('tool.preview_debug', {\n"
+            "      'tenantId': '01950000-0000-7000-8000-000000000000',\n"
+            "      'ownerUserId': '01950000-0000-7000-8000-000000000001',\n"
+            "      'cycleId': 'rev-c1', 'leaseId': '01950000-0000-7000-8000-000000000002',\n"
+            "      'previewToken': 'rev-tok', 'targetPort': 4173,\n"
+            "      'taskId': '01950000-0000-7000-8000-000000000003',\n"
+            "      'runId': '01950000-0000-7000-8000-000000000004', 'path': '/'\n"
+            "    })\n"
+            "    return {'code': 'UNEXPECTED_OK'}\n"
+            "  except (RpcError, RpcAuthError) as exc:\n"
+            "    return {'code': getattr(exc, 'code', str(exc))}\n"
+            "print(json.dumps(asyncio.run(main())))\n"
+        )
+        rt_sandbox_script = (
+            "import asyncio, json, os\n"
+            "from pathlib import Path\n"
+            "from aiagent_core.control import Claim\n"
+            "from aiagent_core.rpc import RpcClient\n"
+            "from aiagent_domain.rpcwire import RpcAuthError, RpcError\n"
+            "ep = os.environ['AIAGENT_TOOL_GATEWAY_ENDPOINT']\n"
+            "key = bytes.fromhex(Path(os.environ['AIAGENT_RUNTIME_TOOL_RPC_KEY_FILE']).read_text().strip())\n"
+            "claim = Claim('01950000-0000-7000-8000-000000000000', '01950000-0000-7000-8000-000000000001', "
+            "'01950000-0000-7000-8000-000000000003', '01950000-0000-7000-8000-000000000004', 1, 1, 'w-rev', 1)\n"
+            "async def main():\n"
+            "  cli = RpcClient(ep, 'runtime', key, timeout_s=10.0)\n"
+            "  try:\n"
+            "    await cli.call('tool.submit', {\n"
+            "      'claim': claim.to_wire(), 'toolCallId': 'tc-rev-probe',\n"
+            "      'tool': 'sandbox_exec', 'args': {'argv': ['python', '-c', 'print(1)'], 'cwdRelative': '.'}\n"
+            "    })\n"
+            "    return {'code': 'UNEXPECTED_OK'}\n"
+            "  except (RpcError, RpcAuthError) as exc:\n"
+            "    return {'code': getattr(exc, 'code', str(exc))}\n"
+            "print(json.dumps(asyncio.run(main())))\n"
+        )
+        p_api = self._dc("exec", "-T", "api", "python", "-c", api_browser_script, timeout_s=30)
+        if p_api.returncode != 0:
+            raise RuntimeError(f"api->tool-gateway revoked browser probe failed: {p_api.stderr.strip()}")
+        browser_code = str(json.loads(p_api.stdout.strip().splitlines()[-1]).get("code") or "")
+
+        p_rt = self._dc("exec", "-T", "runtime", "python", "-c", rt_sandbox_script, timeout_s=30)
+        if p_rt.returncode != 0:
+            raise RuntimeError(f"runtime->tool-gateway revoked sandbox probe failed: {p_rt.stderr.strip()}")
+        sandbox_code = str(json.loads(p_rt.stdout.strip().splitlines()[-1]).get("code") or "")
+        return browser_code, sandbox_code
+
     def step_20_verify_live_revocation_and_recovery(self) -> dict[str, Any]:
-        """Verify live fail-closed REVOKED attestation, operator diagnostics, recovery, and Ed25519 key separation."""
-        assert self.compose_dir is not None and self.bearer_token is not None
-        from aiagent_core import docker_attestation
+        """Verify live fail-closed REVOKED attestation, running agent cancellation, scheduler/gateway rejection, legacy fallback prohibition, recovery, drift latency, and Ed25519 key separation."""
+        assert self.workdir is not None and self.compose_dir is not None and self.bearer_token is not None
+        from aiagent_core import docker_attestation, ops
 
         att_dir_iso = self.compose_dir / "attestation" / "isolation.json"
         root_iso = self.compose_dir / "isolation.json"
@@ -1525,7 +1718,49 @@ class ProdComposeE2EHarness:
                 except ValueError:
                     pass
 
-        # 1. Atomically write a signed REVOKED attestation WITHOUT restarting services.
+        auth_headers = {"Authorization": f"Bearer {self.bearer_token}"}
+        auth_json = {
+            "Authorization": f"Bearer {self.bearer_token}",
+            "Content-Type": "application/json",
+        }
+
+        # 1. Record baseline e2e-world request count and launch a real slow agent task.
+        e2e_before = self._count_e2e_world_requests()
+        slow_code, _, slow_body = _http_request(
+            f"{self.base_url}/v1/tasks",
+            method="POST",
+            headers=auth_json,
+            body=json.dumps(
+                {
+                    "schemaVersion": "1.0",
+                    "goal": "R3 live revocation cancellation probe [BENCH_DELAY_MS:5000] [BENCH_TOOL:sandbox_exec]",
+                }
+            ).encode("utf-8"),
+        )
+        if slow_code not in (200, 201):
+            raise RuntimeError(
+                f"failed creating pre-revocation running task ({slow_code}): {slow_body.decode('utf-8', 'replace')[:300]}"
+            )
+        cancel_task_id = str(json.loads(slow_body.decode("utf-8"))["taskId"])
+
+        # Poll PostgreSQL until runtime actively claims and marks the run RUNNING.
+        cancel_run_id = ""
+        run_active_deadline = time.monotonic() + 15.0
+        while time.monotonic() < run_active_deadline:
+            row = self._psql(
+                f"SELECT id || '|' || status_code || '|' || (started_at IS NOT NULL)::text "
+                f"FROM agent.runs WHERE task_id = '{cancel_task_id}' ORDER BY created_at DESC LIMIT 1;"
+            )
+            if row and "|" in row:
+                rid, rstatus, rstarted = row.split("|", 2)
+                cancel_run_id = rid.strip()
+                if rstatus.strip() == "RUNNING" or rstarted.strip() == "true":
+                    break
+            time.sleep(0.25)
+        if not cancel_run_id:
+            raise RuntimeError(f"pre-revocation task {cancel_task_id} did not produce a run in agent.runs")
+
+        # 2. Immediately atomically write a signed REVOKED attestation to attestation/isolation.json WITHOUT restarting services.
         revoked_rec = docker_attestation.build_revoked_attestation(
             "MANUAL_OPERATOR_REVOCATION",
             failures=("r3_live_revocation_e2e_test",),
@@ -1536,43 +1771,153 @@ class ProdComposeE2EHarness:
             attestation_generation=3,
             deployment_generation=1,
         )
-
-        wrote_rev = docker_attestation.write_revocation_atomically(root_iso, revoked_rec)
+        t_revoke = time.monotonic()
+        wrote_rev = docker_attestation.write_revocation_atomically(att_dir_iso, revoked_rec)
         if not wrote_rev:
             raise RuntimeError("failed atomically writing REVOKED attestation")
         os.chmod(att_dir_iso, 0o644)
         if root_iso.exists():
             os.chmod(root_iso, 0o644)
+        e2e_at_revoke = self._count_e2e_world_requests()
 
-        auth_json = {
-            "Authorization": f"Bearer {self.bearer_token}",
-            "Content-Type": "application/json",
-        }
-
-        # 2. Verify POST /v1/tasks returns HTTP 503 (blocked fail-closed without service restart!).
+        # 3. Verify POST /v1/tasks returns HTTP 503 (ATTESTATION_REQUIRED) without restarting services.
         rev_code, _, rev_body = _http_request(
             f"{self.base_url}/v1/tasks",
             method="POST",
             headers=auth_json,
             body=json.dumps({"schemaVersion": "1.0", "goal": "R3 revocation fail-closed probe"}).encode("utf-8"),
         )
-        if rev_code != 503:
+        rev_body_text = rev_body.decode("utf-8", "replace")
+        if rev_code != 503 or "ATTESTATION_REQUIRED" not in rev_body_text:
             raise RuntimeError(
-                f"expected HTTP 503 on POST /v1/tasks during REVOKED attestation, got {rev_code}: "
-                f"{rev_body.decode('utf-8', 'replace')[:300]}"
+                f"expected HTTP 503 ATTESTATION_REQUIRED on POST /v1/tasks during REVOKED attestation, "
+                f"got {rev_code}: {rev_body_text[:300]}"
             )
 
-        # 3. Verify /healthz (HTTP 200) and diagnostic endpoints remain accessible for operator recovery.
+        # 4. Verify admin/diagnostic paths remain reachable during REVOKED state.
         hz_code, _, _ = _http_request(f"{self.base_url}/healthz")
         if hz_code != 200:
             raise RuntimeError(f"expected /healthz HTTP 200 during REVOKED state, got {hz_code}")
         rz_code, _, _ = _http_request(f"{self.base_url}/readyz")
-        st_code, _, _ = _http_request(
-            f"{self.base_url}/v1/system/status",
-            headers={"Authorization": f"Bearer {self.bearer_token}"},
-        )
+        if rz_code != 200:
+            raise RuntimeError(f"expected /readyz HTTP 200 during REVOKED state, got {rz_code}")
+        st_code, _, _ = _http_request(f"{self.base_url}/v1/system/status", headers=auth_headers)
+        if st_code != 200:
+            raise RuntimeError(f"expected /v1/system/status HTTP 200 during REVOKED state, got {st_code}")
+        get_task_id = self.task_id or cancel_task_id
+        gt_code, _, _ = _http_request(f"{self.base_url}/v1/tasks/{get_task_id}", headers=auth_headers)
+        if gt_code != 200:
+            raise RuntimeError(f"expected GET /v1/tasks/{get_task_id} HTTP 200 during REVOKED state, got {gt_code}")
 
-        # 4. Re-attest to FULL_RUNTIME_VERIFIED (atomic replace) and verify POST /v1/tasks succeeds (201)!
+        # 5. Verify tool-gateway rejects Sandbox Grant and Browser Capability issuance with ATTESTATION_REQUIRED.
+        browser_cap_code, sandbox_submit_code = self._probe_tool_gateway_revoked()
+        if browser_cap_code != "ATTESTATION_REQUIRED":
+            raise RuntimeError(
+                f"expected tool-gateway tool.preview_debug ATTESTATION_REQUIRED while revoked, got {browser_cap_code!r}"
+            )
+        if sandbox_submit_code != "ATTESTATION_REQUIRED":
+            raise RuntimeError(
+                f"expected tool-gateway tool.submit ATTESTATION_REQUIRED while revoked, got {sandbox_submit_code!r}"
+            )
+
+        # 6. Verify Scheduler-based execution rejection while revoked (insert due one_shot schedule, wait 2.5s).
+        scope_row = self._psql(
+            f"SELECT tenant_id || '|' || owner_user_id || '|' || workspace_id "
+            f"FROM agent.tasks WHERE id = '{get_task_id}' LIMIT 1;"
+        )
+        if not scope_row or scope_row.count("|") < 2:
+            raise RuntimeError(f"failed resolving tenant/owner/workspace scope for scheduler check: {scope_row!r}")
+        s_tenant, s_owner, s_ws = [part.strip() for part in scope_row.split("|", 2)]
+        sched_id = self._psql("SELECT gen_random_uuid()::text;")
+        sched_goal = f"R3 revoked scheduler rejection probe {sched_id[:8]}"
+        self._psql(
+            "INSERT INTO agent.schedules("
+            "tenant_id, id, owner_user_id, workspace_id, kind, timezone_id, run_at, goal_text, next_fire_at, enabled"
+            f") VALUES ('{s_tenant}', '{sched_id}', '{s_owner}', '{s_ws}', 'one_shot', 'UTC', "
+            f"now() - interval '5 seconds', '{sched_goal}', now() - interval '5 seconds', true);"
+        )
+        try:
+            time.sleep(2.5)
+            sched_occ_count = int(
+                self._psql(f"SELECT count(*) FROM agent.schedule_occurrences WHERE schedule_id = '{sched_id}';") or "0"
+            )
+            sched_task_count = int(
+                self._psql(f"SELECT count(*) FROM agent.tasks WHERE goal_text = '{sched_goal}';") or "0"
+            )
+            if sched_occ_count != 0 or sched_task_count != 0:
+                raise RuntimeError(
+                    f"scheduler dispatched while revoked: occurrences={sched_occ_count}, tasks={sched_task_count}"
+                )
+        finally:
+            self._psql(
+                f"UPDATE agent.schedules SET enabled = false, next_fire_at = NULL WHERE id = '{sched_id}';"
+            )
+
+        # 7. Verify Running Agent Safe Cancellation (runtime detects revocation, releases claim, records ATTESTATION_REVOKED).
+        cancelled_run_status = ""
+        revocation_audit_code = ""
+        cancel_elapsed_s: float | None = None
+        cancel_deadline = t_revoke + 16.0
+        while time.monotonic() < cancel_deadline:
+            c_row = self._psql(
+                "SELECT r.status_code || '|' || "
+                "(r.lease_expires_at IS NULL OR r.lease_expires_at <= now())::text || '|' || "
+                "COALESCE((SELECT j.last_error_code FROM queue.jobs j "
+                f"WHERE j.payload->>'runId' = '{cancel_run_id}' ORDER BY j.id DESC LIMIT 1), '') || '|' || "
+                "COALESCE((SELECT a.outcome_code FROM queue.job_attempts a JOIN queue.jobs j ON j.id = a.job_id "
+                f"WHERE j.payload->>'runId' = '{cancel_run_id}' ORDER BY a.attempt_fence DESC LIMIT 1), '') "
+                f"FROM agent.runs r WHERE r.id = '{cancel_run_id}';"
+            )
+            if c_row and c_row.count("|") >= 3:
+                r_st, r_rel, j_err, a_out = [p.strip() for p in c_row.split("|", 3)]
+                cancelled_run_status = r_st
+                audit_code = a_out or j_err
+                if r_rel == "true" and (
+                    audit_code == "ATTESTATION_REVOKED" or r_st in ("CANCELLED", "FAILED", "PAUSED")
+                ):
+                    revocation_audit_code = audit_code or f"RUN_{r_st}"
+                    cancel_elapsed_s = round(time.monotonic() - t_revoke, 3)
+                    break
+            time.sleep(0.5)
+        if cancel_elapsed_s is None or cancelled_run_status == "SUCCEEDED":
+            raise RuntimeError(
+                f"running agent task {cancel_task_id} (run {cancel_run_id}) was NOT safely cancelled on revocation: "
+                f"status={cancelled_run_status!r}, audit={revocation_audit_code!r}"
+            )
+
+        # 8. Verify Sandbox / Browser stop & resource reclamation inside `cell`.
+        cell_procs = self._check_cell_active_procs()
+        active_browser_cnt = len(cell_procs.get("browserProcs") or [])
+        orphaned_sandbox_cnt = len(cell_procs.get("sandboxChildren") or [])
+        if active_browser_cnt != 0 or orphaned_sandbox_cnt != 0:
+            raise RuntimeError(f"cell retained active browser/sandbox processes after revocation: {cell_procs}")
+
+        # 9. Verify no duplicate external side effects in e2e-world during the revoked window.
+        e2e_after_revoked = self._count_e2e_world_requests()
+        if e2e_after_revoked > e2e_before + 1:
+            raise RuntimeError(
+                f"duplicate external side effects detected while revoked: "
+                f"before={e2e_before}, at_revoke={e2e_at_revoke}, after_revoked={e2e_after_revoked}"
+            )
+
+        # 10. Legacy File Fallback Prohibition check: stale root isolation.json present while attestation/isolation.json removed -> STILL 503.
+        if existing_att:
+            root_iso.write_text(json.dumps(existing_att, indent=2) + "\n", encoding="utf-8")
+            os.chmod(root_iso, 0o644)
+        att_dir_iso.unlink(missing_ok=True)
+        fb_code, _, fb_body = _http_request(
+            f"{self.base_url}/v1/tasks",
+            method="POST",
+            headers=auth_json,
+            body=json.dumps({"schemaVersion": "1.0", "goal": "R3 legacy fallback prohibition probe"}).encode("utf-8"),
+        )
+        if fb_code != 503:
+            raise RuntimeError(
+                f"legacy file fallback was NOT prohibited (expected 503, got {fb_code}): "
+                f"{fb_body.decode('utf-8', 'replace')[:300]}"
+            )
+
+        # 11. Re-attest to FULL_RUNTIME_VERIFIED (atomic replace in attestation/isolation.json) and verify recovery task SUCCEEDS!
         full_containers, full_internal_nets = docker_attestation.inspect_running_compose_project(
             self.project,
             compose_files=self.compose_files,
@@ -1607,7 +1952,9 @@ class ProdComposeE2EHarness:
             probe_details=full_probes.get("details") if isinstance(full_probes.get("details"), dict) else None,
         )
         signed_full = docker_attestation.sign_docker_attestation(full_att, signing_key)
-        f_ok, f_failures = docker_attestation.write_attestation_atomically(root_iso, signed_full, verify_key=verify_key)
+        f_ok, f_failures = docker_attestation.write_attestation_atomically(
+            att_dir_iso, signed_full, verify_key=verify_key
+        )
         if not f_ok:
             raise RuntimeError(f"failed re-attesting FULL_RUNTIME_VERIFIED: {', '.join(f_failures)}")
         os.chmod(att_dir_iso, 0o644)
@@ -1625,8 +1972,58 @@ class ProdComposeE2EHarness:
                 f"expected POST /v1/tasks HTTP 201 after recovery re-attestation, got {rec_code}: "
                 f"{rec_body.decode('utf-8', 'replace')[:300]}"
             )
+        recovered_task_id = str(json.loads(rec_body.decode("utf-8"))["taskId"])
 
-        # 5. Verify Ed25519 key separation: attestation_signing_key NOT in api or cell; attestation_verify_key IN api.
+        recovered_run_status = ""
+        rec_deadline = time.monotonic() + 20.0
+        while time.monotonic() < rec_deadline:
+            recovered_run_status = self._psql(
+                f"SELECT status_code FROM agent.runs WHERE task_id = '{recovered_task_id}' ORDER BY created_at DESC LIMIT 1;"
+            )
+            if recovered_run_status == "SUCCEEDED":
+                break
+            time.sleep(0.5)
+        if recovered_run_status != "SUCCEEDED":
+            raise RuntimeError(
+                f"recovery task {recovered_task_id} did not reach SUCCEEDED (status={recovered_run_status!r})"
+            )
+
+        # 12. Lightweight Drift Check Latency check via ops.check_docker_attestation_drift().
+        drift_paths = ops.DeployPaths.from_repo(self.workdir, isolation_file=att_dir_iso)
+        drift_state = ops.DeploymentState(
+            deploymentIdentity=f"e2e-{self.project}",
+            deploymentMode="docker",
+            resourceProfile=self.profile,
+            composeProject=self.project,
+            composeOverlays=(f"compose.{self.profile}.yaml", "compose.prod-e2e.test.yaml"),
+            dockerContext="default",
+            imagePrefix=self.image_prefix,
+            imageTag=self.tag,
+            port=self.port,
+            isolationAttestationPath=str(att_dir_iso),
+            bootstrapState="READY",
+            profile="production",
+            dockerEngineId=engine_id,
+            deploymentGeneration=1,
+            attestationGeneration=4,
+        )
+        t_drift = time.monotonic()
+        drift_res = ops.check_docker_attestation_drift(
+            drift_paths,
+            state=drift_state,
+            project=self.project,
+            docker_context="default",
+            expected_deployment_identity=f"e2e-{self.project}",
+            target=att_dir_iso,
+            docker_bin=self.docker_bin,
+            runner=self._attestation_runner,
+            env=self._compose_env(),
+        )
+        drift_elapsed_ms = round((time.monotonic() - t_drift) * 1000.0, 2)
+        if drift_res.get("ok") is not True or drift_res.get("driftDetected") is not False:
+            raise RuntimeError(f"post-recovery drift check failed: {drift_res}")
+
+        # 13. Verify Ed25519 key separation: attestation_signing_key NOT in api or cell; attestation_verify_key IN api.
         list_script = (
             "import json\n"
             "from pathlib import Path\n"
@@ -1651,10 +2048,34 @@ class ProdComposeE2EHarness:
 
         return {
             "revokedPostTasksStatus": rev_code,
+            "revokedPostTasksErrorCode": "ATTESTATION_REQUIRED",
             "revokedHealthzStatus": hz_code,
             "revokedReadyzStatus": rz_code,
             "revokedSystemStatusCode": st_code,
+            "revokedGetTaskStatus": gt_code,
+            "cancelledTaskId": cancel_task_id,
+            "cancelledRunId": cancel_run_id,
+            "cancelledRunStatus": cancelled_run_status,
+            "revocationAuditCode": revocation_audit_code,
+            "cancelElapsedS": cancel_elapsed_s,
+            "schedulerRejectedWhileRevoked": True,
+            "schedulerOccurrencesWhileRevoked": sched_occ_count,
+            "toolGatewayBrowserCapRejectedCode": browser_cap_code,
+            "toolGatewaySandboxSubmitRejectedCode": sandbox_submit_code,
+            "cellActiveBrowserProcs": active_browser_cnt,
+            "cellOrphanedSandboxProcs": orphaned_sandbox_cnt,
+            "e2eWorldRequestsBefore": e2e_before,
+            "e2eWorldRequestsAtRevoke": e2e_at_revoke,
+            "e2eWorldRequestsAfterRevoked": e2e_after_revoked,
+            "noDuplicateExternalSideEffects": e2e_after_revoked <= e2e_before + 1,
+            "legacyFallbackBlockedStatus": fb_code,
+            "legacyFallbackProhibited": fb_code == 503,
             "recoveredPostTasksStatus": rec_code,
+            "recoveredTaskId": recovered_task_id,
+            "recoveredRunStatus": recovered_run_status,
+            "recoveredTaskCompleted": recovered_run_status == "SUCCEEDED",
+            "driftDetected": bool(drift_res.get("driftDetected")),
+            "driftCheckElapsedMs": drift_elapsed_ms,
             "signingKeyAbsentInApi": "attestation_signing_key" not in svc_secrets["api"],
             "signingKeyAbsentInCell": "attestation_signing_key" not in svc_secrets["cell"],
             "verifyKeyPresentInApi": "attestation_verify_key" in svc_secrets["api"],

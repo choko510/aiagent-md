@@ -31,7 +31,7 @@ services:
     environment:
       AIAGENT_ANTHROPIC_URL: https://e2e-world:8443/v1/messages
     volumes:
-      - ${AIAGENT_ISOLATION_HOST_FILE:-./isolation.json}:/run/aiagent/isolation.json:ro
+      - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones:ro
       - ${AIAGENT_E2E_CA_BUNDLE_FILE:-./e2e-ca-bundle.pem}:${AIAGENT_E2E_CERTIFI_PATH:-/opt/venv/lib/python3.13/site-packages/certifi/cacert.pem}:ro
 
