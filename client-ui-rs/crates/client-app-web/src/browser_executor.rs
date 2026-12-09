@@ -3765,32 +3765,43 @@ pub mod wasm_net {
                 c.thread_loading = true;
             });
             patch_ui();
-            if let Ok(req) = build_list_threads_request(&origin, &channel_id) {
-                match execute_api_json::<ThreadListEnvelopeDto>(&req).await {
-                    Ok((status, Some(dto))) if (200..300).contains(&status) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_threads_response(c, epoch, &channel_id, &dto.items);
-                        });
-                    }
-                    Ok((status, _)) => {
-                        with_ctrl(&mut |c| {
-                            if c.state.session.scope.matches_session_epoch(epoch) {
-                                c.thread_loading = false;
-                                c.thread_error =
-                                    Some(format!("Failed to load threads (HTTP {status})"));
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        with_ctrl(&mut |c| {
-                            if c.state.session.scope.matches_session_epoch(epoch) {
-                                c.thread_loading = false;
-                                c.thread_error = Some(e.clone());
-                            }
-                        });
-                    }
+            match build_list_threads_request(&origin, &channel_id) {
+                Err(e) => {
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.matches_session_epoch(epoch) {
+                            c.thread_loading = false;
+                            c.thread_error = Some(e.to_string());
+                        }
+                    });
+                    patch_ui();
                 }
-                patch_ui();
+                Ok(req) => {
+                    match execute_api_json::<ThreadListEnvelopeDto>(&req).await {
+                        Ok((status, Some(dto))) if (200..300).contains(&status) => {
+                            with_ctrl(&mut |c| {
+                                let _ = apply_threads_response(c, epoch, &channel_id, &dto.items);
+                            });
+                        }
+                        Ok((status, _)) => {
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(epoch) {
+                                    c.thread_loading = false;
+                                    c.thread_error =
+                                        Some(format!("Failed to load threads (HTTP {status})"));
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(epoch) {
+                                    c.thread_loading = false;
+                                    c.thread_error = Some(e.clone());
+                                }
+                            });
+                        }
+                    }
+                    patch_ui();
+                }
             }
         });
     }
@@ -3871,32 +3882,44 @@ pub mod wasm_net {
                 after: None,
                 limit: Some(50),
             };
-            if let Ok(req) = build_list_thread_messages_request(&origin, &thread_id, &query) {
-                match execute_api_json::<MessagePageDto>(&req).await {
-                    Ok((status, Some(page))) if (200..300).contains(&status) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_thread_messages_response(c, epoch, &thread_id, &page);
-                        });
-                    }
-                    Ok((status, _)) => {
-                        with_ctrl(&mut |c| {
-                            if c.state.session.scope.matches_session_epoch(epoch) {
-                                c.thread_loading = false;
-                                c.thread_error =
-                                    Some(format!("Failed to load thread history (HTTP {status})"));
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        with_ctrl(&mut |c| {
-                            if c.state.session.scope.matches_session_epoch(epoch) {
-                                c.thread_loading = false;
-                                c.thread_error = Some(e.clone());
-                            }
-                        });
-                    }
+            match build_list_thread_messages_request(&origin, &thread_id, &query) {
+                Err(e) => {
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.matches_session_epoch(epoch) {
+                            c.thread_loading = false;
+                            c.thread_error = Some(e.to_string());
+                        }
+                    });
+                    patch_ui();
                 }
-                patch_ui();
+                Ok(req) => {
+                    match execute_api_json::<MessagePageDto>(&req).await {
+                        Ok((status, Some(page))) if (200..300).contains(&status) => {
+                            with_ctrl(&mut |c| {
+                                let _ = apply_thread_messages_response(c, epoch, &thread_id, &page);
+                            });
+                        }
+                        Ok((status, _)) => {
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(epoch) {
+                                    c.thread_loading = false;
+                                    c.thread_error = Some(format!(
+                                        "Failed to load thread history (HTTP {status})"
+                                    ));
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(epoch) {
+                                    c.thread_loading = false;
+                                    c.thread_error = Some(e.clone());
+                                }
+                            });
+                        }
+                    }
+                    patch_ui();
+                }
             }
         });
     }

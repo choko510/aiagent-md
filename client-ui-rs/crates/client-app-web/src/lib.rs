@@ -467,6 +467,21 @@ impl WebAppController {
 
     /// Dispatches a `client_core::Action` through the shared pure reducer.
     pub fn dispatch(&mut self, action: Action) -> Vec<Effect> {
+        if matches!(
+            action,
+            Action::SelectChannel { .. }
+                | Action::SelectSpace { .. }
+                | Action::SelectPersonalChat { .. }
+        ) {
+            self.active_thread_id = None;
+            self.thread_messages.clear();
+            self.thread_loading = false;
+            self.thread_error = None;
+            self.selected_note_id = None;
+            self.confirm_delete_note_id = None;
+            self.note_conflict_message = None;
+            self.note_error = None;
+        }
         let effects = reduce(&mut self.state, action);
         // Enforce CUI-T18 invariant even if any external state attempted mutation.
         self.state.studio.wasm_enabled = false;

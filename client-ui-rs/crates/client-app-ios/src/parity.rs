@@ -111,19 +111,18 @@ impl IosStudioTier {
     #[must_use]
     pub const fn package_kind(self) -> &'static str {
         match self {
-            Self::Tier0Theme => "theme",
-            Self::Tier1DeclarativeSurface => "ui_surface",
+            Self::Tier0Theme => "client-theme",
+            Self::Tier1DeclarativeSurface => "client-ui",
         }
     }
 
     pub fn parse_cui_t18_checked(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "tier0" | "tier_0" | "theme" | "tier0_theme" => Ok(Self::Tier0Theme),
-            "tier1" | "tier_1" | "ui_surface" | "declarative" | "tier1_declarative_surface" => {
-                Ok(Self::Tier1DeclarativeSurface)
-            }
+            "tier0" | "tier_0" | "theme" | "tier0_theme" | "client-theme" => Ok(Self::Tier0Theme),
+            "tier1" | "tier_1" | "ui_surface" | "declarative" | "tier1_declarative_surface"
+            | "client-ui" => Ok(Self::Tier1DeclarativeSurface),
             "tier2" | "tier_2" | "wasm" | "guest_wasm" | "wasm_plugin" => Err(
-                "CUI-T18 dynamic Guest WASM ban: Tier 2 / dynamic WASM execution is prohibited on iOS; use declarative Tier 0 (theme) or Tier 1 (ui_surface)."
+                "CUI-T18 dynamic Guest WASM ban: Tier 2 / dynamic WASM execution is prohibited on iOS; use declarative Tier 0 (client-theme) or Tier 1 (client-ui)."
                     .to_owned(),
             ),
             other => Err(format!("unsupported studio tier '{other}'")),
@@ -865,6 +864,106 @@ impl IosParityController {
                     self.thread_error = None;
                 }
             }
+            "threads.create" => {
+                if !(200..300).contains(&status) {
+                    self.thread_error = Some(format!("Create thread failed (HTTP {status})"));
+                    return Ok(());
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+                    let t = val.get("thread").unwrap_or(&val);
+                    if let Some(id) = t.get("id").and_then(serde_json::Value::as_str) {
+                        let ch = t
+                            .get("channelId")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| self.active_channel_id.clone())
+                            .unwrap_or_default();
+                        let summary = ThreadSummary {
+                            thread_id: id.to_owned(),
+                            channel_id: ch.clone(),
+                            title: t
+                                .get("title")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("Thread")
+                                .to_owned(),
+                            reply_count: 0,
+                            archived: t
+                                .get("archived")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                        };
+                        self.active_thread_id = Some(id.to_owned());
+                        let list = self.threads_by_channel.entry(ch).or_default();
+                        if let Some(existing) = list.iter_mut().find(|x| x.thread_id == id) {
+                            *existing = summary;
+                        } else {
+                            list.push(summary);
+                        }
+                        self.thread_error = None;
+                    }
+                }
+            }
+            "threads.messages.post" => {
+                if !(200..300).contains(&status) {
+                    self.thread_error = Some(format!("Thread reply failed (HTTP {status})"));
+                    return Ok(());
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+                    let m = val.get("message").unwrap_or(&val);
+                    if let Some(id) = m.get("id").and_then(serde_json::Value::as_str) {
+                        let tid = m
+                            .get("threadId")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| self.active_thread_id.clone());
+                        let msg = ChatMessage {
+                            id: id.to_owned(),
+                            channel_id: m
+                                .get("channelId")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .or_else(|| self.active_channel_id.clone())
+                                .unwrap_or_default(),
+                            thread_id: tid,
+                            role: match m
+                                .get("role")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("user")
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "assistant" => MessageRole::Assistant,
+                                "system" => MessageRole::System,
+                                _ => MessageRole::User,
+                            },
+                            content: m
+                                .get("content")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            created_at: m
+                                .get("createdAt")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            updated_at: None,
+                            run_id: None,
+                            reply_to_message_id: None,
+                            artifact_ids: Vec::new(),
+                            ui_surface: None,
+                            pinned: false,
+                            delivery_status: DeliveryStatus::Sent,
+                        };
+                        if let Some(existing) = self.thread_messages.iter_mut().find(|x| x.id == id)
+                        {
+                            *existing = msg;
+                        } else {
+                            self.thread_messages.push(msg);
+                        }
+                        self.thread_error = None;
+                    }
+                }
+            }
             "threads.messages.list" => {
                 if !(200..300).contains(&status) {
                     self.thread_error = Some(format!("Thread messages failed (HTTP {status})"));
@@ -1184,15 +1283,17 @@ impl IosParityController {
         };
         let norm = match action.trim().to_ascii_lowercase().as_str() {
             "approve" => "approve",
-            "enable" => "enable",
-            "disable" => "disable",
-            "quarantine" => "quarantine",
+            "install" => "install",
+            "activate" => "activate",
             "revoke" => "revoke",
             other => return self.fail_studio(format!("unsupported studio action '{other}'")),
         };
         let mut obj = serde_json::Map::new();
         if let Some(sha) = artifact_sha256.filter(|s| !s.trim().is_empty()) {
-            obj.insert("artifactSha256".to_owned(), serde_json::Value::String(sha));
+            obj.insert(
+                "expectedArtifactSha256".to_owned(),
+                serde_json::Value::String(sha),
+            );
         }
         self.studio.last_error = None;
         self.accept_single(
@@ -1399,7 +1500,7 @@ mod tests {
         assert!(!wasm_denied.accepted);
         assert!(wasm_denied.error.as_deref().unwrap().contains("CUI-T18"));
 
-        for op in ["enable", "disable", "quarantine"] {
+        for op in ["approve", "install", "activate", "revoke"] {
             let act = ctrl.dispatch(IosParityAction::StudioReleaseAction {
                 release_id: "rel-1".to_owned(),
                 action: op.to_owned(),
@@ -1409,6 +1510,13 @@ mod tests {
             assert_eq!(
                 act.requests[0].path,
                 format!("/v1/ui/studio/releases/rel-1/{op}")
+            );
+            assert!(
+                act.requests[0]
+                    .body_json
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("expectedArtifactSha256")
             );
         }
         assert!(

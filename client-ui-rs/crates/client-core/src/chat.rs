@@ -464,6 +464,11 @@ impl ChatTimelineState {
         page_info: KeysetPageInfo,
         preserve_older: bool,
     ) {
+        let incoming_empty = incoming.is_empty();
+        let prev_oldest_key = self
+            .messages
+            .first()
+            .map(|m| (m.created_at.clone(), m.id.clone()));
         if !preserve_older {
             self.messages.clear();
             self.index_by_id.clear();
@@ -495,13 +500,20 @@ impl ChatTimelineState {
         self.messages = ordered;
 
         if preserve_older {
-            let should_update_older = self.cursor.oldest_cursor.is_none()
-                || (page_info.next_before_cursor.is_some()
-                    && page_info.oldest_cursor != self.cursor.oldest_cursor);
-            if should_update_older {
+            let extended_older = match (prev_oldest_key.as_ref(), self.messages.first()) {
+                (None, Some(_)) => true,
+                (Some((prev_ts, prev_id)), Some(curr)) => {
+                    (curr.created_at.as_str(), curr.id.as_str())
+                        < (prev_ts.as_str(), prev_id.as_str())
+                }
+                _ => false,
+            };
+            if self.cursor.oldest_cursor.is_none() || extended_older {
                 self.cursor.oldest_cursor = page_info.oldest_cursor;
                 self.cursor.before = page_info.next_before_cursor;
                 self.cursor.has_more_before = page_info.has_more_before;
+            } else if !page_info.has_more_before && incoming_empty {
+                self.cursor.has_more_before = false;
             }
             if page_info.newest_cursor.is_some() {
                 self.cursor.newest_cursor = page_info.newest_cursor;

@@ -378,11 +378,27 @@ pub fn cleanup_staged_attachment_file(file_path: &str) -> bool {
         return false;
     }
     let path = Path::new(file_path);
-    if fs::symlink_metadata(path).is_ok() {
-        fs::remove_file(path).is_ok()
-    } else {
-        false
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
     }
+    if let Some(parent) = path.parent() {
+        let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if !parent_meta.file_type().is_dir() || parent_meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    fs::remove_file(path).is_ok()
 }
 
 /// Guards against TOCTOU on a staged attachment file by rejecting symlinks, verifying exact total
@@ -413,6 +429,16 @@ pub fn verify_staged_attachment_slice(
         ));
     }
     let mut file = File::open(path).map_err(|e| format!("staged_file_open_failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let open_meta = file
+            .metadata()
+            .map_err(|e| format!("staged_file_fstat_failed: {e}"))?;
+        if open_meta.dev() != sym_meta.dev() || open_meta.ino() != sym_meta.ino() {
+            return Err("toctou_inode_mismatch".to_owned());
+        }
+    }
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("staged_file_seek_failed: {e}"))?;
 
@@ -688,6 +714,10 @@ pub enum IosWorkerCommand {
         revocation_epoch: u64,
         cancel_flag: Arc<AtomicBool>,
     },
+    ParityHttpRequest {
+        session_epoch: u64,
+        request: crate::parity::IosParityTransportRequest,
+    },
     Logout {
         session_epoch: u64,
     },
@@ -810,6 +840,13 @@ pub enum IosWorkerEvent {
         session_epoch: u64,
         task_id: String,
         state: String,
+    },
+    ParityHttpResponse {
+        session_epoch: u64,
+        identity: crate::routes::TransportIdentityEnvelope,
+        request_kind: String,
+        status: u16,
+        body: String,
     },
     ArtifactDownloaded {
         session_epoch: u64,
@@ -943,6 +980,10 @@ enum PendingOpKind {
     ReconcileTaskStatus {
         task_id: String,
     },
+    ParityHttp {
+        identity: crate::routes::TransportIdentityEnvelope,
+        request_kind: String,
+    },
 }
 
 impl PendingOpKind {
@@ -968,6 +1009,7 @@ impl PendingOpKind {
             Self::SubmitApprovalDecision { .. } => "submit_approval_decision",
             Self::CancelTask { .. } => "cancel_task",
             Self::ReconcileTaskStatus { .. } => "reconcile_task_status",
+            Self::ParityHttp { .. } => "parity_http",
         }
     }
 
@@ -987,6 +1029,7 @@ impl PendingOpKind {
                 | Self::DownloadArtifact { .. }
                 | Self::SubmitApprovalDecision { .. }
                 | Self::ReconcileTaskStatus { .. }
+                | Self::ParityHttp { .. }
         )
     }
 
@@ -2153,6 +2196,36 @@ impl AppleUrlSessionTransportQueue {
                     None,
                 );
             }
+            IosWorkerCommand::ParityHttpRequest {
+                session_epoch,
+                request,
+            } => {
+                if self.logged_out {
+                    return;
+                }
+                let mut extra = BTreeMap::new();
+                if let Some(idem) = request
+                    .idempotency_key
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    extra.insert("Idempotency-Key".to_owned(), idem.clone());
+                }
+                self.enqueue_http(
+                    session_epoch,
+                    &request.method,
+                    request.path,
+                    extra,
+                    request.body_json,
+                    None,
+                    PendingOpKind::ParityHttp {
+                        identity: request.identity,
+                        request_kind: request.request_kind,
+                    },
+                    0,
+                    None,
+                );
+            }
             IosWorkerCommand::RollbackStudioToLkg {
                 session_epoch,
                 release_id,
@@ -2513,7 +2586,27 @@ impl AppleUrlSessionTransportQueue {
             };
         }
 
-        // Logout always completes locally regardless of network status.
+        // Discard responses arriving for a stale epoch or stale session instance (including stale Logout).
+        if entry.session_epoch != self.current_session_epoch
+            || entry.identity.session_instance_id != self.session_instance_id
+        {
+            let op_id = entry
+                .kind
+                .attachment_snapshot()
+                .map(|s| s.attachment_operation_id);
+            let path = entry.kind.staged_file_path().map(str::to_owned);
+            self.cleanup_staged_for_op(op_id, path.as_deref());
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: true,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
+        // Current-session Logout always completes locally regardless of network status.
         if matches!(entry.kind, PendingOpKind::Logout) {
             self.events.push_back(IosWorkerEvent::LoggedOut {
                 session_epoch: entry.session_epoch,
@@ -2528,8 +2621,7 @@ impl AppleUrlSessionTransportQueue {
             };
         }
 
-        // Discard non-logout responses arriving for a stale epoch or after logout.
-        if self.logged_out || entry.session_epoch != self.current_session_epoch {
+        if self.logged_out {
             let op_id = entry
                 .kind
                 .attachment_snapshot()
@@ -2677,6 +2769,18 @@ impl AppleUrlSessionTransportQueue {
                             reason: err_msg,
                         });
                 }
+                PendingOpKind::ParityHttp {
+                    identity,
+                    request_kind,
+                } => {
+                    self.events.push_back(IosWorkerEvent::ParityHttpResponse {
+                        session_epoch: entry.session_epoch,
+                        identity,
+                        request_kind,
+                        status: 0,
+                        body: err_msg,
+                    });
+                }
                 other => {
                     self.events.push_back(IosWorkerEvent::TransportError {
                         session_epoch: entry.session_epoch,
@@ -2699,6 +2803,29 @@ impl AppleUrlSessionTransportQueue {
         // For Task Control 403 (unauthorized task / policy denial), emit TaskControlRejected
         // without falsely marking stop success. For 401 or other endpoints, fail closed, cancel
         // SSE/staged uploads, and require server re-verification.
+        if resp.status == 403
+            && let PendingOpKind::ParityHttp {
+                identity,
+                request_kind,
+            } = entry.kind
+        {
+            let body_str = resp.body.clone().unwrap_or_default();
+            self.events.push_back(IosWorkerEvent::ParityHttpResponse {
+                session_epoch: entry.session_epoch,
+                identity,
+                request_kind,
+                status: 403,
+                body: body_str,
+            });
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: false,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: self.events.len().saturating_sub(before_events),
+                error: None,
+            };
+        }
         if resp.status == 403
             && let PendingOpKind::CancelTask { task_id, .. }
             | PendingOpKind::ReconcileTaskStatus { task_id } = entry.kind
@@ -3396,16 +3523,38 @@ impl AppleUrlSessionTransportQueue {
                 });
             }
             PendingOpKind::CancelTask { task_id, .. } => {
-                let state = serde_json::from_str::<WireTaskCancelResponseDto>(body_str)
+                match serde_json::from_str::<WireTaskCancelResponseDto>(body_str)
                     .ok()
                     .and_then(|dto| dto.state.or(dto.status))
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "CANCELLED".to_owned());
-                self.events.push_back(IosWorkerEvent::TaskControlConfirmed {
-                    session_epoch: entry.session_epoch,
-                    task_id,
-                    state,
-                });
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(state) => {
+                        let upper = state.to_ascii_uppercase();
+                        if upper.contains("CANCEL") {
+                            self.events.push_back(IosWorkerEvent::TaskControlConfirmed {
+                                session_epoch: entry.session_epoch,
+                                task_id,
+                                state,
+                            });
+                        } else {
+                            self.events
+                                .push_back(IosWorkerEvent::TaskControlReconciled {
+                                    session_epoch: entry.session_epoch,
+                                    task_id,
+                                    state,
+                                });
+                        }
+                    }
+                    None => {
+                        self.events
+                            .push_back(IosWorkerEvent::TaskControlOutcomeUnknown {
+                                session_epoch: entry.session_epoch,
+                                task_id,
+                                reason: "malformed_cancel_response".to_owned(),
+                            });
+                    }
+                }
             }
             PendingOpKind::ReconcileTaskStatus { task_id } => {
                 match serde_json::from_str::<WireTaskStatusResponseDto>(body_str) {
@@ -3431,6 +3580,18 @@ impl AppleUrlSessionTransportQueue {
                             });
                     }
                 }
+            }
+            PendingOpKind::ParityHttp {
+                identity,
+                request_kind,
+            } => {
+                self.events.push_back(IosWorkerEvent::ParityHttpResponse {
+                    session_epoch: entry.session_epoch,
+                    identity,
+                    request_kind,
+                    status: resp.status,
+                    body: body_str.to_owned(),
+                });
             }
             PendingOpKind::Logout => {}
         }
@@ -3577,6 +3738,18 @@ impl AppleUrlSessionTransportQueue {
                         reason,
                     });
                 }
+            }
+            PendingOpKind::ParityHttp {
+                identity,
+                request_kind,
+            } => {
+                self.events.push_back(IosWorkerEvent::ParityHttpResponse {
+                    session_epoch: entry.session_epoch,
+                    identity,
+                    request_kind,
+                    status,
+                    body: reason,
+                });
             }
             other => {
                 self.events.push_back(IosWorkerEvent::TransportError {
@@ -4670,6 +4843,18 @@ mod loopback_worker {
                         session_epoch,
                         task_id,
                         reason: "use URLSession transport queue for task control".to_owned(),
+                    });
+                }
+                IosWorkerCommand::ParityHttpRequest {
+                    session_epoch,
+                    request,
+                } => {
+                    let _ = evt_tx.send(IosWorkerEvent::ParityHttpResponse {
+                        session_epoch,
+                        identity: request.identity,
+                        request_kind: request.request_kind,
+                        status: 0,
+                        body: "use URLSession transport queue for parity requests".to_owned(),
                     });
                 }
                 IosWorkerCommand::RollbackStudioToLkg { session_epoch, .. } => {

@@ -351,6 +351,76 @@ pub fn render_activity_panel_html(session: &IosSession) -> String {
             "<div class=\"activity-item\"><span class=\"activity-title\">{title_esc}</span><span class=\"activity-status\">{status_esc}</span></div>"
         ));
     }
+
+    // F2-02: Threads section
+    let active_ch = session
+        .app
+        .navigation
+        .active_channel_id()
+        .map(str::to_owned)
+        .or_else(|| session.app.chat.channel_id.clone())
+        .unwrap_or_default();
+    let threads = session
+        .parity
+        .threads_by_channel
+        .get(&active_ch)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    html.push_str(
+        "<section id=\"ios-threads-parity\" class=\"parity-section\" aria-label=\"Threads\">",
+    );
+    html.push_str("<h3>Threads</h3>");
+    html.push_str("<button type=\"button\" class=\"touch-btn\" data-action=\"list_threads\">Refresh Threads</button>");
+    if session.parity.active_thread_id.is_some() {
+        html.push_str("<button type=\"button\" class=\"touch-btn\" data-action=\"return_to_parent_channel\">Back to Channel</button>");
+    }
+    for t in threads {
+        let tid_esc = escape_html(&t.thread_id);
+        let title_esc = escape_html(&t.title);
+        html.push_str(&format!(
+            "<button type=\"button\" class=\"touch-btn\" data-action=\"select_thread\" data-thread-id=\"{tid_esc}\">{title_esc}</button>"
+        ));
+    }
+    html.push_str("</section>");
+
+    // F2-03: Notes section
+    html.push_str(
+        "<section id=\"ios-notes-parity\" class=\"parity-section\" aria-label=\"Notes\">",
+    );
+    html.push_str("<h3>Notes</h3>");
+    html.push_str("<button type=\"button\" class=\"touch-btn\" data-action=\"list_notes\">Refresh Notes</button>");
+    for n in &session.parity.notes {
+        let nid_esc = escape_html(&n.note_id);
+        let title_esc = escape_html(&n.title);
+        html.push_str(&format!(
+            "<button type=\"button\" class=\"touch-btn\" data-action=\"select_note\" data-note-id=\"{nid_esc}\">{title_esc}</button>"
+        ));
+    }
+    html.push_str("</section>");
+
+    // F2-04: Watches section
+    html.push_str(
+        "<section id=\"ios-watches-parity\" class=\"parity-section\" aria-label=\"Watches\">",
+    );
+    html.push_str("<h3>Watches</h3>");
+    html.push_str("<button type=\"button\" class=\"touch-btn\" data-action=\"list_watches\">Refresh Watches</button>");
+    for w in &session.parity.watches {
+        let wid_esc = escape_html(&w.id);
+        let title_esc = escape_html(&w.title);
+        let status_esc = escape_html(&w.status);
+        html.push_str(&format!(
+            "<div class=\"watch-item\"><span>{title_esc} ({status_esc})</span><button type=\"button\" class=\"touch-btn\" data-action=\"pause_watch\" data-watch-id=\"{wid_esc}\">Pause</button><button type=\"button\" class=\"touch-btn\" data-action=\"resume_watch\" data-watch-id=\"{wid_esc}\">Resume</button><button type=\"button\" class=\"touch-btn\" data-action=\"delete_watch\" data-watch-id=\"{wid_esc}\">Delete</button></div>"
+        ));
+    }
+    html.push_str("</section>");
+
+    // F2-05: Declarative Studio section (CUI-T18 WASM banned)
+    html.push_str(&session.parity.render_studio_summary_html());
+    html.push_str("<div class=\"studio-controls\">");
+    html.push_str("<button type=\"button\" class=\"touch-btn\" data-action=\"studio_refresh_state\">Refresh Studio</button>");
+    html.push_str("<button type=\"button\" class=\"touch-btn\" data-action=\"studio_recover_lkg\">Recover LKG</button>");
+    html.push_str("</div>");
+
     html
 }
 

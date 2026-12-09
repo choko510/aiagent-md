@@ -172,6 +172,7 @@ struct SpacesWebView: UIViewRepresentable {
         var lastRenderedRevision: UInt64 = 0
         var lastOriginSwitchRevision: UInt64 = 0
         var lastInsets: (Int, Int, Int, Int) = (-1, -1, -1, -1)
+        var pendingPickerSnapshot: AttachmentOperationSnapshot?
 
         init(bridge: RustSessionBridge, onRequestReauth: @escaping () -> Void) {
             self.bridge = bridge
@@ -209,6 +210,7 @@ struct SpacesWebView: UIViewRepresentable {
 
         private func presentDocumentPicker() {
             guard let presenter = topViewController() else { return }
+            pendingPickerSnapshot = bridge?.captureAttachmentSnapshot()
             let picker = UIDocumentPickerViewController(
                 forOpeningContentTypes: [.item, .plainText, .pdf, .image],
                 asCopy: true
@@ -222,8 +224,18 @@ struct SpacesWebView: UIViewRepresentable {
             _ controller: UIDocumentPickerViewController,
             didPickDocumentsAt urls: [URL]
         ) {
+            let captured = pendingPickerSnapshot
+            pendingPickerSnapshot = nil
             guard let url = urls.first else { return }
-            bridge?.startChunkedAttachmentUpload(fileURL: url)
+            bridge?.startChunkedAttachmentUpload(
+                fileURL: url,
+                preCapturedSnapshot: captured,
+                cleanupSourceAfterStaging: true
+            )
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            pendingPickerSnapshot = nil
         }
 
         private func topViewController() -> UIViewController? {

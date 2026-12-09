@@ -164,17 +164,16 @@ impl MobileStudioTier {
     #[must_use]
     pub const fn package_kind(self) -> &'static str {
         match self {
-            Self::Tier0Theme => "theme",
-            Self::Tier1DeclarativeSurface => "ui_surface",
+            Self::Tier0Theme => "client-theme",
+            Self::Tier1DeclarativeSurface => "client-ui",
         }
     }
 
     pub fn parse_cui_t18_checked(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "tier0" | "tier_0" | "theme" | "tier0_theme" => Ok(Self::Tier0Theme),
-            "tier1" | "tier_1" | "ui_surface" | "declarative" | "tier1_declarative_surface" => {
-                Ok(Self::Tier1DeclarativeSurface)
-            }
+            "tier0" | "tier_0" | "theme" | "tier0_theme" | "client-theme" => Ok(Self::Tier0Theme),
+            "tier1" | "tier_1" | "ui_surface" | "declarative" | "tier1_declarative_surface"
+            | "client-ui" => Ok(Self::Tier1DeclarativeSurface),
             "tier2" | "tier_2" | "wasm" | "guest_wasm" | "wasm_plugin" => Err(
                 "CUI-T18 policy violation: dynamic Guest WASM / Tier 2 execution is banned on mobile/iOS; use Tier 0 (theme) or Tier 1 (declarative surface)."
                     .to_owned(),
@@ -1006,9 +1005,8 @@ impl MobileParityState {
         };
         let norm_action = match action.trim().to_ascii_lowercase().as_str() {
             "approve" => "approve",
-            "enable" => "enable",
-            "disable" => "disable",
-            "quarantine" => "quarantine",
+            "install" => "install",
+            "activate" => "activate",
             "revoke" => "revoke",
             other => {
                 return self.reject_studio(format!("unsupported studio release action '{other}'"));
@@ -1016,7 +1014,10 @@ impl MobileParityState {
         };
         let mut payload = serde_json::Map::new();
         if let Some(sha) = artifact_sha256.filter(|s| !s.trim().is_empty()) {
-            payload.insert("artifactSha256".to_owned(), serde_json::Value::String(sha));
+            payload.insert(
+                "expectedArtifactSha256".to_owned(),
+                serde_json::Value::String(sha),
+            );
         }
         self.studio.last_error = None;
         MobileParityDispatchOutcome {

@@ -175,6 +175,7 @@ def test_pg_rust_ios_transport_contract_harness(
         assert result["flows"]["taskControl403RejectionVerified"] is True
         assert result["flows"]["taskControlForeignTenantRejected"] is True
         assert result["flows"]["taskControlOutcomeUnknownReconciled"] is True
+        assert result["flows"]["parityThreadsNotesWatchesStudio"] is True
         assert result["flows"]["logoutAndFailClosedVerified"] is True
 
         out_path = os.environ.get("AIAGENT_R8_IOS_CONTRACT_OUT")

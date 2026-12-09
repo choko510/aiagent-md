@@ -125,6 +125,11 @@ final class AttachmentStagingStore {
     /// and `isExcludedFromBackup = true`.
     private func ensureStagingDirectory() throws {
         let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: stagingDirectory.path),
+           let ftype = attrs[.type] as? FileAttributeType,
+           ftype == .typeSymbolicLink {
+            try? fm.removeItem(at: stagingDirectory)
+        }
         if !fm.fileExists(atPath: stagingDirectory.path) {
             do {
                 try fm.createDirectory(
@@ -135,6 +140,8 @@ final class AttachmentStagingStore {
             } catch {
                 throw StagingError.directoryCreationFailed
             }
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stagingDirectory.path)
         }
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true

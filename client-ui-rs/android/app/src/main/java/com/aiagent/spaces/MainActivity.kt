@@ -947,6 +947,7 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         lifecycleGeneration.incrementAndGet()
         stopEventPump()
+        cleanupResidualSafTempFiles()
         val handle = sessionHandle
         if (handle != 0L) {
             hasBackgroundedOnce = true

@@ -364,6 +364,22 @@ final class RustSessionBridge: ObservableObject {
                 }
                 if let resp = dispatchResp {
                     self.updatePublishedFlags(fromJSON: resp, expectedEpoch: expectedEpoch)
+                    if let data = resp.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       (obj["ok"] as? Bool) == false,
+                       self.isVerifyingSession {
+                        self.isVerifyingSession = false
+                        if self.lastError == nil {
+                            self.lastError = (obj["error"] as? String) ?? "Session verification failed"
+                        }
+                        self.failPendingAuthCompletion()
+                    }
+                } else {
+                    self.isVerifyingSession = false
+                    if self.lastError == nil {
+                        self.lastError = "Session verification bridge unavailable"
+                    }
+                    self.failPendingAuthCompletion()
                 }
             }
         }
@@ -386,6 +402,7 @@ final class RustSessionBridge: ObservableObject {
         self.isVerifyingSession = false
         self.lastError = nil
         self.failPendingAuthCompletion()
+        self.bridgeSessionEpoch &+= 1
         let logoutEpoch = self.bridgeSessionEpoch
 
         let obj: [String: Any] = [
@@ -497,7 +514,20 @@ final class RustSessionBridge: ObservableObject {
     /// Starts a real 3-step chunked multimodal upload (up to 25 MiB) for a file picked via
     /// `UIDocumentPickerViewController` with full `AttachmentOperationSnapshot` fencing across
     /// every async boundary and deterministic temp file cleanup.
-    func startChunkedAttachmentUpload(fileURL: URL) {
+    func captureAttachmentSnapshot() -> AttachmentOperationSnapshot? {
+        #if canImport(ClientAppIosFFI)
+        guard let handle = sessionHandle else { return nil }
+        return Self.captureAttachmentSnapshotSync(handle: handle)
+        #else
+        return nil
+        #endif
+    }
+
+    func startChunkedAttachmentUpload(
+        fileURL: URL,
+        preCapturedSnapshot: AttachmentOperationSnapshot? = nil,
+        cleanupSourceAfterStaging: Bool = false
+    ) {
         #if canImport(ClientAppIosFFI)
         guard let handle = sessionHandle, self.isAuthenticated, !self.reauthRequired else {
             self.lastError = "Session must be verified before uploading attachments."
@@ -514,8 +544,11 @@ final class RustSessionBridge: ObservableObject {
             return
         }
 
-        // Capture immutable AttachmentOperationSnapshot synchronously at file-picker selection time.
-        guard let initialSnapshot = Self.captureAttachmentSnapshotSync(handle: handle) else {
+        // Capture immutable AttachmentOperationSnapshot synchronously (prefer picker-present time).
+        guard let initialSnapshot = preCapturedSnapshot ?? Self.captureAttachmentSnapshotSync(handle: handle) else {
+            if cleanupSourceAfterStaging {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
             self.lastError = "Session scope unavailable for attachment upload."
             return
         }
@@ -534,6 +567,9 @@ final class RustSessionBridge: ObservableObject {
             defer {
                 if accessGranted {
                     fileURL.stopAccessingSecurityScopedResource()
+                }
+                if cleanupSourceAfterStaging {
+                    try? FileManager.default.removeItem(at: fileURL)
                 }
             }
 
@@ -790,7 +826,11 @@ final class RustSessionBridge: ObservableObject {
 
         if let reauth = dict["reauth_required"] as? Bool {
             self.reauthRequired = reauth
-        } else if let state = dict["state"] as? [String: Any] {
+            if reauth {
+                self.isAuthenticated = false
+            }
+        }
+        if let state = dict["state"] as? [String: Any] {
             if let reauth = state["reauth_required"] as? Bool {
                 self.reauthRequired = reauth
             }

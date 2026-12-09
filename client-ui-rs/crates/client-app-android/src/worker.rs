@@ -2564,7 +2564,10 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                 };
                 let prod_clone = Arc::clone(prod);
                 let tx_clone = evt_tx.clone();
-                let _ = thread::Builder::new()
+                let fail_identity = identity.clone();
+                let fail_local_id = local_id.clone();
+                let fail_path = file_path.clone();
+                if let Err(err) = thread::Builder::new()
                     .name("android-attachment-upload".to_owned())
                     .spawn(move || {
                         run_attachment_upload_thread(
@@ -2579,7 +2582,17 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                             idempotency_key,
                             cancel_flag,
                         );
+                    })
+                {
+                    let _ = fs::remove_file(&fail_path);
+                    let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                        session_epoch,
+                        identity: fail_identity,
+                        local_id: fail_local_id,
+                        reason: format!("upload_thread_spawn_failed: {err}"),
+                        cancelled: false,
                     });
+                }
             }
             WorkerCommand::ConnectSse {
                 session_epoch,
@@ -2798,6 +2811,24 @@ fn run_attachment_upload_thread(
             return;
         }
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(open_meta) = file.metadata()
+            && (open_meta.dev() != meta.dev()
+                || open_meta.ino() != meta.ino()
+                || open_meta.len() != byte_length)
+        {
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                identity,
+                local_id,
+                reason: "staged_file_toctou_mismatch".to_owned(),
+                cancelled: false,
+            });
+            return;
+        }
+    }
     let mut chunk_buf = vec![0u8; chunk_cap];
     let mut chunk_idx: u32 = 0;
     let mut uploaded_bytes: u64 = 0;

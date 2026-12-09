@@ -679,6 +679,7 @@ impl AndroidAppSession {
     /// - Zeroizes and wipes Observe frame/texture buffer immediately
     pub fn on_background(&mut self) -> AndroidLifecycleReport {
         self.cancel_active_sse_stream();
+        self.cancel_all_active_uploads();
         self.observe_ws_connected = false;
         self.state.browser_observe.on_app_backgrounded();
         self.state.browser_observe.freshness = ObserveFreshness::Disconnected;

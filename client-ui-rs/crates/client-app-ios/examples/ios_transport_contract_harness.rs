@@ -767,6 +767,93 @@ fn run() -> Result<(), String> {
             )
         );
 
+    // 5c. Parity Threads / Notes / Watches / Declarative Studio end-to-end via AppleUrlSessionTransportQueue
+    let parity_channel_id = session
+        .app
+        .navigation
+        .active_channel_id()
+        .map(str::to_owned)
+        .or_else(|| session.app.chat.channel_id.clone())
+        .unwrap_or_default();
+    let _ = session.dispatch_json(
+        &serde_json::json!({
+            "type": "create_thread",
+            "channel_id": parity_channel_id,
+            "title": "iOS Parity Thread"
+        })
+        .to_string(),
+    );
+    let _ = pump_http_queue(&mut session, &mut executed_routes);
+    let ios_thread_created = session
+        .parity
+        .active_thread_id
+        .as_ref()
+        .is_some_and(|t| !t.is_empty());
+    let _ = session.dispatch_json(
+        &serde_json::json!({
+            "type": "reply_in_thread",
+            "content": "iOS parity thread reply"
+        })
+        .to_string(),
+    );
+    let _ = pump_http_queue(&mut session, &mut executed_routes);
+    let ios_thread_replied = !session.parity.thread_messages.is_empty();
+    let _ = session.dispatch_json(r#"{"type":"return_to_parent_channel"}"#);
+
+    let _ = session.dispatch_json(
+        &serde_json::json!({
+            "type": "create_note",
+            "scope_kind": "channel",
+            "scope_id": parity_channel_id,
+            "title": "iOS Parity Note",
+            "body": "Persisted note body"
+        })
+        .to_string(),
+    );
+    let _ = pump_http_queue(&mut session, &mut executed_routes);
+    let _ = session.dispatch_json(
+        &serde_json::json!({
+            "type": "list_notes",
+            "scope_kind": "channel",
+            "scope_id": parity_channel_id
+        })
+        .to_string(),
+    );
+    let _ = pump_http_queue(&mut session, &mut executed_routes);
+    let ios_note_persisted = !session.parity.notes.is_empty();
+
+    let _ = session.dispatch_json(
+        &serde_json::json!({
+            "type": "create_watch",
+            "title": "iOS Parity Watch",
+            "prompt": "Check release health",
+            "interval_seconds": 3600,
+            "channel_id": parity_channel_id
+        })
+        .to_string(),
+    );
+    let _ = pump_http_queue(&mut session, &mut executed_routes);
+    let _ = session.dispatch_json(r#"{"type":"list_watches"}"#);
+    let _ = pump_http_queue(&mut session, &mut executed_routes);
+    let ios_watch_persisted = !session.parity.watches.is_empty();
+
+    let _ = session.dispatch_json(r#"{"type":"studio_refresh_state"}"#);
+    let _ = pump_http_queue(&mut session, &mut executed_routes);
+    let wasm_blocked = !session
+        .dispatch_json(r#"{"type":"studio_generate","tier":"tier2","prompt":"wasm"}"#)
+        .ok;
+    let shell_html = client_app_ios::shell_html::render_ios_shell_html(&session);
+    let ios_parity_ui_rendered = shell_html.contains("ios-threads-parity")
+        && shell_html.contains("ios-notes-parity")
+        && shell_html.contains("ios-watches-parity")
+        && shell_html.contains("ios-studio-parity");
+    let ios_parity_verified = ios_thread_created
+        && ios_thread_replied
+        && ios_note_persisted
+        && ios_watch_persisted
+        && wasm_blocked
+        && ios_parity_ui_rendered;
+
     // 6. Logout and fail-closed verification
     let _ = session.dispatch_json(r#"{"type":"logout_and_purge","reason":"contract_test_done"}"#);
     let logout_polls = pump_http_queue(&mut session, &mut executed_routes);
@@ -790,6 +877,7 @@ fn run() -> Result<(), String> {
         && task_403_rejected
         && foreign_task_rejected
         && outcome_unknown_reconciled
+        && ios_parity_verified
         && logged_out
         && post_logout_rejected;
 
@@ -811,6 +899,7 @@ fn run() -> Result<(), String> {
             "taskControl403RejectionVerified": task_403_rejected,
             "taskControlForeignTenantRejected": foreign_task_rejected,
             "taskControlOutcomeUnknownReconciled": outcome_unknown_reconciled,
+            "parityThreadsNotesWatchesStudio": ios_parity_verified,
             "logoutAndFailClosedVerified": logged_out && post_logout_rejected,
         }
     });

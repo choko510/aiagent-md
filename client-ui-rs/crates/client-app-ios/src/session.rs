@@ -245,6 +245,128 @@ pub enum IosAction {
         surface_json: String,
     },
     SeedDemoWorkspace,
+    // F2-02: Thread Management
+    ListThreads {
+        #[serde(default)]
+        channel_id: Option<String>,
+    },
+    CreateThread {
+        #[serde(default)]
+        channel_id: Option<String>,
+        title: String,
+        #[serde(default)]
+        origin_message_id: Option<String>,
+    },
+    SelectThread {
+        thread_id: String,
+    },
+    ReplyInThread {
+        #[serde(default)]
+        thread_id: Option<String>,
+        content: String,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    ReturnToParentChannel,
+    ReloadThreadHistory {
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    // F2-03: Note Management
+    SetNoteScope {
+        scope_kind: String,
+        scope_id: String,
+    },
+    ListNotes {
+        #[serde(default)]
+        scope_kind: Option<String>,
+        #[serde(default)]
+        scope_id: Option<String>,
+    },
+    CreateNote {
+        #[serde(default)]
+        scope_kind: Option<String>,
+        #[serde(default)]
+        scope_id: Option<String>,
+        title: String,
+        body: String,
+    },
+    SelectNote {
+        note_id: String,
+    },
+    UpdateNote {
+        note_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        expected_revision: Option<i64>,
+    },
+    RequestDeleteNote {
+        note_id: String,
+    },
+    CancelDeleteNote,
+    ConfirmDeleteNote {
+        note_id: String,
+    },
+    // F2-04: Watch Management
+    ListWatches,
+    CreateWatch {
+        title: String,
+        prompt: String,
+        #[serde(default)]
+        interval_seconds: Option<u64>,
+        #[serde(default)]
+        channel_id: Option<String>,
+    },
+    PauseWatch {
+        watch_id: String,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    ResumeWatch {
+        watch_id: String,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    DeleteWatch {
+        watch_id: String,
+    },
+    // F2-05: Declarative Studio (CUI-T18 compliant: Tier 0/1 only, zero dynamic Guest WASM)
+    StudioRefreshState,
+    StudioGenerate {
+        #[serde(default)]
+        tier: Option<String>,
+        prompt: String,
+    },
+    StudioPreviewDraft {
+        #[serde(default)]
+        tier: Option<String>,
+        draft_json: String,
+    },
+    StudioApproveRelease {
+        release_id: String,
+        #[serde(default)]
+        artifact_sha256: Option<String>,
+    },
+    StudioReleaseAction {
+        release_id: String,
+        action: String,
+        #[serde(default)]
+        artifact_sha256: Option<String>,
+    },
+    StudioRollback {
+        #[serde(default)]
+        target_release_id: Option<String>,
+    },
+    StudioEnterSafeStart {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    StudioRecoverLkg,
 }
 
 /// Security and UX invariants exposed in every snapshot for automated verification.
@@ -323,6 +445,12 @@ pub struct IosSessionSnapshot {
     pub available_models: Vec<String>,
     pub selected_model: Option<String>,
     pub task_controls: BTreeMap<String, IosTaskControlRecord>,
+    pub active_thread_id: Option<String>,
+    pub threads_count: usize,
+    pub notes_count: usize,
+    pub watches_count: usize,
+    pub studio_releases_count: usize,
+    pub studio_cui_t18_guest_wasm_banned: bool,
     pub security_invariants: IosSecurityInvariants,
 }
 
@@ -393,6 +521,7 @@ pub struct IosSession {
     pub revoked_object_urls: Vec<String>,
     pub notices: Vec<String>,
     pub task_controls: BTreeMap<String, IosTaskControlRecord>,
+    pub parity: crate::parity::IosParityController,
     draft_identity: String,
     dom_patch_tracker: MobileDomPatchTracker,
     logged_out: bool,
@@ -442,6 +571,7 @@ impl IosSession {
         };
         worker.sync_session_epoch(app.session.scope.session_epoch);
 
+        let parity_ctrl = crate::parity::IosParityController::new(normalized_origin.clone());
         let mut session = Self {
             base_url: normalized_origin,
             session_instance_id,
@@ -460,6 +590,7 @@ impl IosSession {
             revoked_object_urls: Vec::new(),
             notices: Vec::new(),
             task_controls: BTreeMap::new(),
+            parity: parity_ctrl,
             draft_identity: next_draft_identity(),
             dom_patch_tracker: MobileDomPatchTracker::default(),
             logged_out: false,
@@ -534,6 +665,27 @@ impl IosSession {
             workspace_scope: self.workspace_scope_key(),
             draft_identity: self.draft_identity.clone(),
         }
+    }
+
+    fn dispatch_parity_action(&mut self, action: crate::parity::IosParityAction) -> Option<String> {
+        if !self.is_authenticated_and_ready() {
+            return Some("session must be server-verified before parity operations".to_owned());
+        }
+        self.parity.identity = self.identity_envelope();
+        let res = self.parity.dispatch(action);
+        if !res.accepted {
+            return res.error;
+        }
+        let epoch = self.app.session.scope.session_epoch;
+        for req in res.requests {
+            if let Err(err) = self.worker.send(IosWorkerCommand::ParityHttpRequest {
+                session_epoch: epoch,
+                request: req,
+            }) {
+                return Some(err);
+            }
+        }
+        None
     }
 
     fn sync_worker_attachment_fence(&mut self) {
@@ -664,6 +816,12 @@ impl IosSession {
             available_models: self.available_models.clone(),
             selected_model: self.app.chat.selected_model.clone(),
             task_controls: self.task_controls.clone(),
+            active_thread_id: self.parity.active_thread_id.clone(),
+            threads_count: self.parity.threads_by_channel.values().map(Vec::len).sum(),
+            notes_count: self.parity.notes.len(),
+            watches_count: self.parity.watches.len(),
+            studio_releases_count: self.parity.studio.releases.len(),
+            studio_cui_t18_guest_wasm_banned: self.parity.studio.cui_t18_guest_wasm_banned,
             security_invariants: IosSecurityInvariants {
                 https_only: self.base_url.starts_with("https://"),
                 observe_hard_off_default: true,
@@ -887,10 +1045,24 @@ impl IosSession {
                     }
                 }
                 Effect::PersistStudioRelease { draft_id, .. } => {
-                    // Studio WASM release publishing is hard-off on iOS; surface an explicit notice.
-                    self.notices.push(format!(
-                        "Studio release persistence is disabled on iOS (draft={draft_id})"
-                    ));
+                    if self.app.studio.wasm_enabled {
+                        self.notices.push(format!(
+                            "CUI-T18 dynamic Guest WASM ban: Studio release '{draft_id}' blocked on iOS"
+                        ));
+                    } else if self.is_authenticated_and_ready() {
+                        let res =
+                            self.parity
+                                .dispatch(crate::parity::IosParityAction::StudioGenerate {
+                                    tier: "client-ui".to_owned(),
+                                    prompt: format!("declarative-release:{draft_id}"),
+                                });
+                        for req in res.requests {
+                            let _ = self.worker.send(IosWorkerCommand::ParityHttpRequest {
+                                session_epoch: self.app.session.scope.session_epoch,
+                                request: req,
+                            });
+                        }
+                    }
                 }
                 Effect::RollbackStudioToLkg {
                     session_epoch,
@@ -1311,7 +1483,11 @@ impl IosSession {
                     );
                 } else if clean.is_empty()
                     || clean.contains('/')
-                    || clean.chars().any(char::is_control)
+                    || clean.contains('\\')
+                    || clean.contains('?')
+                    || clean.contains('#')
+                    || clean.contains("..")
+                    || clean.chars().any(|c| c.is_control() || c.is_whitespace())
                 {
                     error = Some("invalid task_id".to_owned());
                 } else if let Err(err) = self.worker.send(IosWorkerCommand::ReconcileTaskStatus {
@@ -1365,20 +1541,21 @@ impl IosSession {
                 );
             }
             IosAction::LogoutAndPurge { reason } => {
-                let current_epoch = self.app.session.scope.session_epoch;
                 self.logged_out = true;
                 self.cancel_all_transport();
-                let _ = self.worker.send(IosWorkerCommand::Logout {
-                    session_epoch: current_epoch,
-                });
                 effects = reduce(&mut self.app, Action::LogoutAndPurge { reason });
-                self.worker
-                    .sync_session_epoch(self.app.session.scope.session_epoch);
+                let next_epoch = self.app.session.scope.session_epoch;
+                self.worker.sync_session_epoch(next_epoch);
+                let _ = self.worker.send(IosWorkerCommand::Logout {
+                    session_epoch: next_epoch,
+                });
                 self.observe_ws_connected = false;
                 self.reauth_required = true;
                 self.pending_reauth_on_resume = true;
                 self.available_models.clear();
                 self.task_controls.clear();
+                self.parity.purge_and_rotate_origin(&self.base_url);
+                self.parity.identity = self.identity_envelope();
                 self.app.browser_observe.wipe();
                 self.observe_wipe_count = self.observe_wipe_count.saturating_add(1);
                 self.rotate_draft_identity();
@@ -1430,6 +1607,7 @@ impl IosSession {
                 self.mobile_layout.channel_drawer_open = open;
             }
             IosAction::OpenSection { section } => {
+                self.rotate_draft_identity();
                 effects = reduce(&mut self.app, Action::OpenSection { section });
                 self.execute_effects(&effects, 0);
             }
@@ -1587,6 +1765,7 @@ impl IosSession {
                         surface_valid: None,
                         effect_count: 0,
                         state: self.snapshot(),
+                        attachment_operation_snapshot: None,
                     };
                 }
             }
@@ -1674,6 +1853,244 @@ impl IosSession {
                 {
                     error = Some("seed_demo_workspace is disabled in release builds".to_string());
                 }
+            }
+            IosAction::ListThreads { channel_id } => {
+                let cid = channel_id
+                    .or_else(|| self.app.navigation.active_channel_id().map(str::to_owned))
+                    .or_else(|| self.app.chat.channel_id.clone())
+                    .unwrap_or_default();
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::ListThreads {
+                    channel_id: cid,
+                });
+            }
+            IosAction::CreateThread {
+                channel_id,
+                title,
+                origin_message_id,
+            } => {
+                let cid = channel_id
+                    .or_else(|| self.app.navigation.active_channel_id().map(str::to_owned))
+                    .or_else(|| self.app.chat.channel_id.clone())
+                    .unwrap_or_default();
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::CreateThread {
+                    channel_id: cid,
+                    title,
+                    origin_message_id,
+                });
+            }
+            IosAction::SelectThread { thread_id } => {
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::SelectThread {
+                    thread_id,
+                });
+            }
+            IosAction::ReplyInThread {
+                thread_id,
+                content,
+                idempotency_key,
+                model,
+            } => {
+                let tid = thread_id
+                    .or_else(|| self.parity.active_thread_id.clone())
+                    .unwrap_or_default();
+                let idem = idempotency_key.unwrap_or_else(|| {
+                    format!("ios-th-{}-{}", self.app.session.scope.session_epoch, tid)
+                });
+                error =
+                    self.dispatch_parity_action(crate::parity::IosParityAction::ReplyInThread {
+                        thread_id: tid,
+                        content,
+                        idempotency_key: idem,
+                        model,
+                    });
+            }
+            IosAction::ReturnToParentChannel => {
+                error = self
+                    .dispatch_parity_action(crate::parity::IosParityAction::ReturnToParentChannel);
+            }
+            IosAction::ReloadThreadHistory { thread_id } => {
+                let tid = thread_id
+                    .or_else(|| self.parity.active_thread_id.clone())
+                    .unwrap_or_default();
+                error = self.dispatch_parity_action(
+                    crate::parity::IosParityAction::ReloadThreadHistory { thread_id: tid },
+                );
+            }
+            IosAction::SetNoteScope {
+                scope_kind,
+                scope_id,
+            } => {
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::SetNoteScope {
+                    scope_kind,
+                    scope_id,
+                });
+            }
+            IosAction::ListNotes {
+                scope_kind,
+                scope_id,
+            } => {
+                let sk = scope_kind.unwrap_or_else(|| self.parity.note_scope_kind.clone());
+                let sid = scope_id.unwrap_or_else(|| self.parity.note_scope_id.clone());
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::ListNotes {
+                    scope_kind: sk,
+                    scope_id: sid,
+                });
+            }
+            IosAction::CreateNote {
+                scope_kind,
+                scope_id,
+                title,
+                body,
+            } => {
+                let sk = scope_kind.unwrap_or_else(|| self.parity.note_scope_kind.clone());
+                let sid = scope_id.unwrap_or_else(|| self.parity.note_scope_id.clone());
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::CreateNote {
+                    scope_kind: sk,
+                    scope_id: sid,
+                    title,
+                    body,
+                });
+            }
+            IosAction::SelectNote { note_id } => {
+                error = self
+                    .dispatch_parity_action(crate::parity::IosParityAction::SelectNote { note_id });
+            }
+            IosAction::UpdateNote {
+                note_id,
+                title,
+                body,
+                expected_revision,
+            } => {
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::UpdateNote {
+                    note_id,
+                    title,
+                    body,
+                    expected_revision,
+                });
+            }
+            IosAction::RequestDeleteNote { note_id } => {
+                error = self.dispatch_parity_action(
+                    crate::parity::IosParityAction::RequestDeleteNote { note_id },
+                );
+            }
+            IosAction::CancelDeleteNote => {
+                error =
+                    self.dispatch_parity_action(crate::parity::IosParityAction::CancelDeleteNote);
+            }
+            IosAction::ConfirmDeleteNote { note_id } => {
+                error = self.dispatch_parity_action(
+                    crate::parity::IosParityAction::ConfirmDeleteNote { note_id },
+                );
+            }
+            IosAction::ListWatches => {
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::ListWatches);
+            }
+            IosAction::CreateWatch {
+                title,
+                prompt,
+                interval_seconds,
+                channel_id,
+            } => {
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::CreateWatch {
+                    title,
+                    prompt,
+                    interval_seconds,
+                    channel_id,
+                });
+            }
+            IosAction::PauseWatch {
+                watch_id,
+                idempotency_key,
+            } => {
+                let idem = idempotency_key.unwrap_or_else(|| {
+                    format!(
+                        "ios-wp-{}-{}",
+                        self.app.session.scope.session_epoch, watch_id
+                    )
+                });
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::PauseWatch {
+                    watch_id,
+                    idempotency_key: idem,
+                });
+            }
+            IosAction::ResumeWatch {
+                watch_id,
+                idempotency_key,
+            } => {
+                let idem = idempotency_key.unwrap_or_else(|| {
+                    format!(
+                        "ios-wr-{}-{}",
+                        self.app.session.scope.session_epoch, watch_id
+                    )
+                });
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::ResumeWatch {
+                    watch_id,
+                    idempotency_key: idem,
+                });
+            }
+            IosAction::DeleteWatch { watch_id } => {
+                error = self.dispatch_parity_action(crate::parity::IosParityAction::DeleteWatch {
+                    watch_id,
+                });
+            }
+            IosAction::StudioRefreshState => {
+                error =
+                    self.dispatch_parity_action(crate::parity::IosParityAction::StudioRefreshState);
+            }
+            IosAction::StudioGenerate { tier, prompt } => {
+                error =
+                    self.dispatch_parity_action(crate::parity::IosParityAction::StudioGenerate {
+                        tier: tier.unwrap_or_else(|| "client-ui".to_owned()),
+                        prompt,
+                    });
+            }
+            IosAction::StudioPreviewDraft { tier, draft_json } => {
+                error = self.dispatch_parity_action(
+                    crate::parity::IosParityAction::StudioPreviewDraft {
+                        tier: tier.unwrap_or_else(|| "client-ui".to_owned()),
+                        draft_json,
+                    },
+                );
+            }
+            IosAction::StudioApproveRelease {
+                release_id,
+                artifact_sha256,
+            } => {
+                error = self.dispatch_parity_action(
+                    crate::parity::IosParityAction::StudioApproveRelease {
+                        release_id,
+                        artifact_sha256,
+                    },
+                );
+            }
+            IosAction::StudioReleaseAction {
+                release_id,
+                action,
+                artifact_sha256,
+            } => {
+                error = self.dispatch_parity_action(
+                    crate::parity::IosParityAction::StudioReleaseAction {
+                        release_id,
+                        action,
+                        artifact_sha256,
+                    },
+                );
+            }
+            IosAction::StudioRollback { target_release_id } => {
+                error =
+                    self.dispatch_parity_action(crate::parity::IosParityAction::StudioRollback {
+                        target_release_id,
+                    });
+            }
+            IosAction::StudioEnterSafeStart { reason } => {
+                error = self.dispatch_parity_action(
+                    crate::parity::IosParityAction::StudioEnterSafeStart {
+                        reason: reason.unwrap_or_else(|| "manual_safe_start".to_owned()),
+                    },
+                );
+            }
+            IosAction::StudioRecoverLkg => {
+                error =
+                    self.dispatch_parity_action(crate::parity::IosParityAction::StudioRecoverLkg);
             }
         }
 
@@ -2282,6 +2699,28 @@ impl IosSession {
                         detail: Some(format!("{task_id}:{reason}")),
                     });
                 }
+                IosWorkerEvent::ParityHttpResponse {
+                    session_epoch,
+                    identity,
+                    request_kind,
+                    status,
+                    body,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    self.parity.identity = self.identity_envelope();
+                    if self
+                        .parity
+                        .apply_response(&identity, &request_kind, status, &body)
+                        .is_ok()
+                    {
+                        summaries.push(IosPolledEventSummary {
+                            kind: "parity_http_response".to_owned(),
+                            detail: Some(format!("{request_kind}:{status}")),
+                        });
+                    }
+                }
                 IosWorkerEvent::TaskControlReconciled {
                     session_epoch,
                     task_id,
@@ -2436,7 +2875,10 @@ impl IosSession {
                         detail: Some(reason),
                     });
                 }
-                IosWorkerEvent::LoggedOut { .. } => {
+                IosWorkerEvent::LoggedOut { session_epoch } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
                     self.sse_connected = false;
                     self.observe_ws_connected = false;
                     self.logged_out = true;

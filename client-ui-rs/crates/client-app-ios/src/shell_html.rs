@@ -383,6 +383,12 @@ document.addEventListener('click', function(ev) {{
     aiagentDispatch({{ type: 'select_space', space_id: btn.getAttribute('data-space-id') || '' }});
   }} else if (act === 'select_channel') {{
     aiagentDispatch({{ type: 'select_channel', space_id: btn.getAttribute('data-space-id') || '', channel_id: btn.getAttribute('data-channel-id') || '' }});
+  }} else if (act === 'select_thread') {{
+    aiagentDispatch({{ type: 'select_thread', thread_id: btn.getAttribute('data-thread-id') || '' }});
+  }} else if (act === 'select_note') {{
+    aiagentDispatch({{ type: 'select_note', note_id: btn.getAttribute('data-note-id') || '' }});
+  }} else if (act === 'pause_watch' || act === 'resume_watch' || act === 'delete_watch') {{
+    aiagentDispatch({{ type: act, watch_id: btn.getAttribute('data-watch-id') || '' }});
   }} else if (act) {{
     aiagentDispatch({{ type: act }});
   }}
