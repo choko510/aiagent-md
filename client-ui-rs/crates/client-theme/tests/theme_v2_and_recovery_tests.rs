@@ -1,0 +1,473 @@
+use client_theme::{
+    AssetTargetProfile, BisectOutcome, BootSource, ColorSchemeV2, ConfigElement, ConfigSnapshotLkg,
+    DdminOutcome, DeltaDebugger, DensityV2, EffectiveColorScheme, ExtensionBisect,
+    ExtensionCandidate, ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog,
+    GlobalWatchdogBudget, IconStyleV2, MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE, MotionV2,
+    ProbeResult, ProtectedShellTokens, RecoveryBlockReason, RevocationTombstoneStore,
+    SemanticTokensV2, ThemeAssetError, ThemeAssetRef, ThemeLayer, ThemeLayerPatchV2,
+    WCAG_AA_TEXT_CONTRAST_MIN, WCAG_AA_UI_CONTRAST_MIN, WatchdogState, WholeConfigSafeStart,
+    is_valid_font_family, relative_luminance, resolve_theme_v2, to_cssom_properties,
+    validate_theme_assets, wcag_contrast_ratio,
+};
+use std::collections::BTreeMap;
+
+// =========================================================================
+// 1. Theme Engine v2: 4-Layer Resolution, WCAG AA Floor & Protected Shell
+// =========================================================================
+
+#[test]
+fn theme_v2_four_layer_resolution_and_auto_color_scheme() {
+    let defaults = SemanticTokensV2::builtin_dark();
+
+    let active_theme = ThemeLayerPatchV2 {
+        accent: Some("#7C3AED".to_string()),
+        accent_foreground: Some("#FFFFFF".to_string()),
+        radius_md_px: Some(10.0),
+        color_scheme: Some(ColorSchemeV2::Auto),
+        ..Default::default()
+    };
+
+    let device_overrides = ThemeLayerPatchV2 {
+        density: Some(DensityV2::Compact),
+        motion: Some(MotionV2::Reduced),
+        motion_duration_ms: Some(100),
+        ..Default::default()
+    };
+
+    let mut local_comp = BTreeMap::new();
+    let mut card_props = BTreeMap::new();
+    card_props.insert("border".to_string(), "#94A3B8".to_string());
+    local_comp.insert("card".to_string(), card_props);
+
+    let local_styles = ThemeLayerPatchV2 {
+        icon_style: Some(IconStyleV2::Rounded),
+        component_overrides: local_comp,
+        ..Default::default()
+    };
+
+    let (resolved_dark, diags_dark) = resolve_theme_v2(
+        &defaults,
+        Some(&active_theme),
+        Some(&device_overrides),
+        Some(&local_styles),
+        true,
+    );
+    assert!(diags_dark.is_empty(), "unexpected diagnostics: {diags_dark:?}");
+    assert_eq!(resolved_dark.effective_color_scheme, EffectiveColorScheme::Dark);
+    assert_eq!(resolved_dark.tokens.accent, "#7C3AED");
+    assert_eq!(resolved_dark.tokens.density, DensityV2::Compact);
+    assert_eq!(resolved_dark.tokens.icon_style, IconStyleV2::Rounded);
+    assert_eq!(resolved_dark.tokens.motion_duration_ms, 100);
+    assert_eq!(
+        resolved_dark.protected_shell,
+        ProtectedShellTokens::immutable_default()
+    );
+
+    // Same patches with system_prefers_dark = false resolves Auto -> Light
+    let (resolved_light, _) = resolve_theme_v2(
+        &SemanticTokensV2::builtin_light(),
+        Some(&active_theme),
+        Some(&device_overrides),
+        Some(&local_styles),
+        false,
+    );
+    assert_eq!(resolved_light.effective_color_scheme, EffectiveColorScheme::Light);
+}
+
+#[test]
+fn theme_v2_enforces_wcag_contrast_protected_shell_font_allowlist_and_diagnostics() {
+    // WCAG 2.1 luminance & contrast checks
+    assert!((relative_luminance("#FFFFFF").unwrap() - 1.0).abs() < 1e-6);
+    assert!((relative_luminance("#000000").unwrap() - 0.0).abs() < 1e-6);
+    assert!((wcag_contrast_ratio("#FFFFFF", "#000000").unwrap() - 21.0).abs() < 1e-4);
+    assert!((wcag_contrast_ratio("#111111", "#111111").unwrap() - 1.0).abs() < 1e-4);
+
+    // Positive font allowlist
+    assert!(is_valid_font_family("Inter, 'Noto Sans JP', sans-serif"));
+    assert!(!is_valid_font_family("Inter; background: url(https://evil.test/x)"));
+    assert!(!is_valid_font_family("<script>alert(1)</script>"));
+    assert!(!is_valid_font_family(""));
+
+    // Hostile active theme attempting low contrast, bad font, >300ms motion, protected override, unsupported token
+    let mut bad_comp = BTreeMap::new();
+    let mut prot = BTreeMap::new();
+    prot.insert("background".to_string(), "#000000".to_string());
+    bad_comp.insert("protected.approval".to_string(), prot.clone());
+    bad_comp.insert("trusted_shell.bar".to_string(), prot);
+
+    let mut unsupported = BTreeMap::new();
+    unsupported.insert("customCss".to_string(), "body { display: none; }".to_string());
+
+    let hostile = ThemeLayerPatchV2 {
+        background: Some("#111111".to_string()),
+        foreground: Some("#1A1A1A".to_string()), // ~1.07:1 fails 4.5:1!
+        border: Some("#191C24".to_string()),     // fails 3.0:1 on surface!
+        font_family: Some("BadFont; url(https://evil.test)".to_string()),
+        motion_duration_ms: Some(900),
+        component_overrides: bad_comp,
+        unsupported_tokens: unsupported,
+        ..Default::default()
+    };
+
+    let (resolved, diags) = resolve_theme_v2(
+        &SemanticTokensV2::builtin_dark(),
+        Some(&hostile),
+        None,
+        None,
+        true,
+    );
+
+    // Every rejected style MUST produce a fallback diagnostic (never silently dropped)
+    assert!(diags.iter().any(|d| d.token == "foreground/background" && d.layer == ThemeLayer::WcagFloor));
+    assert!(diags.iter().any(|d| d.token == "border" && d.layer == ThemeLayer::WcagFloor));
+    assert!(diags.iter().any(|d| d.token == "fontFamily"));
+    assert!(diags.iter().any(|d| d.token == "motionDurationMs"));
+    assert!(diags.iter().any(|d| d.token == "componentOverrides.protected.approval"));
+    assert!(diags.iter().any(|d| d.token == "componentOverrides.trusted_shell.bar"));
+    assert!(diags.iter().any(|d| d.token == "customCss"));
+
+    // Resolved tokens satisfy WCAG AA floors and bounded motion
+    assert!(
+        wcag_contrast_ratio(&resolved.tokens.foreground, &resolved.tokens.background).unwrap()
+            >= WCAG_AA_TEXT_CONTRAST_MIN
+    );
+    assert!(
+        wcag_contrast_ratio(&resolved.tokens.border, &resolved.tokens.surface).unwrap()
+            >= WCAG_AA_UI_CONTRAST_MIN
+    );
+    assert!(resolved.tokens.motion_duration_ms <= 300);
+    assert_eq!(
+        resolved.protected_shell,
+        ProtectedShellTokens::immutable_default()
+    );
+
+    // CSP-safe CSSOM properties emit only validated `--aiagent-*` vars
+    let cssom = to_cssom_properties(&resolved);
+    assert!(cssom.contains_key("--aiagent-background"));
+    assert!(cssom.contains_key("--aiagent-protected-stop-bg"));
+    for (k, v) in &cssom {
+        assert!(k.starts_with("--aiagent-"), "unexpected CSSOM key: {k}");
+        assert!(!v.contains('<') && !v.contains(';') && !v.to_ascii_lowercase().contains("url("));
+    }
+}
+
+#[test]
+fn theme_v2_asset_validator_enforces_adr044_budgets_and_security() {
+    let valid_sha = "a".repeat(64);
+    let make_png = |key: &str, bytes: usize, w: u32, h: u32| ThemeAssetRef {
+        key: key.to_string(),
+        asset_ref: format!("artifact:theme_{key}.png"),
+        mime_type: "image/png".to_string(),
+        byte_size: bytes,
+        width_px: Some(w),
+        height_px: Some(h),
+        sha256: valid_sha.clone(),
+        license: "MIT".to_string(),
+        provenance: "builtin-studio".to_string(),
+    };
+
+    // Valid PNG + WOFF2 passes desktop & mobile
+    let ok_assets = vec![
+        make_png("bg", 64 * 1024, 1024, 1024), // 4 MiB decoded RGBA
+        ThemeAssetRef {
+            key: "font".to_string(),
+            asset_ref: "builtin:inter-regular.woff2".to_string(),
+            mime_type: "font/woff2".to_string(),
+            byte_size: 48 * 1024,
+            width_px: None,
+            height_px: None,
+            sha256: valid_sha.clone(),
+            license: "OFL-1.1".to_string(),
+            provenance: "google-fonts".to_string(),
+        },
+    ];
+    assert!(validate_theme_assets(&ok_assets, AssetTargetProfile::Desktop).is_ok());
+    assert!(validate_theme_assets(&ok_assets, AssetTargetProfile::Mobile).is_ok());
+
+    // Mobile 8 MiB decoded RGBA cap vs Desktop 16 MiB cap (2048x1536x4 = 12 MiB)
+    let large_rgba = vec![make_png("hero", 128 * 1024, 2048, 1536)];
+    assert!(validate_theme_assets(&large_rgba, AssetTargetProfile::Desktop).is_ok());
+    assert!(matches!(
+        validate_theme_assets(&large_rgba, AssetTargetProfile::Mobile),
+        Err(ThemeAssetError::DecodedRgbaBudgetExceeded { .. })
+    ));
+
+    // > 16 assets rejected
+    let too_many: Vec<_> = (0..17).map(|i| make_png(&format!("a{i}"), 1024, 64, 64)).collect();
+    assert!(matches!(
+        validate_theme_assets(&too_many, AssetTargetProfile::Desktop),
+        Err(ThemeAssetError::TooManyAssets { count: 17, max: 16 })
+    ));
+
+    // > 256 KiB single asset rejected
+    assert!(matches!(
+        validate_theme_assets(&[make_png("big", 256 * 1024 + 1, 64, 64)], AssetTargetProfile::Desktop),
+        Err(ThemeAssetError::AssetTooLarge { .. })
+    ));
+
+    // > 1 MiB total rejected (5 * 220 KiB = 1100 KiB)
+    let over_total: Vec<_> = (0..5)
+        .map(|i| make_png(&format!("t{i}"), 220 * 1024, 64, 64))
+        .collect();
+    assert!(matches!(
+        validate_theme_assets(&over_total, AssetTargetProfile::Desktop),
+        Err(ThemeAssetError::TotalSizeExceeded { .. })
+    ));
+
+    // > 2048 dimension rejected
+    assert!(matches!(
+        validate_theme_assets(&[make_png("huge", 4096, 2049, 64)], AssetTargetProfile::Desktop),
+        Err(ThemeAssetError::InvalidImageDimensions { .. })
+    ));
+
+    // External URL & SVG rejected
+    let mut ext_url = make_png("ext", 1024, 64, 64);
+    ext_url.asset_ref = "https://evil.test/bg.png".to_string();
+    assert!(matches!(
+        validate_theme_assets(&[ext_url], AssetTargetProfile::Desktop),
+        Err(ThemeAssetError::InvalidAssetRef { .. })
+    ));
+
+    let mut svg = make_png("svg", 1024, 64, 64);
+    svg.mime_type = "image/svg+xml".to_string();
+    assert!(matches!(
+        validate_theme_assets(&[svg], AssetTargetProfile::Desktop),
+        Err(ThemeAssetError::DisallowedMime { .. })
+    ));
+}
+
+// =========================================================================
+// 2. Whole-Config LKG, Revocation Tombstones & 3-Failure Safe Mode Ladder
+// =========================================================================
+
+fn make_snapshot(rev: u64, epoch: u64, ext_id: &str, ext_sha: &str) -> ConfigSnapshotLkg {
+    let mut exts = BTreeMap::new();
+    exts.insert(ext_id.to_string(), ext_sha.to_string());
+    ConfigSnapshotLkg::new(
+        rev,
+        epoch,
+        format!("theme_r{rev}"),
+        format!("{:064x}", rev),
+        exts,
+        format!("{{\"rev\":{rev}}}"),
+    )
+}
+
+#[test]
+fn whole_config_safe_start_ladder_integrity_revocation_and_anti_unquarantine() {
+    assert_eq!(MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE, 3);
+    let mut tombstones = RevocationTombstoneStore::new("https://app.example", "sha256:user_hash");
+    let mut safe_start = WholeConfigSafeStart::new();
+
+    let snap1 = make_snapshot(1, 1, "ext.a", &"1".repeat(64));
+    let snap2 = make_snapshot(2, 1, "ext.a", &"2".repeat(64));
+    let bad_snap3 = make_snapshot(3, 1, "ext.crash", &"3".repeat(64));
+    assert!(snap1.verify_integrity());
+
+    // Tampered snapshot fails integrity check
+    let mut tampered = snap1.clone();
+    tampered.payload_json = "{\"rev\":999}".to_string();
+    assert!(!tampered.verify_integrity());
+
+    // Promote snap1 -> LKG[0], then snap2 -> LKG[0] (snap1 shifts to LKG[1])
+    let d1 = safe_start.begin_boot(Some(&snap1), &tombstones);
+    assert_eq!(d1.source, BootSource::Desired);
+    assert!(safe_start.mark_healthy());
+
+    let d2 = safe_start.begin_boot(Some(&snap2), &tombstones);
+    assert_eq!(d2.source, BootSource::Desired);
+    assert!(safe_start.mark_healthy());
+    assert_eq!(safe_start.lkg_ring[0].config_revision, 2);
+    assert_eq!(safe_start.lkg_ring[1].config_revision, 1);
+
+    // Boot bad_snap3 and simulate crash (no mark_healthy)
+    let d3 = safe_start.begin_boot(Some(&bad_snap3), &tombstones);
+    assert_eq!(d3.source, BootSource::Desired);
+
+    // Failure 1 -> LKG[0] (snap2) & bad_snap3 is quarantined
+    let f1 = safe_start.begin_boot(Some(&bad_snap3), &tombstones);
+    assert_eq!(f1.source, BootSource::LkgPrimary);
+    assert_eq!(f1.snapshot.as_ref().unwrap().config_revision, 2);
+    assert_eq!(f1.consecutive_failures, 1);
+    assert!(safe_start.is_quarantined(&bad_snap3.snapshot_sha256));
+
+    // Sync MUST NOT be able to un-quarantine bad_snap3
+    assert_eq!(
+        safe_start.validate_sync_desired(&bad_snap3, &tombstones),
+        Err(RecoveryBlockReason::QuarantinedCannotAutoRestore)
+    );
+
+    // Failure 2 -> LKG[1] (snap1)
+    let f2 = safe_start.begin_boot(Some(&bad_snap3), &tombstones);
+    assert_eq!(f2.source, BootSource::LkgSecondary);
+    assert_eq!(f2.snapshot.as_ref().unwrap().config_revision, 1);
+    assert_eq!(f2.consecutive_failures, 2);
+
+    // Failure 3 -> SafeMode
+    let f3 = safe_start.begin_boot(Some(&bad_snap3), &tombstones);
+    assert_eq!(f3.source, BootSource::SafeMode);
+    assert!(f3.snapshot.is_none());
+    assert!(safe_start.in_safe_mode);
+    assert_eq!(f3.consecutive_failures, 3);
+
+    // Revocation tombstone blocks revoked LKG & survives logout/serialization
+    tombstones.advance_min_epoch(5);
+    tombstones.revoke_extension_id("ext.a");
+    let raw_tomb = tombstones.to_json();
+    let restored_tomb = RevocationTombstoneStore::from_json(&raw_tomb).unwrap();
+    safe_start.purge_ephemeral_on_logout();
+    assert_eq!(
+        safe_start.validate_sync_desired(&snap2, &restored_tomb),
+        Err(RecoveryBlockReason::RevokedByTombstone)
+    );
+    // Booting with all LKGs revoked falls back straight to SafeMode
+    let after_revoke = safe_start.begin_boot(Some(&snap2), &restored_tomb);
+    assert_eq!(after_revoke.source, BootSource::SafeMode);
+}
+
+// =========================================================================
+// 3. Extension Watchdog, Bisect & Zeller's ddmin Delta Debugging
+// =========================================================================
+
+#[test]
+fn watchdog_escalation_ladder_and_global_fairness() {
+    let mut wd = ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
+
+    let bad = ExtensionUsageSample {
+        nodes: 600, // > 512 quota
+        expr_ops: 500,
+        render_ms: 8.0,
+        events_per_sec: 2,
+        crashed: false,
+        is_foreground: true,
+    };
+
+    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::Throttled);
+    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::Quarantined);
+    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::FallbackToLkg);
+    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::SafeMode);
+
+    // Global fairness throttles highest-cost extensions when global nodes > 2048
+    let mut fair_wd = ExtensionWatchdog::new(
+        ExtensionQuota {
+            max_nodes: 1500,
+            ..Default::default()
+        },
+        GlobalWatchdogBudget::default(),
+    );
+    for (id, nodes) in [("ext.a", 1200), ("ext.b", 900), ("ext.c", 300)] {
+        fair_wd.record_sample(
+            id,
+            ExtensionUsageSample {
+                nodes,
+                expr_ops: 100,
+                render_ms: 4.0,
+                events_per_sec: 1,
+                crashed: false,
+                is_foreground: true,
+            },
+        );
+    }
+    let throttled = fair_wd.enforce_global_fairness();
+    assert_eq!(throttled, vec!["ext.a".to_string()]);
+
+    // Visibility suspension suspends background extensions
+    fair_wd.set_app_visibility(false);
+    assert!(fair_wd.records.values().all(|r| r.background_suspended));
+}
+
+#[test]
+fn extension_bisect_and_ddmin_isolate_single_and_pairwise_faults() {
+    let candidates = vec![
+        ExtensionCandidate { id: "ext.alpha".into(), recently_changed: false, changed_at_epoch: 10 },
+        ExtensionCandidate { id: "ext.beta".into(), recently_changed: false, changed_at_epoch: 20 },
+        ExtensionCandidate { id: "ext.gamma".into(), recently_changed: true, changed_at_epoch: 99 },
+        ExtensionCandidate { id: "ext.delta".into(), recently_changed: false, changed_at_epoch: 30 },
+    ];
+    let bisect = ExtensionBisect::new(16);
+
+    // 1. Single faulting extension isolated
+    let out = bisect.run(&candidates, |active| {
+        if active.iter().any(|id| id == "ext.gamma") {
+            ProbeResult::Fail
+        } else {
+            ProbeResult::Pass
+        }
+    });
+    assert!(matches!(
+        out,
+        BisectOutcome::Isolated { ref culprit_id, .. } if culprit_id == "ext.gamma"
+    ));
+
+    // 2. Non-reproducible fault reported honestly
+    let non_repro = bisect.run(&candidates, |_| ProbeResult::Pass);
+    assert!(matches!(non_repro, BisectOutcome::NonReproducible { .. }));
+
+    // 3. Pairwise interaction (A + B) detected by Bisect and minimized by ddmin
+    let pair_bisect = bisect.run(&candidates, |active| {
+        let has_a = active.iter().any(|id| id == "ext.alpha");
+        let has_g = active.iter().any(|id| id == "ext.gamma");
+        if has_a && has_g {
+            ProbeResult::Fail
+        } else {
+            ProbeResult::Pass
+        }
+    });
+    assert!(matches!(
+        pair_bisect,
+        BisectOutcome::MultiExtensionInteraction { .. }
+    ));
+
+    let ddmin = DeltaDebugger::new(64);
+    let elems = vec![
+        ConfigElement::Theme("theme.neon".into()),
+        ConfigElement::Extension("ext.alpha".into()),
+        ConfigElement::Extension("ext.beta".into()),
+        ConfigElement::Extension("ext.gamma".into()),
+        ConfigElement::Extension("ext.delta".into()),
+    ];
+
+    // Minimize A + B fault
+    let min_ab = ddmin.minimize(&elems, |subset| {
+        let has_a = subset.contains(&ConfigElement::Extension("ext.alpha".into()));
+        let has_g = subset.contains(&ConfigElement::Extension("ext.gamma".into()));
+        if has_a && has_g {
+            ProbeResult::Fail
+        } else {
+            ProbeResult::Pass
+        }
+    });
+    match min_ab {
+        DdminOutcome::MinimalSubset { subset, .. } => {
+            assert_eq!(subset.len(), 2);
+            assert!(subset.contains(&ConfigElement::Extension("ext.alpha".into())));
+            assert!(subset.contains(&ConfigElement::Extension("ext.gamma".into())));
+        }
+        other => panic!("expected MinimalSubset for A+B, got {other:?}"),
+    }
+
+    // Minimize Theme + A fault
+    let min_theme_a = ddmin.minimize(&elems, |subset| {
+        let has_theme = subset.contains(&ConfigElement::Theme("theme.neon".into()));
+        let has_beta = subset.contains(&ConfigElement::Extension("ext.beta".into()));
+        if has_theme && has_beta {
+            ProbeResult::Fail
+        } else {
+            ProbeResult::Pass
+        }
+    });
+    match min_theme_a {
+        DdminOutcome::MinimalSubset { subset, .. } => {
+            assert_eq!(subset.len(), 2);
+            assert!(subset.contains(&ConfigElement::Theme("theme.neon".into())));
+            assert!(subset.contains(&ConfigElement::Extension("ext.beta".into())));
+        }
+        other => panic!("expected MinimalSubset for Theme+A, got {other:?}"),
+    }
+
+    // Non-reproducible ddmin
+    assert!(matches!(
+        ddmin.minimize(&elems, |_| ProbeResult::Pass),
+        DdminOutcome::NonReproducible { .. }
+    ));
+}

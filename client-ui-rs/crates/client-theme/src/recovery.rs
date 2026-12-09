@@ -1,0 +1,998 @@
+use crate::sha256::sha256_hex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Authoritative ADR-044 Safe Mode & Watchdog limits.
+pub const MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE: u32 = 3;
+pub const MAX_LKG_RING_SIZE: usize = 4;
+pub const DEFAULT_WATCHDOG_MAX_NODES: usize = 512;
+pub const DEFAULT_WATCHDOG_MAX_EXPR_OPS: usize = 2048;
+pub const DEFAULT_WATCHDOG_MAX_RENDER_MS: f64 = 16.0;
+pub const DEFAULT_WATCHDOG_MAX_EVENTS_PER_SEC: u32 = 10;
+pub const DEFAULT_WATCHDOG_MAX_CRASHES: u32 = 3;
+pub const DEFAULT_GLOBAL_MAX_NODES: usize = 2048;
+pub const DEFAULT_GLOBAL_MAX_RENDER_MS: f64 = 50.0;
+pub const DEFAULT_GLOBAL_MAX_UPDATES_PER_SEC: u32 = 30;
+pub const REVOCATION_TOMBSTONES_FILENAME: &str = "revocation_tombstones.json";
+
+// =========================================================================
+// 1. Whole-Configuration Content-Addressed LKG Snapshot
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSnapshotLkg {
+    pub config_revision: u64,
+    pub revocation_epoch: u64,
+    pub theme_release_id: String,
+    pub theme_sha256: String,
+    pub active_extensions: BTreeMap<String, String>,
+    pub payload_json: String,
+    pub snapshot_sha256: String,
+}
+
+impl ConfigSnapshotLkg {
+    pub fn compute_digest(
+        config_revision: u64,
+        revocation_epoch: u64,
+        theme_release_id: &str,
+        theme_sha256: &str,
+        active_extensions: &BTreeMap<String, String>,
+        payload_json: &str,
+    ) -> String {
+        let canonical = serde_json::to_vec(&(
+            config_revision,
+            revocation_epoch,
+            theme_release_id,
+            theme_sha256,
+            active_extensions,
+            payload_json,
+        ))
+        .unwrap_or_default();
+        sha256_hex(&canonical)
+    }
+
+    pub fn new(
+        config_revision: u64,
+        revocation_epoch: u64,
+        theme_release_id: impl Into<String>,
+        theme_sha256: impl Into<String>,
+        active_extensions: BTreeMap<String, String>,
+        payload_json: impl Into<String>,
+    ) -> Self {
+        let theme_release_id = theme_release_id.into();
+        let theme_sha256 = theme_sha256.into();
+        let payload_json = payload_json.into();
+        let snapshot_sha256 = Self::compute_digest(
+            config_revision,
+            revocation_epoch,
+            &theme_release_id,
+            &theme_sha256,
+            &active_extensions,
+            &payload_json,
+        );
+        Self {
+            config_revision,
+            revocation_epoch,
+            theme_release_id,
+            theme_sha256,
+            active_extensions,
+            payload_json,
+            snapshot_sha256,
+        }
+    }
+
+    /// Recomputes SHA-256 over the canonical snapshot content and compares to `snapshot_sha256`.
+    pub fn verify_integrity(&self) -> bool {
+        if self.snapshot_sha256.len() != 64 {
+            return false;
+        }
+        let expected = Self::compute_digest(
+            self.config_revision,
+            self.revocation_epoch,
+            &self.theme_release_id,
+            &self.theme_sha256,
+            &self.active_extensions,
+            &self.payload_json,
+        );
+        expected == self.snapshot_sha256
+    }
+}
+
+// =========================================================================
+// 2. Revocation Tombstone Store (Zero PII, Scoped, Survives Logout)
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TombstoneScope {
+    pub canonical_origin: String,
+    pub principal_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevocationTombstoneStore {
+    pub scope: TombstoneScope,
+    pub min_revocation_epoch: u64,
+    pub revoked_release_sha256s: BTreeSet<String>,
+    pub revoked_extension_ids: BTreeSet<String>,
+}
+
+impl RevocationTombstoneStore {
+    /// Creates a new tombstone store scoped by `(canonical_origin, principal_hash)` with zero PII.
+    pub fn new(canonical_origin: impl Into<String>, principal_hash: impl Into<String>) -> Self {
+        Self {
+            scope: TombstoneScope {
+                canonical_origin: canonical_origin.into(),
+                principal_hash: principal_hash.into(),
+            },
+            min_revocation_epoch: 1,
+            revoked_release_sha256s: BTreeSet::new(),
+            revoked_extension_ids: BTreeSet::new(),
+        }
+    }
+
+    pub fn advance_min_epoch(&mut self, epoch: u64) {
+        if epoch > self.min_revocation_epoch {
+            self.min_revocation_epoch = epoch;
+        }
+    }
+
+    pub fn revoke_release_sha256(&mut self, sha256: impl Into<String>) {
+        self.revoked_release_sha256s.insert(sha256.into());
+    }
+
+    pub fn revoke_extension_id(&mut self, ext_id: impl Into<String>) {
+        self.revoked_extension_ids.insert(ext_id.into());
+    }
+
+    pub fn is_release_revoked(&self, sha256: &str) -> bool {
+        self.revoked_release_sha256s.contains(sha256)
+    }
+
+    /// Returns `true` if the snapshot is stale relative to `min_revocation_epoch` or references
+    /// any revoked snapshot, theme, or extension release.
+    pub fn is_snapshot_revoked(&self, snapshot: &ConfigSnapshotLkg) -> bool {
+        if snapshot.revocation_epoch < self.min_revocation_epoch {
+            return true;
+        }
+        if self.revoked_release_sha256s.contains(&snapshot.snapshot_sha256)
+            || self.revoked_release_sha256s.contains(&snapshot.theme_sha256)
+        {
+            return true;
+        }
+        for (ext_id, rel_sha) in &snapshot.active_extensions {
+            if self.revoked_extension_ids.contains(ext_id)
+                || self.revoked_release_sha256s.contains(rel_sha)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+}
+
+// =========================================================================
+// 3. Whole-Config Safe Start (3-Failure Ladder + Anti-Unquarantine Sync Fence)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootSource {
+    Desired,
+    LkgPrimary,
+    LkgSecondary,
+    SafeMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryBlockReason {
+    CorruptedIntegrity,
+    RevokedByTombstone,
+    QuarantinedCannotAutoRestore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootDecision {
+    pub source: BootSource,
+    pub snapshot: Option<ConfigSnapshotLkg>,
+    pub consecutive_failures: u32,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WholeConfigSafeStart {
+    pub lkg_ring: Vec<ConfigSnapshotLkg>,
+    pub consecutive_failures: u32,
+    pub quarantined_releases: BTreeSet<String>,
+    pub in_safe_mode: bool,
+    pub pending_candidate: Option<ConfigSnapshotLkg>,
+}
+
+impl WholeConfigSafeStart {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_quarantined(&self, sha256: &str) -> bool {
+        self.quarantined_releases.contains(sha256)
+    }
+
+    pub fn quarantine_release(&mut self, sha256: impl Into<String>) {
+        self.quarantined_releases.insert(sha256.into());
+    }
+
+    /// Explicit user action to clear a quarantine entry (never called automatically by sync).
+    pub fn explicit_user_unquarantine(&mut self, sha256: &str) -> bool {
+        self.quarantined_releases.remove(sha256)
+    }
+
+    /// Guards incoming desired config from remote sync so sync can NEVER un-quarantine a
+    /// crashed/quarantined release or resurrect a revoked release.
+    pub fn validate_sync_desired(
+        &self,
+        desired: &ConfigSnapshotLkg,
+        tombstones: &RevocationTombstoneStore,
+    ) -> Result<(), RecoveryBlockReason> {
+        if !desired.verify_integrity() {
+            return Err(RecoveryBlockReason::CorruptedIntegrity);
+        }
+        if tombstones.is_snapshot_revoked(desired) {
+            return Err(RecoveryBlockReason::RevokedByTombstone);
+        }
+        if self.quarantined_releases.contains(&desired.snapshot_sha256)
+            || self.quarantined_releases.contains(&desired.theme_sha256)
+            || desired
+                .active_extensions
+                .values()
+                .any(|sha| self.quarantined_releases.contains(sha))
+        {
+            return Err(RecoveryBlockReason::QuarantinedCannotAutoRestore);
+        }
+        Ok(())
+    }
+
+    /// Purges ephemeral boot/pending state on logout while preserving `tombstones` externally.
+    pub fn purge_ephemeral_on_logout(&mut self) {
+        self.pending_candidate = None;
+        self.consecutive_failures = 0;
+        self.in_safe_mode = false;
+    }
+
+    fn select_lkg_from(
+        &self,
+        start_idx: usize,
+        tombstones: &RevocationTombstoneStore,
+        warnings: &mut Vec<String>,
+    ) -> Option<(usize, ConfigSnapshotLkg)> {
+        for (offset, candidate) in self.lkg_ring.iter().enumerate().skip(start_idx) {
+            if !candidate.verify_integrity() {
+                warnings.push(format!(
+                    "LKG[{offset}] ({}) failed SHA-256 integrity check; skipped",
+                    candidate.snapshot_sha256
+                ));
+                continue;
+            }
+            if tombstones.is_snapshot_revoked(candidate) {
+                warnings.push(format!(
+                    "LKG[{offset}] ({}) is revoked by tombstones; skipped",
+                    candidate.snapshot_sha256
+                ));
+                continue;
+            }
+            if self.quarantined_releases.contains(&candidate.snapshot_sha256) {
+                warnings.push(format!(
+                    "LKG[{offset}] ({}) is quarantined; skipped",
+                    candidate.snapshot_sha256
+                ));
+                continue;
+            }
+            return Some((offset, candidate.clone()));
+        }
+        None
+    }
+
+    /// Executes the deterministic ADR-044 startup recovery ladder:
+    /// - Unfinished previous boot -> increments `consecutive_failures` and quarantines crashed candidate.
+    /// - `failure 0`: try `desired` (if valid, unrevoked, unquarantined), else LKG[0], else SafeMode.
+    /// - `failure 1`: `LKG[0]` (or next valid LKG, else SafeMode).
+    /// - `failure 2`: `LKG[1]` (or next valid LKG, else SafeMode).
+    /// - `failure >= 3`: `SafeMode` (standard built-in UI, zero extensions).
+    pub fn begin_boot(
+        &mut self,
+        desired: Option<&ConfigSnapshotLkg>,
+        tombstones: &RevocationTombstoneStore,
+    ) -> BootDecision {
+        let mut warnings = Vec::new();
+
+        if let Some(crashed) = self.pending_candidate.take() {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.quarantined_releases
+                .insert(crashed.snapshot_sha256.clone());
+            warnings.push(format!(
+                "previous boot crashed on snapshot {} (consecutive failures: {}); quarantined",
+                crashed.snapshot_sha256, self.consecutive_failures
+            ));
+        }
+
+        if self.consecutive_failures >= MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE {
+            self.in_safe_mode = true;
+            return BootDecision {
+                source: BootSource::SafeMode,
+                snapshot: None,
+                consecutive_failures: self.consecutive_failures,
+                warnings,
+            };
+        }
+
+        if self.consecutive_failures == 0
+            && let Some(req) = desired
+        {
+            match self.validate_sync_desired(req, tombstones) {
+                Ok(()) => {
+                    self.in_safe_mode = false;
+                    self.pending_candidate = Some(req.clone());
+                    return BootDecision {
+                        source: BootSource::Desired,
+                        snapshot: Some(req.clone()),
+                        consecutive_failures: self.consecutive_failures,
+                        warnings,
+                    };
+                }
+                Err(reason) => {
+                    warnings.push(format!(
+                        "desired snapshot {} blocked ({reason:?}); falling back to LKG",
+                        req.snapshot_sha256
+                    ));
+                }
+            }
+        }
+
+        let start_idx = match self.consecutive_failures {
+            0 | 1 => 0,
+            2 => 1,
+            _ => self.lkg_ring.len(),
+        };
+
+        if let Some((idx, snap)) = self.select_lkg_from(start_idx, tombstones, &mut warnings) {
+            self.in_safe_mode = false;
+            self.pending_candidate = Some(snap.clone());
+            let source = if idx == 0 {
+                BootSource::LkgPrimary
+            } else {
+                BootSource::LkgSecondary
+            };
+            return BootDecision {
+                source,
+                snapshot: Some(snap),
+                consecutive_failures: self.consecutive_failures,
+                warnings,
+            };
+        }
+
+        self.in_safe_mode = true;
+        BootDecision {
+            source: BootSource::SafeMode,
+            snapshot: None,
+            consecutive_failures: self.consecutive_failures,
+            warnings,
+        }
+    }
+
+    /// Promotes the active boot candidate to `LKG[0]` ONLY after the app renders & runs healthy.
+    pub fn mark_healthy(&mut self) -> bool {
+        self.consecutive_failures = 0;
+        self.in_safe_mode = false;
+        let Some(candidate) = self.pending_candidate.take() else {
+            return false;
+        };
+        if !candidate.verify_integrity() {
+            return false;
+        }
+        self.lkg_ring
+            .retain(|existing| existing.snapshot_sha256 != candidate.snapshot_sha256);
+        self.lkg_ring.insert(0, candidate);
+        if self.lkg_ring.len() > MAX_LKG_RING_SIZE {
+            self.lkg_ring.truncate(MAX_LKG_RING_SIZE);
+        }
+        true
+    }
+}
+
+// =========================================================================
+// 4. Extension Watchdog (Per-Extension Quotas, Global Fairness, Escalation)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogState {
+    #[default]
+    Healthy,
+    Throttled,
+    Quarantined,
+    FallbackToLkg,
+    SafeMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionQuota {
+    pub max_nodes: usize,
+    pub max_expr_ops: usize,
+    pub max_render_ms: f64,
+    pub max_events_per_sec: u32,
+    pub max_crashes: u32,
+}
+
+impl Default for ExtensionQuota {
+    fn default() -> Self {
+        Self {
+            max_nodes: DEFAULT_WATCHDOG_MAX_NODES,
+            max_expr_ops: DEFAULT_WATCHDOG_MAX_EXPR_OPS,
+            max_render_ms: DEFAULT_WATCHDOG_MAX_RENDER_MS,
+            max_events_per_sec: DEFAULT_WATCHDOG_MAX_EVENTS_PER_SEC,
+            max_crashes: DEFAULT_WATCHDOG_MAX_CRASHES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalWatchdogBudget {
+    pub max_global_nodes: usize,
+    pub max_global_render_ms: f64,
+    pub max_global_updates_per_sec: u32,
+}
+
+impl Default for GlobalWatchdogBudget {
+    fn default() -> Self {
+        Self {
+            max_global_nodes: DEFAULT_GLOBAL_MAX_NODES,
+            max_global_render_ms: DEFAULT_GLOBAL_MAX_RENDER_MS,
+            max_global_updates_per_sec: DEFAULT_GLOBAL_MAX_UPDATES_PER_SEC,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionUsageSample {
+    pub nodes: usize,
+    pub expr_ops: usize,
+    pub render_ms: f64,
+    pub events_per_sec: u32,
+    pub crashed: bool,
+    pub is_foreground: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionHealthRecord {
+    pub state: WatchdogState,
+    pub consecutive_violations: u32,
+    pub crash_count: u32,
+    pub last_nodes: usize,
+    pub last_render_ms: f64,
+    pub background_suspended: bool,
+}
+
+impl Default for ExtensionHealthRecord {
+    fn default() -> Self {
+        Self {
+            state: WatchdogState::Healthy,
+            consecutive_violations: 0,
+            crash_count: 0,
+            last_nodes: 0,
+            last_render_ms: 0.0,
+            background_suspended: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtensionWatchdog {
+    pub quota: ExtensionQuota,
+    pub global_budget: GlobalWatchdogBudget,
+    pub records: BTreeMap<String, ExtensionHealthRecord>,
+    pub global_state: WatchdogState,
+    pub app_visible: bool,
+}
+
+impl ExtensionWatchdog {
+    pub fn new(quota: ExtensionQuota, global_budget: GlobalWatchdogBudget) -> Self {
+        Self {
+            quota,
+            global_budget,
+            records: BTreeMap::new(),
+            global_state: WatchdogState::Healthy,
+            app_visible: true,
+        }
+    }
+
+    pub fn set_app_visibility(&mut self, visible: bool) {
+        self.app_visible = visible;
+        for rec in self.records.values_mut() {
+            rec.background_suspended = !visible;
+        }
+    }
+
+    /// Records a runtime resource/crash sample for `ext_id` and escalates state cleanly:
+    /// `Healthy -> Throttled -> Quarantined -> FallbackToLkg -> SafeMode`.
+    pub fn record_sample(&mut self, ext_id: &str, sample: ExtensionUsageSample) -> WatchdogState {
+        let rec = self.records.entry(ext_id.to_string()).or_default();
+        rec.last_nodes = sample.nodes;
+        rec.last_render_ms = if sample.render_ms.is_finite() {
+            sample.render_ms
+        } else {
+            f64::MAX
+        };
+        rec.background_suspended = !self.app_visible || !sample.is_foreground;
+
+        let quota_breached = sample.nodes > self.quota.max_nodes
+            || sample.expr_ops > self.quota.max_expr_ops
+            || !sample.render_ms.is_finite()
+            || sample.render_ms > self.quota.max_render_ms
+            || sample.events_per_sec > self.quota.max_events_per_sec;
+
+        if sample.crashed {
+            rec.crash_count = rec.crash_count.saturating_add(1);
+            rec.consecutive_violations = rec.consecutive_violations.saturating_add(1);
+        } else if quota_breached {
+            rec.consecutive_violations = rec.consecutive_violations.saturating_add(1);
+        } else {
+            rec.consecutive_violations = 0;
+            if rec.state == WatchdogState::Throttled {
+                rec.state = WatchdogState::Healthy;
+            }
+            return rec.state;
+        }
+
+        // Deterministic escalation ladder
+        rec.state = match rec.state {
+            WatchdogState::Healthy => {
+                if rec.crash_count >= self.quota.max_crashes {
+                    WatchdogState::Quarantined
+                } else {
+                    WatchdogState::Throttled
+                }
+            }
+            WatchdogState::Throttled => {
+                if rec.crash_count >= self.quota.max_crashes || rec.consecutive_violations >= 2 {
+                    WatchdogState::Quarantined
+                } else {
+                    WatchdogState::Throttled
+                }
+            }
+            WatchdogState::Quarantined => WatchdogState::FallbackToLkg,
+            WatchdogState::FallbackToLkg => WatchdogState::SafeMode,
+            WatchdogState::SafeMode => WatchdogState::SafeMode,
+        };
+
+        if rec.state > self.global_state {
+            self.global_state = rec.state;
+        }
+        rec.state
+    }
+
+    /// Enforces global node & render-time fairness across all active extensions.
+    /// Suspends/throttles highest-cost extensions deterministically until within budget.
+    pub fn enforce_global_fairness(&mut self) -> Vec<String> {
+        let mut total_nodes: usize = self
+            .records
+            .values()
+            .filter(|r| !r.background_suspended && r.state < WatchdogState::Quarantined)
+            .map(|r| r.last_nodes)
+            .sum();
+        let mut total_ms: f64 = self
+            .records
+            .values()
+            .filter(|r| !r.background_suspended && r.state < WatchdogState::Quarantined)
+            .map(|r| r.last_render_ms)
+            .sum();
+
+        if total_nodes <= self.global_budget.max_global_nodes
+            && total_ms <= self.global_budget.max_global_render_ms
+        {
+            return Vec::new();
+        }
+
+        let mut ranked: Vec<(String, usize, f64)> = self
+            .records
+            .iter()
+            .filter(|(_, r)| !r.background_suspended && r.state < WatchdogState::Quarantined)
+            .map(|(id, r)| (id.clone(), r.last_nodes, r.last_render_ms))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut throttled = Vec::new();
+        for (id, nodes, ms) in ranked {
+            if total_nodes <= self.global_budget.max_global_nodes
+                && total_ms <= self.global_budget.max_global_render_ms
+            {
+                break;
+            }
+            if let Some(rec) = self.records.get_mut(&id) {
+                rec.state = WatchdogState::Throttled;
+                rec.background_suspended = true;
+                total_nodes = total_nodes.saturating_sub(nodes);
+                total_ms = (total_ms - ms).max(0.0);
+                throttled.push(id);
+            }
+        }
+        throttled
+    }
+}
+
+// =========================================================================
+// 5. Extension Bisect (Single-Fault Binary Search, Zero Side-Effects)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeResult {
+    Pass,
+    Fail,
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionCandidate {
+    pub id: String,
+    pub recently_changed: bool,
+    pub changed_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BisectOutcome {
+    Isolated {
+        culprit_id: String,
+        steps_used: usize,
+    },
+    MultiExtensionInteraction {
+        steps_used: usize,
+        remaining_candidates: Vec<String>,
+    },
+    NonReproducible {
+        steps_used: usize,
+    },
+    Inconclusive {
+        steps_used: usize,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtensionBisect {
+    pub max_steps: usize,
+    pub side_effects_disabled: bool,
+}
+
+impl Default for ExtensionBisect {
+    fn default() -> Self {
+        Self {
+            max_steps: 32,
+            side_effects_disabled: true,
+        }
+    }
+}
+
+impl ExtensionBisect {
+    pub fn new(max_steps: usize) -> Self {
+        Self {
+            max_steps: max_steps.max(1),
+            side_effects_disabled: true,
+        }
+    }
+
+    /// Runs side-effect-free binary search over `candidates`, prioritizing recently changed
+    /// extensions first. Honestly reports `NonReproducible`, `Inconclusive`, or
+    /// `MultiExtensionInteraction` (which can be handed off to [`DeltaDebugger`]).
+    pub fn run<F>(&self, candidates: &[ExtensionCandidate], mut oracle: F) -> BisectOutcome
+    where
+        F: FnMut(&[String]) -> ProbeResult,
+    {
+        if !self.side_effects_disabled {
+            return BisectOutcome::Inconclusive {
+                steps_used: 0,
+                reason: "bisect requires side_effects_disabled = true".to_string(),
+            };
+        }
+        if candidates.is_empty() {
+            return BisectOutcome::NonReproducible { steps_used: 0 };
+        }
+
+        let mut ordered = candidates.to_vec();
+        ordered.sort_by(|a, b| {
+            b.recently_changed
+                .cmp(&a.recently_changed)
+                .then_with(|| b.changed_at_epoch.cmp(&a.changed_at_epoch))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut active: Vec<String> = ordered.into_iter().map(|c| c.id).collect();
+        let mut steps = 0usize;
+
+        // Baseline check: full set must fail
+        steps += 1;
+        match oracle(&active) {
+            ProbeResult::Pass => return BisectOutcome::NonReproducible { steps_used: steps },
+            ProbeResult::Indeterminate => {
+                return BisectOutcome::Inconclusive {
+                    steps_used: steps,
+                    reason: "baseline probe returned indeterminate".to_string(),
+                };
+            }
+            ProbeResult::Fail => {}
+        }
+
+        // Baseline check: empty set must pass
+        if steps >= self.max_steps {
+            return BisectOutcome::Inconclusive {
+                steps_used: steps,
+                reason: "max_steps exhausted before baseline empty probe".to_string(),
+            };
+        }
+        steps += 1;
+        match oracle(&[]) {
+            ProbeResult::Fail => {
+                return BisectOutcome::Inconclusive {
+                    steps_used: steps,
+                    reason: "fault reproduces with zero extensions enabled (host fault)".to_string(),
+                };
+            }
+            ProbeResult::Indeterminate => {
+                return BisectOutcome::Inconclusive {
+                    steps_used: steps,
+                    reason: "empty baseline probe returned indeterminate".to_string(),
+                };
+            }
+            ProbeResult::Pass => {}
+        }
+
+        while active.len() > 1 {
+            if steps >= self.max_steps {
+                return BisectOutcome::Inconclusive {
+                    steps_used: steps,
+                    reason: format!(
+                        "max_steps ({}) exhausted with {} candidates remaining",
+                        self.max_steps,
+                        active.len()
+                    ),
+                };
+            }
+            let mid = active.len() / 2;
+            let left = &active[..mid];
+            let right = &active[mid..];
+
+            steps += 1;
+            match oracle(left) {
+                ProbeResult::Fail => {
+                    active = left.to_vec();
+                    continue;
+                }
+                ProbeResult::Indeterminate => {
+                    return BisectOutcome::Inconclusive {
+                        steps_used: steps,
+                        reason: "left-half probe returned indeterminate".to_string(),
+                    };
+                }
+                ProbeResult::Pass => {}
+            }
+
+            if steps >= self.max_steps {
+                return BisectOutcome::Inconclusive {
+                    steps_used: steps,
+                    reason: format!("max_steps ({}) exhausted", self.max_steps),
+                };
+            }
+            steps += 1;
+            match oracle(right) {
+                ProbeResult::Fail => {
+                    active = right.to_vec();
+                }
+                ProbeResult::Indeterminate => {
+                    return BisectOutcome::Inconclusive {
+                        steps_used: steps,
+                        reason: "right-half probe returned indeterminate".to_string(),
+                    };
+                }
+                ProbeResult::Pass => {
+                    return BisectOutcome::MultiExtensionInteraction {
+                        steps_used: steps,
+                        remaining_candidates: active,
+                    };
+                }
+            }
+        }
+
+        BisectOutcome::Isolated {
+            culprit_id: active.remove(0),
+            steps_used: steps,
+        }
+    }
+}
+
+// =========================================================================
+// 6. Zeller's Delta Debugging (ddmin) for Multi-Extension / Theme+Ext Faults
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum ConfigElement {
+    Theme(String),
+    Extension(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DdminOutcome {
+    MinimalSubset {
+        subset: Vec<ConfigElement>,
+        probes_used: usize,
+    },
+    NonReproducible {
+        probes_used: usize,
+    },
+    Inconclusive {
+        probes_used: usize,
+        reason: String,
+    },
+    BudgetExhausted {
+        best_subset: Vec<ConfigElement>,
+        probes_used: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DeltaDebugger {
+    pub max_probes: usize,
+}
+
+impl Default for DeltaDebugger {
+    fn default() -> Self {
+        Self { max_probes: 128 }
+    }
+}
+
+impl DeltaDebugger {
+    pub fn new(max_probes: usize) -> Self {
+        Self {
+            max_probes: max_probes.max(1),
+        }
+    }
+
+    /// Zeller's `ddmin` minimizing a failing set of `ConfigElement`s (e.g. `A + B` or `Theme + A`)
+    /// to a 1-minimal failing subset within `max_probes`.
+    pub fn minimize<F>(&self, elements: &[ConfigElement], mut oracle: F) -> DdminOutcome
+    where
+        F: FnMut(&[ConfigElement]) -> ProbeResult,
+    {
+        if elements.is_empty() {
+            return DdminOutcome::NonReproducible { probes_used: 0 };
+        }
+
+        let mut probes = 0usize;
+        probes += 1;
+        match oracle(elements) {
+            ProbeResult::Pass => {
+                return DdminOutcome::NonReproducible {
+                    probes_used: probes,
+                };
+            }
+            ProbeResult::Indeterminate => {
+                return DdminOutcome::Inconclusive {
+                    probes_used: probes,
+                    reason: "initial configuration probe returned indeterminate".to_string(),
+                };
+            }
+            ProbeResult::Fail => {}
+        }
+
+        let mut current = elements.to_vec();
+        let mut n = 2usize;
+
+        while current.len() >= 2 {
+            let chunk_size = current.len().div_ceil(n);
+            let mut reduced = false;
+
+            // 1. Try each chunk (subset)
+            let mut idx = 0usize;
+            while idx < current.len() {
+                let end = (idx + chunk_size).min(current.len());
+                let subset = current[idx..end].to_vec();
+                if probes >= self.max_probes {
+                    return DdminOutcome::BudgetExhausted {
+                        best_subset: current,
+                        probes_used: probes,
+                    };
+                }
+                probes += 1;
+                match oracle(&subset) {
+                    ProbeResult::Fail => {
+                        current = subset;
+                        n = 2;
+                        reduced = true;
+                        break;
+                    }
+                    ProbeResult::Indeterminate => {
+                        return DdminOutcome::Inconclusive {
+                            probes_used: probes,
+                            reason: "subset probe returned indeterminate".to_string(),
+                        };
+                    }
+                    ProbeResult::Pass => {}
+                }
+                idx = end;
+            }
+            if reduced {
+                continue;
+            }
+
+            // 2. Try each complement (current \ chunk)
+            let mut idx = 0usize;
+            while idx < current.len() {
+                let end = (idx + chunk_size).min(current.len());
+                let mut complement = Vec::with_capacity(current.len() - (end - idx));
+                complement.extend_from_slice(&current[..idx]);
+                complement.extend_from_slice(&current[end..]);
+                if !complement.is_empty() {
+                    if probes >= self.max_probes {
+                        return DdminOutcome::BudgetExhausted {
+                            best_subset: current,
+                            probes_used: probes,
+                        };
+                    }
+                    probes += 1;
+                    match oracle(&complement) {
+                        ProbeResult::Fail => {
+                            current = complement;
+                            n = (n.saturating_sub(1)).max(2);
+                            reduced = true;
+                            break;
+                        }
+                        ProbeResult::Indeterminate => {
+                            return DdminOutcome::Inconclusive {
+                                probes_used: probes,
+                                reason: "complement probe returned indeterminate".to_string(),
+                            };
+                        }
+                        ProbeResult::Pass => {}
+                    }
+                }
+                idx = end;
+            }
+            if reduced {
+                continue;
+            }
+
+            // 3. Increase granularity or terminate at 1-minimal subset
+            if n < current.len() {
+                n = (n * 2).min(current.len());
+            } else {
+                break;
+            }
+        }
+
+        DdminOutcome::MinimalSubset {
+            subset: current,
+            probes_used: probes,
+        }
+    }
+}
