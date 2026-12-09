@@ -2,12 +2,21 @@
 //! incremental DOM patch contract, and locally bundled zero-React HTML/CSS shell contract
 //! for Android, iOS, and Mobile Web.
 
+pub mod customization_v2;
 pub mod dom_patch;
 pub mod html_shell;
 pub mod lifecycle;
 pub mod navigation;
 pub mod parity;
 
+pub use customization_v2::{
+    ALL_16_STABLE_SLOTS, CustomizationV2ApplyPayload, MOBILE_MAX_VISIBLE_CONTRIBUTIONS,
+    MOBILE_MIN_TOUCH_TARGET_PX, MobileAdaptiveMode, MobileCustomizationV2State,
+    MobileExtensionContribution, MobileExtensionManagerEntry, MobileSafeModeState,
+    MobileStudioV2State, MobileThemeV2Env, MobileV2ApplySummary, adaptive_mode_for_slot,
+    is_protected_slot_target, min_touch_target_px_for, render_mobile_customization_v2_html,
+    theme_v2_cssom_json, theme_v2_cssom_properties, theme_v2_root_css_vars,
+};
 pub use dom_patch::{
     MobileDomAttributes, MobileDomPatch, MobileDomPatchItem, MobileDomPatchRegion,
     MobileDomPatchTracker, MobileDomShellSnapshot,

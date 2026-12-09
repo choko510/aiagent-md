@@ -17,6 +17,11 @@ use crate::dom_patch::{
     render_theme_tokens_css,
 };
 use crate::session::{IosSession, MIN_TOUCH_TARGET_PT};
+use client_mobile_shell::MobilePlatform;
+pub use client_mobile_shell::customization_v2::{
+    MobileCustomizationV2State, render_mobile_customization_v2_html, theme_v2_cssom_json,
+    theme_v2_cssom_properties, theme_v2_root_css_vars,
+};
 use client_view_model::{
     ChannelDrawerEdge, DEFAULT_SAFARI_IME_GUARD_MS, IME_PROCESS_KEY_CODE, SpaceRailOrientation,
     TRUSTED_SHELL_MIN_HEIGHT_PX, TRUSTED_SHELL_Z_INDEX, escape_html,
@@ -101,8 +106,40 @@ html, body {{
   justify-content: space-between;
   gap: 8px;
   padding: 6px 12px;
-  background: var(--aiagent-color-elevated, #1c1c20);
-  border-bottom: 1px solid var(--aiagent-color-border, #2e2e36);
+  background: var(--aiagent-protected-bg, #0B0F19);
+  color: var(--aiagent-protected-fg, #FFFFFF);
+  border-bottom: 1px solid var(--aiagent-protected-border, #94A3B8);
+}}
+.protected-recovery-bar {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--aiagent-protected-recovery-bg, #92400E);
+  color: var(--aiagent-protected-recovery-fg, #FFFFFF);
+  border-bottom: 1px solid var(--aiagent-protected-border, #94A3B8);
+}}
+.ext-card {{
+  padding: 10px 12px;
+  border-radius: var(--aiagent-radius-md, 8px);
+  background: var(--aiagent-surface-elevated, #222834);
+  border: 1px solid var(--aiagent-border, #6B7280);
+  margin-bottom: 8px;
+}}
+.ext-provenance-badge {{
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: var(--aiagent-radius-sm, 4px);
+  background: var(--aiagent-protected-badge-bg, #1E293B);
+  color: var(--aiagent-protected-badge-fg, #F8FAFC);
+  font-size: 11px;
+  font-weight: 600;
+  margin-right: 6px;
+}}
+.studio-v2-sheet[data-open="false"] {{
+  display: none;
 }}
 .shell-body {{
   flex: 1;
@@ -260,6 +297,7 @@ html, body {{
       {channel_list_html}
     </aside>
     <main class="main-pane" role="main" aria-label="Conversation">
+      <div id="v8-customization-v2-host" class="customization-v2-host" aria-label="Customization Platform 2.0"></div>
       <section id="v8-message-list" class="timeline" aria-label="Messages">
         {message_list_html}
       </section>
@@ -288,6 +326,21 @@ html, body {{
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aiagentBridge) {{
       window.webkit.messageHandlers.aiagentBridge.postMessage(JSON.stringify(payload));
     }}
+  }};
+
+  // CSP-safe CSSOM Theme v2 applicator: only allows --aiagent-* custom properties (never --aiagent-protected-* overrides).
+  window.aiagentApplyThemeV2Cssom = function(payload) {{
+    if (!payload || typeof payload !== 'object' || !payload.properties) return false;
+    var rootStyle = document.documentElement && document.documentElement.style;
+    if (!rootStyle) return false;
+    var keys = Object.keys(payload.properties);
+    for (var i = 0; i < keys.length; i++) {{
+      var k = keys[i];
+      if (k.indexOf('--aiagent-') === 0 && k.indexOf('--aiagent-protected-') !== 0) {{
+        rootStyle.setProperty(k, String(payload.properties[k]));
+      }}
+    }}
+    return true;
   }};
 
   // Incremental DOM patch entrypoint: updates ONLY changed regions and shell attributes
@@ -416,5 +469,48 @@ document.addEventListener('click', function(ev) {{
         activity_panel_html = activity_panel_html,
         ime_guard_ms = DEFAULT_SAFARI_IME_GUARD_MS,
         ime_process_key = IME_PROCESS_KEY_CODE,
+    )
+}
+
+/// Builds an iOS Platform 2.0 state pre-loaded with all 6 validated reference extensions.
+#[must_use]
+pub fn ios_reference_extensions_state() -> MobileCustomizationV2State {
+    MobileCustomizationV2State::with_reference_extensions(MobilePlatform::Ios)
+}
+
+/// Emits CSP-safe Theme v2 CSSOM properties JSON for iOS WKWebView (`window.aiagentApplyThemeV2Cssom`).
+#[must_use]
+pub fn render_ios_theme_v2_cssom_json(v2_state: &MobileCustomizationV2State) -> String {
+    theme_v2_cssom_json(&v2_state.theme, &v2_state.env)
+}
+
+/// Renders the iOS Customization Platform 2.0 adaptive HTML fragment (16 slots, 6 reference extensions,
+/// Studio 2.0 mobile sheet, Extension Manager, and always-reachable Safe Mode / Recovery bar).
+#[must_use]
+pub fn render_ios_extensions_html(v2_state: &MobileCustomizationV2State) -> String {
+    render_mobile_customization_v2_html(v2_state)
+}
+
+/// Renders the complete iOS WKWebView HTML5 document with Platform 2.0 Theme v2 CSS tokens
+/// and active Tier 1 extensions, Studio 2.0, and Safe Mode bar mounted inside `#v8-customization-v2-host`.
+#[must_use]
+pub fn render_ios_shell_html_with_customization_v2(
+    session: &IosSession,
+    v2_state: &MobileCustomizationV2State,
+) -> String {
+    let mut html = render_ios_shell_html(session);
+    let v2_theme_css = theme_v2_root_css_vars(&v2_state.theme, &v2_state.env);
+    let v2_html = render_ios_extensions_html(v2_state);
+    html = html.replace(
+        "<style id=\"rust-theme-tokens\">",
+        &format!(
+            "<style id=\"rust-theme-v2-tokens\">\n{v2_theme_css}</style>\n<style id=\"rust-theme-tokens\">"
+        ),
+    );
+    html.replace(
+        "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>",
+        &format!(
+            "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\">{v2_html}</div>"
+        ),
     )
 }

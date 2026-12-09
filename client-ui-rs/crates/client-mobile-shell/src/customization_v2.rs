@@ -1,0 +1,938 @@
+//! Shared Mobile Adaptive Renderer for AI Customization Platform 2.0 (Android WebView & iOS WKWebView).
+//!
+//! Enforces all ADR-044 mobile security, accessibility, and adaptive layout invariants:
+//! - CSP-safe CSSOM Theme v2 property emitter (`--aiagent-*` and immutable `--aiagent-protected-*`)
+//!   with safe-area insets, dynamic font-scaling, and reduced-motion support (zero inline `style=`).
+//! - Adaptive mobile layout rules across all 16 stable slots:
+//!   - PC sidebar -> bottom sheet / fullscreen drawer (`bottom-sheet-drawer`)
+//!   - PC toolbar -> overflow menu (`overflow-menu`)
+//!   - Hover actions -> tap / long-press sheet (`tap-long-press`)
+//!   - Multi-column dashboards -> single-column / tab switcher (`single-column-tabs`)
+//!   - Keyboard shortcuts -> `>= 44px` touch button alternatives (`touch-shortcut-chip`)
+//! - Global mobile simultaneous visible contribution cap (`12`), cleanly overflowing excess items.
+//! - Mandatory `[Extension: <displayName>]` provenance chrome on every extension surface.
+//! - IME/CJK-safe inputs (`data-ime-safe="true"`), ARIA roles, and `>= 44px` (`48dp` Android) touch targets.
+//! - Strict CUI-T18 escaping via `client_view_model::escape_html` (zero `<script>`, zero `on*=`, zero `style=`).
+//! - Always-reachable Safe Mode & Recovery bar independent of the Extension Host.
+
+use crate::navigation::{
+    MIN_ANDROID_TAP_TARGET_DP, MIN_IOS_TAP_TARGET_PT, MIN_MOBILE_WEB_TAP_TARGET_PX, MobilePlatform,
+    SafeAreaInsets,
+};
+use client_core::{ExtensionHost, all_reference_extensions};
+use client_theme::{
+    ProtectedShellTokens, ResolvedThemeV2, SemanticTokensV2, ThemeLayerPatchV2, resolve_theme_v2,
+    to_cssom_properties,
+};
+use client_view_model::escape_html;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+/// Maximum simultaneous visible extension contributions on mobile viewports before overflow.
+pub const MOBILE_MAX_VISIBLE_CONTRIBUTIONS: usize = 12;
+
+/// Minimum touch target size in CSS logical pixels across mobile platforms.
+pub const MOBILE_MIN_TOUCH_TARGET_PX: u32 = 44;
+
+/// All 16 stable ADR-044 Extension Host slots in canonical order.
+pub const ALL_16_STABLE_SLOTS: [&str; 16] = [
+    "navigation.items",
+    "mobile.bottom_navigation",
+    "workspace.panels",
+    "workspace.dashboard",
+    "chat.header.widgets",
+    "chat.header.actions",
+    "chat.message.actions",
+    "chat.message.footer",
+    "composer.actions",
+    "composer.shortcuts",
+    "home.layout",
+    "home.widgets",
+    "settings.sections",
+    "app.routes",
+    "command.palette",
+    "notifications.items",
+];
+
+/// Reserved / protected slot prefixes that extensions may NEVER target.
+const PROTECTED_SLOT_PREFIXES: &[&str] = &[
+    "protected.",
+    "trusted_shell.",
+    "builtin.",
+    "core.",
+    "host.",
+    "system.",
+    "aiagent.",
+];
+
+/// Adaptive presentation mode mapping desktop/PC slot semantics onto mobile WebView layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MobileAdaptiveMode {
+    /// PC sidebar -> mobile bottom sheet / fullscreen drawer.
+    BottomSheetDrawer,
+    /// PC toolbar -> mobile overflow menu.
+    OverflowMenu,
+    /// Desktop hover affordances -> tap / long-press action sheet.
+    TapLongPress,
+    /// Multi-column layouts -> single-column / tab switcher.
+    SingleColumnTabs,
+    /// Keyboard shortcuts -> `>= 44px` touch button alternatives.
+    TouchShortcutChip,
+    /// Compact inline widget strip (header widgets, bottom nav, notifications).
+    InlineWidgetStrip,
+}
+
+impl MobileAdaptiveMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BottomSheetDrawer => "bottom-sheet-drawer",
+            Self::OverflowMenu => "overflow-menu",
+            Self::TapLongPress => "tap-long-press",
+            Self::SingleColumnTabs => "single-column-tabs",
+            Self::TouchShortcutChip => "touch-shortcut-chip",
+            Self::InlineWidgetStrip => "inline-widget-strip",
+        }
+    }
+
+    #[must_use]
+    pub const fn aria_role(self) -> &'static str {
+        match self {
+            Self::BottomSheetDrawer => "region",
+            Self::OverflowMenu => "toolbar",
+            Self::TapLongPress => "group",
+            Self::SingleColumnTabs => "tabpanel",
+            Self::TouchShortcutChip => "toolbar",
+            Self::InlineWidgetStrip => "region",
+        }
+    }
+}
+
+/// Maps any of the 16 stable ADR-044 slot IDs to its mobile adaptive layout mode.
+#[must_use]
+pub fn adaptive_mode_for_slot(slot: &str) -> MobileAdaptiveMode {
+    match slot {
+        "navigation.items" | "workspace.panels" => MobileAdaptiveMode::BottomSheetDrawer,
+        "chat.header.actions" | "composer.actions" => MobileAdaptiveMode::OverflowMenu,
+        "chat.message.actions" | "chat.message.footer" => MobileAdaptiveMode::TapLongPress,
+        "home.layout" | "home.widgets" | "workspace.dashboard" | "settings.sections"
+        | "app.routes" => MobileAdaptiveMode::SingleColumnTabs,
+        "composer.shortcuts" | "command.palette" => MobileAdaptiveMode::TouchShortcutChip,
+        _ => MobileAdaptiveMode::InlineWidgetStrip,
+    }
+}
+
+/// Returns the minimum touch target in CSS logical pixels for the given mobile platform.
+#[must_use]
+pub const fn min_touch_target_px_for(platform: MobilePlatform) -> u32 {
+    match platform {
+        MobilePlatform::Android => MIN_ANDROID_TAP_TARGET_DP as u32,
+        MobilePlatform::Ios => MIN_IOS_TAP_TARGET_PT as u32,
+        MobilePlatform::MobileWeb => MIN_MOBILE_WEB_TAP_TARGET_PX as u32,
+    }
+}
+
+/// Returns `true` if `slot` targets a protected/reserved prefix.
+#[must_use]
+pub fn is_protected_slot_target(slot: &str) -> bool {
+    let lower = slot.to_ascii_lowercase();
+    PROTECTED_SLOT_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Mobile environment parameters combined with Theme v2 tokens when emitting CSSOM properties.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileThemeV2Env {
+    pub platform: MobilePlatform,
+    pub safe_area: SafeAreaInsets,
+    pub font_scale: f32,
+    pub reduced_motion: bool,
+    pub system_prefers_dark: bool,
+}
+
+impl MobileThemeV2Env {
+    #[must_use]
+    pub fn default_for(platform: MobilePlatform) -> Self {
+        let safe_area = match platform {
+            MobilePlatform::Ios => SafeAreaInsets::new(47.0, 0.0, 34.0, 0.0),
+            MobilePlatform::Android => SafeAreaInsets::new(24.0, 0.0, 16.0, 0.0),
+            MobilePlatform::MobileWeb => SafeAreaInsets::default(),
+        };
+        Self {
+            platform,
+            safe_area,
+            font_scale: 1.0,
+            reduced_motion: false,
+            system_prefers_dark: true,
+        }
+    }
+}
+
+/// A single validated Tier 1 extension contribution rendered in a mobile slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileExtensionContribution {
+    pub extension_id: String,
+    pub display_name: String,
+    pub contribution_id: String,
+    pub slot: String,
+    pub title: String,
+    pub summary: String,
+    pub action_label: Option<String>,
+    pub action_id: Option<String>,
+    pub capability: Option<String>,
+    pub shortcut: Option<String>,
+    pub requires_confirmation: bool,
+    pub priority: i32,
+    pub enabled: bool,
+}
+
+/// Entry shown in the mobile Extension Manager sheet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileExtensionManagerEntry {
+    pub extension_id: String,
+    pub display_name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub quarantined: bool,
+    pub slots: Vec<String>,
+    pub capabilities: Vec<String>,
+}
+
+/// Mobile Studio 2.0 bottom-sheet state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileStudioV2State {
+    pub open: bool,
+    pub prompt_draft: String,
+    pub base_release_id: Option<String>,
+    pub status_message: String,
+}
+
+/// Independent Safe Mode & Recovery state (always reachable even when Extension Host fails).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSafeModeState {
+    pub active: bool,
+    pub reason: Option<String>,
+    pub crash_count: u32,
+    pub lkg_revision: Option<u64>,
+}
+
+/// Complete mobile Customization Platform 2.0 state shared by Android and iOS shells.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileCustomizationV2State {
+    pub theme: ResolvedThemeV2,
+    pub env: MobileThemeV2Env,
+    pub contributions: Vec<MobileExtensionContribution>,
+    pub extensions: Vec<MobileExtensionManagerEntry>,
+    pub studio: MobileStudioV2State,
+    pub safe_mode: MobileSafeModeState,
+    pub config_revision: u64,
+    pub snapshot_sha256: String,
+}
+
+/// JSON payload accepted by Android bridge and iOS C-FFI to apply Customization v2 updates.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomizationV2ApplyPayload {
+    #[serde(default)]
+    pub theme_patch: Option<ThemeLayerPatchV2>,
+    #[serde(default)]
+    pub device_overrides: Option<ThemeLayerPatchV2>,
+    #[serde(default)]
+    pub system_prefers_dark: Option<bool>,
+    #[serde(default)]
+    pub font_scale: Option<f32>,
+    #[serde(default)]
+    pub reduced_motion: Option<bool>,
+    #[serde(default)]
+    pub safe_area: Option<SafeAreaInsets>,
+    #[serde(default)]
+    pub load_reference_extensions: Option<bool>,
+    #[serde(default)]
+    pub contributions: Option<Vec<MobileExtensionContribution>>,
+    #[serde(default)]
+    pub extensions: Option<Vec<MobileExtensionManagerEntry>>,
+    #[serde(default)]
+    pub studio_open: Option<bool>,
+    #[serde(default)]
+    pub studio_prompt: Option<String>,
+    #[serde(default)]
+    pub safe_mode: Option<bool>,
+    #[serde(default)]
+    pub safe_mode_reason: Option<String>,
+    #[serde(default)]
+    pub config_revision: Option<u64>,
+    #[serde(default)]
+    pub snapshot_sha256: Option<String>,
+}
+
+/// Summary returned after applying a Customization v2 JSON payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileV2ApplySummary {
+    pub ok: bool,
+    pub config_revision: u64,
+    pub theme_sha256: String,
+    pub visible_contributions: usize,
+    pub overflow_contributions: usize,
+    pub total_extensions: usize,
+    pub safe_mode_active: bool,
+    pub fallback_diagnostic_count: usize,
+}
+
+impl MobileCustomizationV2State {
+    /// Creates a clean default state with built-in Theme v2 dark defaults and no active extensions.
+    #[must_use]
+    pub fn default_for_platform(platform: MobilePlatform) -> Self {
+        let env = MobileThemeV2Env::default_for(platform);
+        let (theme, _) = resolve_theme_v2(
+            &SemanticTokensV2::builtin_dark(),
+            None,
+            None,
+            None,
+            env.system_prefers_dark,
+        );
+        Self {
+            theme,
+            env,
+            contributions: Vec::new(),
+            extensions: Vec::new(),
+            studio: MobileStudioV2State::default(),
+            safe_mode: MobileSafeModeState::default(),
+            config_revision: 1,
+            snapshot_sha256: String::new(),
+        }
+    }
+
+    /// Creates a state pre-populated with all 6 validated Platform 2.0 reference extensions
+    /// (`ext.context-meter`, `ext.cost-tracker`, `ext.message-translator`,
+    /// `ext.quick-prompts`, `ext.agent-progress`, `ext.custom-home`).
+    #[must_use]
+    pub fn with_reference_extensions(platform: MobilePlatform) -> Self {
+        let mut state = Self::default_for_platform(platform);
+        state.load_all_reference_extensions();
+        state
+    }
+
+    /// Loads all 6 validated reference extensions through `client_core::ExtensionHost`.
+    pub fn load_all_reference_extensions(&mut self) {
+        let manifests = all_reference_extensions();
+        let mut host = ExtensionHost::new();
+        let mut contributions = Vec::new();
+        let mut extensions = Vec::new();
+
+        for manifest in &manifests {
+            if host.register_manifest(manifest).is_err() {
+                continue;
+            }
+            let display_name = manifest
+                .provenance
+                .as_ref()
+                .and_then(|p| p.display_name.clone())
+                .unwrap_or_else(|| manifest.extension_id.clone());
+
+            let mut ext_slots = Vec::new();
+            for contrib in &manifest.contributions {
+                let slot_str = contrib.slot.as_str().to_string();
+                if !ext_slots.contains(&slot_str) {
+                    ext_slots.push(slot_str.clone());
+                }
+                let surface = contrib
+                    .surface_id
+                    .as_deref()
+                    .and_then(|sid| manifest.surfaces.iter().find(|s| s.surface_id == sid));
+                let title = surface
+                    .and_then(|s| s.title.clone())
+                    .unwrap_or_else(|| display_name.clone());
+                let summary = surface
+                    .map(|s| s.fallback_text.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| format!("Extension surface for {display_name}"));
+                let first_action = surface.and_then(|s| s.actions.first());
+
+                contributions.push(MobileExtensionContribution {
+                    extension_id: manifest.extension_id.clone(),
+                    display_name: display_name.clone(),
+                    contribution_id: contrib.id.clone(),
+                    slot: slot_str,
+                    title,
+                    summary,
+                    action_label: first_action.and_then(|a| a.label.clone()),
+                    action_id: first_action.map(|a| a.id.clone()),
+                    capability: first_action.and_then(|a| a.capability.clone()),
+                    shortcut: contrib.shortcut.clone(),
+                    requires_confirmation: first_action
+                        .and_then(|a| a.requires_confirmation)
+                        .unwrap_or(false),
+                    priority: contrib.priority.unwrap_or(0),
+                    enabled: true,
+                });
+            }
+
+            extensions.push(MobileExtensionManagerEntry {
+                extension_id: manifest.extension_id.clone(),
+                display_name,
+                version: manifest.version.clone(),
+                enabled: true,
+                quarantined: false,
+                slots: ext_slots,
+                capabilities: manifest.capabilities.clone(),
+            });
+        }
+
+        // Deterministic ordering: higher priority first, lexical tie-break on (extension_id, contribution_id).
+        contributions.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.extension_id.cmp(&b.extension_id))
+                .then_with(|| a.contribution_id.cmp(&b.contribution_id))
+        });
+
+        self.contributions = contributions;
+        self.extensions = extensions;
+    }
+
+    /// Immediately enters Safe Mode (independent of Extension Host).
+    pub fn enter_safe_mode(&mut self, reason: impl Into<String>) {
+        self.safe_mode.active = true;
+        let reason_str = reason.into();
+        self.safe_mode.reason = if reason_str.trim().is_empty() {
+            Some("User-requested Safe Mode recovery".to_string())
+        } else {
+            Some(reason_str)
+        };
+    }
+
+    /// Exits Safe Mode and re-enables extension rendering.
+    pub fn exit_safe_mode(&mut self) {
+        self.safe_mode.active = false;
+        self.safe_mode.reason = None;
+    }
+
+    /// Applies a JSON Customization v2 payload, enforcing protected-slot rejection and WCAG AA theme resolution.
+    pub fn apply_json_payload(&mut self, raw_json: &str) -> Result<MobileV2ApplySummary, String> {
+        let payload: CustomizationV2ApplyPayload = serde_json::from_str(raw_json)
+            .map_err(|e| format!("invalid_customization_v2_json: {e}"))?;
+
+        if let Some(contribs) = &payload.contributions {
+            for c in contribs {
+                if is_protected_slot_target(&c.slot) {
+                    return Err(format!(
+                        "protected_slot_rejected: '{}' cannot target protected slot '{}'",
+                        c.extension_id, c.slot
+                    ));
+                }
+                if !ALL_16_STABLE_SLOTS.contains(&c.slot.as_str()) {
+                    return Err(format!(
+                        "unknown_slot_rejected: '{}' is not one of the 16 stable slots",
+                        c.slot
+                    ));
+                }
+            }
+        }
+
+        if let Some(prefers_dark) = payload.system_prefers_dark {
+            self.env.system_prefers_dark = prefers_dark;
+        }
+        if let Some(scale) = payload.font_scale
+            && scale.is_finite()
+        {
+            self.env.font_scale = scale.clamp(0.85, 2.0);
+        }
+        if let Some(reduced) = payload.reduced_motion {
+            self.env.reduced_motion = reduced;
+        }
+        if let Some(safe_area) = payload.safe_area {
+            self.env.safe_area = safe_area;
+        }
+
+        let mut diag_count = 0usize;
+        if payload.theme_patch.is_some()
+            || payload.device_overrides.is_some()
+            || payload.system_prefers_dark.is_some()
+        {
+            let defaults = if self.env.system_prefers_dark {
+                SemanticTokensV2::builtin_dark()
+            } else {
+                SemanticTokensV2::builtin_light()
+            };
+            let (resolved, diags) = resolve_theme_v2(
+                &defaults,
+                payload.theme_patch.as_ref(),
+                payload.device_overrides.as_ref(),
+                None,
+                self.env.system_prefers_dark,
+            );
+            self.theme = resolved;
+            diag_count = diags.len();
+        }
+
+        if payload.load_reference_extensions == Some(true) {
+            self.load_all_reference_extensions();
+        }
+
+        if let Some(mut contribs) = payload.contributions {
+            contribs.sort_by(|a, b| {
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| a.extension_id.cmp(&b.extension_id))
+                    .then_with(|| a.contribution_id.cmp(&b.contribution_id))
+            });
+            self.contributions = contribs;
+        }
+
+        if let Some(exts) = payload.extensions {
+            self.extensions = exts;
+        }
+
+        if let Some(open) = payload.studio_open {
+            self.studio.open = open;
+        }
+        if let Some(prompt) = payload.studio_prompt {
+            self.studio.prompt_draft = prompt;
+        }
+
+        if let Some(sm) = payload.safe_mode {
+            if sm {
+                self.enter_safe_mode(
+                    payload
+                        .safe_mode_reason
+                        .unwrap_or_else(|| "Safe Mode enabled via configuration".to_string()),
+                );
+            } else {
+                self.exit_safe_mode();
+            }
+        }
+
+        if let Some(rev) = payload.config_revision {
+            self.config_revision = rev;
+        }
+        if let Some(sha) = payload.snapshot_sha256 {
+            self.snapshot_sha256 = sha;
+        }
+
+        let (visible, overflow) = self.visible_and_overflow_counts();
+        Ok(MobileV2ApplySummary {
+            ok: true,
+            config_revision: self.config_revision,
+            theme_sha256: self.theme.resolved_sha256.clone(),
+            visible_contributions: visible,
+            overflow_contributions: overflow,
+            total_extensions: self.extensions.len(),
+            safe_mode_active: self.safe_mode.active,
+            fallback_diagnostic_count: diag_count,
+        })
+    }
+
+    /// Returns `(visible_count, overflow_count)` respecting Safe Mode and the 12-item mobile cap.
+    #[must_use]
+    pub fn visible_and_overflow_counts(&self) -> (usize, usize) {
+        if self.safe_mode.active {
+            return (0, 0);
+        }
+        let enabled_total = self.contributions.iter().filter(|c| c.enabled).count();
+        let visible = enabled_total.min(MOBILE_MAX_VISIBLE_CONTRIBUTIONS);
+        let overflow = enabled_total.saturating_sub(MOBILE_MAX_VISIBLE_CONTRIBUTIONS);
+        (visible, overflow)
+    }
+}
+
+/// Emits CSP-safe CSSOM custom properties (`--aiagent-*` and immutable `--aiagent-protected-*`)
+/// enriched with mobile safe-area insets, dynamic font scaling, touch target minimum, and reduced-motion.
+#[must_use]
+pub fn theme_v2_cssom_properties(
+    resolved: &ResolvedThemeV2,
+    env: &MobileThemeV2Env,
+) -> BTreeMap<String, String> {
+    let mut props = to_cssom_properties(resolved);
+
+    // Mobile safe-area insets
+    props.insert(
+        "--aiagent-safe-top".to_string(),
+        format!("{}px", env.safe_area.top),
+    );
+    props.insert(
+        "--aiagent-safe-bottom".to_string(),
+        format!("{}px", env.safe_area.bottom),
+    );
+    props.insert(
+        "--aiagent-safe-left".to_string(),
+        format!("{}px", env.safe_area.left),
+    );
+    props.insert(
+        "--aiagent-safe-right".to_string(),
+        format!("{}px", env.safe_area.right),
+    );
+
+    // Dynamic font scaling
+    let clamped_scale = if env.font_scale.is_finite() {
+        env.font_scale.clamp(0.85, 2.0)
+    } else {
+        1.0
+    };
+    let effective_font_px = (resolved.tokens.font_size_base_px * clamped_scale).clamp(12.0, 32.0);
+    props.insert(
+        "--aiagent-font-scale".to_string(),
+        format!("{clamped_scale:.2}"),
+    );
+    props.insert(
+        "--aiagent-effective-font-size".to_string(),
+        format!("{effective_font_px:.1}px"),
+    );
+
+    // Platform minimum touch target
+    let touch_px = min_touch_target_px_for(env.platform);
+    props.insert(
+        "--aiagent-min-touch-target".to_string(),
+        format!("{touch_px}px"),
+    );
+
+    // OS / user reduced motion enforcement
+    if env.reduced_motion {
+        props.insert("--aiagent-motion".to_string(), "reduced".to_string());
+        props.insert("--aiagent-motion-duration".to_string(), "0ms".to_string());
+    }
+
+    // Re-assert immutable Protected Shell tokens (cannot be overridden by any theme/extension)
+    let protected = ProtectedShellTokens::immutable_default();
+    props.insert("--aiagent-protected-bg".to_string(), protected.background);
+    props.insert("--aiagent-protected-fg".to_string(), protected.foreground);
+    props.insert("--aiagent-protected-border".to_string(), protected.border);
+    props.insert(
+        "--aiagent-protected-recovery-bg".to_string(),
+        protected.recovery_banner_bg,
+    );
+    props.insert(
+        "--aiagent-protected-recovery-fg".to_string(),
+        protected.recovery_banner_fg,
+    );
+
+    props
+}
+
+/// Serializes Theme v2 CSSOM properties into a CSP-safe JSON envelope for WebView/WKWebView
+/// `document.documentElement.style.setProperty(k, v)` application (zero `<style>` tag injection).
+#[must_use]
+pub fn theme_v2_cssom_json(resolved: &ResolvedThemeV2, env: &MobileThemeV2Env) -> String {
+    let props = theme_v2_cssom_properties(resolved, env);
+    serde_json::json!({
+        "resolvedSha256": resolved.resolved_sha256,
+        "effectiveColorScheme": resolved.effective_color_scheme.as_str(),
+        "properties": props,
+    })
+    .to_string()
+}
+
+/// Formats Theme v2 CSSOM properties as a `:root { ... }` stylesheet block for initial static shell mount.
+#[must_use]
+pub fn theme_v2_root_css_vars(resolved: &ResolvedThemeV2, env: &MobileThemeV2Env) -> String {
+    let props = theme_v2_cssom_properties(resolved, env);
+    let mut css = String::from(":root {\n");
+    for (k, v) in props {
+        if k.starts_with("--aiagent-")
+            && !v.contains('<')
+            && !v.contains('>')
+            && !v.contains(';')
+            && !v.contains('{')
+            && !v.contains('}')
+        {
+            let _ = writeln!(css, "  {k}: {v};");
+        }
+    }
+    css.push_str("}\n");
+    css
+}
+
+/// Renders the shared mobile Customization Platform 2.0 adaptive HTML fragment for Android WebView
+/// and iOS WKWebView.
+///
+/// Guarantees:
+/// - Strict CUI-T18 escaping via `client_view_model::escape_html` (zero `<script>`, zero `on*=`, zero `style=`).
+/// - Always renders the Safe Mode & Recovery bar independent of the Extension Host.
+/// - Renders all 16 stable slots with adaptive layout metadata (`data-adaptive-mode`) and ARIA roles.
+/// - Enforces the mobile simultaneous visible cap (`12`), routing excess items into an overflow drawer.
+/// - Renders `[Extension: <displayName>]` provenance chrome on every extension surface.
+/// - Renders Studio 2.0 mobile sheet with IME/CJK-safe input and Extension Manager.
+#[must_use]
+pub fn render_mobile_customization_v2_html(state: &MobileCustomizationV2State) -> String {
+    let platform_str = match state.env.platform {
+        MobilePlatform::Android => "android",
+        MobilePlatform::Ios => "ios",
+        MobilePlatform::MobileWeb => "mobile-web",
+    };
+    let touch_px = min_touch_target_px_for(state.env.platform);
+    let safe_mode_attr = if state.safe_mode.active {
+        "true"
+    } else {
+        "false"
+    };
+
+    let mut html = String::with_capacity(4096);
+    let _ = writeln!(
+        html,
+        "<div id=\"v8-customization-v2-root\" class=\"customization-v2-root\" data-platform=\"{platform_str}\" data-min-touch-px=\"{touch_px}\" data-config-revision=\"{}\" data-safe-mode=\"{safe_mode_attr}\" data-visible-cap=\"{MOBILE_MAX_VISIBLE_CONTRIBUTIONS}\">",
+        state.config_revision
+    );
+
+    // 1. Always-reachable Protected Safe Mode & Recovery Bar (independent of Extension Host)
+    render_safe_mode_bar(&mut html, &state.safe_mode);
+
+    // 2. 16 Stable Slots (suppressed cleanly when Safe Mode is active)
+    if state.safe_mode.active {
+        let _ = writeln!(
+            html,
+            "  <section id=\"v8-slots-suppressed\" class=\"safe-mode-suppressed\" role=\"status\" aria-live=\"polite\">Extensions are paused in Safe Mode. Standard UI is active.</section>"
+        );
+    } else {
+        render_16_mobile_slots(&mut html, &state.contributions);
+    }
+
+    // 3. Mobile Studio 2.0 Bottom Sheet (IME/CJK-safe)
+    render_studio_v2_sheet(&mut html, &state.studio);
+
+    // 4. Mobile Extension Manager
+    render_extension_manager(&mut html, &state.extensions, state.safe_mode.active);
+
+    html.push_str("</div>\n");
+    html
+}
+
+fn render_safe_mode_bar(html: &mut String, safe_mode: &MobileSafeModeState) {
+    let active_attr = if safe_mode.active { "true" } else { "false" };
+    let status_text = if safe_mode.active {
+        let reason = safe_mode
+            .reason
+            .as_deref()
+            .unwrap_or("Extensions disabled for recovery");
+        format!("Safe Mode Active: {reason}")
+    } else {
+        "Recovery Ready".to_string()
+    };
+
+    let _ = writeln!(
+        html,
+        "  <section id=\"v8-safe-mode-bar\" class=\"protected-recovery-bar\" role=\"region\" aria-label=\"Safe Mode and Recovery\" data-protected-shell=\"true\" data-safe-mode-active=\"{active_attr}\">"
+    );
+    let _ = writeln!(
+        html,
+        "    <span class=\"protected-recovery-status\" role=\"status\" aria-live=\"polite\">{}</span>",
+        escape_html(&status_text)
+    );
+    let _ = writeln!(html, "    <div class=\"protected-recovery-actions\">");
+    if safe_mode.active {
+        let _ = writeln!(
+            html,
+            "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"exit_safe_mode\" aria-label=\"Exit Safe Mode\">Exit Safe Mode</button>"
+        );
+    } else {
+        let _ = writeln!(
+            html,
+            "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"enter_safe_mode\" aria-label=\"Enter Safe Mode\">Safe Mode</button>"
+        );
+    }
+    let _ = writeln!(
+        html,
+        "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"restore_lkg_config\" aria-label=\"Restore Last Known Good Configuration\">Restore LKG</button>"
+    );
+    let _ = writeln!(html, "    </div>");
+    let _ = writeln!(html, "  </section>");
+}
+
+fn render_16_mobile_slots(html: &mut String, contributions: &[MobileExtensionContribution]) {
+    let mut visible_used = 0usize;
+    let mut overflow_items: Vec<&MobileExtensionContribution> = Vec::new();
+
+    let _ = writeln!(
+        html,
+        "  <div id=\"v8-extension-slots\" class=\"mobile-extension-slots\" role=\"region\" aria-label=\"Extension Slots\">"
+    );
+
+    for slot in ALL_16_STABLE_SLOTS {
+        let mode = adaptive_mode_for_slot(slot);
+        let role = mode.aria_role();
+        let slot_contribs: Vec<&MobileExtensionContribution> = contributions
+            .iter()
+            .filter(|c| c.enabled && c.slot == slot)
+            .collect();
+
+        let _ = writeln!(
+            html,
+            "    <section class=\"mobile-slot\" data-slot-id=\"{}\" data-adaptive-mode=\"{}\" role=\"{role}\" aria-label=\"Slot {}\">",
+            escape_html(slot),
+            mode.as_str(),
+            escape_html(slot)
+        );
+
+        for contrib in slot_contribs {
+            if visible_used < MOBILE_MAX_VISIBLE_CONTRIBUTIONS {
+                visible_used += 1;
+                render_extension_card(html, contrib, mode, false);
+            } else {
+                overflow_items.push(contrib);
+            }
+        }
+
+        let _ = writeln!(html, "    </section>");
+    }
+
+    if !overflow_items.is_empty() {
+        let _ = writeln!(
+            html,
+            "    <details id=\"v8-mobile-overflow-drawer\" class=\"mobile-overflow-drawer\" data-overflow-count=\"{}\" aria-label=\"Overflow Extensions\">",
+            overflow_items.len()
+        );
+        let _ = writeln!(
+            html,
+            "      <summary class=\"touch-target overflow-summary\">More Extensions ({})</summary>",
+            overflow_items.len()
+        );
+        for contrib in overflow_items {
+            let mode = adaptive_mode_for_slot(&contrib.slot);
+            render_extension_card(html, contrib, mode, true);
+        }
+        let _ = writeln!(html, "    </details>");
+    }
+
+    let _ = writeln!(html, "  </div>");
+}
+
+fn render_extension_card(
+    html: &mut String,
+    contrib: &MobileExtensionContribution,
+    mode: MobileAdaptiveMode,
+    in_overflow: bool,
+) {
+    let overflow_attr = if in_overflow { "true" } else { "false" };
+    let _ = writeln!(
+        html,
+        "      <article class=\"ext-card\" data-extension-id=\"{}\" data-contribution-id=\"{}\" data-slot-id=\"{}\" data-adaptive-mode=\"{}\" data-overflow=\"{overflow_attr}\" role=\"article\" aria-label=\"{}\">",
+        escape_html(&contrib.extension_id),
+        escape_html(&contrib.contribution_id),
+        escape_html(&contrib.slot),
+        mode.as_str(),
+        escape_html(&contrib.title)
+    );
+    // Mandatory provenance chrome: `[Extension: <displayName>]`
+    let _ = writeln!(
+        html,
+        "        <header class=\"ext-card-header\"><span class=\"ext-provenance-badge\" aria-label=\"Extension provenance\">[Extension: {}]</span><strong class=\"ext-card-title\">{}</strong></header>",
+        escape_html(&contrib.display_name),
+        escape_html(&contrib.title)
+    );
+    let _ = writeln!(
+        html,
+        "        <p class=\"ext-card-summary\">{}</p>",
+        escape_html(&contrib.summary)
+    );
+    if let Some(action_label) = &contrib.action_label {
+        let confirm_attr = if contrib.requires_confirmation {
+            "true"
+        } else {
+            "false"
+        };
+        let cap_attr = contrib.capability.as_deref().unwrap_or("");
+        let act_id = contrib.action_id.as_deref().unwrap_or("invoke");
+        let _ = writeln!(
+            html,
+            "        <button type=\"button\" class=\"touch-target ext-action-btn\" data-action=\"invoke_extension_action\" data-extension-id=\"{}\" data-action-id=\"{}\" data-capability=\"{}\" data-requires-confirmation=\"{confirm_attr}\" aria-label=\"{}\">{}</button>",
+            escape_html(&contrib.extension_id),
+            escape_html(act_id),
+            escape_html(cap_attr),
+            escape_html(action_label),
+            escape_html(action_label)
+        );
+    }
+    if let Some(shortcut) = &contrib.shortcut {
+        let _ = writeln!(
+            html,
+            "        <button type=\"button\" class=\"touch-target ext-shortcut-touch-btn\" data-touch-alternative=\"true\" data-shortcut=\"{}\" data-extension-id=\"{}\" aria-label=\"Run shortcut {}\">Tap: {}</button>",
+            escape_html(shortcut),
+            escape_html(&contrib.extension_id),
+            escape_html(shortcut),
+            escape_html(shortcut)
+        );
+    }
+    let _ = writeln!(html, "      </article>");
+}
+
+fn render_studio_v2_sheet(html: &mut String, studio: &MobileStudioV2State) {
+    let open_attr = if studio.open { "true" } else { "false" };
+    let _ = writeln!(
+        html,
+        "  <section id=\"v8-studio-v2-sheet\" class=\"mobile-bottom-sheet studio-v2-sheet\" role=\"dialog\" aria-label=\"Customization Studio 2.0\" data-open=\"{open_attr}\">"
+    );
+    let _ = writeln!(
+        html,
+        "    <header class=\"sheet-header\"><h2>Studio 2.0</h2><button type=\"button\" class=\"touch-target sheet-close-btn\" data-action=\"close_studio_v2\" aria-label=\"Close Studio 2.0\">&times;</button></header>"
+    );
+    let _ = writeln!(
+        html,
+        "    <textarea id=\"v8-studio-prompt\" class=\"studio-prompt-input\" rows=\"3\" lang=\"ja\" inputmode=\"text\" autocomplete=\"off\" autocorrect=\"off\" spellcheck=\"false\" data-ime-safe=\"true\" aria-label=\"Describe your customization\" placeholder=\"Describe a theme or extension...\">{}</textarea>",
+        escape_html(&studio.prompt_draft)
+    );
+    if !studio.status_message.is_empty() {
+        let _ = writeln!(
+            html,
+            "    <p class=\"studio-status\" role=\"status\" aria-live=\"polite\">{}</p>",
+            escape_html(&studio.status_message)
+        );
+    }
+    let _ = writeln!(
+        html,
+        "    <div class=\"studio-actions\"><button type=\"button\" class=\"touch-target studio-generate-btn\" data-action=\"studio_v2_generate\" aria-label=\"Generate customization\">Generate</button><button type=\"button\" class=\"touch-target studio-rollback-btn\" data-action=\"studio_v2_rollback\" aria-label=\"Rollback customization\">Rollback</button></div>"
+    );
+    let _ = writeln!(html, "  </section>");
+}
+
+fn render_extension_manager(
+    html: &mut String,
+    extensions: &[MobileExtensionManagerEntry],
+    safe_mode_active: bool,
+) {
+    let _ = writeln!(
+        html,
+        "  <section id=\"v8-extension-manager\" class=\"mobile-extension-manager\" role=\"region\" aria-label=\"Extension Manager\" data-extension-count=\"{}\">",
+        extensions.len()
+    );
+    let _ = writeln!(html, "    <h2>Installed Extensions</h2>");
+    if extensions.is_empty() {
+        let _ = writeln!(
+            html,
+            "    <p class=\"ext-manager-empty\">No extensions installed.</p>"
+        );
+    } else {
+        let _ = writeln!(html, "    <ul class=\"ext-manager-list\" role=\"list\">");
+        for ext in extensions {
+            let status_label = if ext.quarantined {
+                "Quarantined"
+            } else if safe_mode_active {
+                "Paused (Safe Mode)"
+            } else if ext.enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            };
+            let _ = writeln!(
+                html,
+                "      <li class=\"ext-manager-item\" data-extension-id=\"{}\"><span class=\"ext-provenance-badge\">[Extension: {}]</span> <span class=\"ext-version\">v{}</span> <span class=\"ext-status\">{}</span><button type=\"button\" class=\"touch-target ext-toggle-btn\" data-action=\"toggle_extension\" data-extension-id=\"{}\" aria-label=\"Toggle {}\">{}</button></li>",
+                escape_html(&ext.extension_id),
+                escape_html(&ext.display_name),
+                escape_html(&ext.version),
+                status_label,
+                escape_html(&ext.extension_id),
+                escape_html(&ext.display_name),
+                if ext.enabled { "Disable" } else { "Enable" }
+            );
+        }
+        let _ = writeln!(html, "    </ul>");
+    }
+    let _ = writeln!(html, "  </section>");
+}
