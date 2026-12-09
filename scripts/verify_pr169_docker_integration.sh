@@ -368,6 +368,16 @@ COMPOSE_DIR="${WORKTREE_DIR}/deploy/compose"
   else
     sh deploy/scripts/gen-secrets.sh
   fi
+  # Populate local fixture provider key so model-gateway passes production fail-closed startup (mirrors docker_prod_e2e.py)
+  ANTH_KEY="sk-ant-e2e-local-fixture-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  ANTH_FILE="${COMPOSE_DIR}/secrets/anthropic_api_key"
+  if [ "$(id -u)" -eq 0 ]; then
+    printf '%s' "$ANTH_KEY" > "$ANTH_FILE" && chown 0:10001 "$ANTH_FILE" && chmod 0440 "$ANTH_FILE"
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo sh -c "printf '%s' '$ANTH_KEY' > '$ANTH_FILE' && chown 0:10001 '$ANTH_FILE' && chmod 0440 '$ANTH_FILE'"
+  else
+    printf '%s' "$ANTH_KEY" > "$ANTH_FILE" && chmod 0440 "$ANTH_FILE"
+  fi
   cp deploy/compose/egress.json.example deploy/compose/egress.json
   mkdir -p deploy/compose/attestation
   touch deploy/compose/isolation.json
@@ -637,7 +647,12 @@ if [ "$SENTINEL_HEALTHY" != "1" ]; then
   dc logs --tail 50 sentinel || true
   exit 1
 fi
-dc up -d --no-recreate model-gateway tool-gateway relay runtime api edge
+if ! dc up -d --no-recreate model-gateway tool-gateway relay runtime api edge; then
+  echo "=== [DIAG] Container status & tail logs on dc up failure ===" >&2
+  dc ps -a >&2 || true
+  dc logs --tail=50 model-gateway tool-gateway sentinel api runtime >&2 || true
+  exit 1
+fi
 
 TENANT_OUT="$(dc run --rm --no-deps --entrypoint python migrate -m aiagent_core.admin tenant)"
 SMOKE_TOKEN="$(printf '%s\n' "$TENANT_OUT" | sed -n 's/^token=\([^[:space:]]*\).*/\1/p')"
