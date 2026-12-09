@@ -4,10 +4,10 @@ name: backend
 # and the Compose network-isolation gate. KVM two-VM topology tests are NOT run here (no /dev/kvm on hosted runners).
 on:
   pull_request:
-    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/**']
+    paths: ['backend/**', 'contracts/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/**']
   push:
     branches: [main]
-    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/**']
+    paths: ['backend/**', 'contracts/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -105,8 +105,6 @@ jobs:
             tests/test_queue_outbox_scheduler.py
             tests/test_dev_and_automation_integration.py
             tests/test_integration_hardening.py
-            tests/test_wave4_ui_ux.py
-            tests/test_ui_*_playwright.py
             tests/test_ui_*_e2e.py
           )
           selected=()
