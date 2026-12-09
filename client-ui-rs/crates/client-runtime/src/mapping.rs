@@ -244,11 +244,12 @@ pub fn chat_sse_to_incoming_event(
             run_id,
             task_id,
             state,
-            ..
+            cursor,
         } => SseEventKind::RunState {
             run_id,
             task_id,
             state,
+            cursor,
         },
         ChatSseEvent::MessageFinal { message } => SseEventKind::MessageFinal {
             message: Box::new(dto_to_core_message(&message)),

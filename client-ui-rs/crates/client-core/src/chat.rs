@@ -467,6 +467,19 @@ pub struct StreamingRunBuffer {
 }
 
 /// Input payload for [`ChatTimelineState::apply_stream_delta`].
+/// Outcome of applying a `run.state` SSE event to [`ChatTimelineState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStateApplyOutcome {
+    /// Event was applied (or finalized cleanly).
+    Applied,
+    /// Event was ignored as stale (already finalized, stale epoch, or cursor <= evicted floor).
+    IgnoredStale,
+    /// Cursor-less non-terminal `run.state` arrived for an unknown run after Layer-2 eviction.
+    /// The run was NOT inserted into `active_streams`; caller should trigger an authoritative
+    /// snapshot reload (`hydrate_page` / `activeRuns`) to reconcile genuine new runs vs evicted runs.
+    NeedsAuthoritativeSnapshot,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamDeltaInput {
     pub run_id: String,
@@ -858,6 +871,9 @@ pub struct ChatTimelineState {
     pub has_evicted_finalized_runs: bool,
     /// Layer 4: Monotonic stream epoch incremented on channel clear/switch or full snapshot resync.
     pub stream_epoch: u64,
+    /// Deduplication flag: set when a cursor-less non-terminal `run.state` after Layer-2
+    /// eviction triggers an authoritative snapshot reload; cleared once the snapshot arrives.
+    pub authoritative_resync_pending: bool,
     pub draft_text: String,
     pub ime_guard: ImeCompositionGuard,
     pub selected_model: Option<String>,
@@ -907,6 +923,7 @@ impl ChatTimelineState {
         page_info: KeysetPageInfo,
         preserve_older: bool,
     ) {
+        self.authoritative_resync_pending = false;
         let incoming_empty = incoming.is_empty();
         let prev_oldest_key = self
             .messages
@@ -981,6 +998,7 @@ impl ChatTimelineState {
     /// Begins a full snapshot resync: bumps `stream_epoch`, clears transient stream buffers,
     /// recent tombstones, evicted cursor floor, and `stream-*` placeholder rows.
     pub fn begin_full_snapshot_resync(&mut self) {
+        self.authoritative_resync_pending = false;
         self.stream_epoch = self.stream_epoch.saturating_add(1);
         self.active_streams.clear();
         self.finalized_run_ids.clear();
@@ -1006,6 +1024,7 @@ impl ChatTimelineState {
         page_info: KeysetPageInfo,
         preserve_older: bool,
     ) -> Option<String> {
+        self.authoritative_resync_pending = false;
         self.merge_page(incoming, page_info, preserve_older);
 
         // Remove any active stream already superseded by a persisted finalized message.
@@ -1403,11 +1422,11 @@ impl ChatTimelineState {
         run_id: String,
         task_id: Option<String>,
         state: String,
-    ) {
+    ) -> RunStateApplyOutcome {
         if expected_stream_epoch != self.stream_epoch {
-            return;
+            return RunStateApplyOutcome::IgnoredStale;
         }
-        self.apply_run_state(run_id, task_id, state);
+        self.apply_run_state(run_id, task_id, state)
     }
 
     /// Applies a run state transition with an optional stream cursor only when
@@ -1419,24 +1438,28 @@ impl ChatTimelineState {
         task_id: Option<String>,
         state: String,
         cursor: Option<String>,
-    ) {
+    ) -> RunStateApplyOutcome {
         if expected_stream_epoch != self.stream_epoch {
-            return;
+            return RunStateApplyOutcome::IgnoredStale;
         }
-        self.apply_run_state_with_cursor(run_id, task_id, state, cursor);
+        self.apply_run_state_with_cursor(run_id, task_id, state, cursor)
     }
 
     /// Applies a cursor-less `run.state` transition.
     ///
     /// Once Layer-2 tombstone eviction has occurred in the current `stream_epoch`
     /// (`has_evicted_finalized_runs || evicted_finalized_cursor_floor.is_some()`), a
-    /// non-terminal cursor-less `run.state` for an unknown `run_id` is rejected fail-closed
-    /// so delayed events for evicted finished runs cannot resurrect zombie entries in
-    /// `active_streams`. Legitimate active/new runs are admitted via authoritative
-    /// `hydrate_page` (`activeRuns`), cursor-bearing `apply_stream_delta`,
-    /// `apply_run_state_with_cursor`, or after `begin_full_snapshot_resync()`.
-    pub fn apply_run_state(&mut self, run_id: String, task_id: Option<String>, state: String) {
-        self.apply_run_state_with_cursor(run_id, task_id, state, None);
+    /// non-terminal cursor-less `run.state` for an unknown `run_id` is NOT inserted into
+    /// `active_streams` (preventing zombie resurrection of evicted runs) and returns
+    /// [`RunStateApplyOutcome::NeedsAuthoritativeSnapshot`] so the caller triggers an
+    /// authoritative snapshot reload (`hydrate_page` / `activeRuns`).
+    pub fn apply_run_state(
+        &mut self,
+        run_id: String,
+        task_id: Option<String>,
+        state: String,
+    ) -> RunStateApplyOutcome {
+        self.apply_run_state_with_cursor(run_id, task_id, state, None)
     }
 
     /// Applies a `run.state` transition with an optional backend stream cursor.
@@ -1446,12 +1469,12 @@ impl ChatTimelineState {
         task_id: Option<String>,
         state: String,
         cursor: Option<String>,
-    ) {
+    ) -> RunStateApplyOutcome {
         let parsed = RunStatus::parse(&state);
         let decoded_cursor = cursor.as_deref().and_then(StreamCursor::decode_base64url);
 
         if self.is_run_finalized(&run_id) {
-            return;
+            return RunStateApplyOutcome::IgnoredStale;
         }
         if parsed.is_terminal() {
             if let Some(existing) = self.active_streams.get(&run_id) {
@@ -1464,11 +1487,11 @@ impl ChatTimelineState {
                 if existing.accumulated_text.is_empty() {
                     self.active_streams.remove(&run_id);
                     self.record_finalized_run(&run_id, last_cursor);
-                    return;
+                    return RunStateApplyOutcome::Applied;
                 }
             } else {
                 self.record_finalized_run(&run_id, decoded_cursor);
-                return;
+                return RunStateApplyOutcome::Applied;
             }
         } else if !self.active_streams.contains_key(&run_id) {
             let eviction_occurred =
@@ -1476,10 +1499,13 @@ impl ChatTimelineState {
             if eviction_occurred {
                 match (&decoded_cursor, &self.evicted_finalized_cursor_floor) {
                     // Cursor-less non-terminal run.state for an unknown run after Layer-2
-                    // eviction: fail-closed to prevent zombie resurrection of evicted runs.
-                    (None, _) => return,
+                    // eviction: do NOT insert into active_streams (prevent zombie resurrection),
+                    // and request an authoritative snapshot reload to reconcile new vs evicted runs.
+                    (None, _) => return RunStateApplyOutcome::NeedsAuthoritativeSnapshot,
                     // Cursor is at or below the evicted finalized cursor floor: stale -> reject.
-                    (Some(cur), Some(floor)) if cur <= floor => return,
+                    (Some(cur), Some(floor)) if cur <= floor => {
+                        return RunStateApplyOutcome::IgnoredStale;
+                    }
                     // Cursor is strictly above floor (or only cursor-less runs were evicted):
                     // provably fresh cursor-bearing event -> allow admission.
                     (Some(_), _) => {}
@@ -1527,6 +1553,7 @@ impl ChatTimelineState {
         if parsed.is_terminal() {
             self.record_finalized_run(&run_id, terminal_cursor);
         }
+        RunStateApplyOutcome::Applied
     }
 
     /// Applies a finalized assistant message only when `expected_stream_epoch` matches `self.stream_epoch`.
@@ -1629,6 +1656,7 @@ impl ChatTimelineState {
     }
 
     pub fn purge(&mut self) {
+        self.authoritative_resync_pending = false;
         self.channel_id = None;
         self.thread_id = None;
         self.messages.clear();

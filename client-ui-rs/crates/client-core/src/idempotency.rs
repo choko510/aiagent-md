@@ -304,6 +304,13 @@ pub enum IdempotencyError {
         from: String,
         to: String,
     },
+    StorageFault {
+        reason: String,
+    },
+    UnresolvedCapacityExceeded {
+        count: usize,
+        limit: usize,
+    },
     NotFound(String),
 }
 
@@ -365,6 +372,14 @@ impl fmt::Display for IdempotencyError {
                 f,
                 "invalid state transition for operation '{logical_op_id}': {from} -> {to}"
             ),
+            Self::StorageFault { reason } => write!(
+                f,
+                "idempotency storage fault (fail-closed, mutations blocked): {reason}"
+            ),
+            Self::UnresolvedCapacityExceeded { count, limit } => write!(
+                f,
+                "unresolved operation capacity reached ({count}/{limit}); reconcile existing operations before starting new mutations"
+            ),
             Self::NotFound(id) => write!(f, "operation '{id}' not found"),
         }
     }
@@ -381,6 +396,9 @@ pub const MAX_SETTLED_CHAT_ENTRIES: usize = 1_024;
 pub const MAX_SETTLED_NON_CHAT_ENTRIES: usize = 1_024;
 /// Maximum number of generation counters retained in `completed_gen`.
 pub const MAX_COMPLETED_GEN_ENTRIES: usize = 2_048;
+/// Maximum number of unresolved operations permitted before fail-closed blocking of new mutations.
+/// Unresolved operations are NEVER evicted; reaching this cap blocks new mutations until reconciled.
+pub const MAX_UNRESOLVED_OPERATIONS: usize = 256;
 
 /// Retention window (1 hour) for terminal failed / cancelled / retryable settled records.
 pub const TERMINAL_FAILED_RETENTION_MS: u64 = 3_600_000;
@@ -417,6 +435,9 @@ pub struct IdempotencyTracker {
     completed_gen_lru: BTreeSet<(u64, u64, String)>,
     seq_counter: u64,
     last_ttl_sweep_ms: u64,
+    /// Fail-closed storage fault reason (corrupt JSON or storage read/write error).
+    /// When `Some`, all new mutations are blocked until explicitly cleared on logout/401 or recovery.
+    storage_fault: Option<String>,
 }
 
 impl IdempotencyTracker {
@@ -531,6 +552,11 @@ impl IdempotencyTracker {
         scope: &SessionScopeKey,
         now_ms: u64,
     ) -> Result<String, IdempotencyError> {
+        if let Some(ref reason) = self.storage_fault {
+            return Err(IdempotencyError::StorageFault {
+                reason: reason.clone(),
+            });
+        }
         let payload_sha256 = sha256_hex(payload_bytes);
         let scope_fingerprint = scope.fingerprint();
 
@@ -592,6 +618,14 @@ impl IdempotencyTracker {
                     return Ok(key);
                 }
             }
+        }
+
+        let current_unresolved = self.unresolved_count();
+        if current_unresolved >= MAX_UNRESOLVED_OPERATIONS {
+            return Err(IdempotencyError::UnresolvedCapacityExceeded {
+                count: current_unresolved,
+                limit: MAX_UNRESOLVED_OPERATIONS,
+            });
         }
 
         let idempotency_key =
@@ -1150,6 +1184,98 @@ impl IdempotencyTracker {
         self.completed_gen.len()
     }
 
+    /// Sets the fail-closed storage fault state, blocking all new mutations until cleared.
+    pub fn set_storage_fault(&mut self, reason: impl Into<String>) {
+        self.storage_fault = Some(reason.into());
+    }
+
+    /// Clears any active fail-closed storage fault state (e.g. on logout/401 or recovery).
+    pub fn clear_storage_fault(&mut self) {
+        self.storage_fault = None;
+    }
+
+    /// Returns the active fail-closed storage fault reason, if any.
+    #[must_use]
+    pub fn storage_fault(&self) -> Option<&str> {
+        self.storage_fault.as_deref()
+    }
+
+    /// Finds any unresolved operation matching `base_logical_id` directly or any generation
+    /// `{base_logical_id}:attempt=<N>`, preventing cross-generation lock bypass after reload.
+    #[must_use]
+    pub fn find_unresolved_for_base(&self, base_logical_id: &str) -> Option<&TrackedOperation> {
+        let prefix = format!("{base_logical_id}:attempt=");
+        self.operations.values().find(|op| {
+            op.outcome.is_unresolved()
+                && (op.logical_op_id == base_logical_id || op.logical_op_id.starts_with(&prefix))
+        })
+    }
+
+    /// Ensures `completed_gen[base_id]` is at least `min_gen` (strictly monotonic).
+    pub fn ensure_generation_at_least(&mut self, base_id: &str, min_gen: u64, now_ms: u64) -> bool {
+        if base_id.trim().is_empty() || min_gen == 0 {
+            return false;
+        }
+        if let Some(prev) = self.completed_gen.get(base_id) {
+            if prev.generation >= min_gen {
+                return false;
+            }
+            let old_key = (prev.last_used_ms, prev.seq, base_id.to_owned());
+            self.completed_gen_lru.remove(&old_key);
+        }
+        let seq = self.next_seq();
+        self.completed_gen.insert(
+            base_id.to_owned(),
+            GenerationEntry {
+                generation: min_gen,
+                last_used_ms: now_ms,
+                seq,
+            },
+        );
+        self.completed_gen_lru
+            .insert((now_ms, seq, base_id.to_owned()));
+        if self.completed_gen.len() > MAX_COMPLETED_GEN_ENTRIES {
+            let mut to_evict = Vec::new();
+            let mut excess = self.completed_gen.len() - MAX_COMPLETED_GEN_ENTRIES;
+            for entry in &self.completed_gen_lru {
+                if excess == 0 {
+                    break;
+                }
+                to_evict.push(entry.clone());
+                excess -= 1;
+            }
+            for entry in to_evict {
+                self.completed_gen_lru.remove(&entry);
+                self.completed_gen.remove(&entry.2);
+            }
+        }
+        true
+    }
+
+    /// Exports secret-free `completed_gen` counters for persistence across reloads.
+    #[must_use]
+    pub fn completed_generations_snapshot(&self) -> BTreeMap<String, u64> {
+        self.completed_gen
+            .iter()
+            .map(|(k, v)| (k.clone(), v.generation))
+            .collect()
+    }
+
+    /// Restores persisted `completed_gen` counters monotonically (`max(existing, restored)`).
+    pub fn restore_completed_generations(
+        &mut self,
+        gens: BTreeMap<String, u64>,
+        now_ms: u64,
+    ) -> usize {
+        let mut updated = 0usize;
+        for (base_id, gen_num) in gens {
+            if self.ensure_generation_at_least(&base_id, gen_num, now_ms) {
+                updated += 1;
+            }
+        }
+        updated
+    }
+
     /// Exports secret-free snapshots of all unresolved operations so they can be
     /// persisted across reloads and reconciled on next startup.
     #[must_use]
@@ -1185,6 +1311,13 @@ impl IdempotencyTracker {
         for snap in snapshots {
             if !snap.outcome.is_unresolved() {
                 continue;
+            }
+            if let Some((base_id, gen_str)) = snap.logical_op_id.rsplit_once(":attempt=")
+                && !base_id.is_empty()
+                && let Ok(gen_num) = gen_str.parse::<u64>()
+                && gen_num > 0
+            {
+                self.ensure_generation_at_least(base_id, gen_num, now_ms);
             }
             if self.operations.contains_key(&snap.logical_op_id) {
                 continue;
@@ -1369,6 +1502,7 @@ impl IdempotencyTracker {
         self.completed_gen_lru.clear();
         self.seq_counter = 0;
         self.last_ttl_sweep_ms = 0;
+        self.storage_fault = None;
     }
 }
 

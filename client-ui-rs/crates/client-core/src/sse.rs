@@ -22,6 +22,8 @@ pub enum SseEventKind {
         run_id: String,
         task_id: Option<String>,
         state: String,
+        #[serde(default)]
+        cursor: Option<String>,
     },
     MessageFinal {
         message: Box<ChatMessage>,
@@ -403,6 +405,7 @@ mod tests {
                 run_id: "r1".to_owned(),
                 task_id: None,
                 state: "COMPLETED".to_owned(),
+                cursor: None,
             },
         };
         assert_eq!(q.ingest(run_state), SseIngestOutcome::Enqueued);

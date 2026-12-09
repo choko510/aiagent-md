@@ -2313,6 +2313,7 @@ fn r11_idem_reload_and_multitab_restore_unresolved_snapshots_without_secrets() {
 
     // Persist secret-free snapshots to simulated localStorage
     let persisted_json = merge_and_encode_unresolved_snapshots(None, &tab_a, None)
+        .expect("merge must succeed")
         .expect("must produce non-empty unresolved JSON");
 
     // ZERO SECRETS persisted check: no CSRF token, no raw password, no raw payload
@@ -2324,7 +2325,9 @@ fn r11_idem_reload_and_multitab_restore_unresolved_snapshots_without_secrets() {
 
     // Simulate Page Reload (brand-new WebAppController) -> restore_unresolved_snapshots_from_json
     let mut reloaded = authed_controller("tenant-a", "user-1", "ws-1");
-    let restored_count = restore_unresolved_snapshots_from_json(&mut reloaded, &persisted_json, 20_000);
+    let restored_count =
+        restore_unresolved_snapshots_from_json(&mut reloaded, &persisted_json, 20_000)
+            .expect("restore must succeed");
     assert_eq!(restored_count, 2);
 
     // Previously Pending op1 is conservatively downgraded to LockedUnknown after reload
@@ -2361,7 +2364,8 @@ fn r11_idem_reload_and_multitab_restore_unresolved_snapshots_without_secrets() {
     // Simulate Multi-Tab (Tab B opens concurrently while Tab A has op1 in-flight)
     let mut tab_b = authed_controller("tenant-a", "user-1", "ws-1");
     assert_eq!(
-        restore_unresolved_snapshots_from_json(&mut tab_b, &persisted_json, 10_300),
+        restore_unresolved_snapshots_from_json(&mut tab_b, &persisted_json, 10_300)
+            .expect("restore must succeed"),
         2
     );
     assert!(matches!(
@@ -2384,6 +2388,7 @@ fn r11_idem_reload_and_multitab_restore_unresolved_snapshots_without_secrets() {
     );
     let after_settle_json =
         merge_and_encode_unresolved_snapshots(Some(&persisted_json), &tab_a, Some(&h1.scoped_op))
+            .expect("merge must succeed")
             .expect("op2 still unresolved");
     assert!(!after_settle_json.contains(&h1.key));
     assert!(after_settle_json.contains(&h2.key));
@@ -2474,4 +2479,288 @@ fn r11_idem_allows_legitimate_new_operations_different_payload_and_post_settled_
     .expect("new operation after settled Succeeded must be allowed");
     assert_ne!(h_t1.scoped_op, h_t2.scoped_op);
     assert_ne!(h_t1.key, h_t2.key);
+}
+
+
+#[test]
+fn p1_01_reload_preserves_completed_gen_and_blocks_attempt_1_lock_without_falling_back_to_attempt_0() {
+    use client_app_web::browser_executor::{
+        WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
+        build_workspace_action_logical_id, merge_and_encode_unresolved_snapshots,
+        settle_workspace_idempotent_op, sync_unresolved_snapshots_from_storage_json,
+        workspace_operation_kind,
+    };
+    use client_core::IdempotencyError;
+
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    let (base_id, payload) =
+        build_workspace_action_logical_id("skill_enable", "inst-99", None, Some(r#"{"v":1}"#));
+
+    // Attempt 0 succeeds -> completed_gen[base_id] becomes 1
+    let h0 = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &base_id,
+        workspace_operation_kind("skill_enable"),
+        payload.as_bytes(),
+        1_000,
+    )
+    .expect("attempt 0 begin");
+    assert!(h0.scoped_op.ends_with(":attempt=0"));
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h0,
+        &WorkspaceIdempotencySettlement::Succeeded,
+        1_100,
+    );
+    assert_eq!(ctrl.state.idempotency.current_generation(&base_id), 1);
+
+    // Attempt 1 starts and disconnects while in-flight -> persisted as unresolved
+    let h1 = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &base_id,
+        workspace_operation_kind("skill_enable"),
+        payload.as_bytes(),
+        1_200,
+    )
+    .expect("attempt 1 begin");
+    assert!(h1.scoped_op.ends_with(":attempt=1"));
+    assert_ne!(h0.key, h1.key);
+
+    let persisted = merge_and_encode_unresolved_snapshots(None, &ctrl, None)
+        .expect("merge must succeed")
+        .expect("must persist attempt 1 + completed_gen");
+
+    // Simulate page reload into a fresh WebAppController
+    let mut reloaded = authed_controller("tenant-a", "user-1", "ws-1");
+    let restored = sync_unresolved_snapshots_from_storage_json(&mut reloaded, Some(&persisted), 2_000)
+        .expect("sync must succeed");
+    assert_eq!(restored, 1);
+    assert!(reloaded.state.idempotency.current_generation(&base_id) >= 1);
+
+    // Retrying the same action MUST be blocked fail-closed by attempt=1 lock (never attempt=0!)
+    let err = begin_workspace_idempotent_op(
+        &mut reloaded,
+        &base_id,
+        workspace_operation_kind("skill_enable"),
+        payload.as_bytes(),
+        2_100,
+    )
+    .expect_err("retry after reload must be blocked by attempt=1 lock");
+    assert_eq!(
+        err,
+        IdempotencyError::LockedUnknown {
+            logical_op_id: h1.scoped_op.clone(),
+            idempotency_key: h1.key.clone(),
+        }
+    );
+}
+
+#[test]
+fn p1_01_reload_with_no_unresolved_ops_still_restores_completed_gen_to_attempt_1() {
+    use client_app_web::browser_executor::{
+        WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
+        build_workspace_action_logical_id, merge_and_encode_unresolved_snapshots,
+        settle_workspace_idempotent_op, sync_unresolved_snapshots_from_storage_json,
+        workspace_operation_kind,
+    };
+
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    let (base_id, payload) =
+        build_workspace_action_logical_id("skill_disable", "inst-55", None, Some(r#"{"v":1}"#));
+
+    let h0 = begin_workspace_idempotent_op(
+        &mut ctrl,
+        &base_id,
+        workspace_operation_kind("skill_disable"),
+        payload.as_bytes(),
+        1_000,
+    )
+    .expect("attempt 0 begin");
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h0,
+        &WorkspaceIdempotencySettlement::Succeeded,
+        1_100,
+    );
+    assert_eq!(ctrl.state.idempotency.unresolved_count(), 0);
+
+    // Persist after settlement (zero unresolved ops, but completed_gen[base_id] = 1)
+    let persisted = merge_and_encode_unresolved_snapshots(None, &ctrl, Some(&h0.scoped_op))
+        .expect("merge must succeed")
+        .expect("must persist completed_gen even with zero unresolved ops");
+
+    let mut reloaded = authed_controller("tenant-a", "user-1", "ws-1");
+    let restored = sync_unresolved_snapshots_from_storage_json(&mut reloaded, Some(&persisted), 2_000)
+        .expect("sync must succeed");
+    assert_eq!(restored, 0);
+    assert_eq!(reloaded.state.idempotency.current_generation(&base_id), 1);
+
+    let h1 = begin_workspace_idempotent_op(
+        &mut reloaded,
+        &base_id,
+        workspace_operation_kind("skill_disable"),
+        payload.as_bytes(),
+        2_100,
+    )
+    .expect("attempt 1 begin after reload");
+    assert!(
+        h1.scoped_op.ends_with(":attempt=1"),
+        "expected :attempt=1, got {}",
+        h1.scoped_op
+    );
+    assert_ne!(h0.key, h1.key);
+}
+
+#[test]
+fn p1_02_capacity_256_blocks_new_mutations_fail_closed_without_evicting_unresolved() {
+    use client_app_web::browser_executor::{
+        MAX_PERSISTED_UNRESOLVED_SNAPSHOTS, begin_workspace_idempotent_op,
+        decode_unresolved_snapshots_json, merge_and_encode_unresolved_snapshots,
+        workspace_operation_kind,
+    };
+    use client_core::IdempotencyError;
+
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    for i in 0..MAX_PERSISTED_UNRESOLVED_SNAPSHOTS {
+        let base_id = format!("ws:op:{i:04}");
+        let payload = format!("payload-{i}");
+        begin_workspace_idempotent_op(
+            &mut ctrl,
+            &base_id,
+            workspace_operation_kind("create_task"),
+            payload.as_bytes(),
+            10_000 + i as u64,
+        )
+        .expect("up to 256 unresolved ops permitted");
+    }
+    assert_eq!(
+        ctrl.state.idempotency.unresolved_count(),
+        MAX_PERSISTED_UNRESOLVED_SNAPSHOTS
+    );
+
+    // 257th new mutation MUST fail closed without evicting any existing unresolved op
+    let err = begin_workspace_idempotent_op(
+        &mut ctrl,
+        "ws:op:overflow",
+        workspace_operation_kind("create_task"),
+        b"overflow",
+        20_000,
+    )
+    .expect_err("257th unresolved op must fail closed");
+    assert_eq!(
+        err,
+        IdempotencyError::UnresolvedCapacityExceeded {
+            count: MAX_PERSISTED_UNRESOLVED_SNAPSHOTS,
+            limit: MAX_PERSISTED_UNRESOLVED_SNAPSHOTS,
+        }
+    );
+    assert_eq!(
+        ctrl.state.idempotency.unresolved_count(),
+        MAX_PERSISTED_UNRESOLVED_SNAPSHOTS
+    );
+
+    // All 256 unresolved entries survive encode/decode with zero eviction
+    let encoded = merge_and_encode_unresolved_snapshots(None, &ctrl, None)
+        .expect("merge must succeed")
+        .expect("must produce JSON");
+    let decoded = decode_unresolved_snapshots_json(&encoded).expect("decode must succeed");
+    assert_eq!(decoded.len(), MAX_PERSISTED_UNRESOLVED_SNAPSHOTS);
+}
+
+#[test]
+fn p1_02_corrupt_json_and_storage_fault_block_new_mutations_until_cleared() {
+    use client_app_web::browser_executor::{
+        begin_workspace_idempotent_op, decode_unresolved_snapshots_json,
+        sync_unresolved_snapshots_from_storage_json, workspace_operation_kind,
+    };
+    use client_core::{IdempotencyError, logout_and_purge};
+
+    assert!(decode_unresolved_snapshots_json("{not-valid-json").is_err());
+
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    let sync_err =
+        sync_unresolved_snapshots_from_storage_json(&mut ctrl, Some("{corrupt-json"), 1_000)
+            .expect_err("corrupt JSON must fail closed");
+    assert!(sync_err.contains("corrupt"));
+    assert!(ctrl.state.idempotency.storage_fault().is_some());
+
+    // Any new mutation must be blocked fail-closed while storage_fault is active
+    let err = begin_workspace_idempotent_op(
+        &mut ctrl,
+        "ws:op:blocked",
+        workspace_operation_kind("create_task"),
+        b"payload",
+        1_100,
+    )
+    .expect_err("mutations must be blocked while storage_fault is active");
+    assert!(matches!(err, IdempotencyError::StorageFault { .. }));
+
+    // Logout clears storage_fault
+    let _ = logout_and_purge(&mut ctrl.state, None);
+    assert!(ctrl.state.idempotency.storage_fault().is_none());
+}
+
+#[test]
+fn p1_02_missing_storage_record_never_unlocks_in_memory_unresolved_lock_and_explicit_settlement_clears_it() {
+    use client_app_web::browser_executor::{
+        WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
+        settle_workspace_idempotent_op, sync_unresolved_snapshots_from_storage_json,
+        workspace_operation_kind,
+    };
+    use client_core::IdempotencyError;
+
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    let h = begin_workspace_idempotent_op(
+        &mut ctrl,
+        "ws:op:persist-lock",
+        workspace_operation_kind("device_estop"),
+        b"dev-1",
+        1_000,
+    )
+    .expect("begin op");
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "network drop".to_owned(),
+        },
+        1_100,
+    );
+
+    // Syncing with absent storage (None) or empty storage ("[]") MUST NOT unlock the in-memory lock
+    assert_eq!(
+        sync_unresolved_snapshots_from_storage_json(&mut ctrl, None, 1_200).expect("sync None"),
+        0
+    );
+    assert_eq!(
+        sync_unresolved_snapshots_from_storage_json(&mut ctrl, Some("[]"), 1_300)
+            .expect("sync empty"),
+        0
+    );
+    assert!(matches!(
+        begin_workspace_idempotent_op(
+            &mut ctrl,
+            "ws:op:persist-lock",
+            workspace_operation_kind("device_estop"),
+            b"dev-1",
+            1_400,
+        ),
+        Err(IdempotencyError::LockedUnknown { .. })
+    ));
+
+    // Explicit reconciliation/settlement clears the lock
+    ctrl.state
+        .idempotency
+        .reconcile(&h.scoped_op, true, 1_500)
+        .expect("explicit server receipt reconciliation must settle Unknown lock");
+    let _ = ctrl.state.idempotency.allocate_generation(&h.base_id, 1_500);
+    let h_next = begin_workspace_idempotent_op(
+        &mut ctrl,
+        "ws:op:persist-lock",
+        workspace_operation_kind("device_estop"),
+        b"dev-1",
+        1_600,
+    )
+    .expect("next generation allowed after explicit settlement");
+    assert!(h_next.scoped_op.ends_with(":attempt=1"));
 }

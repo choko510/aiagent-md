@@ -2295,6 +2295,38 @@ pub fn begin_workspace_idempotent_op(
     payload_bytes: &[u8],
     now_ms: u64,
 ) -> Result<WorkspaceIdempotencyHandle, client_core::IdempotencyError> {
+    if let Some(reason) = ctrl.state.idempotency.storage_fault() {
+        return Err(client_core::IdempotencyError::StorageFault {
+            reason: reason.to_owned(),
+        });
+    }
+    // P1-01 defense-in-depth Layer 3: prefix-level unresolved guard prevents any other
+    // generation (e.g. attempt=0) from bypassing an existing unresolved lock on attempt=N.
+    if let Some(existing) = ctrl
+        .state
+        .idempotency
+        .find_unresolved_for_base(base_logical_id)
+    {
+        return match existing.outcome {
+            client_core::OperationOutcome::Pending => {
+                Err(client_core::IdempotencyError::AlreadyInFlight {
+                    logical_op_id: existing.logical_op_id.clone(),
+                    idempotency_key: existing.idempotency_key.clone(),
+                })
+            }
+            client_core::OperationOutcome::ProtocolErrorAfterPossibleCommit {
+                http_status, ..
+            } => Err(client_core::IdempotencyError::ProtocolErrorLocked {
+                logical_op_id: existing.logical_op_id.clone(),
+                idempotency_key: existing.idempotency_key.clone(),
+                http_status,
+            }),
+            _ => Err(client_core::IdempotencyError::LockedUnknown {
+                logical_op_id: existing.logical_op_id.clone(),
+                idempotency_key: existing.idempotency_key.clone(),
+            }),
+        };
+    }
     let scope = workspace_logical_scope(ctrl);
     let attempt_gen = ctrl.state.idempotency.current_generation(base_logical_id);
     let scoped_op = format!("{base_logical_id}:attempt={attempt_gen}");
@@ -2415,39 +2447,75 @@ pub fn settle_workspace_idempotent_http_error(
     settle_workspace_idempotent_op(ctrl, handle, &settlement, now_ms);
 }
 
-/// Decodes secret-free unresolved operation snapshots from persisted storage JSON.
-/// Malformed JSON fails safely to an empty list; settled snapshots are dropped.
-#[must_use]
-pub fn decode_unresolved_snapshots_json(
+/// Versioned secret-free persistence envelope for unresolved idempotency snapshots
+/// and monotonic `completed_gen` counters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedIdempotencyState {
+    pub version: u32,
+    #[serde(default)]
+    pub unresolved: Vec<client_core::UnresolvedOperationSnapshot>,
+    #[serde(default)]
+    pub completed_gen: BTreeMap<String, u64>,
+}
+
+/// Decodes the versioned secret-free persistence envelope (with backwards-compatible
+/// support for legacy bare-array JSON).
+///
+/// - Empty/whitespace input returns an empty state.
+/// - Corrupt/malformed JSON returns `Err(...)` (fail-closed; NEVER silently treated as empty).
+/// - Unresolved operations are NEVER evicted or truncated.
+pub fn decode_persisted_idempotency_state_json(
     raw: &str,
-) -> Vec<client_core::UnresolvedOperationSnapshot> {
-    let Ok(mut parsed) =
-        serde_json::from_str::<Vec<client_core::UnresolvedOperationSnapshot>>(raw)
-    else {
-        return Vec::new();
+) -> Result<PersistedIdempotencyState, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(PersistedIdempotencyState {
+            version: 2,
+            unresolved: Vec::new(),
+            completed_gen: BTreeMap::new(),
+        });
+    }
+    let mut state = if trimmed.starts_with('[') {
+        let unresolved = serde_json::from_str::<Vec<client_core::UnresolvedOperationSnapshot>>(
+            trimmed,
+        )
+        .map_err(|e| format!("corrupt idempotency storage JSON: {e}"))?;
+        PersistedIdempotencyState {
+            version: 1,
+            unresolved,
+            completed_gen: BTreeMap::new(),
+        }
+    } else {
+        serde_json::from_str::<PersistedIdempotencyState>(trimmed)
+            .map_err(|e| format!("corrupt idempotency storage JSON: {e}"))?
     };
-    parsed.retain(|snap| {
+    state.unresolved.retain(|snap| {
         snap.outcome.is_unresolved()
             && !snap.logical_op_id.trim().is_empty()
             && !snap.idempotency_key.trim().is_empty()
             && !snap.payload_sha256.trim().is_empty()
             && !snap.scope_fingerprint.trim().is_empty()
     });
-    if parsed.len() > MAX_PERSISTED_UNRESOLVED_SNAPSHOTS {
-        parsed.sort_by_key(|s| s.updated_at_ms);
-        let drop_n = parsed.len() - MAX_PERSISTED_UNRESOLVED_SNAPSHOTS;
-        parsed.drain(0..drop_n);
-    }
-    parsed
+    Ok(state)
+}
+
+/// Decodes secret-free unresolved operation snapshots from persisted storage JSON.
+/// Returns `Err(...)` on malformed/corrupt JSON (fail-closed) and NEVER evicts unresolved entries.
+pub fn decode_unresolved_snapshots_json(
+    raw: &str,
+) -> Result<Vec<client_core::UnresolvedOperationSnapshot>, String> {
+    decode_persisted_idempotency_state_json(raw).map(|s| s.unresolved)
 }
 
 /// Encodes secret-free unresolved operation snapshots for browser storage persistence.
 /// Returns `None` when there are no unresolved snapshots to persist (caller removes the key).
+/// Unresolved snapshots are NEVER evicted or truncated.
 #[must_use]
 pub fn encode_unresolved_snapshots_json(
     snapshots: &[client_core::UnresolvedOperationSnapshot],
 ) -> Option<String> {
-    let mut unresolved: Vec<client_core::UnresolvedOperationSnapshot> = snapshots
+    let unresolved: Vec<client_core::UnresolvedOperationSnapshot> = snapshots
         .iter()
         .filter(|s| s.outcome.is_unresolved())
         .cloned()
@@ -2455,73 +2523,79 @@ pub fn encode_unresolved_snapshots_json(
     if unresolved.is_empty() {
         return None;
     }
-    if unresolved.len() > MAX_PERSISTED_UNRESOLVED_SNAPSHOTS {
-        unresolved.sort_by_key(|s| s.updated_at_ms);
-        let drop_n = unresolved.len() - MAX_PERSISTED_UNRESOLVED_SNAPSHOTS;
-        unresolved.drain(0..drop_n);
-    }
     serde_json::to_string(&unresolved).ok()
 }
 
-/// Restores secret-free unresolved operation snapshots from persisted JSON into
-/// `ctrl.state.idempotency` using `IdempotencyTracker::restore_unresolved_snapshots`.
+/// Restores secret-free unresolved operation snapshots and `completed_gen` counters from
+/// persisted JSON into `ctrl.state.idempotency`. On corrupt JSON, sets fail-closed
+/// `storage_fault` on `ctrl.state.idempotency` and returns `Err(...)`.
 pub fn restore_unresolved_snapshots_from_json(
     ctrl: &mut WebAppController,
     raw_json: &str,
     now_ms: u64,
-) -> usize {
-    let snaps = decode_unresolved_snapshots_json(raw_json);
-    if snaps.is_empty() {
-        return 0;
-    }
-    ctrl.state
-        .idempotency
-        .restore_unresolved_snapshots(snaps, now_ms)
+) -> Result<usize, String> {
+    sync_unresolved_snapshots_from_storage_json(ctrl, Some(raw_json), now_ms)
 }
 
-/// Synchronizes `ctrl.state.idempotency` with the authoritative shared storage snapshot:
-/// clears stale `UnknownNeedsReconciliation` entries no longer present in storage
-/// (while preserving local in-flight `Pending` entries) and restores any new unresolved
-/// snapshots written by other tabs.
+/// Synchronizes `ctrl.state.idempotency` with shared storage:
+/// - Restores `completed_gen` monotonically (`max(existing, restored)`) and restores any
+///   unresolved snapshots written by other tabs or before reload.
+/// - NEVER treats missing storage records as proof of operation completion (in-memory
+///   unresolved locks are preserved until explicitly settled or reconciled).
+/// - On corrupt JSON, records fail-closed `storage_fault` and returns `Err(...)`.
 pub fn sync_unresolved_snapshots_from_storage_json(
     ctrl: &mut WebAppController,
     raw_json: Option<&str>,
     now_ms: u64,
-) -> usize {
-    let snaps = raw_json
-        .map(decode_unresolved_snapshots_json)
-        .unwrap_or_default();
-    let present_ids: std::collections::HashSet<String> = snaps
-        .iter()
-        .map(|s| s.logical_op_id.clone())
-        .collect();
-    let cleared = ctrl
-        .state
-        .idempotency
-        .clear_stale_unknown_not_in_storage(&present_ids);
-    let restored = if snaps.is_empty() {
+) -> Result<usize, String> {
+    let Some(raw) = raw_json else {
+        return Ok(0);
+    };
+    let persisted = match decode_persisted_idempotency_state_json(raw) {
+        Ok(state) => state,
+        Err(reason) => {
+            ctrl.state.idempotency.set_storage_fault(reason.clone());
+            return Err(reason);
+        }
+    };
+    if !persisted.completed_gen.is_empty() {
+        ctrl.state
+            .idempotency
+            .restore_completed_generations(persisted.completed_gen, now_ms);
+    }
+    let restored = if persisted.unresolved.is_empty() {
         0
     } else {
         ctrl.state
             .idempotency
-            .restore_unresolved_snapshots(snaps, now_ms)
+            .restore_unresolved_snapshots(persisted.unresolved, now_ms)
     };
-    cleared.saturating_add(restored)
+    Ok(restored)
 }
 
-/// Merges existing persisted snapshots (e.g. from concurrent tabs) with the current
-/// controller's unresolved snapshots, removing any operation that is now settled in
-/// `ctrl.state.idempotency` (or explicitly named by `settled_logical_op_id`), and encodes
-/// the secret-free JSON payload ready for `localStorage`.
-#[must_use]
+/// Merges existing persisted snapshots and `completed_gen` counters (e.g. from concurrent tabs)
+/// with the current controller's state, removing only operations explicitly settled in
+/// `ctrl.state.idempotency` (or named by `settled_logical_op_id`), and encodes the versioned
+/// secret-free JSON envelope ready for `localStorage`.
+///
+/// Returns `Err(...)` on corrupt existing storage JSON (fail-closed) and NEVER evicts
+/// unresolved operations.
 pub fn merge_and_encode_unresolved_snapshots(
     existing_raw: Option<&str>,
     ctrl: &WebAppController,
     settled_logical_op_id: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let mut by_id: BTreeMap<String, client_core::UnresolvedOperationSnapshot> = BTreeMap::new();
+    let mut completed_gen: BTreeMap<String, u64> = BTreeMap::new();
     if let Some(raw) = existing_raw {
-        for snap in decode_unresolved_snapshots_json(raw) {
+        let existing = decode_persisted_idempotency_state_json(raw)?;
+        for (base_id, gen_num) in existing.completed_gen {
+            completed_gen
+                .entry(base_id)
+                .and_modify(|g| *g = (*g).max(gen_num))
+                .or_insert(gen_num);
+        }
+        for snap in existing.unresolved {
             if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
                 continue;
             }
@@ -2533,14 +2607,29 @@ pub fn merge_and_encode_unresolved_snapshots(
             by_id.insert(snap.logical_op_id.clone(), snap);
         }
     }
+    for (base_id, gen_num) in ctrl.state.idempotency.completed_generations_snapshot() {
+        completed_gen
+            .entry(base_id)
+            .and_modify(|g| *g = (*g).max(gen_num))
+            .or_insert(gen_num);
+    }
     for snap in ctrl.state.idempotency.unresolved_snapshots() {
         if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
             continue;
         }
         by_id.insert(snap.logical_op_id.clone(), snap);
     }
-    let merged: Vec<client_core::UnresolvedOperationSnapshot> = by_id.into_values().collect();
-    encode_unresolved_snapshots_json(&merged)
+    if by_id.is_empty() && completed_gen.is_empty() {
+        return Ok(None);
+    }
+    let state = PersistedIdempotencyState {
+        version: 2,
+        unresolved: by_id.into_values().collect(),
+        completed_gen,
+    };
+    serde_json::to_string(&state)
+        .map(Some)
+        .map_err(|e| format!("failed to serialize idempotency storage state: {e}"))
 }
 
 // ============================================================================
@@ -3204,6 +3293,17 @@ pub mod wasm_net {
                         with_ctrl(&mut |c| {
                             csrf = c.csrf_token_str().map(str::to_owned);
                         });
+                        // Persist Pending message lock before network dispatch so reload/multi-tab
+                        // sees the unresolved idempotency entry immediately; fail-closed if storage fails.
+                        if let Err(reason) =
+                            persist_unresolved_idempotency_to_storage(with_ctrl, None)
+                        {
+                            with_ctrl(&mut |c| {
+                                c.last_notice = Some(reason.clone());
+                            });
+                            patch_ui();
+                            continue;
+                        }
                         let title: String = content.chars().take(48).collect();
                         let create_req = CreatePersonalChatRequest {
                             title: if title.trim().is_empty() {
@@ -3213,84 +3313,172 @@ pub mod wasm_net {
                             },
                             ..CreatePersonalChatRequest::default()
                         };
-                        if let Ok(req) =
-                            build_create_chat_request(&origin, csrf.as_deref(), &create_req)
-                            && let Ok((status, Some(env))) =
-                                execute_api_json::<PersonalChatEnvelope>(&req).await
-                            && (200..300).contains(&status)
-                        {
-                            let real_chat_id = env.chat.id.clone();
-                            let ch_id = env
-                                .chat
-                                .default_channel_id
-                                .clone()
-                                .unwrap_or_else(|| format!("ch-{real_chat_id}"));
-                            with_ctrl(&mut |c| {
-                                if c.state.session.scope.matches_session_epoch(session_epoch) {
-                                    c.state.navigation.personal_chats.retain(|x| {
-                                        x.chat_id != provisional_chat_id
-                                            && x.chat_id != real_chat_id
+                        match build_create_chat_request(&origin, csrf.as_deref(), &create_req) {
+                            Err(err) => {
+                                settle_chat_message_idempotency_definitive(
+                                    with_ctrl,
+                                    &logical_op_id,
+                                    err.to_string(),
+                                );
+                            }
+                            Ok(req) => match execute_api_json::<PersonalChatEnvelope>(&req).await {
+                                Ok((status, Some(env))) if (200..300).contains(&status) => {
+                                    let real_chat_id = env.chat.id.clone();
+                                    let ch_id = env
+                                        .chat
+                                        .default_channel_id
+                                        .clone()
+                                        .unwrap_or_else(|| format!("ch-{real_chat_id}"));
+                                    with_ctrl(&mut |c| {
+                                        if c.state
+                                            .session
+                                            .scope
+                                            .matches_session_epoch(session_epoch)
+                                        {
+                                            c.state.navigation.personal_chats.retain(|x| {
+                                                x.chat_id != provisional_chat_id
+                                                    && x.chat_id != real_chat_id
+                                            });
+                                            c.state.navigation.personal_chats.insert(
+                                                0,
+                                                PersonalChatSummary {
+                                                    chat_id: real_chat_id.clone(),
+                                                    channel_id: ch_id.clone(),
+                                                    title: env.chat.title.clone(),
+                                                    pinned: env.chat.pinned,
+                                                    archived: env.chat.archived,
+                                                    updated_at: env
+                                                        .chat
+                                                        .updated_at
+                                                        .clone()
+                                                        .unwrap_or_default(),
+                                                },
+                                            );
+                                            c.state.navigation.section =
+                                                PrimarySection::PersonalChat {
+                                                    chat_id: real_chat_id.clone(),
+                                                    channel_id: ch_id.clone(),
+                                                };
+                                            c.state.chat.channel_id = Some(ch_id.clone());
+                                        }
                                     });
-                                    c.state.navigation.personal_chats.insert(
-                                        0,
-                                        PersonalChatSummary {
-                                            chat_id: real_chat_id.clone(),
-                                            channel_id: ch_id.clone(),
-                                            title: env.chat.title.clone(),
-                                            pinned: env.chat.pinned,
-                                            archived: env.chat.archived,
-                                            updated_at: env
-                                                .chat
-                                                .updated_at
-                                                .clone()
-                                                .unwrap_or_default(),
-                                        },
-                                    );
-                                    c.state.navigation.section = PrimarySection::PersonalChat {
-                                        chat_id: real_chat_id.clone(),
-                                        channel_id: ch_id.clone(),
-                                    };
-                                    c.state.chat.channel_id = Some(ch_id.clone());
-                                }
-                            });
-                            if let Some(win) = web_sys::window() {
-                                set_programmatic_hash(&win, &format!("#/chat/{real_chat_id}"));
-                            }
-                            let send_req = SendMessageRequest {
-                                content,
-                                model,
-                                artifact_ids,
-                                idempotency_key: Some(idempotency_key.clone()),
-                                dispatch_task: Some(true),
-                                reply_to_message_id: None,
-                            };
-                            if let Ok(msg_req) = build_post_message_request(
-                                &origin,
-                                csrf.as_deref(),
-                                &ch_id,
-                                &idempotency_key,
-                                &send_req,
-                            ) && let Ok((mstatus, Some(resp))) =
-                                execute_api_json::<SendMessageResponse>(&msg_req).await
-                                && (200..300).contains(&mstatus)
-                            {
-                                with_ctrl(&mut |c| {
-                                    if c.state.session.scope.matches_session_epoch(session_epoch) {
-                                        c.state.chat.remove_message_by_id(&logical_op_id);
-                                        c.state
-                                            .chat
-                                            .upsert_message(dto_to_chat_message(&resp.message));
+                                    if let Some(win) = web_sys::window() {
+                                        set_programmatic_hash(
+                                            &win,
+                                            &format!("#/chat/{real_chat_id}"),
+                                        );
                                     }
-                                });
-                            }
-                            patch_ui();
-                            spawn_sse_stream(
-                                origin.clone(),
-                                session_epoch,
-                                ch_id,
-                                with_ctrl,
-                                patch_ui,
-                            );
+                                    let send_req = SendMessageRequest {
+                                        content,
+                                        model,
+                                        artifact_ids,
+                                        idempotency_key: Some(idempotency_key.clone()),
+                                        dispatch_task: Some(true),
+                                        reply_to_message_id: None,
+                                    };
+                                    match build_post_message_request(
+                                        &origin,
+                                        csrf.as_deref(),
+                                        &ch_id,
+                                        &idempotency_key,
+                                        &send_req,
+                                    ) {
+                                        Err(err) => {
+                                            settle_chat_message_idempotency_definitive(
+                                                with_ctrl,
+                                                &logical_op_id,
+                                                err.to_string(),
+                                            );
+                                        }
+                                        Ok(msg_req) => {
+                                            match execute_api_json::<SendMessageResponse>(&msg_req)
+                                                .await
+                                            {
+                                                Ok((mstatus, Some(resp)))
+                                                    if (200..300).contains(&mstatus) =>
+                                                {
+                                                    settle_chat_message_idempotency_succeeded(
+                                                        with_ctrl,
+                                                        &logical_op_id,
+                                                    );
+                                                    with_ctrl(&mut |c| {
+                                                        if c.state
+                                                            .session
+                                                            .scope
+                                                            .matches_session_epoch(session_epoch)
+                                                        {
+                                                            c.state
+                                                                .chat
+                                                                .remove_message_by_id(
+                                                                    &logical_op_id,
+                                                                );
+                                                            c.state.chat.upsert_message(
+                                                                dto_to_chat_message(&resp.message),
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                                Ok((mstatus, None))
+                                                    if (200..300).contains(&mstatus) =>
+                                                {
+                                                    settle_chat_message_idempotency_unknown(
+                                                        with_ctrl,
+                                                        &logical_op_id,
+                                                        format!(
+                                                            "HTTP {mstatus} missing message payload"
+                                                        ),
+                                                    );
+                                                }
+                                                Ok((mstatus, _)) => {
+                                                    settle_chat_message_idempotency_http_error(
+                                                        with_ctrl,
+                                                        &logical_op_id,
+                                                        mstatus,
+                                                        "post message rejected",
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    settle_chat_message_idempotency_unknown(
+                                                        with_ctrl,
+                                                        &logical_op_id,
+                                                        err,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    patch_ui();
+                                    spawn_sse_stream(
+                                        origin.clone(),
+                                        session_epoch,
+                                        ch_id,
+                                        with_ctrl,
+                                        patch_ui,
+                                    );
+                                }
+                                Ok((status, None)) if (200..300).contains(&status) => {
+                                    settle_chat_message_idempotency_unknown(
+                                        with_ctrl,
+                                        &logical_op_id,
+                                        format!("HTTP {status} missing chat payload"),
+                                    );
+                                }
+                                Ok((status, _)) => {
+                                    settle_chat_message_idempotency_http_error(
+                                        with_ctrl,
+                                        &logical_op_id,
+                                        status,
+                                        "create personal chat rejected",
+                                    );
+                                }
+                                Err(err) => {
+                                    settle_chat_message_idempotency_unknown(
+                                        with_ctrl,
+                                        &logical_op_id,
+                                        err,
+                                    );
+                                }
+                            },
                         }
                     }
                     Effect::PostMessage {
@@ -3307,6 +3495,17 @@ pub mod wasm_net {
                         with_ctrl(&mut |c| {
                             csrf = c.csrf_token_str().map(str::to_owned);
                         });
+                        // Persist Pending message lock before network dispatch so reload/multi-tab
+                        // sees the unresolved idempotency entry immediately; fail-closed if storage fails.
+                        if let Err(reason) =
+                            persist_unresolved_idempotency_to_storage(with_ctrl, None)
+                        {
+                            with_ctrl(&mut |c| {
+                                c.last_notice = Some(reason.clone());
+                            });
+                            patch_ui();
+                            continue;
+                        }
                         let send_req = SendMessageRequest {
                             content,
                             model,
@@ -3340,27 +3539,64 @@ pub mod wasm_net {
                                 &send_req,
                             ),
                         };
-                        if let Ok(req) = req_res
-                            && let Ok((status, Some(resp))) =
-                                execute_api_json::<SendMessageResponse>(&req).await
-                            && (200..300).contains(&status)
-                        {
-                            with_ctrl(&mut |c| {
-                                if c.state.session.scope.matches_session_epoch(session_epoch) {
-                                    c.state.chat.remove_message_by_id(&logical_op_id);
-                                    c.state
-                                        .chat
-                                        .upsert_message(dto_to_chat_message(&resp.message));
+                        match req_res {
+                            Err(err) => {
+                                settle_chat_message_idempotency_definitive(
+                                    with_ctrl,
+                                    &logical_op_id,
+                                    err.to_string(),
+                                );
+                            }
+                            Ok(req) => match execute_api_json::<SendMessageResponse>(&req).await {
+                                Ok((status, Some(resp))) if (200..300).contains(&status) => {
+                                    settle_chat_message_idempotency_succeeded(
+                                        with_ctrl,
+                                        &logical_op_id,
+                                    );
+                                    with_ctrl(&mut |c| {
+                                        if c.state
+                                            .session
+                                            .scope
+                                            .matches_session_epoch(session_epoch)
+                                        {
+                                            c.state.chat.remove_message_by_id(&logical_op_id);
+                                            c.state
+                                                .chat
+                                                .upsert_message(dto_to_chat_message(&resp.message));
+                                        }
+                                    });
+                                    patch_ui();
+                                    spawn_sse_stream(
+                                        origin.clone(),
+                                        session_epoch,
+                                        channel_id,
+                                        with_ctrl,
+                                        patch_ui,
+                                    );
                                 }
-                            });
-                            patch_ui();
-                            spawn_sse_stream(
-                                origin.clone(),
-                                session_epoch,
-                                channel_id,
-                                with_ctrl,
-                                patch_ui,
-                            );
+                                Ok((status, None)) if (200..300).contains(&status) => {
+                                    settle_chat_message_idempotency_unknown(
+                                        with_ctrl,
+                                        &logical_op_id,
+                                        format!("HTTP {status} missing message payload"),
+                                    );
+                                }
+                                Ok((status, _)) => {
+                                    settle_chat_message_idempotency_http_error(
+                                        with_ctrl,
+                                        &logical_op_id,
+                                        status,
+                                        "post message rejected",
+                                    );
+                                }
+                                Err(err) => {
+                                    settle_chat_message_idempotency_unknown(
+                                        with_ctrl,
+                                        &logical_op_id,
+                                        err,
+                                    );
+                                }
+                            },
                         }
                     }
                     Effect::ConnectSseStream {
@@ -3401,8 +3637,16 @@ pub mod wasm_net {
                             .map(|p| p.now() as u64)
                             .unwrap_or(0);
                         // Persist Pending approval lock before network dispatch so in-flight
-                        // reload or multi-tab sees the unresolved lock immediately.
-                        persist_unresolved_idempotency_to_storage(with_ctrl, None);
+                        // reload or multi-tab sees the unresolved lock immediately; fail-closed if storage fails.
+                        if let Err(reason) =
+                            persist_unresolved_idempotency_to_storage(with_ctrl, None)
+                        {
+                            with_ctrl(&mut |c| {
+                                c.last_notice = Some(reason.clone());
+                            });
+                            patch_ui();
+                            continue;
+                        }
                         match build_backend_approval_decision_request(
                             &origin,
                             csrf.as_deref(),
@@ -3482,7 +3726,7 @@ pub mod wasm_net {
                                 });
                             }
                         }
-                        persist_unresolved_idempotency_to_storage(with_ctrl, None);
+                        let _ = persist_unresolved_idempotency_to_storage(with_ctrl, None);
                         patch_ui();
                     }
                     Effect::RollbackStudioToLkg {
@@ -4346,27 +4590,84 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let payload_sha = sha256_hex(name.as_bytes());
+            let logical_id = format!("ws:space_create:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::Custom("space_create".to_owned()),
+                name.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        c.last_notice = Some(reason.clone());
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
             let req_body = CreateSpaceRequest {
                 name,
                 ..CreateSpaceRequest::default()
             };
-            if let Ok(req) = build_create_space_request(&origin, csrf.as_deref(), &req_body)
-                && let Ok((status, Some(resp))) =
-                    execute_api_json::<CreateSpaceResponse>(&req).await
-                && (200..300).contains(&status)
-            {
-                let created_space_id = resp.space.id.clone();
-                fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
-                let mut eff = Vec::new();
-                with_ctrl(&mut |c| {
-                    if c.state.session.scope.matches_session_epoch(epoch) {
-                        eff = c.dispatch(Action::SelectSpace {
-                            space_id: created_space_id.clone(),
-                        });
+            match build_create_space_request(&origin, csrf.as_deref(), &req_body) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<CreateSpaceResponse>(&req).await {
+                        Ok((status, Some(resp))) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            let created_space_id = resp.space.id.clone();
+                            fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
+                            let mut eff = Vec::new();
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(epoch) {
+                                    eff = c.dispatch(Action::SelectSpace {
+                                        space_id: created_space_id.clone(),
+                                    });
+                                }
+                            });
+                            patch_ui();
+                            spawn_execute_effects(eff, with_ctrl, patch_ui);
+                        }
+                        Ok((status, None)) if (200..300).contains(&status) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown {
+                                    reason: format!("HTTP {status} missing space payload"),
+                                },
+                            );
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "create space rejected",
+                            );
+                        }
+                        Err(err) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: err },
+                            );
+                        }
                     }
-                });
-                patch_ui();
-                spawn_execute_effects(eff, with_ctrl, patch_ui);
+                }
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -4388,22 +4689,74 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let payload_src = format!("{space_id}:{name}");
+            let payload_sha = sha256_hex(payload_src.as_bytes());
+            let logical_id = format!("ws:channel_create:{space_id}:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::Custom("channel_create".to_owned()),
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        c.last_notice = Some(reason.clone());
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
             let req_body = CreateChannelRequest {
                 name,
                 ..CreateChannelRequest::default()
             };
-            if let Ok(req) =
-                build_create_channel_request(&origin, csrf.as_deref(), &space_id, &req_body)
-                && let Ok(resp) = execute_fetch_raw(&req.plan, req.body_json.as_deref(), None).await
-                && (200..300).contains(&resp.status())
-                && let Ok(list_req) = build_list_channels_request(&origin, &space_id)
-                && let Ok((200, Some(env))) =
-                    execute_api_json::<ItemsEnvelope<ChannelDto>>(&list_req).await
-            {
-                with_ctrl(&mut |c| {
-                    let _ = apply_channels_response(c, epoch, &space_id, &env.items);
-                });
-                patch_ui();
+            match build_create_channel_request(&origin, csrf.as_deref(), &space_id, &req_body) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_fetch_raw(&req.plan, req.body_json.as_deref(), None).await {
+                        Ok(resp) if (200..300).contains(&resp.status()) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            if let Ok(list_req) = build_list_channels_request(&origin, &space_id)
+                                && let Ok((200, Some(env))) =
+                                    execute_api_json::<ItemsEnvelope<ChannelDto>>(&list_req).await
+                            {
+                                with_ctrl(&mut |c| {
+                                    let _ =
+                                        apply_channels_response(c, epoch, &space_id, &env.items);
+                                });
+                                patch_ui();
+                            }
+                        }
+                        Ok(resp) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                resp.status(),
+                                "create channel rejected",
+                            );
+                        }
+                        Err(err) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: err },
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -4425,33 +4778,93 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let payload_src = format!("{package_kind}:{prompt}");
+            let payload_sha = sha256_hex(payload_src.as_bytes());
+            let logical_id = format!("ws:studio_generate:{package_kind}:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::StudioLifecycle,
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        c.last_notice = Some(reason.clone());
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
             let req_body = StudioGenerateRequest {
                 package_kind,
                 prompt,
                 generation_mode: Some("auto".to_owned()),
                 ..StudioGenerateRequest::default()
             };
-            if let Ok(req) = build_studio_generate_request(&origin, csrf.as_deref(), &req_body)
-                && let Ok((status, Some(_))) =
-                    execute_api_json::<StudioGenerateResponse>(&req).await
-                && (200..300).contains(&status)
-            {
-                if let Ok(st_req) = build_studio_state_request(&origin)
-                    && let Ok((200, Some(st))) = execute_api_json::<StudioStateDto>(&st_req).await
-                {
-                    with_ctrl(&mut |c| {
-                        let _ = apply_studio_state_response(c, epoch, &st);
-                    });
+            match build_studio_generate_request(&origin, csrf.as_deref(), &req_body) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<StudioGenerateResponse>(&req).await {
+                        Ok((status, Some(_))) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            if let Ok(st_req) = build_studio_state_request(&origin)
+                                && let Ok((200, Some(st))) =
+                                    execute_api_json::<StudioStateDto>(&st_req).await
+                            {
+                                with_ctrl(&mut |c| {
+                                    let _ = apply_studio_state_response(c, epoch, &st);
+                                });
+                            }
+                            if let Ok(rel_req) = build_studio_list_releases_request(&origin)
+                                && let Ok((200, Some(rel_dto))) =
+                                    execute_api_json::<StudioReleasesListDto>(&rel_req).await
+                            {
+                                with_ctrl(&mut |c| {
+                                    let _ =
+                                        apply_studio_releases_response(c, epoch, &rel_dto.items);
+                                });
+                            }
+                            patch_ui();
+                        }
+                        Ok((status, None)) if (200..300).contains(&status) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown {
+                                    reason: format!("HTTP {status} missing studio generate payload"),
+                                },
+                            );
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "studio generate rejected",
+                            );
+                        }
+                        Err(err) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: err },
+                            );
+                        }
+                    }
                 }
-                if let Ok(rel_req) = build_studio_list_releases_request(&origin)
-                    && let Ok((200, Some(rel_dto))) =
-                        execute_api_json::<StudioReleasesListDto>(&rel_req).await
-                {
-                    with_ctrl(&mut |c| {
-                        let _ = apply_studio_releases_response(c, epoch, &rel_dto.items);
-                    });
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
                 }
-                patch_ui();
             }
         });
     }
@@ -4474,35 +4887,90 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let payload_src = format!(
+                "{release_id}:{action}:{}",
+                expected_artifact_sha256.as_deref().unwrap_or("")
+            );
+            let payload_sha = sha256_hex(payload_src.as_bytes());
+            let logical_id = format!("ws:studio_release:{release_id}:{action}:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::StudioLifecycle,
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        c.last_notice = Some(reason.clone());
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
             let req_body = StudioLifecycleRequest {
                 expected_artifact_sha256,
             };
-            if let Ok(req) = build_studio_release_action_request(
+            match build_studio_release_action_request(
                 &origin,
                 csrf.as_deref(),
                 &release_id,
                 &action,
                 &req_body,
-            ) && let Ok((status, _)) =
-                execute_api_json::<StudioReleaseActionResponse>(&req).await
-                && (200..300).contains(&status)
-            {
-                if let Ok(st_req) = build_studio_state_request(&origin)
-                    && let Ok((200, Some(st))) = execute_api_json::<StudioStateDto>(&st_req).await
-                {
-                    with_ctrl(&mut |c| {
-                        let _ = apply_studio_state_response(c, epoch, &st);
-                    });
+            ) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<StudioReleaseActionResponse>(&req).await {
+                        Ok((status, _)) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            if let Ok(st_req) = build_studio_state_request(&origin)
+                                && let Ok((200, Some(st))) =
+                                    execute_api_json::<StudioStateDto>(&st_req).await
+                            {
+                                with_ctrl(&mut |c| {
+                                    let _ = apply_studio_state_response(c, epoch, &st);
+                                });
+                            }
+                            if let Ok(rel_req) = build_studio_list_releases_request(&origin)
+                                && let Ok((200, Some(rel_dto))) =
+                                    execute_api_json::<StudioReleasesListDto>(&rel_req).await
+                            {
+                                with_ctrl(&mut |c| {
+                                    let _ =
+                                        apply_studio_releases_response(c, epoch, &rel_dto.items);
+                                });
+                            }
+                            patch_ui();
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "studio release action rejected",
+                            );
+                        }
+                        Err(err) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: err },
+                            );
+                        }
+                    }
                 }
-                if let Ok(rel_req) = build_studio_list_releases_request(&origin)
-                    && let Ok((200, Some(rel_dto))) =
-                        execute_api_json::<StudioReleasesListDto>(&rel_req).await
-                {
-                    with_ctrl(&mut |c| {
-                        let _ = apply_studio_releases_response(c, epoch, &rel_dto.items);
-                    });
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
                 }
-                patch_ui();
             }
         });
     }
@@ -4523,21 +4991,80 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
-            if let Ok(req) = build_studio_space_proposal_request(&origin, csrf.as_deref(), &prompt)
-                && let Ok((status, Some(dto))) =
-                    execute_api_json::<StudioSpaceProposalResponseDto>(&req).await
-                && (200..300).contains(&status)
-            {
-                let summary = dto
-                    .summary
-                    .or(dto.title)
-                    .unwrap_or_else(|| "Space proposal ready".to_owned());
-                with_ctrl(&mut |c| {
-                    if c.state.session.scope.matches_session_epoch(epoch) {
-                        c.studio_last_proposal = Some(summary.clone());
+            let payload_sha = sha256_hex(prompt.as_bytes());
+            let logical_id = format!("ws:studio_space_proposal:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::StudioLifecycle,
+                prompt.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        c.last_notice = Some(reason.clone());
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
+            match build_studio_space_proposal_request(&origin, csrf.as_deref(), &prompt) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<StudioSpaceProposalResponseDto>(&req).await {
+                        Ok((status, Some(dto))) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            let summary = dto
+                                .summary
+                                .or(dto.title)
+                                .unwrap_or_else(|| "Space proposal ready".to_owned());
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(epoch) {
+                                    c.studio_last_proposal = Some(summary.clone());
+                                }
+                            });
+                            patch_ui();
+                        }
+                        Ok((status, None)) if (200..300).contains(&status) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown {
+                                    reason: format!(
+                                        "HTTP {status} missing studio space proposal payload"
+                                    ),
+                                },
+                            );
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "studio space proposal rejected",
+                            );
+                        }
+                        Err(err) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: err },
+                            );
+                        }
                     }
-                });
-                patch_ui();
+                }
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -4612,41 +5139,102 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let payload_src = format!(
+                "{channel_id}:{title}:{}",
+                root_message_id.as_deref().unwrap_or("")
+            );
+            let payload_sha = sha256_hex(payload_src.as_bytes());
+            let logical_id = format!("ws:thread_create:{channel_id}:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::Custom("thread_create".to_owned()),
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.matches_session_epoch(epoch) {
+                            c.thread_error = Some(reason.clone());
+                        }
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
             let payload = CreateThreadRequest {
                 title,
                 root_message_id,
             };
-            if let Ok(req) =
-                build_create_thread_request(&origin, csrf.as_deref(), &channel_id, &payload)
-            {
-                match execute_api_json::<client_transport::ThreadEnvelope>(&req).await {
-                    Ok((status, Some(env))) if (200..300).contains(&status) => {
-                        let new_tid = env.thread.id.clone();
-                        with_ctrl(&mut |c| {
-                            let _ =
-                                apply_thread_created_response(c, epoch, &channel_id, &env.thread);
-                        });
-                        patch_ui();
-                        spawn_list_thread_messages(new_tid, with_ctrl, patch_ui);
-                        return;
+            match build_create_thread_request(&origin, csrf.as_deref(), &channel_id, &payload) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<client_transport::ThreadEnvelope>(&req).await {
+                        Ok((status, Some(env))) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            let new_tid = env.thread.id.clone();
+                            with_ctrl(&mut |c| {
+                                let _ = apply_thread_created_response(
+                                    c,
+                                    epoch,
+                                    &channel_id,
+                                    &env.thread,
+                                );
+                            });
+                            patch_ui();
+                            spawn_list_thread_messages(new_tid, with_ctrl, patch_ui);
+                            return;
+                        }
+                        Ok((status, None)) if (200..300).contains(&status) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown {
+                                    reason: format!("HTTP {status} missing thread payload"),
+                                },
+                            );
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "create thread failed",
+                            );
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(epoch) {
+                                    c.thread_error =
+                                        Some(format!("Failed to create thread (HTTP {status})"));
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: e.clone() },
+                            );
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(epoch) {
+                                    c.thread_error = Some(e.clone());
+                                }
+                            });
+                        }
                     }
-                    Ok((status, _)) => {
-                        with_ctrl(&mut |c| {
-                            if c.state.session.scope.matches_session_epoch(epoch) {
-                                c.thread_error =
-                                    Some(format!("Failed to create thread (HTTP {status})"));
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        with_ctrl(&mut |c| {
-                            if c.state.session.scope.matches_session_epoch(epoch) {
-                                c.thread_error = Some(e.clone());
-                            }
-                        });
-                    }
+                    patch_ui();
                 }
-                patch_ui();
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -4875,31 +5463,86 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let payload_src = format!("{scope_kind}:{scope_id}:{title}:{body}");
+            let payload_sha = sha256_hex(payload_src.as_bytes());
+            let logical_id = format!("ws:note_create:{scope_kind}:{scope_id}:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::Custom("note_create".to_owned()),
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_note_http_error(c, epoch, 0, &reason);
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
             let payload = CreateNoteRequest {
                 scope_kind,
                 scope_id,
                 title,
                 body,
             };
-            if let Ok(req) = build_create_note_request(&origin, csrf.as_deref(), &payload) {
-                match execute_api_json::<client_transport::NoteEnvelope>(&req).await {
-                    Ok((status, Some(env))) if (200..300).contains(&status) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_upserted_response(c, epoch, &env.note);
-                        });
+            match build_create_note_request(&origin, csrf.as_deref(), &payload) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<client_transport::NoteEnvelope>(&req).await {
+                        Ok((status, Some(env))) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            with_ctrl(&mut |c| {
+                                let _ = apply_note_upserted_response(c, epoch, &env.note);
+                            });
+                        }
+                        Ok((status, None)) if (200..300).contains(&status) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown {
+                                    reason: format!("HTTP {status} missing note payload"),
+                                },
+                            );
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "create note failed",
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ =
+                                    apply_note_http_error(c, epoch, status, "create note failed");
+                            });
+                        }
+                        Err(e) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: e.clone() },
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ = apply_note_http_error(c, epoch, 0, &e);
+                            });
+                        }
                     }
-                    Ok((status, _)) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_http_error(c, epoch, status, "create note failed");
-                        });
-                    }
-                    Err(e) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_http_error(c, epoch, 0, &e);
-                        });
-                    }
+                    patch_ui();
                 }
-                patch_ui();
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -4922,31 +5565,89 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let payload_src = format!(
+                "{note_id}:{}:{}:{expected_revision:?}",
+                title.as_deref().unwrap_or(""),
+                body.as_deref().unwrap_or("")
+            );
+            let payload_sha = sha256_hex(payload_src.as_bytes());
+            let logical_id = format!("ws:note_update:{note_id}:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::Custom("note_update".to_owned()),
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_note_http_error(c, epoch, 0, &reason);
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
             let payload = UpdateNoteRequest {
                 title,
                 body,
                 expected_revision,
             };
-            if let Ok(req) = build_update_note_request(&origin, csrf.as_deref(), &note_id, &payload)
-            {
-                match execute_api_json::<client_transport::NoteEnvelope>(&req).await {
-                    Ok((status, Some(env))) if (200..300).contains(&status) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_upserted_response(c, epoch, &env.note);
-                        });
+            match build_update_note_request(&origin, csrf.as_deref(), &note_id, &payload) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<client_transport::NoteEnvelope>(&req).await {
+                        Ok((status, Some(env))) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            with_ctrl(&mut |c| {
+                                let _ = apply_note_upserted_response(c, epoch, &env.note);
+                            });
+                        }
+                        Ok((status, None)) if (200..300).contains(&status) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown {
+                                    reason: format!("HTTP {status} missing note payload"),
+                                },
+                            );
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "update note failed",
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ =
+                                    apply_note_http_error(c, epoch, status, "update note failed");
+                            });
+                        }
+                        Err(e) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: e.clone() },
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ = apply_note_http_error(c, epoch, 0, &e);
+                            });
+                        }
                     }
-                    Ok((status, _)) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_http_error(c, epoch, status, "update note failed");
-                        });
-                    }
-                    Err(e) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_http_error(c, epoch, 0, &e);
-                        });
-                    }
+                    patch_ui();
                 }
-                patch_ui();
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -4962,25 +5663,70 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
-            if let Ok(req) = build_delete_note_request(&origin, csrf.as_deref(), &note_id) {
-                match execute_api_json::<serde_json::Value>(&req).await {
-                    Ok((status, _)) if (200..300).contains(&status) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_deleted_response(c, epoch, &note_id);
-                        });
-                    }
-                    Ok((status, _)) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_http_error(c, epoch, status, "delete note failed");
-                        });
-                    }
-                    Err(e) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_note_http_error(c, epoch, 0, &e);
-                        });
-                    }
+            let payload_src = format!("delete_note:{note_id}");
+            let logical_id = format!("ws:note_delete:{note_id}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::Custom("note_delete".to_owned()),
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_note_http_error(c, epoch, 0, &reason);
+                    });
+                    patch_ui();
+                    return;
                 }
-                patch_ui();
+            };
+            match build_delete_note_request(&origin, csrf.as_deref(), &note_id) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<serde_json::Value>(&req).await {
+                        Ok((status, _)) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            with_ctrl(&mut |c| {
+                                let _ = apply_note_deleted_response(c, epoch, &note_id);
+                            });
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "delete note failed",
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ =
+                                    apply_note_http_error(c, epoch, status, "delete note failed");
+                            });
+                        }
+                        Err(e) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: e.clone() },
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ = apply_note_http_error(c, epoch, 0, &e);
+                            });
+                        }
+                    }
+                    patch_ui();
+                }
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -5037,31 +5783,84 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let payload_src = format!(
+                "{title}:{prompt}:{interval_seconds:?}:{}",
+                channel_id.as_deref().unwrap_or("")
+            );
+            let payload_sha = sha256_hex(payload_src.as_bytes());
+            let logical_id = format!("ws:watch_create:{payload_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::EventControl,
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_watch_http_error(c, epoch, 0, &reason);
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
             let payload = CreateWatchRequest {
                 title,
                 prompt,
                 interval_seconds,
                 channel_id,
             };
-            if let Ok(req) = build_create_watch_request(&origin, csrf.as_deref(), &payload) {
-                match execute_api_json::<serde_json::Value>(&req).await {
-                    Ok((status, _)) if (200..300).contains(&status) => {
-                        spawn_list_watches(with_ctrl, patch_ui);
-                        spawn_refresh_activity(with_ctrl, patch_ui);
-                        return;
+            match build_create_watch_request(&origin, csrf.as_deref(), &payload) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<serde_json::Value>(&req).await {
+                        Ok((status, _)) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            spawn_list_watches(with_ctrl, patch_ui);
+                            spawn_refresh_activity(with_ctrl, patch_ui);
+                            return;
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "create watch failed",
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ = apply_watch_http_error(
+                                    c,
+                                    epoch,
+                                    status,
+                                    "create watch failed",
+                                );
+                            });
+                        }
+                        Err(e) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: e.clone() },
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ = apply_watch_http_error(c, epoch, 0, &e);
+                            });
+                        }
                     }
-                    Ok((status, _)) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_watch_http_error(c, epoch, status, "create watch failed");
-                        });
-                    }
-                    Err(e) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_watch_http_error(c, epoch, 0, &e);
-                        });
-                    }
+                    patch_ui();
                 }
-                patch_ui();
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -5173,28 +5972,79 @@ pub mod wasm_net {
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
+            });
+            let payload_src = format!("delete_watch:{watch_id}");
+            let logical_id = format!("ws:watch_delete:{watch_id}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::EventControl,
+                payload_src.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_watch_http_error(c, epoch, 0, &reason);
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
+            with_ctrl(&mut |c| {
                 c.watch_busy_ids.insert(watch_id.clone());
             });
             patch_ui();
-            if let Ok(req) = build_delete_watch_request(&origin, csrf.as_deref(), &watch_id) {
-                match execute_api_json::<serde_json::Value>(&req).await {
-                    Ok((status, _)) if (200..300).contains(&status) => {
-                        spawn_list_watches(with_ctrl, patch_ui);
-                        spawn_refresh_activity(with_ctrl, patch_ui);
-                        return;
+            match build_delete_watch_request(&origin, csrf.as_deref(), &watch_id) {
+                Ok(mut req) => {
+                    req.plan
+                        .headers
+                        .insert("Idempotency-Key".to_owned(), idem.key.clone());
+                    match execute_api_json::<serde_json::Value>(&req).await {
+                        Ok((status, _)) if (200..300).contains(&status) => {
+                            ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                            spawn_list_watches(with_ctrl, patch_ui);
+                            spawn_refresh_activity(with_ctrl, patch_ui);
+                            return;
+                        }
+                        Ok((status, _)) => {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                &idem,
+                                status,
+                                "delete watch failed",
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ = apply_watch_http_error(
+                                    c,
+                                    epoch,
+                                    status,
+                                    "delete watch failed",
+                                );
+                            });
+                        }
+                        Err(e) => {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::Unknown { reason: e.clone() },
+                            );
+                            with_ctrl(&mut |c| {
+                                let _ = apply_watch_http_error(c, epoch, 0, &e);
+                            });
+                        }
                     }
-                    Ok((status, _)) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_watch_http_error(c, epoch, status, "delete watch failed");
-                        });
-                    }
-                    Err(e) => {
-                        with_ctrl(&mut |c| {
-                            let _ = apply_watch_http_error(c, epoch, 0, &e);
-                        });
-                    }
+                    patch_ui();
                 }
-                patch_ui();
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.to_string(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -5796,64 +6646,98 @@ pub mod wasm_net {
         js_sys::Date::now() as u64
     }
 
-    fn browser_idempotency_storage() -> Option<web_sys::Storage> {
-        let win = web_sys::window()?;
+    fn browser_idempotency_storage() -> Result<web_sys::Storage, String> {
+        let win = web_sys::window().ok_or_else(|| "browser window unavailable".to_owned())?;
         if let Ok(Some(ls)) = win.local_storage() {
-            return Some(ls);
+            return Ok(ls);
         }
-        win.session_storage().ok().flatten()
+        win.session_storage()
+            .map_err(|_| "browser storage access denied".to_owned())?
+            .ok_or_else(|| "browser storage unavailable".to_owned())
     }
 
-    fn read_unresolved_storage_json() -> Option<String> {
+    fn read_unresolved_storage_json() -> Result<Option<String>, String> {
         let storage = browser_idempotency_storage()?;
-        storage.get_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY).ok().flatten()
+        storage
+            .get_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY)
+            .map_err(|_| "failed to read idempotency storage".to_owned())
     }
 
-    fn write_unresolved_storage_json(json: Option<&str>) {
-        let Some(storage) = browser_idempotency_storage() else {
-            return;
-        };
+    fn write_unresolved_storage_json(json: Option<&str>) -> Result<(), String> {
+        let storage = browser_idempotency_storage()?;
         match json {
-            Some(payload) if !payload.is_empty() => {
-                let _ = storage.set_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY, payload);
-            }
-            _ => {
-                let _ = storage.remove_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY);
-            }
+            Some(payload) if !payload.is_empty() => storage
+                .set_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY, payload)
+                .map_err(|_| "failed to write idempotency storage".to_owned()),
+            _ => storage
+                .remove_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY)
+                .map_err(|_| "failed to clear idempotency storage".to_owned()),
         }
     }
 
     fn clear_unresolved_storage() {
-        write_unresolved_storage_json(None);
+        let _ = write_unresolved_storage_json(None);
     }
 
-    /// Restores secret-free unresolved operation snapshots from browser storage into
-    /// `AppState::idempotency` on startup, reconnect, or cross-tab `storage` events,
-    /// and clears stale `UnknownNeedsReconciliation` locks no longer present in storage.
+    /// Restores secret-free unresolved operation snapshots and `completed_gen` counters from
+    /// browser storage into `AppState::idempotency` on startup, reconnect, or cross-tab
+    /// `storage` events. Never clears in-memory unresolved locks when storage entries are absent;
+    /// records fail-closed `storage_fault` on storage read errors or corrupt JSON.
     pub fn restore_unresolved_idempotency_from_storage(with_ctrl: ControllerAccessor) -> usize {
-        let raw = read_unresolved_storage_json();
         let now = ws_now_ms();
         let mut changed = 0usize;
-        with_ctrl(&mut |c| {
-            changed = sync_unresolved_snapshots_from_storage_json(c, raw.as_deref(), now);
-        });
+        match read_unresolved_storage_json() {
+            Ok(raw) => {
+                with_ctrl(&mut |c| {
+                    if let Ok(n) =
+                        sync_unresolved_snapshots_from_storage_json(c, raw.as_deref(), now)
+                    {
+                        changed = n;
+                    }
+                });
+            }
+            Err(reason) => {
+                with_ctrl(&mut |c| {
+                    c.state.idempotency.set_storage_fault(reason.clone());
+                });
+            }
+        }
         changed
     }
 
     fn persist_unresolved_idempotency_to_storage(
         with_ctrl: ControllerAccessor,
         settled_logical_op_id: Option<&str>,
-    ) {
-        let existing_raw = read_unresolved_storage_json();
-        let mut encoded: Option<String> = None;
+    ) -> Result<(), String> {
+        let existing_raw = match read_unresolved_storage_json() {
+            Ok(raw) => raw,
+            Err(reason) => {
+                with_ctrl(&mut |c| {
+                    c.state.idempotency.set_storage_fault(reason.clone());
+                });
+                return Err(reason);
+            }
+        };
+        let mut encoded_res: Result<Option<String>, String> =
+            Err("controller unavailable".to_owned());
         with_ctrl(&mut |c| {
-            encoded = merge_and_encode_unresolved_snapshots(
+            encoded_res = merge_and_encode_unresolved_snapshots(
                 existing_raw.as_deref(),
                 c,
                 settled_logical_op_id,
             );
+            if let Err(ref reason) = encoded_res {
+                c.state.idempotency.set_storage_fault(reason.clone());
+            }
         });
-        write_unresolved_storage_json(encoded.as_deref());
+        let encoded = encoded_res?;
+        if let Err(reason) = write_unresolved_storage_json(encoded.as_deref()) {
+            with_ctrl(&mut |c| {
+                c.state.idempotency.set_storage_fault(reason.clone());
+            });
+            return Err(reason);
+        }
+        Ok(())
     }
 
     fn fence_alive(with_ctrl: ControllerAccessor, epoch: u64, req_gen: u64) -> bool {
@@ -5876,29 +6760,51 @@ pub mod wasm_net {
         payload_bytes: &[u8],
     ) -> Result<WsIdemHandle, String> {
         let now = ws_now_ms();
-        // Sync any unresolved operations written by other tabs before attempting begin_scoped.
-        let existing_raw = read_unresolved_storage_json();
+        // Fail-closed: if reading shared storage fails, block mutation before any network dispatch.
+        let existing_raw = match read_unresolved_storage_json() {
+            Ok(raw) => raw,
+            Err(reason) => {
+                with_ctrl(&mut |c| {
+                    c.state.idempotency.set_storage_fault(reason.clone());
+                });
+                return Err(reason);
+            }
+        };
         let mut result: Result<WsIdemHandle, String> = Err("controller unavailable".to_owned());
         let mut updated_storage: Option<Option<String>> = None;
         with_ctrl(&mut |c| {
-            let _ = sync_unresolved_snapshots_from_storage_json(c, existing_raw.as_deref(), now);
+            if let Err(reason) =
+                sync_unresolved_snapshots_from_storage_json(c, existing_raw.as_deref(), now)
+            {
+                result = Err(reason);
+                return;
+            }
             match begin_workspace_idempotent_op(c, base_logical_id, kind.clone(), payload_bytes, now)
             {
                 Ok(handle) => {
-                    updated_storage = Some(merge_and_encode_unresolved_snapshots(
-                        existing_raw.as_deref(),
-                        c,
-                        None,
-                    ));
-                    result = Ok(handle);
+                    match merge_and_encode_unresolved_snapshots(existing_raw.as_deref(), c, None) {
+                        Ok(encoded) => {
+                            updated_storage = Some(encoded);
+                            result = Ok(handle);
+                        }
+                        Err(reason) => {
+                            c.state.idempotency.set_storage_fault(reason.clone());
+                            result = Err(reason);
+                        }
+                    }
                 }
                 Err(err) => {
                     result = Err(err.to_string());
                 }
             }
         });
-        if let Some(encoded) = updated_storage {
-            write_unresolved_storage_json(encoded.as_deref());
+        if let Some(encoded) = updated_storage
+            && let Err(reason) = write_unresolved_storage_json(encoded.as_deref())
+        {
+            with_ctrl(&mut |c| {
+                c.state.idempotency.set_storage_fault(reason.clone());
+            });
+            return Err(reason);
         }
         result
     }
@@ -5917,7 +6823,7 @@ pub mod wasm_net {
         with_ctrl(&mut |c| {
             settle_workspace_idempotent_op(c, handle, &settlement, now);
         });
-        persist_unresolved_idempotency_to_storage(with_ctrl, settled_id);
+        let _ = persist_unresolved_idempotency_to_storage(with_ctrl, settled_id);
     }
 
     fn ws_idem_settle_http_error(
@@ -5930,7 +6836,80 @@ pub mod wasm_net {
         with_ctrl(&mut |c| {
             settle_workspace_idempotent_http_error(c, handle, status, detail, now);
         });
-        persist_unresolved_idempotency_to_storage(with_ctrl, Some(handle.scoped_op.as_str()));
+        let _ = persist_unresolved_idempotency_to_storage(with_ctrl, Some(handle.scoped_op.as_str()));
+    }
+
+    fn settle_chat_message_idempotency_succeeded(
+        with_ctrl: ControllerAccessor,
+        logical_op_id: &str,
+    ) {
+        let now = ws_now_ms();
+        with_ctrl(&mut |c| {
+            let _ = c.state.idempotency.mark_succeeded(logical_op_id, now);
+        });
+        let _ = persist_unresolved_idempotency_to_storage(with_ctrl, Some(logical_op_id));
+    }
+
+    fn settle_chat_message_idempotency_http_error(
+        with_ctrl: ControllerAccessor,
+        logical_op_id: &str,
+        status: u16,
+        detail: &str,
+    ) {
+        let now = ws_now_ms();
+        with_ctrl(&mut |c| match status {
+            408 | 429 | 500..=599 => {
+                let _ = c.state.idempotency.mark_failed_retryable_with_status(
+                    logical_op_id,
+                    Some(status),
+                    detail.to_owned(),
+                    now,
+                );
+            }
+            _ => {
+                let _ = c.state.idempotency.mark_failed_definitive(
+                    logical_op_id,
+                    Some(status),
+                    None,
+                    detail.to_owned(),
+                    now,
+                );
+            }
+        });
+        let _ = persist_unresolved_idempotency_to_storage(with_ctrl, Some(logical_op_id));
+    }
+
+    fn settle_chat_message_idempotency_definitive(
+        with_ctrl: ControllerAccessor,
+        logical_op_id: &str,
+        reason: String,
+    ) {
+        let now = ws_now_ms();
+        with_ctrl(&mut |c| {
+            let _ = c.state.idempotency.mark_failed_definitive(
+                logical_op_id,
+                None,
+                None,
+                reason.clone(),
+                now,
+            );
+        });
+        let _ = persist_unresolved_idempotency_to_storage(with_ctrl, Some(logical_op_id));
+    }
+
+    fn settle_chat_message_idempotency_unknown(
+        with_ctrl: ControllerAccessor,
+        logical_op_id: &str,
+        reason: String,
+    ) {
+        let now = ws_now_ms();
+        with_ctrl(&mut |c| {
+            let _ = c
+                .state
+                .idempotency
+                .mark_unknown(logical_op_id, reason.clone(), now);
+        });
+        let _ = persist_unresolved_idempotency_to_storage(with_ctrl, None);
     }
 
     fn set_workspace_error(
@@ -9198,8 +10177,10 @@ pub mod wasm_net {
                 return;
             };
             let mut csrf = None;
+            let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
                 c.state.workspace.console_task_goal_draft = goal.clone();
                 c.state.workspace.console_task_profile_draft = profile.clone();
                 c.state.workspace.console_task_deadline_draft = deadline.clone();
@@ -9254,49 +10235,77 @@ pub mod wasm_net {
                 );
                 return;
             };
+            let mut same_epoch = false;
             match execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await {
                 Ok((status, text)) if (200..300).contains(&status) => {
                     let created_id = serde_json::from_str::<serde_json::Value>(&text)
                         .ok()
-                        .and_then(|v| v.get("taskId").or_else(|| v.get("id")).and_then(|s| s.as_str()).map(ToOwned::to_owned));
+                        .and_then(|v| {
+                            v.get("taskId")
+                                .or_else(|| v.get("id"))
+                                .and_then(|s| s.as_str())
+                                .map(ToOwned::to_owned)
+                        });
                     ws_idem_settle(with_ctrl, &idem_handle, WsIdemSettlement::Succeeded);
                     with_ctrl(&mut |c| {
-                        c.state.workspace.console_task_goal_draft.clear();
-                        c.state.workspace.console_task_profile_draft.clear();
-                        c.state.workspace.console_task_deadline_draft.clear();
-                        c.state.workspace.last_failed_task_idempotency_key = None;
-                        c.state.workspace.error_banner = None;
-                        c.state.workspace.feedback_banner = Some("タスクを投入しました。".to_owned());
-                        if let Some(ref tid) = created_id {
-                            c.state.workspace.selected_task_id = Some(tid.clone());
+                        if c.state.session.scope.matches_session_epoch(epoch) {
+                            same_epoch = true;
+                            c.state.workspace.console_task_goal_draft.clear();
+                            c.state.workspace.console_task_profile_draft.clear();
+                            c.state.workspace.console_task_deadline_draft.clear();
+                            c.state.workspace.last_failed_task_idempotency_key = None;
+                            c.state.workspace.error_banner = None;
+                            c.state.workspace.feedback_banner =
+                                Some("タスクを投入しました。".to_owned());
+                            if let Some(ref tid) = created_id {
+                                c.state.workspace.selected_task_id = Some(tid.clone());
+                            }
                         }
                     });
-                    if let Some(ref tid) = created_id {
-                        set_task_url_param(tid);
-                        // task_inspect spawns spawn_task_sse_stream on success; do not double-spawn here.
-                        spawn_workspace_action(
-                            "task_inspect".to_owned(),
-                            tid.clone(),
-                            None,
-                            None,
-                            with_ctrl,
-                            patch_ui,
-                        );
+                    if same_epoch {
+                        if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                            && let Some(el) = doc.get_element_by_id("v8-console-task-goal")
+                            && let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>()
+                        {
+                            if doc
+                                .active_element()
+                                .is_some_and(|ae| ae.id() == "v8-console-task-goal")
+                            {
+                                let _ = input.blur();
+                            }
+                            input.set_value("");
+                        }
+                        if let Some(ref tid) = created_id {
+                            set_task_url_param(tid);
+                            // task_inspect spawns spawn_task_sse_stream on success; do not double-spawn here.
+                            spawn_workspace_action(
+                                "task_inspect".to_owned(),
+                                tid.clone(),
+                                None,
+                                None,
+                                with_ctrl,
+                                patch_ui,
+                            );
+                        }
+                        spawn_refresh_console_subtab(with_ctrl, patch_ui);
                     }
-                    spawn_refresh_console_subtab(with_ctrl, patch_ui);
                 }
                 Ok((status, text)) => {
                     ws_idem_settle_http_error(with_ctrl, &idem_handle, status, &text);
                     with_ctrl(&mut |c| {
-                        c.state.workspace.feedback_banner = None;
-                        c.state.workspace.error_banner = Some(format!(
-                            "タスク送信エラー (HTTP {status}): {}",
-                            text.chars().take(180).collect::<String>()
-                        ));
-                        if status == 503 || status == 429 || status >= 500 {
-                            c.state.workspace.last_failed_task_idempotency_key = Some(idem_key.clone());
-                        } else {
-                            c.state.workspace.last_failed_task_idempotency_key = None;
+                        if c.state.session.scope.matches_session_epoch(epoch) {
+                            same_epoch = true;
+                            c.state.workspace.feedback_banner = None;
+                            c.state.workspace.error_banner = Some(format!(
+                                "タスク送信エラー (HTTP {status}): {}",
+                                text.chars().take(180).collect::<String>()
+                            ));
+                            if status == 503 || status == 429 || status >= 500 {
+                                c.state.workspace.last_failed_task_idempotency_key =
+                                    Some(idem_key.clone());
+                            } else {
+                                c.state.workspace.last_failed_task_idempotency_key = None;
+                            }
                         }
                     });
                 }
@@ -9309,15 +10318,20 @@ pub mod wasm_net {
                         },
                     );
                     with_ctrl(&mut |c| {
-                        c.state.workspace.feedback_banner = None;
-                        c.state.workspace.last_failed_task_idempotency_key = None;
-                        c.state.workspace.error_banner = Some(format!(
-                            "タスク送信結果不明 (再同期待ちロック中): {e}"
-                        ));
+                        if c.state.session.scope.matches_session_epoch(epoch) {
+                            same_epoch = true;
+                            c.state.workspace.feedback_banner = None;
+                            c.state.workspace.last_failed_task_idempotency_key = None;
+                            c.state.workspace.error_banner = Some(format!(
+                                "タスク送信結果不明 (再同期待ちロック中): {e}"
+                            ));
+                        }
                     });
                 }
             }
-            patch_ui();
+            if same_epoch {
+                patch_ui();
+            }
         });
     }
 
@@ -10971,6 +11985,7 @@ mod r11_remediation_tests {
         });
         assert_eq!(effects.len(), 1);
         let persisted = merge_and_encode_unresolved_snapshots(None, &ctrl1, None)
+            .expect("merge must succeed")
             .expect("Pending approval must be persisted");
 
         // Simulate reload in a new controller with a different session_epoch!
@@ -10984,7 +11999,8 @@ mod r11_remediation_tests {
             .insert(appr.approval_id.clone(), appr);
 
         let restored =
-            sync_unresolved_snapshots_from_storage_json(&mut ctrl2, Some(&persisted), 2000);
+            sync_unresolved_snapshots_from_storage_json(&mut ctrl2, Some(&persisted), 2000)
+                .expect("sync must succeed");
         assert_eq!(restored, 1);
 
         // Resubmitting the same approval after reload must be blocked by the restored lock!

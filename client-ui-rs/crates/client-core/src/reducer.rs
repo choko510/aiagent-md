@@ -692,7 +692,15 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 .filter_map(|a| a.artifact_id.clone())
                 .collect();
             let model = state.chat.selected_model.clone();
-            let epoch = state.session.scope.session_epoch;
+            let sc = &state.session.scope;
+            let epoch = sc.session_epoch;
+            let idem_scope = SessionScopeKey {
+                tenant_id: sc.tenant_id.clone().unwrap_or_default(),
+                account_id: sc.account_id.clone().unwrap_or_default(),
+                workspace_id: sc.workspace_id.clone().unwrap_or_default(),
+                session_epoch: 0,
+                revocation_epoch: sc.revocation_epoch,
+            };
 
             let payload = format!(
                 "{}|{}|{}",
@@ -700,11 +708,11 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 model.as_deref().unwrap_or(""),
                 artifact_ids.join(",")
             );
-            let idempotency_key = match state.idempotency.begin_or_reuse(
+            let idempotency_key = match state.idempotency.begin_scoped(
                 &logical_op_id,
                 OperationKind::SendMessage,
                 payload.as_bytes(),
-                epoch,
+                &idem_scope,
                 now_ms,
             ) {
                 Ok(key) => key,
@@ -847,6 +855,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
 
         Action::DrainSseQueue { max_items } => {
             let drained = state.sse.drain_ready(max_items);
+            let mut needs_authoritative_snapshot = false;
             for ev in drained {
                 match ev.kind {
                     SseEventKind::MessageDelta {
@@ -872,14 +881,47 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                         run_id,
                         task_id,
                         state: run_state,
+                        cursor,
                     } => {
-                        state.chat.apply_run_state(run_id, task_id, run_state);
+                        let outcome = state.chat.apply_run_state_with_cursor(
+                            run_id,
+                            task_id,
+                            run_state,
+                            cursor.or(ev.event_id),
+                        );
+                        if outcome == crate::chat::RunStateApplyOutcome::NeedsAuthoritativeSnapshot
+                        {
+                            needs_authoritative_snapshot = true;
+                        }
                     }
                     SseEventKind::MessageFinal { message } => {
                         state.chat.apply_message_final(*message);
                     }
                     SseEventKind::RevocationEpoch { .. } | SseEventKind::Heartbeat => {}
                 }
+            }
+            if needs_authoritative_snapshot && !state.chat.authoritative_resync_pending {
+                state.chat.authoritative_resync_pending = true;
+                let epoch = state.session.scope.session_epoch;
+                if let Some(channel_id) = state
+                    .chat
+                    .channel_id
+                    .clone()
+                    .or_else(|| state.navigation.active_channel_id().map(str::to_owned))
+                {
+                    return vec![Effect::FetchChannelMessages {
+                        session_epoch: epoch,
+                        channel_id,
+                        thread_id: state.chat.thread_id.clone(),
+                        before: None,
+                        after: None,
+                    }];
+                }
+                return vec![Effect::ReloadFullSnapshot {
+                    session_epoch: epoch,
+                    reason: "cursor-less run.state after Layer-2 eviction requires authoritative snapshot"
+                        .to_owned(),
+                }];
             }
             Vec::new()
         }

@@ -682,7 +682,29 @@ impl WebAppController {
         if draft_text.trim().is_empty() {
             return (false, Vec::new());
         }
-        let op_id = format!("web-msg-{now_ms}-{}", self.state.chat.messages.len());
+        let target = self
+            .state
+            .chat
+            .channel_id
+            .as_deref()
+            .or_else(|| self.state.navigation.active_channel_id())
+            .unwrap_or("home");
+        let thread_part = self.state.chat.thread_id.as_deref().unwrap_or("");
+        let model_part = self.state.chat.selected_model.as_deref().unwrap_or("");
+        let attachment_ids: Vec<&str> = self
+            .state
+            .chat
+            .attachments
+            .iter()
+            .filter_map(|a| a.artifact_id.as_deref())
+            .collect();
+        let fingerprint = format!(
+            "{target}|{thread_part}|{}|{model_part}|{}",
+            draft_text.trim(),
+            attachment_ids.join(",")
+        );
+        let content_sha = client_transport::sha256_hex(fingerprint.as_bytes());
+        let op_id = format!("web-msg-{target}-{content_sha}");
         let effects = self.dispatch(Action::SubmitDraft {
             logical_op_id: op_id,
             now_ms,

@@ -23,14 +23,15 @@ pub use browser_observe::{
 pub use chat::{
     ActiveRunSnapshot, AttachmentDraft, AttachmentUploadStatus, ChatManagementState, ChatMessage,
     ChatTimelineState, DEFAULT_IME_GRACE_MS, DeliveryStatus, ImeCompositionGuard,
-    KeysetCursorState, KeysetPageInfo, MAX_RECENT_FINALIZED_RUNS, MessageRole, ScrollAnchor,
-    StreamCursor, StreamDeltaInput, StreamingRunBuffer, VirtualWindow, VirtualizerState,
-    estimate_message_height,
+    KeysetCursorState, KeysetPageInfo, MAX_RECENT_FINALIZED_RUNS, MessageRole,
+    RunStateApplyOutcome, ScrollAnchor, StreamCursor, StreamDeltaInput, StreamingRunBuffer,
+    VirtualWindow, VirtualizerState, estimate_message_height,
 };
 pub use idempotency::{
     DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError, IdempotencyTracker, MAX_COMPLETED_GEN_ENTRIES,
-    MAX_SETTLED_ENTRIES, OperationKind, OperationOutcome, ReconciliationResult, SessionScopeKey,
-    TrackedOperation, UnknownRecoveryPolicy, UnresolvedOperationSnapshot,
+    MAX_SETTLED_ENTRIES, MAX_UNRESOLVED_OPERATIONS, OperationKind, OperationOutcome,
+    ReconciliationResult, SessionScopeKey, TrackedOperation, UnknownRecoveryPolicy,
+    UnresolvedOperationSnapshot,
 };
 pub use navigation::{
     ChannelSummary, ComposerPlacement, HISTORY_HOVER_DELAY_MS, HistoryOverlayState,

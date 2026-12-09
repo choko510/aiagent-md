@@ -363,8 +363,12 @@ def test_r11_idempotency_lock_real_browser_reload_nav_doubleclick_multitab(
                 UNRESOLVED_STORAGE_KEY,
             )
             assert isinstance(raw_storage, str) and raw_storage
-            parsed_entries = json.loads(raw_storage)
+            parsed_storage = json.loads(raw_storage)
+            assert isinstance(parsed_storage, dict)
+            assert parsed_storage.get("version") == 2
+            parsed_entries = parsed_storage.get("unresolved")
             assert isinstance(parsed_entries, list) and len(parsed_entries) >= 1
+            assert isinstance(parsed_storage.get("completedGen"), dict)
             lower_raw = raw_storage.lower()
             assert token not in raw_storage
             assert csrf not in raw_storage

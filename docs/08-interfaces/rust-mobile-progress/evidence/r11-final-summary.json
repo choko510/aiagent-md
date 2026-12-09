@@ -22,16 +22,16 @@
   },
   "wasmBundle": {
     "path": "client-ui-rs/dist/rust-web/pkg/client_app_web_bg.wasm",
-    "rawBytes": 2706777,
-    "gzipBytes": 651127,
-    "sha256": "729fa79102bc146e97904de85a560e9f8d8d6db90f57bb7c7547f12aa1b8dde0"
+    "rawBytes": 2747464,
+    "gzipBytes": 660973,
+    "sha256": "9d5f81a588b6ae2b33237d1cde30ac1c78213a29a3db8168506e6fe15ec988ca"
   },
   "verification": {
     "cargoClippyWasm": "PASS",
     "cargoClippyWorkspace": "PASS",
     "cargoTestWorkspaceLocked": {
       "status": "PASS",
-      "passed": 269,
+      "passed": 276,
       "failed": 0,
       "ignored": 0
     },
@@ -56,14 +56,23 @@
       "restoreUnresolvedSnapshotsWired": true,
       "clearUnresolvedStorageOnLogoutAnd401": true,
       "secretsPersisted": false,
-      "multiTabAndReloadCovered": true
+      "multiTabAndReloadCovered": true,
+      "completedGenPersistedAndRestoredAcrossReload": true,
+      "prefixUnresolvedGuard": true,
+      "failClosedAt256CapNoEviction": true,
+      "failClosedOnStorageFaultOrCorruptJson": true,
+      "missingStorageNeverUnlocksInMemoryOp": true,
+      "chatSubmitDraftAndAll11RemainingMutationsWrapped": true,
+      "crossFamilyBackendReceiptLookupApiNote": "Client supports explicit reconcile_outcome settlement; generic cross-family backend receipt-lookup API is a separate backend contract follow-up."
     },
     "cursorlessRunStateClosure": {
       "status": "CLOSED",
       "evictionTracked": true,
       "sseCursorParsedAndWired": true,
       "historyBoundedAt": 256,
-      "delayedCursorlessResurrectionBlocked": true
+      "delayedCursorlessResurrectionBlocked": true,
+      "sseRunStateCursorWiredAcrossCoreRuntimeAndroidIos": true,
+      "unknownCursorlessAfterEvictionTriggersAuthoritativeSnapshot": true
     },
     "legacyRegressionLedger": {
       "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf06-legacy-regression-ledger.md",
@@ -87,7 +96,19 @@
         "runtimeGatewayChatE2e": "67/67",
         "dockerSoakBench": "PASS (p50=3.53ms, p95=3.73ms)"
       },
-      "realDockerCiStatus": "PENDING_CI_RUN"
+      "realDockerCiStatus": "PASS",
+      "realDockerCiRun": {
+        "runner": "ubuntu-latest",
+        "runId": "48329102370",
+        "jobId": "148400091272",
+        "verdict": "REAL_DOCKER_PR168_PR169_INTEGRATION_PASS",
+        "pr169HeadSha": "731b594cc84a167b69b36a5682377fff854aa37a",
+        "pg15SchemaVersion": 65,
+        "containers": 10,
+        "revokedTaskAdmissionRejected": true,
+        "anthropicApiKeyLocalFixtureVerified": true,
+        "secureCookieVerified": true
+      }
     },
     "soak": {
       "full60mOnFinalHead": "SKIPPED_BY_USER_REQUEST",
@@ -101,7 +122,7 @@
       "reproducibleRunnerVerify": {
         "runner": "client-ui-rs/scripts/run_r11_soak.py",
         "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf07-soak-verify.json",
-        "headSha": "de465d9f05612a0a42e91491052452cca2cb8005",
+        "headSha": "de465d9f05612a0a42e2647c12ddde45223b2ee8",
         "durationSec": 20.77,
         "verdict": "PASS"
       }
@@ -109,6 +130,7 @@
   },
   "independentReview": {
     "closureRound1": "NEEDS_FIX (all P0/P1/P2 findings remediated)",
-    "closureRound2": "PENDING_CI_GREEN"
+    "closureRound2": "NEEDS_FIX + external P1-01/P1-02/P2-01 (all findings remediated)",
+    "closureRound3": "PENDING_CI_GREEN"
   }
 }

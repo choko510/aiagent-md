@@ -658,6 +658,7 @@ fn chat_streaming_delta_run_state_and_message_final_lifecycle() {
                     run_id: "run-1".into(),
                     task_id: Some("task-1".into()),
                     state: "completing".into(),
+                    cursor: None,
                 },
             },
         },
@@ -1831,4 +1832,164 @@ fn r10_0_04_incremental_search_matches_stay_exact() {
     // Delete m-2
     state.chat.delete_message("m-2");
     assert_eq!(state.chat.management.search_matches, vec!["m-0", "m-3"]);
+}
+
+
+#[test]
+fn p2_01_evicted_finished_run_cursorless_run_state_triggers_snapshot_and_never_resurrects() {
+    use client_core::{
+        Action, ActiveRunSnapshot, AppState, Effect, KeysetPageInfo, MAX_RECENT_FINALIZED_RUNS,
+        RunStateApplyOutcome, SseEventKind, SseIncomingEvent, reduce,
+    };
+
+    let mut state = AppState::default();
+    state.session.scope.session_epoch = 1;
+    let epoch = state.session.scope.session_epoch;
+    state.chat.channel_id = Some("ch-1".into());
+
+    // Finalize > MAX_RECENT_FINALIZED_RUNS (256) runs so run-0000 is evicted from Layer 2
+    for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 4) {
+        let outcome = state.chat.apply_run_state(
+            format!("run-{i:04}"),
+            None,
+            "SUCCEEDED".to_owned(),
+        );
+        assert_eq!(outcome, RunStateApplyOutcome::Applied);
+    }
+    assert!(state.chat.has_evicted_finalized_runs);
+    assert!(state.chat.active_streams.is_empty());
+
+    // Delayed cursor-less RUNNING event for evicted run-0000 arrives over SSE
+    let _ = reduce(
+        &mut state,
+        Action::SseEventReceived {
+            session_epoch: epoch,
+            event: SseIncomingEvent {
+                event_id: None,
+                received_at_ms: 100,
+                kind: SseEventKind::RunState {
+                    run_id: "run-0000".into(),
+                    task_id: None,
+                    state: "RUNNING".into(),
+                    cursor: None,
+                },
+            },
+        },
+    );
+    let effects = reduce(&mut state, Action::DrainSseQueue { max_items: 16 });
+    assert!(
+        !state.chat.active_streams.contains_key("run-0000"),
+        "evicted run must NOT be blindly inserted into active_streams"
+    );
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::FetchChannelMessages { channel_id, before: None, after: None, .. }
+                if channel_id == "ch-1"
+        )),
+        "expected authoritative FetchChannelMessages reload effect, got {effects:?}"
+    );
+
+    // Duplicate cursor-less event while snapshot is already pending must be deduplicated
+    let _ = reduce(
+        &mut state,
+        Action::SseEventReceived {
+            session_epoch: epoch,
+            event: SseIncomingEvent {
+                event_id: None,
+                received_at_ms: 101,
+                kind: SseEventKind::RunState {
+                    run_id: "run-0000".into(),
+                    task_id: None,
+                    state: "RUNNING".into(),
+                    cursor: None,
+                },
+            },
+        },
+    );
+    let dup_effects = reduce(&mut state, Action::DrainSseQueue { max_items: 16 });
+    assert!(dup_effects.is_empty(), "in-flight resync must be deduplicated");
+
+    // Authoritative snapshot arrives WITHOUT run-0000 -> remains absent
+    let _ = state.chat.hydrate_page(
+        Vec::new(),
+        Vec::<ActiveRunSnapshot>::new(),
+        KeysetPageInfo::default(),
+        false,
+    );
+    assert!(!state.chat.active_streams.contains_key("run-0000"));
+    assert!(!state.chat.authoritative_resync_pending);
+}
+
+#[test]
+fn p2_01_brand_new_running_run_cursorless_run_state_after_eviction_reconciles_via_snapshot() {
+    use client_core::{
+        Action, ActiveRunSnapshot, AppState, Effect, KeysetPageInfo, MAX_RECENT_FINALIZED_RUNS,
+        SseEventKind, SseIncomingEvent, reduce,
+    };
+
+    let mut state = AppState::default();
+    state.session.scope.session_epoch = 1;
+    let epoch = state.session.scope.session_epoch;
+    state.chat.channel_id = Some("ch-2".into());
+
+    // Trigger Layer-2 eviction (>256 finished runs)
+    for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 4) {
+        let _ = state.chat.apply_run_state(
+            format!("run-old-{i:04}"),
+            None,
+            "SUCCEEDED".to_owned(),
+        );
+    }
+    assert!(state.chat.has_evicted_finalized_runs);
+
+    // Brand-new RUNNING run arrives with cursor: None before any delta
+    let _ = reduce(
+        &mut state,
+        Action::SseEventReceived {
+            session_epoch: epoch,
+            event: SseIncomingEvent {
+                event_id: None,
+                received_at_ms: 200,
+                kind: SseEventKind::RunState {
+                    run_id: "run-brand-new".into(),
+                    task_id: Some("task-new".into()),
+                    state: "RUNNING".into(),
+                    cursor: None,
+                },
+            },
+        },
+    );
+    let effects = reduce(&mut state, Action::DrainSseQueue { max_items: 16 });
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::FetchChannelMessages { channel_id, before: None, after: None, .. }
+                if channel_id == "ch-2"
+        )),
+        "expected authoritative snapshot reload effect for cursor-less new run, got {effects:?}"
+    );
+
+    // Authoritative hydrate_page arrives with run-brand-new in activeRuns -> properly displayed!
+    let _ = state.chat.hydrate_page(
+        Vec::new(),
+        vec![ActiveRunSnapshot {
+            run_id: "run-brand-new".into(),
+            task_id: Some("task-new".into()),
+            reply_to_message_id: None,
+            status: "RUNNING".into(),
+            provisional_content: String::new(),
+            chunk_ids: Vec::new(),
+            next_cursor: None,
+        }],
+        KeysetPageInfo::default(),
+        false,
+    );
+    let active = state
+        .chat
+        .active_streams
+        .get("run-brand-new")
+        .expect("brand-new RUNNING run must be admitted via authoritative snapshot");
+    assert_eq!(active.state, "RUNNING");
+    assert_eq!(active.task_id.as_deref(), Some("task-new"));
 }

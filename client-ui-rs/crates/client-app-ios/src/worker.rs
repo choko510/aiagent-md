@@ -3877,6 +3877,10 @@ fn parse_wire_sse_frame(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("running")
             .to_owned();
+        let cursor = val
+            .get("cursor")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         return Some(SseIncomingEvent {
             event_id,
             received_at_ms: now,
@@ -3884,6 +3888,7 @@ fn parse_wire_sse_frame(
                 run_id,
                 task_id,
                 state,
+                cursor,
             },
         });
     }
@@ -4179,11 +4184,12 @@ mod loopback_worker {
                     run_id,
                     task_id,
                     state,
-                    ..
+                    cursor,
                 } => SseEventKind::RunState {
                     run_id,
                     task_id,
                     state,
+                    cursor,
                 },
                 ChatSseEvent::MessageFinal { message } => SseEventKind::MessageFinal {
                     message: Box::new(map_message_dto(*message)),

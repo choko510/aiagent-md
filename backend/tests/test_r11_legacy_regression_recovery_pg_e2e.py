@@ -302,9 +302,48 @@ def test_r11_legacy_01_browser_takeover_context_policy_and_automation_notify_pg_
             assert len(watch_items) >= 1, f"Created watch not persisted in PG15 GET /v1/watches: {watch_items}"
             page.unroute("**/v1/watches", track_watches)
 
-            # 2) Create Campaign
+            # 2) Create Campaign (real PG15 + POST /v1/campaigns + GET /v1/campaigns persistence)
+            campaign_posts: list[dict[str, Any]] = []
+
+            def track_campaigns(route: Any) -> None:
+                if route.request.method == "POST":
+                    campaign_posts.append(json.loads(route.request.post_data or "{}"))
+                route.continue_()
+
+            page.route("**/v1/campaigns", track_campaigns)
             page.fill("#v8-campaign-name", "Legacy01 Campaign")
-            page.click('#v8-campaign-create-form button[type="submit"]')
+            page.fill("#v8-campaign-goal", "Verify campaign persistence on PG15")
+            with page.expect_response(
+                lambda r: r.url.rstrip("/").endswith("/v1/campaigns") and r.request.method == "POST",
+                timeout=10000,
+            ) as camp_resp_info:
+                page.click('#v8-campaign-create-form button[type="submit"]')
+            camp_post_resp = camp_resp_info.value
+            assert camp_post_resp.status in (200, 201), (
+                f"Expected 200/201 from POST /v1/campaigns, got {camp_post_resp.status}: {camp_post_resp.text()}"
+            )
+            assert len(campaign_posts) >= 1, "Expected outgoing POST /v1/campaigns"
+            assert campaign_posts[-1].get("title") == "Legacy01 Campaign", (
+                f"Unexpected campaign title payload: {campaign_posts[-1]}"
+            )
+            assert campaign_posts[-1].get("goalText") == "Verify campaign persistence on PG15", (
+                f"Unexpected campaign goal payload: {campaign_posts[-1]}"
+            )
+            created_campaign_id = camp_post_resp.json().get("campaignId")
+            assert created_campaign_id, f"Expected campaignId in POST /v1/campaigns response: {camp_post_resp.json()}"
+            camp_list_resp = api.get("/v1/campaigns")
+            assert camp_list_resp.status_code == 200, camp_list_resp.text
+            camp_items = camp_list_resp.json().get("items") or camp_list_resp.json().get("campaigns") or []
+            assert any(item.get("id") == created_campaign_id for item in camp_items), (
+                f"Created campaign {created_campaign_id} not persisted in PG15 GET /v1/campaigns: {camp_items}"
+            )
+            camp_detail_resp = api.get(f"/v1/campaigns/{created_campaign_id}")
+            assert camp_detail_resp.status_code == 200, camp_detail_resp.text
+            assert "Verify campaign persistence on PG15" in json.dumps(camp_detail_resp.json()), (
+                f"Expected campaign goal persisted in PG15 GET /v1/campaigns/{created_campaign_id}: "
+                f"{camp_detail_resp.json()}"
+            )
+            page.unroute("**/v1/campaigns", track_campaigns)
 
             # 3) Explicit-selection guard: Dry-Run & Live Send MUST be disabled when no binding selected
             assert page.locator("#btn-notify-dryrun").is_disabled()

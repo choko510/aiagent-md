@@ -3070,11 +3070,12 @@ fn map_sse_event(event_id: Option<String>, chat_evt: ChatSseEvent) -> Option<Sse
             run_id,
             task_id,
             state,
-            ..
+            cursor,
         } => SseEventKind::RunState {
             run_id,
             task_id,
             state,
+            cursor,
         },
         ChatSseEvent::MessageFinal { message } => SseEventKind::MessageFinal {
             message: Box::new(map_message_dto(*message)),

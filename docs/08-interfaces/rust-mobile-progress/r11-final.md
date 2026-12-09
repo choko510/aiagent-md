@@ -35,7 +35,8 @@
 1. **P1 冪等性ロックの迂回防止 (`browser_executor.rs`, `idempotency.rs`, `reducer.rs`, `lib.rs`, `test_r11_idempotency_lock_e2e.py`)**
    - 論理操作 ID から `boot_nonce` / `workspace_boot_nonce` / `request_generation` / `session_epoch` / `now_ms()` を完全分離し、純粋な論理 ID ビルダーへ統一（UI 世代管理は非同期フェンス専用に維持）。
    - `spawn_create_console_task_resilient` や Approval / Thread / Note / Watch / Notification / Development / Browser Takeover を含む全 Mutation を単一の `ws_idem_begin` / `ws_idem_settle` 経路へ統合し、送信前永続化を徹底。
-   - シークレットを含まない未解決操作スナップショット永続化（`aiagent.v8.idempotency.unresolved.v1`, 上限 256 件）と `restore_unresolved_snapshots()` を起動・ログイン・SSE 再接続・Multi-tab `storage` イベント監視（確定済みエントリの他タブ同期消去含む）・送信前検証へ接続し、ログアウトおよび 401 失効時は `clear_unresolved_storage()` で消去。
+   - シークレットを含まない未解決操作スナップショットおよび `completed_gen` 世代番号（`PersistedIdempotencyState` v2）を永続化・復元し、起動・ログイン・SSE 再接続・Multi-tab `storage` イベント監視・送信前検証へ接続（ログアウトおよび 401 失効時は `clear_unresolved_storage()` で消去）。
+   - Round 2 および外部レビュー指摘（P1-01 / P1-02）を受け、① Reload 後の `completed_gen` 復元＋プレフィックス単位の未解決ガード、② 未解決 256 件上限到達時の切り捨て廃止（fail-closed で新規変更を拒否）、③ ストレージ読み書き失敗・破損 JSON の fail-closed 遮断、④ ストレージ消失による未解決ロック解除の廃止、⑤ Chat `SubmitDraft`/`PostMessage` および残り 11 件の Mutation ハンドラと `spawn_create_console_task_resilient` のエポックフェンスを完全是正（なお、全 Mutation 横断の汎用 Backend Receipt 照合 API は別バックエンド契約タスクとして切り出し、クライアント側は明示的 `reconcile_outcome` 照合に対応）。
    - Backend Commit 後の Response Lost、画面遷移、Reload、二重クリック、Multi-tab、および正当な新規操作の継続を実 PG15 + Chromium ブラウザ E2E を含む `backend/tests/test_r11_idempotency_lock_e2e.py`（4 件）および Rust 単体・統合テストで回帰検証。
 2. **旧回帰テスト 9 件の完全回復 (`MISSING_COVERAGE = 0`) (`test_r11_legacy_regression_recovery_pg_e2e.py`, `r11-hf06-legacy-regression-ledger.md`)**
    - 正本台帳 [`evidence/r11-hf06-legacy-regression-ledger.md`](evidence/r11-hf06-legacy-regression-ledger.md) の `MISSING_COVERAGE` 9 件すべてを、不足していた製品 UI 機能実装とあわせて実 PG15 + Chromium E2E（9 件）で完全回復。
@@ -43,7 +44,7 @@
    - 最終集計: 全 20 件中 `COVERED_BY_RUST_E2E = 12`, `COVERED_BY_BACKEND_TEST = 5`, `COVERED_BY_RUST_UNIT_TEST = 2`, `RETIRED_REACT_INTERNAL_ONLY = 1`, **`MISSING_COVERAGE = 0`**。
 3. **P2 Cursor なし Run イベントの安全性 (`client-core/src/chat.rs`, `client-transport/src/sse_client.rs`, `browser_executor.rs`)**
    - 終了済み Run 履歴（Layer-2 上限 256 件 FIFO）から押し出しが発生したことを記録する `has_evicted_finalized_runs: bool` および `apply_run_state_with_cursor` / `apply_run_state_with_epoch_and_cursor` を導入し、`ChatSseEvent::RunState` から `cursor` を実際にパース・配線。
-   - 256 件超の終了済み Run 押し出し後に遅延到着した Cursor なし `run.state` によるゾンビ復活を安全に防止しつつ、正当な Cursor 付き Run や権威的 Snapshot 同期を拒否せず、履歴も 256 件に上限維持することを Rust テストで検証。
+   - Round 2 および外部レビュー指摘（P2-01）を受け、`SseEventKind::RunState` の `cursor` を `client-core`/`client-runtime`/Android/iOS 全経路へ配線し、Layer-2 退避後に未知の Cursor なし `run.state` が到着した場合は `active_streams` へ無条件投入せず（ゾンビ復活を防止したまま）`NeedsAuthoritativeSnapshot` を返して権威的スナップショット再同期を発火させ、新規 `RUNNING` Run の正常表示と履歴 256 件上限を両立することを Rust テストで検証。
 4. **最終 60 分 Soak Test (`SKIPPED_BY_USER_REQUEST`)**
    - ユーザー明示指示（2026-12-09: `「もうごめん60分soakは飛ばして」`）により、最終 HEAD での 60 分連続 Soak 本番実行は **`SKIPPED_BY_USER_REQUEST`** として実施省略。
    - 既存の履歴証跡（`evidence/r11-final-soak-60m.json`, `evidence/r11-hf07-soak-verify.json`）は改変せず保全し、20 秒検証を 60 分 Soak 合格の代替としては扱わない。
@@ -55,8 +56,8 @@
 ## 4. 最終検証結果サマリ
 
 - **Rust Clippy (`--workspace --all-targets --locked -- -D warnings` & `wasm32-unknown-unknown`)**: PASS (0 warnings)
-- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **269 passed, 0 failed, 0 ignored**
-- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,706,777` B / gzip `651,127` B / SHA-256 `729fa79102bc146e97904de85a560e9f8d8d6db90f57bb7c7547f12aa1b8dde0`
+- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **276 passed, 0 failed, 0 ignored**
+- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,747,464` B / gzip `660,973` B / SHA-256 `9d5f81a588b6ae2b33237d1cde30ac1c78213a29a3db8168506e6fe15ec988ca`
 - **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: **21 passed, 0 failed, 0 skipped**（CI fail-closed 下限 `min_tests = 20`）
 - **Zero-React 監査 (`audit/cross-contract/check_no_react_product.py`)**: PASS
 - **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`
