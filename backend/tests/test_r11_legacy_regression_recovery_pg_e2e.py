@@ -14,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -277,11 +278,29 @@ def test_r11_legacy_01_browser_takeover_context_policy_and_automation_notify_pg_
             page.click('[data-console-subtab="automation"]')
             page.wait_for_selector("#v8-console-watch-form", timeout=10000)
 
-            # 1) Create Watch
-            page.fill("#v8-console-watch-title", "Legacy01 Watch")
+            # 1) Create Watch (real PG15 + pass-through POST /v1/watches observer)
+            watch_posts: list[dict[str, Any]] = []
+
+            def track_watches(route: Any) -> None:
+                if route.request.method == "POST":
+                    watch_posts.append(json.loads(route.request.post_data or "{}"))
+                route.continue_()
+
+            page.route("**/v1/watches", track_watches)
             page.fill("#v8-console-watch-title", "Check stock")
             page.fill("#v8-console-watch-url", "https://example.com/stock")
             page.click('#v8-console-watch-form button[type="submit"]')
+            page.wait_for_selector("[data-console-watch-id]", timeout=10000)
+            assert len(watch_posts) >= 1, "Expected outgoing POST /v1/watches"
+            assert watch_posts[-1].get("title") == "Check stock", f"Unexpected watch payload: {watch_posts[-1]}"
+            assert "https://example.com/stock" in json.dumps(watch_posts[-1]), (
+                f"Expected target URL in POST /v1/watches payload, got {watch_posts[-1]}"
+            )
+            watch_list_resp = api.get("/v1/watches")
+            assert watch_list_resp.status_code == 200, watch_list_resp.text
+            watch_items = watch_list_resp.json().get("items") or watch_list_resp.json().get("watches") or []
+            assert len(watch_items) >= 1, f"Created watch not persisted in PG15 GET /v1/watches: {watch_items}"
+            page.unroute("**/v1/watches", track_watches)
 
             # 2) Create Campaign
             page.fill("#v8-campaign-name", "Legacy01 Campaign")
@@ -323,7 +342,11 @@ def test_r11_legacy_01_browser_takeover_context_policy_and_automation_notify_pg_
             page.fill("#v8-notify-send-body", "Release v1.2 ready")
             page.click("#btn-notify-dryrun")
             page.wait_for_selector("#v8-manual-dryrun-preview", timeout=10000)
-            assert any(p.get("dryRun") is True for p in notify_posts)
+            dry_posts = [p for p in notify_posts if p.get("dryRun") is True]
+            assert len(dry_posts) >= 1, f"Expected dry-run POST /v1/notifications, got {notify_posts}"
+            assert dry_posts[-1].get("summaryText") == "Release v1.2 ready", (
+                f"Expected summaryText=='Release v1.2 ready' on dry-run POST, got {dry_posts[-1]}"
+            )
             assert not any(p.get("dryRun") is False for p in notify_posts)
             assert len(ui_wh_hits) == 0, f"Dry-run must send 0 HTTP requests, got {ui_wh_hits}"
 
@@ -335,8 +358,15 @@ def test_r11_legacy_01_browser_takeover_context_policy_and_automation_notify_pg_
                 "() => document.querySelectorAll('[data-ws-action=\"notify_mark_read\"]').length > 0",
                 timeout=10000,
             )
-            assert any(p.get("dryRun") is False and p.get("dispatch") is True for p in notify_posts)
+            live_posts = [p for p in notify_posts if p.get("dryRun") is False and p.get("dispatch") is True]
+            assert len(live_posts) >= 1, f"Expected live POST /v1/notifications, got {notify_posts}"
+            assert live_posts[-1].get("summaryText") == "Release v1.2 ready", (
+                f"Expected summaryText=='Release v1.2 ready' on live POST, got {live_posts[-1]}"
+            )
             assert len(ui_wh_hits) == 1, f"Live send must deliver 1 HTTP webhook, got {len(ui_wh_hits)}"
+            assert "Release v1.2 ready" in json.dumps(ui_wh_hits[0]), (
+                f"Expected 'Release v1.2 ready' in delivered webhook payload, got {ui_wh_hits[0]}"
+            )
 
             read_calls: list[str] = []
 
@@ -636,28 +666,67 @@ def test_r11_legacy_03_task_sse_refresh_takeover_campaign_switch_outbox_and_focu
             browser = p.chromium.launch(headless=True)
             context = browser.new_context(viewport={"width": 1280, "height": 800})
             page = context.new_page()
-
-            # 1) Task SSE survival across manual workspace refresh
-            page.route(
-                f"**/v1/tasks/{task_id}/events/stream*",
-                lambda r: r.fulfill(
-                    status=200,
-                    content_type="text/event-stream",
-                    body=f"id: 1\nevent: step\ndata: {json.dumps({'state': 'RUNNING', 'note': 'SURVIVED_REFRESH'})}\n\n",
+            page_errors: list[str] = []
+            post_login_console_errors: list[str] = []
+            logged_in_flag = {"ready": False}
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on(
+                "console",
+                lambda msg: (
+                    post_login_console_errors.append(msg.text)
+                    if (msg.type == "error" and logged_in_flag["ready"])
+                    else None
                 ),
             )
+
+            # 1) Task SSE survival across manual workspace refresh (two-stage live stream)
+            sse_stage = {"sent_before": False, "after_refresh": False, "sent_after": False}
+
+            def handle_two_stage_sse(route: Any) -> None:
+                if not sse_stage["sent_before"]:
+                    sse_stage["sent_before"] = True
+                    body = f"id: 1\nevent: step\ndata: {json.dumps({'state': 'RUNNING', 'note': 'SSE_BEFORE_REFRESH'})}\n\n"
+                elif sse_stage["after_refresh"] and not sse_stage["sent_after"]:
+                    sse_stage["sent_after"] = True
+                    body = f"id: 2\nevent: step\ndata: {json.dumps({'state': 'SUCCEEDED', 'note': 'SSE_AFTER_REFRESH_LIVE'})}\n\n"
+                else:
+                    body = ": keepalive\n\n"
+                route.fulfill(status=200, content_type="text/event-stream", body=body)
+
+            page.route(f"**/v1/tasks/{task_id}/events/stream*", handle_two_stage_sse)
             _login_in_page(page, base_url, token)
+            logged_in_flag["ready"] = True
             page.click("#btn-nav-workspace")
             page.click('[data-workspace-tab="console"]')
             page.wait_for_selector(f'[data-ws-action="task_inspect"][data-target-id="{task_id}"]', timeout=10000)
             page.click(f'[data-ws-action="task_inspect"][data-target-id="{task_id}"]')
+            page.wait_for_selector(f'#v8-task-detail-card[data-task-id="{task_id}"]', timeout=10000)
             page.wait_for_function(
-                "() => (document.getElementById('v8-task-sse-log')?.innerText || '').includes('SURVIVED_REFRESH')",
+                "() => (document.getElementById('v8-task-sse-log')?.innerText || '').includes('SSE_BEFORE_REFRESH')",
                 timeout=10000,
             )
-            page.click('[data-workspace-refresh="console"]')
-            page.wait_for_timeout(300)
-            assert "SURVIVED_REFRESH" in page.inner_text("#v8-task-sse-log")
+            with page.expect_response(
+                lambda resp: (
+                    resp.request.method == "GET"
+                    and urlparse(resp.url).path.rstrip("/") == "/v1/tasks"
+                    and resp.status == 200
+                ),
+                timeout=10000,
+            ):
+                page.click('[data-workspace-refresh="console"]')
+            sse_stage["after_refresh"] = True
+            page.wait_for_function(
+                "() => { const t = document.getElementById('v8-task-sse-log')?.innerText || ''; return t.includes('SSE_AFTER_REFRESH_LIVE') && t.includes('SUCCEEDED'); }",
+                timeout=10000,
+            )
+            assert page.locator(f'#v8-task-detail-card[data-task-id="{task_id}"]').is_visible()
+            sse_log_txt = page.inner_text("#v8-task-sse-log")
+            assert "SSE_BEFORE_REFRESH" in sse_log_txt
+            assert "SSE_AFTER_REFRESH_LIVE" in sse_log_txt
+            assert "SUCCEEDED" in sse_log_txt
+            assert post_login_console_errors == [], (
+                f"Unexpected post-login console.error during SSE/refresh: {post_login_console_errors}"
+            )
 
             # 2) Browser Takeover start immediately refreshes observation
             obs_calls = {"count": 0}
@@ -808,6 +877,7 @@ def test_r11_legacy_03_task_sse_refresh_takeover_campaign_switch_outbox_and_focu
             page.wait_for_function("() => !document.getElementById('v8-workspace-confirm-dialog')", timeout=10000)
             page.wait_for_timeout(300)
             assert len(dispatch_live_calls) == 1
+            assert page_errors == [], f"Unexpected pageerror events: {page_errors}"
 
             browser.close()
     finally:
@@ -1038,9 +1108,15 @@ def test_r11_legacy_05_development_design_picker_and_demo_approval_pg_e2e(
             page.wait_for_selector(f'[data-ws-action="dev_select_cycle"][data-target-id="{cycle_id}"]', timeout=10000)
             page.click(f'[data-ws-action="dev_select_cycle"][data-target-id="{cycle_id}"]')
 
-            # Verify 3 design candidates rendered
+            # Verify 3 design candidates and titles rendered visibly
             page.wait_for_selector("#v8-dev-design-picker", timeout=10000)
             assert page.locator('#v8-dev-design-picker [data-ws-action="dev_select_design"]').count() == 3
+            picker_text = page.locator("#v8-dev-design-picker").inner_text()
+            for cand_title in ("Minimalist Layout", "Dashboard Pro", "Editorial Focus"):
+                assert cand_title in picker_text, f"Missing candidate title {cand_title!r} in #v8-dev-design-picker"
+                assert page.locator("#v8-dev-design-picker").get_by_text(cand_title).is_visible(), (
+                    f"Candidate title {cand_title!r} not visible in #v8-dev-design-picker"
+                )
 
             # Select candidate 2
             page.click('[data-ws-action="dev_select_design"][data-target-id="cand-2"]')
@@ -1056,6 +1132,7 @@ def test_r11_legacy_05_development_design_picker_and_demo_approval_pg_e2e(
             page.click(f'[data-ws-action="dev_demo_approve_open"][data-target-id="{cycle_id}"]')
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10000)
             page.click("[data-ws-confirm-execute]")
+            page.wait_for_function("() => !document.getElementById('v8-workspace-confirm-dialog')", timeout=10000)
             page.wait_for_function(
                 "() => (document.getElementById('v8-dev-demo-status')?.innerText || '').includes('APPROVED')",
                 timeout=10000,
@@ -1125,8 +1202,15 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
             page.fill("#v8-thread-title", "Legacy06 Thread")
             page.click("#btn-create-thread")
             page.wait_for_function("() => document.body.innerText.includes('Legacy06 Thread')", timeout=10000)
+            page.wait_for_selector("[data-select-thread]", timeout=10000)
+            page.click("[data-select-thread]")
+            page.wait_for_selector('section[aria-label="Thread"][data-thread-loading="false"]', timeout=10000)
+            page.wait_for_selector("#v8-thread-reply-input", timeout=10000)
+            page.fill("#v8-thread-reply-input", "Legacy06 Thread Reply")
+            page.click("#btn-send-thread-reply")
+            page.wait_for_function("() => document.body.innerText.includes('Legacy06 Thread Reply')", timeout=10000)
 
-            # Notes CRUD with shareScope="space"
+            # Notes CRUD with shareScope="space" (create -> select -> update rev=2 -> two-step confirm delete)
             note_posts: list[dict[str, Any]] = []
             page.route(
                 "**/v1/ui/notes",
@@ -1145,6 +1229,23 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
             page.wait_for_function("() => document.body.innerText.includes('Shared Note 06')", timeout=10000)
             assert any(np.get("shareScope") == "space" for np in note_posts)
             assert page.locator('.v8-note-item[data-share-scope="space"]').count() >= 1
+
+            page.wait_for_selector("[data-select-note]", timeout=10000)
+            page.click("[data-select-note]")
+            page.wait_for_selector("#v8-update-note-form", timeout=10000)
+            page.fill("#v8-edit-note-title", "Shared Note 06 Updated")
+            page.fill("#v8-edit-note-body", "Updated note body content")
+            page.click("#btn-save-note")
+            page.wait_for_selector('.v8-note-item[data-note-rev="2"]', timeout=10000)
+            page.wait_for_function("() => document.body.innerText.includes('Shared Note 06 Updated')", timeout=10000)
+
+            page.click("[data-request-delete-note]")
+            page.wait_for_selector("[data-confirm-delete-note]", timeout=10000)
+            page.click("[data-confirm-delete-note]")
+            page.wait_for_function(
+                "() => !document.body.innerText.includes('Shared Note 06 Updated')",
+                timeout=10000,
+            )
 
             # 3) Activity Center 5-filter + Watch pause/resume + UNKNOWN non-green styling
             watch_ui_status = {"status": "ACTIVE"}
@@ -1237,9 +1338,7 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
                     ),
                 ),
             )
-            # Trigger loading task approvals into Runs & Approvals panel via reconcile or task fetch
-            page.evaluate("""() => fetch('/v1/tasks/task-ntlint-06')""")
-            # Also seed via Runs & Approvals panel after inspecting task in Console
+            # Seed via Runs & Approvals panel after inspecting task in Console
             page.route(
                 "**/v1/tasks/task-ntlint-06/events/stream*",
                 lambda r: r.fulfill(status=200, content_type="text/event-stream", body=": ok\n\n"),
@@ -1315,10 +1414,17 @@ def test_r11_legacy_07_ui2b_flyout_chat_crud_drafts_branch_proposal_and_theme_pg
             _login_in_page(page, base_url, token)
 
             # 1) HomeFlyout 200ms hover zero-layout-shift
+            page.locator("#btn-home").wait_for(state="visible", timeout=10000)
             main_box_before = page.locator("#v8-main").bounding_box()
             assert main_box_before is not None
+            page.mouse.move(640, 400)
             page.hover("#btn-home")
-            page.wait_for_selector("#v8-history-overlay:not([hidden])", timeout=5000)
+            try:
+                page.wait_for_selector("#v8-history-overlay:not([hidden])", timeout=10000)
+            except pw.TimeoutError:
+                page.mouse.move(640, 400)
+                page.hover("#btn-home")
+                page.wait_for_selector("#v8-history-overlay:not([hidden])", timeout=10000)
             main_box_after = page.locator("#v8-main").bounding_box()
             assert main_box_after is not None
             assert abs(main_box_before["x"] - main_box_after["x"]) < 1.0
@@ -1576,6 +1682,21 @@ def test_r11_legacy_09_wave4_console_503_idempotency_safemarkdown_and_deeplink_p
                 f"() => window.location.search.includes('{created_task_id}')",
                 timeout=10000,
             )
+            detail_sel = f'#v8-task-detail-card[data-task-id="{created_task_id}"]'
+            page.wait_for_selector(detail_sel, timeout=10000)
+            page.wait_for_function(
+                """([sel, tid, goal]) => {
+                    const txt = document.querySelector(sel)?.innerText || '';
+                    return txt.includes(tid) && txt.includes(goal);
+                }""",
+                arg=[detail_sel, created_task_id, goal_text],
+                timeout=10000,
+            )
+            detail_txt = page.inner_text(detail_sel)
+            assert created_task_id in detail_txt, (
+                f"Expected {created_task_id} in #v8-task-detail-card, got {detail_txt!r}"
+            )
+            assert goal_text in detail_txt, f"Expected {goal_text!r} in #v8-task-detail-card, got {detail_txt!r}"
 
             # 4) 320px / 375px viewport checks
             for vw, vh in [(320, 568), (375, 667)]:

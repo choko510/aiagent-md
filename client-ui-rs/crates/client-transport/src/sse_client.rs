@@ -110,6 +110,7 @@ pub enum ChatSseEvent {
         run_id: String,
         task_id: Option<String>,
         state: String,
+        cursor: Option<String>,
     },
     MessageFinal {
         message: Box<MessageDto>,
@@ -187,6 +188,11 @@ impl ChatSseEvent {
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
                     state,
+                    cursor: val
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .or_else(|| frame.id.clone()),
                 })
             }
             Some("message.final") => {
@@ -501,5 +507,48 @@ impl ProductSseStream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod run_state_cursor_tests {
+    use super::*;
+
+    #[test]
+    fn parses_run_state_cursor_from_json_and_frame_id_fallback() {
+        let frame_json_cursor = SseFrame {
+            event: Some("run.state".to_owned()),
+            id: Some("frame-fallback".to_owned()),
+            data: r#"{"runId":"run-1","taskId":"task-1","state":"RUNNING","cursor":"eyJzZXEiOjEwMH0"}"#
+                .to_owned(),
+            retry_ms: None,
+        };
+        let ev1 = ChatSseEvent::from_frame(&frame_json_cursor).expect("parse run.state");
+        assert_eq!(
+            ev1,
+            ChatSseEvent::RunState {
+                run_id: "run-1".to_owned(),
+                task_id: Some("task-1".to_owned()),
+                state: "RUNNING".to_owned(),
+                cursor: Some("eyJzZXEiOjEwMH0".to_owned()),
+            }
+        );
+
+        let frame_id_cursor = SseFrame {
+            event: Some("run.state".to_owned()),
+            id: Some("eyJzZXEiOjIwMH0".to_owned()),
+            data: r#"{"runId":"run-2","state":"RUNNING"}"#.to_owned(),
+            retry_ms: None,
+        };
+        let ev2 = ChatSseEvent::from_frame(&frame_id_cursor).expect("parse run.state fallback");
+        assert_eq!(
+            ev2,
+            ChatSseEvent::RunState {
+                run_id: "run-2".to_owned(),
+                task_id: None,
+                state: "RUNNING".to_owned(),
+                cursor: Some("eyJzZXEiOjIwMH0".to_owned()),
+            }
+        );
     }
 }

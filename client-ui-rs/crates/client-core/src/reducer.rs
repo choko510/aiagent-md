@@ -3,7 +3,7 @@ use crate::browser_observe::{BrowserObserveState, ObserveFrameMeta, ObserveFresh
 use crate::chat::{
     AttachmentDraft, ChatMessage, ChatTimelineState, KeysetPageInfo, StreamDeltaInput,
 };
-use crate::idempotency::{IdempotencyError, IdempotencyTracker, OperationKind};
+use crate::idempotency::{IdempotencyError, IdempotencyTracker, OperationKind, SessionScopeKey};
 use crate::navigation::{ComposerPlacement, NavigationState, PrimarySection, RightPanel};
 use crate::ports::SecretString;
 use crate::product_workspace::ProductWorkspaceState;
@@ -923,12 +923,20 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 "{}:{}:{}:{}",
                 approval_id, decision, approval.request_sha256, approval.record_version
             );
-            let epoch = state.session.scope.session_epoch;
-            let idempotency_key = match state.idempotency.begin_or_reuse(
+            let sc = &state.session.scope;
+            let epoch = sc.session_epoch;
+            let idem_scope = SessionScopeKey {
+                tenant_id: sc.tenant_id.clone().unwrap_or_default(),
+                account_id: sc.account_id.clone().unwrap_or_default(),
+                workspace_id: sc.workspace_id.clone().unwrap_or_default(),
+                session_epoch: 0,
+                revocation_epoch: sc.revocation_epoch,
+            };
+            let idempotency_key = match state.idempotency.begin_scoped(
                 &logical_op_id,
                 OperationKind::ApprovalDecision,
                 payload.as_bytes(),
-                epoch,
+                &idem_scope,
                 now_ms,
             ) {
                 Ok(key) => key,

@@ -2619,32 +2619,46 @@ mod wasm_entry {
             }
         }
 
-        let focused_ws_tab: Option<String> = doc
+        let focused_aria_tab: Option<(&'static str, String)> = doc
             .active_element()
             .filter(|ae| ae.get_attribute("role").as_deref() == Some("tab"))
-            .and_then(|ae| ae.get_attribute("data-workspace-tab"));
-        let focused_ws_input: Option<(String, String)> = doc.active_element().and_then(|ae| {
-            let id = ae.id();
-            if id.is_empty() || id == "v8-input" {
-                return None;
-            }
-            if let Ok(inp) = ae.clone().dyn_into::<HtmlInputElement>() {
-                let kind = inp.type_();
-                if matches!(kind.as_str(), "password" | "file" | "checkbox" | "radio") {
+            .and_then(|ae| {
+                if let Some(v) = ae.get_attribute("data-workspace-tab") {
+                    Some(("data-workspace-tab", v))
+                } else if let Some(v) = ae.get_attribute("data-console-subtab") {
+                    Some(("data-console-subtab", v))
+                } else if let Some(v) = ae.get_attribute("data-activity-filter") {
+                    Some(("data-activity-filter", v))
+                } else {
+                    None
+                }
+            });
+        let focused_ws_input: Option<(String, String, Option<u32>, Option<u32>)> =
+            doc.active_element().and_then(|ae| {
+                let id = ae.id();
+                if id.is_empty() || id == "v8-input" {
                     return None;
                 }
-                let val = inp.value();
-                if !val.is_empty() {
-                    return Some((id, val));
+                if let Ok(inp) = ae.clone().dyn_into::<HtmlInputElement>() {
+                    let kind = inp.type_();
+                    if matches!(
+                        kind.as_str(),
+                        "password" | "file" | "checkbox" | "radio" | "button" | "submit" | "reset" | "hidden"
+                    ) {
+                        return None;
+                    }
+                    let val = inp.value();
+                    let sel_start = inp.selection_start().ok().flatten();
+                    let sel_end = inp.selection_end().ok().flatten();
+                    return Some((id, val, sel_start, sel_end));
+                } else if let Ok(ta) = ae.dyn_into::<HtmlTextAreaElement>() {
+                    let val = ta.value();
+                    let sel_start = ta.selection_start().ok().flatten();
+                    let sel_end = ta.selection_end().ok().flatten();
+                    return Some((id, val, sel_start, sel_end));
                 }
-            } else if let Ok(ta) = ae.dyn_into::<HtmlTextAreaElement>() {
-                let val = ta.value();
-                if !val.is_empty() {
-                    return Some((id, val));
-                }
-            }
-            None
-        });
+                None
+            });
         for (region, content) in plan.changed_regions {
             if let Some(el) = doc.get_element_by_id(region.element_id()) {
                 if region.is_text_only() {
@@ -2654,25 +2668,33 @@ mod wasm_entry {
                 }
             }
         }
-        if let Some((ref inp_id, ref inp_val)) = focused_ws_input
+        if let Some((ref inp_id, ref inp_val, sel_start, sel_end)) = focused_ws_input
             && let Some(el) = doc.get_element_by_id(inp_id)
         {
             if let Ok(inp) = el.clone().dyn_into::<HtmlInputElement>() {
-                if inp.value().is_empty() {
+                if inp.value() != *inp_val {
                     inp.set_value(inp_val);
                 }
                 let _ = inp.focus();
+                if let (Some(s), Some(e)) = (sel_start, sel_end) {
+                    let _ = inp.set_selection_range(s, e);
+                }
             } else if let Ok(ta) = el.dyn_into::<HtmlTextAreaElement>() {
-                if ta.value().is_empty() {
+                if ta.value() != *inp_val {
                     ta.set_value(inp_val);
                 }
                 let _ = ta.focus();
+                if let (Some(s), Some(e)) = (sel_start, sel_end) {
+                    let _ = ta.set_selection_range(s, e);
+                }
             }
         }
-        if let Some(tab_key) = focused_ws_tab
+        if let Some((tab_attr, tab_key)) = focused_aria_tab
             && doc.active_element().and_then(|ae| ae.get_attribute("role")).as_deref() != Some("tab")
+            && !tab_key.contains('"')
+            && !tab_key.contains('\\')
             && let Ok(Some(tab_el)) = doc.query_selector(&format!(
-                "[role=\"tablist\"] [role=\"tab\"][data-workspace-tab=\"{tab_key}\"]"
+                "[role=\"tab\"][{tab_attr}=\"{tab_key}\"]"
             ))
             && let Ok(html_tab) = tab_el.dyn_into::<HtmlElement>()
         {
@@ -2961,14 +2983,8 @@ mod wasm_entry {
                     }
                 }
             });
-            let t = now_ms();
-            for (i, tid) in active_task_ids.into_iter().enumerate() {
-                wasm_net::spawn_cancel_task(
-                    tid,
-                    format!("estop-{t}-{i}"),
-                    with_controller,
-                    patch_dom,
-                );
+            for tid in active_task_ids {
+                wasm_net::spawn_cancel_task(tid, with_controller, patch_dom);
             }
             return;
         }
@@ -3230,7 +3246,7 @@ mod wasm_entry {
             let effects = CONTROLLER.with(|c| {
                 c.borrow_mut().dispatch(Action::SubmitApprovalDecision {
                     approval_id: approval_id.clone(),
-                    logical_op_id: format!("appr-{approval_id}-{t}"),
+                    logical_op_id: format!("appr-{approval_id}"),
                     approved: decision == "approve",
                     now_ms: t,
                 })
@@ -3284,8 +3300,7 @@ mod wasm_entry {
             return;
         }
         if let Some(task_id) = btn.get_attribute("data-cancel-task") {
-            let t = now_ms();
-            wasm_net::spawn_cancel_task(task_id, format!("cancel-{t}"), with_controller, patch_dom);
+            wasm_net::spawn_cancel_task(task_id, with_controller, patch_dom);
             return;
         }
         if let Some(tid) = btn.get_attribute("data-select-thread") {
@@ -3371,11 +3386,9 @@ mod wasm_entry {
         if let Some(action) = btn.get_attribute("data-watch-action")
             && let Some(watch_id) = btn.get_attribute("data-watch-id")
         {
-            let t = now_ms();
             wasm_net::spawn_control_watch(
                 watch_id.clone(),
                 action.clone(),
-                format!("watch-{action}-{watch_id}-{t}"),
                 with_controller,
                 patch_dom,
             );
@@ -4208,15 +4221,12 @@ mod wasm_entry {
                 return;
             }
             if action == "task_retry_create" || action == "task_retry_same_key" {
-                let (goal, profile, deadline, idem_key) = CONTROLLER.with(|c| {
+                let (goal, profile, deadline) = CONTROLLER.with(|c| {
                     let ws = &c.borrow().state.workspace;
                     (
                         ws.console_task_goal_draft.clone(),
                         ws.console_task_profile_draft.clone(),
                         ws.console_task_deadline_draft.clone(),
-                        ws.last_failed_task_idempotency_key
-                            .clone()
-                            .unwrap_or_else(|| format!("task-retry-{}", now_ms())),
                     )
                 });
                 if !goal.trim().is_empty() {
@@ -4224,7 +4234,6 @@ mod wasm_entry {
                         goal,
                         profile,
                         deadline,
-                        Some(idem_key),
                         with_controller,
                         patch_dom,
                     );
@@ -4462,17 +4471,16 @@ mod wasm_entry {
             {
                 let content = input.value().trim().to_owned();
                 input.set_value("");
+                let _ = input.blur();
                 let thread_id = target
                     .get_attribute("data-reply-thread-id")
                     .or_else(|| CONTROLLER.with(|c| c.borrow().active_thread_id.clone()));
                 if !content.is_empty()
                     && let Some(tid) = thread_id
                 {
-                    let t = now_ms();
                     wasm_net::spawn_post_thread_reply(
                         tid.clone(),
                         content,
-                        format!("thread-reply-{tid}-{t}"),
                         with_controller,
                         patch_dom,
                     );
@@ -4643,10 +4651,14 @@ mod wasm_entry {
                 .to_owned()
         };
         let clear_input = |doc: &web_sys::Document, el_id: &str| {
-            if let Some(el) = doc.get_element_by_id(el_id)
-                && let Some(inp) = el.dyn_ref::<HtmlInputElement>()
-            {
-                inp.set_value("");
+            if let Some(el) = doc.get_element_by_id(el_id) {
+                if let Some(inp) = el.dyn_ref::<HtmlInputElement>() {
+                    inp.set_value("");
+                    let _ = inp.blur();
+                } else if let Some(ta) = el.dyn_ref::<HtmlTextAreaElement>() {
+                    ta.set_value("");
+                    let _ = ta.blur();
+                }
             }
         };
         if id == "v8-mkt-search-form" {
@@ -5230,9 +5242,9 @@ mod wasm_entry {
             ev.prevent_default();
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                 let title = read_input(&doc, "v8-console-watch-title");
-                let prompt = read_input(&doc, "v8-console-watch-prompt");
+                let prompt = read_input(&doc, "v8-console-watch-url");
                 clear_input(&doc, "v8-console-watch-title");
-                clear_input(&doc, "v8-console-watch-prompt");
+                clear_input(&doc, "v8-console-watch-url");
                 if !title.is_empty() {
                     wasm_net::spawn_create_watch(
                         title,
@@ -5606,19 +5618,17 @@ mod wasm_entry {
                 let profile = read_input(&doc, "v8-console-task-profile");
                 let deadline = read_input(&doc, "v8-console-task-deadline");
                 if !goal.is_empty() {
-                    let retry_key = CONTROLLER.with(|c| {
+                    CONTROLLER.with(|c| {
                         let mut ctrl = c.borrow_mut();
                         let ws = &mut ctrl.state.workspace;
                         ws.console_task_goal_draft = goal.clone();
                         ws.console_task_profile_draft = profile.clone();
                         ws.console_task_deadline_draft = deadline.clone();
-                        ws.last_failed_task_idempotency_key.clone()
                     });
                     wasm_net::spawn_create_console_task_resilient(
                         goal,
                         profile,
                         deadline,
-                        retry_key,
                         with_controller,
                         patch_dom,
                     );
@@ -5863,11 +5873,23 @@ mod wasm_entry {
                     && let Some(s) = val.as_string()
                 {
                     match eid.as_str() {
-                        "v8-console-task-goal" => CONTROLLER.with(|c| c.borrow_mut().state.workspace.console_task_goal_draft = s),
-                        "v8-console-task-profile" => CONTROLLER.with(|c| c.borrow_mut().state.workspace.console_task_profile_draft = s),
-                        "v8-console-task-deadline" => CONTROLLER.with(|c| c.borrow_mut().state.workspace.console_task_deadline_draft = s),
+                        "v8-console-task-goal" => CONTROLLER.with(|c| {
+                            let ws = &mut c.borrow_mut().state.workspace;
+                            ws.console_task_goal_draft = s;
+                            ws.last_failed_task_idempotency_key = None;
+                        }),
+                        "v8-console-task-profile" => CONTROLLER.with(|c| {
+                            let ws = &mut c.borrow_mut().state.workspace;
+                            ws.console_task_profile_draft = s;
+                            ws.last_failed_task_idempotency_key = None;
+                        }),
+                        "v8-console-task-deadline" => CONTROLLER.with(|c| {
+                            let ws = &mut c.borrow_mut().state.workspace;
+                            ws.console_task_deadline_draft = s;
+                            ws.last_failed_task_idempotency_key = None;
+                        }),
                         "v8-notify-send-title" => CONTROLLER.with(|c| c.borrow_mut().state.workspace.notify_draft_title = s),
-                        "v8-notify-send-summary" => CONTROLLER.with(|c| c.borrow_mut().state.workspace.notify_draft_body = s),
+                        "v8-notify-send-body" => CONTROLLER.with(|c| c.borrow_mut().state.workspace.notify_draft_body = s),
                         _ => {}
                     }
                 }
@@ -6186,7 +6208,9 @@ mod wasm_entry {
             &win_target,
             "storage",
             OwnedClosure::Event(Closure::new(move |_ev: Event| {
-                let _ = wasm_net::restore_unresolved_idempotency_from_storage(with_controller);
+                if wasm_net::restore_unresolved_idempotency_from_storage(with_controller) > 0 {
+                    patch_dom();
+                }
             })),
         )?;
 

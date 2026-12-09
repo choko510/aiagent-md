@@ -244,6 +244,7 @@ pub fn chat_sse_to_incoming_event(
             run_id,
             task_id,
             state,
+            ..
         } => SseEventKind::RunState {
             run_id,
             task_id,

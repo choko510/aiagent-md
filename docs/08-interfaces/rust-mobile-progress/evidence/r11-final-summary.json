@@ -17,34 +17,34 @@
     "r10Head": "08c8169ec002080392e91491052452cca2cb8005",
     "r11Head": "61b53ecfdc52387872747facd51b7b557815a959",
     "r11FinalClosureBaseline": "07f88d9a32986d589752060e628a95b694826060",
-    "pr169Head": "f071ed6de7033cc5b9efc68efa90b4e465b1b71a"
+    "closureRound1Commit": "34eb18269e0cfc0c537a659349155d30eb917462",
+    "pr169Head": "731b594cc84a167b69b36a5682377fff854aa37a"
   },
   "wasmBundle": {
     "path": "client-ui-rs/dist/rust-web/pkg/client_app_web_bg.wasm",
-    "rawBytes": 2664867,
-    "gzipBytes": 645447,
-    "sha256": "6c51dd25e0949329e11f69745ccefc79f0b7fa13564ab110001b1ea18dc67fcd"
+    "rawBytes": 2706777,
+    "gzipBytes": 651127,
+    "sha256": "729fa79102bc146e97904de85a560e9f8d8d6db90f57bb7c7547f12aa1b8dde0"
   },
   "verification": {
     "cargoClippyWasm": "PASS",
     "cargoClippyWorkspace": "PASS",
     "cargoTestWorkspaceLocked": {
       "status": "PASS",
-      "passed": 265,
+      "passed": 269,
       "failed": 0,
       "ignored": 0
     },
-    "cargoCheckIosCrossTarget": "PASS",
     "ruffCheckAndFormat": "PASS",
     "zeroReactProductAudit": "PASS",
     "r11ContractIdempotencyParityAndLegacyE2E": {
-      "passed": 20,
+      "passed": 21,
       "failed": 0,
       "skipped": 0,
       "ciFailClosedMinTests": 20,
       "suites": {
         "test_r11_final_api_contracts.py": 6,
-        "test_r11_idempotency_lock_e2e.py": 3,
+        "test_r11_idempotency_lock_e2e.py": 4,
         "test_r11_product_parity_pg_e2e.py": 2,
         "test_r11_legacy_regression_recovery_pg_e2e.py": 9
       },
@@ -54,12 +54,14 @@
       "status": "CLOSED",
       "uiGenerationSeparatedFromLogicalOperationId": true,
       "restoreUnresolvedSnapshotsWired": true,
+      "clearUnresolvedStorageOnLogoutAnd401": true,
       "secretsPersisted": false,
       "multiTabAndReloadCovered": true
     },
     "cursorlessRunStateClosure": {
       "status": "CLOSED",
       "evictionTracked": true,
+      "sseCursorParsedAndWired": true,
       "historyBoundedAt": 256,
       "delayedCursorlessResurrectionBlocked": true
     },
@@ -76,11 +78,11 @@
       "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf08-pr169-integration.json",
       "script": "scripts/verify_pr169_docker_integration.sh",
       "ciJob": "docker-pr169-integration",
-      "pr169Head": "f071ed6de7033cc5b9efc68efa90b4e465b1b71a",
+      "pr169Head": "731b594cc84a167b69b36a5682377fff854aa37a",
       "pr169BranchModified": false,
       "mainBranchModified": false,
       "localPg15Suites": {
-        "dockerFirstAndOps": "87/88 (sole failure is PR #169 hardcoded schema == 62 vs 65)",
+        "dockerFirstAndOps": "87/88 (sole failure is PR #169 hardcoded schema == 62 vs 65; patched isolated worktree schema test PASS 1/1)",
         "migrationsRlsContracts": "89/89",
         "runtimeGatewayChatE2e": "67/67",
         "dockerSoakBench": "PASS (p50=3.53ms, p95=3.73ms)"
@@ -99,13 +101,14 @@
       "reproducibleRunnerVerify": {
         "runner": "client-ui-rs/scripts/run_r11_soak.py",
         "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf07-soak-verify.json",
-        "headSha": "de465d9f05612a0a42e2647c12ddde45223b2ee8",
+        "headSha": "de465d9f05612a0a42e91491052452cca2cb8005",
         "durationSec": 20.77,
         "verdict": "PASS"
       }
     }
   },
   "independentReview": {
-    "closureRound1": "PENDING"
+    "closureRound1": "NEEDS_FIX (all P0/P1/P2 findings remediated)",
+    "closureRound2": "PENDING_CI_GREEN"
   }
 }

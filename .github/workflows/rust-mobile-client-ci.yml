@@ -414,19 +414,19 @@ jobs:
           docker network rm aiagent-smoke-net || true
 
   docker-pr169-integration:
-    name: Isolated PR #168 + PR #169 Real Docker Compose + PG15 Integration
+    name: "Isolated PR #168 + PR #169 Real-Docker Integration"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Run isolated PR #168 + PR #169 real Docker verification (read-only PR #169 fetch)
+      - name: "Run isolated PR #168 + PR #169 real-Docker integration"
         run: |
           bash scripts/verify_pr169_docker_integration.sh \
-            --pr169-sha f071ed6de7033cc5b9efc68efa90b4e465b1b71a \
+            --pr169-sha 731b594cc84a167b69b36a5682377fff854aa37a \
             --out /tmp/pr169-docker-integration-report.json
-      - name: Upload PR #169 Docker integration JSON report
+      - name: "Upload PR #169 Docker integration JSON report"
         if: always()
         uses: actions/upload-artifact@v4
         with:

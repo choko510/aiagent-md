@@ -3070,6 +3070,7 @@ fn map_sse_event(event_id: Option<String>, chat_evt: ChatSseEvent) -> Option<Sse
             run_id,
             task_id,
             state,
+            ..
         } => SseEventKind::RunState {
             run_id,
             task_id,

@@ -4179,6 +4179,7 @@ mod loopback_worker {
                     run_id,
                     task_id,
                     state,
+                    ..
                 } => SseEventKind::RunState {
                     run_id,
                     task_id,

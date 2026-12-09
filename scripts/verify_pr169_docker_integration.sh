@@ -13,7 +13,7 @@
 #
 # Usage:
 #   bash scripts/verify_pr169_docker_integration.sh \
-#     [--pr169-sha f071ed6de7033cc5b9efc68efa90b4e465b1b71a] \
+#     [--pr169-sha 731b594cc84a167b69b36a5682377fff854aa37a] \
 #     [--out /tmp/pr169-docker-integration-report.json] \
 #     [--port 18089] \
 #     [--skip-docker]
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 PR168_SHA_ARG=""
-PR169_SHA="f071ed6de7033cc5b9efc68efa90b4e465b1b71a"
+PR169_SHA="731b594cc84a167b69b36a5682377fff854aa37a"
 OUT_JSON="/tmp/pr169-docker-integration-report.json"
 EDGE_PORT="18089"
 SKIP_DOCKER="0"
@@ -67,7 +67,21 @@ cleanup() {
       ) || true
     fi
   fi
-  git -C "$REPO_ROOT" worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || rm -rf "$WORKTREE_DIR"
+  if [ -d "${WORKTREE_DIR}/deploy/compose/secrets" ]; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+      sudo rm -rf "${WORKTREE_DIR}/deploy/compose/secrets" >/dev/null 2>&1 || true
+    else
+      rm -rf "${WORKTREE_DIR}/deploy/compose/secrets" >/dev/null 2>&1 || true
+    fi
+  fi
+  if ! git -C "$REPO_ROOT" worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+      sudo rm -rf "$WORKTREE_DIR" >/dev/null 2>&1 || rm -rf "$WORKTREE_DIR"
+    else
+      rm -rf "$WORKTREE_DIR"
+    fi
+  fi
+  git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
   rm -rf "$WASM_OUT_DIR"
   exit "$rc"
 }
@@ -82,6 +96,7 @@ git -C "$REPO_ROOT" cat-file -e "${PR169_SHA}^{commit}"
 git -C "$REPO_ROOT" worktree add --detach "$WORKTREE_DIR" "$PR168_SHA"
 
 echo "=== [2/7] Merge PR #168 (${PR168_SHA}) + PR #169 (${PR169_SHA}) with minimal reconciliation ==="
+SCHEMA_PYTEST_EXECUTED="false"
 (
   cd "$WORKTREE_DIR"
   git config user.name "ci-pr169-verifier"
@@ -234,7 +249,7 @@ resolve_if_conflicted("backend/packages/runtime/src/aiagent_runtime/worker.py", 
     ),
 ])
 
-# 5. Minimal schema-version test reconciliation (0062 -> 0065) for merged repo
+# 5. Minimal schema-version test reconciliation (0062 -> 0065) for merged repo (older PR #169 SHAs)
 opt_test = Path("backend/tests/test_docker_first_optimization.py")
 if opt_test.is_file():
     txt = opt_test.read_text(encoding="utf-8")
@@ -266,14 +281,51 @@ PYEOF
   sh -n deploy/scripts/gen-secrets.sh
   sh -n deploy/scripts/install.sh
   sh -n deploy/docker/build.sh
+
+  # Verify patched/reconciled schema-version test and dynamic schema discovery (expected == 65)
+  python3 -m py_compile backend/tests/test_docker_first_optimization.py
+  python3 - << 'PYEOF'
+import importlib.util
+import sys
+from pathlib import Path
+
+root = Path(".").resolve()
+for name, rel in (
+    ("docker_prod_e2e", "backend/tools/docker_prod_e2e.py"),
+    ("docker_installer_e2e", "backend/tools/docker_installer_e2e.py"),
+):
+    spec = importlib.util.spec_from_file_location(name, root / rel)
+    assert spec is not None and spec.loader is not None, f"Failed to load spec for {rel}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    ver = mod.discover_expected_schema_version(root)
+    assert ver == 65, f"{rel} discover_expected_schema_version returned {ver}, expected 65"
+print("SCHEMA_VERSION_DISCOVERY_OK expected=65")
+PYEOF
 )
+
+PYTEST_BIN=""
+if [ -x "${WORKTREE_DIR}/backend/.venv/bin/pytest" ]; then
+  PYTEST_BIN="${WORKTREE_DIR}/backend/.venv/bin/pytest"
+elif [ -x "${REPO_ROOT}/backend/.venv/bin/pytest" ]; then
+  PYTEST_BIN="${REPO_ROOT}/backend/.venv/bin/pytest"
+fi
+if [ -n "$PYTEST_BIN" ]; then
+  (
+    cd "$WORKTREE_DIR"
+    WT_PYTHONPATH="$(python3 -c 'import glob, os; print(os.pathsep.join(sorted(glob.glob("backend/packages/*/src"))))')"
+    PYTHONPATH="${WT_PYTHONPATH}${PYTHONPATH:+:$PYTHONPATH}"       "$PYTEST_BIN" backend/tests/test_docker_first_optimization.py -k "schema_version" -v
+  )
+  SCHEMA_PYTEST_EXECUTED="true"
+fi
 
 if [ "$SKIP_DOCKER" = "1" ]; then
   echo "SKIP_DOCKER=1 set; emitting merge-only JSON report to ${OUT_JSON}"
-  python3 - "$OUT_JSON" "$PR168_SHA" "$PR169_SHA" "$START_TS" << 'PYEOF'
+  python3 - "$OUT_JSON" "$PR168_SHA" "$PR169_SHA" "$START_TS" "$SCHEMA_PYTEST_EXECUTED" << 'PYEOF'
 import json, sys
 from datetime import datetime, timezone
-out, s168, s169, start_ts = sys.argv[1:5]
+out, s168, s169, start_ts, pytest_ran = sys.argv[1:6]
 report = {
     "schemaVersion": "1.0",
     "mode": "merge_and_static_only",
@@ -284,11 +336,17 @@ report = {
     "pr169Modified": False,
     "migrations0001To0062Untouched": True,
     "zeroReactGuardPass": True,
+    "schemaVersionTestVerified": {
+        "pyCompile": True,
+        "discoverExpectedSchemaVersion": 65,
+        "pytestSchemaVersionExecuted": pytest_ran == "true",
+    },
     "dockerExecuted": False,
     "verdict": "MERGE_AND_STATIC_PASS_DOCKER_SKIPPED",
 }
 with open(out, "w", encoding="utf-8") as f:
     json.dump(report, f, indent=2)
+    f.write("\n")
 print(json.dumps(report, indent=2))
 PYEOF
   exit 0
@@ -443,8 +501,8 @@ done
 dc exec -T postgres pg_isready -U postgres -d aiagent
 dc run --rm migrate
 
-SCHEMA_VER="$(dc exec -T postgres psql -U postgres -d aiagent -tAc 'SELECT MAX(version) FROM schema_migrations;')"
-SCHEMA_CNT="$(dc exec -T postgres psql -U postgres -d aiagent -tAc 'SELECT COUNT(*) FROM schema_migrations;')"
+SCHEMA_VER="$(dc exec -T postgres psql -U postgres -d aiagent -tAc 'SELECT MAX(version) FROM aiagent_meta.schema_migrations;')"
+SCHEMA_CNT="$(dc exec -T postgres psql -U postgres -d aiagent -tAc 'SELECT COUNT(*) FROM aiagent_meta.schema_migrations;')"
 echo "PG15_SCHEMA_VERSION=${SCHEMA_VER} PG15_SCHEMA_COUNT=${SCHEMA_CNT}"
 test "$SCHEMA_VER" = "65"
 test "$SCHEMA_CNT" = "65"
@@ -454,8 +512,10 @@ dc create sentinel model-gateway tool-gateway relay runtime api edge cell
 
 SIGNING_KEY_FILE="${COMPOSE_DIR}/secrets/attestation_signing_key"
 VERIFY_KEY_FILE="${COMPOSE_DIR}/secrets/attestation_verify_key"
-if [ ! -r "$SIGNING_KEY_FILE" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-  sudo chmod 0644 "$SIGNING_KEY_FILE"
+if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+  sudo chmod 0644 "$SIGNING_KEY_FILE" "$VERIFY_KEY_FILE"
+else
+  chmod 0644 "$SIGNING_KEY_FILE" "$VERIFY_KEY_FILE" 2>/dev/null || true
 fi
 
 PYTHONPATH="${WORKTREE_DIR}/backend/packages/core/src" \
@@ -534,7 +594,7 @@ att = docker_attestation.evaluate_container_posture(
     engine_identity=engine_id,
     compose_project=project,
     effective_compose_sha256=eff_sha,
-    attestation_phase=docker_attestation.AttestationPhase.RUNTIME_FULL.value,
+    attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
     attestation_generation=1,
     deployment_generation=1,
 )
@@ -549,12 +609,34 @@ PYEOF
 
 echo "=== [6/7] Start Production Stack (sentinel, model-gateway, tool-gateway, relay, runtime, api, edge, cell) ==="
 dc start cell sentinel
+SENTINEL_HEALTHY="0"
 for i in $(seq 1 30); do
-  if [ "$(dc ps --format json sentinel | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("Health",""))')" = "healthy" ]; then
+  SENTINEL_HEALTH="$(dc ps --format json sentinel | python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+if not raw:
+    print("")
+    raise SystemExit(0)
+if raw.startswith("["):
+    items = json.loads(raw)
+else:
+    items = [json.loads(line) for line in raw.splitlines() if line.strip()]
+if isinstance(items, dict):
+    items = [items]
+print(items[0].get("Health", "") if items else "")
+')"
+  if [ "$SENTINEL_HEALTH" = "healthy" ]; then
+    SENTINEL_HEALTHY="1"
     break
   fi
   sleep 1
 done
+if [ "$SENTINEL_HEALTHY" != "1" ]; then
+  echo "ERROR: sentinel failed to reach healthy state within timeout" >&2
+  dc ps || true
+  dc logs --tail 50 sentinel || true
+  exit 1
+fi
 dc up -d --no-recreate model-gateway tool-gateway relay runtime api edge
 
 TENANT_OUT="$(dc run --rm --no-deps --entrypoint python migrate -m aiagent_core.admin tenant)"
@@ -577,6 +659,7 @@ PR168_SHA="$PR168_SHA" \
 PR169_SHA="$PR169_SHA" \
 START_TS="$START_TS" \
 OUT_JSON="$OUT_JSON" \
+SCHEMA_PYTEST_EXECUTED="$SCHEMA_PYTEST_EXECUTED" \
 python3 - << 'PYEOF'
 import http.cookiejar
 import json
@@ -608,6 +691,57 @@ def dc(*args: str) -> None:
         check=True,
     )
 
+def dc_output(*args: str) -> str:
+    return subprocess.check_output(
+        ["docker", "compose", "-p", COMPOSE_PROJECT, "-f", "compose.yaml", "-f", "compose.core-2g.yaml", "-f", OVERRIDE_FILE, *args],
+        cwd=str(COMPOSE_DIR),
+        text=True,
+    )
+
+def parse_dc_ps_json(raw: str) -> list[dict]:
+    text = raw.strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        parsed = json.loads(text)
+    else:
+        parsed = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(parsed, dict):
+        return [parsed]
+    return list(parsed)
+
+def assert_services_live(
+    required_services: tuple[str, ...] = ("sentinel", "runtime", "relay", "cell"),
+    timeout_s: float = 60.0,
+) -> dict[str, dict[str, str]]:
+    deadline = time.time() + timeout_s
+    last_snapshot: dict[str, dict[str, str]] = {}
+    while time.time() < deadline:
+        items = parse_dc_ps_json(dc_output("ps", "--format", "json"))
+        by_svc: dict[str, dict[str, str]] = {}
+        for item in items:
+            svc = str(item.get("Service") or item.get("Name") or "")
+            if not svc:
+                continue
+            by_svc[svc] = {
+                "state": str(item.get("State") or "").lower(),
+                "health": str(item.get("Health") or "").lower(),
+            }
+        last_snapshot = by_svc
+        all_ok = True
+        for svc in required_services:
+            info = by_svc.get(svc)
+            if not info or info["state"] != "running":
+                all_ok = False
+                break
+            if info["health"] and info["health"] != "healthy":
+                all_ok = False
+                break
+        if all_ok:
+            return {svc: by_svc[svc] for svc in required_services}
+        time.sleep(1.0)
+    raise RuntimeError(f"Required services {required_services} did not reach running/healthy state: {last_snapshot}")
+
 def wait_ready(timeout_s: float = 90.0) -> None:
     deadline = time.time() + timeout_s
     last_err = ""
@@ -638,6 +772,7 @@ def verify_root_rust_wasm_and_csp() -> dict:
     return {"status": 200, "wasmBytes": wasm_bytes, "csp": csp}
 
 wait_ready()
+services_before = assert_services_live(("sentinel", "runtime", "relay", "cell"))
 wasm_before = verify_root_rust_wasm_and_csp()
 
 # Unauthenticated /v1/auth/session -> 401
@@ -682,8 +817,8 @@ assert status == 201
 status, task_res = req_json(
     "POST",
     "/v1/tasks",
-    {"goal": "PR169 Docker SSE verification probe", "idempotencyKey": "pr169-docker-sse-probe-1"},
-    {"X-CSRF-Token": csrf},
+    {"schemaVersion": "1.0", "goal": "PR169 Docker SSE verification probe"},
+    {"X-CSRF-Token": csrf, "Idempotency-Key": "pr169-docker-sse-probe-1"},
 )
 assert status == 201, f"POST /v1/tasks failed: {status}"
 task_id = (task_res.get("task") or task_res).get("taskId") or (task_res.get("task") or task_res).get("id")
@@ -713,6 +848,29 @@ status, sys_revoked = req_json("GET", "/v1/system/status")
 assert status == 200
 assert sys_revoked.get("attestation", {}).get("allowed") is False, f"Expected attestation.allowed=False after revocation, got {sys_revoked.get('attestation')}"
 
+# Fail-closed admission check: POST /v1/tasks must be rejected with HTTP 403/503 and ATTESTATION_REQUIRED
+revoked_task_status = None
+revoked_task_body: dict = {}
+try:
+    req_json(
+        "POST",
+        "/v1/tasks",
+        {"schemaVersion": "1.0", "goal": "PR169 Docker revoked admission probe"},
+        {"X-CSRF-Token": csrf, "Idempotency-Key": "pr169-docker-revoked-probe-1"},
+    )
+    raise AssertionError("Expected fail-closed 403/503 rejection on POST /v1/tasks during revocation")
+except urllib.error.HTTPError as err:
+    revoked_task_status = err.code
+    raw_err = err.read().decode("utf-8", errors="replace")
+    try:
+        revoked_task_body = json.loads(raw_err)
+    except Exception:
+        revoked_task_body = {"raw": raw_err}
+    assert err.code in (403, 503), f"Expected HTTP 403/503 during revocation, got {err.code}: {revoked_task_body}"
+    assert "ATTESTATION_REQUIRED" in json.dumps(revoked_task_body), (
+        f"Expected ATTESTATION_REQUIRED during revocation, got {revoked_task_body}"
+    )
+
 # Restore valid signed attestation preserving inspected container bindings with bumped generation=3
 restored_payload = dict(original_att)
 restored_payload.pop("signature", None)
@@ -730,6 +888,7 @@ assert sys_restored.get("attestation", {}).get("allowed") is True, f"Expected at
 # Container restart persistence (api + runtime)
 dc("restart", "api", "runtime")
 wait_ready()
+services_after = assert_services_live(("sentinel", "runtime", "relay", "cell"))
 wasm_after = verify_root_rust_wasm_and_csp()
 
 status, sess_after = req_json("GET", "/v1/auth/session")
@@ -749,6 +908,13 @@ report = {
     "pg15SchemaVersion": 65,
     "composeProfilesValidated": 7,
     "zeroReactGuardPass": True,
+    "schemaVersionTestVerified": {
+        "pyCompile": True,
+        "discoverExpectedSchemaVersion": 65,
+        "pytestSchemaVersionExecuted": os.environ.get("SCHEMA_PYTEST_EXECUTED") == "true",
+    },
+    "servicesBeforeRestart": services_before,
+    "servicesAfterRestart": services_after,
     "rustWasmRootBeforeRestart": wasm_before,
     "rustWasmRootAfterRestart": wasm_after,
     "sseStreamVerified": {"taskId": task_id, "contentType": sse_ct},
@@ -756,6 +922,10 @@ report = {
         "failClosedOnEmptyAttestation": True,
         "initialAllowed": True,
         "revokedAllowed": False,
+        "revokedTaskAdmissionRejected": {
+            "status": revoked_task_status,
+            "error": revoked_task_body.get("error") or revoked_task_body.get("raw"),
+        },
         "restoredAllowed": True,
     },
     "restartPersistence": {

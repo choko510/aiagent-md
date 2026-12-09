@@ -1563,6 +1563,7 @@ fn c05_all_15_effects_are_explicitly_classified_and_ui_forms_exist() {
         &mut ctrl,
         epoch,
         &ModelCatalogResponseDto {
+            gateway_connected: Some(true),
             models: vec![
                 ModelCatalogEntryDto {
                     model: "fake-gateway".to_owned(),

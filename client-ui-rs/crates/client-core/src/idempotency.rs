@@ -1218,6 +1218,37 @@ impl IdempotencyTracker {
         restored
     }
 
+    /// Clears `UnknownNeedsReconciliation` entries that are no longer present in the
+    /// authoritative shared storage snapshot (e.g. reconciled or settled by another tab),
+    /// while strictly preserving locally active `Pending` (in-flight) operations.
+    ///
+    /// Returns the number of stale `UnknownNeedsReconciliation` entries removed.
+    pub fn clear_stale_unknown_not_in_storage(
+        &mut self,
+        storage_logical_op_ids: &std::collections::HashSet<String>,
+    ) -> usize {
+        let stale_ids: Vec<String> = self
+            .operations
+            .iter()
+            .filter_map(|(id, op)| {
+                if matches!(
+                    op.outcome,
+                    OperationOutcome::UnknownNeedsReconciliation { .. }
+                ) && !storage_logical_op_ids.contains(id)
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let removed = stale_ids.len();
+        for id in stale_ids {
+            self.operations.remove(&id);
+        }
+        removed
+    }
+
     /// Returns the backend-aligned retention window for a succeeded operation kind.
     ///
     /// - `OperationKind::SendMessage`: 30 days (matches `ui_spaces_routes.py` `ui_channel_message`).
@@ -2194,5 +2225,38 @@ mod r11_ttl_tests {
             );
             assert_eq!(key.len(), expected_prefix.len() + 32);
         }
+    }
+
+    #[test]
+    fn clear_stale_unknown_not_in_storage_preserves_local_pending_and_present_unknown() {
+        let mut tracker = IdempotencyTracker::default();
+        let scope = SessionScopeKey {
+            tenant_id: "t1".to_owned(),
+            account_id: "a1".to_owned(),
+            workspace_id: "w1".to_owned(),
+            session_epoch: 0,
+            revocation_epoch: 1,
+        };
+        let _ = tracker
+            .begin_scoped("op-pending", OperationKind::TaskCreate, b"p1", &scope, 100)
+            .unwrap();
+        let _ = tracker
+            .begin_scoped("op-unknown-stale", OperationKind::TaskCreate, b"p2", &scope, 101)
+            .unwrap();
+        tracker.mark_unknown("op-unknown-stale", "network drop".to_owned(), 102).unwrap();
+
+        let _ = tracker
+            .begin_scoped("op-unknown-present", OperationKind::TaskCreate, b"p3", &scope, 103)
+            .unwrap();
+        tracker.mark_unknown("op-unknown-present", "network drop".to_owned(), 104).unwrap();
+
+        let mut storage_ids = std::collections::HashSet::new();
+        storage_ids.insert("op-unknown-present".to_owned());
+
+        let removed = tracker.clear_stale_unknown_not_in_storage(&storage_ids);
+        assert_eq!(removed, 1);
+        assert!(tracker.get("op-unknown-stale").is_none());
+        assert!(tracker.get("op-unknown-present").is_some());
+        assert!(tracker.get("op-pending").is_some());
     }
 }
