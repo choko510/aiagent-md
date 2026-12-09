@@ -1,0 +1,4178 @@
+{
+  "schemaVersion": 2,
+  "description": "Cross-language golden fixture suite for AI Customization Platform 2.0 (Rust client-ui-model & Python aiagent_domain)",
+  "valid_surfaces_v2": [
+    {
+      "schemaVersion": 1,
+      "catalog": "aiagent.basic.v1",
+      "surfaceId": "golden-v1-compat",
+      "revision": 1,
+      "root": "root",
+      "title": "Legacy Usage Summary",
+      "fallbackText": "Legacy usage summary",
+      "dataModel": {
+        "usage": {
+          "promptCount": 4200,
+          "pct": 42
+        }
+      },
+      "actions": [
+        {
+          "id": "act-refresh",
+          "kind": "ReadProjection",
+          "label": "Refresh"
+        }
+      ],
+      "nodes": [
+        {
+          "id": "root",
+          "kind": "Column",
+          "children": [
+            "t1",
+            "p1",
+            "b1"
+          ]
+        },
+        {
+          "id": "t1",
+          "kind": "Text",
+          "props": {
+            "binding": "usage.promptCount",
+            "variant": "heading"
+          }
+        },
+        {
+          "id": "p1",
+          "kind": "Progress",
+          "props": {
+            "value": 42,
+            "max": 100,
+            "label": "Context"
+          }
+        },
+        {
+          "id": "b1",
+          "kind": "Button",
+          "props": {
+            "label": "Refresh",
+            "actionId": "act-refresh"
+          }
+        }
+      ]
+    },
+    {
+      "schemaVersion": 2,
+      "catalog": "aiagent.rich.v2",
+      "surfaceId": "golden-all-29-v2",
+      "revision": 1,
+      "root": "root",
+      "title": "All 29 UI IR v2 Components",
+      "fallbackText": "All 29 UI IR v2 components fallback",
+      "dataModel": {
+        "metrics": {
+          "cost": 12.34,
+          "pct": 78
+        },
+        "tasks": [
+          {
+            "id": "t1",
+            "title": "Build UI IR v2"
+          },
+          {
+            "id": "t2",
+            "title": "Run tests"
+          }
+        ]
+      },
+      "localState": {
+        "tab": "overview",
+        "query": "",
+        "sliderVal": 50
+      },
+      "settingsSchema": {
+        "refreshSec": {
+          "type": "integer"
+        },
+        "compactMode": {
+          "type": "boolean"
+        }
+      },
+      "actions": [
+        {
+          "id": "act-select",
+          "kind": "LocalSelect",
+          "label": "Select"
+        },
+        {
+          "id": "act-toggle",
+          "kind": "LocalToggle",
+          "label": "Toggle"
+        },
+        {
+          "id": "act-set",
+          "kind": "LocalSetState",
+          "label": "Set",
+          "path": "/local/query"
+        },
+        {
+          "id": "act-read",
+          "kind": "ReadProjection",
+          "label": "Refresh"
+        },
+        {
+          "id": "act-submit",
+          "kind": "SubmitForm",
+          "label": "Submit"
+        },
+        {
+          "id": "act-propose",
+          "kind": "ProposeToolIntent",
+          "label": "Compact",
+          "toolKey": "context.compact.run",
+          "requiresConfirmation": true
+        }
+      ],
+      "nodes": [
+        {
+          "id": "root",
+          "kind": "Column",
+          "props": {
+            "gap": "md",
+            "padding": "sm"
+          },
+          "children": [
+            "row-top",
+            "grid-main",
+            "div-1",
+            "card-1",
+            "tabs-1",
+            "acc-1",
+            "list-1",
+            "form-1",
+            "err-1"
+          ]
+        },
+        {
+          "id": "row-top",
+          "kind": "Row",
+          "props": {
+            "gap": "sm",
+            "align": "center"
+          },
+          "children": [
+            "txt-1",
+            "badge-1",
+            "prog-1"
+          ]
+        },
+        {
+          "id": "txt-1",
+          "kind": "Text",
+          "props": {
+            "text": {
+              "$expr": {
+                "op": "concat",
+                "args": [
+                  "Usage: ",
+                  {
+                    "$ref": "/data/metrics/pct"
+                  },
+                  "%"
+                ]
+              }
+            },
+            "variant": "heading"
+          }
+        },
+        {
+          "id": "badge-1",
+          "kind": "Badge",
+          "props": {
+            "label": "Active",
+            "tone": {
+              "$expr": {
+                "op": "if",
+                "cond": {
+                  "op": "gte",
+                  "args": [
+                    {
+                      "$ref": "/data/metrics/pct"
+                    },
+                    90
+                  ]
+                },
+                "then": "danger",
+                "else": "success"
+              }
+            }
+          }
+        },
+        {
+          "id": "prog-1",
+          "kind": "Progress",
+          "props": {
+            "value": {
+              "$ref": "/data/metrics/pct"
+            },
+            "max": 100,
+            "label": "Context"
+          }
+        },
+        {
+          "id": "grid-main",
+          "kind": "Grid",
+          "props": {
+            "columns": 2,
+            "gap": "sm"
+          },
+          "children": [
+            "metric-1",
+            "callout-1"
+          ]
+        },
+        {
+          "id": "metric-1",
+          "kind": "Metric",
+          "props": {
+            "label": "Session Cost",
+            "value": {
+              "$ref": "/data/metrics/cost"
+            },
+            "unit": "USD",
+            "delta": "-4%",
+            "deltaTone": "positive",
+            "caption": "Last 24h"
+          }
+        },
+        {
+          "id": "callout-1",
+          "kind": "Callout",
+          "visible": {
+            "$expr": {
+              "op": "gt",
+              "args": [
+                {
+                  "$ref": "/data/metrics/pct"
+                },
+                50
+              ]
+            }
+          },
+          "props": {
+            "title": "Context Notice",
+            "message": "Context window above 50%.",
+            "tone": "info",
+            "dismissible": true
+          }
+        },
+        {
+          "id": "div-1",
+          "kind": "Divider",
+          "props": {
+            "orientation": "horizontal",
+            "label": "Details"
+          }
+        },
+        {
+          "id": "card-1",
+          "kind": "Card",
+          "props": {
+            "title": "Overview Card",
+            "variant": "outlined"
+          },
+          "children": [
+            "rich-1",
+            "img-1",
+            "kv-1",
+            "code-1"
+          ]
+        },
+        {
+          "id": "rich-1",
+          "kind": "RichText",
+          "props": {
+            "markdown": "**Safe** markdown with [link](https://example.com)"
+          }
+        },
+        {
+          "id": "img-1",
+          "kind": "Image",
+          "props": {
+            "artifactRef": "artifact:img/chart-preview-01",
+            "alt": "Preview",
+            "widthPx": 320,
+            "heightPx": 180,
+            "fit": "contain"
+          }
+        },
+        {
+          "id": "kv-1",
+          "kind": "KeyValue",
+          "props": {
+            "layout": "inline",
+            "dividers": true,
+            "items": [
+              {
+                "key": "Model",
+                "value": "gemini-2.5-pro",
+                "tone": "info"
+              }
+            ]
+          }
+        },
+        {
+          "id": "code-1",
+          "kind": "CodeBlock",
+          "props": {
+            "code": "SELECT count(*) FROM tasks;",
+            "language": "sql",
+            "copyable": true,
+            "maxLines": 20
+          }
+        },
+        {
+          "id": "tabs-1",
+          "kind": "Tabs",
+          "props": {
+            "tabs": [
+              {
+                "id": "t-table",
+                "label": "Table"
+              },
+              {
+                "id": "t-chart",
+                "label": "Chart"
+              }
+            ],
+            "activeTabId": "t-table",
+            "actionId": "act-select"
+          },
+          "children": [
+            "tbl-1",
+            "chart-1"
+          ]
+        },
+        {
+          "id": "tbl-1",
+          "kind": "Table",
+          "props": {
+            "columns": [
+              {
+                "key": "name",
+                "label": "Name"
+              }
+            ],
+            "rows": [
+              {
+                "name": "Row 1"
+              }
+            ],
+            "pageSize": 10
+          }
+        },
+        {
+          "id": "chart-1",
+          "kind": "Chart",
+          "props": {
+            "chartType": "line",
+            "title": "Latency",
+            "series": [
+              {
+                "name": "p95",
+                "points": [
+                  {
+                    "x": "t0",
+                    "y": 12.5
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "acc-1",
+          "kind": "Accordion",
+          "props": {
+            "sections": [
+              {
+                "id": "s1",
+                "title": "Section 1",
+                "defaultOpen": true
+              }
+            ],
+            "allowMultiple": false
+          },
+          "children": [
+            "acc-body-1"
+          ]
+        },
+        {
+          "id": "acc-body-1",
+          "kind": "Text",
+          "props": {
+            "text": "Accordion body"
+          }
+        },
+        {
+          "id": "list-1",
+          "kind": "List",
+          "repeat": {
+            "source": {
+              "$ref": "/data/tasks"
+            },
+            "key": "id",
+            "maxItems": 16
+          },
+          "props": {
+            "gap": "xs",
+            "dividers": true,
+            "emptyText": "No tasks",
+            "maxVisibleItems": 16
+          },
+          "children": [
+            "list-item-txt"
+          ]
+        },
+        {
+          "id": "list-item-txt",
+          "kind": "Text",
+          "props": {
+            "text": {
+              "$expr": {
+                "op": "concat",
+                "args": [
+                  {
+                    "$index": true
+                  },
+                  ": ",
+                  {
+                    "$item": "title"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "form-1",
+          "kind": "Form",
+          "props": {
+            "title": "Controls",
+            "submitLabel": "Apply",
+            "actionId": "act-submit",
+            "gap": "sm"
+          },
+          "children": [
+            "btn-1",
+            "tog-1",
+            "sel-1",
+            "in-txt-1",
+            "slider-1",
+            "num-1",
+            "dt-1",
+            "choice-1"
+          ]
+        },
+        {
+          "id": "btn-1",
+          "kind": "Button",
+          "props": {
+            "label": "Compact",
+            "actionId": "act-propose",
+            "variant": "primary"
+          }
+        },
+        {
+          "id": "tog-1",
+          "kind": "Toggle",
+          "props": {
+            "label": "Auto-compact",
+            "checked": false,
+            "bind": "/settings/compactMode",
+            "actionId": "act-toggle"
+          }
+        },
+        {
+          "id": "sel-1",
+          "kind": "Select",
+          "props": {
+            "label": "Range",
+            "options": [
+              {
+                "value": "24h",
+                "label": "24 Hours"
+              },
+              {
+                "value": "7d",
+                "label": "7 Days"
+              }
+            ],
+            "value": "24h",
+            "bind": "/local/range"
+          }
+        },
+        {
+          "id": "in-txt-1",
+          "kind": "TextInput",
+          "props": {
+            "label": "Filter",
+            "placeholder": "Search...",
+            "bind": "/local/query",
+            "maxLength": 120
+          }
+        },
+        {
+          "id": "slider-1",
+          "kind": "Slider",
+          "props": {
+            "label": "Threshold",
+            "min": 10,
+            "max": 100,
+            "step": 5,
+            "value": 80,
+            "unit": "%",
+            "bind": "/local/sliderVal"
+          }
+        },
+        {
+          "id": "num-1",
+          "kind": "NumberInput",
+          "props": {
+            "label": "Budget Cap",
+            "min": 0,
+            "max": 1000,
+            "step": 1,
+            "value": 25,
+            "unit": "USD",
+            "bind": "/local/budget"
+          }
+        },
+        {
+          "id": "dt-1",
+          "kind": "DateTimeInput",
+          "props": {
+            "label": "Schedule Date",
+            "mode": "date",
+            "value": "2026-12-10",
+            "bind": "/local/date"
+          }
+        },
+        {
+          "id": "choice-1",
+          "kind": "ChoiceGroup",
+          "props": {
+            "label": "Priority",
+            "mode": "single",
+            "options": [
+              {
+                "value": "low",
+                "label": "Low"
+              },
+              {
+                "value": "high",
+                "label": "High"
+              }
+            ],
+            "orientation": "horizontal",
+            "bind": "/local/priority"
+          }
+        },
+        {
+          "id": "err-1",
+          "kind": "Error",
+          "props": {
+            "title": "Notice",
+            "message": "No active errors",
+            "code": "OK",
+            "recoverable": true
+          }
+        }
+      ]
+    }
+  ],
+  "valid_manifests_v2": [
+    {
+      "schemaVersion": 2,
+      "tier": 1,
+      "extensionId": "ext.context-meter",
+      "publisher": "ext",
+      "name": "context-meter",
+      "displayName": "Context Meter",
+      "version": "1.0.0",
+      "minHostVersion": "2.0.0",
+      "kind": "ui-extension",
+      "platforms": [
+        "desktop_egui",
+        "web_wasm_dom",
+        "android",
+        "ios"
+      ],
+      "permissions": [
+        "ui.slot.chat_header",
+        "context.usage.read",
+        "context.compact.run"
+      ],
+      "contributes": {
+        "slots": [
+          {
+            "contributionId": "context-meter-widget",
+            "slotId": "chat.header.widgets",
+            "mutation": "append",
+            "title": "Context Meter",
+            "when": {
+              "op": "eq",
+              "args": [
+                {
+                  "$ref": "/context/has_active_chat"
+                },
+                true
+              ]
+            },
+            "surfaceRef": "surfaces/context-meter.v2.json"
+          }
+        ],
+        "commands": [
+          {
+            "commandId": "ext.context-meter:cmd:compact",
+            "title": "Compact Context",
+            "actionKind": "ProposeToolIntent",
+            "capabilityId": "context.compact.run",
+            "requiresConfirmation": true
+          }
+        ]
+      },
+      "integrity": {
+        "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "catalogId": "aiagent.rich.v2",
+        "wasmAllowed": false,
+        "scriptAllowed": false
+      }
+    },
+    {
+      "schemaVersion": 2,
+      "tier": 1,
+      "extensionId": "ext.cost-tracker",
+      "publisher": "ext",
+      "name": "cost-tracker",
+      "displayName": "Cost Tracker",
+      "version": "1.0.0",
+      "minHostVersion": "2.0.0",
+      "kind": "ui-extension",
+      "platforms": [
+        "desktop_egui",
+        "web_wasm_dom",
+        "android",
+        "ios"
+      ],
+      "permissions": [
+        "ui.slot.chat_header",
+        "usage.summary.read"
+      ],
+      "contributes": {
+        "slots": [
+          {
+            "contributionId": "cost-badge",
+            "slotId": "chat.header.widgets",
+            "mutation": "append",
+            "title": "Session Cost",
+            "surfaceRef": "surfaces/cost-tracker.v2.json"
+          }
+        ]
+      },
+      "integrity": {
+        "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "catalogId": "aiagent.rich.v2",
+        "wasmAllowed": false,
+        "scriptAllowed": false
+      }
+    },
+    {
+      "schemaVersion": 2,
+      "tier": 1,
+      "extensionId": "ext.message-translator",
+      "publisher": "ext",
+      "name": "message-translator",
+      "displayName": "Message Translator",
+      "version": "1.0.0",
+      "minHostVersion": "2.0.0",
+      "kind": "ui-extension",
+      "platforms": [
+        "desktop_egui",
+        "web_wasm_dom",
+        "android",
+        "ios"
+      ],
+      "permissions": [
+        "ui.slot.message_actions",
+        "ui.slot.message_footer",
+        "chat.message.translate"
+      ],
+      "contributes": {
+        "slots": [
+          {
+            "contributionId": "translate-action",
+            "slotId": "chat.message.actions",
+            "mutation": "append",
+            "title": "Translate",
+            "commandId": "ext.message-translator:cmd:translate"
+          },
+          {
+            "contributionId": "translate-footer",
+            "slotId": "chat.message.footer",
+            "mutation": "append",
+            "title": "Translation",
+            "surfaceRef": "surfaces/translation-footer.v2.json"
+          }
+        ],
+        "commands": [
+          {
+            "commandId": "ext.message-translator:cmd:translate",
+            "title": "Translate Message",
+            "actionKind": "RunCapability",
+            "capabilityId": "chat.message.translate",
+            "requiresConfirmation": false
+          }
+        ]
+      },
+      "integrity": {
+        "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "catalogId": "aiagent.rich.v2",
+        "wasmAllowed": false,
+        "scriptAllowed": false
+      }
+    },
+    {
+      "schemaVersion": 2,
+      "tier": 1,
+      "extensionId": "ext.quick-prompts",
+      "publisher": "ext",
+      "name": "quick-prompts",
+      "displayName": "Quick Prompts",
+      "version": "1.0.0",
+      "minHostVersion": "2.0.0",
+      "kind": "ui-extension",
+      "platforms": [
+        "desktop_egui",
+        "web_wasm_dom",
+        "android",
+        "ios"
+      ],
+      "permissions": [
+        "ui.slot.composer",
+        "ui.slot.composer_shortcuts",
+        "ui.composer.insert",
+        "chat.messages.send",
+        "storage.kv.get",
+        "storage.kv.set"
+      ],
+      "contributes": {
+        "slots": [
+          {
+            "contributionId": "quick-prompt-btn",
+            "slotId": "composer.actions",
+            "mutation": "append",
+            "title": "Quick Prompts",
+            "commandId": "ext.quick-prompts:cmd:insert"
+          },
+          {
+            "contributionId": "quick-prompt-slash",
+            "slotId": "composer.shortcuts",
+            "mutation": "append",
+            "title": "Slash Prompts",
+            "surfaceRef": "surfaces/quick-prompts.v2.json"
+          }
+        ],
+        "commands": [
+          {
+            "commandId": "ext.quick-prompts:cmd:insert",
+            "title": "Insert Prompt",
+            "actionKind": "RunCapability",
+            "capabilityId": "ui.composer.insert",
+            "requiresConfirmation": false
+          },
+          {
+            "commandId": "ext.quick-prompts:cmd:send",
+            "title": "Send Prompt",
+            "actionKind": "ProposeToolIntent",
+            "capabilityId": "chat.messages.send",
+            "requiresConfirmation": true
+          }
+        ]
+      },
+      "integrity": {
+        "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "catalogId": "aiagent.rich.v2",
+        "wasmAllowed": false,
+        "scriptAllowed": false
+      }
+    },
+    {
+      "schemaVersion": 2,
+      "tier": 1,
+      "extensionId": "ext.agent-progress",
+      "publisher": "ext",
+      "name": "agent-progress",
+      "displayName": "Agent Progress",
+      "version": "1.0.0",
+      "minHostVersion": "2.0.0",
+      "kind": "ui-extension",
+      "platforms": [
+        "desktop_egui",
+        "web_wasm_dom",
+        "android",
+        "ios"
+      ],
+      "permissions": [
+        "ui.slot.workspace_panels",
+        "agent.task.read"
+      ],
+      "contributes": {
+        "slots": [
+          {
+            "contributionId": "progress-panel",
+            "slotId": "workspace.panels",
+            "mutation": "append",
+            "title": "Agent Progress",
+            "surfaceRef": "surfaces/agent-progress.v2.json"
+          }
+        ]
+      },
+      "integrity": {
+        "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "catalogId": "aiagent.rich.v2",
+        "wasmAllowed": false,
+        "scriptAllowed": false
+      }
+    },
+    {
+      "schemaVersion": 2,
+      "tier": 1,
+      "extensionId": "ext.custom-home",
+      "publisher": "ext",
+      "name": "custom-home",
+      "displayName": "Custom Home",
+      "version": "1.0.0",
+      "minHostVersion": "2.0.0",
+      "kind": "ui-extension",
+      "platforms": [
+        "desktop_egui",
+        "web_wasm_dom",
+        "android",
+        "ios"
+      ],
+      "permissions": [
+        "ui.slot.home_layout",
+        "ui.slot.home_widgets",
+        "usage.summary.read",
+        "context.usage.read",
+        "ui.navigation.open"
+      ],
+      "contributes": {
+        "slots": [
+          {
+            "contributionId": "custom-home-layout",
+            "slotId": "home.layout",
+            "mutation": "replace",
+            "title": "Custom Home Layout",
+            "surfaceRef": "surfaces/custom-home-layout.v2.json"
+          },
+          {
+            "contributionId": "custom-home-widget",
+            "slotId": "home.widgets",
+            "mutation": "append",
+            "title": "Quick Metrics",
+            "surfaceRef": "surfaces/custom-home-widget.v2.json"
+          }
+        ]
+      },
+      "integrity": {
+        "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "catalogId": "aiagent.rich.v2",
+        "wasmAllowed": false,
+        "scriptAllowed": false
+      }
+    }
+  ],
+  "expr_vectors": {
+    "valid": [
+      {
+        "id": "div_by_zero_null",
+        "expr": {
+          "op": "div",
+          "args": [
+            10,
+            0
+          ]
+        },
+        "context": {},
+        "expected": null
+      },
+      {
+        "id": "mod_by_zero_null",
+        "expr": {
+          "op": "mod",
+          "args": [
+            10,
+            0
+          ]
+        },
+        "context": {},
+        "expected": null
+      },
+      {
+        "id": "string_concat",
+        "expr": {
+          "op": "concat",
+          "args": [
+            "Tokens: ",
+            {
+              "$ref": "/data/used"
+            },
+            "/",
+            {
+              "$ref": "/data/limit"
+            }
+          ]
+        },
+        "context": {
+          "data": {
+            "used": 1200,
+            "limit": 8000
+          }
+        },
+        "expected": "Tokens: 1200/8000"
+      },
+      {
+        "id": "coalesce_fallback",
+        "expr": {
+          "op": "coalesce",
+          "args": [
+            {
+              "$ref": "/data/missing"
+            },
+            {
+              "$ref": "/local/nick"
+            },
+            "Guest"
+          ]
+        },
+        "context": {
+          "data": {},
+          "local": {}
+        },
+        "expected": "Guest"
+      },
+      {
+        "id": "conditional_tone",
+        "expr": {
+          "op": "if",
+          "cond": {
+            "op": "gte",
+            "args": [
+              {
+                "$ref": "/data/pct"
+              },
+              90
+            ]
+          },
+          "then": "danger",
+          "else": "ok"
+        },
+        "context": {
+          "data": {
+            "pct": 95
+          }
+        },
+        "expected": "danger"
+      },
+      {
+        "id": "format_number_2dp",
+        "expr": {
+          "op": "formatNumber",
+          "value": {
+            "$ref": "/data/cost"
+          },
+          "decimals": 2
+        },
+        "context": {
+          "data": {
+            "cost": 3.5
+          }
+        },
+        "expected": "3.50"
+      },
+      {
+        "id": "clamp_upper",
+        "expr": {
+          "op": "clamp",
+          "value": 150,
+          "min": 0,
+          "max": 100
+        },
+        "context": {},
+        "expected": 100.0
+      },
+      {
+        "id": "bool_not_equal_int",
+        "expr": {
+          "op": "eq",
+          "args": [
+            true,
+            1
+          ]
+        },
+        "context": {},
+        "expected": false
+      },
+      {
+        "id": "len_string",
+        "expr": {
+          "op": "len",
+          "arg": "hello"
+        },
+        "context": {},
+        "expected": 5
+      },
+      {
+        "id": "arith_add_mul",
+        "expr": {
+          "op": "add",
+          "args": [
+            {
+              "op": "mul",
+              "args": [
+                2,
+                3
+              ]
+            },
+            4
+          ]
+        },
+        "context": {},
+        "expected": 10.0
+      }
+    ],
+    "invalid": [
+      {
+        "id": "depth_5_exceeded",
+        "expr": {
+          "op": "not",
+          "arg": {
+            "op": "not",
+            "arg": {
+              "op": "not",
+              "arg": {
+                "op": "not",
+                "arg": true
+              }
+            }
+          }
+        },
+        "expectedRejectCode": "EXPR_DEPTH_EXCEEDED"
+      },
+      {
+        "id": "nodes_gt_16",
+        "expr": {
+          "op": "and",
+          "args": [
+            {
+              "op": "eq",
+              "args": [
+                1,
+                1
+              ]
+            },
+            {
+              "op": "eq",
+              "args": [
+                2,
+                2
+              ]
+            },
+            {
+              "op": "eq",
+              "args": [
+                3,
+                3
+              ]
+            },
+            {
+              "op": "eq",
+              "args": [
+                4,
+                4
+              ]
+            },
+            {
+              "op": "eq",
+              "args": [
+                5,
+                5
+              ]
+            },
+            {
+              "op": "eq",
+              "args": [
+                6,
+                6
+              ]
+            }
+          ]
+        },
+        "expectedRejectCode": "EXPR_BUDGET_EXCEEDED"
+      },
+      {
+        "id": "proto_ref_blocked",
+        "expr": {
+          "$ref": "/data/__proto__/polluted"
+        },
+        "expectedRejectCode": "UNSAFE_BINDING_PATH"
+      },
+      {
+        "id": "secret_ref_blocked",
+        "expr": {
+          "$ref": "secret.api_key"
+        },
+        "expectedRejectCode": "UNSAFE_BINDING_PATH"
+      },
+      {
+        "id": "auth_ref_blocked",
+        "expr": {
+          "$ref": "/data/auth/token"
+        },
+        "expectedRejectCode": "UNSAFE_BINDING_PATH"
+      },
+      {
+        "id": "unknown_op",
+        "expr": {
+          "op": "eval",
+          "args": [
+            "1+1"
+          ]
+        },
+        "expectedRejectCode": "EXPR_INVALID_AST"
+      }
+    ]
+  },
+  "semver_vectors": {
+    "valid_parse": [
+      {
+        "input": "0.0.0",
+        "major": 0,
+        "minor": 0,
+        "patch": 0,
+        "prerelease": [],
+        "build": []
+      },
+      {
+        "input": "1.2.3",
+        "major": 1,
+        "minor": 2,
+        "patch": 3,
+        "prerelease": [],
+        "build": []
+      },
+      {
+        "input": "1.0.0-alpha.1",
+        "major": 1,
+        "minor": 0,
+        "patch": 0,
+        "prerelease": [
+          "alpha",
+          "1"
+        ],
+        "build": []
+      },
+      {
+        "input": "1.0.0-0.3.7+exp.sha.5114f85",
+        "major": 1,
+        "minor": 0,
+        "patch": 0,
+        "prerelease": [
+          "0",
+          "3",
+          "7"
+        ],
+        "build": [
+          "exp",
+          "sha",
+          "5114f85"
+        ]
+      },
+      {
+        "input": "2.1.0-01a+001",
+        "major": 2,
+        "minor": 1,
+        "patch": 0,
+        "prerelease": [
+          "01a"
+        ],
+        "build": [
+          "001"
+        ]
+      }
+    ],
+    "invalid_parse": [
+      "",
+      "v1.0.0",
+      "1.0",
+      "01.2.3",
+      "1.02.3",
+      "1.2.03",
+      "1.0.0-01",
+      "1.0.0-",
+      "1.0.0+",
+      "1.2.3.4"
+    ],
+    "compare": [
+      {
+        "a": "1.0.0-alpha",
+        "b": "1.0.0-alpha.1",
+        "expected": -1
+      },
+      {
+        "a": "1.0.0-alpha.1",
+        "b": "1.0.0-alpha.beta",
+        "expected": -1
+      },
+      {
+        "a": "1.0.0-alpha.beta",
+        "b": "1.0.0-beta",
+        "expected": -1
+      },
+      {
+        "a": "1.0.0-beta",
+        "b": "1.0.0-beta.2",
+        "expected": -1
+      },
+      {
+        "a": "1.0.0-beta.2",
+        "b": "1.0.0-beta.11",
+        "expected": -1
+      },
+      {
+        "a": "1.0.0-beta.11",
+        "b": "1.0.0-rc.1",
+        "expected": -1
+      },
+      {
+        "a": "1.0.0-rc.1",
+        "b": "1.0.0",
+        "expected": -1
+      },
+      {
+        "a": "1.0.0+build.1",
+        "b": "1.0.0+build.99",
+        "expected": 0
+      },
+      {
+        "a": "2.0.0",
+        "b": "1.9.9",
+        "expected": 1
+      }
+    ],
+    "matches": [
+      {
+        "version": "1.5.0",
+        "req": "^1.2.3",
+        "expected": true
+      },
+      {
+        "version": "2.0.0",
+        "req": "^1.2.3",
+        "expected": false
+      },
+      {
+        "version": "0.2.9",
+        "req": "^0.2.3",
+        "expected": true
+      },
+      {
+        "version": "0.3.0",
+        "req": "^0.2.3",
+        "expected": false
+      },
+      {
+        "version": "0.0.3",
+        "req": "^0.0.3",
+        "expected": true
+      },
+      {
+        "version": "0.0.4",
+        "req": "^0.0.3",
+        "expected": false
+      },
+      {
+        "version": "1.2.9",
+        "req": "~1.2.3",
+        "expected": true
+      },
+      {
+        "version": "1.3.0",
+        "req": "~1.2.3",
+        "expected": false
+      },
+      {
+        "version": "1.5.0",
+        "req": ">=1.2.0, <2.0.0",
+        "expected": true
+      },
+      {
+        "version": "2.0.0",
+        "req": ">=1.2.0, <2.0.0",
+        "expected": false
+      },
+      {
+        "version": "1.2.3",
+        "req": "=1.2.3",
+        "expected": true
+      },
+      {
+        "version": "1.2.4",
+        "req": "=1.2.3",
+        "expected": false
+      },
+      {
+        "version": "2.0.0-alpha.1",
+        "req": ">=1.0.0",
+        "expected": false
+      },
+      {
+        "version": "1.2.3-beta.4",
+        "req": "^1.2.3-beta.2",
+        "expected": true
+      }
+    ],
+    "legacy_v1": [
+      {
+        "version": "v1",
+        "expected": true
+      },
+      {
+        "version": "1.0",
+        "expected": true
+      },
+      {
+        "version": "r20260101",
+        "expected": true
+      },
+      {
+        "version": "1.0.0",
+        "expected": false
+      },
+      {
+        "version": "",
+        "expected": false
+      }
+    ]
+  },
+  "negative_threat_cases": [
+    {
+      "caseId": "T01_string_schema_version",
+      "target": "surface",
+      "expectedRejectCode": "INVALID_SCHEMA_VERSION",
+      "input": {
+        "schemaVersion": "2.0",
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Text",
+            "props": {
+              "text": "hi"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T02_bool_schema_version",
+      "target": "surface",
+      "expectedRejectCode": "INVALID_SCHEMA_VERSION",
+      "input": {
+        "schemaVersion": true,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Text",
+            "props": {
+              "text": "hi"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T03_unknown_int_schema_version",
+      "target": "surface",
+      "expectedRejectCode": "INVALID_SCHEMA_VERSION",
+      "input": {
+        "schemaVersion": 3,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Text",
+            "props": {
+              "text": "hi"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T04_tier_2_forbidden",
+      "target": "manifest",
+      "expectedRejectCode": "FORBIDDEN_TIER",
+      "input": {
+        "schemaVersion": 2,
+        "tier": 2,
+        "extensionId": "ext.threat-test",
+        "publisher": "ext",
+        "name": "threat-test",
+        "displayName": "Threat Test",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": [
+          "desktop_egui",
+          "web_wasm_dom",
+          "android",
+          "ios"
+        ],
+        "permissions": [
+          "ui.slot.chat_header",
+          "usage.summary.read"
+        ],
+        "contributes": {
+          "slots": [
+            {
+              "contributionId": "c1",
+              "slotId": "chat.header.widgets",
+              "mutation": "append",
+              "title": "Test"
+            }
+          ]
+        },
+        "integrity": {
+          "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "catalogId": "aiagent.rich.v2",
+          "wasmAllowed": false,
+          "scriptAllowed": false
+        }
+      }
+    },
+    {
+      "caseId": "T05_expr_depth_gt_4",
+      "target": "surface",
+      "expectedRejectCode": "EXPR_DEPTH_EXCEEDED",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Column",
+            "children": [
+              "t"
+            ]
+          },
+          {
+            "id": "t",
+            "kind": "Text",
+            "visible": {
+              "$expr": {
+                "op": "not",
+                "arg": {
+                  "op": "not",
+                  "arg": {
+                    "op": "not",
+                    "arg": {
+                      "op": "not",
+                      "arg": true
+                    }
+                  }
+                }
+              }
+            },
+            "props": {
+              "text": "deep"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T06_expr_nodes_gt_16",
+      "target": "surface",
+      "expectedRejectCode": "EXPR_BUDGET_EXCEEDED",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Column",
+            "children": [
+              "t"
+            ]
+          },
+          {
+            "id": "t",
+            "kind": "Text",
+            "visible": {
+              "$expr": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "eq",
+                    "args": [
+                      1,
+                      1
+                    ]
+                  },
+                  {
+                    "op": "eq",
+                    "args": [
+                      2,
+                      2
+                    ]
+                  },
+                  {
+                    "op": "eq",
+                    "args": [
+                      3,
+                      3
+                    ]
+                  },
+                  {
+                    "op": "eq",
+                    "args": [
+                      4,
+                      4
+                    ]
+                  },
+                  {
+                    "op": "eq",
+                    "args": [
+                      5,
+                      5
+                    ]
+                  },
+                  {
+                    "op": "eq",
+                    "args": [
+                      6,
+                      6
+                    ]
+                  }
+                ]
+              }
+            },
+            "props": {
+              "text": "many"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T07_proto_traversal",
+      "target": "surface",
+      "expectedRejectCode": "UNSAFE_BINDING_PATH",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Text",
+            "props": {
+              "text": {
+                "$ref": "/data/__proto__/x"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T08_secret_api_key_binding",
+      "target": "surface",
+      "expectedRejectCode": "UNSAFE_BINDING_PATH",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Text",
+            "props": {
+              "binding": "secret.api_key"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T09_protected_slot_approval",
+      "target": "manifest",
+      "expectedRejectCode": "SLOT_PROTECTED_MUTATION_FORBIDDEN",
+      "input": {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "ext.threat-test",
+        "publisher": "ext",
+        "name": "threat-test",
+        "displayName": "Threat Test",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": [
+          "desktop_egui",
+          "web_wasm_dom",
+          "android",
+          "ios"
+        ],
+        "permissions": [
+          "ui.slot.chat_header",
+          "usage.summary.read"
+        ],
+        "contributes": {
+          "slots": [
+            {
+              "contributionId": "spoof",
+              "slotId": "protected.approval",
+              "mutation": "append",
+              "title": "Spoof"
+            }
+          ]
+        },
+        "integrity": {
+          "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "catalogId": "aiagent.rich.v2",
+          "wasmAllowed": false,
+          "scriptAllowed": false
+        }
+      }
+    },
+    {
+      "caseId": "T10_trusted_shell_auth",
+      "target": "manifest",
+      "expectedRejectCode": "SLOT_PROTECTED_MUTATION_FORBIDDEN",
+      "input": {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "ext.threat-test",
+        "publisher": "ext",
+        "name": "threat-test",
+        "displayName": "Threat Test",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": [
+          "desktop_egui",
+          "web_wasm_dom",
+          "android",
+          "ios"
+        ],
+        "permissions": [
+          "ui.slot.chat_header",
+          "usage.summary.read"
+        ],
+        "contributes": {
+          "slots": [
+            {
+              "contributionId": "spoof",
+              "slotId": "trusted_shell.auth",
+              "mutation": "append",
+              "title": "Spoof"
+            }
+          ]
+        },
+        "integrity": {
+          "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "catalogId": "aiagent.rich.v2",
+          "wasmAllowed": false,
+          "scriptAllowed": false
+        }
+      }
+    },
+    {
+      "caseId": "T11_reserved_extension_id",
+      "target": "manifest",
+      "expectedRejectCode": "NAMESPACE_VIOLATION",
+      "input": {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "builtin.evil-ext",
+        "publisher": "ext",
+        "name": "threat-test",
+        "displayName": "Threat Test",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": [
+          "desktop_egui",
+          "web_wasm_dom",
+          "android",
+          "ios"
+        ],
+        "permissions": [
+          "ui.slot.chat_header",
+          "usage.summary.read"
+        ],
+        "contributes": {
+          "slots": [
+            {
+              "contributionId": "c1",
+              "slotId": "chat.header.widgets",
+              "mutation": "append",
+              "title": "Test"
+            }
+          ]
+        },
+        "integrity": {
+          "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "catalogId": "aiagent.rich.v2",
+          "wasmAllowed": false,
+          "scriptAllowed": false
+        }
+      }
+    },
+    {
+      "caseId": "T12_invoke_tool_banned",
+      "target": "manifest",
+      "expectedRejectCode": "FORBIDDEN_ACTION_KIND",
+      "input": {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "ext.threat-test",
+        "publisher": "ext",
+        "name": "threat-test",
+        "displayName": "Threat Test",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": [
+          "desktop_egui",
+          "web_wasm_dom",
+          "android",
+          "ios"
+        ],
+        "permissions": [
+          "ui.slot.chat_header",
+          "usage.summary.read"
+        ],
+        "contributes": {
+          "slots": [],
+          "commands": [
+            {
+              "commandId": "ext.threat-test:cmd:bad",
+              "title": "Bad",
+              "actionKind": "invoke_tool",
+              "toolKey": "mcp.shell.exec"
+            }
+          ]
+        },
+        "integrity": {
+          "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "catalogId": "aiagent.rich.v2",
+          "wasmAllowed": false,
+          "scriptAllowed": false
+        }
+      }
+    },
+    {
+      "caseId": "T13_script_tag_injection",
+      "target": "surface",
+      "expectedRejectCode": "HTML_INJECTION_FORBIDDEN",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Text",
+            "props": {
+              "text": "<script>alert(1)</script>"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T14_javascript_uri_injection",
+      "target": "surface",
+      "expectedRejectCode": "HTML_INJECTION_FORBIDDEN",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Text",
+            "props": {
+              "text": "javascript:alert(1)"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T15_artifact_ref_dynamic_expr",
+      "target": "surface",
+      "expectedRejectCode": "DYNAMIC_RESOURCE_REF_FORBIDDEN",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Image",
+            "props": {
+              "artifactRef": {
+                "$expr": {
+                  "op": "concat",
+                  "args": [
+                    "artifact:",
+                    "img"
+                  ]
+                }
+              },
+              "alt": "img"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T16_password_input_forbidden",
+      "target": "surface",
+      "expectedRejectCode": "FORBIDDEN_PASSWORD_INPUT",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "TextInput",
+            "props": {
+              "label": "Secret",
+              "inputType": "password"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T17_nodes_gt_256",
+      "target": "surface",
+      "expectedRejectCode": "MAX_NODES_EXCEEDED",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Column",
+            "children": [
+              "g0",
+              "g1",
+              "g2",
+              "g3",
+              "g4"
+            ]
+          },
+          {
+            "id": "g0",
+            "kind": "Column",
+            "children": [
+              "l0",
+              "l1",
+              "l2",
+              "l3",
+              "l4",
+              "l5",
+              "l6",
+              "l7",
+              "l8",
+              "l9",
+              "l10",
+              "l11",
+              "l12",
+              "l13",
+              "l14",
+              "l15",
+              "l16",
+              "l17",
+              "l18",
+              "l19",
+              "l20",
+              "l21",
+              "l22",
+              "l23",
+              "l24",
+              "l25",
+              "l26",
+              "l27",
+              "l28",
+              "l29",
+              "l30",
+              "l31",
+              "l32",
+              "l33",
+              "l34",
+              "l35",
+              "l36",
+              "l37",
+              "l38",
+              "l39",
+              "l40",
+              "l41",
+              "l42",
+              "l43",
+              "l44",
+              "l45",
+              "l46",
+              "l47",
+              "l48",
+              "l49",
+              "l50"
+            ]
+          },
+          {
+            "id": "l0",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l1",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l2",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l3",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l4",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l5",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l6",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l7",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l8",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l9",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l10",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l11",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l12",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l13",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l14",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l15",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l16",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l17",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l18",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l19",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l20",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l21",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l22",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l23",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l24",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l25",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l26",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l27",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l28",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l29",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l30",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l31",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l32",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l33",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l34",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l35",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l36",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l37",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l38",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l39",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l40",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l41",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l42",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l43",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l44",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l45",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l46",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l47",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l48",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l49",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l50",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "g1",
+            "kind": "Column",
+            "children": [
+              "l51",
+              "l52",
+              "l53",
+              "l54",
+              "l55",
+              "l56",
+              "l57",
+              "l58",
+              "l59",
+              "l60",
+              "l61",
+              "l62",
+              "l63",
+              "l64",
+              "l65",
+              "l66",
+              "l67",
+              "l68",
+              "l69",
+              "l70",
+              "l71",
+              "l72",
+              "l73",
+              "l74",
+              "l75",
+              "l76",
+              "l77",
+              "l78",
+              "l79",
+              "l80",
+              "l81",
+              "l82",
+              "l83",
+              "l84",
+              "l85",
+              "l86",
+              "l87",
+              "l88",
+              "l89",
+              "l90",
+              "l91",
+              "l92",
+              "l93",
+              "l94",
+              "l95",
+              "l96",
+              "l97",
+              "l98",
+              "l99",
+              "l100"
+            ]
+          },
+          {
+            "id": "l51",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l52",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l53",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l54",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l55",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l56",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l57",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l58",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l59",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l60",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l61",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l62",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l63",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l64",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l65",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l66",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l67",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l68",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l69",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l70",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l71",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l72",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l73",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l74",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l75",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l76",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l77",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l78",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l79",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l80",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l81",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l82",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l83",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l84",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l85",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l86",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l87",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l88",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l89",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l90",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l91",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l92",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l93",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l94",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l95",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l96",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l97",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l98",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l99",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l100",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "g2",
+            "kind": "Column",
+            "children": [
+              "l101",
+              "l102",
+              "l103",
+              "l104",
+              "l105",
+              "l106",
+              "l107",
+              "l108",
+              "l109",
+              "l110",
+              "l111",
+              "l112",
+              "l113",
+              "l114",
+              "l115",
+              "l116",
+              "l117",
+              "l118",
+              "l119",
+              "l120",
+              "l121",
+              "l122",
+              "l123",
+              "l124",
+              "l125",
+              "l126",
+              "l127",
+              "l128",
+              "l129",
+              "l130",
+              "l131",
+              "l132",
+              "l133",
+              "l134",
+              "l135",
+              "l136",
+              "l137",
+              "l138",
+              "l139",
+              "l140",
+              "l141",
+              "l142",
+              "l143",
+              "l144",
+              "l145",
+              "l146",
+              "l147",
+              "l148",
+              "l149",
+              "l150"
+            ]
+          },
+          {
+            "id": "l101",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l102",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l103",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l104",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l105",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l106",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l107",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l108",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l109",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l110",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l111",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l112",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l113",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l114",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l115",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l116",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l117",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l118",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l119",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l120",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l121",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l122",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l123",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l124",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l125",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l126",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l127",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l128",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l129",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l130",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l131",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l132",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l133",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l134",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l135",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l136",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l137",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l138",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l139",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l140",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l141",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l142",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l143",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l144",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l145",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l146",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l147",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l148",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l149",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l150",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "g3",
+            "kind": "Column",
+            "children": [
+              "l151",
+              "l152",
+              "l153",
+              "l154",
+              "l155",
+              "l156",
+              "l157",
+              "l158",
+              "l159",
+              "l160",
+              "l161",
+              "l162",
+              "l163",
+              "l164",
+              "l165",
+              "l166",
+              "l167",
+              "l168",
+              "l169",
+              "l170",
+              "l171",
+              "l172",
+              "l173",
+              "l174",
+              "l175",
+              "l176",
+              "l177",
+              "l178",
+              "l179",
+              "l180",
+              "l181",
+              "l182",
+              "l183",
+              "l184",
+              "l185",
+              "l186",
+              "l187",
+              "l188",
+              "l189",
+              "l190",
+              "l191",
+              "l192",
+              "l193",
+              "l194",
+              "l195",
+              "l196",
+              "l197",
+              "l198",
+              "l199",
+              "l200"
+            ]
+          },
+          {
+            "id": "l151",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l152",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l153",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l154",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l155",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l156",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l157",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l158",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l159",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l160",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l161",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l162",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l163",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l164",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l165",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l166",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l167",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l168",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l169",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l170",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l171",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l172",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l173",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l174",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l175",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l176",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l177",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l178",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l179",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l180",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l181",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l182",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l183",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l184",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l185",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l186",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l187",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l188",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l189",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l190",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l191",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l192",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l193",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l194",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l195",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l196",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l197",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l198",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l199",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l200",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "g4",
+            "kind": "Column",
+            "children": [
+              "l201",
+              "l202",
+              "l203",
+              "l204",
+              "l205",
+              "l206",
+              "l207",
+              "l208",
+              "l209",
+              "l210",
+              "l211",
+              "l212",
+              "l213",
+              "l214",
+              "l215",
+              "l216",
+              "l217",
+              "l218",
+              "l219",
+              "l220",
+              "l221",
+              "l222",
+              "l223",
+              "l224",
+              "l225",
+              "l226",
+              "l227",
+              "l228",
+              "l229",
+              "l230",
+              "l231",
+              "l232",
+              "l233",
+              "l234",
+              "l235",
+              "l236",
+              "l237",
+              "l238",
+              "l239",
+              "l240",
+              "l241",
+              "l242",
+              "l243",
+              "l244",
+              "l245",
+              "l246",
+              "l247",
+              "l248",
+              "l249",
+              "l250"
+            ]
+          },
+          {
+            "id": "l201",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l202",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l203",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l204",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l205",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l206",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l207",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l208",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l209",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l210",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l211",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l212",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l213",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l214",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l215",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l216",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l217",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l218",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l219",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l220",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l221",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l222",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l223",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l224",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l225",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l226",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l227",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l228",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l229",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l230",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l231",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l232",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l233",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l234",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l235",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l236",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l237",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l238",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l239",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l240",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l241",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l242",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l243",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l244",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l245",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l246",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l247",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l248",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l249",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          },
+          {
+            "id": "l250",
+            "kind": "Text",
+            "props": {
+              "text": "x"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "caseId": "T18_unknown_field_surface",
+      "target": "surface",
+      "expectedRejectCode": "UNKNOWN_FIELD",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "Text",
+            "props": {
+              "text": "hi"
+            }
+          }
+        ],
+        "unexpectedField": 123
+      }
+    },
+    {
+      "caseId": "T19_string_when_forbidden",
+      "target": "manifest",
+      "expectedRejectCode": "STRING_WHEN_FORBIDDEN",
+      "input": {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "ext.threat-test",
+        "publisher": "ext",
+        "name": "threat-test",
+        "displayName": "Threat Test",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": [
+          "desktop_egui",
+          "web_wasm_dom",
+          "android",
+          "ios"
+        ],
+        "permissions": [
+          "ui.slot.chat_header",
+          "usage.summary.read"
+        ],
+        "contributes": {
+          "slots": [
+            {
+              "contributionId": "s1",
+              "slotId": "chat.header.widgets",
+              "mutation": "append",
+              "title": "Bad When",
+              "when": "section == 'chat'"
+            }
+          ]
+        },
+        "integrity": {
+          "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "catalogId": "aiagent.rich.v2",
+          "wasmAllowed": false,
+          "scriptAllowed": false
+        }
+      }
+    },
+    {
+      "caseId": "T20_wasm_allowed_true",
+      "target": "manifest",
+      "expectedRejectCode": "CODE_EXECUTION_FORBIDDEN",
+      "input": {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "ext.threat-test",
+        "publisher": "ext",
+        "name": "threat-test",
+        "displayName": "Threat Test",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": [
+          "desktop_egui",
+          "web_wasm_dom",
+          "android",
+          "ios"
+        ],
+        "permissions": [
+          "ui.slot.chat_header",
+          "usage.summary.read"
+        ],
+        "contributes": {
+          "slots": [
+            {
+              "contributionId": "c1",
+              "slotId": "chat.header.widgets",
+              "mutation": "append",
+              "title": "Test"
+            }
+          ]
+        },
+        "integrity": {
+          "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "catalogId": "aiagent.rich.v2",
+          "wasmAllowed": true,
+          "scriptAllowed": false
+        }
+      }
+    },
+    {
+      "caseId": "T21_non_canonical_capability",
+      "target": "manifest",
+      "expectedRejectCode": "INVALID_CAPABILITY_ID",
+      "input": {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "ext.threat-test",
+        "publisher": "ext",
+        "name": "threat-test",
+        "displayName": "Threat Test",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": [
+          "desktop_egui",
+          "web_wasm_dom",
+          "android",
+          "ios"
+        ],
+        "permissions": [
+          "read_everything"
+        ],
+        "contributes": {
+          "slots": [
+            {
+              "contributionId": "c1",
+              "slotId": "chat.header.widgets",
+              "mutation": "append",
+              "title": "Test"
+            }
+          ]
+        },
+        "integrity": {
+          "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "catalogId": "aiagent.rich.v2",
+          "wasmAllowed": false,
+          "scriptAllowed": false
+        }
+      }
+    },
+    {
+      "caseId": "T22_data_write_path_forbidden",
+      "target": "surface",
+      "expectedRejectCode": "UNSAFE_STATE_WRITE_PATH",
+      "input": {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "threat-test",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "fallback",
+        "actions": [],
+        "nodes": [
+          {
+            "id": "r",
+            "kind": "TextInput",
+            "props": {
+              "label": "Hack",
+              "bind": "/data/usage/cost"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
