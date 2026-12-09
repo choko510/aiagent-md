@@ -1,14 +1,19 @@
 pub mod activity;
 pub mod browser_observe;
+pub mod capability_engine;
 pub mod chat;
+pub mod compatibility;
+pub mod extension_host;
 pub mod idempotency;
 pub mod navigation;
 pub mod ports;
 pub mod product_workspace;
 pub mod reducer;
+pub mod reference_extensions;
 pub mod session;
 pub mod sse;
 pub mod studio;
+pub mod sync_v2;
 
 pub use activity::{
     ActivityBadgeCounts, ActivityFilter, ActivityItem, ActivityItemKind, ApprovalItem,
@@ -20,12 +25,28 @@ pub use browser_observe::{
     BrowserObserveState, FrameBuffer, ObserveFrameMeta, ObserveFreshness, ObserveRejectReason,
     TakeoverTrustedState,
 };
+pub use capability_engine::{
+    ActionDenyReason, ActionEngine, ActionExecutionContext, ActionOutcome, ActionScope, ActionStep,
+    ApprovalIntentBinding, ApprovalTier, BusEvent, CapabilityRegistryV2, CapabilitySpecV2,
+    EVENT_DEDUP_RING_CAPACITY, EventBusError, EventBusV2, ExtensionKvStore, KvEntry, KvError,
+    MAX_EVENTS_PER_SEC_PER_EXT, MultiStepAction, PublishOutcome, StepExecutionResult,
+};
 pub use chat::{
     ActiveRunSnapshot, AttachmentDraft, AttachmentUploadStatus, ChatManagementState, ChatMessage,
     ChatTimelineState, DEFAULT_IME_GRACE_MS, DeliveryStatus, ImeCompositionGuard,
     KeysetCursorState, KeysetPageInfo, MAX_RECENT_FINALIZED_RUNS, MessageRole,
     RunStateApplyOutcome, ScrollAnchor, StreamCursor, StreamDeltaInput, StreamingRunBuffer,
     VirtualWindow, VirtualizerState, estimate_message_height,
+};
+pub use compatibility::{
+    CascadeDisableImpact, CompatibilityDiagnostic, CompatibilityEngine, CompositionContext,
+    CompositionPlan, ConflictCategory, DiagnosticSeverity, ExtensionCandidate,
+    HOST_RESERVED_SHORTCUTS, MIN_TOUCH_TARGET_PX, NARROW_MOBILE_VIEWPORT_PX, PairwiseRiskEntry,
+    WCAG_AA_TEXT_CONTRAST, WCAG_AA_UI_CONTRAST, find_directed_cycle,
+};
+pub use extension_host::{
+    ExtensionHost, ExtensionHostError, HostMutationOp, HostMutationRecord, HostSlotPolicy,
+    RegisteredContribution, SlotRenderPlan, UserSlotPreferences, default_slot_visible_cap,
 };
 pub use idempotency::{
     DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError, IdempotencyTracker, MAX_COMPLETED_GEN_ENTRIES,
@@ -46,6 +67,13 @@ pub use reducer::{
     Action, AppState, ApprovalSettleResult, Effect, logout_and_purge, reduce,
     switch_account_or_workspace,
 };
+pub use reference_extensions::{
+    ALL_REFERENCE_EXTENSION_JSONS, EXT_AGENT_PROGRESS_JSON, EXT_CONTEXT_METER_JSON,
+    EXT_COST_TRACKER_JSON, EXT_CUSTOM_HOME_JSON, EXT_MESSAGE_TRANSLATOR_JSON,
+    EXT_QUICK_PROMPTS_JSON, agent_progress_manifest, all_reference_extension_candidates,
+    all_reference_extensions, context_meter_manifest, cost_tracker_manifest, custom_home_manifest,
+    message_translator_manifest, quick_prompts_manifest,
+};
 pub use session::{
     AuthMode, AuthStatus, AuthenticatedSessionInput, Capabilities, ScopeEpoch, SessionState,
 };
@@ -57,6 +85,10 @@ pub use sse::{
 pub use studio::{
     MAX_STUDIO_REPAIR_ATTEMPTS, StudioDraft, StudioError, StudioPackageKind, StudioReleaseRecord,
     StudioReleaseStatus, StudioState,
+};
+pub use sync_v2::{
+    AppliedConfig, DesiredConfig, DeviceOverrides, LogoutPurgeReport, RevocationTombstoneStore,
+    SyncEngineV2, SyncReconcileOutcome, SyncV2Error,
 };
 
 pub use product_workspace::{
