@@ -407,6 +407,13 @@ def test_migration_0066_forced_rls_all_seven_tables(pg: PgEnv, dbs: dict[str, Da
                 " VALUES (%s,%s,%s,%s,'unauth.pkg','1.0.0','client-ui','pub',%s)",
                 (uuid7(), target_tid, target_uid, target_wid, _sha("e")),
             ),
+            (
+                "ui_capability_runtime_guard",
+                "INSERT INTO agent.ui_capability_runtime_guard"
+                " (tenant_id, owner_user_id, workspace_id, guard_kind, guard_key, payload_json, expires_at)"
+                " VALUES (%s,%s,%s,'rate_limit','rls.ext:rl','{}'::jsonb,now() + interval '1 minute')",
+                (target_tid, target_uid, target_wid),
+            ),
         ]
 
     # Unauthorized contexts: (1) missing owner_user_id, (2) cross-tenant t2, (3) same-tenant different user
@@ -639,9 +646,9 @@ def test_postgres_ui_customization_v2_store_full_persistence_and_rls(
     """P0-1 & P1-6: Standalone PostgresUiCustomizationV2Store persists across all 7 tables + RLS."""
     from aiagent_core.commands import Scope
     from aiagent_core.ui_customization_v2 import (
+        REFERENCE_EXTENSIONS,
         InMemoryUiCustomizationV2Store,
         PostgresUiCustomizationV2Store,
-        REFERENCE_EXTENSIONS,
         UiCustomizationV2Error,
     )
 
@@ -790,3 +797,249 @@ def test_postgres_ui_customization_v2_store_full_persistence_and_rls(
     installed = fresh_store.install_marketplace_package(s1, package_id=pkg["id"])
     assert installed["extensionId"] == "acme.pg-child"
     assert installed["status"] == "PENDING_APPROVAL"
+
+
+def test_r10_01_pg_multi_worker_rate_limit_idempotency_and_real_adapters(
+    pg: PgEnv, dbs: dict[str, Database], tenant: dict[str, str]
+) -> None:
+    """Verify P2-1 multi-worker PG rate-limit/idempotency + R10-01 real PG capability adapters."""
+    import copy
+
+    from aiagent_core.commands import Scope
+    from aiagent_core.ui_customization_v2 import (
+        REFERENCE_EXTENSIONS,
+        CapabilityDispatcherV2,
+        CapabilityRuntimeTracker,
+        PostgresUiCustomizationV2Store,
+        UiCustomizationV2Error,
+        build_production_capability_services,
+    )
+
+    owner_db = dbs["owner"]
+    api_db = dbs["api"]
+    t1, u1, w1 = tenant["tenantId"], tenant["userId"], tenant["workspaceId"]
+    t2_info = admin.provision_tenant(pg.owner)
+    t2, u2, w2 = t2_info["tenantId"], t2_info["userId"], t2_info["workspaceId"]
+    s1 = Scope(tenant_id=t1, user_id=u1, workspace_id=w1)
+    s2 = Scope(tenant_id=t2, user_id=u2, workspace_id=w2)
+
+    # Seed real channel, messages, task, run, and model_attempt in PostgreSQL for s1
+    space_id, ch_id, msg_id = uuid7(), uuid7(), uuid7()
+    task_id, run_id, ma_id = uuid7(), uuid7(), uuid7()
+    with owner_db.tx() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO agent.ui_spaces (id, tenant_id, owner_user_id, workspace_id, kind, name)
+            VALUES (%s, %s, %s, %s, 'personal', 'PG Prod Chat')
+            """,
+            (space_id, t1, u1, w1),
+        )
+        cur.execute(
+            """
+            INSERT INTO agent.ui_channels (id, tenant_id, owner_user_id, workspace_id, space_id, kind, name, is_default)
+            VALUES (%s, %s, %s, %s, %s, 'main', 'general', true)
+            """,
+            (ch_id, t1, u1, w1, space_id),
+        )
+        cur.execute(
+            """
+            INSERT INTO agent.ui_messages (id, space_id, channel_id, tenant_id, owner_user_id, workspace_id, role, content)
+            VALUES (%s, %s, %s, %s, %s, %s, 'user', 'Real PG message for context usage metering')
+            """,
+            (msg_id, space_id, ch_id, t1, u1, w1),
+        )
+        cur.execute(
+            """
+            INSERT INTO agent.tasks (tenant_id, id, owner_user_id, workspace_id, status_code)
+            VALUES (%s, %s, %s, %s, 'RUNNING')
+            """,
+            (t1, task_id, u1, w1),
+        )
+        cur.execute(
+            """
+            INSERT INTO agent.task_goal_revisions (tenant_id, task_id, revision, goal_text, goal_sha256, created_by_user_id)
+            VALUES (%s, %s, 1, 'Analyze telemetry', %s, %s)
+            """,
+            (t1, task_id, "a" * 64, u1),
+        )
+        cur.execute(
+            """
+            INSERT INTO agent.runs (tenant_id, id, task_id, attempt_no, input_goal_revision, status_code, tokens_used, model_calls)
+            VALUES (%s, %s, %s, 1, 1, 'RUNNING', 1500, 3)
+            """,
+            (t1, run_id, task_id),
+        )
+        cur.execute(
+            "UPDATE agent.tasks SET active_run_id = %s WHERE tenant_id = %s AND id = %s",
+            (run_id, t1, task_id),
+        )
+        cur.execute(
+            """
+            INSERT INTO agent.model_attempts
+              (tenant_id, id, task_id, run_id, stream, request_identity, model_key, run_lease_epoch,
+               goal_revision, admitted, status_code, input_tokens, output_tokens, usage_quality)
+            VALUES (%s, %s, %s, %s, 'default', %s, 'gemini-2.5-pro', 1, 1, true, 'COMPLETED', 1000, 500, 'MEASURED')
+            """,
+            (t1, ma_id, task_id, run_id, "b" * 64),
+        )
+
+    class _FakeModelInvoker:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def studio_complete(self, **kwargs: object) -> dict[str, object]:
+            self.calls += 1
+            return {"text": f"訳文-{self.calls}", "model": "gemini-2.5-flash"}
+
+    inv = _FakeModelInvoker()
+    # Two independent worker instances (separate PostgresUiCustomizationV2Store & separate in-memory trackers!)
+    store_w1 = PostgresUiCustomizationV2Store(api_db)
+    store_w2 = PostgresUiCustomizationV2Store(api_db)
+
+    rels: dict[str, dict[str, object]] = {}
+    for ext_id in (
+        "ext.context-meter",
+        "ext.cost-tracker",
+        "ext.message-translator",
+        "ext.quick-prompts",
+        "ext.agent-progress",
+    ):
+        r = store_w1.create_release(
+            s1,
+            extension_id=ext_id,
+            version="1.0.0",
+            package_kind="client-ui",
+            manifest=copy.deepcopy(REFERENCE_EXTENSIONS[ext_id]),
+        )
+        store_w1.approve_release(
+            s1,
+            release_id=str(r["releaseId"]),
+            expected_artifact_sha256=str(r["artifactSha256"]),
+            approved_capabilities=list(r["permissions"]),
+        )
+        st_rev = store_w1.get_state(s1)["configRevision"]
+        store_w1.activate_release(
+            s1,
+            release_id=str(r["releaseId"]),
+            expected_artifact_sha256=str(r["artifactSha256"]),
+            expected_config_revision=st_rev,
+        )
+        rels[ext_id] = r
+
+    svcs = build_production_capability_services(lambda: api_db, model_studio_invoker=inv)
+    disp_w1 = CapabilityDispatcherV2(store_w1, tracker=CapabilityRuntimeTracker(), **svcs)
+    disp_w2 = CapabilityDispatcherV2(store_w2, tracker=CapabilityRuntimeTracker(), **svcs)
+
+    # 1. Real PG ProductionUsageService, ProductionAgentService, ProductionContextService, ProductionChatService
+    usage_res = disp_w1.execute(
+        s1,
+        extension_id="ext.cost-tracker",
+        capability_id="usage.summary.read",
+        release_sha256=str(rels["ext.cost-tracker"]["artifactSha256"]),
+        revocation_epoch=1,
+    )["result"]
+    assert usage_res["totalTasks"] == 1
+    assert usage_res["totalRuns"] == 1
+    assert usage_res["totalModelCalls"] == 3
+    assert usage_res["inputTokens"] == 1000
+    assert usage_res["outputTokens"] == 500
+    assert usage_res["totalTokens"] == 1500
+    assert usage_res["source"] == "postgres"
+
+    agent_res = disp_w2.execute(
+        s1,
+        extension_id="ext.agent-progress",
+        capability_id="agent.task.read",
+        release_sha256=str(rels["ext.agent-progress"]["artifactSha256"]),
+        revocation_epoch=1,
+    )["result"]
+    assert agent_res["total"] == 1
+    assert agent_res["tasks"][0]["taskId"] == task_id
+    assert agent_res["tasks"][0]["tokensUsed"] == 1500
+
+    ctx_res = disp_w1.execute(
+        s1,
+        extension_id="ext.context-meter",
+        capability_id="context.usage.read",
+        release_sha256=str(rels["ext.context-meter"]["artifactSha256"]),
+        revocation_epoch=1,
+    )["result"]
+    assert ctx_res["channelId"] == ch_id
+    assert ctx_res["messageCount"] == 1
+    assert ctx_res["estimatedTokens"] > 0
+    assert ctx_res["source"] == "postgres"
+
+    send_res = disp_w2.execute(
+        s1,
+        extension_id="ext.quick-prompts",
+        capability_id="chat.messages.send",
+        release_sha256=str(rels["ext.quick-prompts"]["artifactSha256"]),
+        revocation_epoch=1,
+        payload={"channelId": ch_id, "text": "PG real message send"},
+        user_confirmed=True,
+        idempotency_key="pg-send-idem-1",
+    )["result"]
+    assert send_res["sent"] is True
+    assert send_res["source"] == "postgres"
+
+    # 2. Multi-worker PG idempotency replay: Worker 1 compacts, Worker 2 replays identical Idempotency-Key
+    cmp1 = disp_w1.execute(
+        s1,
+        extension_id="ext.context-meter",
+        capability_id="context.compact.run",
+        release_sha256=str(rels["ext.context-meter"]["artifactSha256"]),
+        revocation_epoch=1,
+        payload={"channelId": ch_id},
+        user_confirmed=True,
+        idempotency_key="pg-compact-idem-1",
+    )
+    cmp2 = disp_w2.execute(
+        s1,
+        extension_id="ext.context-meter",
+        capability_id="context.compact.run",
+        release_sha256=str(rels["ext.context-meter"]["artifactSha256"]),
+        revocation_epoch=1,
+        payload={"channelId": ch_id},
+        user_confirmed=True,
+        idempotency_key="pg-compact-idem-1",
+    )
+    assert cmp2 == cmp1
+    assert cmp1["result"]["messagesSummarized"] == 2
+
+    # 3. Multi-worker PG T-11 rate limit: 12 on Worker 1 + 8 on Worker 2 = 20 OK; 21st on Worker 2 -> 429
+    tr_sha = str(rels["ext.message-translator"]["artifactSha256"])
+    for i in range(12):
+        r = disp_w1.execute(
+            s1,
+            extension_id="ext.message-translator",
+            capability_id="chat.message.translate",
+            release_sha256=tr_sha,
+            revocation_epoch=1,
+            payload={"text": f"w1 msg {i}", "targetLanguage": "ja"},
+        )
+        assert r["ok"] is True
+    for i in range(8):
+        r = disp_w2.execute(
+            s1,
+            extension_id="ext.message-translator",
+            capability_id="chat.message.translate",
+            release_sha256=tr_sha,
+            revocation_epoch=1,
+            payload={"text": f"w2 msg {i}", "targetLanguage": "ja"},
+        )
+        assert r["ok"] is True
+    with pytest.raises(UiCustomizationV2Error) as exc_rl:
+        disp_w2.execute(
+            s1,
+            extension_id="ext.message-translator",
+            capability_id="chat.message.translate",
+            release_sha256=tr_sha,
+            revocation_epoch=1,
+            payload={"text": "w2 msg 21", "targetLanguage": "ja"},
+        )
+    assert exc_rl.value.http_status == 429
+    assert exc_rl.value.code == "RATE_LIMITED"
+
+    # 4. Cross-tenant isolation: s2 sees zero usage/tasks
+    assert svcs["usage_service"].read_summary(s2, {})["totalTasks"] == 0
+    assert svcs["agent_service"].read_tasks(s2, {})["total"] == 0

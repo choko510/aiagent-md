@@ -12,6 +12,7 @@ import copy
 import hashlib
 import inspect
 import json
+import math
 import re
 import threading
 import time
@@ -22,8 +23,6 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
-from aiagent_core.commands import Scope
-from aiagent_core.db import Database
 from aiagent_domain import uuid7
 from aiagent_domain.semver import SemVerError, compare_semver, matches_req, parse_semver
 from aiagent_domain.ui_ir import contrast_ratio
@@ -32,7 +31,6 @@ from aiagent_domain.ui_ir_v2 import (
     EXCLUSIVE_SLOT_IDS,
     EXTENSION_ID_RE,
     HARD_ACTIVE_EXTENSIONS_CAP,
-    MAX_EVENT_HOPS,
     MAX_EVENT_SUBS_PER_EXT,
     MAX_EXPANDED_NODES_PER_SURFACE,
     MAX_GLOBAL_EVENT_SUBS,
@@ -48,8 +46,10 @@ from aiagent_domain.ui_ir_v2 import (
     SOFT_ACTIVE_EXTENSIONS_CAP,
     STABLE_SLOT_IDS,
     validate_manifest_v2,
-    validate_surface_v2,
 )
+
+from aiagent_core.commands import Scope
+from aiagent_core.db import Database
 
 # ---------------------------------------------------------------------------
 # Constants & Errors
@@ -244,8 +244,28 @@ class UiCustomizationV2Error(Exception):
         self.detail = detail or {}
 
 
+def _normalize_canonical_json(obj: Any) -> Any:
+    """Normalize whole-number floats (e.g. 1.0 -> 1, -0.0 -> 0) and reject non-finite floats (P2-3)."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise UiCustomizationV2Error("NON_FINITE_NUMBER", 422)
+        if obj.is_integer():
+            return int(obj)
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _normalize_canonical_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_canonical_json(v) for v in obj]
+    return obj
+
+
 def canonical_sha256(obj: Any) -> str:
-    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    normalized = _normalize_canonical_json(obj)
+    encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -318,9 +338,8 @@ def _validate_theme_manifest_v2(extension_id: str, manifest: Mapping[str, Any]) 
                 stack.append(v)
         elif isinstance(cur, list):
             stack.extend(cur)
-        elif isinstance(cur, str):
-            if any(pat.search(cur) for pat in _THEME_UNSAFE_PATTERNS):
-                raise UiCustomizationV2Error("UNSAFE_THEME_CONTENT", 422)
+        elif isinstance(cur, str) and any(pat.search(cur) for pat in _THEME_UNSAFE_PATTERNS):
+            raise UiCustomizationV2Error("UNSAFE_THEME_CONTENT", 422)
 
     colors = manifest.get("colors")
     if colors is None and isinstance(manifest.get("tokens"), Mapping):
@@ -689,8 +708,9 @@ def compose_configuration(
 
         # Category 5: Storage quota metadata check
         kv_meta = rel.get("storageQuota")
-        if isinstance(kv_meta, Mapping):
-            if int(kv_meta.get("bytes", 0)) > MAX_KV_BYTES_PER_EXT or int(kv_meta.get("keys", 0)) > MAX_KV_KEYS_PER_EXT:
+        if isinstance(kv_meta, Mapping) and (
+            int(kv_meta.get("bytes", 0)) > MAX_KV_BYTES_PER_EXT or int(kv_meta.get("keys", 0)) > MAX_KV_KEYS_PER_EXT
+        ):
                 add_diag(DiagnosticSeverity.BLOCKED, 5, "STORAGE_QUOTA_EXCEEDED", f"{ext_id} exceeds 64 KiB / 32 keys KV quota", extensionId=ext_id)
 
         # Category 7: Event pub/sub static cycle & subscription caps
@@ -834,12 +854,15 @@ def compose_configuration(
                 )
 
     group_rank = {"primary": 10, "secondary": 50, "standard": 50, "utility": 90}
-    for slot_id, entries in sorted(slot_entries.items()):
-        if slot_id in EXCLUSIVE_SLOT_IDS and slot_id in owners_map:
-            entries = [e for e in entries if e["extensionId"] == owners_map[slot_id]]
+    for slot_id, raw_entries in sorted(slot_entries.items()):
+        filtered_entries = (
+            [e for e in raw_entries if e["extensionId"] == owners_map[slot_id]]
+            if slot_id in EXCLUSIVE_SLOT_IDS and slot_id in owners_map
+            else raw_entries
+        )
 
         ordered = sorted(
-            entries,
+            filtered_entries,
             key=lambda e: (
                 group_rank.get(e["priorityGroup"], 50),
                 max(-1000, min(1000, e["orderWeight"])),
@@ -922,8 +945,8 @@ def _build_reference_extensions() -> dict[str, dict[str, Any]]:
             "schemaVersion": 2,
             "tier": 1,
             "extensionId": ext_id,
-            "publisher": ext_id.split(".")[0],
-            "name": ext_id.split(".")[1],
+            "publisher": ext_id.split(".", 1)[0],
+            "name": ext_id.split(".", 1)[1],
             "displayName": display_name,
             "version": "1.0.0",
             "minHostVersion": "2.0.0",
@@ -1244,9 +1267,8 @@ def _validate_kv_key_and_value(key: str, value: Any) -> int:
                 stack.append(nv)
         elif isinstance(cur, list):
             stack.extend(cur)
-        elif isinstance(cur, str):
-            if any(pat.search(cur) for pat in SECRET_REDACT_PATTERNS):
-                raise UiCustomizationV2Error("UNSAFE_KV_VALUE", 400)
+        elif isinstance(cur, str) and any(pat.search(cur) for pat in SECRET_REDACT_PATTERNS):
+            raise UiCustomizationV2Error("UNSAFE_KV_VALUE", 400)
 
     raw_text = encoded.decode("utf-8", errors="ignore")
     if any(pat.search(raw_text) for pat in SECRET_REDACT_PATTERNS):
@@ -3387,6 +3409,132 @@ class PostgresUiCustomizationV2Store:
             install_source="marketplace",
         )
 
+    def check_and_record_rate_limit(
+        self,
+        scope: Scope,
+        *,
+        extension_id: str,
+        limit_per_min: int,
+        window_s: float = 60.0,
+    ) -> None:
+        """Multi-worker atomic sliding-window T-11 rate limiter backed by agent.ui_capability_runtime_guard."""
+        now = _utc_epoch_s()
+        guard_key = f"{extension_id}:rate_limit"
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                INSERT INTO agent.ui_capability_runtime_guard (
+                    tenant_id, owner_user_id, workspace_id, guard_kind, guard_key, payload_json, expires_at
+                )
+                VALUES (%s, %s, %s, 'rate_limit', %s, '{"timestamps":[]}'::jsonb, now() + make_interval(secs => %s))
+                ON CONFLICT (tenant_id, owner_user_id, workspace_id, guard_kind, guard_key) DO NOTHING
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key, float(window_s)),
+            )
+            cur.execute(
+                """
+                SELECT payload_json
+                FROM agent.ui_capability_runtime_guard
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND guard_kind = 'rate_limit' AND guard_key = %s
+                FOR UPDATE
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key),
+            )
+            row = cur.fetchone()
+            payload = dict((row or {}).get("payload_json") or {})
+            raw_ts = payload.get("timestamps")
+            active_ts = [
+                float(t)
+                for t in (raw_ts if isinstance(raw_ts, list) else [])
+                if isinstance(t, (int, float)) and not isinstance(t, bool) and (now - float(t)) <= window_s
+            ]
+            if len(active_ts) >= limit_per_min:
+                raise UiCustomizationV2Error("RATE_LIMITED", 429, {"limitPerMin": limit_per_min})
+            active_ts.append(now)
+            cur.execute(
+                """
+                UPDATE agent.ui_capability_runtime_guard
+                SET payload_json = %s::jsonb,
+                    expires_at = now() + make_interval(secs => %s),
+                    updated_at = now()
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND guard_kind = 'rate_limit' AND guard_key = %s
+                """,
+                (
+                    json.dumps({"timestamps": active_ts}),
+                    float(window_s),
+                    scope.tenant_id,
+                    scope.user_id,
+                    scope.workspace_id,
+                    guard_key,
+                ),
+            )
+
+    def get_idempotent(self, scope: Scope, *, extension_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        """Multi-worker idempotency replay lookup backed by agent.ui_capability_runtime_guard."""
+        guard_key = f"{extension_id}:{idempotency_key.strip()}"[:256]
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT payload_json
+                FROM agent.ui_capability_runtime_guard
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND guard_kind = 'idempotency' AND guard_key = %s
+                  AND expires_at > now()
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key),
+            )
+            row = cur.fetchone()
+            if row is None or not isinstance(row.get("payload_json"), dict):
+                return None
+            return copy.deepcopy(row["payload_json"])
+
+    def put_idempotent(
+        self,
+        scope: Scope,
+        *,
+        extension_id: str,
+        idempotency_key: str,
+        envelope: dict[str, Any],
+        ttl_s: float = 86400.0,
+    ) -> None:
+        """Multi-worker idempotency replay store backed by agent.ui_capability_runtime_guard."""
+        guard_key = f"{extension_id}:{idempotency_key.strip()}"[:256]
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                DELETE FROM agent.ui_capability_runtime_guard
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND expires_at < now()
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO agent.ui_capability_runtime_guard (
+                    tenant_id, owner_user_id, workspace_id, guard_kind, guard_key, payload_json, expires_at
+                )
+                VALUES (%s, %s, %s, 'idempotency', %s, %s::jsonb, now() + make_interval(secs => %s))
+                ON CONFLICT (tenant_id, owner_user_id, workspace_id, guard_kind, guard_key)
+                DO UPDATE SET
+                    payload_json = EXCLUDED.payload_json,
+                    expires_at = EXCLUDED.expires_at,
+                    updated_at = now()
+                """,
+                (
+                    scope.tenant_id,
+                    scope.user_id,
+                    scope.workspace_id,
+                    guard_key,
+                    json.dumps(envelope, ensure_ascii=False),
+                    float(ttl_s),
+                ),
+            )
+
 
 # ---------------------------------------------------------------------------
 # 4. StudioV2Service (Context-Aware NL Generate & CAS Patch + Invoker Hook)
@@ -3426,8 +3574,194 @@ def _extract_manifest_from_llm_response(resp: Mapping[str, Any] | None) -> dict[
     return None
 
 
+_STUDIO_V2_CONTRACT_SYSTEM_PROMPT = (
+    "You are AI Customization Platform 2.0 Studio. Output ONLY a single valid JSON object "
+    "conforming to Extension Manifest v2 (schemaVersion=2, tier=1, kind='ui-extension' or 'theme', "
+    "minHostVersion='2.0.0', platforms=['desktop_egui','web_wasm_dom','android','ios'], "
+    "integrity={catalogId:'aiagent.rich.v2',wasmAllowed:false,scriptAllowed:false}, "
+    "contributes.slots with valid UI IR v2 surfaces using catalog 'aiagent.rich.v2' and zero HTML/JS/WASM)."
+)
+
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slugify_prompt(prompt: str, *, fallback: str = "custom") -> str:
+    words = [w for w in _SLUG_RE.sub(" ", prompt.lower()).split() if len(w) >= 2]
+    slug = "-".join(words[:3])[:24].strip("-")
+    return slug or fallback
+
+
+def _synthesize_prompt_driven_manifest(
+    *,
+    sanitized_prompt: str,
+    extension_id: str,
+    version: str,
+    title: str | None,
+    requested_capabilities: list[str] | None,
+    target_slot: str,
+    slot_explicit: bool,
+) -> dict[str, Any]:
+    """Synthesize a genuinely prompt-responsive, distinct, valid UI IR v2 manifest offline."""
+    low = sanitized_prompt.lower()
+    inferred_slot = target_slot
+    inferred_caps: list[str]
+    nodes: list[dict[str, Any]]
+    actions: list[dict[str, Any]] = []
+    default_title: str
+
+    if any(k in low for k in ("cost", "budget", "spend", "billing", "token", "usage")):
+        default_title = "Usage & Cost Monitor"
+        if not slot_explicit:
+            inferred_slot = "home.widgets"
+        inferred_caps = ["ui.slot.home_widgets", "usage.summary.read"]
+        nodes = [
+            {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["hdr", "m1", "kv1"]},
+            {"id": "hdr", "kind": "Text", "props": {"text": sanitized_prompt[:160], "variant": "caption"}},
+            {"id": "m1", "kind": "Metric", "props": {"label": "Token Usage", "value": "Live telemetry"}},
+            {
+                "id": "kv1",
+                "kind": "KeyValue",
+                "props": {"items": [{"key": "Source", "value": "usage.summary.read"}, {"key": "Scope", "value": "Workspace"}]},
+            },
+        ]
+    elif any(k in low for k in ("translat", "language", "japanese", "spanish", "french", "i18n", "locale")):
+        default_title = "Message Translator"
+        if not slot_explicit:
+            inferred_slot = "chat.message.actions"
+        inferred_caps = ["ui.slot.message_actions", "chat.message.translate"]
+        nodes = [
+            {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["note", "lang", "btn"]},
+            {"id": "note", "kind": "Callout", "props": {"tone": "info", "title": "Translation Helper", "message": sanitized_prompt[:160]}},
+            {
+                "id": "lang",
+                "kind": "ChoiceGroup",
+                "props": {
+                    "label": "Target Language",
+                    "mode": "single",
+                    "options": [
+                        {"label": "Japanese", "value": "ja"},
+                        {"label": "English", "value": "en"},
+                        {"label": "Spanish", "value": "es"},
+                    ],
+                },
+            },
+            {"id": "btn", "kind": "Button", "props": {"label": "Translate", "actionId": "act_translate", "variant": "primary"}},
+        ]
+        actions = [{"id": "act_translate", "kind": "LocalSetState", "path": "/local/translateRequested", "value": True}]
+    elif any(k in low for k in ("context", "compact", "window", "memory")):
+        default_title = "Context Window Meter"
+        if not slot_explicit:
+            inferred_slot = "chat.header.widgets"
+        inferred_caps = ["ui.slot.chat_header", "context.usage.read", "context.compact.run"]
+        nodes = [
+            {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["m_ctx", "prog", "btn_cmp"]},
+            {"id": "m_ctx", "kind": "Metric", "props": {"label": "Context Utilization", "value": "Active channel"}},
+            {"id": "prog", "kind": "Progress", "props": {"value": 0, "max": 100, "label": sanitized_prompt[:120]}},
+            {"id": "btn_cmp", "kind": "Button", "props": {"label": "Compact Context", "actionId": "act_compact", "variant": "secondary"}},
+        ]
+        actions = [{"id": "act_compact", "kind": "LocalSetState", "path": "/local/compactRequested", "value": True}]
+    elif any(k in low for k in ("prompt", "snippet", "template", "quick", "macro")):
+        default_title = "Quick Prompts Drawer"
+        if not slot_explicit:
+            inferred_slot = "composer.actions"
+        inferred_caps = ["ui.slot.composer", "ui.composer.insert", "storage.kv.get", "storage.kv.set"]
+        nodes = [
+            {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["intro", "lst", "btn_ins"]},
+            {"id": "intro", "kind": "Text", "props": {"text": sanitized_prompt[:160]}},
+            {"id": "lst", "kind": "List", "props": {"gap": "sm", "emptyText": "No prompts"}, "children": ["li1", "li2"]},
+            {"id": "li1", "kind": "Text", "props": {"text": "Summarize thread"}},
+            {"id": "li2", "kind": "Text", "props": {"text": "Extract action items"}},
+            {"id": "btn_ins", "kind": "Button", "props": {"label": "Insert Snippet", "actionId": "act_insert", "variant": "primary"}},
+        ]
+        actions = [{"id": "act_insert", "kind": "LocalSetState", "path": "/local/insertRequested", "value": True}]
+    elif any(k in low for k in ("task", "agent", "run", "queue", "progress", "workflow")):
+        default_title = "Agent Task Tracker"
+        if not slot_explicit:
+            inferred_slot = "workspace.panels"
+        inferred_caps = ["ui.slot.workspace_panels", "agent.task.read"]
+        nodes = [
+            {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["callout", "kv_tasks"]},
+            {"id": "callout", "kind": "Callout", "props": {"tone": "info", "title": "Active Runs", "message": sanitized_prompt[:160]}},
+            {
+                "id": "kv_tasks",
+                "kind": "KeyValue",
+                "props": {"items": [{"key": "Capability", "value": "agent.task.read"}, {"key": "Mode", "value": "Live"}]},
+            },
+        ]
+    elif any(k in low for k in ("code", "diff", "log", "inspect", "json", "debug")):
+        default_title = "Code & Log Inspector"
+        if not slot_explicit:
+            inferred_slot = "workspace.panels"
+        inferred_caps = ["ui.slot.workspace_panels", "storage.kv.get"]
+        nodes = [
+            {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["desc", "cb"]},
+            {"id": "desc", "kind": "Text", "props": {"text": sanitized_prompt[:160]}},
+            {"id": "cb", "kind": "CodeBlock", "props": {"language": "text", "code": f"// {sanitized_prompt[:120]}"}},
+        ]
+    else:
+        default_title = sanitized_prompt[:48] or "Custom Extension"
+        inferred_caps = ["ui.slot.workspace_panels", "storage.kv.get", "storage.kv.set"]
+        nodes = [
+            {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["banner", "kv", "note"]},
+            {"id": "banner", "kind": "Callout", "props": {"tone": "info", "title": default_title, "message": sanitized_prompt[:180]}},
+            {
+                "id": "kv",
+                "kind": "KeyValue",
+                "props": {"items": [{"key": "Extension", "value": extension_id}, {"key": "Slot", "value": inferred_slot}]},
+            },
+            {"id": "note", "kind": "Text", "props": {"text": sanitized_prompt[:200]}},
+        ]
+
+    display_name = redact_prompt_secrets(title or default_title)
+    caps = list(requested_capabilities) if requested_capabilities is not None else inferred_caps
+    mutation = "replace" if inferred_slot in EXCLUSIVE_SLOT_IDS else "append"
+    pub = extension_id.split(".", 1)[0]
+    name = extension_id.split(".", 1)[1] if "." in extension_id else extension_id
+    return {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": extension_id,
+        "publisher": pub,
+        "name": name,
+        "displayName": display_name,
+        "version": version,
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": ["desktop_egui", "web_wasm_dom", "android", "ios"],
+        "permissions": caps,
+        "contributes": {
+            "slots": [
+                {
+                    "contributionId": f"main-{_slugify_prompt(display_name, fallback='widget')[:24]}",
+                    "slotId": inferred_slot,
+                    "mutation": mutation,
+                    "title": display_name,
+                    "surface": {
+                        "schemaVersion": 2,
+                        "catalog": "aiagent.rich.v2",
+                        "surfaceId": f"surf-{extension_id.replace('.', '-')}",
+                        "revision": 1,
+                        "root": "root",
+                        "title": display_name,
+                        "fallbackText": display_name,
+                        "actions": actions,
+                        "nodes": nodes,
+                    },
+                }
+            ]
+        },
+        "integrity": {
+            "catalogId": "aiagent.rich.v2",
+            "wasmAllowed": False,
+            "scriptAllowed": False,
+        },
+    }
+
+
 class StudioV2Service:
-    """Studio 2.0 NL generator and CAS patcher with secret redaction, invoker hook, & capability-delta fencing."""
+    """Studio 2.0 NL generator and CAS patcher with secret redaction, bounded LLM repair, & capability-delta fencing."""
+
+    MAX_LLM_REPAIR_ATTEMPTS = 3
 
     def __init__(self, *, invoker: Any | None = None) -> None:
         self._invoker = invoker
@@ -3443,27 +3777,68 @@ class StudioV2Service:
         package_kind: str,
         extension_id: str,
         version: str,
-    ) -> dict[str, Any] | None:
+        base_manifest: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, int]:
         if self._invoker is None:
-            return None
-        raw = _run_invoker_sync(
-            self._invoker,
-            tenant_id=scope.tenant_id,
-            owner_user_id=scope.user_id,
-            workspace_id=scope.workspace_id,
-            system="Generate a valid AI Customization Platform 2.0 JSON manifest.",
-            messages=[{"role": "user", "content": prompt}],
-        )
-        cand = _extract_manifest_from_llm_response(raw)
-        if not isinstance(cand, dict):
-            return None
-        cand.setdefault("extensionId", extension_id)
-        cand.setdefault("version", version)
-        try:
-            _validate_release_inputs(str(cand["extensionId"]), str(cand["version"]), package_kind, cand)
-            return cand
-        except UiCustomizationV2Error:
-            return None
+            return None, 0
+        messages: list[dict[str, str]] = []
+        if base_manifest is not None:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Patch the following Extension Manifest v2 according to the user request.\n"
+                        f"Target extensionId={extension_id}, version={version}.\n"
+                        f"Base manifest JSON:\n{json.dumps(base_manifest, ensure_ascii=False)}\n\n"
+                        f"Patch request: {prompt}"
+                    ),
+                }
+            )
+        else:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Generate an Extension Manifest v2 for extensionId={extension_id}, "
+                        f"version={version}, packageKind={package_kind}.\n"
+                        f"User request: {prompt}"
+                    ),
+                }
+            )
+
+        attempts = 0
+        for _ in range(self.MAX_LLM_REPAIR_ATTEMPTS):
+            attempts += 1
+            raw = _run_invoker_sync(
+                self._invoker,
+                tenant_id=scope.tenant_id,
+                owner_user_id=scope.user_id,
+                workspace_id=scope.workspace_id,
+                system=_STUDIO_V2_CONTRACT_SYSTEM_PROMPT,
+                messages=list(messages),
+            )
+            cand = _extract_manifest_from_llm_response(raw)
+            if not isinstance(cand, dict):
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Previous response was not a valid JSON object. Return ONLY valid JSON for Extension Manifest v2.",
+                    }
+                )
+                continue
+            cand["extensionId"] = extension_id
+            cand["version"] = version
+            try:
+                _validate_release_inputs(extension_id, version, package_kind, cand)
+                return cand, attempts
+            except UiCustomizationV2Error as exc:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"Validation failed with {exc.code} ({exc.detail}). Fix the manifest and return ONLY valid JSON.",
+                    }
+                )
+        return None, attempts
 
     def generate_v2(
         self,
@@ -3476,7 +3851,7 @@ class StudioV2Service:
         version: str = "1.0.0",
         title: str | None = None,
         requested_capabilities: list[str] | None = None,
-        target_slot: str = "workspace.panels",
+        target_slot: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(prompt, str) or not prompt.strip():
             raise UiCustomizationV2Error("PROMPT_REQUIRED", 422)
@@ -3486,6 +3861,7 @@ class StudioV2Service:
 
         sanitized_prompt = redact_prompt_secrets(prompt.strip())
         generation_mode = "deterministic_template"
+        llm_attempts = 0
 
         if extension_id and extension_id in REFERENCE_EXTENSIONS:
             manifest = copy.deepcopy(REFERENCE_EXTENSIONS[extension_id])
@@ -3495,11 +3871,12 @@ class StudioV2Service:
             if requested_capabilities is not None:
                 manifest["permissions"] = list(requested_capabilities)
         else:
-            ext_id = extension_id or f"studio.ext-{uuid7()[:8]}"
+            slug = _slugify_prompt(sanitized_prompt, fallback="ext")
+            ext_id = extension_id or f"studio.{slug}-{uuid7()[:8]}"
             if any(ext_id.lower().startswith(p) for p in RESERVED_NAMESPACE_PREFIXES):
                 raise UiCustomizationV2Error("NAMESPACE_VIOLATION", 422)
 
-            llm_manifest = self._try_llm_manifest(
+            llm_manifest, llm_attempts = self._try_llm_manifest(
                 scope,
                 prompt=sanitized_prompt,
                 package_kind=package_kind,
@@ -3510,51 +3887,16 @@ class StudioV2Service:
                 manifest = llm_manifest
                 generation_mode = "llm_gateway"
             else:
-                display_name = redact_prompt_secrets(title or sanitized_prompt[:48] or "Custom Extension")
-                caps = list(requested_capabilities) if requested_capabilities is not None else ["ui.slot.workspace_panels", "usage.summary.read"]
-                mutation = "replace" if target_slot in EXCLUSIVE_SLOT_IDS else "append"
-                manifest = {
-                    "schemaVersion": 2,
-                    "tier": 1,
-                    "extensionId": ext_id,
-                    "publisher": ext_id.split(".")[0],
-                    "name": ext_id.split(".")[1] if "." in ext_id else ext_id,
-                    "displayName": display_name,
-                    "version": version,
-                    "minHostVersion": "2.0.0",
-                    "kind": "ui-extension",
-                    "platforms": ["desktop_egui", "web_wasm_dom", "android", "ios"],
-                    "permissions": caps,
-                    "contributes": {
-                        "slots": [
-                            {
-                                "contributionId": "main-widget",
-                                "slotId": target_slot,
-                                "mutation": mutation,
-                                "title": display_name,
-                                "surface": {
-                                    "schemaVersion": 2,
-                                    "catalog": "aiagent.rich.v2",
-                                    "surfaceId": f"surf-{ext_id.replace('.', '-')}",
-                                    "revision": 1,
-                                    "root": "root",
-                                    "title": display_name,
-                                    "fallbackText": display_name,
-                                    "actions": [],
-                                    "nodes": [
-                                        {"id": "root", "kind": "Column", "children": ["t1"]},
-                                        {"id": "t1", "kind": "Text", "props": {"text": sanitized_prompt[:200]}},
-                                    ],
-                                },
-                            }
-                        ]
-                    },
-                    "integrity": {
-                        "catalogId": "aiagent.rich.v2",
-                        "wasmAllowed": False,
-                        "scriptAllowed": False,
-                    },
-                }
+                slot_explicit = target_slot is not None
+                manifest = _synthesize_prompt_driven_manifest(
+                    sanitized_prompt=sanitized_prompt,
+                    extension_id=ext_id,
+                    version=version,
+                    title=title,
+                    requested_capabilities=requested_capabilities,
+                    target_slot=target_slot or "workspace.panels",
+                    slot_explicit=slot_explicit,
+                )
 
         rel = store.create_release(
             scope,
@@ -3568,6 +3910,7 @@ class StudioV2Service:
             "release": rel,
             "sanitizedPrompt": sanitized_prompt,
             "generationMode": generation_mode,
+            "llmAttempts": llm_attempts,
         }
 
     def patch_v2(
@@ -3594,10 +3937,26 @@ class StudioV2Service:
                 {"expected": expected_base_artifact_sha256, "actual": base["artifactSha256"]},
             )
 
-        patched_manifest = copy.deepcopy(base["manifest"])
+        sanitized_prompt = redact_prompt_secrets(prompt.strip())
         base_sv = parse_semver(base["version"])
         new_version = version or f"{base_sv.major}.{base_sv.minor}.{base_sv.patch + 1}"
-        patched_manifest["version"] = new_version
+        generation_mode = "deterministic_template"
+        llm_attempts = 0
+
+        llm_manifest, llm_attempts = self._try_llm_manifest(
+            scope,
+            prompt=sanitized_prompt,
+            package_kind=base["packageKind"],
+            extension_id=base["extensionId"],
+            version=new_version,
+            base_manifest=base["manifest"],
+        )
+        if llm_manifest is not None:
+            patched_manifest = llm_manifest
+            generation_mode = "llm_gateway"
+        else:
+            patched_manifest = copy.deepcopy(base["manifest"])
+            patched_manifest["version"] = new_version
 
         if patch_title:
             patched_manifest["displayName"] = redact_prompt_secrets(patch_title)
@@ -3624,17 +3983,18 @@ class StudioV2Service:
             "capabilityDelta": added_caps,
             "requiresReapproval": True,
             "permissionEscalated": bool(added_caps),
-            "generationMode": "deterministic_template",
+            "generationMode": generation_mode,
+            "llmAttempts": llm_attempts,
         }
 
 
 # ---------------------------------------------------------------------------
-# 5. CapabilityRuntimeTracker & CapabilityDispatcherV2 (P0-2 & P0-3)
+# 5. CapabilityRuntimeTracker & CapabilityDispatcherV2 (P0-2, P0-3, P2-1, P2-2)
 # ---------------------------------------------------------------------------
 
 
 class CapabilityRuntimeTracker:
-    """Bounded, thread-safe tracker for T-11 rate-limit windows & idempotency records (P0-2)."""
+    """Bounded, thread-safe in-memory fallback tracker for T-11 rate-limit windows & idempotency records."""
 
     def __init__(self, *, max_idempotency_entries: int = 4096, max_rate_limit_keys: int = 4096) -> None:
         self._lock = threading.RLock()
@@ -3716,6 +4076,31 @@ class CapabilityDispatcherV2:
         self._chat_service = chat_service
         self._agent_service = agent_service
 
+    def _get_idempotent(self, scope: Scope, extension_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        fn = getattr(self._store, "get_idempotent", None)
+        if callable(fn):
+            return fn(scope, extension_id=extension_id, idempotency_key=idempotency_key)
+        idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
+        return self._tracker.get_idempotent(idem_k)
+
+    def _put_idempotent(
+        self, scope: Scope, extension_id: str, idempotency_key: str, envelope: dict[str, Any]
+    ) -> None:
+        fn = getattr(self._store, "put_idempotent", None)
+        if callable(fn):
+            fn(scope, extension_id=extension_id, idempotency_key=idempotency_key, envelope=envelope)
+            return
+        idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
+        self._tracker.put_idempotent(idem_k, envelope)
+
+    def _check_rate_limit(self, scope: Scope, extension_id: str, *, limit_per_min: int) -> None:
+        fn = getattr(self._store, "check_and_record_rate_limit", None)
+        if callable(fn):
+            fn(scope, extension_id=extension_id, limit_per_min=limit_per_min)
+            return
+        rl_key = (scope.tenant_id, scope.user_id, extension_id)
+        self._tracker.check_and_record_rate_limit(rl_key, limit_per_min=limit_per_min)
+
     def execute(
         self,
         scope: Scope,
@@ -3752,7 +4137,8 @@ class CapabilityDispatcherV2:
                 409,
                 {"expected": rel["artifactSha256"], "provided": release_sha256},
             )
-        if capability_id not in rel.get("permissions", []):
+        # P2-2: Verify capability is in BOTH declared permissions AND explicitly approvedCapabilities
+        if capability_id not in rel.get("permissions", []) or capability_id not in rel.get("approvedCapabilities", []):
             raise UiCustomizationV2Error(
                 "CAPABILITY_NOT_GRANTED",
                 403,
@@ -3765,8 +4151,7 @@ class CapabilityDispatcherV2:
                 raise UiCustomizationV2Error("USER_CONFIRM_REQUIRED", 403, {"capabilityId": capability_id})
             if not idempotency_key or not idempotency_key.strip():
                 raise UiCustomizationV2Error("IDEMPOTENCY_KEY_REQUIRED", 400, {"capabilityId": capability_id})
-            idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
-            cached = self._tracker.get_idempotent(idem_k)
+            cached = self._get_idempotent(scope, extension_id, idempotency_key)
             if cached is not None:
                 return cached
 
@@ -3800,8 +4185,7 @@ class CapabilityDispatcherV2:
             if self._translate_service is None:
                 raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
             # Threat T-11: per-(tenant, user, extension) sliding window rate limit
-            rl_key = (scope.tenant_id, scope.user_id, extension_id)
-            self._tracker.check_and_record_rate_limit(rl_key, limit_per_min=TRANSLATE_RATE_LIMIT_PER_MIN)
+            self._check_rate_limit(scope, extension_id, limit_per_min=TRANSLATE_RATE_LIMIT_PER_MIN)
             result = dict(
                 self._translate_service.translate(
                     scope,
@@ -3854,6 +4238,505 @@ class CapabilityDispatcherV2:
             "result": result,
         }
         if tier == "user_confirm" and idempotency_key:
-            idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
-            self._tracker.put_idempotent(idem_k, envelope)
+            self._put_idempotent(scope, extension_id, idempotency_key, envelope)
         return envelope
+
+
+# ---------------------------------------------------------------------------
+# 6. Production Backend Capability Service Adapters (R10-01)
+# ---------------------------------------------------------------------------
+
+
+def _require_db_tx(get_db: Any, capability_id: str) -> Any:
+    try:
+        db = get_db()
+    except Exception as exc:
+        raise UiCustomizationV2Error(
+            "CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id, "reason": str(exc)[:120]}
+        ) from None
+    if not isinstance(db, Database):
+        raise UiCustomizationV2Error(
+            "CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id, "reason": "database_not_configured"}
+        )
+    return db
+
+
+def _set_scope_rls(cur: Any, scope: Scope) -> None:
+    cur.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (scope.tenant_id,))
+    cur.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (scope.user_id,))
+
+
+def _estimate_tokens_from_texts(texts: list[str]) -> int:
+    return sum(max(1, (len(t.encode("utf-8")) + 3) // 4) for t in texts if t)
+
+
+class ProductionContextService:
+    """Reads real active channel/thread context from ui_spaces_store or PostgreSQL and compacts cleanly."""
+
+    DEFAULT_CONTEXT_WINDOW_TOKENS = 128000
+
+    def __init__(
+        self,
+        get_db: Any,
+        *,
+        ui_spaces_store: Any | None = None,
+        task_dispatcher: Any | None = None,
+    ) -> None:
+        self._get_db = get_db
+        self._ui_spaces_store = ui_spaces_store
+        self._task_dispatcher = task_dispatcher
+
+    def _resolve_channel_id(
+        self, scope: Scope, payload: Mapping[str, Any], *, capability_id: str = "context.usage.read"
+    ) -> str | None:
+        raw = payload.get("channelId")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        if self._ui_spaces_store is not None:
+            chats = self._ui_spaces_store.list_chats(scope)
+            for c in chats:
+                cid = c.get("defaultChannelId")
+                if isinstance(cid, str) and cid:
+                    return cid
+            return None
+        db = _require_db_tx(self._get_db, capability_id)
+        with db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            _set_scope_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT id FROM agent.ui_channels
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND NOT archived AND deleted_at IS NULL
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            row = cur.fetchone()
+            return str(row["id"]) if row else None
+
+    def read_usage(self, scope: Scope, payload: Mapping[str, Any]) -> dict[str, Any]:
+        window_tokens = int(payload.get("contextWindowTokens") or self.DEFAULT_CONTEXT_WINDOW_TOKENS)
+        if window_tokens <= 0:
+            window_tokens = self.DEFAULT_CONTEXT_WINDOW_TOKENS
+        channel_id = self._resolve_channel_id(scope, payload, capability_id="context.usage.read")
+        if channel_id is None:
+            return {
+                "channelId": None,
+                "messageCount": 0,
+                "estimatedTokens": 0,
+                "contextWindowTokens": window_tokens,
+                "usagePercent": 0.0,
+                "source": "ui_spaces_store" if self._ui_spaces_store is not None else "postgres",
+            }
+        if self._ui_spaces_store is not None:
+            self._ui_spaces_store.ensure_channel_scope(scope, channel_id)
+            msgs = self._ui_spaces_store.list_channel_messages(scope, channel_id, limit=200)
+            texts = [str(m.get("content") or "") for m in msgs]
+            est = _estimate_tokens_from_texts(texts)
+            return {
+                "channelId": channel_id,
+                "messageCount": len(msgs),
+                "estimatedTokens": est,
+                "contextWindowTokens": window_tokens,
+                "usagePercent": round(min(100.0, (est / window_tokens) * 100.0), 2),
+                "source": "ui_spaces_store",
+            }
+        db = _require_db_tx(self._get_db, "context.usage.read")
+        with db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            _set_scope_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT id FROM agent.ui_channels
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, channel_id),
+            )
+            if cur.fetchone() is None:
+                raise UiCustomizationV2Error("CHANNEL_NOT_FOUND", 404, {"channelId": channel_id})
+            cur.execute(
+                """
+                SELECT content FROM agent.ui_messages
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND channel_id = %s
+                ORDER BY created_at DESC
+                LIMIT 200
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, channel_id),
+            )
+            rows = cur.fetchall()
+            texts = [str(r["content"] or "") for r in rows]
+            est = _estimate_tokens_from_texts(texts)
+            return {
+                "channelId": channel_id,
+                "messageCount": len(rows),
+                "estimatedTokens": est,
+                "contextWindowTokens": window_tokens,
+                "usagePercent": round(min(100.0, (est / window_tokens) * 100.0), 2),
+                "source": "postgres",
+            }
+
+    def compact(
+        self, scope: Scope, payload: Mapping[str, Any], *, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        channel_id = self._resolve_channel_id(scope, payload, capability_id="context.compact.run")
+        if channel_id is None:
+            raise UiCustomizationV2Error(
+                "CAPABILITY_UNAVAILABLE",
+                501,
+                {"capabilityId": "context.compact.run", "reason": "no_target_channel"},
+            )
+        usage = self.read_usage(scope, {"channelId": channel_id})
+        summary_text = (
+            f"[Context compacted: {usage['messageCount']} messages, "
+            f"~{usage['estimatedTokens']} estimated tokens]"
+        )
+        task_id: str | None = None
+        if self._task_dispatcher is not None:
+            dispatched = self._task_dispatcher(
+                scope,
+                f"Compact context for channel {channel_id}: {summary_text}",
+                profile="default",
+                idempotency_key=f"ctx-compact:{channel_id}:{idempotency_key or uuid7()}",
+            )
+            if isinstance(dispatched, Mapping) and dispatched.get("taskId"):
+                task_id = str(dispatched["taskId"])
+
+        summary_msg_id: str | None = None
+        if self._ui_spaces_store is not None:
+            msg_dto, _ = self._ui_spaces_store.create_message(
+                scope,
+                channel_id=channel_id,
+                thread_id=None,
+                role="system",
+                content=summary_text,
+                artifact_ids=[],
+                ui_surface=None,
+                idempotency_key=f"compact:{idempotency_key}" if idempotency_key else None,
+            )
+            summary_msg_id = str(msg_dto.get("id") or "")
+        else:
+            db = _require_db_tx(self._get_db, "context.compact.run")
+            msg_id = uuid7()
+            with db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+                _set_scope_rls(cur, scope)
+                cur.execute(
+                    """
+                    SELECT space_id FROM agent.ui_channels
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, channel_id),
+                )
+                ch_row = cur.fetchone()
+                if ch_row is None:
+                    raise UiCustomizationV2Error("CHANNEL_NOT_FOUND", 404, {"channelId": channel_id})
+                cur.execute(
+                    """
+                    INSERT INTO agent.ui_messages (
+                        id, space_id, channel_id, tenant_id, owner_user_id, workspace_id, role, content
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, 'system', %s)
+                    """,
+                    (
+                        msg_id,
+                        str(ch_row["space_id"]),
+                        channel_id,
+                        scope.tenant_id,
+                        scope.user_id,
+                        scope.workspace_id,
+                        summary_text,
+                    ),
+                )
+            summary_msg_id = msg_id
+
+        return {
+            "compacted": True,
+            "channelId": channel_id,
+            "messagesSummarized": usage["messageCount"],
+            "estimatedTokensBefore": usage["estimatedTokens"],
+            "summaryMessageId": summary_msg_id,
+            "taskId": task_id,
+        }
+
+
+class ProductionUsageService:
+    """Queries real PostgreSQL run & model_attempt telemetry for the scoped tenant/user/workspace."""
+
+    def __init__(self, get_db: Any) -> None:
+        self._get_db = get_db
+
+    def read_summary(self, scope: Scope, payload: Mapping[str, Any]) -> dict[str, Any]:
+        del payload
+        db = _require_db_tx(self._get_db, "usage.summary.read")
+        with db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            _set_scope_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT t.id)::bigint AS total_tasks,
+                    COUNT(DISTINCT r.id)::bigint AS total_runs,
+                    COALESCE(SUM(r.tokens_used), 0)::bigint AS run_tokens_used,
+                    COALESCE(SUM(r.model_calls), 0)::bigint AS total_model_calls
+                FROM agent.tasks t
+                LEFT JOIN agent.runs r
+                  ON r.tenant_id = t.tenant_id AND r.task_id = t.id
+                WHERE t.tenant_id = %s AND t.owner_user_id = %s AND t.workspace_id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            agg = cur.fetchone() or {}
+            cur.execute(
+                """
+                SELECT
+                    COALESCE(SUM(ma.input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(ma.output_tokens), 0)::bigint AS output_tokens,
+                    COUNT(*)::bigint AS attempt_count
+                FROM agent.model_attempts ma
+                JOIN agent.tasks t
+                  ON t.tenant_id = ma.tenant_id AND t.id = ma.task_id
+                WHERE t.tenant_id = %s AND t.owner_user_id = %s AND t.workspace_id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            ma = cur.fetchone() or {}
+        in_tok = int(ma.get("input_tokens") or 0)
+        out_tok = int(ma.get("output_tokens") or 0)
+        run_tok = int(agg.get("run_tokens_used") or 0)
+        return {
+            "totalTasks": int(agg.get("total_tasks") or 0),
+            "totalRuns": int(agg.get("total_runs") or 0),
+            "totalModelCalls": int(agg.get("total_model_calls") or 0),
+            "modelAttempts": int(ma.get("attempt_count") or 0),
+            "inputTokens": in_tok,
+            "outputTokens": out_tok,
+            "totalTokens": max(run_tok, in_tok + out_tok),
+            "source": "postgres",
+        }
+
+
+class ProductionTranslateService:
+    """Executes non-agentic translation through Model Gateway invoker; fails closed (501) if unconfigured."""
+
+    def __init__(self, invoker: Any | None = None) -> None:
+        self._invoker = invoker
+
+    def translate(
+        self,
+        scope: Scope,
+        *,
+        text: str,
+        target_language: str,
+        max_output_tokens: int,
+    ) -> dict[str, Any]:
+        if self._invoker is None:
+            raise UiCustomizationV2Error(
+                "CAPABILITY_UNAVAILABLE",
+                501,
+                {"capabilityId": "chat.message.translate", "reason": "model_invoker_not_configured"},
+            )
+        raw = _run_invoker_sync(
+            self._invoker,
+            tenant_id=scope.tenant_id,
+            owner_user_id=scope.user_id,
+            workspace_id=scope.workspace_id,
+            system=(
+                f"You are a precise non-agentic translator. Translate the user text into {target_language}. "
+                "Output ONLY the translated text with no commentary."
+            ),
+            messages=[{"role": "user", "content": text}],
+            max_output_tokens=max_output_tokens,
+        )
+        translated = None
+        if isinstance(raw, Mapping):
+            cand = raw.get("text") or raw.get("content") or raw.get("translatedText")
+            if isinstance(cand, str) and cand.strip():
+                translated = cand.strip()
+        if not translated:
+            raise UiCustomizationV2Error(
+                "TRANSLATION_FAILED",
+                502,
+                {"capabilityId": "chat.message.translate", "reason": "empty_model_response"},
+            )
+        return {
+            "translatedText": translated,
+            "targetLanguage": target_language,
+            "nonAgentic": True,
+            "model": str(raw.get("model") or "model_gateway") if isinstance(raw, Mapping) else "model_gateway",
+            "source": "model_gateway",
+        }
+
+
+class ProductionChatService:
+    """Posts real messages via ui_spaces_store or PostgreSQL agent.ui_messages under owner RLS."""
+
+    def __init__(self, get_db: Any, *, ui_spaces_store: Any | None = None) -> None:
+        self._get_db = get_db
+        self._ui_spaces_store = ui_spaces_store
+
+    def _resolve_channel_id(self, scope: Scope, payload: Mapping[str, Any]) -> str:
+        raw = payload.get("channelId")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        if self._ui_spaces_store is not None:
+            chats = self._ui_spaces_store.list_chats(scope)
+            for c in chats:
+                cid = c.get("defaultChannelId")
+                if isinstance(cid, str) and cid:
+                    return cid
+            raise UiCustomizationV2Error("CHANNEL_NOT_FOUND", 404, {"reason": "no_active_channel"})
+        db = _require_db_tx(self._get_db, "chat.messages.send")
+        with db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            _set_scope_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT id FROM agent.ui_channels
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND NOT archived AND deleted_at IS NULL
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise UiCustomizationV2Error("CHANNEL_NOT_FOUND", 404, {"reason": "no_active_channel"})
+            return str(row["id"])
+
+    def send_message(
+        self,
+        scope: Scope,
+        *,
+        text: str,
+        payload: Mapping[str, Any],
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        channel_id = self._resolve_channel_id(scope, payload)
+        thread_id = str(payload["threadId"]).strip() if isinstance(payload.get("threadId"), str) and payload["threadId"].strip() else None
+        if self._ui_spaces_store is not None:
+            self._ui_spaces_store.ensure_channel_scope(scope, channel_id)
+            msg_dto, replayed = self._ui_spaces_store.create_message(
+                scope,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                role="user",
+                content=text,
+                artifact_ids=[],
+                ui_surface=None,
+                idempotency_key=idempotency_key,
+            )
+            return {
+                "sent": True,
+                "channelId": channel_id,
+                "messageId": str(msg_dto.get("id") or ""),
+                "replayed": bool(replayed),
+                "source": "ui_spaces_store",
+            }
+        db = _require_db_tx(self._get_db, "chat.messages.send")
+        msg_id = uuid7()
+        with db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            _set_scope_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT space_id FROM agent.ui_channels
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, channel_id),
+            )
+            ch_row = cur.fetchone()
+            if ch_row is None:
+                raise UiCustomizationV2Error("CHANNEL_NOT_FOUND", 404, {"channelId": channel_id})
+            cur.execute(
+                """
+                INSERT INTO agent.ui_messages (
+                    id, space_id, channel_id, thread_id, tenant_id, owner_user_id, workspace_id, role, content
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'user', %s)
+                """,
+                (
+                    msg_id,
+                    str(ch_row["space_id"]),
+                    channel_id,
+                    thread_id,
+                    scope.tenant_id,
+                    scope.user_id,
+                    scope.workspace_id,
+                    text,
+                ),
+            )
+        return {
+            "sent": True,
+            "channelId": channel_id,
+            "messageId": msg_id,
+            "replayed": False,
+            "source": "postgres",
+        }
+
+
+class ProductionAgentService:
+    """Reads real workspace tasks/runs from PostgreSQL and dispatches via ui_task_dispatcher (501 if absent)."""
+
+    def __init__(self, get_db: Any, *, task_dispatcher: Any | None = None) -> None:
+        self._get_db = get_db
+        self._task_dispatcher = task_dispatcher
+
+    def read_tasks(self, scope: Scope, payload: Mapping[str, Any]) -> dict[str, Any]:
+        limit = min(max(int(payload.get("limit") or 20), 1), 100)
+        db = _require_db_tx(self._get_db, "agent.task.read")
+        with db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            _set_scope_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT t.id, t.status_code, t.profile_code, t.created_at, t.updated_at,
+                       r.id AS active_run_id, r.status_code AS run_status, r.tokens_used
+                FROM agent.tasks t
+                LEFT JOIN agent.runs r
+                  ON r.tenant_id = t.tenant_id AND r.id = t.active_run_id
+                WHERE t.tenant_id = %s AND t.owner_user_id = %s AND t.workspace_id = %s
+                ORDER BY t.created_at DESC
+                LIMIT %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, limit),
+            )
+            rows = cur.fetchall()
+        tasks = [
+            {
+                "taskId": str(r["id"]),
+                "status": str(r["status_code"]),
+                "profile": str(r["profile_code"]),
+                "activeRunId": str(r["active_run_id"]) if r["active_run_id"] else None,
+                "runStatus": str(r["run_status"]) if r["run_status"] else None,
+                "tokensUsed": int(r["tokens_used"] or 0),
+                "createdAt": _iso(r["created_at"]),
+                "updatedAt": _iso(r["updated_at"]),
+            }
+            for r in rows
+        ]
+        return {"tasks": tasks, "total": len(tasks), "source": "postgres"}
+
+    def dispatch_task(
+        self, scope: Scope, *, goal: str, profile: str = "default", idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        if self._task_dispatcher is None:
+            raise UiCustomizationV2Error(
+                "CAPABILITY_UNAVAILABLE", 501, {"reason": "task_dispatcher_not_configured"}
+            )
+        res = self._task_dispatcher(scope, goal, profile=profile, idempotency_key=idempotency_key)
+        return dict(res) if isinstance(res, Mapping) else {"dispatched": True}
+
+
+def build_production_capability_services(
+    get_db: Any,
+    *,
+    ui_spaces_store: Any | None = None,
+    task_dispatcher: Any | None = None,
+    model_studio_invoker: Any | None = None,
+) -> dict[str, Any]:
+    """Assemble real production capability service adapters for AI Customization Platform 2.0."""
+    return {
+        "context_service": ProductionContextService(
+            get_db, ui_spaces_store=ui_spaces_store, task_dispatcher=task_dispatcher
+        ),
+        "usage_service": ProductionUsageService(get_db),
+        "translate_service": ProductionTranslateService(model_studio_invoker),
+        "chat_service": ProductionChatService(get_db, ui_spaces_store=ui_spaces_store),
+        "agent_service": ProductionAgentService(get_db, task_dispatcher=task_dispatcher),
+    }

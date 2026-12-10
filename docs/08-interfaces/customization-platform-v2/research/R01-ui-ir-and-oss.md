@@ -124,8 +124,8 @@ After auditing four upstream OSS projects as of **2026-12-10** (**Google A2UI**,
   - **Streaming (`SpecStream`)**: JSONL stream of RFC 6902 JSON Patch ops (`add`, `replace`, `remove`, `move`, `copy`, `test`) + `diffToPatches`.
 - **Adopt vs. Reject**:
   - **Adopt (Design-Borrow)**: Declarative `VisibilityCondition` AST; `repeat` with `$item`/`$index` and stable `key`; `$ref` (JSON Pointer) + `$cond` prop expressions; RFC 6902 `add`/`replace`/`remove` patch subset for `dataModel`; cross-renderer conformance fixtures (matching our existing `ui-shared/fixtures` architecture).
-  - **Reject**: Partial/progressive unvalidated rendering of incomplete streamed JSONL lines (we keep atomic snapshot/patch commit + LKG rollback); RFC 6902 `copy` and `move` ops (copy-bomb amplification risk, explicitly patched in #411); `$computed` arbitrary JS host callbacks; free-form `${/path}` template strings (prefer structured `concat` AST to avoid template-injection confusion); `0.x` Zod/TS runtime dependency.
-- **Design-Borrowing vs. Code-Porting**: **Design-borrowing only**. `json-render` is a TypeScript/Zod/Swift monorepo with no Rust or Python core, and its permissive partial-stream model conflicts with our fail-closed pre-parse security posture.
+  - **Reject**: Partial/progressive unvalidated rendering of incomplete streamed JSONL lines (we keep atomic snapshot/patch commit + LKG rollback); RFC 6902 `copy` and `move` ops (copy-bomb amplification risk, explicitly patched in #411); `$computed` arbitrary JS host callbacks; free-form `${/path}` template strings (prefer structured `concat` AST to avoid template-injection confusion); `0.x` JS schema/runtime dependency.
+- **Design-Borrowing vs. Code-Porting**: **Design-borrowing only**. `json-render` is a JS-ecosystem/Swift monorepo with no Rust or Python core, and its permissive partial-stream model conflicts with our fail-closed pre-parse security posture.
 
 ---
 

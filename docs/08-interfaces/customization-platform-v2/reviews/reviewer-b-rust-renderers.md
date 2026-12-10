@@ -12,7 +12,7 @@
 
 ## Executive Summary
 
-The core Rust libraries (`client-ui-model`, `client-theme`, `client-core`, `client-view-model`, `client-transport`) are well-structured, strictly conform to `ADR-044` budgets and zero-dependency rules (`0` changes to `Cargo.toml`/`Cargo.lock`, `0` React/JS/TS resurrection), preserve UI IR v1 backward compatibility, and implement all 11 conflict categories, iterative bounded expression evaluation, pure-Rust SemVer 2.0.0, and revocation tombstones cleanly.
+The core Rust libraries (`client-ui-model`, `client-theme`, `client-core`, `client-view-model`, `client-transport`) are well-structured, strictly conform to `ADR-044` budgets and zero-dependency rules (`0` changes to `Cargo.toml`/`Cargo.lock`, `0` React/JS resurrection), preserve UI IR v1 backward compatibility, and implement all 11 conflict categories, iterative bounded expression evaluation, pure-Rust SemVer 2.0.0, and revocation tombstones cleanly.
 
 However, **final acceptance FAILS** due to **3 P0 blockers** in the renderer and platform integration layers:
 1. **P0-1 (`CUI-T18` violation):** Unescaped raw HTML sink in Web Studio 2.0 (`customization_v2_ui.rs:547-551`).

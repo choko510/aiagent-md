@@ -197,7 +197,7 @@ def build_ui_customization_v2_router(
                 version=str(body.get("version", "1.0.0")),
                 title=body.get("title"),
                 requested_capabilities=body.get("requestedCapabilities"),
-                target_slot=str(body.get("targetSlot", "workspace.panels")),
+                target_slot=str(body["targetSlot"]) if body.get("targetSlot") is not None else None,
             ),
         )
 

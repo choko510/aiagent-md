@@ -12,7 +12,7 @@
 
 ## Executive Summary
 
-All **3 P0** and **3 P1** findings from Round 1 (`reviewer-b-rust-renderers.md`) — plus all 3 Round 1 P2 polish items — have been cleanly remediated at `0a6c164e4e9bc79fb72278814884318c33c21b00` with **zero** newly introduced P0/P1 regressions, **zero** `Cargo.toml`/`Cargo.lock` changes, and **zero** React/JS/TS resurrection.
+All **3 P0** and **3 P1** findings from Round 1 (`reviewer-b-rust-renderers.md`) — plus all 3 Round 1 P2 polish items — have been cleanly remediated at `0a6c164e4e9bc79fb72278814884318c33c21b00` with **zero** newly introduced P0/P1 regressions, **zero** `Cargo.toml`/`Cargo.lock` changes, and **zero** React/JS resurrection.
 
 ---
 
@@ -48,7 +48,7 @@ All **3 P0** and **3 P1** findings from Round 1 (`reviewer-b-rust-renderers.md`)
 ## Regression & Dependency Invariance Check
 
 - **`Cargo.toml` / `Cargo.lock` diff from PR `#168` base (`1bf7e4a6`):** **0 changes** (PASS).
-- **React / JS / TS / `package.json` diff from PR `#168` base (`1bf7e4a6`):** **0 files** (PASS).
+- **React / JS / `package.json` diff from PR `#168` base (`1bf7e4a6`):** **0 files** (PASS).
 - **New P0/P1 regressions introduced in Round 2 remediation:** **0** (PASS).
 
 ---

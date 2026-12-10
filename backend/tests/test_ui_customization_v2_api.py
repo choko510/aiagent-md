@@ -4,15 +4,18 @@ Capability Dispatcher, CAS Store, and Threat Model T-01..T-11 tests.
 
 from __future__ import annotations
 
+import copy
 from contextlib import contextmanager
 from typing import Any
 
+import pytest
 from aiagent_api.app import create_app
 from aiagent_core.commands import Scope
 from aiagent_core.ui_customization_v2 import (
     REFERENCE_EXTENSIONS,
     InMemoryUiCustomizationV2Store,
     PostgresUiCustomizationV2Store,
+    UiCustomizationV2Error,
     compose_configuration,
 )
 from aiagent_domain import uuid7
@@ -700,7 +703,7 @@ def test_compatibility_event_cycle_exclusive_slot_protected_slot_and_pg_lock() -
                 "schemaVersion": 2,
                 "tier": 1,
                 "extensionId": ext_id,
-                "publisher": ext_id.split(".")[0],
+                "publisher": ext_id.split(".", 1)[0],
                 "name": ext_id.split(".")[1],
                 "displayName": ext_id,
                 "version": "1.0.0",
@@ -1206,3 +1209,285 @@ def test_studio_v2_invoker_hook_generation_mode() -> None:
         assert r2.status_code == 201
         assert r2.json()["generationMode"] == "llm_gateway"
         assert r2.json()["release"]["manifest"]["displayName"] == "LLM Generated Panel"
+
+
+# ---------------------------------------------------------------------------
+# 7. R10-01 Production Capability Adapters, P2-2 ApprovedCaps, P2-3 Float Canon, Studio Repair
+# ---------------------------------------------------------------------------
+
+
+def test_r10_01_p2_2_approved_capabilities_pre_execution_check() -> None:
+    from aiagent_core.ui_customization_v2 import CapabilityDispatcherV2
+
+    store = InMemoryUiCustomizationV2Store()
+    scope = Scope(tenant_id=uuid7(), user_id=uuid7(), workspace_id=uuid7())
+    manifest = copy.deepcopy(REFERENCE_EXTENSIONS["ext.quick-prompts"])
+    rel = store.create_release(
+        scope,
+        extension_id="ext.quick-prompts",
+        version="1.0.0",
+        package_kind="client-ui",
+        manifest=manifest,
+    )
+    store.approve_release(
+        scope,
+        release_id=rel["releaseId"],
+        expected_artifact_sha256=rel["artifactSha256"],
+        approved_capabilities=rel["permissions"],
+    )
+    store.activate_release(scope, release_id=rel["releaseId"], expected_artifact_sha256=rel["artifactSha256"], expected_config_revision=1)
+
+    # Tamper approvedCapabilities in-memory to remove storage.kv.set while leaving it in permissions
+    ws = store._ws(scope)
+    ws.releases[rel["releaseId"]]["approvedCapabilities"] = [
+        c for c in ws.releases[rel["releaseId"]]["approvedCapabilities"] if c != "storage.kv.set"
+    ]
+
+    disp = CapabilityDispatcherV2(store)
+    with pytest.raises(UiCustomizationV2Error) as exc_info:
+        disp.execute(
+            scope,
+            extension_id="ext.quick-prompts",
+            capability_id="storage.kv.set",
+            release_sha256=rel["artifactSha256"],
+            revocation_epoch=1,
+            payload={"key": "k1", "value": {"v": 1}},
+        )
+    assert exc_info.value.http_status == 403
+    assert exc_info.value.code == "CAPABILITY_NOT_GRANTED"
+
+    # Still-approved capability continues to work
+    ok = disp.execute(
+        scope,
+        extension_id="ext.quick-prompts",
+        capability_id="ui.composer.insert",
+        release_sha256=rel["artifactSha256"],
+        revocation_epoch=1,
+        payload={"text": "hello"},
+    )
+    assert ok["ok"] is True
+
+
+def test_r10_01_p2_3_canonical_sha256_float_normalization() -> None:
+    from aiagent_core.ui_customization_v2 import canonical_sha256
+
+    assert canonical_sha256({"a": 1.0, "b": -0.0, "c": [2.0, {"d": 3.0}]}) == canonical_sha256(
+        {"a": 1, "b": 0, "c": [2, {"d": 3}]}
+    )
+    assert canonical_sha256({"x": 1.5}) != canonical_sha256({"x": 1})
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(UiCustomizationV2Error) as exc_info:
+            canonical_sha256({"x": bad})
+        assert exc_info.value.code == "NON_FINITE_NUMBER"
+
+
+def test_r10_01_studio_v2_prompt_driven_distinct_generation_and_llm_repair() -> None:
+    # 1. Offline deterministic synthesis must produce distinct, prompt-tailored manifests
+    _, _, raw_client, users = _make_env(studio_invoker=None)
+    with raw_client as client:
+        u = users["a"]
+        r_cost = client.post(
+            "/v1/ui/v2/studio/generate",
+            headers=_hdr(u),
+            json={"prompt": "Build a token usage and cost budget widget"},
+        )
+        r_tr = client.post(
+            "/v1/ui/v2/studio/generate",
+            headers=_hdr(u),
+            json={"prompt": "Create a Japanese message translator tool"},
+        )
+        r_code = client.post(
+            "/v1/ui/v2/studio/generate",
+            headers=_hdr(u),
+            json={"prompt": "Inspect JSON diff and code logs"},
+        )
+        assert r_cost.status_code == 201 and r_tr.status_code == 201 and r_code.status_code == 201
+        d_cost, d_tr, d_code = r_cost.json(), r_tr.json(), r_code.json()
+        assert d_cost["generationMode"] == "deterministic_template"
+        assert d_tr["generationMode"] == "deterministic_template"
+        assert d_code["generationMode"] == "deterministic_template"
+
+        m_cost = d_cost["release"]["manifest"]
+        m_tr = d_tr["release"]["manifest"]
+        m_code = d_code["release"]["manifest"]
+
+        assert len({m_cost["extensionId"], m_tr["extensionId"], m_code["extensionId"]}) == 3
+        assert m_cost["contributes"]["slots"][0]["slotId"] == "home.widgets"
+        assert m_tr["contributes"]["slots"][0]["slotId"] == "chat.message.actions"
+        assert m_code["contributes"]["slots"][0]["slotId"] == "workspace.panels"
+        assert "usage.summary.read" in m_cost["permissions"]
+        assert "chat.message.translate" in m_tr["permissions"]
+        assert any(n["kind"] == "Metric" for n in m_cost["contributes"]["slots"][0]["surface"]["nodes"])
+        assert any(n["kind"] == "ChoiceGroup" for n in m_tr["contributes"]["slots"][0]["surface"]["nodes"])
+        assert any(n["kind"] == "CodeBlock" for n in m_code["contributes"]["slots"][0]["surface"]["nodes"])
+
+    # 2. Bounded <= 3 LLM repair loop: fails attempts 1 & 2, succeeds on attempt 3
+    class _RepairingInvoker:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def studio_complete(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls == 1:
+                return {"text": "not valid json"}
+            if self.calls == 2:
+                return {"manifest": {"schemaVersion": 2, "extensionId": "acme.repair", "version": "1.0.0"}}
+            base = copy.deepcopy(REFERENCE_EXTENSIONS["ext.cost-tracker"])
+            base["extensionId"] = "acme.repair"
+            base["publisher"] = "acme"
+            base["name"] = "repair"
+            base["displayName"] = "Repaired LLM Widget"
+            return {"manifest": base}
+
+    inv = _RepairingInvoker()
+    _, _, raw_client2, users2 = _make_env(studio_invoker=inv)
+    with raw_client2 as client2:
+        u2 = users2["a"]
+        g = client2.post(
+            "/v1/ui/v2/studio/generate",
+            headers=_hdr(u2),
+            json={"prompt": "Create cost tracker", "extensionId": "acme.repair"},
+        )
+        assert g.status_code == 201, g.text
+        gj = g.json()
+        assert gj["generationMode"] == "llm_gateway"
+        assert gj["llmAttempts"] == 3
+        assert inv.calls == 3
+
+        # Patch also uses LLM invoker when configured
+        p = client2.post(
+            "/v1/ui/v2/studio/patch",
+            headers=_hdr(u2),
+            json={
+                "baseReleaseId": gj["release"]["releaseId"],
+                "expectedBaseArtifactSha256": gj["release"]["artifactSha256"],
+                "prompt": "Refine title",
+            },
+        )
+        assert p.status_code == 201, p.text
+        assert p.json()["generationMode"] == "llm_gateway"
+        assert p.json()["llmAttempts"] == 1
+
+
+def test_r10_01_production_translate_and_spaces_adapters_in_app() -> None:
+    from aiagent_api.ui_spaces_routes import InMemoryUiSpacesStore
+
+    db = _AuthDb()
+    store = InMemoryUiCustomizationV2Store()
+    spaces = InMemoryUiSpacesStore()
+    dispatched: list[dict[str, Any]] = []
+
+    def _fake_dispatcher(scope: Scope, goal: str, **kwargs: Any) -> dict[str, str]:
+        tid = uuid7()
+        dispatched.append({"scope": scope, "goal": goal, "taskId": tid})
+        return {"taskId": tid, "runId": uuid7()}
+
+    class _TranslateInvoker:
+        def studio_complete(self, **kwargs: Any) -> dict[str, Any]:
+            return {"text": "こんにちは世界", "model": "gemini-2.5-flash"}
+
+    uid = uuid7()
+    tid = uuid7()
+    wid = uuid7()
+    tok = "tok_r10_prod_adapter"
+    db.register_token(tok, tenant_id=tid, user_id=uid, workspace_id=wid)
+    u = {"token": tok, "tenant_id": tid, "user_id": uid, "workspace_id": wid}
+    scope = Scope(tenant_id=tid, user_id=uid, workspace_id=wid)
+
+    # Seed a real chat channel and message in InMemoryUiSpacesStore
+    chat = spaces.create_chat(scope, title="Main Chat", icon=None, accent=None, description="", pinned=False)
+    ch_id = chat["defaultChannelId"]
+    spaces.create_message(
+        scope,
+        channel_id=ch_id,
+        thread_id=None,
+        role="user",
+        content="Hello world from real spaces store!",
+        artifact_ids=[],
+        ui_surface=None,
+        idempotency_key="seed-1",
+    )
+
+    app = create_app(
+        db=db,  # type: ignore[arg-type]
+        ui_spaces_store=spaces,
+        ui_task_dispatcher=_fake_dispatcher,
+        model_studio_invoker=_TranslateInvoker(),
+    )
+    app.state.ui_customization_v2_store = store
+
+    with TestClient(app) as client:
+        rel_cm = _activate_ref_extension(client, u, "ext.context-meter")
+        rel_tr = _activate_ref_extension(client, u, "ext.message-translator")
+        rel_qp = _activate_ref_extension(client, u, "ext.quick-prompts")
+        epoch = client.get("/v1/ui/v2/state", headers=_hdr(u)).json()["revocationEpoch"]
+
+        # 1. Real context.usage.read via ProductionContextService + InMemoryUiSpacesStore
+        r_ctx = client.post(
+            "/v1/ui/v2/capabilities/execute",
+            headers=_hdr(u),
+            json={
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.usage.read",
+                "releaseSha256": rel_cm["artifactSha256"],
+                "revocationEpoch": epoch,
+                "payload": {"channelId": ch_id},
+            },
+        )
+        assert r_ctx.status_code == 200, r_ctx.text
+        ctx_res = r_ctx.json()["result"]
+        assert ctx_res["channelId"] == ch_id
+        assert ctx_res["messageCount"] == 1
+        assert ctx_res["estimatedTokens"] > 0
+        assert ctx_res["source"] == "ui_spaces_store"
+
+        # 2. Real chat.message.translate via ProductionTranslateService + model_studio_invoker
+        r_tr = client.post(
+            "/v1/ui/v2/capabilities/execute",
+            headers=_hdr(u),
+            json={
+                "extensionId": "ext.message-translator",
+                "capabilityId": "chat.message.translate",
+                "releaseSha256": rel_tr["artifactSha256"],
+                "revocationEpoch": epoch,
+                "payload": {"text": "Hello world", "targetLanguage": "ja"},
+            },
+        )
+        assert r_tr.status_code == 200, r_tr.text
+        assert r_tr.json()["result"]["translatedText"] == "こんにちは世界"
+        assert r_tr.json()["result"]["source"] == "model_gateway"
+
+        # 3. Real chat.messages.send via ProductionChatService + InMemoryUiSpacesStore
+        r_send = client.post(
+            "/v1/ui/v2/capabilities/execute",
+            headers=_hdr(u, **{"Idempotency-Key": "send-prod-1"}),
+            json={
+                "extensionId": "ext.quick-prompts",
+                "capabilityId": "chat.messages.send",
+                "releaseSha256": rel_qp["artifactSha256"],
+                "revocationEpoch": epoch,
+                "payload": {"channelId": ch_id, "text": "Posted by extension"},
+                "userConfirmed": True,
+            },
+        )
+        assert r_send.status_code == 200, r_send.text
+        assert r_send.json()["result"]["sent"] is True
+        assert len(spaces.list_channel_messages(scope, ch_id)) == 2
+
+        # 4. Real context.compact.run dispatches task and writes summary message
+        r_cmp = client.post(
+            "/v1/ui/v2/capabilities/execute",
+            headers=_hdr(u, **{"Idempotency-Key": "cmp-prod-1"}),
+            json={
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "releaseSha256": rel_cm["artifactSha256"],
+                "revocationEpoch": epoch,
+                "payload": {"channelId": ch_id},
+                "userConfirmed": True,
+            },
+        )
+        assert r_cmp.status_code == 200, r_cmp.text
+        assert r_cmp.json()["result"]["compacted"] is True
+        assert r_cmp.json()["result"]["messagesSummarized"] == 2
+        assert len(dispatched) == 1

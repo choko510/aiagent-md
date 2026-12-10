@@ -31,14 +31,10 @@ from typing import Any, TypeGuard
 from aiagent_domain.semver import SemVerError, parse_req, parse_semver
 from aiagent_domain.ui_ir import (
     ALIGN_VALUES,
-    ALLOWED_ACTION_KINDS as ALLOWED_ACTION_KINDS_V1,
-    ALLOWED_COMPONENT_KINDS as ALLOWED_COMPONENT_KINDS_V1,
-    ALLOWED_PROPS_BY_KIND as ALLOWED_PROPS_BY_KIND_V1,
     ARTIFACT_REF_RE,
     BADGE_TONES,
     BUTTON_VARIANTS,
     CARD_VARIANTS,
-    CATALOG_ID as CATALOG_ID_V1,
     CHART_TYPES,
     DIVIDER_ORIENTATIONS,
     FORBIDDEN_AUTHORITY_KEYS,
@@ -56,7 +52,6 @@ from aiagent_domain.ui_ir import (
     MAX_DATA_MODEL_BYTES_UTF8,
     MAX_DEPTH,
     MAX_NODES,
-    MAX_SNAPSHOT_BYTES_UTF8,
     MAX_STRING_BYTES_UTF8,
     MAX_TABLE_ROWS,
     SAFE_BINDING_RE,
@@ -67,10 +62,25 @@ from aiagent_domain.ui_ir import (
     TEXT_PROP_KEYS,
     TEXT_VARIANTS,
     URL_BEARING_PROP_KEYS,
-    RejectCode as RejectCodeV1,
-    _RejectError as _RejectErrorV1,
     has_unsafe_control_char,
     parse_strict_json_object,
+)
+from aiagent_domain.ui_ir import (
+    ALLOWED_ACTION_KINDS as ALLOWED_ACTION_KINDS_V1,
+)
+from aiagent_domain.ui_ir import (
+    ALLOWED_COMPONENT_KINDS as ALLOWED_COMPONENT_KINDS_V1,
+)
+from aiagent_domain.ui_ir import (
+    ALLOWED_PROPS_BY_KIND as ALLOWED_PROPS_BY_KIND_V1,
+)
+from aiagent_domain.ui_ir import (
+    CATALOG_ID as CATALOG_ID_V1,
+)
+from aiagent_domain.ui_ir import (
+    _RejectError as _RejectErrorV1,
+)
+from aiagent_domain.ui_ir import (
     validate_surface as validate_surface_v1,
 )
 
@@ -478,7 +488,7 @@ class RejectCodeV2(StrEnum):
     INVALID_MANIFEST = "INVALID_MANIFEST"
     INVALID_SEMVER = "INVALID_SEMVER"
     FORBIDDEN_TIER = "FORBIDDEN_TIER"
-    FORBIDDEN_PASSWORD_INPUT = "FORBIDDEN_PASSWORD_INPUT"
+    FORBIDDEN_PASSWORD_INPUT = "FORBIDDEN_PASSWORD_INPUT"  # noqa: S105
     STRING_WHEN_FORBIDDEN = "STRING_WHEN_FORBIDDEN"
     DYNAMIC_RESOURCE_REF_FORBIDDEN = "DYNAMIC_RESOURCE_REF_FORBIDDEN"
     CODE_EXECUTION_FORBIDDEN = "CODE_EXECUTION_FORBIDDEN"
@@ -733,12 +743,10 @@ def _extract_expr_children(node: Mapping[str, Any]) -> tuple[str, list[Any]]:
     elif op in EXPR_VARIADIC_BOOL_OPS:
         if not (1 <= len(args) <= 8):
             raise _RejectErrorV2(RejectCodeV2.EXPR_INVALID_AST, f"{op} requires 1..8 args")
-    elif op == "coalesce":
-        if not (2 <= len(args) <= 4):
-            raise _RejectErrorV2(RejectCodeV2.EXPR_INVALID_AST, "coalesce requires 2..4 args")
-    elif op in EXPR_ARITH_VARIADIC_OPS or op == "concat":
-        if not (2 <= len(args) <= 8):
-            raise _RejectErrorV2(RejectCodeV2.EXPR_INVALID_AST, f"{op} requires 2..8 args")
+    elif op == "coalesce" and not (2 <= len(args) <= 4):
+        raise _RejectErrorV2(RejectCodeV2.EXPR_INVALID_AST, "coalesce requires 2..4 args")
+    elif (op in EXPR_ARITH_VARIADIC_OPS or op == "concat") and not (2 <= len(args) <= 8):
+        raise _RejectErrorV2(RejectCodeV2.EXPR_INVALID_AST, f"{op} requires 2..8 args")
 
     return op, list(args)
 
@@ -1710,8 +1718,7 @@ def _scan_nested_cui_t18_and_proto(
         elif isinstance(cur, list):
             for item in cur:
                 stack.append((item, parent_key))
-        elif isinstance(cur, str):
-            if parent_key not in skip_keys and _has_html_or_code_injection(cur):
+        elif isinstance(cur, str) and parent_key not in skip_keys and _has_html_or_code_injection(cur):
                 raise _RejectErrorV2(
                     RejectCodeV2.HTML_INJECTION_FORBIDDEN,
                     f"HTML/code injection forbidden in {context}",

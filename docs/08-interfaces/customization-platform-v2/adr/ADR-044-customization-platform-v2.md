@@ -23,7 +23,7 @@ PR `#168` established Rust-first cross-platform clients (`client-ui-rs/`) and Ti
 
 ## 3. Authoritative Budget & Invariant Ledger (Single Source of Truth — R09 `P0-03`, `P2-01`, `P2-02`)
 
-All Rust crates, Python validators, and docs MUST conform verbatim to these limits:
+All client crates, Python validators, and docs MUST conform verbatim to these limits:
 
 | Invariant / Budget | Authoritative Value | Notes |
 | --- | --- | --- |
