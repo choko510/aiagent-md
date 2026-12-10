@@ -49,7 +49,9 @@ def _make_app() -> tuple[FastAPI, XProviderRegistry, XAccountLifecycleManager]:
         registry=registry,
         lifecycle=lifecycle,
         scope_dep=_scope_dep,
-        monitor_list_fn=lambda t, o: [{"subscription_id": "sub_1", "delivery_mode": "polling", "is_realtime_stream": False}],
+        monitor_list_fn=lambda t, o: [
+            {"subscription_id": "sub_1", "delivery_mode": "polling", "is_realtime_stream": False}
+        ],
         monitor_stop_fn=lambda t, o, sid: sid == "sub_1",
     )
     return app, registry, lifecycle
@@ -82,7 +84,9 @@ def test_settings_status_toggle_handoff_and_disconnect_zero_secrets() -> None:
 
     # Per-tenant circuit breaker health isolation: trip t2, verify t1 remains healthy
     for _ in range(5):
-        registry.circuit_breaker.record_failure("official_x_api", XCapability.SEARCH_POSTS, XErrorCode.UPSTREAM_ERROR, tenant_id="t2")
+        registry.circuit_breaker.record_failure(
+            "official_x_api", XCapability.SEARCH_POSTS, XErrorCode.UPSTREAM_ERROR, tenant_id="t2"
+        )
 
     res = client.get("/v1/connectors/x/status", headers=headers)
     assert res.status_code == 200

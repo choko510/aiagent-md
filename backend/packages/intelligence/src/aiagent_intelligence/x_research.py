@@ -387,7 +387,9 @@ def decompose_research_topic(
                 candidates.append(norm)
     else:
         # Split compound clauses if present (e.g., "A vs B", "A, B")
-        parts = [p.strip() for p in re.split(r"\s+(?:vs\.?|versus|and)\s+|[,;]", cleaned, flags=re.IGNORECASE) if p.strip()]
+        parts = [
+            p.strip() for p in re.split(r"\s+(?:vs\.?|versus|and)\s+|[,;]", cleaned, flags=re.IGNORECASE) if p.strip()
+        ]
         if len(parts) > 1:
             for part in parts:
                 if part not in candidates:
@@ -611,9 +613,7 @@ class XDeepResearchPipeline:
             deduped_posts = deduped_posts[: eff_budget.max_total_posts]
             if "max_total_posts_reached" not in exhausted_reasons:
                 exhausted_reasons.append("max_total_posts_reached")
-            missing_data_notes.append(
-                f"Collected posts were capped at max_total_posts={eff_budget.max_total_posts}."
-            )
+            missing_data_notes.append(f"Collected posts were capped at max_total_posts={eff_budget.max_total_posts}.")
 
         # Optional bounded reply / quote graph expansion
         expanded_posts: list[XPostObservation] = list(deduped_posts)
@@ -840,9 +840,7 @@ class XDeepResearchPipeline:
                     independent_source_count=1,
                     verified_by_independent_source=is_verified,
                     official_claim_unverified=not is_verified,
-                    verification_status=(
-                        "verified_by_independent_source" if is_verified else "unverified_x_claim"
-                    ),
+                    verification_status=("verified_by_independent_source" if is_verified else "unverified_x_claim"),
                     matched_external_source_ids=[s.source_id for s in matched_ext],
                     matched_external_urls=[s.url for s in matched_ext],
                     untrusted_input=True,

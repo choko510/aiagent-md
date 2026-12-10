@@ -43,7 +43,9 @@ def test_signature_drift_passes_on_pinned_and_catches_breakage() -> None:
         def search_tweet(self, q_renamed: str) -> None:
             pass
 
-    broken = check_method_signatures(_BrokenClient, {"search_tweet": ("query", "product"), "get_tweet_by_id": ("tweet_id",)}, provider_id="twifork")
+    broken = check_method_signatures(
+        _BrokenClient, {"search_tweet": ("query", "product"), "get_tweet_by_id": ("tweet_id",)}, provider_id="twifork"
+    )
     assert len(broken) == 3
 
 
@@ -75,7 +77,9 @@ def test_release_update_detection_and_update_pr_plan() -> None:
 def test_capability_level_health_report() -> None:
     reg = XProviderRegistry()
     reg.register(OfficialXApiV2Provider(), enabled_by_default=True)
-    reg.circuit_breaker.set_health("official_x_api", XCapability.SEARCH_POSTS, XCapabilityHealth.DEGRADED, tenant_id="t1")
+    reg.circuit_breaker.set_health(
+        "official_x_api", XCapability.SEARCH_POSTS, XCapabilityHealth.DEGRADED, tenant_id="t1"
+    )
     report = build_capability_health_report(reg, tenant_id="t1")
     assert report["official_x_api"]["search_posts"] == "DEGRADED"
     assert report["official_x_api"]["session_verify"] == "HEALTHY"
@@ -87,13 +91,19 @@ def test_canary_gate_is_strictly_fail_closed() -> None:
     assert err1.value.code == XErrorCode.BLOCKED_POLICY
 
     with pytest.raises(XProviderError) as err2:
-        CanaryGateConfig(canary_explicitly_enabled=True, written_permission_attested=False, authorized_account_ref="acct_1").assert_allowed()
+        CanaryGateConfig(
+            canary_explicitly_enabled=True, written_permission_attested=False, authorized_account_ref="acct_1"
+        ).assert_allowed()
     assert err2.value.code == XErrorCode.BLOCKED_POLICY
 
     with pytest.raises(XProviderError) as err3:
-        CanaryGateConfig(canary_explicitly_enabled=True, written_permission_attested=True, authorized_account_ref="").assert_allowed()
+        CanaryGateConfig(
+            canary_explicitly_enabled=True, written_permission_attested=True, authorized_account_ref=""
+        ).assert_allowed()
     assert err3.value.code == XErrorCode.LOGIN_REQUIRED
 
     # All 3 present -> allowed
-    CanaryGateConfig(canary_explicitly_enabled=True, written_permission_attested=True, authorized_account_ref="acct_canary_1").assert_allowed()
+    CanaryGateConfig(
+        canary_explicitly_enabled=True, written_permission_attested=True, authorized_account_ref="acct_canary_1"
+    ).assert_allowed()
     assert SimpleNamespace(ok=True).ok

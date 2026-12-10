@@ -167,7 +167,9 @@ def _make_tweet(
     return tw
 
 
-def _make_trend(name: str = "#Python", meta_desc: str | None = "12.5K posts", category: str | None = "Technology") -> Trend:
+def _make_trend(
+    name: str = "#Python", meta_desc: str | None = "12.5K posts", category: str | None = "Technology"
+) -> Trend:
     url = TrendUrl(url=f"https://x.com/search?q={name}", urlType="ExternalUrl", urlEndpointOptions=[])
     return Trend(
         id=f"trend-{name}",
@@ -245,9 +247,7 @@ class _FakeTwscrapeAPI:
         async for t in self._yield_items(self.timeline_tweets):
             yield t
 
-    async def tweet_replies(
-        self, twid: int, limit: int = -1, kv: dict[str, Any] | None = None
-    ) -> AsyncIterator[Tweet]:
+    async def tweet_replies(self, twid: int, limit: int = -1, kv: dict[str, Any] | None = None) -> AsyncIterator[Tweet]:
         self.calls.append(("tweet_replies", (twid,), {"limit": limit, "kv": kv}))
         async for t in self._yield_items(self.reply_tweets):
             yield t
@@ -709,7 +709,11 @@ async def test_all_read_capabilities_end_to_end() -> None:
 @pytest.mark.asyncio
 async def test_normalization_preserves_gt_2_53_ids_relations_media_and_missing_fields() -> None:
     media = Media(
-        photos=[MediaPhoto(url="https://pbs.twimg.com/media/p1.jpg", id=101, id_str="101", altText="chart", width=800, height=600)],
+        photos=[
+            MediaPhoto(
+                url="https://pbs.twimg.com/media/p1.jpg", id=101, id_str="101", altText="chart", width=800, height=600
+            )
+        ],
         videos=[
             MediaVideo(
                 thumbnailUrl="https://pbs.twimg.com/thumb/v1.jpg",
@@ -851,11 +855,15 @@ def test_error_mapping_covers_all_twscrape_exceptions() -> None:
         == XErrorCode.RATE_LIMITED
     )
     assert (
-        map_twscrape_exception(SingleAccountPoolExhausted("inactive", "expired", detail="(32) Could not authenticate you"), capability=cap).code
+        map_twscrape_exception(
+            SingleAccountPoolExhausted("inactive", "expired", detail="(32) Could not authenticate you"), capability=cap
+        ).code
         == XErrorCode.NEEDS_REAUTH
     )
     assert (
-        map_twscrape_exception(SingleAccountPoolExhausted("inactive", "denied", detail="(326) Denied"), capability=cap).code
+        map_twscrape_exception(
+            SingleAccountPoolExhausted("inactive", "denied", detail="(326) Denied"), capability=cap
+        ).code
         == XErrorCode.FORBIDDEN
     )
     assert (
@@ -865,8 +873,7 @@ def test_error_mapping_covers_all_twscrape_exceptions() -> None:
     assert map_twscrape_exception(ParseError("bad tweet"), capability=cap).code == XErrorCode.PARSE_ERROR
     assert map_twscrape_exception(UserParseError("bad user"), capability=cap).code == XErrorCode.PARSE_ERROR
     assert (
-        map_twscrape_exception(GqlFeaturesOutdatedError("features"), capability=cap).code
-        == XErrorCode.PROVIDER_CHANGED
+        map_twscrape_exception(GqlFeaturesOutdatedError("features"), capability=cap).code == XErrorCode.PROVIDER_CHANGED
     )
     assert map_twscrape_exception(XClIdParseError("xclid changed"), capability=cap).code == XErrorCode.PROVIDER_CHANGED
     assert map_twscrape_exception(NetworkError("timeout"), capability=cap).code == XErrorCode.UPSTREAM_ERROR
@@ -907,6 +914,7 @@ async def test_budget_max_posts_enforced() -> None:
     assert len(res.posts) == 2
     assert res.coverage.partial is True
     assert res.coverage.truncated_reason == "max_posts_reached"
+
 
 @pytest.mark.asyncio
 async def test_p0_1_forward_proxy_enforces_redirects_byte_cap_twimg_stripping_and_audit_log() -> None:

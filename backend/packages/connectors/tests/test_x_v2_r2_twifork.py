@@ -421,9 +421,7 @@ async def test_all_read_capabilities_and_normalization(monkeypatch: pytest.Monke
         captured_calls["get_communities_timeline"] = (count, cursor)
         return Result([missing_metrics_tweet], None, None)
 
-    async def fake_get_notifications(
-        self: Any, type: str, count: int = 40, cursor: str | None = None
-    ) -> Any:
+    async def fake_get_notifications(self: Any, type: str, count: int = 40, cursor: str | None = None) -> Any:
         captured_calls["get_notifications"] = (type, count, cursor)
         notif = SimpleNamespace(id="n1", tweet=reply_tweet, from_user=sample_user, message="replied")
         return Result([notif], None, None)
@@ -444,9 +442,7 @@ async def test_all_read_capabilities_and_normalization(monkeypatch: pytest.Monke
     ctx = _make_ctx()
 
     # 1. search_posts + normalization checks
-    res_search = await provider.execute(
-        XResearchQuery(capability=XCapability.SEARCH_POSTS, query="ai agents"), ctx
-    )
+    res_search = await provider.execute(XResearchQuery(capability=XCapability.SEARCH_POSTS, query="ai agents"), ctx)
     assert len(res_search.posts) == 2
     p_rich, p_missing = res_search.posts
     assert p_rich.post_id == "1900000000000000101"
@@ -478,9 +474,7 @@ async def test_all_read_capabilities_and_normalization(monkeypatch: pytest.Monke
     assert res_post.posts[0].post_id == "1900000000000000101"
 
     # 3. get_user (by username & by id)
-    res_user = await provider.execute(
-        XResearchQuery(capability=XCapability.GET_USER, username="@alice_dev"), ctx
-    )
+    res_user = await provider.execute(XResearchQuery(capability=XCapability.GET_USER, username="@alice_dev"), ctx)
     assert len(res_user.users) == 1
     assert res_user.users[0].user_id == "9007199254740993"
     assert captured_calls["get_user_by_screen_name"] == "alice_dev"
@@ -492,15 +486,11 @@ async def test_all_read_capabilities_and_normalization(monkeypatch: pytest.Monke
     assert captured_calls["get_user_by_id"] == "9007199254740993"
 
     # 4. search_users
-    res_susers = await provider.execute(
-        XResearchQuery(capability=XCapability.SEARCH_USERS, query="alice"), ctx
-    )
+    res_susers = await provider.execute(XResearchQuery(capability=XCapability.SEARCH_USERS, query="alice"), ctx)
     assert len(res_susers.users) == 1
 
     # 5. get_user_timeline
-    res_tl = await provider.execute(
-        XResearchQuery(capability=XCapability.GET_USER_TIMELINE, username="alice_dev"), ctx
-    )
+    res_tl = await provider.execute(XResearchQuery(capability=XCapability.GET_USER_TIMELINE, username="alice_dev"), ctx)
     assert len(res_tl.posts) == 1
     assert captured_calls["get_user_tweets"][0] == "9007199254740993"
 
@@ -519,18 +509,14 @@ async def test_all_read_capabilities_and_normalization(monkeypatch: pytest.Monke
     assert res_quotes.coverage.source_query_kind == "twifork_quotes_search_emulated"
 
     # 8. get_trends (MUST pass retry=False!)
-    res_trends = await provider.execute(
-        XResearchQuery(capability=XCapability.GET_TRENDS, query="news"), ctx
-    )
+    res_trends = await provider.execute(XResearchQuery(capability=XCapability.GET_TRENDS, query="news"), ctx)
     assert captured_calls["get_trends"] == ("news", 20, False)
     assert len(res_trends.trends) == 1
     assert res_trends.trends[0].name == "#AI"
     assert res_trends.trends[0].post_volume == 12500
 
     # 9. get_home_timeline
-    res_home = await provider.execute(
-        XResearchQuery(capability=XCapability.GET_HOME_TIMELINE, product="Latest"), ctx
-    )
+    res_home = await provider.execute(XResearchQuery(capability=XCapability.GET_HOME_TIMELINE, product="Latest"), ctx)
     assert len(res_home.posts) == 1
 
     # 10. get_bookmarks
@@ -547,9 +533,7 @@ async def test_all_read_capabilities_and_normalization(monkeypatch: pytest.Monke
     assert len(res_comm.posts) == 1
 
     # 13. get_notifications
-    res_notif = await provider.execute(
-        XResearchQuery(capability=XCapability.GET_NOTIFICATIONS, query="Mentions"), ctx
-    )
+    res_notif = await provider.execute(XResearchQuery(capability=XCapability.GET_NOTIFICATIONS, query="Mentions"), ctx)
     assert captured_calls["get_notifications"][0] == "Mentions"
     assert len(res_notif.posts) == 1
     assert len(res_notif.users) == 1
@@ -739,6 +723,7 @@ async def test_write_helper_gated_by_enable_write_capabilities(monkeypatch: pyte
         _make_ctx(write_scope_granted=True),
     )
     assert res == {"post_id": "1900000000000000999", "capability": "write_create_post"}
+
 
 @pytest.mark.asyncio
 async def test_p1_2_twifork_registers_cookies_with_core_secret_redactor() -> None:

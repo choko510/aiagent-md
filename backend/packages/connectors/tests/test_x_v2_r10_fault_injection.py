@@ -38,7 +38,9 @@ from aiagent_event_ingestion.x_v2_monitor import (
 )
 
 
-def _ctx(*, tenant: str = "t1", owner: str = "u1", epoch: int = 1, expected_epoch: int = 1, write_scope: bool = False) -> XExecutionContext:
+def _ctx(
+    *, tenant: str = "t1", owner: str = "u1", epoch: int = 1, expected_epoch: int = 1, write_scope: bool = False
+) -> XExecutionContext:
     return XExecutionContext(
         tenant_id=tenant,
         owner_id=owner,
@@ -96,7 +98,13 @@ async def test_fault_401_403_429_auth_expiry_never_failover(code: XErrorCode, ht
 
     async def fail_primary(q: Any, ctx: XExecutionContext) -> XQueryResult:
         calls.append("twifork")
-        raise XProviderError(code, f"status={http_status}", provider_id="twifork", capability=XCapability.SEARCH_POSTS, http_status=http_status)
+        raise XProviderError(
+            code,
+            f"status={http_status}",
+            provider_id="twifork",
+            capability=XCapability.SEARCH_POSTS,
+            http_status=http_status,
+        )
 
     async def backup(q: Any, ctx: XExecutionContext) -> XQueryResult:
         calls.append("twscrape")
@@ -143,7 +151,12 @@ async def test_fault_invalid_json_schema_change_bad_post_id_timeout_and_partial(
 
     # Invalid JSON / provider response format change -> PARSE_ERROR / PROVIDER_CHANGED
     async def schema_drift(q: Any, ctx: XExecutionContext) -> XQueryResult:
-        raise XProviderError(XErrorCode.PROVIDER_CHANGED, "invalid JSON shape", provider_id="twifork", capability=XCapability.SEARCH_POSTS)
+        raise XProviderError(
+            XErrorCode.PROVIDER_CHANGED,
+            "invalid JSON shape",
+            provider_id="twifork",
+            capability=XCapability.SEARCH_POSTS,
+        )
 
     reg2 = XProviderRegistry()
     reg2.register(_FaultProvider("twifork", schema_drift), enabled_by_default=True)
@@ -160,13 +173,17 @@ async def test_fault_stale_run_fence_credential_revocation_tenant_crossing_and_s
     reg.register(OfficialXApiV2Provider(), enabled_by_default=True)
     router = XProviderRouter(reg)
     with pytest.raises(XProviderError) as err_fence:
-        await router.execute(XResearchQuery(capability=XCapability.SEARCH_POSTS, query="x"), _ctx(epoch=1, expected_epoch=2))
+        await router.execute(
+            XResearchQuery(capability=XCapability.SEARCH_POSTS, query="x"), _ctx(epoch=1, expected_epoch=2)
+        )
     assert err_fence.value.code == XErrorCode.STALE_RUN_FENCE
 
     # 2. Credential Revocation & Tenant Crossing
     vault = CredentialVaultCrypto(keys={"v1": b"0123456789abcdef0123456789abcdef"}, active_key_id="v1")
     mgr = XAccountLifecycleManager(crypto=vault)
-    h = mgr.begin_handoff("t1", "u1", provider_id="twifork", written_permission_attested=True, user_consent_attested=True)
+    h = mgr.begin_handoff(
+        "t1", "u1", provider_id="twifork", written_permission_attested=True, user_consent_attested=True
+    )
 
     async def _dummy_verify(q: Any, c: XExecutionContext) -> Any:
         from aiagent_connectors.x_v2.contracts import XConnectionState, XConnectionStatus
@@ -198,7 +215,9 @@ async def test_fault_stale_run_fence_credential_revocation_tenant_crossing_and_s
 
     # Cross-tenant access rejected
     with pytest.raises(XProviderError) as err_tenant:
-        async with mgr.acquire_provider_lease(tenant_id="t2", owner_id="u1", provider_id="twifork", credential_ref=t1_cred_ref):
+        async with mgr.acquire_provider_lease(
+            tenant_id="t2", owner_id="u1", provider_id="twifork", credential_ref=t1_cred_ref
+        ):
             pass
     assert err_tenant.value.code == XErrorCode.TENANT_ISOLATION_VIOLATION
 
@@ -207,7 +226,12 @@ async def test_fault_stale_run_fence_credential_revocation_tenant_crossing_and_s
     with pytest.raises(XProviderError) as err_rev:
         async with mgr.acquire_provider_lease(tenant_id="t1", owner_id="u1", provider_id="twifork"):
             pass
-    assert err_rev.value.code in {XErrorCode.AUTH_EXPIRED, XErrorCode.LOGIN_REQUIRED, XErrorCode.NEEDS_REAUTH, XErrorCode.BLOCKED_POLICY}
+    assert err_rev.value.code in {
+        XErrorCode.AUTH_EXPIRED,
+        XErrorCode.LOGIN_REQUIRED,
+        XErrorCode.NEEDS_REAUTH,
+        XErrorCode.BLOCKED_POLICY,
+    }
 
     # 3. Sentinel bypass blocked (disallowed host, non-443 port, userinfo, missing permit)
     policy = SentinelEgressPolicy(permit_verifier=lambda t, m, h, p: True)
@@ -272,7 +296,9 @@ async def test_fault_worker_kill_restart_duplicate_event_monitor_stop_race_and_p
     # Simulated Worker Kill / Gateway Restart / DB Restart: persist snapshot -> restore -> zero duplicate dispatch
     fired_tasks: list[str] = []
     store = InMemoryXMonitorStateStore()
-    svc1 = XAutonomousMonitorService(router=router, store=store, task_dispatcher=lambda req: fired_tasks.append(req.task_request_id))
+    svc1 = XAutonomousMonitorService(
+        router=router, store=store, task_dispatcher=lambda req: fired_tasks.append(req.task_request_id)
+    )
     sub = svc1.start_subscription(
         tenant_id="t1",
         owner_id="u1",
@@ -287,7 +313,9 @@ async def test_fault_worker_kill_restart_duplicate_event_monitor_stop_race_and_p
 
     # Restart: new service from JSON snapshot (simulating worker/gateway/DB restart)
     restored_store = InMemoryXMonitorStateStore.from_snapshot_json(store.snapshot_json())
-    svc2 = XAutonomousMonitorService(router=router, store=restored_store, task_dispatcher=lambda req: fired_tasks.append(req.task_request_id))
+    svc2 = XAutonomousMonitorService(
+        router=router, store=restored_store, task_dispatcher=lambda req: fired_tasks.append(req.task_request_id)
+    )
     await svc2.poll_once(sub.subscription_id, ctx=_ctx(), worker_id="w2")
     assert len(fired_tasks) == 1  # Zero duplicate event after restart!
 

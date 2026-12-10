@@ -288,6 +288,7 @@ async def test_sentinel_httpx_transport_blocks_disallowed_hosts_and_redirects() 
             await client.get("https://x.com/redirect-evil")
         assert err3.value.code == XErrorCode.SENTINEL_DENIED
 
+
 @pytest.mark.asyncio
 async def test_p1_1_sentinel_streaming_byte_cap_aborts_mid_stream_and_closes() -> None:
     chunks_yielded = 0

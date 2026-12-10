@@ -68,9 +68,7 @@ _READ_CAPABILITIES: frozenset[XCapability] = frozenset(
     }
 )
 
-_TREND_CATEGORIES: frozenset[str] = frozenset(
-    {"trending", "for-you", "news", "sports", "entertainment"}
-)
+_TREND_CATEGORIES: frozenset[str] = frozenset({"trending", "for-you", "news", "sports", "entertainment"})
 _NOTIFICATION_TYPES: frozenset[str] = frozenset({"All", "Verified", "Mentions"})
 _TREND_VOLUME_RE = re.compile(r"([\d,.]+)\s*([KkMm])?")
 
@@ -271,9 +269,7 @@ def _normalize_tweet(
             return
         seen_ref_keys.add(key)
         aid_str = (
-            str(ref_author_id)
-            if ref_author_id is not None and is_valid_x_snowflake_id(str(ref_author_id))
-            else None
+            str(ref_author_id) if ref_author_id is not None and is_valid_x_snowflake_id(str(ref_author_id)) else None
         )
         refs.append(
             XReferencedPost(
@@ -294,9 +290,7 @@ def _normalize_tweet(
     quoted_id = _safe_attr(tweet, "quoted_status_id")
     if quoted_id is None and quoted_tweet is not None:
         quoted_id = _safe_attr(quoted_tweet, "id")
-    quoted_author_id = (
-        _safe_attr(_safe_attr(quoted_tweet, "user"), "id") if quoted_tweet is not None else None
-    )
+    quoted_author_id = _safe_attr(_safe_attr(quoted_tweet, "user"), "id") if quoted_tweet is not None else None
     _add_ref("quoted", quoted_id, quoted_author_id)
 
     retweeted_tweet = _safe_attr(tweet, "retweeted_tweet")
@@ -461,8 +455,10 @@ def classify_twifork_error(
 
     if isinstance(exc, XProviderError):
         clean_msg = _sanitize_error_message(exc.message, cookies)
-        if clean_msg == exc.message and exc.provider_id is not None and (
-            capability is None or exc.capability is not None
+        if (
+            clean_msg == exc.message
+            and exc.provider_id is not None
+            and (capability is None or exc.capability is not None)
         ):
             return exc
         return XProviderError(
@@ -648,9 +644,7 @@ class TwiForkProvider:
     ) -> None:
         self._cookie_provider = cookie_provider
         self._egress_policy = egress_policy
-        self._inner_transport_factory: InnerTransportFactory = (
-            inner_transport_factory or httpx.AsyncHTTPTransport
-        )
+        self._inner_transport_factory: InnerTransportFactory = inner_transport_factory or httpx.AsyncHTTPTransport
         self._language = language
         self._enable_write_capabilities = enable_write_capabilities
         self._version = provider_version
@@ -672,9 +666,7 @@ class TwiForkProvider:
             return _READ_CAPABILITIES | WRITE_CAPABILITIES
         return _READ_CAPABILITIES
 
-    async def _load_cookies(
-        self, ctx: XExecutionContext, *, capability: XCapability
-    ) -> dict[str, str]:
+    async def _load_cookies(self, ctx: XExecutionContext, *, capability: XCapability) -> dict[str, str]:
         raw = self._cookie_provider(ctx)
         if inspect.isawaitable(raw):
             raw = await raw
@@ -742,11 +734,7 @@ class TwiForkProvider:
             user = await client.user()
             ctx.check_run_fence()
             write_enabled = bool(self._enable_write_capabilities and ctx.write_scope_granted)
-            state = (
-                XConnectionState.CONNECTED_READ_WRITE
-                if write_enabled
-                else XConnectionState.CONNECTED_READ_ONLY
-            )
+            state = XConnectionState.CONNECTED_READ_WRITE if write_enabled else XConnectionState.CONNECTED_READ_ONLY
             account_id = str(_safe_attr(user, "id") or "") or None
             username = str(_safe_attr(user, "screen_name") or "") or None
             return XConnectionStatus(
@@ -801,9 +789,7 @@ class TwiForkProvider:
         override_returned_count: int | None = None,
     ) -> XQueryResult:
         deduped, deduped_count = dedupe_posts_preserving_relations(raw_posts)
-        filtered, _ = filter_posts_utc_half_open(
-            deduped, start_time=query.start_time, end_time=query.end_time
-        )
+        filtered, _ = filter_posts_utc_half_open(deduped, start_time=query.start_time, end_time=query.end_time)
         capped = filtered[: query.budget.max_posts]
 
         final_reason = truncated_reason
@@ -844,9 +830,7 @@ class TwiForkProvider:
     def _should_keep_post(self, post: XPostObservation, query: XResearchQuery) -> bool:
         if query.exclude_replies and any(r.relation == "replied_to" for r in post.referenced_posts):
             return False
-        return not (
-            query.exclude_reposts and any(r.relation == "reposted" for r in post.referenced_posts)
-        )
+        return not (query.exclude_reposts and any(r.relation == "reposted" for r in post.referenced_posts))
 
     async def _paginate_tweet_results(
         self,
@@ -1195,12 +1179,10 @@ class TwiForkProvider:
                 Literal["trending", "for-you", "news", "sports", "entertainment"],
                 raw_cat if raw_cat in _TREND_CATEGORIES else "trending",
             )
-            raw_trends = await client.get_trends(
-                category, count=min(20, query.budget.max_posts), retry=False
-            )
-            trends = tuple(
-                _normalize_trend(t, provider_version=self._version) for t in (raw_trends or [])
-            )[: query.budget.max_posts]
+            raw_trends = await client.get_trends(category, count=min(20, query.budget.max_posts), retry=False)
+            trends = tuple(_normalize_trend(t, provider_version=self._version) for t in (raw_trends or []))[
+                : query.budget.max_posts
+            ]
             return XQueryResult(
                 trends=trends,
                 coverage=XCoverageReport(
@@ -1435,9 +1417,7 @@ class TwiForkProvider:
         items = list(page) if page is not None else []
         raw_next = getattr(page, "next_cursor", None)
         next_cursor = str(raw_next) if raw_next else None
-        list_summaries = tuple(
-            f"list:{_safe_attr(item, 'id')}:{_safe_attr(item, 'name') or ''}" for item in items
-        )
+        list_summaries = tuple(f"list:{_safe_attr(item, 'id')}:{_safe_attr(item, 'name') or ''}" for item in items)
         return XQueryResult(
             coverage=XCoverageReport(
                 complete=next_cursor is None,
@@ -1641,6 +1621,7 @@ class TwiForkProvider:
                     media_ids=payload.get("media_ids"),
                 )
                 return {"post_id": str(_safe_attr(tweet, "id") or ""), "capability": capability.value}
+
             def _req_field(*keys: str) -> str:
                 for k in keys:
                     val = payload.get(k)

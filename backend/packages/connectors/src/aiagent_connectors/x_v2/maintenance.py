@@ -212,7 +212,9 @@ def evaluate_license_string(package: str, version: str, license_str: str) -> Lic
     )
 
 
-def audit_installed_x_licenses(packages: tuple[str, ...] = ("twifork", "twscrape", "httpx")) -> tuple[LicenseAuditFinding, ...]:
+def audit_installed_x_licenses(
+    packages: tuple[str, ...] = ("twifork", "twscrape", "httpx"),
+) -> tuple[LicenseAuditFinding, ...]:
     """Audit installed distribution metadata licenses for X provider packages."""
     results: list[LicenseAuditFinding] = []
     for pkg in packages:
@@ -237,7 +239,10 @@ def build_capability_health_report(
     for pid in registry.list_providers():
         caps = registry.discover_capabilities(pid)
         hmap = registry.circuit_breaker.health_map(pid, caps, tenant_id=tenant_id)
-        report[pid] = {cap.value: hmap.get(cap.value, XCapabilityHealth.UNSUPPORTED).value for cap in sorted(caps, key=lambda c: c.value)}
+        report[pid] = {
+            cap.value: hmap.get(cap.value, XCapabilityHealth.UNSUPPORTED).value
+            for cap in sorted(caps, key=lambda c: c.value)
+        }
     return report
 
 

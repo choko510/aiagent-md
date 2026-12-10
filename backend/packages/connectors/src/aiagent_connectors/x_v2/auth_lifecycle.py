@@ -1112,10 +1112,7 @@ class XAccountLifecycleManager:
                 try:
                     # Re-validate after acquiring single-flight lock (state may have changed while waiting).
                     self._assert_record_leasable(record, scope=scope)
-                    if (
-                        record.session_mode != observed_mode
-                        or record.connected_account_id != observed_account_id
-                    ):
+                    if record.session_mode != observed_mode or record.connected_account_id != observed_account_id:
                         lock.release()
                         continue
 

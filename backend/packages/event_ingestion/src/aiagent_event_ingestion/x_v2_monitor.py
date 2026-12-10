@@ -773,9 +773,7 @@ class InMemoryXMonitorStateStore:
         with self._lock:
             payload = {
                 "schema_version": "1.0",
-                "subscriptions": {
-                    sid: sub.model_dump(mode="json") for sid, sub in sorted(self._subscriptions.items())
-                },
+                "subscriptions": {sid: sub.model_dump(mode="json") for sid, sub in sorted(self._subscriptions.items())},
                 "cursors": {sid: cur.model_dump(mode="json") for sid, cur in sorted(self._cursors.items())},
                 "dedup_keys": sorted(self._dedup_keys),
                 "spike_history": {
@@ -795,9 +793,7 @@ class InMemoryXMonitorStateStore:
         dedup_raw = raw.get("dedup_keys", [])
         spike_raw = raw.get("spike_history", {})
         with self._lock:
-            self._subscriptions = {
-                sid: XMonitorSubscription.model_validate(data) for sid, data in subs_raw.items()
-            }
+            self._subscriptions = {sid: XMonitorSubscription.model_validate(data) for sid, data in subs_raw.items()}
             self._cursors = {sid: XMonitorCursor.model_validate(data) for sid, data in cursors_raw.items()}
             self._dedup_keys = {str(k) for k in dedup_raw}
             self._spike_history = {

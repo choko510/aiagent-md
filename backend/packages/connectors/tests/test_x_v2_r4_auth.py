@@ -512,6 +512,7 @@ async def test_disconnect_revoke_wipes_credentials_and_triggers_monitoring_stop_
     assert any(ev.new_state == XConnectionState.REVOKED and ev.provider_id == "twifork" for ev in sync_events)
     assert any(ev.new_state == XConnectionState.REVOKED and ev.provider_id == "twifork" for ev in async_events)
 
+
 @pytest.mark.asyncio
 async def test_p1_7_acquire_lease_reacquires_updated_lock_when_session_mode_changes() -> None:
     mgr = XAccountLifecycleManager(crypto=_make_crypto())

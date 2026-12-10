@@ -460,9 +460,7 @@ class XAgentToolDispatcher:
         user_id = arguments.get("user_id")
         username = arguments.get("username")
 
-        if tool_name in {"x.search", "x.search_users"} and (
-            not isinstance(query_str, str) or not query_str.strip()
-        ):
+        if tool_name in {"x.search", "x.search_users"} and (not isinstance(query_str, str) or not query_str.strip()):
             raise ValueError(f"{tool_name} requires a non-empty 'query' string")
 
         if tool_name in {"x.get_post", "x.get_replies", "x.get_quotes"} and (
@@ -478,7 +476,9 @@ class XAgentToolDispatcher:
 
         arg_purpose = arguments.get("purpose")
         eff_purpose: XQueryPurpose = purpose or (
-            arg_purpose if arg_purpose in {"chat", "deep_research", "monitoring", "explicit_user"} else self._default_purpose
+            arg_purpose
+            if arg_purpose in {"chat", "deep_research", "monitoring", "explicit_user"}
+            else self._default_purpose
         )
 
         arg_pref = arguments.get("preferred_provider")

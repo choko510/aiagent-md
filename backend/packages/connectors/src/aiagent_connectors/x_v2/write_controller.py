@@ -292,7 +292,9 @@ class XControlledWriteController:
         # Target & payload sanity checks
         if request.action in {XWriteAction.CREATE_POST, XWriteAction.REPLY, XWriteAction.QUOTE, XWriteAction.SEND_DM}:
             if not request.text or not request.text.strip():
-                raise XProviderError(XErrorCode.PARSE_ERROR, f"{request.action.value} requires non-empty text", capability=cap)
+                raise XProviderError(
+                    XErrorCode.PARSE_ERROR, f"{request.action.value} requires non-empty text", capability=cap
+                )
             if len(request.text) > self._policy.max_text_length:
                 raise XProviderError(XErrorCode.BUDGET_EXCEEDED, "Write text exceeds max_text_length", capability=cap)
         if request.action in {
@@ -307,9 +309,11 @@ class XControlledWriteController:
                 f"{request.action.value} requires valid decimal target_post_id",
                 capability=cap,
             )
-        if request.action in {XWriteAction.FOLLOW, XWriteAction.UNFOLLOW, XWriteAction.SEND_DM} and not is_valid_x_snowflake_id(
-            request.target_user_id
-        ):
+        if request.action in {
+            XWriteAction.FOLLOW,
+            XWriteAction.UNFOLLOW,
+            XWriteAction.SEND_DM,
+        } and not is_valid_x_snowflake_id(request.target_user_id):
             raise XProviderError(
                 XErrorCode.PARSE_ERROR,
                 f"{request.action.value} requires valid decimal target_user_id",
@@ -543,7 +547,9 @@ class XControlledWriteController:
         if rec is None:
             raise XProviderError(XErrorCode.NOT_FOUND, f"Effect record {idempotency_key!r} not found")
         if rec.owner_id != owner_id:
-            raise XProviderError(XErrorCode.TENANT_ISOLATION_VIOLATION, "Cannot reconcile another owner's effect record")
+            raise XProviderError(
+                XErrorCode.TENANT_ISOLATION_VIOLATION, "Cannot reconcile another owner's effect record"
+            )
         if rec.state != "UNKNOWN":
             return rec
 
@@ -565,6 +571,8 @@ class XControlledWriteController:
             )
             updated = rec.model_copy(update={"state": "COMMITTED", "receipt": receipt, "updated_at": now_iso})
         else:
-            updated = rec.model_copy(update={"state": "FAILED_PRE_SEND", "error_code": "reconciled_absent", "updated_at": now_iso})
+            updated = rec.model_copy(
+                update={"state": "FAILED_PRE_SEND", "error_code": "reconciled_absent", "updated_at": now_iso}
+            )
         self._ledger.put(updated)
         return updated

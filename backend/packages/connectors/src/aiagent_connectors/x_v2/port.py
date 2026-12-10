@@ -75,9 +75,7 @@ class CapabilityCircuitBreaker:
         self._clock = clock
         self._states: dict[tuple[str, XProviderId, XCapability], _CircuitState] = {}
 
-    def _get(
-        self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global"
-    ) -> _CircuitState:
+    def _get(self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global") -> _CircuitState:
         key = (tenant_id, provider_id, capability)
         st = self._states.get(key)
         if st is None:
@@ -85,17 +83,13 @@ class CapabilityCircuitBreaker:
             self._states[key] = st
         return st
 
-    def is_open(
-        self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global"
-    ) -> bool:
+    def is_open(self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global") -> bool:
         st = self._get(provider_id, capability, tenant_id=tenant_id)
         if st.health == XCapabilityHealth.DISABLED:
             return True
         return bool(st.opened_until > 0.0 and self._clock() < st.opened_until)
 
-    def record_success(
-        self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global"
-    ) -> None:
+    def record_success(self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global") -> None:
         st = self._get(provider_id, capability, tenant_id=tenant_id)
         st.consecutive_failures = 0
         st.opened_until = 0.0

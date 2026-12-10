@@ -249,19 +249,41 @@ async def test_write_controller_to_twifork_adapter_payload_alignment_and_unfollo
     ctx = _ctx()
 
     cases = [
-        XWriteRequest(action=XWriteAction.REPLY, idempotency_key="align_reply", text="Hi", target_post_id="1900000000000000010"),
-        XWriteRequest(action=XWriteAction.QUOTE, idempotency_key="align_quote", text="Quoting", attachment_url="https://x.com/a/status/1900000000000000010"),
+        XWriteRequest(
+            action=XWriteAction.REPLY, idempotency_key="align_reply", text="Hi", target_post_id="1900000000000000010"
+        ),
+        XWriteRequest(
+            action=XWriteAction.QUOTE,
+            idempotency_key="align_quote",
+            text="Quoting",
+            attachment_url="https://x.com/a/status/1900000000000000010",
+        ),
         XWriteRequest(action=XWriteAction.LIKE, idempotency_key="align_like", target_post_id="1900000000000000010"),
         XWriteRequest(action=XWriteAction.REPOST, idempotency_key="align_repost", target_post_id="1900000000000000010"),
         XWriteRequest(action=XWriteAction.BOOKMARK, idempotency_key="align_bmk", target_post_id="1900000000000000010"),
         XWriteRequest(action=XWriteAction.FOLLOW, idempotency_key="align_follow", target_user_id="9007199254740993"),
-        XWriteRequest(action=XWriteAction.UNFOLLOW, idempotency_key="align_unfollow", target_user_id="9007199254740993"),
-        XWriteRequest(action=XWriteAction.DELETE_POST, idempotency_key="align_del", target_post_id="1900000000000000010"),
-        XWriteRequest(action=XWriteAction.SEND_DM, idempotency_key="align_dm", target_user_id="9007199254740993", text="Hello DM"),
+        XWriteRequest(
+            action=XWriteAction.UNFOLLOW, idempotency_key="align_unfollow", target_user_id="9007199254740993"
+        ),
+        XWriteRequest(
+            action=XWriteAction.DELETE_POST, idempotency_key="align_del", target_post_id="1900000000000000010"
+        ),
+        XWriteRequest(
+            action=XWriteAction.SEND_DM, idempotency_key="align_dm", target_user_id="9007199254740993", text="Hello DM"
+        ),
     ]
     for req in cases:
         prev = ctrl.prepare_preview(req, ctx)
-        appr = XWriteApproval(approval_id=f"appr_{req.idempotency_key}", tenant_id="t1", owner_id="u1", approved_by="u1", payload_hash=prev.payload_hash, approved_at="2026-12-10T01:00:00Z", expires_at=prev.expires_at, run_lease_epoch=ctx.run_lease_epoch)
+        appr = XWriteApproval(
+            approval_id=f"appr_{req.idempotency_key}",
+            tenant_id="t1",
+            owner_id="u1",
+            approved_by="u1",
+            payload_hash=prev.payload_hash,
+            approved_at="2026-12-10T01:00:00Z",
+            expires_at=prev.expires_at,
+            run_lease_epoch=ctx.run_lease_epoch,
+        )
         res = await ctrl.execute_approved_write(req, appr, ctx, executor=provider.execute_write)
         assert res.replayed_idempotent is False
 

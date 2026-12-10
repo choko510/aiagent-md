@@ -350,10 +350,7 @@ class SentinelBoundAccount(Account):  # type: ignore[misc]
     page_tracker: _PageBudgetTracker | None = field(default=None, repr=False, compare=False)
 
     def __repr__(self) -> str:
-        return (
-            f"SentinelBoundAccount(username={self.username!r}, "
-            f"active={self.active!r}, tenant_id={self.tenant_id!r})"
-        )
+        return f"SentinelBoundAccount(username={self.username!r}, active={self.active!r}, tenant_id={self.tenant_id!r})"
 
     def make_client(self, proxy: str | None = None) -> HttpClient:
         # Ignore arbitrary proxy overrides; only explicit sentinel_forward_proxy_url is permitted.
