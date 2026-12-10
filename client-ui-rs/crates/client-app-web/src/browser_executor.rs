@@ -1316,6 +1316,8 @@ pub struct TaskApprovalDto {
     #[serde(default = "default_true")]
     pub action_available: bool,
     #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
     pub disclosure: Option<serde_json::Value>,
 }
 
@@ -2352,15 +2354,76 @@ pub fn begin_workspace_idempotent_op(
     let scope = workspace_logical_scope(ctrl);
     let attempt_gen = ctrl.state.idempotency.current_generation(base_logical_id);
     let scoped_op = format!("{base_logical_id}:attempt={attempt_gen}");
+    let is_approval = kind == client_core::OperationKind::ApprovalDecision;
     let key = ctrl
         .state
         .idempotency
         .begin_scoped(&scoped_op, kind, payload_bytes, &scope, now_ms)?;
+    if is_approval
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload_bytes)
+        && let Some(dec) = val
+            .get("decision")
+            .or_else(|| val.get("requestedDecision"))
+            .and_then(|v| v.as_str())
+    {
+        let approval_id = val
+            .get("approvalId")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                base_logical_id
+                    .strip_prefix("ws:action:task_approval_decide:")
+                    .and_then(|rest| rest.split(':').next())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        if !approval_id.is_empty() {
+            let expected_record_version = val
+                .get("expectedRecordVersion")
+                .or_else(|| val.get("recordVersion"))
+                .and_then(parse_record_version_u64)
+                .unwrap_or(0);
+            let request_sha256 = val
+                .get("requestSha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let actor_user_id = ctrl
+                .state
+                .session
+                .scope
+                .account_id
+                .clone()
+                .unwrap_or_default();
+            let _ = ctrl.state.idempotency.set_approval_expectation(
+                &scoped_op,
+                client_core::ApprovalDecisionExpectation {
+                    approval_id,
+                    requested_decision: normalize_approval_decision(dec).to_owned(),
+                    expected_record_version,
+                    request_sha256,
+                    actor_user_id,
+                },
+            );
+        }
+    }
     Ok(WorkspaceIdempotencyHandle {
         base_id: base_logical_id.to_owned(),
         scoped_op,
         key,
     })
+}
+
+/// Attaches an explicit [`client_core::ApprovalDecisionExpectation`] to a tracked approval
+/// operation so strict reconciliation verifies decision, actor, digest, and version.
+pub fn record_approval_expectation(
+    ctrl: &mut WebAppController,
+    logical_op_id: &str,
+    expectation: client_core::ApprovalDecisionExpectation,
+) -> bool {
+    ctrl.state
+        .idempotency
+        .set_approval_expectation(logical_op_id, expectation)
 }
 
 /// Settles a chat `SendMessage` operation as `Succeeded` and advances `completed_gen` for its
@@ -2499,24 +2562,42 @@ pub fn settle_workspace_idempotent_http_error(
 /// Unresolved operations and their corresponding `completed_gen` entries are NEVER evicted.
 pub const MAX_PERSISTED_COMPLETED_GEN_ENTRIES: usize = 512;
 
-/// Versioned secret-free persistence envelope for unresolved idempotency snapshots
-/// and monotonic `completed_gen` counters.
+/// Per-scope persisted generation counters and monotonic floor (v3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedGenerationState {
+    #[serde(default)]
+    pub generation_floor: u64,
+    #[serde(default)]
+    pub generation_floor_updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entries: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub updated_at_ms: BTreeMap<String, u64>,
+}
+
+/// Versioned secret-free persistence envelope (v3) for account-isolated unresolved
+/// idempotency snapshots and per-scope monotonic `completed_gen` counters + `generation_floor`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedIdempotencyState {
     pub version: u32,
     #[serde(default)]
     pub unresolved: Vec<client_core::UnresolvedOperationSnapshot>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scoped_completed_gen: BTreeMap<String, ScopedGenerationState>,
+    /// Legacy v2 unscoped `completed_gen` retained for safe v2 -> v3 migration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub completed_gen: BTreeMap<String, u64>,
+    /// Legacy v2 unscoped `completed_gen_updated_at_ms` retained for safe v2 -> v3 migration.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub completed_gen_updated_at_ms: BTreeMap<String, u64>,
 }
 
 /// Decodes the versioned secret-free persistence envelope (with backwards-compatible
-/// support for legacy bare-array JSON).
+/// support for legacy v1 bare-array JSON and v2 unscoped `completed_gen` JSON).
 ///
-/// - Empty/whitespace input returns an empty state.
+/// - Empty/whitespace input returns an empty v3 state.
 /// - Corrupt/malformed JSON returns `Err(...)` (fail-closed; NEVER silently treated as empty).
 /// - Unresolved operations are NEVER evicted or truncated.
 pub fn decode_persisted_idempotency_state_json(
@@ -2525,8 +2606,9 @@ pub fn decode_persisted_idempotency_state_json(
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(PersistedIdempotencyState {
-            version: 2,
+            version: 3,
             unresolved: Vec::new(),
+            scoped_completed_gen: BTreeMap::new(),
             completed_gen: BTreeMap::new(),
             completed_gen_updated_at_ms: BTreeMap::new(),
         });
@@ -2539,6 +2621,7 @@ pub fn decode_persisted_idempotency_state_json(
         PersistedIdempotencyState {
             version: 1,
             unresolved,
+            scoped_completed_gen: BTreeMap::new(),
             completed_gen: BTreeMap::new(),
             completed_gen_updated_at_ms: BTreeMap::new(),
         }
@@ -2582,9 +2665,9 @@ pub fn encode_unresolved_snapshots_json(
     serde_json::to_string(&unresolved).ok()
 }
 
-/// Restores secret-free unresolved operation snapshots and `completed_gen` counters from
-/// persisted JSON into `ctrl.state.idempotency`. On corrupt JSON, sets fail-closed
-/// `storage_fault` on `ctrl.state.idempotency` and returns `Err(...)`.
+/// Restores secret-free unresolved operation snapshots and per-scope `completed_gen` counters
+/// and `generation_floor` from persisted JSON into `ctrl.state.idempotency`. On corrupt JSON,
+/// sets fail-closed `storage_fault` on `ctrl.state.idempotency` and returns `Err(...)`.
 pub fn restore_unresolved_snapshots_from_json(
     ctrl: &mut WebAppController,
     raw_json: &str,
@@ -2594,12 +2677,12 @@ pub fn restore_unresolved_snapshots_from_json(
 }
 
 /// Synchronizes `ctrl.state.idempotency` with shared storage:
-/// - Restores `completed_gen` monotonically with original timestamps (`max(existing, restored)`),
-///   pruning expired entries while protecting unresolved operations.
+/// - Restores per-scope `generation_floor` and `completed_gen` monotonically for the active
+///   authenticated scope (and migrates legacy v2 unscoped `completed_gen` into the active scope).
 /// - Restores unresolved snapshots ONLY when `ctrl.state.session.is_authenticated()`, filtered
 ///   strictly to `workspace_logical_scope(ctrl).fingerprint()` so cross-account snapshots never leak.
-/// - NEVER treats missing storage records as proof of operation completion (in-memory
-///   unresolved locks are preserved until explicitly settled or reconciled).
+/// - Keeps restored unresolved ops conservatively locked (`UnknownLocked`) until explicitly reconciled.
+/// - NEVER treats missing storage records as proof of operation completion.
 /// - On corrupt JSON, records fail-closed `storage_fault` and returns `Err(...)`.
 pub fn sync_unresolved_snapshots_from_storage_json(
     ctrl: &mut WebAppController,
@@ -2616,32 +2699,64 @@ pub fn sync_unresolved_snapshots_from_storage_json(
             return Err(reason);
         }
     };
-    let restored = if ctrl.state.session.is_authenticated() && !persisted.unresolved.is_empty() {
+    let mut restored = 0usize;
+    if ctrl.state.session.is_authenticated() {
         let scope_fp = workspace_logical_scope(ctrl).fingerprint();
-        ctrl.state.idempotency.restore_unresolved_snapshots_for_scope(
-            persisted.unresolved,
-            Some(&scope_fp),
-            now_ms,
-        )
-    } else {
-        0
-    };
-    if !persisted.completed_gen.is_empty() {
-        let entries: BTreeMap<String, (u64, u64)> = persisted
-            .completed_gen
-            .into_iter()
-            .map(|(base_id, gen_num)| {
-                let ts = persisted
-                    .completed_gen_updated_at_ms
-                    .get(&base_id)
-                    .copied()
-                    .unwrap_or(now_ms);
-                (base_id, (gen_num, ts))
-            })
-            .collect();
-        ctrl.state
-            .idempotency
-            .restore_completed_generations_with_timestamps(entries, now_ms);
+        if !persisted.unresolved.is_empty() {
+            restored = ctrl.state.idempotency.restore_unresolved_snapshots_for_scope(
+                persisted.unresolved,
+                Some(&scope_fp),
+                now_ms,
+            );
+        }
+        if let Some(scoped) = persisted.scoped_completed_gen.get(&scope_fp) {
+            ctrl.state.idempotency.restore_generation_floor(
+                scoped.generation_floor,
+                scoped.generation_floor_updated_at_ms,
+            );
+            if !scoped.entries.is_empty() {
+                let entries: BTreeMap<String, (u64, u64)> = scoped
+                    .entries
+                    .iter()
+                    .map(|(base_id, gen_num)| {
+                        let ts = scoped
+                            .updated_at_ms
+                            .get(base_id)
+                            .copied()
+                            .unwrap_or(now_ms);
+                        (base_id.clone(), (*gen_num, ts))
+                    })
+                    .collect();
+                ctrl.state
+                    .idempotency
+                    .restore_completed_generations_with_timestamps(entries, now_ms);
+            }
+        }
+        // Safe v2 -> v3 migration: import legacy unscoped completed_gen monotonically into active scope.
+        if !persisted.completed_gen.is_empty() {
+            let entries: BTreeMap<String, (u64, u64)> = persisted
+                .completed_gen
+                .into_iter()
+                .map(|(base_id, gen_num)| {
+                    let ts = persisted
+                        .completed_gen_updated_at_ms
+                        .get(&base_id)
+                        .copied()
+                        .unwrap_or(now_ms);
+                    (base_id, (gen_num, ts))
+                })
+                .collect();
+            ctrl.state
+                .idempotency
+                .restore_completed_generations_with_timestamps(entries, now_ms);
+        }
+        if ctrl.state.idempotency.unresolved_count() > 0
+            && ctrl.state.workspace.safe_start.reconciliation_status
+                == client_core::ReconciliationUiStatus::Idle
+        {
+            ctrl.state.workspace.safe_start.reconciliation_status =
+                client_core::ReconciliationUiStatus::UnknownLocked;
+        }
     }
     if now_ms > 0 {
         let _ = ctrl
@@ -2652,143 +2767,206 @@ pub fn sync_unresolved_snapshots_from_storage_json(
     Ok(restored)
 }
 
-fn has_unresolved_in_map(
-    by_id: &BTreeMap<String, client_core::UnresolvedOperationSnapshot>,
+fn has_unresolved_in_scope(
+    by_key: &BTreeMap<(String, String), client_core::UnresolvedOperationSnapshot>,
+    scope_fp: &str,
     base_id: &str,
 ) -> bool {
-    if by_id.contains_key(base_id) {
+    if by_key.contains_key(&(scope_fp.to_owned(), base_id.to_owned())) {
         return true;
     }
     let prefix = format!("{base_id}:attempt=");
-    by_id.keys().any(|k| k.starts_with(&prefix))
+    by_key
+        .keys()
+        .any(|(s, op_id)| s == scope_fp && op_id.starts_with(&prefix))
 }
 
-/// Merges existing persisted snapshots and `completed_gen` counters (e.g. from concurrent tabs)
-/// with the current controller's state, removing only operations explicitly settled in
-/// `ctrl.state.idempotency` (or named by `settled_logical_op_id`), and encodes the versioned
-/// secret-free JSON envelope ready for `localStorage`.
+fn merge_generation_entry(
+    target: &mut ScopedGenerationState,
+    base_id: String,
+    gen_num: u64,
+    ts: u64,
+) {
+    match target.entries.get(&base_id).copied() {
+        Some(prev) if prev > gen_num => {}
+        Some(prev) if prev == gen_num => {
+            if ts > 0 {
+                target
+                    .updated_at_ms
+                    .entry(base_id)
+                    .and_modify(|t| *t = (*t).max(ts))
+                    .or_insert(ts);
+            }
+        }
+        _ => {
+            target.entries.insert(base_id.clone(), gen_num);
+            if ts > 0 {
+                target.updated_at_ms.insert(base_id, ts);
+            }
+        }
+    }
+}
+
+fn merge_generation_floor(target: &mut ScopedGenerationState, floor: u64, ts: u64) {
+    if floor > target.generation_floor {
+        target.generation_floor = floor;
+        target.generation_floor_updated_at_ms = target.generation_floor_updated_at_ms.max(ts);
+    } else if floor == target.generation_floor && floor > 0 {
+        target.generation_floor_updated_at_ms = target.generation_floor_updated_at_ms.max(ts);
+    }
+}
+
+/// Merges existing persisted snapshots and per-scope `completed_gen` + `generation_floor`
+/// (e.g. from concurrent tabs or other accounts) with the current controller's state using
+/// strictly account-isolated composite keys `(scope_fingerprint, logical_op_id)`.
 ///
-/// When `now_ms > 0`, prunes expired `completed_gen` entries aligned with Backend retention
-/// (24h non-chat, 30d `web-msg-*` chat). Always enforces [`MAX_PERSISTED_COMPLETED_GEN_ENTRIES`]
-/// by evicting the oldest entries without unresolved operations.
-///
-/// Returns `Err(...)` on corrupt existing storage JSON (fail-closed) and NEVER evicts
-/// unresolved operations or other accounts' unresolved entries.
+/// - `settled_logical_op_id` ONLY removes the entry matching BOTH `active_scope_fp` and
+///   `settled_logical_op_id`, NEVER touching another account's entry with the same `logical_op_id`.
+/// - When `now_ms > 0`, prunes expired `completed_gen` entries per scope without advancing
+///   `generation_floor`.
+/// - When any scope exceeds [`MAX_PERSISTED_COMPLETED_GEN_ENTRIES`] (512), evicts the oldest
+///   non-unresolved entries and advances that scope's monotonic `generation_floor` for every
+///   non-expired evicted entry so ZERO generation rollback or key reuse can occur.
+/// - Emits v3 JSON envelope (`version: 3`).
 pub fn merge_and_encode_unresolved_snapshots_at(
     existing_raw: Option<&str>,
     ctrl: &WebAppController,
     settled_logical_op_id: Option<&str>,
     now_ms: u64,
 ) -> Result<Option<String>, String> {
-    let mut by_id: BTreeMap<String, client_core::UnresolvedOperationSnapshot> = BTreeMap::new();
-    let mut completed_gen: BTreeMap<String, u64> = BTreeMap::new();
-    let mut completed_gen_updated_at_ms: BTreeMap<String, u64> = BTreeMap::new();
+    let active_scope_fp = workspace_logical_scope(ctrl).fingerprint();
+    let mut by_key: BTreeMap<(String, String), client_core::UnresolvedOperationSnapshot> =
+        BTreeMap::new();
+    let mut scoped_gen: BTreeMap<String, ScopedGenerationState> = BTreeMap::new();
+
     if let Some(raw) = existing_raw {
         let existing = decode_persisted_idempotency_state_json(raw)?;
-        for (base_id, gen_num) in existing.completed_gen {
-            let ts = existing
-                .completed_gen_updated_at_ms
-                .get(&base_id)
-                .copied()
-                .unwrap_or(now_ms);
-            match completed_gen.get(&base_id).copied() {
-                Some(prev) if prev > gen_num => {}
-                Some(prev) if prev == gen_num => {
-                    completed_gen_updated_at_ms
-                        .entry(base_id)
-                        .and_modify(|t| *t = (*t).max(ts))
-                        .or_insert(ts);
-                }
-                _ => {
-                    completed_gen.insert(base_id.clone(), gen_num);
-                    if ts > 0 {
-                        completed_gen_updated_at_ms.insert(base_id, ts);
-                    }
-                }
+        for (scope_fp, state) in existing.scoped_completed_gen {
+            let entry = scoped_gen.entry(scope_fp).or_default();
+            merge_generation_floor(
+                entry,
+                state.generation_floor,
+                state.generation_floor_updated_at_ms,
+            );
+            for (base_id, gen_num) in state.entries {
+                let ts = state
+                    .updated_at_ms
+                    .get(&base_id)
+                    .copied()
+                    .unwrap_or(now_ms);
+                merge_generation_entry(entry, base_id, gen_num, ts);
+            }
+        }
+        // Safe v2 -> v3 migration: import legacy unscoped completed_gen into active scope only.
+        if !existing.completed_gen.is_empty() {
+            let active_entry = scoped_gen.entry(active_scope_fp.clone()).or_default();
+            for (base_id, gen_num) in existing.completed_gen {
+                let ts = existing
+                    .completed_gen_updated_at_ms
+                    .get(&base_id)
+                    .copied()
+                    .unwrap_or(now_ms);
+                merge_generation_entry(active_entry, base_id, gen_num, ts);
             }
         }
         for snap in existing.unresolved {
-            if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
-                continue;
+            if snap.scope_fingerprint == active_scope_fp {
+                if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
+                    continue;
+                }
+                if let Some(local) = ctrl.state.idempotency.get(&snap.logical_op_id)
+                    && !local.outcome.is_unresolved()
+                    && local.scope_fingerprint == snap.scope_fingerprint
+                {
+                    continue;
+                }
             }
-            if let Some(local) = ctrl.state.idempotency.get(&snap.logical_op_id)
-                && !local.outcome.is_unresolved()
-                && local.scope_fingerprint == snap.scope_fingerprint
-            {
-                continue;
-            }
-            by_id.insert(snap.logical_op_id.clone(), snap);
+            by_key.insert(
+                (snap.scope_fingerprint.clone(), snap.logical_op_id.clone()),
+                snap,
+            );
         }
     }
-    for (base_id, (gen_num, ts)) in ctrl
+
+    let (local_floor, local_floor_ts) = ctrl.state.idempotency.generation_floor();
+    let local_gens = ctrl
         .state
         .idempotency
-        .completed_generations_with_timestamps()
-    {
-        let effective_ts = if ts == 0 { now_ms } else { ts };
-        match completed_gen.get(&base_id).copied() {
-            Some(prev) if prev > gen_num => {}
-            Some(prev) if prev == gen_num => {
-                if effective_ts > 0 {
-                    completed_gen_updated_at_ms
-                        .entry(base_id)
-                        .and_modify(|t| *t = (*t).max(effective_ts))
-                        .or_insert(effective_ts);
-                }
-            }
-            _ => {
-                completed_gen.insert(base_id.clone(), gen_num);
-                if effective_ts > 0 {
-                    completed_gen_updated_at_ms.insert(base_id, effective_ts);
-                }
-            }
+        .completed_generations_with_timestamps();
+    if local_floor > 0 || !local_gens.is_empty() {
+        let active_entry = scoped_gen.entry(active_scope_fp.clone()).or_default();
+        merge_generation_floor(active_entry, local_floor, local_floor_ts);
+        for (base_id, (gen_num, ts)) in local_gens {
+            let effective_ts = if ts == 0 { now_ms } else { ts };
+            merge_generation_entry(active_entry, base_id, gen_num, effective_ts);
         }
     }
+
     for snap in ctrl.state.idempotency.unresolved_snapshots() {
-        if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
+        if snap.scope_fingerprint == active_scope_fp
+            && settled_logical_op_id == Some(snap.logical_op_id.as_str())
+        {
             continue;
         }
-        by_id.insert(snap.logical_op_id.clone(), snap);
+        by_key.insert(
+            (snap.scope_fingerprint.clone(), snap.logical_op_id.clone()),
+            snap,
+        );
     }
-    if now_ms > 0 {
-        let expired: Vec<String> = completed_gen
-            .keys()
-            .filter(|base_id| {
-                let ts = completed_gen_updated_at_ms.get(*base_id).copied().unwrap_or(0);
-                let ttl = client_core::IdempotencyTracker::completed_gen_retention_ms(base_id);
-                now_ms.saturating_sub(ts) >= ttl && !has_unresolved_in_map(&by_id, base_id)
-            })
-            .cloned()
-            .collect();
-        for key in expired {
-            completed_gen.remove(&key);
-            completed_gen_updated_at_ms.remove(&key);
+
+    for (scope_fp, state) in &mut scoped_gen {
+        if now_ms > 0 {
+            let expired: Vec<String> = state
+                .entries
+                .keys()
+                .filter(|base_id| {
+                    let ts = state.updated_at_ms.get(*base_id).copied().unwrap_or(0);
+                    let ttl = client_core::IdempotencyTracker::completed_gen_retention_ms(base_id);
+                    now_ms.saturating_sub(ts) >= ttl
+                        && !has_unresolved_in_scope(&by_key, scope_fp, base_id)
+                })
+                .cloned()
+                .collect();
+            for key in expired {
+                state.entries.remove(&key);
+                state.updated_at_ms.remove(&key);
+            }
+        }
+        if state.entries.len() > MAX_PERSISTED_COMPLETED_GEN_ENTRIES {
+            let excess = state.entries.len() - MAX_PERSISTED_COMPLETED_GEN_ENTRIES;
+            let mut evictable: Vec<(u64, String)> = state
+                .entries
+                .keys()
+                .filter(|base_id| !has_unresolved_in_scope(&by_key, scope_fp, base_id))
+                .map(|base_id| {
+                    let ts = state.updated_at_ms.get(base_id).copied().unwrap_or(0);
+                    (ts, base_id.clone())
+                })
+                .collect();
+            evictable.sort();
+            for (ts, key) in evictable.into_iter().take(excess) {
+                if let Some(evicted_gen) = state.entries.remove(&key) {
+                    let ttl = client_core::IdempotencyTracker::completed_gen_retention_ms(&key);
+                    let still_within_ttl = now_ms == 0 || now_ms.saturating_sub(ts) < ttl;
+                    if still_within_ttl {
+                        merge_generation_floor(state, evicted_gen, ts);
+                    }
+                }
+                state.updated_at_ms.remove(&key);
+            }
         }
     }
-    if completed_gen.len() > MAX_PERSISTED_COMPLETED_GEN_ENTRIES {
-        let excess = completed_gen.len() - MAX_PERSISTED_COMPLETED_GEN_ENTRIES;
-        let mut evictable: Vec<(u64, String)> = completed_gen
-            .keys()
-            .filter(|base_id| !has_unresolved_in_map(&by_id, base_id))
-            .map(|base_id| {
-                let ts = completed_gen_updated_at_ms.get(base_id).copied().unwrap_or(0);
-                (ts, base_id.clone())
-            })
-            .collect();
-        evictable.sort();
-        for (_, key) in evictable.into_iter().take(excess) {
-            completed_gen.remove(&key);
-            completed_gen_updated_at_ms.remove(&key);
-        }
-    }
-    if by_id.is_empty() && completed_gen.is_empty() {
+    scoped_gen.retain(|_, state| !state.entries.is_empty() || state.generation_floor > 0);
+
+    if by_key.is_empty() && scoped_gen.is_empty() {
         return Ok(None);
     }
     let state = PersistedIdempotencyState {
-        version: 2,
-        unresolved: by_id.into_values().collect(),
-        completed_gen,
-        completed_gen_updated_at_ms,
+        version: 3,
+        unresolved: by_key.into_values().collect(),
+        scoped_completed_gen: scoped_gen,
+        completed_gen: BTreeMap::new(),
+        completed_gen_updated_at_ms: BTreeMap::new(),
     };
     serde_json::to_string(&state)
         .map(Some)
@@ -3013,6 +3191,24 @@ pub fn reconcile_unresolved_from_messages_page(
     settled
 }
 
+fn parse_record_version_u64(val: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    val.as_str().and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn normalize_approval_decision(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "APPROVE" | "APPROVED" => "APPROVED",
+        "REJECT" | "REJECTED" | "DENY" | "DENIED" => "REJECTED",
+        "EXPIRED" => "EXPIRED",
+        "REVOKED" => "REVOKED",
+        "PENDING" => "PENDING",
+        _ => "",
+    }
+}
+
 fn approval_op_targets_id(logical_op_id: &str, approval_id: &str) -> bool {
     if approval_id.is_empty() {
         return false;
@@ -3036,9 +3232,82 @@ fn approval_op_targets_id(logical_op_id: &str, approval_id: &str) -> bool {
     base.contains(&middle)
 }
 
+/// Evaluates an approval record returned by the Backend (`GET /v1/tasks/{id}` or
+/// `GET /v1/idempotency/receipts/{key}?operationName=approval.decision`) against the
+/// operation's [`client_core::ApprovalDecisionExpectation`].
+///
+/// Returns `Some((is_own_success, ReconciliationResult))` when terminal, or `None` when
+/// the operation must remain conservatively locked (`PENDING` or legacy snapshot without expectation).
+fn evaluate_approval_reconciliation(
+    expectation: Option<&client_core::ApprovalDecisionExpectation>,
+    ap_id: &str,
+    ap_decision: &str,
+    ap_request_sha256: &str,
+    ap_record_version: &serde_json::Value,
+    ap_expired: bool,
+    ap_decided_by: Option<&str>,
+) -> Option<(bool, client_core::ReconciliationResult)> {
+    let norm_decision = normalize_approval_decision(ap_decision);
+    if ap_expired || norm_decision == "EXPIRED" {
+        return Some((
+            false,
+            client_core::ReconciliationResult::ConfirmedFailedDefinitive {
+                http_status: None,
+                error_code: Some("APPROVAL_EXPIRED".to_owned()),
+                reason: format!("approval {ap_id} expired on server"),
+            },
+        ));
+    }
+    if norm_decision == "REVOKED" {
+        return Some((
+            false,
+            client_core::ReconciliationResult::ConfirmedFailedDefinitive {
+                http_status: None,
+                error_code: Some("APPROVAL_REVOKED".to_owned()),
+                reason: format!("approval {ap_id} revoked on server"),
+            },
+        ));
+    }
+    if norm_decision == "PENDING" || norm_decision.is_empty() {
+        return None;
+    }
+    // Terminal APPROVED / REJECTED: strictly verify expectation; legacy snapshot without
+    // expectation stays conservatively locked instead of blindly marking Succeeded.
+    let exp = expectation?;
+    let expected_decision = normalize_approval_decision(&exp.requested_decision);
+    let id_ok = ap_id == exp.approval_id;
+    let decision_ok = !expected_decision.is_empty() && norm_decision == expected_decision;
+    let sha_ok = exp.request_sha256.is_empty() || ap_request_sha256 == exp.request_sha256;
+    let version_ok = exp.expected_record_version == 0
+        || parse_record_version_u64(ap_record_version)
+            == Some(exp.expected_record_version.saturating_add(1));
+    let actor_ok = exp.actor_user_id.is_empty()
+        || ap_decided_by.is_some_and(|actor| actor == exp.actor_user_id);
+
+    if id_ok && decision_ok && sha_ok && version_ok && actor_ok {
+        Some((
+            true,
+            client_core::ReconciliationResult::ConfirmedSucceeded {
+                receipt_ref: Some(ap_id.to_owned()),
+            },
+        ))
+    } else {
+        Some((
+            false,
+            client_core::ReconciliationResult::ConfirmedFailedDefinitive {
+                http_status: None,
+                error_code: Some("APPROVAL_DECISION_CONFLICT".to_owned()),
+                reason: format!(
+                    "approval {ap_id} server state conflicts with expected decision/actor/version/digest"
+                ),
+            },
+        ))
+    }
+}
+
 /// Reconciles unresolved `OperationKind::ApprovalDecision` operations in `ctrl.state.idempotency`
 /// matching the active workspace scope against terminal approval statuses returned by
-/// `GET /v1/tasks/{id}`. `PENDING` approvals remain locked.
+/// `GET /v1/tasks/{id}`. `PENDING` approvals and legacy snapshots without expectations remain locked.
 pub fn reconcile_unresolved_from_task_approvals(
     ctrl: &mut WebAppController,
     approvals: &[TaskApprovalDto],
@@ -3064,41 +3333,25 @@ pub fn reconcile_unresolved_from_task_approvals(
     let mut to_reconcile: Vec<(String, bool, client_core::ReconciliationResult)> = Vec::new();
     for snap in unresolved {
         for ap in approvals {
-            if !approval_op_targets_id(&snap.logical_op_id, &ap.id) {
+            let targets = snap
+                .approval_expectation
+                .as_ref()
+                .map_or_else(
+                    || approval_op_targets_id(&snap.logical_op_id, &ap.id),
+                    |exp| exp.approval_id == ap.id,
+                );
+            if !targets {
                 continue;
             }
-            let outcome = if ap.expired {
-                Some((
-                    false,
-                    client_core::ReconciliationResult::ConfirmedFailedDefinitive {
-                        http_status: None,
-                        error_code: Some("APPROVAL_EXPIRED".to_owned()),
-                        reason: format!("approval {} expired on server", ap.id),
-                    },
-                ))
-            } else {
-                match ap.decision.to_ascii_uppercase().as_str() {
-                    "APPROVED" | "REJECTED" => Some((
-                        true,
-                        client_core::ReconciliationResult::ConfirmedSucceeded {
-                            receipt_ref: Some(ap.id.clone()),
-                        },
-                    )),
-                    "EXPIRED" | "REVOKED" => Some((
-                        false,
-                        client_core::ReconciliationResult::ConfirmedFailedDefinitive {
-                            http_status: None,
-                            error_code: Some(ap.decision.to_ascii_uppercase()),
-                            reason: format!(
-                                "approval {} terminal status {}",
-                                ap.id, ap.decision
-                            ),
-                        },
-                    )),
-                    _ => None,
-                }
-            };
-            if let Some((is_succeeded, res)) = outcome {
+            if let Some((is_succeeded, res)) = evaluate_approval_reconciliation(
+                snap.approval_expectation.as_ref(),
+                &ap.id,
+                &ap.decision,
+                &ap.request_sha256,
+                &ap.record_version,
+                ap.expired,
+                ap.decided_by.as_deref(),
+            ) {
                 to_reconcile.push((snap.logical_op_id.clone(), is_succeeded, res));
                 break;
             }
@@ -3121,6 +3374,265 @@ pub fn reconcile_unresolved_from_task_approvals(
         }
     }
     settled
+}
+
+// ============================================================================
+// R11-Final: Generic Backend Receipt API & Reconciliation Contract
+// ============================================================================
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptApprovalDto {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub decision: String,
+    #[serde(default)]
+    pub request_sha256: String,
+    #[serde(default)]
+    pub record_version: serde_json::Value,
+    #[serde(default)]
+    pub expired: bool,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptLookupDto {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub operation_name: String,
+    #[serde(default)]
+    pub operation_key: String,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub resource_id: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub authoritative_proof: bool,
+    #[serde(default)]
+    pub absence_proves_not_executed: bool,
+    #[serde(default)]
+    pub approval: Option<ReceiptApprovalDto>,
+}
+
+/// Maps an unresolved operation snapshot to its authoritative Backend receipt `operationName`,
+/// or `None` when the mutation family has no dedicated Backend idempotency receipt table.
+#[must_use]
+pub fn receipt_operation_name_for_snapshot(
+    snap: &client_core::UnresolvedOperationSnapshot,
+) -> Option<&'static str> {
+    use client_core::OperationKind;
+    let base = snap
+        .logical_op_id
+        .rsplit_once(":attempt=")
+        .map_or(snap.logical_op_id.as_str(), |(b, _)| b);
+
+    if snap.kind == OperationKind::SendMessage || base.starts_with("web-msg-") {
+        return Some("chat.send_message");
+    }
+    if snap.kind == OperationKind::TaskCreate
+        || base.starts_with("console-task:")
+        || base.starts_with("ws:create_task:")
+    {
+        return Some("task.submit");
+    }
+    if snap.kind == OperationKind::ApprovalDecision
+        || base.starts_with("appr-")
+        || base.starts_with("approval:")
+    {
+        return Some("approval.decision");
+    }
+    if base.starts_with("mmi-upload:")
+        || base.starts_with("ws:mm-upload:")
+        || base.starts_with("ws:chat-upload:")
+        || snap.kind == OperationKind::UploadInit
+    {
+        return Some("multimodal.upload");
+    }
+    if base.starts_with("mmi:") || snap.kind == OperationKind::MultimodalControl {
+        return Some("multimodal.job");
+    }
+    if base.starts_with("mcp:")
+        || base.starts_with("mkt:")
+        || base.starts_with("connector:")
+        || base.contains(":mkt_")
+        || snap.kind == OperationKind::McpLifecycle
+        || snap.kind == OperationKind::ConnectorControl
+    {
+        return Some("marketplace.job");
+    }
+    if base.starts_with("skill:")
+        || base.starts_with("ws:skill-zip:")
+        || snap.kind == OperationKind::SkillLifecycle
+    {
+        return Some("skill.lifecycle");
+    }
+    if base.starts_with("artifact:") || snap.kind == OperationKind::ArtifactControl {
+        return Some("artifact.job");
+    }
+    if base.starts_with("space-proposal:")
+        || base.contains("space-proposal")
+        || snap.kind == OperationKind::StudioLifecycle
+    {
+        return Some("space.proposal");
+    }
+    None
+}
+
+/// Builds a same-origin `GET /v1/idempotency/receipts/{operation_key}?operationName=...`
+/// request for `snap`, or returns `Ok(None)` when `snap` belongs to an unreconcilable family.
+pub fn build_receipt_lookup_request(
+    origin: &str,
+    snap: &client_core::UnresolvedOperationSnapshot,
+) -> Result<Option<WebApiRequest>, String> {
+    let Some(operation_name) = receipt_operation_name_for_snapshot(snap) else {
+        return Ok(None);
+    };
+    let path = client_transport::routes::idempotency_receipt(&snap.idempotency_key, operation_name);
+    let plan = build_same_origin_fetch_plan(origin, &path, HttpMethod::Get, None)
+        .map_err(|e| format!("receipt lookup fetch plan error: {e:?}"))?;
+    Ok(Some(WebApiRequest::from_plan(plan, None)))
+}
+
+/// Applies an authoritative Backend [`ReceiptLookupDto`] to an unresolved operation in
+/// `ctrl.state.idempotency` and updates `ctrl.state.workspace.safe_start.reconciliation_status`.
+///
+/// - `COMMITTED`: unlocks safely (delegating `approval.decision` to strict Approval verification).
+/// - `IN_PROGRESS`: keeps locked (`InProgress`); NEVER unlocks or issues a new key.
+/// - `NOT_FOUND` / `EXPIRED`: keeps locked (`Unreconcilable`); NEVER treats absence as not-executed.
+pub fn apply_receipt_reconciliation(
+    ctrl: &mut WebAppController,
+    logical_op_id: &str,
+    receipt: &ReceiptLookupDto,
+    now_ms: u64,
+) -> client_core::ReconciliationUiStatus {
+    use client_core::{OperationKind, ReconciliationResult, ReconciliationUiStatus};
+
+    let Some(op) = ctrl.state.idempotency.get(logical_op_id).cloned() else {
+        return ReconciliationUiStatus::Idle;
+    };
+    if !op.outcome.is_unresolved() {
+        return ReconciliationUiStatus::Idle;
+    }
+
+    let status = receipt.status.trim().to_ascii_uppercase();
+    match status.as_str() {
+        "COMMITTED" => {
+            if receipt.operation_name == "approval.decision"
+                || op.kind == OperationKind::ApprovalDecision
+            {
+                let Some(ref ap) = receipt.approval else {
+                    ctrl.state.workspace.safe_start.reconciliation_status =
+                        ReconciliationUiStatus::UnknownLocked;
+                    ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                        "承認操作 '{logical_op_id}' の照合詳細が不足しているためロックを維持します"
+                    ));
+                    return ReconciliationUiStatus::UnknownLocked;
+                };
+                let Some((is_own_success, result)) = evaluate_approval_reconciliation(
+                    op.approval_expectation.as_ref(),
+                    &ap.id,
+                    &ap.decision,
+                    &ap.request_sha256,
+                    &ap.record_version,
+                    ap.expired,
+                    ap.decided_by.as_deref(),
+                ) else {
+                    ctrl.state.workspace.safe_start.reconciliation_status =
+                        ReconciliationUiStatus::UnknownLocked;
+                    ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                        "承認操作 '{logical_op_id}' は未確定のためロックを維持します"
+                    ));
+                    return ReconciliationUiStatus::UnknownLocked;
+                };
+                if ctrl
+                    .state
+                    .idempotency
+                    .reconcile_outcome(logical_op_id, result, now_ms)
+                    .is_ok()
+                {
+                    if is_own_success {
+                        let base_id = logical_op_id
+                            .rsplit_once(":attempt=")
+                            .map_or(logical_op_id, |(base, _)| base);
+                        let _ = ctrl.state.idempotency.allocate_generation(base_id, now_ms);
+                        ctrl.state.workspace.safe_start.reconciliation_status =
+                            ReconciliationUiStatus::ConfirmedCommitted;
+                        ctrl.state.workspace.safe_start.reconciliation_detail =
+                            Some(format!("承認操作 '{logical_op_id}' の確定を確認しました"));
+                        return ReconciliationUiStatus::ConfirmedCommitted;
+                    }
+                    ctrl.state.workspace.safe_start.reconciliation_status =
+                        ReconciliationUiStatus::Unreconcilable;
+                    ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                        "承認操作 '{logical_op_id}' はサーバー状態と競合または失効しています"
+                    ));
+                    return ReconciliationUiStatus::Unreconcilable;
+                }
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                return ReconciliationUiStatus::UnknownLocked;
+            }
+
+            if ctrl
+                .state
+                .idempotency
+                .reconcile_outcome(
+                    logical_op_id,
+                    ReconciliationResult::ConfirmedSucceeded {
+                        receipt_ref: receipt.resource_id.clone(),
+                    },
+                    now_ms,
+                )
+                .is_ok()
+            {
+                let base_id = logical_op_id
+                    .rsplit_once(":attempt=")
+                    .map_or(logical_op_id, |(base, _)| base);
+                let _ = ctrl.state.idempotency.allocate_generation(base_id, now_ms);
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::ConfirmedCommitted;
+                ctrl.state.workspace.safe_start.reconciliation_detail =
+                    Some(format!("操作 '{logical_op_id}' の確定を確認しました"));
+                ReconciliationUiStatus::ConfirmedCommitted
+            } else {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                ReconciliationUiStatus::UnknownLocked
+            }
+        }
+        "IN_PROGRESS" => {
+            ctrl.state.workspace.safe_start.reconciliation_status =
+                ReconciliationUiStatus::InProgress;
+            ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                "操作 '{logical_op_id}' はサーバー側で処理中のためロックを維持します"
+            ));
+            ReconciliationUiStatus::InProgress
+        }
+        "NOT_FOUND" | "EXPIRED" => {
+            ctrl.state.workspace.safe_start.reconciliation_status =
+                ReconciliationUiStatus::Unreconcilable;
+            ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                "操作 '{logical_op_id}' のレシートは {status} のため自動再実行せずロックを維持します"
+            ));
+            ReconciliationUiStatus::Unreconcilable
+        }
+        _ => {
+            ctrl.state.workspace.safe_start.reconciliation_status =
+                ReconciliationUiStatus::UnknownLocked;
+            ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                "操作 '{logical_op_id}' の照合結果が不明なためロックを維持します"
+            ));
+            ReconciliationUiStatus::UnknownLocked
+        }
+    }
 }
 
 // ============================================================================
@@ -4158,6 +4670,25 @@ pub mod wasm_net {
                         let mut csrf = None;
                         with_ctrl(&mut |c| {
                             csrf = c.csrf_token_str().map(str::to_owned);
+                            let actor_user_id = c
+                                .state
+                                .session
+                                .scope
+                                .account_id
+                                .clone()
+                                .unwrap_or_default();
+                            let _ = record_approval_expectation(
+                                c,
+                                &logical_op_id,
+                                client_core::ApprovalDecisionExpectation {
+                                    approval_id: approval_id.clone(),
+                                    requested_decision: normalize_approval_decision(&decision)
+                                        .to_owned(),
+                                    expected_record_version: record_version,
+                                    request_sha256: request_sha256.clone(),
+                                    actor_user_id,
+                                },
+                            );
                         });
                         let _ = goal_revision;
                         let now_ms = web_sys::window()
@@ -6987,6 +7518,155 @@ pub mod wasm_net {
             if still_same_epoch {
                 spawn_refresh_console_subtab(with_ctrl, patch_ui);
             }
+        });
+    }
+
+    /// Explicitly reconciles unresolved operations for the active authenticated scope
+    /// against `GET /v1/idempotency/receipts/{operation_key}?operationName=...` with strict
+    /// `session_epoch` fencing across every `.await`. Triggered ONLY by explicit user action
+    /// (`#v8-reconcile-unresolved-btn`) so restored locks remain conservatively locked on reload.
+    pub fn spawn_reconcile_unresolved_operations(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut auth_epoch: Option<u64> = None;
+            let mut snapshots: Vec<client_core::UnresolvedOperationSnapshot> = Vec::new();
+            with_ctrl(&mut |c| {
+                if !c.state.session.is_authenticated() {
+                    return;
+                }
+                let scope_fp = workspace_logical_scope(c).fingerprint();
+                auth_epoch = Some(c.state.session.scope.session_epoch);
+                snapshots = c
+                    .state
+                    .idempotency
+                    .unresolved_snapshots()
+                    .into_iter()
+                    .filter(|s| s.scope_fingerprint == scope_fp)
+                    .collect();
+                if snapshots.is_empty() {
+                    c.state.workspace.safe_start.reconciliation_status =
+                        client_core::ReconciliationUiStatus::Idle;
+                    c.state.workspace.safe_start.reconciliation_detail =
+                        Some("未解決の操作はありません".to_owned());
+                } else {
+                    c.state.workspace.safe_start.reconciliation_status =
+                        client_core::ReconciliationUiStatus::Reconciling;
+                    c.state.workspace.safe_start.reconciliation_detail =
+                        Some(format!("{} 件の未解決操作を照合中...", snapshots.len()));
+                }
+            });
+            let Some(epoch) = auth_epoch else {
+                return;
+            };
+            patch_ui();
+            if snapshots.is_empty() {
+                return;
+            }
+
+            let mut final_status = client_core::ReconciliationUiStatus::ConfirmedCommitted;
+            let mut confirmed_count = 0usize;
+            let mut remaining_locked = 0usize;
+
+            for snap in snapshots {
+                let mut same_epoch = false;
+                with_ctrl(&mut |c| {
+                    same_epoch = c.state.session.is_authenticated()
+                        && c.state.session.scope.matches_session_epoch(epoch);
+                });
+                if !same_epoch {
+                    return;
+                }
+                match build_receipt_lookup_request(&origin, &snap) {
+                    Ok(None) => {
+                        remaining_locked += 1;
+                        final_status = client_core::ReconciliationUiStatus::Unreconcilable;
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.state.workspace.safe_start.reconciliation_status =
+                                    client_core::ReconciliationUiStatus::Unreconcilable;
+                                c.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                                    "操作 '{}' はサーバーレシート照合対象外のためロックを維持します",
+                                    snap.logical_op_id
+                                ));
+                            }
+                        });
+                    }
+                    Ok(Some(req)) => {
+                        let resp = execute_api_json::<ReceiptLookupDto>(&req).await;
+                        let now = ws_now_ms();
+                        let mut settled_op: Option<String> = None;
+                        let mut epoch_ok = false;
+                        with_ctrl(&mut |c| {
+                            if !c.state.session.is_authenticated()
+                                || !c.state.session.scope.matches_session_epoch(epoch)
+                            {
+                                return;
+                            }
+                            epoch_ok = true;
+                            match &resp {
+                                Ok((status, Some(dto))) if (200..300).contains(status) => {
+                                    let st = apply_receipt_reconciliation(
+                                        c,
+                                        &snap.logical_op_id,
+                                        dto,
+                                        now,
+                                    );
+                                    if st == client_core::ReconciliationUiStatus::ConfirmedCommitted
+                                    {
+                                        confirmed_count += 1;
+                                        settled_op = Some(snap.logical_op_id.clone());
+                                    } else {
+                                        remaining_locked += 1;
+                                        final_status = st;
+                                        if !c.state.idempotency.is_locked_unknown(&snap.logical_op_id)
+                                        {
+                                            settled_op = Some(snap.logical_op_id.clone());
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    remaining_locked += 1;
+                                    final_status =
+                                        client_core::ReconciliationUiStatus::UnknownLocked;
+                                }
+                            }
+                        });
+                        if !epoch_ok {
+                            return;
+                        }
+                        if let Some(op_id) = settled_op {
+                            let _ =
+                                persist_unresolved_idempotency_to_storage(with_ctrl, Some(&op_id));
+                        }
+                    }
+                    Err(_) => {
+                        remaining_locked += 1;
+                        final_status = client_core::ReconciliationUiStatus::UnknownLocked;
+                    }
+                }
+            }
+
+            with_ctrl(&mut |c| {
+                if !c.state.session.is_authenticated()
+                    || !c.state.session.scope.matches_session_epoch(epoch)
+                {
+                    return;
+                }
+                if remaining_locked == 0 {
+                    c.state.workspace.safe_start.reconciliation_status =
+                        client_core::ReconciliationUiStatus::ConfirmedCommitted;
+                    c.state.workspace.safe_start.reconciliation_detail =
+                        Some(format!("{confirmed_count} 件の操作確定を確認しました"));
+                } else {
+                    c.state.workspace.safe_start.reconciliation_status = final_status;
+                    c.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                        "確定: {confirmed_count} 件 / ロック継続: {remaining_locked} 件"
+                    ));
+                }
+            });
+            patch_ui();
         });
     }
 

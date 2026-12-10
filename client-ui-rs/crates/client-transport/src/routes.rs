@@ -466,6 +466,29 @@ pub fn route_artifact_action(artifact_id: &str, action: &str) -> Result<String, 
     ))
 }
 
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Builds `GET /v1/idempotency/receipts/{operation_key}?operationName={operation_name}`
+/// with RFC 3986 percent-encoded path and query segments.
+#[must_use]
+pub fn idempotency_receipt(operation_key: &str, operation_name: &str) -> String {
+    format!(
+        "/v1/idempotency/receipts/{}?operationName={}",
+        percent_encode_component(operation_key),
+        percent_encode_component(operation_name),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,5 +566,17 @@ mod tests {
         assert!(validate_segment("id#frag").is_err());
         assert!(validate_segment("id%2fbad").is_err());
         assert!(validate_segment(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn idempotency_receipt_route_encodes_path_and_query_cleanly() {
+        assert_eq!(
+            idempotency_receipt("idem-msg-abc123", "chat.send_message"),
+            "/v1/idempotency/receipts/idem-msg-abc123?operationName=chat.send_message"
+        );
+        assert_eq!(
+            idempotency_receipt("key/with?special=1", "approval decision"),
+            "/v1/idempotency/receipts/key%2Fwith%3Fspecial%3D1?operationName=approval%20decision"
+        );
     }
 }

@@ -139,7 +139,7 @@ jobs:
           uv run pytest tests/test_ui_wave4_mobile_and_policy_e2e.py -k "test_cui_t18_structured_dependency_audit_regressions" -v
           uv run playwright install chromium --with-deps
           uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
-          uv run pytest tests/test_r11_final_api_contracts.py tests/test_r11_idempotency_lock_e2e.py tests/test_r11_product_parity_pg_e2e.py tests/test_r11_legacy_regression_recovery_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
+          uv run pytest tests/test_idempotency_receipt_api.py tests/test_r11_final_api_contracts.py tests/test_r11_idempotency_lock_e2e.py tests/test_r11_product_parity_pg_e2e.py tests/test_r11_legacy_regression_recovery_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
           uv run python - << 'PYEOF'
           import json
           import pathlib

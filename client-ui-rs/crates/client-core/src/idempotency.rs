@@ -237,6 +237,22 @@ pub enum ReconciliationResult {
     },
 }
 
+/// Expected approval decision intent captured at dispatch time so server reconciliation
+/// strictly verifies decision, actor, payload digest, and record version before marking
+/// an approval operation as our own success.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalDecisionExpectation {
+    pub approval_id: String,
+    pub requested_decision: String,
+    #[serde(default)]
+    pub expected_record_version: u64,
+    #[serde(default)]
+    pub request_sha256: String,
+    #[serde(default)]
+    pub actor_user_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedOperation {
@@ -248,6 +264,8 @@ pub struct TrackedOperation {
     pub outcome: OperationOutcome,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expectation: Option<ApprovalDecisionExpectation>,
 }
 
 /// Secret-free snapshot of an unresolved operation for safe reload reconciliation.
@@ -265,6 +283,8 @@ pub struct UnresolvedOperationSnapshot {
     pub outcome: OperationOutcome,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expectation: Option<ApprovalDecisionExpectation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,7 +415,7 @@ pub const MAX_SETTLED_CHAT_ENTRIES: usize = 1_024;
 /// Reserved settled capacity for all non-chat operations.
 pub const MAX_SETTLED_NON_CHAT_ENTRIES: usize = 1_024;
 /// Maximum number of generation counters retained in `completed_gen`.
-pub const MAX_COMPLETED_GEN_ENTRIES: usize = 2_048;
+pub const MAX_COMPLETED_GEN_ENTRIES: usize = 512;
 /// Maximum number of unresolved operations permitted before fail-closed blocking of new mutations.
 /// Unresolved operations are NEVER evicted; reaching this cap blocks new mutations until reconciled.
 pub const MAX_UNRESOLVED_OPERATIONS: usize = 256;
@@ -433,6 +453,10 @@ pub struct IdempotencyTracker {
     completed_gen: BTreeMap<String, GenerationEntry>,
     /// FIFO/LRU index for `completed_gen`: `(last_used_ms, seq, base_id)`.
     completed_gen_lru: BTreeSet<(u64, u64, String)>,
+    /// Per-scope monotonic generation floor raised whenever a non-expired `completed_gen`
+    /// entry is evicted due to capacity bounds, guaranteeing ZERO rollback or key reuse.
+    generation_floor: u64,
+    generation_floor_updated_at_ms: u64,
     seq_counter: u64,
     last_ttl_sweep_ms: u64,
     /// Fail-closed storage fault reason (corrupt JSON or storage read/write error).
@@ -640,6 +664,7 @@ impl IdempotencyTracker {
             outcome: OperationOutcome::Pending,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            approval_expectation: None,
         };
         self.operations.insert(logical_op_id.to_owned(), op);
         self.maybe_sweep_expired_settled(now_ms);
@@ -1074,19 +1099,48 @@ impl IdempotencyTracker {
         Ok(())
     }
 
+    fn evict_excess_completed_gen(&mut self, now_ms: u64) {
+        if self.completed_gen.len() <= MAX_COMPLETED_GEN_ENTRIES {
+            return;
+        }
+        let mut to_evict = Vec::new();
+        let mut excess = self.completed_gen.len() - MAX_COMPLETED_GEN_ENTRIES;
+        for entry in &self.completed_gen_lru {
+            if excess == 0 {
+                break;
+            }
+            if !self.has_unresolved_op_for_base(&entry.2) {
+                to_evict.push(entry.clone());
+                excess -= 1;
+            }
+        }
+        for evicted in to_evict {
+            self.completed_gen_lru.remove(&evicted);
+            if let Some(removed) = self.completed_gen.remove(&evicted.2) {
+                let ttl = Self::completed_gen_retention_ms(&evicted.2);
+                let still_within_ttl =
+                    now_ms == 0 || now_ms.saturating_sub(removed.last_used_ms) < ttl;
+                if still_within_ttl {
+                    self.generation_floor = self.generation_floor.max(removed.generation);
+                    self.generation_floor_updated_at_ms = self
+                        .generation_floor_updated_at_ms
+                        .max(removed.last_used_ms);
+                }
+            }
+        }
+    }
+
     /// Allocates and records the next monotonic generation counter for `base_id`.
     ///
-    /// Bounded to [`MAX_COMPLETED_GEN_ENTRIES`], and NEVER evicts an entry while any
-    /// unresolved operation exists for that `base_id` (matching either `base_id` exactly
-    /// or `"{base_id}:*"`).
+    /// Bounded to [`MAX_COMPLETED_GEN_ENTRIES`] with a monotonic `generation_floor` raised
+    /// whenever a non-expired entry is evicted so generations NEVER roll back, and NEVER
+    /// evicts an entry while any unresolved operation exists for that `base_id`.
     pub fn allocate_generation(&mut self, base_id: &str, now_ms: u64) -> u64 {
-        let next_gen = if let Some(prev) = self.completed_gen.get(base_id) {
+        let next_gen = self.current_generation(base_id).saturating_add(1);
+        if let Some(prev) = self.completed_gen.get(base_id) {
             let old_key = (prev.last_used_ms, prev.seq, base_id.to_owned());
             self.completed_gen_lru.remove(&old_key);
-            prev.generation.saturating_add(1)
-        } else {
-            1
-        };
+        }
 
         let seq = self.next_seq();
         self.completed_gen.insert(
@@ -1100,33 +1154,50 @@ impl IdempotencyTracker {
         self.completed_gen_lru
             .insert((now_ms, seq, base_id.to_owned()));
 
-        if self.completed_gen.len() > MAX_COMPLETED_GEN_ENTRIES {
-            let mut to_evict = Vec::new();
-            let mut excess = self.completed_gen.len() - MAX_COMPLETED_GEN_ENTRIES;
-            for entry in &self.completed_gen_lru {
-                if excess == 0 {
-                    break;
-                }
-                if !self.has_unresolved_op_for_base(&entry.2) {
-                    to_evict.push(entry.clone());
-                    excess -= 1;
-                }
-            }
-            for evicted in to_evict {
-                self.completed_gen_lru.remove(&evicted);
-                self.completed_gen.remove(&evicted.2);
-            }
-        }
-
+        self.evict_excess_completed_gen(now_ms);
         next_gen
     }
 
-    /// Returns the current generation counter for `base_id` (0 if none allocated yet).
+    /// Returns the current generation counter for `base_id`, clamped below by `generation_floor`.
     #[must_use]
     pub fn current_generation(&self, base_id: &str) -> u64 {
         self.completed_gen
             .get(base_id)
             .map_or(0, |entry| entry.generation)
+            .max(self.generation_floor)
+    }
+
+    /// Returns `(generation_floor, generation_floor_updated_at_ms)` for this scope.
+    #[must_use]
+    pub const fn generation_floor(&self) -> (u64, u64) {
+        (self.generation_floor, self.generation_floor_updated_at_ms)
+    }
+
+    /// Monotonically merges a persisted or cross-tab `generation_floor`.
+    pub fn restore_generation_floor(&mut self, floor: u64, updated_at_ms: u64) {
+        if floor > self.generation_floor {
+            self.generation_floor = floor;
+            self.generation_floor_updated_at_ms =
+                self.generation_floor_updated_at_ms.max(updated_at_ms);
+        } else if floor == self.generation_floor && floor > 0 {
+            self.generation_floor_updated_at_ms =
+                self.generation_floor_updated_at_ms.max(updated_at_ms);
+        }
+    }
+
+    /// Attaches an [`ApprovalDecisionExpectation`] to an existing tracked operation for
+    /// strict server reconciliation.
+    pub fn set_approval_expectation(
+        &mut self,
+        logical_op_id: &str,
+        expectation: ApprovalDecisionExpectation,
+    ) -> bool {
+        if let Some(op) = self.operations.get_mut(logical_op_id) {
+            op.approval_expectation = Some(expectation);
+            true
+        } else {
+            false
+        }
     }
 
     #[must_use]
@@ -1234,23 +1305,7 @@ impl IdempotencyTracker {
         );
         self.completed_gen_lru
             .insert((now_ms, seq, base_id.to_owned()));
-        if self.completed_gen.len() > MAX_COMPLETED_GEN_ENTRIES {
-            let mut to_evict = Vec::new();
-            let mut excess = self.completed_gen.len() - MAX_COMPLETED_GEN_ENTRIES;
-            for entry in &self.completed_gen_lru {
-                if excess == 0 {
-                    break;
-                }
-                if !self.has_unresolved_op_for_base(&entry.2) {
-                    to_evict.push(entry.clone());
-                    excess -= 1;
-                }
-            }
-            for entry in to_evict {
-                self.completed_gen_lru.remove(&entry);
-                self.completed_gen.remove(&entry.2);
-            }
-        }
+        self.evict_excess_completed_gen(now_ms);
         true
     }
 
@@ -1361,6 +1416,7 @@ impl IdempotencyTracker {
                 outcome: op.outcome.clone(),
                 created_at_ms: op.created_at_ms,
                 updated_at_ms: op.updated_at_ms,
+                approval_expectation: op.approval_expectation.clone(),
             })
             .collect()
     }
@@ -1429,6 +1485,7 @@ impl IdempotencyTracker {
                     outcome,
                     created_at_ms: snap.created_at_ms,
                     updated_at_ms,
+                    approval_expectation: snap.approval_expectation,
                 },
             );
             restored += 1;
@@ -1554,6 +1611,8 @@ impl IdempotencyTracker {
         self.settled_index_keys.clear();
         self.completed_gen.clear();
         self.completed_gen_lru.clear();
+        self.generation_floor = 0;
+        self.generation_floor_updated_at_ms = 0;
         self.seq_counter = 0;
         self.last_ttl_sweep_ms = 0;
         self.storage_fault = None;
@@ -2261,12 +2320,15 @@ mod r11_ttl_tests {
         for i in 0..4_000u64 {
             let base = format!("ws:other:{i:05}");
             let g = tracker.allocate_generation(&base, t0 + 10 + i);
-            assert_eq!(g, 1);
+            assert!(g >= 1);
+            assert!(g >= tracker.generation_floor().0);
         }
 
         assert_eq!(tracker.completed_gen_count(), MAX_COMPLETED_GEN_ENTRIES);
+        assert!(tracker.generation_floor().0 >= 1);
         // Protected base ID MUST NOT have been evicted
-        assert_eq!(tracker.current_generation("ws:protected"), 1);
+        assert!(tracker.completed_generations_snapshot().contains_key("ws:protected"));
+        assert!(tracker.current_generation("ws:protected") >= 1);
     }
 
     #[test]
@@ -2559,5 +2621,70 @@ mod r11_ttl_tests {
         assert_eq!(restored_a, 1);
         assert_eq!(tracker_a_relogin.unresolved_count(), 1);
         assert!(tracker_a_relogin.is_locked_unknown("ws:op-a:attempt=0"));
+    }
+
+    #[test]
+    fn r11_final_generation_floor_prevents_rollback_and_key_reuse_beyond_512_and_2048() {
+        let mut tracker = IdempotencyTracker::default();
+        let scope = test_scope(1);
+        let t0 = 10_000_000u64;
+        let mut seen_keys = BTreeSet::new();
+
+        // Execute 2,100 distinct operations within retention TTL (exceeds both 512 and 2048).
+        for i in 0..2_100u64 {
+            let base = format!("ws:flood-op:{i:04}");
+            let cur_gen = tracker.current_generation(&base);
+            let op_id = format!("{base}:attempt={cur_gen}");
+            let key = tracker
+                .begin_scoped(&op_id, OperationKind::TaskControl, b"same-payload", &scope, t0 + i)
+                .unwrap();
+            assert!(
+                seen_keys.insert(key),
+                "idempotency key reused at op {i}"
+            );
+            tracker.mark_succeeded(&op_id, t0 + i).unwrap();
+            let allocated = tracker.allocate_generation(&base, t0 + i);
+            assert!(allocated >= 1);
+            assert!(tracker.completed_gen_count() <= MAX_COMPLETED_GEN_ENTRIES);
+        }
+
+        // Map stays strictly bounded at MAX_COMPLETED_GEN_ENTRIES (512) and floor > 0.
+        assert_eq!(tracker.completed_gen_count(), MAX_COMPLETED_GEN_ENTRIES);
+        let (floor, floor_ts) = tracker.generation_floor();
+        assert!(floor >= 1, "generation_floor must advance on non-expired eviction");
+        assert!(floor_ts >= t0);
+
+        // Re-executing the very first evicted base_id MUST NOT roll back to generation 0 or reuse key!
+        let evicted_base = "ws:flood-op:0000";
+        let next_gen = tracker.current_generation(evicted_base);
+        assert!(
+            next_gen >= floor,
+            "evicted base must clamp to generation_floor ({floor}), got {next_gen}"
+        );
+        let op_retry = format!("{evicted_base}:attempt={next_gen}");
+        let retry_key = tracker
+            .begin_scoped(&op_retry, OperationKind::TaskControl, b"same-payload", &scope, t0 + 5_000)
+            .unwrap();
+        assert!(
+            seen_keys.insert(retry_key),
+            "evicted base_id reused an earlier idempotency key!"
+        );
+    }
+
+    #[test]
+    fn r11_final_expired_prune_does_not_advance_generation_floor() {
+        let mut tracker = IdempotencyTracker::default();
+        let t0 = 1_000_000u64;
+        for i in 0..10u64 {
+            assert_eq!(tracker.allocate_generation(&format!("ws:exp:{i}"), t0), 1);
+        }
+        assert_eq!(tracker.generation_floor(), (0, 0));
+
+        // Prune after 24h TTL: all 10 removed WITHOUT advancing generation_floor.
+        let pruned = tracker.prune_expired_completed_generations(t0 + DEFAULT_SUCCEEDED_RETENTION_MS + 1);
+        assert_eq!(pruned, 10);
+        assert_eq!(tracker.completed_gen_count(), 0);
+        assert_eq!(tracker.generation_floor(), (0, 0));
+        assert_eq!(tracker.current_generation("ws:exp:0"), 0);
     }
 }

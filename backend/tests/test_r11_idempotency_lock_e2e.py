@@ -463,7 +463,7 @@ def test_r11_idempotency_lock_real_browser_reload_nav_doubleclick_multitab(
             assert token not in after_logout
             assert csrf not in after_logout
             parsed_after_logout = json.loads(after_logout)
-            assert parsed_after_logout.get("version") == 2
+            assert parsed_after_logout.get("version") == 3
             assert len(parsed_after_logout.get("unresolved") or []) >= 1
 
             # Re-login as the SAME account -> Goal A lock must still block duplicate submission.
@@ -474,6 +474,24 @@ def test_r11_idempotency_lock_real_browser_reload_nav_doubleclick_multitab(
             page.wait_for_timeout(400)
             assert len(observed_posts) == 2, f"Logout+relogin bypassed lock: {observed_posts}"
             assert "ロック中" in page.inner_text('[data-testid="workspace-error"]')
+
+            # 8. Explicit Receipt Reconciliation via GET /v1/idempotency/receipts/{key}?operationName=task.submit
+            #    authoritatively settles Goal A to ConfirmedCommitted without issuing a duplicate POST.
+            page.click("#v8-reconcile-unresolved-btn")
+            page.wait_for_selector(
+                '#v8-reconciliation-status[data-reconcile-status="confirmed_committed"]',
+                timeout=10000,
+            )
+            after_reconcile = page.evaluate(
+                "(key) => window.localStorage.getItem(key)",
+                UNRESOLVED_STORAGE_KEY,
+            )
+            if after_reconcile:
+                parsed_after_reconcile = json.loads(after_reconcile)
+                assert len(parsed_after_reconcile.get("unresolved") or []) == 0, (
+                    f"Expected unresolved cleared after authoritative COMMITTED receipt: {parsed_after_reconcile}"
+                )
+            assert len(observed_posts) == 2, f"Reconciliation must not re-POST task: {observed_posts}"
 
             context.close()
             browser.close()
