@@ -55,6 +55,32 @@ impl WebApiRequest {
     }
 }
 
+/// Builds a same-origin `GET /v1/ui/v2/...` request (`credentials: "include"`).
+pub fn build_v2_get_request(
+    app_origin: &str,
+    path: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(app_origin, path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+/// Builds a same-origin `POST /v1/ui/v2/...` request with CSRF + JSON body + optional Idempotency-Key.
+pub fn build_v2_post_request(
+    app_origin: &str,
+    path: &str,
+    csrf_token: Option<&str>,
+    body_json: String,
+    idempotency_key: Option<&str>,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let mut plan = build_same_origin_fetch_plan(app_origin, path, HttpMethod::Post, csrf_token)?;
+    if let Some(key) = idempotency_key
+        && !key.is_empty()
+    {
+        plan.headers.insert("Idempotency-Key".to_owned(), key.to_owned());
+    }
+    Ok(WebApiRequest::from_plan(plan, Some(body_json)))
+}
+
 /// Builds a same-origin `GET /v1/auth/session` probe request (`credentials: "include"`).
 pub fn build_auth_session_get(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
     let plan = build_same_origin_fetch_plan(
@@ -3148,6 +3174,7 @@ pub mod wasm_net {
             });
         }
 
+        fetch_v2_state_inner(origin, session_epoch, with_ctrl, patch_ui).await;
         patch_ui();
         if !restore_effects.is_empty() {
             spawn_execute_effects(restore_effects, with_ctrl, patch_ui);
@@ -4946,6 +4973,448 @@ pub mod wasm_net {
                 }
             }
         });
+    }
+
+    /// Fetches authoritative `GET /v1/ui/v2/state` and reconciles into `customization_v2` (session_epoch fenced).
+    pub async fn fetch_v2_state_inner(
+        origin: &str,
+        expected_epoch: u64,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        if let Ok(req) = build_v2_get_request(origin, client_transport::customization_v2::ROUTE_UI_V2_STATE)
+            && let Ok((200, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+        {
+            with_ctrl(&mut |c| {
+                if c.state.session.scope.session_epoch != expected_epoch {
+                    return;
+                }
+                let _ = c.customization_v2.reconcile_v2_state_json(&val);
+            });
+            patch_ui();
+        }
+    }
+
+    /// Spawns `GET /v1/ui/v2/state` refresh.
+    pub fn spawn_v2_fetch_state(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+                c.customization_v2.begin_pending("Fetching Platform 2.0 state");
+            });
+            patch_ui();
+            fetch_v2_state_inner(&origin, epoch, with_ctrl, patch_ui).await;
+        });
+    }
+
+    /// Spawns `POST /v1/ui/v2/studio/generate` (R10-02: never marks success before 2xx).
+    pub fn spawn_v2_studio_generate(
+        prompt: String,
+        package_kind: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                c.customization_v2.studio.prompt = prompt.clone();
+                c.customization_v2.begin_pending("Generating Studio 2.0 draft");
+            });
+            patch_ui();
+            let body = serde_json::json!({
+                "prompt": prompt,
+                "packageKind": package_kind,
+            });
+            let body_str = body.to_string();
+            let idem_key = format!("v2-gen-{}", &sha256_hex(body_str.as_bytes())[..16]);
+            match build_v2_post_request(
+                &origin,
+                client_transport::customization_v2::ROUTE_UI_V2_STUDIO_GENERATE,
+                csrf.as_deref(),
+                body_str,
+                Some(&idem_key),
+            ) {
+                Ok(req) => match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, Some(val))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch != epoch {
+                                return;
+                            }
+                            if let Err(err) = c.customization_v2.reconcile_v2_generate_json(&val, false) {
+                                c.customization_v2.fail_pending(&err);
+                            }
+                        });
+                        patch_ui();
+                    }
+                    Ok((status, body_opt)) => {
+                        let msg = format!("studio/generate failed (HTTP {status}): {:?}", body_opt);
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch == epoch {
+                                c.customization_v2.fail_pending(&msg);
+                            }
+                        });
+                        patch_ui();
+                    }
+                    Err(err) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch == epoch {
+                                c.customization_v2.fail_pending(&err);
+                            }
+                        });
+                        patch_ui();
+                    }
+                },
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        c.customization_v2.fail_pending(&err.to_string());
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    /// Spawns `POST /v1/ui/v2/studio/patch` with `baseReleaseId` and `expectedBaseArtifactSha256`.
+    pub fn spawn_v2_studio_patch(
+        base_release_id: String,
+        expected_base_sha256: String,
+        prompt: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                c.customization_v2.begin_pending("Applying CAS patch");
+            });
+            patch_ui();
+            let body = serde_json::json!({
+                "baseReleaseId": base_release_id,
+                "expectedBaseArtifactSha256": expected_base_sha256,
+                "prompt": prompt,
+            });
+            let body_str = body.to_string();
+            let idem_key = format!("v2-patch-{}", &sha256_hex(body_str.as_bytes())[..16]);
+            match build_v2_post_request(
+                &origin,
+                client_transport::customization_v2::ROUTE_UI_V2_STUDIO_PATCH,
+                csrf.as_deref(),
+                body_str,
+                Some(&idem_key),
+            ) {
+                Ok(req) => match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, Some(val))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch != epoch {
+                                return;
+                            }
+                            if let Err(err) = c.customization_v2.reconcile_v2_generate_json(&val, true) {
+                                c.customization_v2.fail_pending(&err);
+                            }
+                        });
+                        patch_ui();
+                    }
+                    Ok((status, body_opt)) => {
+                        let msg = format!("studio/patch failed (HTTP {status}): {:?}", body_opt);
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch == epoch {
+                                c.customization_v2.fail_pending(&msg);
+                            }
+                        });
+                        patch_ui();
+                    }
+                    Err(err) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch == epoch {
+                                c.customization_v2.fail_pending(&err);
+                            }
+                        });
+                        patch_ui();
+                    }
+                },
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        c.customization_v2.fail_pending(&err.to_string());
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    /// Spawns `POST /v1/ui/v2/releases/{id}/approve` with `expectedArtifactSha256`.
+    pub fn spawn_v2_release_approve(
+        release_id: String,
+        expected_artifact_sha256: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                c.customization_v2.begin_pending("Approving release digest");
+            });
+            patch_ui();
+            let path = client_transport::customization_v2::route_ui_v2_release_approve(&release_id);
+            let body = serde_json::json!({
+                "expectedArtifactSha256": expected_artifact_sha256,
+                "approvedCapabilities": [],
+            });
+            let body_str = body.to_string();
+            let idem_key = format!("v2-approve-{}", &sha256_hex(body_str.as_bytes())[..16]);
+            match build_v2_post_request(&origin, &path, csrf.as_deref(), body_str, Some(&idem_key)) {
+                Ok(req) => match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, Some(val))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch != epoch {
+                                return;
+                            }
+                            if let Err(err) = c.customization_v2.reconcile_v2_approve_json(&val) {
+                                c.customization_v2.fail_pending(&err);
+                            }
+                        });
+                        patch_ui();
+                    }
+                    Ok((status, body_opt)) => {
+                        let msg = format!("approve failed (HTTP {status}): {:?}", body_opt);
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch == epoch {
+                                c.customization_v2.fail_pending(&msg);
+                            }
+                        });
+                        patch_ui();
+                    }
+                    Err(err) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch == epoch {
+                                c.customization_v2.fail_pending(&err);
+                            }
+                        });
+                        patch_ui();
+                    }
+                },
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        c.customization_v2.fail_pending(&err.to_string());
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    /// Generic helper for Platform 2.0 POST mutations followed by authoritative `GET /v1/ui/v2/state`.
+    pub fn spawn_v2_mutation_and_refresh(
+        op_label: &'static str,
+        path: String,
+        body: serde_json::Value,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                c.customization_v2.begin_pending(op_label);
+            });
+            patch_ui();
+            let body_str = body.to_string();
+            let idem_key = format!("v2-mut-{}", &sha256_hex(format!("{path}:{body_str}").as_bytes())[..16]);
+            match build_v2_post_request(&origin, &path, csrf.as_deref(), body_str, Some(&idem_key)) {
+                Ok(req) => match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, val_opt)) if (200..300).contains(&status) => {
+                        let val = val_opt.unwrap_or(serde_json::Value::Null);
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch != epoch {
+                                return;
+                            }
+                            let _ = c.customization_v2.reconcile_v2_mutation_json(op_label, &val);
+                        });
+                        fetch_v2_state_inner(&origin, epoch, with_ctrl, patch_ui).await;
+                    }
+                    Ok((status, body_opt)) => {
+                        let msg = format!("{op_label} failed (HTTP {status}): {:?}", body_opt);
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch == epoch {
+                                c.customization_v2.fail_pending(&msg);
+                            }
+                        });
+                        patch_ui();
+                    }
+                    Err(err) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.session_epoch == epoch {
+                                c.customization_v2.fail_pending(&err);
+                            }
+                        });
+                        patch_ui();
+                    }
+                },
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        c.customization_v2.fail_pending(&err.to_string());
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    /// Spawns `POST /v1/ui/v2/releases/{id}/activate` with `expectedArtifactSha256` & `expectedConfigRevision`.
+    pub fn spawn_v2_release_activate(
+        release_id: String,
+        expected_artifact_sha256: String,
+        expected_config_revision: u64,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::route_ui_v2_release_activate(&release_id);
+        let body = serde_json::json!({
+            "expectedArtifactSha256": expected_artifact_sha256,
+            "expectedConfigRevision": expected_config_revision,
+            "platform": "web",
+        });
+        spawn_v2_mutation_and_refresh("activate", path, body, with_ctrl, patch_ui);
+    }
+
+    /// Spawns `POST /v1/ui/v2/extensions/{ext_id}/disable`.
+    pub fn spawn_v2_extension_disable(
+        ext_id: String,
+        expected_config_revision: u64,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::route_ui_v2_extension_disable(&ext_id);
+        let body = serde_json::json!({ "expectedConfigRevision": expected_config_revision });
+        spawn_v2_mutation_and_refresh("disable", path, body, with_ctrl, patch_ui);
+    }
+
+    /// Spawns `POST /v1/ui/v2/extensions/{ext_id}/quarantine`.
+    pub fn spawn_v2_extension_quarantine(
+        ext_id: String,
+        reason: String,
+        expected_config_revision: u64,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::route_ui_v2_extension_quarantine(&ext_id);
+        let body = serde_json::json!({
+            "reason": reason,
+            "expectedConfigRevision": expected_config_revision,
+        });
+        spawn_v2_mutation_and_refresh("quarantine", path, body, with_ctrl, patch_ui);
+    }
+
+    /// Spawns `POST /v1/ui/v2/releases/{id}/revoke`.
+    pub fn spawn_v2_release_revoke(
+        release_id: String,
+        reason: String,
+        expected_config_revision: u64,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::route_ui_v2_release_revoke(&release_id);
+        let body = serde_json::json!({
+            "reason": reason,
+            "expectedConfigRevision": expected_config_revision,
+        });
+        spawn_v2_mutation_and_refresh("revoke", path, body, with_ctrl, patch_ui);
+    }
+
+    /// Spawns `POST /v1/ui/v2/lkg/promote`.
+    pub fn spawn_v2_promote_lkg(
+        expected_config_revision: u64,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::ROUTE_UI_V2_PROMOTE_LKG.to_string();
+        let body = serde_json::json!({ "expectedConfigRevision": expected_config_revision });
+        spawn_v2_mutation_and_refresh("promote-lkg", path, body, with_ctrl, patch_ui);
+    }
+
+    /// Spawns `POST /v1/ui/v2/rollback`.
+    pub fn spawn_v2_rollback(
+        confirm_reauth: bool,
+        expected_config_revision: u64,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::ROUTE_UI_V2_ROLLBACK.to_string();
+        let body = serde_json::json!({
+            "confirmReauth": confirm_reauth,
+            "expectedConfigRevision": expected_config_revision,
+        });
+        spawn_v2_mutation_and_refresh("rollback", path, body, with_ctrl, patch_ui);
+    }
+
+    /// Spawns `POST /v1/ui/v2/devices/sync`.
+    pub fn spawn_v2_sync_device(
+        device_id: String,
+        applied_config_revision: u64,
+        applied_revocation_epoch: u64,
+        safe_mode_active: bool,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::ROUTE_UI_V2_DEVICES_SYNC.to_string();
+        let body = serde_json::json!({
+            "deviceId": device_id,
+            "platform": "web",
+            "appliedConfigRevision": applied_config_revision,
+            "appliedRevocationEpoch": applied_revocation_epoch,
+            "safeModeActive": safe_mode_active,
+        });
+        spawn_v2_mutation_and_refresh("sync", path, body, with_ctrl, patch_ui);
+    }
+
+    /// Spawns `POST /v1/ui/v2/capabilities/execute`.
+    pub fn spawn_v2_capability_execute(
+        extension_id: String,
+        release_sha256: String,
+        capability_id: String,
+        revocation_epoch: u64,
+        payload: serde_json::Value,
+        user_confirmed: bool,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE.to_string();
+        let body = serde_json::json!({
+            "extensionId": extension_id,
+            "releaseSha256": release_sha256,
+            "capabilityId": capability_id,
+            "revocationEpoch": revocation_epoch,
+            "payload": payload,
+            "userConfirmed": user_confirmed,
+        });
+        spawn_v2_mutation_and_refresh("capability-execute", path, body, with_ctrl, patch_ui);
     }
 
     /// Studio release lifecycle RPC (`POST /v1/ui/studio/releases/{id}/{action}`).

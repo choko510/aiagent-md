@@ -224,3 +224,125 @@ fn desktop_studio_v2_cas_patch_enforces_base_digest_and_live_app_state_wires_v2(
     });
     full_out.textures_delta.clear();
 }
+
+#[test]
+fn desktop_p2_2_rollback_blocks_revoked_tombstone_and_quarantined_lkg() {
+    let mut ctrl = DesktopStudioV2Controller::new_with_reference_extensions();
+    let lkg = ctrl.safe_start.lkg_ring.first().cloned().expect("lkg");
+    // Revoke snapshot via tombstone ledger -> rollback must fail closed
+    ctrl.tombstones
+        .revoked_release_sha256s
+        .insert(lkg.snapshot_sha256.clone());
+    assert!(
+        !ctrl.rollback_to_lkg(),
+        "P2-2: rollback must be blocked when LKG snapshot is revoked by tombstone ledger"
+    );
+
+    // Clear tombstone, quarantine an active extension in LKG -> rollback must fail closed
+    ctrl.tombstones.revoked_release_sha256s.clear();
+    let first_ext = lkg
+        .active_extensions
+        .keys()
+        .next()
+        .cloned()
+        .expect("active ext");
+    ctrl.quarantined_extensions.insert(first_ext);
+    assert!(
+        !ctrl.rollback_to_lkg(),
+        "P2-2: rollback must be blocked when LKG contains a quarantined extension"
+    );
+}
+
+#[test]
+fn desktop_p2_3_run_bisect_uses_filtered_enabled_slice_and_single_source_sync() {
+    let mut ctrl = DesktopStudioV2Controller::new_with_reference_extensions();
+    // Disable the last candidate so unfiltered len != filtered len
+    let last_id = ctrl
+        .candidates
+        .last()
+        .unwrap()
+        .manifest
+        .extension_id
+        .clone();
+    assert!(ctrl.set_extension_enabled(&last_id, false));
+    let faulty = ctrl
+        .candidates
+        .iter()
+        .rev()
+        .find(|c| c.enabled)
+        .unwrap()
+        .manifest
+        .extension_id
+        .clone();
+    let outcome = ctrl.run_bisect(|subset| {
+        if subset.contains(&faulty) {
+            ProbeResult::Fail
+        } else {
+            ProbeResult::Pass
+        }
+    });
+    assert!(matches!(outcome, BisectOutcome::Isolated { culprit_id, .. } if culprit_id == faulty));
+
+    // Single source of truth sync between studio_v2 and platform_v2_shell
+    let mut shell = DesktopPlatformV2ShellState::default();
+    shell.sync_from_controller(&ctrl);
+    assert_eq!(shell.candidates.len(), ctrl.candidates.len());
+    assert_eq!(
+        shell.candidates.iter().filter(|c| c.enabled).count(),
+        ctrl.candidates.iter().filter(|c| c.enabled).count()
+    );
+    assert_eq!(shell.active_slot_order.len(), 16);
+}
+
+#[test]
+fn desktop_r10_05_host_mutations_reject_protected_and_support_responsive_narrow_mode() {
+    use client_app_desktop::shell::{DesktopHostMutation, DesktopHostMutationOp};
+
+    let mut shell = DesktopPlatformV2ShellState::default();
+    assert!(!shell.is_narrow_viewport());
+    shell.set_viewport_width_px(640);
+    assert!(shell.is_narrow_viewport());
+
+    // Non-protected mutations succeed and restore cleanly
+    for op in [
+        DesktopHostMutationOp::Append,
+        DesktopHostMutationOp::Insert,
+        DesktopHostMutationOp::Move,
+        DesktopHostMutationOp::Hide,
+        DesktopHostMutationOp::Replace,
+    ] {
+        shell
+            .apply_host_mutation(DesktopHostMutation {
+                extension_id: "ext.custom-home".to_string(),
+                target_anchor: "home.hero".to_string(),
+                op,
+                label: Some("Custom".to_string()),
+            })
+            .expect("non-protected mutation allowed");
+    }
+    assert!(!shell.is_anchor_hidden("home.hero")); // last op was Replace
+    shell
+        .apply_host_mutation(DesktopHostMutation {
+            extension_id: "ext.custom-home".to_string(),
+            target_anchor: "home.hero".to_string(),
+            op: DesktopHostMutationOp::Hide,
+            label: None,
+        })
+        .unwrap();
+    assert!(shell.is_anchor_hidden("home.hero"));
+    shell.restore_standard_host_mutations();
+    assert!(!shell.is_anchor_hidden("home.hero"));
+
+    // Protected targets are strictly rejected
+    for forbidden in ["protected.approval", "trusted_shell.emergency_stop"] {
+        let err = shell
+            .apply_host_mutation(DesktopHostMutation {
+                extension_id: "ext.evil".to_string(),
+                target_anchor: forbidden.to_string(),
+                op: DesktopHostMutationOp::Hide,
+                label: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("protected_host_mutation_rejected"));
+    }
+}

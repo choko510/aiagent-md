@@ -108,6 +108,22 @@ pub enum DomPatchRegion {
     TakeoverBadge,
     AttachmentDrafts,
     ModelSelect,
+    SlotNavigationItems,
+    SlotChatHeaderActions,
+    SlotChatHeaderWidgets,
+    SlotChatMessageActions,
+    SlotChatMessageFooter,
+    SlotComposerActions,
+    SlotComposerShortcuts,
+    SlotWorkspacePanels,
+    SlotWorkspaceDashboard,
+    SlotHomeWidgets,
+    SlotHomeLayout,
+    SlotSettingsSections,
+    SlotMobileBottomNavigation,
+    SlotAppRoutes,
+    SlotCommandPalette,
+    SlotNotificationsItems,
 }
 
 impl DomPatchRegion {
@@ -133,6 +149,22 @@ impl DomPatchRegion {
             Self::TakeoverBadge => "v8-takeover-badge",
             Self::AttachmentDrafts => "v8-attachment-drafts",
             Self::ModelSelect => "v8-model-select",
+            Self::SlotNavigationItems => "v8-slot-navigation-items",
+            Self::SlotChatHeaderActions => "v8-slot-chat-header-actions",
+            Self::SlotChatHeaderWidgets => "v8-slot-chat-header-widgets",
+            Self::SlotChatMessageActions => "v8-slot-chat-message-actions",
+            Self::SlotChatMessageFooter => "v8-slot-chat-message-footer",
+            Self::SlotComposerActions => "v8-slot-composer-actions",
+            Self::SlotComposerShortcuts => "v8-slot-composer-shortcuts",
+            Self::SlotWorkspacePanels => "v8-slot-workspace-panels",
+            Self::SlotWorkspaceDashboard => "v8-slot-workspace-dashboard",
+            Self::SlotHomeWidgets => "v8-slot-home-widgets",
+            Self::SlotHomeLayout => "v8-slot-home-layout",
+            Self::SlotSettingsSections => "v8-slot-settings-sections",
+            Self::SlotMobileBottomNavigation => "v8-slot-mobile-bottom-navigation",
+            Self::SlotAppRoutes => "v8-slot-app-routes",
+            Self::SlotCommandPalette => "v8-slot-command-palette",
+            Self::SlotNotificationsItems => "v8-slot-notifications-items",
         }
     }
 
@@ -309,6 +341,7 @@ pub fn render_skeleton_html(
                 <button id=\"btn-nav-activity\" type=\"button\" class=\"v8-rail-btn\" data-section=\"activity\" aria-label=\"Activity\" aria-current=\"false\">Activity</button>\
                 <button id=\"btn-nav-studio\" type=\"button\" class=\"v8-rail-btn\" data-section=\"studio\" aria-label=\"Studio\" aria-current=\"false\">Studio</button>\
                 <button id=\"btn-nav-workspace\" type=\"button\" class=\"v8-rail-btn\" data-section=\"workspace\" aria-label=\"Workspace\" aria-current=\"false\">Workspace</button>\
+                <div id=\"v8-slot-navigation-items\" class=\"v2-slot-anchor\" data-product-anchor=\"navigation.items\"></div>\
               </nav>\
               <aside id=\"v8-channels\" class=\"v8-channels\" aria-label=\"チャンネル一覧\" data-mode=\"inline\" aria-hidden=\"false\">\
                 <div class=\"v8-channels-top\">\
@@ -340,17 +373,25 @@ pub fn render_skeleton_html(
                 <div class=\"v8-main-header\">\
                   <button id=\"btn-drawer\" type=\"button\" class=\"v8-btn\" aria-label=\"チャンネルドロワー開閉\" aria-expanded=\"false\">Channels</button>\
                   <h1 id=\"v8-title\" class=\"v8-title\">Home — 新しいチャット</h1>\
+                  <div id=\"v8-slot-chat-header-widgets\" class=\"v2-slot-anchor\" data-product-anchor=\"chat.header.widgets\"></div>\
                   <div class=\"v8-main-actions\">\
                     <button id=\"btn-load-older\" type=\"button\" class=\"v8-btn\">過去ログ</button>\
                     <button id=\"btn-open-artifacts\" type=\"button\" class=\"v8-btn\">Artifacts</button>\
                     <button id=\"btn-open-runs\" type=\"button\" class=\"v8-btn\">Approvals</button>\
                     <button id=\"btn-open-observe\" type=\"button\" class=\"v8-btn\">Observe</button>\
+                    <div id=\"v8-slot-chat-header-actions\" class=\"v2-slot-anchor\" data-product-anchor=\"chat.header.actions\"></div>\
                   </div>\
                 </div>\
+                <div id=\"v8-slot-command-palette\" class=\"v2-slot-anchor\" data-product-anchor=\"command.palette\"></div>\
+                <div id=\"v8-slot-app-routes\" class=\"v2-slot-anchor\" data-product-anchor=\"app.routes\"></div>\
                 <section id=\"v8-chat-section\" class=\"v8-section-panel\">\
+                  <div id=\"v8-slot-home-layout\" class=\"v2-slot-anchor\" data-product-anchor=\"home.layout\"></div>\
+                  <div id=\"v8-slot-home-widgets\" class=\"v2-slot-anchor\" data-product-anchor=\"home.widgets\"></div>\
                   <div id=\"v8-feed\" class=\"v8-feed\" role=\"log\" aria-live=\"polite\" tabindex=\"0\">\
                     <div id=\"v8-message-list\" class=\"v8-message-list\"></div>\
                   </div>\
+                  <div id=\"v8-slot-chat-message-actions\" class=\"v2-slot-anchor\" data-product-anchor=\"chat.message.actions\"></div>\
+                  <div id=\"v8-slot-chat-message-footer\" class=\"v2-slot-anchor\" data-product-anchor=\"chat.message.footer\"></div>\
                 </section>\
                 <section id=\"v8-activity\" class=\"v8-section-panel\" aria-label=\"Activity\" hidden>\
                   <div class=\"v8-toolbar\" role=\"tablist\" aria-label=\"Activity Filters\">\
@@ -360,15 +401,19 @@ pub fn render_skeleton_html(
                     <button type=\"button\" class=\"v8-btn\" data-activity-filter=\"watch\" data-testid=\"activity-filter-watch\">Watches</button>\
                     <button type=\"button\" class=\"v8-btn\" data-activity-filter=\"completed\" data-testid=\"activity-filter-completed\">Completed</button>\
                   </div>\
+                  <div id=\"v8-slot-notifications-items\" class=\"v2-slot-anchor\" data-product-anchor=\"notifications.items\"></div>\
                   <ul id=\"v8-activity-list\" class=\"v8-activity-list\" role=\"list\"></ul>\
                 </section>\
                 <section id=\"v8-studio\" class=\"v8-section-panel\" aria-label=\"AI Customization Studio\" data-wasm-enabled=\"false\" hidden>\
                   <div id=\"v8-studio-body\"></div>\
+                  <div id=\"v8-slot-settings-sections\" class=\"v2-slot-anchor\" data-product-anchor=\"settings.sections\"></div>\
                 </section>\
                 <section id=\"v8-workspace\" class=\"v8-section-panel\" aria-label=\"Workspace\" hidden>\
+                  <div id=\"v8-slot-workspace-dashboard\" class=\"v2-slot-anchor\" data-product-anchor=\"workspace.dashboard\"></div>\
                   <div id=\"v8-workspace-body\"></div>\
                 </section>\
                 <div id=\"v8-attachment-drafts\" class=\"v8-attachment-drafts\" aria-label=\"添付ファイル一覧\"></div>\
+                <div id=\"v8-slot-composer-actions\" class=\"v2-slot-anchor\" data-product-anchor=\"composer.actions\"></div>\
                 <form id=\"v8-composer\" class=\"v8-composer\" data-placement=\"centered\">\
                   <select id=\"v8-model-select\" class=\"v8-model-select\" aria-label=\"モデル選択\"></select>\
                   <input id=\"v8-file-input\" type=\"file\" class=\"v8-file-input\" multiple hidden />\
@@ -376,12 +421,15 @@ pub fn render_skeleton_html(
                   <textarea id=\"v8-input\" rows=\"2\" aria-label=\"メッセージ入力\" placeholder=\"メッセージを入力（Shift+Enterで改行）\"></textarea>\
                   <button id=\"btn-send\" type=\"submit\" class=\"v8-btn-primary\">送信</button>\
                 </form>\
+                <div id=\"v8-slot-composer-shortcuts\" class=\"v2-slot-anchor\" data-product-anchor=\"composer.shortcuts\"></div>\
               </main>\
               <aside id=\"v8-side\" class=\"v8-side\" aria-label=\"詳細パネル\" data-mode=\"docked\" aria-hidden=\"true\" hidden>\
                 <div id=\"v8-tabs\" role=\"tablist\" aria-label=\"詳細タブ\"></div>\
                 <div id=\"v8-tab-body\" role=\"tabpanel\"></div>\
+                <div id=\"v8-slot-workspace-panels\" class=\"v2-slot-anchor\" data-product-anchor=\"workspace.panels\"></div>\
               </aside>\
             </div>\
+            <nav id=\"v8-slot-mobile-bottom-navigation\" class=\"v2-slot-anchor v2-mobile-bottom-nav\" data-product-anchor=\"mobile.bottom_navigation\" aria-label=\"Mobile Bottom Navigation\"></nav>\
           </div>\
         </div>"
     )
