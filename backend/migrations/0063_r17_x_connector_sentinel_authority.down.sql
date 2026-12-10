@@ -1,4 +1,6 @@
--- 0063_r17_x_connector_sentinel_authority.down.sql
+-- Revert 0063_r17_x_connector_sentinel_authority
+
+DROP FUNCTION IF EXISTS agent.browser_session_provision_handoff(uuid, uuid, uuid, uuid, uuid, uuid, text, text);
 
 REVOKE SELECT ON agent.event_subscriptions FROM aiagent_sentinel;
 DROP POLICY IF EXISTS event_subscriptions_sentinel_read ON agent.event_subscriptions;

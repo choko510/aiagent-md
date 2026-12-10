@@ -1373,6 +1373,7 @@ class XAccountLifecycleManager:
                 workspace_id=getattr(lease, "workspace_id", "default"),
                 provider_id=lease.provider_id,
                 credential_ref=lease.credential_ref,
+                required_scope="write" if getattr(lease, "scope", "read") in ("write", "read_write") else "read",
             )
             if getattr(meta, "revoked_at", None) is not None or int(meta.secret_version) != int(
                 lease.credential_version
@@ -1531,6 +1532,7 @@ class XAccountLifecycleManager:
                             credential_ref=active_ref,
                             expected_version=expected_credential_version,
                             allowed_provider_scopes=allowed_scopes,
+                            required_scope="write" if scope in ("write", "read_write") else "read",
                         )
                         resolved_ref = meta.credential_ref
                         resolved_version = meta.secret_version

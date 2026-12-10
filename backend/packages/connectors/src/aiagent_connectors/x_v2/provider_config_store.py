@@ -81,6 +81,7 @@ class PostgresXProviderConfigStore:
     ) -> XProviderConfigState:
         key = _cfg_provider_key(provider_id)
         with self._db.tx(tenant=tenant_id) as c:
+            c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"x_provider_cfg:{tenant_id}:{key}",))
             existing = c.execute(
                 "SELECT id, owner_user_id, workspace_id, version FROM agent.connector_connections"
                 " WHERE tenant_id=%s AND provider_id=%s"

@@ -69,6 +69,15 @@ _X_CONNECTOR_RUNTIME_HOSTS: frozenset[str] = frozenset(
 
 _X_CONNECTOR_PROVIDERS: frozenset[str] = frozenset({"twifork", "twscrape", "official_x_api"})
 _X_OFFICIAL_API_HOSTS: frozenset[str] = frozenset({"api.x.com", "upload.x.com"})
+_X_SESSION_VERIFY_PATHS: frozenset[str] = frozenset(
+    {
+        "/1.1/account/verify_credentials.json",
+        "/i/api/1.1/account/verify_credentials.json",
+        "/i/api/1.1/account/settings.json",
+        "/i/api/graphql/Viewer",
+        "/2/users/me",
+    }
+)
 _X_RUN_TERMINAL_STATES: frozenset[str] = frozenset(
     {"CANCELLED", "CANCELLING", "PAUSED", "FAILED", "SUCCEEDED", "PARTIAL", "EXPIRED", "BUDGET_EXHAUSTED"}
 )
@@ -1243,6 +1252,7 @@ class Sentinel:
                     "SELECT cr.secret_version FROM agent.connector_connections cc"
                     " JOIN agent.connector_credential_refs cr"
                     "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
+                    "  AND cr.owner_user_id = cc.owner_user_id AND cr.workspace_id = cc.workspace_id"
                     " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
                     "   AND cc.provider_id='official_x_api'"
                     "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
@@ -1258,26 +1268,37 @@ class Sentinel:
                     "SELECT cr.secret_version FROM agent.connector_connections cc"
                     " JOIN agent.connector_credential_refs cr"
                     "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
+                    "  AND cr.owner_user_id = cc.owner_user_id AND cr.workspace_id = cc.workspace_id"
                     " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
                     "   AND cc.provider_id IN ('twscrape', 'twifork')"
                     "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
                     "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
-                    "   AND cr.provider_id IN ('twscrape', 'twifork') AND cr.credential_type='session_ref'"
+                    "   AND cr.provider_id IN ('twscrape', 'twifork', 'x_unofficial_shared')"
+                    "   AND cr.credential_type='session_ref'"
                     "   AND cr.bound_origin='https://x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
                     "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
-                    "   AND cr.secret_version=%s LIMIT 1",
-                    (tenant_id, owner_user_id, workspace_id, cv),
+                    "   AND cr.secret_version=%s"
+                    "   AND NOT EXISTS ("
+                    "     SELECT 1 FROM agent.connector_connections cc_self"
+                    "     WHERE cc_self.tenant_id=%s AND cc_self.owner_user_id=%s"
+                    "       AND cc_self.workspace_id=%s AND cc_self.provider_id='twscrape'"
+                    "       AND (cc_self.status <> 'active' OR NOT cc_self.enabled OR cc_self.revoked_at IS NOT NULL)"
+                    "   )"
+                    " LIMIT 1",
+                    (tenant_id, owner_user_id, workspace_id, cv, tenant_id, owner_user_id, workspace_id),
                 ).fetchone()
             else:
                 cred_row = c.execute(
                     "SELECT cr.secret_version FROM agent.connector_connections cc"
                     " JOIN agent.connector_credential_refs cr"
                     "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
+                    "  AND cr.owner_user_id = cc.owner_user_id AND cr.workspace_id = cc.workspace_id"
                     " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
                     "   AND cc.provider_id='twifork'"
                     "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
                     "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
-                    "   AND cr.provider_id IN ('twifork', 'twscrape') AND cr.credential_type='session_ref'"
+                    "   AND cr.provider_id IN ('twifork', 'twscrape', 'x_unofficial_shared')"
+                    "   AND cr.credential_type='session_ref'"
                     "   AND cr.bound_origin='https://x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
                     "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
                     "   AND cr.secret_version=%s LIMIT 1",
@@ -1360,28 +1381,58 @@ class Sentinel:
                     raise auth_err
                 srow = c.execute(
                     "SELECT 1 FROM agent.event_subscriptions"
-                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND provider='x' AND status='enabled'",
-                    (tenant_id, sub_id, owner_user_id),
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s"
+                    "   AND provider='x' AND status='enabled' AND eligibility_state='ok' AND revoked_at IS NULL",
+                    (tenant_id, sub_id, owner_user_id, workspace_id),
                 ).fetchone()
                 if srow is None:
                     raise auth_err
             elif pk == "user_session_verify":
-                if is_write or method != "GET":
+                # Strictly bound to an active in-progress browser handoff AND fixed session-verify GET paths only.
+                handoff_id = binding.get("ref")
+                base_path = target_path.split("?", 1)[0]
+                if (
+                    is_write
+                    or method != "GET"
+                    or base_path not in _X_SESSION_VERIFY_PATHS
+                    or not isinstance(handoff_id, str)
+                    or not handoff_id
+                ):
+                    raise auth_err
+                hrow = c.execute(
+                    "SELECT 1 FROM agent.connector_connections"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                    "   AND provider_id=%s AND status='active' AND enabled=TRUE AND revoked_at IS NULL",
+                    (tenant_id, owner_user_id, workspace_id, f"x-handoff-{handoff_id}"),
+                ).fetchone()
+                if hrow is None:
                     raise auth_err
             else:
                 raise auth_err
 
-            # 4. For write operations, require POST + non-empty body digest + active APPROVED approval_record.
+            # 4. For write operations, require POST + non-empty body digest + active APPROVED approval_record bound to task/run.
             if is_write:
                 aid = binding.get("aid")
-                if method != "POST" or body_sha256 == _EMPTY_BODY_SHA256 or not isinstance(aid, str) or not aid:
+                w_run_id = binding.get("ref")
+                w_task_id = binding.get("tid")
+                if (
+                    method != "POST"
+                    or body_sha256 == _EMPTY_BODY_SHA256
+                    or not isinstance(aid, str)
+                    or not aid
+                    or not isinstance(w_run_id, str)
+                    or not w_run_id
+                    or not isinstance(w_task_id, str)
+                    or not w_task_id
+                ):
                     raise auth_err
                 arow = c.execute(
                     "SELECT request_sha256 FROM agent.approval_records"
                     " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
+                    "   AND task_id=%s AND run_id=%s"
                     "   AND decision_code='APPROVED'"
                     "   AND (expires_at IS NULL OR expires_at > clock_timestamp())",
-                    (tenant_id, aid, owner_user_id),
+                    (tenant_id, aid, owner_user_id, w_task_id, w_run_id),
                 ).fetchone()
                 if arow is None:
                     raise auth_err

@@ -29,7 +29,7 @@ from aiagent_connectors.x_v2.contracts import XErrorCode, XProviderError, XProvi
 
 X_CREDENTIAL_ORIGIN = "https://x.com"
 X_OFFICIAL_API_ORIGIN = "https://api.x.com"
-SHARED_SESSION_PROVIDERS: frozenset[str] = frozenset({"twifork", "twscrape"})
+SHARED_SESSION_PROVIDERS: frozenset[str] = frozenset({"twifork", "twscrape", "x_unofficial_shared"})
 OFFICIAL_API_PROVIDERS: frozenset[str] = frozenset({"official_x_api"})
 
 

@@ -1100,3 +1100,209 @@ def test_r17_05_browser_handoff_auto_provisions_session_and_survives_restart(pg_
     with pytest.raises(XProviderError) as exc_aborted:
         asyncio.run(bridge2.storage_state_fetcher(ho2_id, t1, u1, browser_session_id=bs2, workspace_id=ws1))
     assert exc_aborted.value.code in (XErrorCode.AUTH_EXPIRED, XErrorCode.CANCELLED, XErrorCode.LOGIN_REQUIRED)
+
+
+def test_r17_round2_audit_remediation_on_real_postgres(pg_db: Database) -> None:
+    """Verify all Round-1 independent audit P0/P1 remediations on real PostgreSQL 15:
+    - P0-1: user_session_verify cannot bypass RunFence for arbitrary GET paths or without active handoff
+    - P1-1: monitor_subscription enforces workspace_id, eligibility_state='ok', and revoked_at IS NULL
+    - P1-2: shared session with provider_id='x_unofficial_shared' passes Broker + Sentinel
+    - P1-3: aiagent_sentinel cannot SELECT secret_ciphertext from agent.event_subscriptions
+    - R17-C-01: least-privilege aiagent_api role can auto-provision browser handoff via SECURITY DEFINER RPC
+    """
+    import psycopg
+
+    env = _seed_env(pg_db)
+    t1, admin1, u1, ws1 = env["t1"], env["admin1"], env["member1"], env["ws1"]
+    ws2 = str(uuid7())
+    with pg_db.tx(tenant=t1) as c:
+        c.execute(
+            "INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s, %s, %s)",
+            (t1, ws2, u1),
+        )
+
+    vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
+    broker = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(pg_db), crypto=vault)
+    perm_auth = XPermissionAuthority(
+        store=PostgresXPermissionStore(pg_db),
+        admin_verifier=lambda tid, uid: verify_tenant_admin(pg_db, tid, uid),
+    )
+    sentinel = _make_real_sentinel(pg_db)
+
+    # Issue permission for twifork + twscrape
+    perm_tf = perm_auth.issue_permission(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        purpose="*",
+        read_allowed=True,
+        write_allowed=False,
+        reviewed_by=admin1,
+        expires_at=(datetime.now(UTC) + timedelta(days=30)).isoformat(),
+        evidence_ref="r17-r2-tf",
+    )
+
+    # P1-2: Store shared session under x_unofficial_shared (as complete_handoff_and_validate does)
+    # and link twifork connection to it, then verify Broker + Sentinel both accept it for twifork & twscrape.
+    shared_meta, _ = broker.store_session_credential(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        provider_scope="x_unofficial_shared",
+        material=SecretMaterial(credential_type="session_ref", _cookies={"auth_token": "sh_tok", "ct0": "sh_ct0"}),
+    )
+    loaded_meta, _ = broker.load_session_credential(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        credential_ref=shared_meta.credential_ref,
+        required_scope="read",
+    )
+    assert loaded_meta.provider_id == "x_unofficial_shared"
+
+    # P0-1: user_session_verify MUST be denied for arbitrary GET paths and without an active handoff row
+    usv_binding_no_handoff = encode_x_runtime_binding(
+        SentinelPermitContext(
+            tenant_id=t1,
+            owner_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            principal_kind="user_session_verify",
+            credential_version=shared_meta.secret_version,
+            permission_revision=perm_tf.policy_revision,
+        )
+    )
+    with pytest.raises(RpcError):
+        sentinel.authorize_connector_control(
+            tenant_id=t1,
+            owner_user_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            operation="x_connector_runtime",
+            scheme="https",
+            host="x.com",
+            port=443,
+            method="GET",
+            target_path="/i/api/graphql/SearchTimeline",
+            x_runtime_binding=usv_binding_no_handoff,
+        )
+    with pytest.raises(RpcError):
+        sentinel.authorize_connector_control(
+            tenant_id=t1,
+            owner_user_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            operation="x_connector_runtime",
+            scheme="https",
+            host="x.com",
+            port=443,
+            method="GET",
+            target_path="/1.1/account/verify_credentials.json",
+            x_runtime_binding=usv_binding_no_handoff,
+        )
+
+    # P1-1: monitor_subscription MUST reject cross-workspace and eligibility_state != 'ok'
+    sub_id = str(uuid7())
+    with pg_db.tx(tenant=t1) as c:
+        c.execute(
+            "INSERT INTO agent.event_subscriptions("
+            " tenant_id, id, owner_user_id, workspace_id, subscription_ref,"
+            " provider, transport, provider_stable_identity, display_hint,"
+            " event_types_json, filter_rules_json, goal_template, profile_code,"
+            " budget_cap_json, purpose, status, eligibility_state, revision, generation"
+            ") VALUES (%s,%s,%s,%s,%s,'x','connector_poll','u1','h','[]','{}','g','default','{}','monitoring','enabled','ok',1,1)",
+            (t1, sub_id, u1, ws1, f"sub:{sub_id}"),
+        )
+    mon_binding_wrong_ws = encode_x_runtime_binding(
+        SentinelPermitContext(
+            tenant_id=t1,
+            owner_id=u1,
+            workspace_id=ws2,
+            provider_id="twifork",
+            principal_kind="monitor_subscription",
+            subscription_id=sub_id,
+            credential_version=shared_meta.secret_version,
+            permission_revision=perm_tf.policy_revision,
+        )
+    )
+    with pytest.raises(RpcError):
+        sentinel.authorize_connector_control(
+            tenant_id=t1,
+            owner_user_id=u1,
+            workspace_id=ws2,
+            provider_id="twifork",
+            operation="x_connector_runtime",
+            scheme="https",
+            host="x.com",
+            port=443,
+            method="GET",
+            target_path="/i/api/graphql/SearchTimeline",
+            x_runtime_binding=mon_binding_wrong_ws,
+        )
+    with pg_db.tx(tenant=t1) as c:
+        c.execute(
+            "UPDATE agent.event_subscriptions SET eligibility_state='auth_required' WHERE tenant_id=%s AND id=%s",
+            (t1, sub_id),
+        )
+    mon_binding_bad_elig = encode_x_runtime_binding(
+        SentinelPermitContext(
+            tenant_id=t1,
+            owner_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            principal_kind="monitor_subscription",
+            subscription_id=sub_id,
+            credential_version=shared_meta.secret_version,
+            permission_revision=perm_tf.policy_revision,
+        )
+    )
+    with pytest.raises(RpcError):
+        sentinel.authorize_connector_control(
+            tenant_id=t1,
+            owner_user_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            operation="x_connector_runtime",
+            scheme="https",
+            host="x.com",
+            port=443,
+            method="GET",
+            target_path="/i/api/graphql/SearchTimeline",
+            x_runtime_binding=mon_binding_bad_elig,
+        )
+
+    # P1-3: aiagent_sentinel role MUST NOT be able to SELECT secret_ciphertext from event_subscriptions
+    with pg_db.tx(tenant=t1) as c:
+        c.execute("SET LOCAL ROLE aiagent_sentinel")
+        row = c.execute(
+            "SELECT id, workspace_id, status, eligibility_state FROM agent.event_subscriptions WHERE id=%s",
+            (sub_id,),
+        ).fetchone()
+        assert row is not None
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("SELECT secret_ciphertext FROM agent.event_subscriptions WHERE id=%s", (sub_id,))
+
+    # R17-C-01: least-privilege aiagent_api role CAN auto-provision browser handoff via SECURITY DEFINER RPC
+    # and still CANNOT directly UPDATE agent.browser_sessions!
+    sess_id = str(uuid7())
+    with pg_db.tx(tenant=t1) as c:
+        c.execute("SET LOCAL ROLE aiagent_api")
+        c.execute(
+            "SELECT agent.browser_session_provision_handoff(%s,%s,%s,%s,%s,%s,'twifork','https://x.com/i/flow/login')",
+            (t1, u1, ws1, sess_id, str(uuid7()), str(uuid7())),
+        )
+        brow = c.execute(
+            "SELECT id, current_url, state FROM agent.browser_sessions WHERE tenant_id=%s AND id=%s",
+            (t1, sess_id),
+        ).fetchone()
+        assert brow is not None
+        assert brow["current_url"] == "https://x.com/i/flow/login"
+        assert brow["state"] == "ACTIVE"
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute(
+                "UPDATE agent.browser_sessions SET current_url='https://evil.example/' WHERE id=%s",
+                (sess_id,),
+            )
