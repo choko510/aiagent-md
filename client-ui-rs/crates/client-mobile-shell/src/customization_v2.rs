@@ -212,6 +212,10 @@ pub struct MobileStudioV2State {
     pub open: bool,
     pub prompt_draft: String,
     pub base_release_id: Option<String>,
+    #[serde(default)]
+    pub artifact_sha256: Option<String>,
+    #[serde(default)]
+    pub requested_capabilities: Vec<String>,
     pub status_message: String,
 }
 
@@ -236,6 +240,8 @@ pub struct MobileCustomizationV2State {
     pub studio: MobileStudioV2State,
     pub safe_mode: MobileSafeModeState,
     pub config_revision: u64,
+    #[serde(default)]
+    pub revocation_epoch: u64,
     pub snapshot_sha256: String,
     #[serde(skip)]
     pub rendered_surfaces: BTreeMap<String, String>,
@@ -311,6 +317,7 @@ impl MobileCustomizationV2State {
             studio: MobileStudioV2State::default(),
             safe_mode: MobileSafeModeState::default(),
             config_revision: 1,
+            revocation_epoch: 1,
             snapshot_sha256: String::new(),
             rendered_surfaces: BTreeMap::new(),
         }

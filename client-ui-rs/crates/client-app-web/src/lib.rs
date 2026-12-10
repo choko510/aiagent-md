@@ -3498,8 +3498,15 @@ mod wasm_entry {
                         .filter(|s| !s.is_empty() && s != "unverified")
                         .or(cand_sha)
                         .unwrap_or_default();
+                    let caps = CONTROLLER.with(|c| {
+                        c.borrow()
+                            .customization_v2
+                            .studio
+                            .candidate_requested_capabilities
+                            .clone()
+                    });
                     if !rid.is_empty() && !sha.is_empty() {
-                        wasm_net::spawn_v2_release_approve(rid, sha, with_controller, patch_dom);
+                        wasm_net::spawn_v2_release_approve(rid, sha, caps, with_controller, patch_dom);
                     }
                 }
                 "activate" => {

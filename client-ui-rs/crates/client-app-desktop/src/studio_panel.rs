@@ -1928,8 +1928,15 @@ impl DesktopStudioV2Controller {
                     .draft
                     .as_ref()
                     .zip(self.active_draft_release_id.as_ref())
-                    .map(|(d, rid)| (rid.clone(), d.artifact_sha256.clone()));
-                if let Some((release_id, digest)) = approve_info {
+                    .map(|(d, rid)| {
+                        let caps = d
+                            .validated_manifest
+                            .as_ref()
+                            .map(|m| m.capabilities.clone())
+                            .unwrap_or_default();
+                        (rid.clone(), d.artifact_sha256.clone(), caps)
+                    });
+                if let Some((release_id, digest, caps)) = approve_info {
                     if ui
                         .add_enabled(!busy, egui::Button::new("Approve Draft"))
                         .clicked()
@@ -1939,7 +1946,7 @@ impl DesktopStudioV2Controller {
                         telemetry.dispatched_commands.push(StudioV2Command::Approve {
                             release_id: release_id.clone(),
                             expected_artifact_sha256: digest.clone(),
-                            approved_capabilities: Vec::new(),
+                            approved_capabilities: caps,
                             idempotency_key: idem,
                         });
                     }

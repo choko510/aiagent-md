@@ -5162,6 +5162,7 @@ pub mod wasm_net {
     pub fn spawn_v2_release_approve(
         release_id: String,
         expected_artifact_sha256: String,
+        approved_capabilities: Vec<String>,
         with_ctrl: ControllerAccessor,
         patch_ui: fn(),
     ) {
@@ -5180,7 +5181,7 @@ pub mod wasm_net {
             let path = client_transport::customization_v2::route_ui_v2_release_approve(&release_id);
             let body = serde_json::json!({
                 "expectedArtifactSha256": expected_artifact_sha256,
-                "approvedCapabilities": [],
+                "approvedCapabilities": approved_capabilities,
             });
             let body_str = body.to_string();
             let idem_key = format!("v2-approve-{}", &sha256_hex(body_str.as_bytes())[..16]);

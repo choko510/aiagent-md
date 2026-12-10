@@ -238,7 +238,7 @@ fn r10_04_android_v2_commands_queue_real_http_requests_and_reconcile_only_on_2xx
     let reqs = session.poll_requests();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].method, "POST");
-    assert_eq!(reqs[0].path, "/v1/ui/v2/recovery/rollback");
+    assert_eq!(reqs[0].path, "/v1/ui/v2/rollback");
 
     // Non-2xx response must fail closed and keep safe_mode = true
     let err = session
@@ -269,14 +269,14 @@ fn r10_04_android_v2_commands_queue_real_http_requests_and_reconcile_only_on_2xx
     let ops = [
         (r#"{"type":"studio_v2_generate","prompt":"Add cost badge"}"#, "POST", "/v1/ui/v2/studio/generate", r#"{"draft_id":"draft-1","config_revision":2}"#),
         (r#"{"type":"studio_v2_patch","base_release_id":"rel-1","prompt":"Compact"}"#, "POST", "/v1/ui/v2/studio/patch", r#"{"release_id":"rel-2","config_revision":3}"#),
-        (r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#, "POST", "/v1/ui/v2/studio/drafts/draft-1/approve", r#"{"draft_id":"draft-1","config_revision":4}"#),
-        (r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/studio/releases/rel-2/activate", r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#),
-        (r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#, "POST", "/v1/ui/v2/extensions/ext.cost-tracker/toggle", r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#),
-        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/extensions/ext.custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
-        (r#"{"type":"sync_v2","since_revision":7}"#, "GET", "/v1/ui/v2/sync?since_revision=7", r#"{"config_revision":8}"#),
-        (r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/recovery/lkg/promote", r#"{"release_id":"rel-2","config_revision":9}"#),
+        (r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#, "POST", "/v1/ui/v2/releases/draft-1/approve", r#"{"draft_id":"draft-1","config_revision":4}"#),
+        (r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/releases/rel-2/activate", r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#),
+        (r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#, "POST", "/v1/ui/v2/extensions/ext.cost-tracker/disable", r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#),
+        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/releases/ext.custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
+        (r#"{"type":"sync_v2","since_revision":7}"#, "POST", "/v1/ui/v2/devices/sync", r#"{"config_revision":8}"#),
+        (r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/lkg/promote", r#"{"release_id":"rel-2","config_revision":9}"#),
         (r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#, "POST", "/v1/ui/v2/capabilities/execute", r#"{"capability":"read_context","config_revision":10}"#),
-        (r#"{"type":"studio_v2_rollback"}"#, "POST", "/v1/ui/v2/recovery/rollback", r#"{"release_id":"rel-2","config_revision":11}"#),
+        (r#"{"type":"studio_v2_rollback"}"#, "POST", "/v1/ui/v2/rollback", r#"{"release_id":"rel-2","config_revision":11}"#),
     ];
 
     for (cmd_json, expected_method, expected_path, server_body) in ops {

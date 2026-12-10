@@ -284,7 +284,7 @@ def test_pg_chromium_rust_wasm_platform_v2_studio_lifecycle_and_reload(
         head_row = conn.execute(
             "SELECT config_revision, lkg_snapshot_id FROM agent.ui_workspace_config_head "
             "WHERE tenant_id = %s AND owner_user_id = %s",
-            (tenant["tenant_id"], tenant["owner_user_id"]),
+            (tenant["tenantId"], tenant["userId"]),
         ).fetchone()
         assert head_row is not None
         assert int(head_row["config_revision"]) >= result["rev_before_reload"]
@@ -293,7 +293,7 @@ def test_pg_chromium_rust_wasm_platform_v2_studio_lifecycle_and_reload(
         inst_rows = conn.execute(
             "SELECT extension_id, enabled FROM agent.ui_extension_installations "
             "WHERE tenant_id = %s AND owner_user_id = %s",
-            (tenant["tenant_id"], tenant["owner_user_id"]),
+            (tenant["tenantId"], tenant["userId"]),
         ).fetchall()
         assert len(inst_rows) >= 1
         assert any(row["enabled"] is False for row in inst_rows)
@@ -301,7 +301,7 @@ def test_pg_chromium_rust_wasm_platform_v2_studio_lifecycle_and_reload(
         sync_rows = conn.execute(
             "SELECT device_id, platform FROM agent.ui_device_sync_state "
             "WHERE tenant_id = %s AND owner_user_id = %s",
-            (tenant["tenant_id"], tenant["owner_user_id"]),
+            (tenant["tenantId"], tenant["userId"]),
         ).fetchall()
         assert len(sync_rows) >= 1
         assert sync_rows[0]["platform"] == "web"

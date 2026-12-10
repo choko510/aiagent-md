@@ -1915,11 +1915,15 @@ impl AndroidAppSession {
                 }
                 self.customization_v2.studio.open = true;
                 self.customization_v2.studio.prompt_draft = prompt.clone();
-                let body = serde_json::json!({ "prompt": prompt }).to_string();
+                let body = serde_json::json!({
+                    "prompt": prompt,
+                    "packageKind": "client-ui",
+                })
+                .to_string();
                 self.enqueue_v2_request(
                     "studio_v2_generate",
                     "POST",
-                    "/v1/ui/v2/studio/generate",
+                    client_transport::customization_v2::ROUTE_UI_V2_STUDIO_GENERATE,
                     Some(body),
                 );
                 self.customization_v2.studio.status_message =
@@ -1936,15 +1940,22 @@ impl AndroidAppSession {
                 self.customization_v2.studio.open = true;
                 self.customization_v2.studio.base_release_id = Some(base_release_id.clone());
                 self.customization_v2.studio.prompt_draft = prompt.clone();
+                let expected_sha = self
+                    .customization_v2
+                    .studio
+                    .artifact_sha256
+                    .clone()
+                    .unwrap_or_default();
                 let body = serde_json::json!({
-                    "base_release_id": base_release_id,
+                    "baseReleaseId": base_release_id,
+                    "expectedBaseArtifactSha256": expected_sha,
                     "prompt": prompt,
                 })
                 .to_string();
                 self.enqueue_v2_request(
                     "studio_v2_patch",
                     "POST",
-                    "/v1/ui/v2/studio/patch",
+                    client_transport::customization_v2::ROUTE_UI_V2_STUDIO_PATCH,
                     Some(body),
                 );
                 self.customization_v2.studio.status_message =
@@ -1955,8 +1966,20 @@ impl AndroidAppSession {
                 if draft_id.trim().is_empty() {
                     return self.err_response("studio_v2_draft_id_required".to_string());
                 }
-                let path = format!("/v1/ui/v2/studio/drafts/{}/approve", draft_id.trim());
-                let body = serde_json::json!({ "draft_id": draft_id }).to_string();
+                let path = client_transport::customization_v2::route_ui_v2_release_approve(
+                    draft_id.trim(),
+                );
+                let expected_sha = self
+                    .customization_v2
+                    .studio
+                    .artifact_sha256
+                    .clone()
+                    .unwrap_or_default();
+                let body = serde_json::json!({
+                    "expectedArtifactSha256": expected_sha,
+                    "approvedCapabilities": self.customization_v2.studio.requested_capabilities,
+                })
+                .to_string();
                 self.enqueue_v2_request("studio_v2_approve", "POST", &path, Some(body));
                 self.customization_v2.studio.status_message =
                     format!("Pending server response: POST {path}");
@@ -1966,8 +1989,21 @@ impl AndroidAppSession {
                 if release_id.trim().is_empty() {
                     return self.err_response("studio_v2_release_id_required".to_string());
                 }
-                let path = format!("/v1/ui/v2/studio/releases/{}/activate", release_id.trim());
-                let body = serde_json::json!({ "release_id": release_id }).to_string();
+                let path = client_transport::customization_v2::route_ui_v2_release_activate(
+                    release_id.trim(),
+                );
+                let expected_sha = self
+                    .customization_v2
+                    .studio
+                    .artifact_sha256
+                    .clone()
+                    .unwrap_or_default();
+                let body = serde_json::json!({
+                    "expectedArtifactSha256": expected_sha,
+                    "expectedConfigRevision": self.customization_v2.config_revision,
+                    "platform": "android_webview",
+                })
+                .to_string();
                 self.enqueue_v2_request("studio_v2_activate", "POST", &path, Some(body));
                 self.customization_v2.studio.status_message =
                     format!("Pending server response: POST {path}");
@@ -1975,15 +2011,19 @@ impl AndroidAppSession {
             }
             AndroidCommand::StudioV2Rollback => {
                 // Fail-closed: NEVER exit Safe Mode or mutate active state before real 2xx server response.
-                let body = serde_json::json!({ "target": "lkg" }).to_string();
+                let body = serde_json::json!({
+                    "target": "lkg",
+                    "expectedConfigRevision": self.customization_v2.config_revision,
+                })
+                .to_string();
                 self.enqueue_v2_request(
                     "studio_v2_rollback",
                     "POST",
-                    "/v1/ui/v2/recovery/rollback",
+                    client_transport::customization_v2::ROUTE_UI_V2_ROLLBACK,
                     Some(body),
                 );
                 self.customization_v2.studio.status_message =
-                    "Pending server response: POST /v1/ui/v2/recovery/rollback".to_owned();
+                    "Pending server response: POST /v1/ui/v2/rollback".to_owned();
                 self.ok_response(true, 1)
             }
             AndroidCommand::ExtensionV2Toggle {
@@ -1993,12 +2033,26 @@ impl AndroidAppSession {
                 if extension_id.trim().is_empty() {
                     return self.err_response("extension_id_required".to_string());
                 }
-                let path = format!("/v1/ui/v2/extensions/{}/toggle", extension_id.trim());
-                let body = serde_json::json!({
-                    "extension_id": extension_id,
-                    "enabled": enabled,
-                })
-                .to_string();
+                let (path, body) = if enabled {
+                    let p = client_transport::customization_v2::route_ui_v2_release_activate(
+                        extension_id.trim(),
+                    );
+                    let b = serde_json::json!({
+                        "expectedConfigRevision": self.customization_v2.config_revision,
+                        "platform": "android_webview",
+                    })
+                    .to_string();
+                    (p, b)
+                } else {
+                    let p = client_transport::customization_v2::route_ui_v2_extension_disable(
+                        extension_id.trim(),
+                    );
+                    let b = serde_json::json!({
+                        "expectedConfigRevision": self.customization_v2.config_revision,
+                    })
+                    .to_string();
+                    (p, b)
+                };
                 self.enqueue_v2_request("extension_v2_toggle", "POST", &path, Some(body));
                 self.customization_v2.studio.status_message =
                     format!("Pending server response: POST {path}");
@@ -2008,36 +2062,60 @@ impl AndroidAppSession {
                 if extension_id.trim().is_empty() {
                     return self.err_response("extension_id_required".to_string());
                 }
-                let path = format!("/v1/ui/v2/extensions/{}/revoke", extension_id.trim());
-                let body = serde_json::json!({ "extension_id": extension_id }).to_string();
+                let path = client_transport::customization_v2::route_ui_v2_release_revoke(
+                    extension_id.trim(),
+                );
+                let body = serde_json::json!({ "reason": "user_revoked" }).to_string();
                 self.enqueue_v2_request("extension_v2_revoke", "POST", &path, Some(body));
                 self.customization_v2.studio.status_message =
                     format!("Pending server response: POST {path}");
                 self.ok_response(true, 1)
             }
             AndroidCommand::SyncV2 { since_revision } => {
-                let path = match since_revision {
-                    Some(rev) => format!("/v1/ui/v2/sync?since_revision={rev}"),
-                    None => "/v1/ui/v2/sync".to_owned(),
-                };
-                self.enqueue_v2_request("sync_v2", "GET", &path, None);
-                self.customization_v2.studio.status_message =
-                    format!("Pending server response: GET {path}");
+                if let Some(rev) = since_revision {
+                    let body = serde_json::json!({
+                        "deviceId": "android-webview",
+                        "platform": "android_webview",
+                        "appliedConfigRevision": rev,
+                        "appliedRevocationEpoch": self.customization_v2.revocation_epoch,
+                    })
+                    .to_string();
+                    self.enqueue_v2_request(
+                        "sync_v2",
+                        "POST",
+                        client_transport::customization_v2::ROUTE_UI_V2_DEVICES_SYNC,
+                        Some(body),
+                    );
+                    self.customization_v2.studio.status_message =
+                        "Pending server response: POST /v1/ui/v2/devices/sync".to_owned();
+                } else {
+                    self.enqueue_v2_request(
+                        "sync_v2",
+                        "GET",
+                        client_transport::customization_v2::ROUTE_UI_V2_STATE,
+                        None,
+                    );
+                    self.customization_v2.studio.status_message =
+                        "Pending server response: GET /v1/ui/v2/state".to_owned();
+                }
                 self.ok_response(true, 1)
             }
             AndroidCommand::LkgV2Promote { release_id } => {
                 if release_id.trim().is_empty() {
                     return self.err_response("lkg_release_id_required".to_string());
                 }
-                let body = serde_json::json!({ "release_id": release_id }).to_string();
+                let body = serde_json::json!({
+                    "expectedConfigRevision": self.customization_v2.config_revision,
+                })
+                .to_string();
                 self.enqueue_v2_request(
                     "lkg_v2_promote",
                     "POST",
-                    "/v1/ui/v2/recovery/lkg/promote",
+                    client_transport::customization_v2::ROUTE_UI_V2_PROMOTE_LKG,
                     Some(body),
                 );
                 self.customization_v2.studio.status_message =
-                    "Pending server response: POST /v1/ui/v2/recovery/lkg/promote".to_owned();
+                    "Pending server response: POST /v1/ui/v2/lkg/promote".to_owned();
                 self.ok_response(true, 1)
             }
             AndroidCommand::CapabilityV2Execute {
@@ -2048,16 +2126,18 @@ impl AndroidAppSession {
                 if extension_id.trim().is_empty() || capability.trim().is_empty() {
                     return self.err_response("capability_v2_args_required".to_string());
                 }
+                let input_val: serde_json::Value = serde_json::from_str(&payload_json)
+                    .unwrap_or_else(|_| serde_json::json!({}));
                 let body = serde_json::json!({
-                    "extension_id": extension_id,
+                    "extensionId": extension_id,
                     "capability": capability,
-                    "payload_json": payload_json,
+                    "input": input_val,
                 })
                 .to_string();
                 self.enqueue_v2_request(
                     "capability_v2_execute",
                     "POST",
-                    "/v1/ui/v2/capabilities/execute",
+                    client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE,
                     Some(body),
                 );
                 self.customization_v2.studio.status_message =

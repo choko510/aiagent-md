@@ -2388,11 +2388,15 @@ impl IosSession {
                 } else {
                     self.customization_v2.studio.open = true;
                     self.customization_v2.studio.prompt_draft = prompt.clone();
-                    let body = serde_json::json!({ "prompt": prompt }).to_string();
+                    let body = serde_json::json!({
+                        "prompt": prompt,
+                        "packageKind": "client-ui",
+                    })
+                    .to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "studio_v2_generate",
                         "POST",
-                        "/v1/ui/v2/studio/generate".to_owned(),
+                        client_transport::customization_v2::ROUTE_UI_V2_STUDIO_GENERATE.to_owned(),
                         Some(body),
                     ) {
                         error = Some(err);
@@ -2412,15 +2416,22 @@ impl IosSession {
                     self.customization_v2.studio.open = true;
                     self.customization_v2.studio.base_release_id = Some(base_release_id.clone());
                     self.customization_v2.studio.prompt_draft = prompt.clone();
+                    let expected_sha = self
+                        .customization_v2
+                        .studio
+                        .artifact_sha256
+                        .clone()
+                        .unwrap_or_default();
                     let body = serde_json::json!({
-                        "base_release_id": base_release_id,
+                        "baseReleaseId": base_release_id,
+                        "expectedBaseArtifactSha256": expected_sha,
                         "prompt": prompt,
                     })
                     .to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "studio_v2_patch",
                         "POST",
-                        "/v1/ui/v2/studio/patch".to_owned(),
+                        client_transport::customization_v2::ROUTE_UI_V2_STUDIO_PATCH.to_owned(),
                         Some(body),
                     ) {
                         error = Some(err);
@@ -2434,8 +2445,20 @@ impl IosSession {
                 if draft_id.trim().is_empty() {
                     error = Some("studio_v2_draft_id_required".to_owned());
                 } else {
-                    let path = format!("/v1/ui/v2/studio/drafts/{}/approve", draft_id.trim());
-                    let body = serde_json::json!({ "draft_id": draft_id }).to_string();
+                    let path = client_transport::customization_v2::route_ui_v2_release_approve(
+                        draft_id.trim(),
+                    );
+                    let expected_sha = self
+                        .customization_v2
+                        .studio
+                        .artifact_sha256
+                        .clone()
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "expectedArtifactSha256": expected_sha,
+                        "approvedCapabilities": self.customization_v2.studio.requested_capabilities,
+                    })
+                    .to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "studio_v2_approve",
                         "POST",
@@ -2453,8 +2476,21 @@ impl IosSession {
                 if release_id.trim().is_empty() {
                     error = Some("studio_v2_release_id_required".to_owned());
                 } else {
-                    let path = format!("/v1/ui/v2/studio/releases/{}/activate", release_id.trim());
-                    let body = serde_json::json!({ "release_id": release_id }).to_string();
+                    let path = client_transport::customization_v2::route_ui_v2_release_activate(
+                        release_id.trim(),
+                    );
+                    let expected_sha = self
+                        .customization_v2
+                        .studio
+                        .artifact_sha256
+                        .clone()
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "expectedArtifactSha256": expected_sha,
+                        "expectedConfigRevision": self.customization_v2.config_revision,
+                        "platform": "ios_wkwebview",
+                    })
+                    .to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "studio_v2_activate",
                         "POST",
@@ -2470,17 +2506,21 @@ impl IosSession {
             }
             IosAction::StudioV2Rollback => {
                 // Fail-closed: NEVER exit Safe Mode before real 2xx server response.
-                let body = serde_json::json!({ "target": "lkg" }).to_string();
+                let body = serde_json::json!({
+                    "target": "lkg",
+                    "expectedConfigRevision": self.customization_v2.config_revision,
+                })
+                .to_string();
                 if let Err(err) = self.enqueue_v2_http_request(
                     "studio_v2_rollback",
                     "POST",
-                    "/v1/ui/v2/recovery/rollback".to_owned(),
+                    client_transport::customization_v2::ROUTE_UI_V2_ROLLBACK.to_owned(),
                     Some(body),
                 ) {
                     error = Some(err);
                 } else {
                     self.customization_v2.studio.status_message =
-                        "Pending server response: POST /v1/ui/v2/recovery/rollback".to_owned();
+                        "Pending server response: POST /v1/ui/v2/rollback".to_owned();
                 }
             }
             IosAction::ExtensionV2Toggle {
@@ -2490,12 +2530,26 @@ impl IosSession {
                 if extension_id.trim().is_empty() {
                     error = Some("extension_id_required".to_owned());
                 } else {
-                    let path = format!("/v1/ui/v2/extensions/{}/toggle", extension_id.trim());
-                    let body = serde_json::json!({
-                        "extension_id": extension_id,
-                        "enabled": enabled,
-                    })
-                    .to_string();
+                    let (path, body) = if enabled {
+                        let p = client_transport::customization_v2::route_ui_v2_release_activate(
+                            extension_id.trim(),
+                        );
+                        let b = serde_json::json!({
+                            "expectedConfigRevision": self.customization_v2.config_revision,
+                            "platform": "ios_wkwebview",
+                        })
+                        .to_string();
+                        (p, b)
+                    } else {
+                        let p = client_transport::customization_v2::route_ui_v2_extension_disable(
+                            extension_id.trim(),
+                        );
+                        let b = serde_json::json!({
+                            "expectedConfigRevision": self.customization_v2.config_revision,
+                        })
+                        .to_string();
+                        (p, b)
+                    };
                     if let Err(err) = self.enqueue_v2_http_request(
                         "extension_v2_toggle",
                         "POST",
@@ -2513,8 +2567,10 @@ impl IosSession {
                 if extension_id.trim().is_empty() {
                     error = Some("extension_id_required".to_owned());
                 } else {
-                    let path = format!("/v1/ui/v2/extensions/{}/revoke", extension_id.trim());
-                    let body = serde_json::json!({ "extension_id": extension_id }).to_string();
+                    let path = client_transport::customization_v2::route_ui_v2_release_revoke(
+                        extension_id.trim(),
+                    );
+                    let body = serde_json::json!({ "reason": "user_revoked" }).to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "extension_v2_revoke",
                         "POST",
@@ -2529,34 +2585,55 @@ impl IosSession {
                 }
             }
             IosAction::SyncV2 { since_revision } => {
-                let path = match since_revision {
-                    Some(rev) => format!("/v1/ui/v2/sync?since_revision={rev}"),
-                    None => "/v1/ui/v2/sync".to_owned(),
-                };
-                if let Err(err) = self.enqueue_v2_http_request("sync_v2", "GET", path.clone(), None)
-                {
+                if let Some(rev) = since_revision {
+                    let body = serde_json::json!({
+                        "deviceId": "ios-wkwebview",
+                        "platform": "ios_wkwebview",
+                        "appliedConfigRevision": rev,
+                        "appliedRevocationEpoch": self.customization_v2.revocation_epoch,
+                    })
+                    .to_string();
+                    if let Err(err) = self.enqueue_v2_http_request(
+                        "sync_v2",
+                        "POST",
+                        client_transport::customization_v2::ROUTE_UI_V2_DEVICES_SYNC.to_owned(),
+                        Some(body),
+                    ) {
+                        error = Some(err);
+                    } else {
+                        self.customization_v2.studio.status_message =
+                            "Pending server response: POST /v1/ui/v2/devices/sync".to_owned();
+                    }
+                } else if let Err(err) = self.enqueue_v2_http_request(
+                    "sync_v2",
+                    "GET",
+                    client_transport::customization_v2::ROUTE_UI_V2_STATE.to_owned(),
+                    None,
+                ) {
                     error = Some(err);
                 } else {
                     self.customization_v2.studio.status_message =
-                        format!("Pending server response: GET {path}");
+                        "Pending server response: GET /v1/ui/v2/state".to_owned();
                 }
             }
             IosAction::LkgV2Promote { release_id } => {
                 if release_id.trim().is_empty() {
                     error = Some("lkg_release_id_required".to_owned());
                 } else {
-                    let body = serde_json::json!({ "release_id": release_id }).to_string();
+                    let body = serde_json::json!({
+                        "expectedConfigRevision": self.customization_v2.config_revision,
+                    })
+                    .to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "lkg_v2_promote",
                         "POST",
-                        "/v1/ui/v2/recovery/lkg/promote".to_owned(),
+                        client_transport::customization_v2::ROUTE_UI_V2_PROMOTE_LKG.to_owned(),
                         Some(body),
                     ) {
                         error = Some(err);
                     } else {
                         self.customization_v2.studio.status_message =
-                            "Pending server response: POST /v1/ui/v2/recovery/lkg/promote"
-                                .to_owned();
+                            "Pending server response: POST /v1/ui/v2/lkg/promote".to_owned();
                     }
                 }
             }
@@ -2568,16 +2645,18 @@ impl IosSession {
                 if extension_id.trim().is_empty() || capability.trim().is_empty() {
                     error = Some("capability_v2_args_required".to_owned());
                 } else {
+                    let input_val: serde_json::Value = serde_json::from_str(&payload_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
                     let body = serde_json::json!({
-                        "extension_id": extension_id,
+                        "extensionId": extension_id,
                         "capability": capability,
-                        "payload_json": payload_json,
+                        "input": input_val,
                     })
                     .to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "capability_v2_execute",
                         "POST",
-                        "/v1/ui/v2/capabilities/execute".to_owned(),
+                        client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE.to_owned(),
                         Some(body),
                     ) {
                         error = Some(err);

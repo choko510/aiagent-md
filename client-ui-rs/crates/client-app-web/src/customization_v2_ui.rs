@@ -319,6 +319,8 @@ pub struct StudioV2WebState {
     pub candidate_release_id: Option<String>,
     pub candidate_extension_id: Option<String>,
     pub candidate_artifact_sha256: Option<String>,
+    #[serde(default)]
+    pub candidate_requested_capabilities: Vec<String>,
     pub approved_release_id: Option<String>,
     pub pending_operation: Option<String>,
     pub last_status: Option<String>,
@@ -440,6 +442,12 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
     } else {
         ""
     };
+    if !state.candidate_requested_capabilities.is_empty() {
+        let caps_joined = escape_html(&state.candidate_requested_capabilities.join(", "));
+        html.push_str(&format!(
+            r#"<div class="v2-studio-caps" data-v2-requested-caps="{caps_joined}">Requested capabilities: <code>{caps_joined}</code></div>"#
+        ));
+    }
     html.push_str(&format!(
         r#"<div class="v2-studio-actions"><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="approve" data-release-id="{rel_id}" data-v2-approve-sha="{sha}"{disabled_attr}>Approve Digest</button><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="activate" data-release-id="{rel_id}" data-v2-approve-sha="{sha}"{activate_disabled}>Activate Release</button></div></section>"#
     ));
@@ -818,6 +826,17 @@ impl WebCustomizationV2Runtime {
         if ext_id.is_some() {
             self.studio.candidate_extension_id = ext_id;
         }
+        self.studio.candidate_requested_capabilities = rel
+            .get("permissions")
+            .or_else(|| rel.get("requestedCapabilities"))
+            .or_else(|| rel.get("manifest").and_then(|m| m.get("capabilities")))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.studio.approved_release_id = None;
         let verb = if is_patch { "Patched" } else { "Generated" };
         self.studio.diff_lines.push(format!(
