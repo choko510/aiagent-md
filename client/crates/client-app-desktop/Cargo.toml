@@ -22,6 +22,9 @@ eframe = { version = "0.38.0", default-features = false, features = [
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+client-device-bridge = { path = "../../windows/client-device-bridge" }
+
 [features]
 default = []
 allow-loopback-http = ["client-transport/allow-loopback-http", "client-runtime/allow-loopback-http"]
