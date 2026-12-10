@@ -1,7 +1,8 @@
 //! Typed read-only workspace search & file discovery (`SearchText` / `FindFiles`),
 //! backed by `grep-regex`, `grep-searcher`, `ignore`, and `glob` with strict workspace fencing.
 
-use crate::encoding::{decode_bytes, is_binary_sample, resolve_encoding_mode, EncodingMode};
+use crate::builtins::read_text_bytes_for_encoding;
+use crate::encoding::{decode_bytes_truncated, resolve_encoding_mode, EncodingMode};
 use crate::native::{
     FindFilesRequest, FindFilesResponse, FoundEntry, NativeError, NativeExecContext, SearchMatch,
     SearchTextRequest, SearchTextResponse,
@@ -102,20 +103,14 @@ pub fn execute_search_text(
             }
         }
 
-        let Ok((raw_bytes, _)) = ctx.provider.read_file_bounded_cancellable(
-            ctx.fence,
-            path,
-            MAX_SEARCH_FILE_BYTES,
-            ctx.cancel,
-        ) else {
+        let Ok((raw_bytes, raw_truncated)) =
+            read_text_bytes_for_encoding(ctx, path, MAX_SEARCH_FILE_BYTES, enc_mode)
+        else {
             continue;
         };
-        if is_binary_sample(&raw_bytes) {
-            continue;
-        }
         files_searched += 1;
 
-        let decoded = decode_bytes(&raw_bytes, enc_mode, None);
+        let decoded = decode_bytes_truncated(&raw_bytes, enc_mode, None, raw_truncated);
         let slice = decoded.text.as_bytes();
         let _ = searcher.search_slice(
             &matcher,

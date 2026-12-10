@@ -279,11 +279,11 @@ Audited all 15 upstream commits in `https://github.com/QwinkleTee/fastsh` betwee
 
 | Upstream Commit | Summary | Decision | Rationale / Target in `aiagent-md` |
 |---|---|---|---|
-| `6e71572` | Trim split trailing UTF-8 sequence when capped capture truncates | **ADOPT (selective)** | Added `trim_truncated_utf8_tail` in `device-exec/src/encoding.rs` and wired it into `windows/runner.rs` (`CappedSink::into_bytes`), `windows/unix_runner.rs` (`spawn_bounded_reader`), `native/mod.rs` (`DirectFsProvider`), and `cache/mod.rs` (`ScopedCacheProvider`) so truncated UTF-8 output never triggers legacy-codepage mojibake. |
+| `6e71572` | Trim split trailing UTF-8 sequence when capped capture truncates | **ADOPT (refined in R10)** | Initial R9 Addendum wired `trim_truncated_utf8_tail` into raw byte capture/read layers; **R10 moved UTF-8 tail-trimming strictly to the decoding layer (`decode_bytes_truncated`)** aligned with `EncodingMode` + `truncated` so raw bytes, CP932 half-width katakana (`0xC2..=0xDF`), and UTF-16LE/BE never lose bytes while truncated UTF-8 still avoids CP932 mojibake. |
 | `acfaffc` | Do not count already-exited PIDs or console hosts as surviving background helpers | **ADOPT (selective)** | Ported `is_ignored_or_exited_helper_pid` (`ERROR_INVALID_PARAMETER`, `[0u16; 1024]` `QueryFullProcessImageNameW` buffer, post-query `GetExitCodeProcess` recheck) and `count_non_console_helpers` into `device-exec/src/windows/runner.rs` with Windows unit test. |
 | `99732d2` | Use system codepage fallback for `rg`/`grep` when fallback env is unset | **SKIP (already solved)** | `device-exec/src/encoding.rs` (`decode_bytes` in `EncodingMode::Auto`) already resolves `fallback.or_else(system_console_encoding)` and `builtins/search.rs` already uses `EncodingMode::Auto` (with `EncodingMode::None` disabling fallback). No ambient `FASTSH_FALLBACK_ENCODING` env var is adopted. |
 | `d0cdc21` | WorkspaceCache coherence, `is_reparse_or_symlink`, shell/session/web fixes | **SKIP (already stronger / non-goal)** | Upstream had 0 diffs in `src/workspace_cache.rs`. `device-exec/src/security.rs` already enforces `FILE_ATTRIBUTE_REPARSE_POINT` + handle-anchored opens (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`), and `cache/mod.rs` already enforces monotonic `cache_epoch`, fail-closed watcher health, pre/post-read `FileIdentity`, and single-flight dedup. Shell/session/web/atomic_fs changes are Non-Goals. |
-| `1614cbf` | Native Windows ARM64 (`aarch64-pc-windows-msvc`) build/release support | **VERIFIED COMPATIBLE** | Audited `device-client/`: zero `x86_64`/`amd64` hardcodes, `src-tauri/build.rs` delegates to `tauri_build::build()` (no hardcoded `amd64` manifest), and `Cargo.lock` already resolves `windows_aarch64_msvc` (`0.42.2`, `0.52.6`). Physical ARM64/x64 Windows host validation remains an external gate. |
+| `1614cbf` | Native Windows ARM64 (`aarch64-pc-windows-msvc`) build/release support | **VERIFIED COMPILE + CI (R10)** | Audited `device-client/` (zero `x86_64`/`amd64` hardcodes, `windows_aarch64_msvc` in `Cargo.lock`) and added `cargo clippy -p aiagent-device-exec --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings` to `.github/workflows/ai06-device-windows.yml` (`windows-build`). Full workspace linking for ARM64 (`ring`/`rusqlite` C toolchain) and physical Windows 11 ARM64/x64 host validation remain explicit external gates. |
 | `7bd6d41`, `978263a`, `4f3b8ba`, `4fddc32`, `03b5b7c`, `ec018ba`, `7a17e8b`, `cb17b35`, `fe4c523`, `8d06c5d` | Shell/sed/jq/rg CLI DX, background shell jobs, web/UI/MCP/installer/doctor/version bumps | **SKIP (Non-Goals)** | Excluded per selective porting policy (no arbitrary shell, web, MCP, UI, installer, or context compression). |
 
 ### 12.3 Independent Code & Security Audit Results (R9 + R9 Addendum)
@@ -303,4 +303,39 @@ Two parallel independent audits reviewed all R9 WSS Safety Hotfix and R9 Addendu
 ### 12.4 Remaining External Gates (Unchanged)
 
 - **Physical Windows Host (`BLOCKED_HOST_UNAVAILABLE`)**: GitHub Actions `windows-2022` CI verifies compilation, `clippy --all-targets -- -D warnings`, and automated Windows tests (including `src-tauri`, `CappedSink`, and `count_non_console_helpers`), while physical Windows 11 (x64 & ARM64) host validation (live DPAPI key protection, Tauri WebView UI, NTFS junction/reparse stress, Defender interaction, CP932/UTF-16 physical console) remains an explicit external pre-merge gate.
+- **Non-Linux Unix Pinned Binary Execution (`NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE`)**: Remains fail-closed on macOS/BSD.
+
+---
+
+## 13. R10 — Final Encoding & ARM64 Compatibility Hotfix
+
+### 13.1 Decoding-Layer UTF-8 Tail-Trimming Alignment
+
+- **Lossless Raw-Byte Capture & Caching (`windows/runner.rs`, `windows/unix_runner.rs`, `native/mod.rs`, `cache/mod.rs`)**:
+  - Removed destructive in-place `trim_truncated_utf8_tail` calls from `CappedSink::into_bytes`, `spawn_bounded_reader`, `DirectFsProvider::read_file_bounded`, and `ScopedCacheProvider` (both miss and cache-hit slicing), preserving exact raw byte buffers across all I/O and cache layers.
+- **Encoding-Aware Decoding (`device-exec/src/encoding.rs`, `device-exec/src/lib.rs`)**:
+  - Added `trim_truncated_utf8_tail_slice` and `decode_bytes_truncated(bytes, mode, fallback, truncated)` (with `decode_bytes` delegating with `truncated = false`), plus `is_binary_sample_for_mode` so explicit BOM-less `utf-16le`/`utf-16be` files are not misclassified as binary.
+  - Trims incomplete 1–3 byte UTF-8 tails **only** when `truncated == true` and decoding as UTF-8 (`EncodingMode::Explicit(UTF_8)`, UTF-8 BOM, or `EncodingMode::Auto` UTF-8 detection that excludes unambiguous single-byte legacy endings such as CP932 ASCII + half-width katakana `0xC2..=0xDF`). `EncodingMode::None`, explicit non-UTF-8 (`cp932`, `utf-16le`, `utf-16be`), and UTF-16 BOM buffers are never UTF-8 tail-trimmed.
+- **Caller Wiring (`builtins/{mod,fs_ops,search,text_ops,diff}.rs`, `device-drivers/src/project_adb.rs`)**:
+  - Wired `decode_bytes_truncated(..., truncated)` and `read_text_bytes_for_encoding` across all typed text builtins (`ReadFile`, `ReadFileRange`, `SearchText`, `SortLines`, `UniqueLines`, `CompareFiles`) and `project_adb.rs` (`ProcessOutput` stdout/stderr).
+- **Regression Coverage**:
+  - Added unit and end-to-end builtin regression tests covering UTF-8 (2/3/4-byte split, BOM), Japanese CP932 (kanji + ASCII + half-width katakana `0xC2..=0xDF`), UTF-16LE/BE (BOM and BOM-less explicit), explicit encoding vs `EncodingMode::None`, and both uncached (`DirectFsProvider`) and cached (`ScopedCacheProvider` miss & hit) paths.
+
+### 13.2 Windows ARM64 (`aarch64-pc-windows-msvc`) Compilation Compatibility & CI
+
+- Verified actual `aarch64-pc-windows-msvc` target compilation and lint (`cargo clippy -p aiagent-device-exec --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings`) for the entire pure-Rust Win32 FFI / native execution crate (`aiagent-device-exec`).
+- Added `targets: aarch64-pc-windows-msvc` and the `Windows ARM64 (aarch64-pc-windows-msvc) compile & clippy check` step to `.github/workflows/ai06-device-windows.yml` (`windows-build`).
+- Crates with bundled C dependencies (`ring` / `libsqlite3-sys` in `aiagent-device-core` / `device-transport` / `device-drivers` / `src-tauri`) require an MSVC ARM64 C/C++ cross-toolchain not preinstalled on standard `windows-2022` x64 runners, and physical Windows 11 ARM64/x64 runtime verification remains an explicit external gate (`BLOCKED_HOST_UNAVAILABLE`).
+
+### 13.3 Independent Code & Security Audit Results (R10)
+
+An independent audit reviewed all R10 changes (**0 P0 findings**; **1 P1**, **2 P2**, and **3 P3/NIT** findings — **all resolved**):
+- **P1-1**: Replaced `decode_without_bom_handling` (`last = true`) with streaming `decode_with_encoding` (`last = !truncated`) in `encoding.rs` so CP932/Shift_JIS (and CJK) multi-byte kanji split at a byte ceiling decode cleanly without falling through to UTF-8 mojibake in `EncodingMode::Auto` or emitting spurious errors in `Explicit`.
+- **P2-1**: Streaming `decode_with_encoding` (`last = !truncated`) also resolves odd-byte and split-surrogate UTF-16LE/UTF-16BE truncation without emitting spurious `\u{FFFD}` / `invalid_sequences = 1`; added regression tests.
+- **P2-2**: Added `FileContentProvider::read_file_bounded_raw_cancellable` (overridden in `ScopedCacheProvider` to fall back to handle-anchored raw read on binary negative-cache hits instead of returning the `vec![0u8]` sentinel) so `read_text_bytes_for_encoding` never bypasses `ctx.provider`.
+- **P3/NIT**: Consolidated `std::str::from_utf8` to a single pass in `Auto` mode, fixed doc-comment wording, and extended `builtins/mod.rs` regression tests to cover cache-miss, binary negative-cache → explicit UTF-16 recovery, and cache-hit slicing end-to-end.
+
+### 13.4 Remaining External Gates (Unchanged)
+
+- **Physical Windows Host (x64 & ARM64) (`BLOCKED_HOST_UNAVAILABLE`)**: CI verifies x64 workspace build/tests/DPAPI E2E and `aarch64-pc-windows-msvc` `aiagent-device-exec` compile/clippy; physical Windows 11 (x64 & ARM64) host verification (live DPAPI key protection, Tauri WebView UI, NTFS junction/reparse stress, Defender interaction, CP932/UTF-16 physical console, and ARM64 native binary runtime) remains an explicit pre-merge external gate.
 - **Non-Linux Unix Pinned Binary Execution (`NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE`)**: Remains fail-closed on macOS/BSD.

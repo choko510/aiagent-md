@@ -430,10 +430,7 @@ impl CappedSink {
         }
     }
 
-    fn into_bytes(mut self) -> (Vec<u8>, bool) {
-        if self.truncated {
-            crate::encoding::trim_truncated_utf8_tail(&mut self.buf);
-        }
+    fn into_bytes(self) -> (Vec<u8>, bool) {
         (self.buf, self.truncated)
     }
 }
@@ -1013,12 +1010,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capped_sink_trims_incomplete_utf8_tail_when_truncated() {
+    fn capped_sink_preserves_raw_bytes_and_decodes_utf8_and_cp932_cleanly() {
+        // UTF-8 split mid-character: raw bytes preserved, decode_bytes_truncated trims cleanly.
         let mut sink = CappedSink::new(3);
         sink.push("a日".as_bytes());
         let (bytes, truncated) = sink.into_bytes();
         assert!(truncated);
-        assert_eq!(bytes, b"a");
+        assert_eq!(bytes, &"a日".as_bytes()[..3]);
+        let dec_utf8 = crate::encoding::decode_bytes_truncated(
+            &bytes,
+            crate::encoding::EncodingMode::Auto,
+            Some(encoding_rs::SHIFT_JIS),
+            truncated,
+        );
+        assert_eq!(dec_utf8.text, "a");
+        assert_eq!(dec_utf8.encoding_used, "utf-8");
+        assert_eq!(dec_utf8.invalid_sequences, 0);
+
+        // CP932 ASCII + half-width katakana 0xC2 ('ﾂ') at truncation ceiling: raw byte preserved.
+        let mut sjis_sink = CappedSink::new(4);
+        sjis_sink.push(&[b'a', b'b', b'c', 0xC2, 0xC3]);
+        let (sjis_bytes, sjis_trunc) = sjis_sink.into_bytes();
+        assert!(sjis_trunc);
+        assert_eq!(sjis_bytes, vec![b'a', b'b', b'c', 0xC2]);
+        let dec_sjis = crate::encoding::decode_bytes_truncated(
+            &sjis_bytes,
+            crate::encoding::EncodingMode::Auto,
+            Some(encoding_rs::SHIFT_JIS),
+            sjis_trunc,
+        );
+        assert_eq!(dec_sjis.text, "abcﾂ");
+        assert_eq!(dec_sjis.encoding_used, "Shift_JIS");
+        assert_eq!(dec_sjis.invalid_sequences, 0);
     }
 
     #[test]

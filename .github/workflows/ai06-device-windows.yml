@@ -33,6 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
+          targets: aarch64-pc-windows-msvc
       - name: Set up Rust compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -51,6 +52,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Core and Desktop unit/Mock tests
         run: cargo test --workspace --locked
+      - name: Windows ARM64 (aarch64-pc-windows-msvc) compile & clippy check
+        run: cargo clippy -p aiagent-device-exec --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings
       - name: Windows Tauri executable build (no installer or signing)
         run: cargo build -p aiagent-device-desktop --locked
   windows-device-e2e:

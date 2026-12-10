@@ -1,7 +1,8 @@
 //! Typed read-only filesystem operations: `ReadFile`, `ReadFileRange` (head/tail/range),
 //! `ListDirectory`, `FileMetadata`, `CountLines`, and `DiskUsage`.
 
-use crate::encoding::{decode_bytes, is_binary_sample, resolve_encoding_mode, EncodingMode};
+use crate::builtins::read_text_bytes_for_encoding;
+use crate::encoding::{decode_bytes_truncated, resolve_encoding_mode, EncodingMode};
 use crate::native::{
     CountLinesRequest, CountLinesResponse, DirectoryEntry, DiskUsageEntry, DiskUsageRequest,
     DiskUsageResponse, FileMetadataRequest, FileMetadataResponse, ListDirectoryRequest,
@@ -43,15 +44,8 @@ pub fn execute_read_file(
         .unwrap_or_else(|| ctx.config.effective_max_output_bytes())
         .min(ctx.config.effective_max_output_bytes());
 
-    let (bytes, truncated) = ctx
-        .provider
-        .read_file_bounded_cancellable(ctx.fence, &verified, cap, ctx.cancel)?;
-    if is_binary_sample(&bytes) {
-        return Err(NativeError::BinaryFile(
-            ctx.fence.relative_display(&verified),
-        ));
-    }
-    let decoded = decode_bytes(&bytes, enc_mode, None);
+    let (bytes, truncated) = read_text_bytes_for_encoding(ctx, &verified, cap, enc_mode)?;
+    let decoded = decode_bytes_truncated(&bytes, enc_mode, None, truncated);
     Ok(ReadFileResponse {
         path: ctx.fence.relative_display(&verified),
         bytes_returned: decoded.text.len(),
@@ -78,15 +72,8 @@ pub fn execute_read_file_range(
     let read_cap = cap
         .saturating_mul(4)
         .min(crate::config::HARD_MAX_OUTPUT_BYTES);
-    let (bytes, read_truncated) = ctx
-        .provider
-        .read_file_bounded_cancellable(ctx.fence, &verified, read_cap, ctx.cancel)?;
-    if is_binary_sample(&bytes) {
-        return Err(NativeError::BinaryFile(
-            ctx.fence.relative_display(&verified),
-        ));
-    }
-    let decoded = decode_bytes(&bytes, enc_mode, None);
+    let (bytes, read_truncated) = read_text_bytes_for_encoding(ctx, &verified, read_cap, enc_mode)?;
+    let decoded = decode_bytes_truncated(&bytes, enc_mode, None, read_truncated);
     let all_lines: Vec<&str> = decoded.text.lines().collect();
     let total_lines = all_lines.len();
 

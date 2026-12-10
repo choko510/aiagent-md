@@ -572,7 +572,6 @@ impl ScopedCacheProvider {
         let truncated = buf.len() > max_bytes;
         if truncated {
             buf.truncate(max_bytes);
-            crate::encoding::trim_truncated_utf8_tail(&mut buf);
         }
         Ok((Arc::new(buf), truncated))
     }
@@ -584,6 +583,7 @@ impl ScopedCacheProvider {
         verified_path: &Path,
         max_bytes: usize,
         cancel: Option<&crate::config::CancelToken>,
+        allow_binary_sentinel: bool,
     ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
         if let Some(c) = cancel {
             if c.is_cancelled() {
@@ -621,14 +621,16 @@ impl ScopedCacheProvider {
                     ContentLru::touch(entry);
                     shard.hits.fetch_add(1, Ordering::Relaxed);
                     if entry.is_binary {
-                        return Ok((Arc::new(vec![0u8]), false));
+                        if allow_binary_sentinel {
+                            return Ok((Arc::new(vec![0u8]), false));
+                        }
+                        drop(guard);
+                        return Self::read_file_handle_bounded(&mut file, max_bytes, &checked_path);
                     }
                     if entry.bytes.len() <= max_bytes {
                         return Ok((Arc::clone(&entry.bytes), false));
                     }
-                    let mut slice = entry.bytes[..max_bytes].to_vec();
-                    crate::encoding::trim_truncated_utf8_tail(&mut slice);
-                    return Ok((Arc::new(slice), true));
+                    return Ok((Arc::new(entry.bytes[..max_bytes].to_vec()), true));
                 }
             }
         }
@@ -742,7 +744,7 @@ impl FileContentProvider for ScopedCacheProvider {
         verified_path: &Path,
         max_bytes: usize,
     ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
-        self.read_file_bounded_inner(verified_path, max_bytes, None)
+        self.read_file_bounded_inner(verified_path, max_bytes, None, true)
     }
 
     fn read_file_bounded_cancellable(
@@ -752,7 +754,17 @@ impl FileContentProvider for ScopedCacheProvider {
         max_bytes: usize,
         cancel: Option<&crate::config::CancelToken>,
     ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
-        self.read_file_bounded_inner(verified_path, max_bytes, cancel)
+        self.read_file_bounded_inner(verified_path, max_bytes, cancel, true)
+    }
+
+    fn read_file_bounded_raw_cancellable(
+        &self,
+        _fence: &WorkspacePathFence,
+        verified_path: &Path,
+        max_bytes: usize,
+        cancel: Option<&crate::config::CancelToken>,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        self.read_file_bounded_inner(verified_path, max_bytes, cancel, false)
     }
 }
 
@@ -992,11 +1004,18 @@ mod tests {
         assert_eq!(cache.stats().hits, 0);
     }
     #[test]
-    fn r9_cache_hit_truncation_trims_incomplete_utf8_tail() {
+    fn r10_cache_preserves_raw_bytes_and_decodes_utf8_cp932_utf16_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("utf8.txt");
+        let utf8_file = tmp.path().join("utf8.txt");
+        let cp932_file = tmp.path().join("cp932_hw.txt");
+        let utf16_file = tmp.path().join("utf16le.txt");
         // "a日本語" -> [b'a', 0xE6, 0x97, 0xA5, ...]
-        std::fs::write(&file, "a日本語").unwrap();
+        std::fs::write(&utf8_file, "a日本語").unwrap();
+        // CP932 ASCII + half-width katakana 'ﾂ' (0xC2) + 'ﾃ' (0xC3)
+        std::fs::write(&cp932_file, [b'a', b'b', b'c', 0xC2, 0xC3]).unwrap();
+        // UTF-16LE with BOM: "あい" = FF FE 42 30 44 30
+        std::fs::write(&utf16_file, [0xFF, 0xFE, 0x42, 0x30, 0x44, 0x30]).unwrap();
+
         let fence = WorkspacePathFence::new(tmp.path()).unwrap();
         let cache = ScopedWorkspaceCache::new(true, 4 * 1024 * 1024);
         let scope = CacheScopeKey {
@@ -1009,22 +1028,55 @@ mod tests {
         };
         let provider = cache.provider_for(scope, fence.clone());
 
-        // Populate cache with full file.
-        let (full, trunc_full) = provider.read_file_bounded(&fence, &file, 64).unwrap();
+        // Populate cache with full files.
+        let (full, trunc_full) = provider.read_file_bounded(&fence, &utf8_file, 64).unwrap();
         assert!(!trunc_full);
         assert_eq!(full.as_slice(), "a日本語".as_bytes());
+        let (full_sjis, _) = provider.read_file_bounded(&fence, &cp932_file, 64).unwrap();
+        assert_eq!(full_sjis.as_slice(), &[b'a', b'b', b'c', 0xC2, 0xC3]);
+        let (full_u16, _) = provider.read_file_bounded(&fence, &utf16_file, 64).unwrap();
+        assert_eq!(full_u16.as_slice(), &[0xFF, 0xFE, 0x42, 0x30, 0x44, 0x30]);
 
-        // Cache hit with cap=3 slices mid-character ("a" + 2 of 3 bytes of '日'); must trim to "a".
-        let (cut, trunc_cut) = provider.read_file_bounded(&fence, &file, 3).unwrap();
-        assert!(trunc_cut);
-        assert_eq!(cut.as_slice(), b"a");
-        let dec = crate::encoding::decode_bytes(
-            &cut,
+        // Cache hit with cap=3 preserves exact 3 raw bytes; decode_bytes_truncated trims cleanly.
+        let (cut_utf8, trunc_utf8) = provider.read_file_bounded(&fence, &utf8_file, 3).unwrap();
+        assert!(trunc_utf8);
+        assert_eq!(cut_utf8.as_slice(), &"a日本語".as_bytes()[..3]);
+        let dec_utf8 = crate::encoding::decode_bytes_truncated(
+            &cut_utf8,
             crate::encoding::EncodingMode::Auto,
             Some(encoding_rs::SHIFT_JIS),
+            trunc_utf8,
         );
-        assert_eq!(dec.text, "a");
-        assert_eq!(dec.encoding_used, "utf-8");
-        assert_eq!(dec.invalid_sequences, 0);
+        assert_eq!(dec_utf8.text, "a");
+        assert_eq!(dec_utf8.encoding_used, "utf-8");
+        assert_eq!(dec_utf8.invalid_sequences, 0);
+
+        // Cache hit with cap=4 on CP932 preserves 0xC2 ('ﾂ') without dropping it.
+        let (cut_sjis, trunc_sjis) = provider.read_file_bounded(&fence, &cp932_file, 4).unwrap();
+        assert!(trunc_sjis);
+        assert_eq!(cut_sjis.as_slice(), &[b'a', b'b', b'c', 0xC2]);
+        let dec_sjis = crate::encoding::decode_bytes_truncated(
+            &cut_sjis,
+            crate::encoding::EncodingMode::Auto,
+            Some(encoding_rs::SHIFT_JIS),
+            trunc_sjis,
+        );
+        assert_eq!(dec_sjis.text, "abcﾂ");
+        assert_eq!(dec_sjis.encoding_used, "Shift_JIS");
+        assert_eq!(dec_sjis.invalid_sequences, 0);
+
+        // Cache hit with cap=4 on UTF-16LE with BOM preserves exact 4 bytes ("あ").
+        let (cut_u16, trunc_u16) = provider.read_file_bounded(&fence, &utf16_file, 4).unwrap();
+        assert!(trunc_u16);
+        assert_eq!(cut_u16.as_slice(), &[0xFF, 0xFE, 0x42, 0x30]);
+        let dec_u16 = crate::encoding::decode_bytes_truncated(
+            &cut_u16,
+            crate::encoding::EncodingMode::Auto,
+            None,
+            trunc_u16,
+        );
+        assert_eq!(dec_u16.text, "あ");
+        assert!(dec_u16.had_bom);
+        assert_eq!(dec_u16.invalid_sequences, 0);
     }
 }

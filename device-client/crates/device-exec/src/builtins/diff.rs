@@ -1,7 +1,8 @@
 //! Linear-space Myers-Hirschberg line diff ported from `fastsh/src/diff.rs`
 //! (commit `ed05f34362725afe932bfbaa76f1fa270ec9512e`), wrapped for typed `CompareFiles`.
 
-use crate::encoding::{decode_bytes, is_binary_sample, resolve_encoding_mode, EncodingMode};
+use crate::builtins::read_text_bytes_for_encoding;
+use crate::encoding::{decode_bytes_truncated, resolve_encoding_mode, EncodingMode};
 use crate::native::{
     CompareFilesRequest, CompareFilesResponse, DiffLine, NativeError, NativeExecContext,
 };
@@ -304,24 +305,12 @@ pub fn execute_compare_files(
 
     let cap = ctx.config.effective_max_output_bytes();
     let (left_bytes, left_trunc) =
-        ctx.provider
-            .read_file_bounded_cancellable(ctx.fence, &left_verified, cap, ctx.cancel)?;
+        read_text_bytes_for_encoding(ctx, &left_verified, cap, enc_mode)?;
     let (right_bytes, right_trunc) =
-        ctx.provider
-            .read_file_bounded_cancellable(ctx.fence, &right_verified, cap, ctx.cancel)?;
-    if is_binary_sample(&left_bytes) {
-        return Err(NativeError::BinaryFile(
-            ctx.fence.relative_display(&left_verified),
-        ));
-    }
-    if is_binary_sample(&right_bytes) {
-        return Err(NativeError::BinaryFile(
-            ctx.fence.relative_display(&right_verified),
-        ));
-    }
+        read_text_bytes_for_encoding(ctx, &right_verified, cap, enc_mode)?;
 
-    let left_text = decode_bytes(&left_bytes, enc_mode, None).text;
-    let right_text = decode_bytes(&right_bytes, enc_mode, None).text;
+    let left_text = decode_bytes_truncated(&left_bytes, enc_mode, None, left_trunc).text;
+    let right_text = decode_bytes_truncated(&right_bytes, enc_mode, None, right_trunc).text;
 
     let left_raw: Vec<String> = left_text.lines().map(str::to_owned).collect();
     let right_raw: Vec<String> = right_text.lines().map(str::to_owned).collect();

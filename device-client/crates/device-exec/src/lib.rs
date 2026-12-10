@@ -22,7 +22,10 @@ pub use batch::{
 pub use builtins::{execute_native_direct, execute_native_operation};
 pub use cache::{CacheScopeKey, CacheStats, ScopedCacheProvider, ScopedWorkspaceCache};
 pub use config::{CancelToken, NativeExecConfig};
-pub use encoding::{decode_bytes, resolve_encoding_mode, DecodedText, EncodingMode};
+pub use encoding::{
+    decode_bytes, decode_bytes_truncated, is_binary_sample_for_mode, resolve_encoding_mode,
+    DecodedText, EncodingMode,
+};
 pub use native::{
     CompareFilesRequest, CompareFilesResponse, CountLinesRequest, CountLinesResponse, DiffLine,
     DirectFsProvider, DirectoryEntry, DiskUsageEntry, DiskUsageRequest, DiskUsageResponse,

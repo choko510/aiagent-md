@@ -1,6 +1,7 @@
 //! Typed read-only text line operations (`SortLines` and `UniqueLines`).
 
-use crate::encoding::{decode_bytes, is_binary_sample, resolve_encoding_mode, EncodingMode};
+use crate::builtins::read_text_bytes_for_encoding;
+use crate::encoding::{decode_bytes_truncated, resolve_encoding_mode, EncodingMode};
 use crate::native::{
     NativeError, NativeExecContext, SortLinesRequest, TextLinesResponse, UniqueLinesRequest,
 };
@@ -47,15 +48,8 @@ fn read_text_lines(
         None => EncodingMode::Auto,
     };
     let cap = ctx.config.effective_max_output_bytes();
-    let (bytes, truncated) = ctx
-        .provider
-        .read_file_bounded_cancellable(ctx.fence, &verified, cap, ctx.cancel)?;
-    if is_binary_sample(&bytes) {
-        return Err(NativeError::BinaryFile(
-            ctx.fence.relative_display(&verified),
-        ));
-    }
-    let decoded = decode_bytes(&bytes, enc_mode, None);
+    let (bytes, truncated) = read_text_bytes_for_encoding(ctx, &verified, cap, enc_mode)?;
+    let decoded = decode_bytes_truncated(&bytes, enc_mode, None, truncated);
     let mut lines: Vec<String> = decoded.text.lines().map(str::to_owned).collect();
     let mut trunc = truncated;
     if lines.len() > MAX_TEXT_LINES {

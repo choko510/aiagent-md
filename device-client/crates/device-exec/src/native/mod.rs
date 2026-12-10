@@ -73,6 +73,18 @@ pub trait FileContentProvider: Send + Sync {
         }
         self.read_file_bounded(fence, verified_path, max_bytes)
     }
+
+    /// Raw-byte cancellable variant that never substitutes a synthetic binary negative-cache
+    /// sentinel (used when callers explicitly request BOM-less UTF-16LE/UTF-16BE decoding).
+    fn read_file_bounded_raw_cancellable(
+        &self,
+        fence: &WorkspacePathFence,
+        verified_path: &Path,
+        max_bytes: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        self.read_file_bounded_cancellable(fence, verified_path, max_bytes, cancel)
+    }
 }
 
 /// Direct filesystem reader without caching (directory-handle-anchored via `WorkspacePathFence`).
@@ -102,7 +114,6 @@ impl FileContentProvider for DirectFsProvider {
         let truncated = buf.len() > max_bytes;
         if truncated {
             buf.truncate(max_bytes);
-            crate::encoding::trim_truncated_utf8_tail(&mut buf);
         }
         Ok((Arc::new(buf), truncated))
     }

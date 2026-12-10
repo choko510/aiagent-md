@@ -70,6 +70,34 @@ pub fn execute_native_operation(
     }
 }
 
+/// Reads bounded file bytes for text operations, bypassing binary negative-cache sentinels
+/// when the caller explicitly requested BOM-less UTF-16LE/UTF-16BE decoding.
+pub(crate) fn read_text_bytes_for_encoding(
+    ctx: &NativeExecContext<'_>,
+    verified: &std::path::Path,
+    cap: usize,
+    enc_mode: crate::encoding::EncodingMode,
+) -> Result<(std::sync::Arc<Vec<u8>>, bool), NativeError> {
+    let explicit_utf16 = matches!(
+        enc_mode,
+        crate::encoding::EncodingMode::Explicit(enc)
+            if enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE
+    );
+    let (bytes, truncated) = if explicit_utf16 {
+        ctx.provider
+            .read_file_bounded_raw_cancellable(ctx.fence, verified, cap, ctx.cancel)?
+    } else {
+        ctx.provider
+            .read_file_bounded_cancellable(ctx.fence, verified, cap, ctx.cancel)?
+    };
+    if crate::encoding::is_binary_sample_for_mode(&bytes, enc_mode) {
+        return Err(NativeError::BinaryFile(
+            ctx.fence.relative_display(verified),
+        ));
+    }
+    Ok((bytes, truncated))
+}
+
 /// Convenience helper using [`DirectFsProvider`] (no cache).
 pub fn execute_native_direct(
     config: &NativeExecConfig,
@@ -420,5 +448,285 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(cancel_err, NativeError::Cancelled);
+    }
+
+    #[test]
+    fn r10_encoding_regression_uncached_and_cached_utf8_cp932_utf16_explicit() {
+        use crate::cache::{CacheScopeKey, ScopedWorkspaceCache};
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        // Fixtures:
+        // 1. UTF-8 multi-byte ("a日本語\n")
+        std::fs::write(root.join("utf8.txt"), "a日本語\n").unwrap();
+        // 2. CP932 kanji ("日本語テスト\n")
+        let (sjis_kanji, _, _) = encoding_rs::SHIFT_JIS.encode("日本語テスト\n");
+        std::fs::write(root.join("cp932_kanji.txt"), sjis_kanji.as_ref()).unwrap();
+        // 3. CP932 ASCII + half-width katakana 0xC2 ('ﾂ') + 0xC3 ('ﾃ')
+        std::fs::write(root.join("cp932_hw.txt"), [b'a', b'b', b'c', 0xC2, 0xC3]).unwrap();
+        // 4. UTF-16LE with BOM ("あい\n")
+        std::fs::write(
+            root.join("utf16le_bom.txt"),
+            [0xFF, 0xFE, 0x42, 0x30, 0x44, 0x30, 0x0A, 0x00],
+        )
+        .unwrap();
+        // 5. UTF-16BE with BOM ("あい\n")
+        std::fs::write(
+            root.join("utf16be_bom.txt"),
+            [0xFE, 0xFF, 0x30, 0x42, 0x30, 0x44, 0x00, 0x0A],
+        )
+        .unwrap();
+        // 6. BOM-less UTF-16LE ("aあ")
+        std::fs::write(root.join("utf16le_nobom.txt"), [0x61, 0x00, 0x42, 0x30]).unwrap();
+        // 7. BOM-less UTF-16BE ("aあ")
+        std::fs::write(root.join("utf16be_nobom.txt"), [0x00, 0x61, 0x30, 0x42]).unwrap();
+
+        let fence = WorkspacePathFence::new(&root).unwrap();
+        let cfg = NativeExecConfig::enabled_default();
+
+        let cache = ScopedWorkspaceCache::new(true, 4 * 1024 * 1024);
+        let scope = CacheScopeKey {
+            device_id: "dev-r10".into(),
+            owner_user_id: "u1".into(),
+            tenant_id: "t1".into(),
+            workspace_id: "w1".into(),
+            workspace_root_identity: fence.root().to_string_lossy().into_owned(),
+            policy_generation: 1,
+        };
+        let cached_provider = cache.provider_for(scope, fence.clone());
+
+        let assert_suite = |provider: &dyn FileContentProvider| {
+            // A. UTF-8 truncated at 3 bytes (mid-character of '日') -> trims cleanly to "a".
+            let NativeResult::ReadFile(r_u8) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "utf8.txt".into(),
+                    max_bytes: Some(3),
+                    encoding: None,
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert!(r_u8.truncated);
+            assert_eq!(r_u8.content, "a");
+            assert_eq!(r_u8.encoding_used, "utf-8");
+            assert_eq!(r_u8.invalid_sequences, 0);
+
+            // B. Explicit UTF-8 with truncation -> trims cleanly to "a".
+            let NativeResult::ReadFile(r_u8_exp) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "utf8.txt".into(),
+                    max_bytes: Some(3),
+                    encoding: Some("utf-8".into()),
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert!(r_u8_exp.truncated);
+            assert_eq!(r_u8_exp.content, "a");
+            assert_eq!(r_u8_exp.invalid_sequences, 0);
+
+            // C. EncodingMode::None preserves raw bytes (lossy replacement at split UTF-8).
+            let NativeResult::ReadFile(r_none) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "utf8.txt".into(),
+                    max_bytes: Some(3),
+                    encoding: Some("none".into()),
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert!(r_none.truncated);
+            assert_eq!(r_none.content, "a\u{FFFD}");
+            assert_eq!(r_none.invalid_sequences, 1);
+
+            // D. CP932 kanji with explicit encoding ("cp932").
+            let NativeResult::ReadFile(r_cp932) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "cp932_kanji.txt".into(),
+                    max_bytes: None,
+                    encoding: Some("cp932".into()),
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert!(!r_cp932.truncated);
+            assert_eq!(r_cp932.content, "日本語テスト\n");
+            assert_eq!(r_cp932.encoding_used, "Shift_JIS");
+            assert_eq!(r_cp932.invalid_sequences, 0);
+
+            // E. CP932 ASCII + half-width katakana 0xC2 truncated at 4 bytes with explicit "cp932" -> "abcﾂ".
+            let NativeResult::ReadFile(r_hw) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "cp932_hw.txt".into(),
+                    max_bytes: Some(4),
+                    encoding: Some("cp932".into()),
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert!(r_hw.truncated);
+            assert_eq!(r_hw.content, "abcﾂ");
+            assert_eq!(r_hw.encoding_used, "Shift_JIS");
+            assert_eq!(r_hw.invalid_sequences, 0);
+
+            // F. UTF-16LE with BOM (Auto, truncated at 4 bytes -> "あ").
+            let NativeResult::ReadFile(r_u16le) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "utf16le_bom.txt".into(),
+                    max_bytes: Some(4),
+                    encoding: None,
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert!(r_u16le.truncated);
+            assert_eq!(r_u16le.content, "あ");
+            assert_eq!(r_u16le.encoding_used, "UTF-16LE");
+            assert_eq!(r_u16le.invalid_sequences, 0);
+
+            // G. UTF-16BE with BOM (Auto, full -> "あい\n").
+            let NativeResult::ReadFile(r_u16be) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "utf16be_bom.txt".into(),
+                    max_bytes: None,
+                    encoding: None,
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert!(!r_u16be.truncated);
+            assert_eq!(r_u16be.content, "あい\n");
+            assert_eq!(r_u16be.encoding_used, "UTF-16BE");
+            assert_eq!(r_u16be.invalid_sequences, 0);
+
+            // H. BOM-less UTF-16LE & UTF-16BE with explicit encoding -> "aあ".
+            let NativeResult::ReadFile(r_u16le_nb) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "utf16le_nobom.txt".into(),
+                    max_bytes: None,
+                    encoding: Some("utf-16le".into()),
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert_eq!(r_u16le_nb.content, "aあ");
+            assert_eq!(r_u16le_nb.encoding_used, "UTF-16LE");
+            assert_eq!(r_u16le_nb.invalid_sequences, 0);
+
+            let NativeResult::ReadFile(r_u16be_nb) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::ReadFile(ReadFileRequest {
+                    path: "utf16be_nobom.txt".into(),
+                    max_bytes: None,
+                    encoding: Some("utf-16be".into()),
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected ReadFile");
+            };
+            assert_eq!(r_u16be_nb.content, "aあ");
+            assert_eq!(r_u16be_nb.encoding_used, "UTF-16BE");
+            assert_eq!(r_u16be_nb.invalid_sequences, 0);
+
+            // I. SearchText on CP932 with explicit encoding finds Japanese text.
+            let NativeResult::SearchText(s_cp932) = execute_native_operation(
+                &cfg,
+                &fence,
+                provider,
+                &NativeOperation::SearchText(SearchTextRequest {
+                    pattern: "テスト".into(),
+                    path: Some("cp932_kanji.txt".into()),
+                    glob: None,
+                    case_insensitive: false,
+                    fixed_strings: true,
+                    max_matches: Some(10),
+                    include_hidden: false,
+                    no_ignore: false,
+                    encoding: Some("cp932".into()),
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected SearchText");
+            };
+            assert_eq!(s_cp932.matches.len(), 1);
+            assert_eq!(s_cp932.matches[0].line, "日本語テスト");
+        };
+
+        // 1. Uncached path (DirectFsProvider)
+        assert_suite(&DirectFsProvider);
+
+        // 2. Cached path (cache-miss first via execute_native_operation, including Auto read of
+        //    BOM-less UTF-16 populating binary negative-cache, then explicit UTF-16 read & cache-hit slicing).
+        let auto_nobom_err = execute_native_operation(
+            &cfg,
+            &fence,
+            &cached_provider,
+            &NativeOperation::ReadFile(ReadFileRequest {
+                path: "utf16le_nobom.txt".into(),
+                max_bytes: None,
+                encoding: None,
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(auto_nobom_err, NativeError::BinaryFile(_)));
+
+        // First pass exercises cache-miss reads (and raw fallback after binary negative-cache hit on utf16le_nobom.txt).
+        assert_suite(&cached_provider);
+        assert!(cache.stats().misses >= 5);
+
+        // Populate full entries for bounded-read fixtures so next pass exercises cache-hit slicing.
+        for name in ["utf8.txt", "cp932_hw.txt", "utf16le_bom.txt"] {
+            let p = fence.resolve_existing(std::path::Path::new(name)).unwrap();
+            let _ = cached_provider.read_file_bounded(&fence, &p, 4096).unwrap();
+        }
+        let hits_before = cache.stats().hits;
+        assert_suite(&cached_provider);
+        assert!(cache.stats().hits > hits_before);
     }
 }

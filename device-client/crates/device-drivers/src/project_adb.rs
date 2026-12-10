@@ -8,7 +8,8 @@
 use aiagent_device_core::discovery::{GitHead, ProjectCandidate, WorkspaceRoot};
 use aiagent_device_core::protocol::hex_digest;
 use aiagent_device_exec::{
-    decode_bytes, EncodingMode, PinnedExecutable, ProcessError, ProcessRunner, ProcessSpec,
+    decode_bytes_truncated, EncodingMode, PinnedExecutable, ProcessError, ProcessRunner,
+    ProcessSpec,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -620,8 +621,10 @@ fn spawn_bounded_command(
         ProcessError::Security(e) => ProjectAdbError::BinaryVerificationFailed(e.to_string()),
         other => ProjectAdbError::ExecutionFailed(other.to_string()),
     })?;
-    let stdout = decode_bytes(&out.stdout, EncodingMode::Auto, None).text;
-    let stderr = decode_bytes(&out.stderr, EncodingMode::Auto, None).text;
+    let stdout =
+        decode_bytes_truncated(&out.stdout, EncodingMode::Auto, None, out.stdout_truncated).text;
+    let stderr =
+        decode_bytes_truncated(&out.stderr, EncodingMode::Auto, None, out.stderr_truncated).text;
     Ok(BuildOutput {
         exit_code: out.exit_code,
         stdout,

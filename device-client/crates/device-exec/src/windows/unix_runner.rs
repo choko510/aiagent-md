@@ -64,9 +64,6 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        if truncated {
-            crate::encoding::trim_truncated_utf8_tail(&mut buf);
-        }
         let _ = tx.send((buf, truncated));
     });
     rx
