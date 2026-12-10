@@ -3,6 +3,7 @@ pub mod artifact_panel;
 pub mod bench;
 pub mod chat_view;
 pub mod cli;
+pub mod device_panel;
 pub mod fonts;
 pub mod ime_clipboard;
 pub mod navigation_view;
@@ -16,5 +17,12 @@ pub mod virtualizer;
 pub mod workspace_links;
 
 pub use cli::{BenchMode, CliConfig, EXPERIMENTAL_BADGE_TEXT, READ_ONLY_APPROVAL_NOTICE};
-pub use shell::{DesktopShellRenderTelemetry, render_trusted_desktop_shell_bar};
+pub use device_panel::{
+    DesktopAgentLaunchMode, DevicePanelAction, DevicePanelState, DeviceSubTab,
+    LEGACY_CONTROL_PARITY_TABLE, LocalStopStatus, RemoteDevicesViewModel, UiLocale,
+};
+pub use shell::{
+    DesktopShellRenderTelemetry, render_trusted_desktop_shell_bar,
+    render_trusted_desktop_shell_bar_with_device_stop,
+};
 pub use state::{CenterView, DesktopAppState, FrameTelemetry};

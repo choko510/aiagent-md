@@ -24,6 +24,8 @@ pub struct DesktopShellRenderTelemetry {
     pub experimental_badge_rect: Option<Rect>,
     pub read_only_notice_rect: Option<Rect>,
     pub trusted_web_link_clicked: bool,
+    pub local_stop_banner_rect: Option<Rect>,
+    pub local_stop_unreachable_shown: bool,
 }
 
 /// Renders the non-overridable Trusted Shell Bar at the top of the window using
@@ -36,6 +38,26 @@ pub fn render_trusted_desktop_shell_bar(
     shell_state: &TrustedShellState,
     invariants: &ProtectedShellInvariants,
     trusted_web_approval_url: Option<&str>,
+) -> DesktopShellRenderTelemetry {
+    render_trusted_desktop_shell_bar_with_device_stop(
+        ui,
+        shell_state,
+        invariants,
+        trusted_web_approval_url,
+        None,
+        crate::device_panel::UiLocale::En,
+    )
+}
+
+/// Renders the non-overridable Trusted Shell Bar with fail-closed local device Emergency Stop
+/// status/warning feedback. Cannot be hidden or mutated by Customization V2.
+pub fn render_trusted_desktop_shell_bar_with_device_stop(
+    ui: &mut egui::Ui,
+    shell_state: &TrustedShellState,
+    invariants: &ProtectedShellInvariants,
+    trusted_web_approval_url: Option<&str>,
+    local_stop_status: Option<&crate::device_panel::LocalStopStatus>,
+    locale: crate::device_panel::UiLocale,
 ) -> DesktopShellRenderTelemetry {
     let mut telemetry = DesktopShellRenderTelemetry::default();
     let pal = invariants.palette;
@@ -101,6 +123,33 @@ pub fn render_trusted_desktop_shell_bar(
 
         ui.add_space(6.0);
         telemetry.shell_events = TrustedShellChrome::render(ui, shell_state, invariants);
+
+        if let Some(stop_status) = local_stop_status
+            && let Some(banner_text) = stop_status.banner_text(locale)
+        {
+            ui.add_space(4.0);
+            let is_unreachable = stop_status.is_unreachable();
+            telemetry.local_stop_unreachable_shown = is_unreachable;
+            let (bg, fg) = if is_unreachable {
+                (to_color32(pal.stop_bg), to_color32(pal.stop_fg))
+            } else {
+                (to_color32(pal.auth_bg), to_color32(pal.auth_fg))
+            };
+            let banner_frame = Frame::new()
+                .fill(bg)
+                .stroke(Stroke::new(border_w, to_color32(pal.focus_ring)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 4));
+            let resp = banner_frame.show(ui, |ui| {
+                ui.label(
+                    RichText::new(banner_text)
+                        .size(badge_font_sz)
+                        .strong()
+                        .color(fg),
+                );
+            });
+            telemetry.local_stop_banner_rect = Some(resp.response.rect);
+        }
     });
 
     telemetry
@@ -575,6 +624,8 @@ impl DesktopPlatformV2ShellState {
             || lower.starts_with("trusted_shell.")
             || lower.contains("approval")
             || lower.contains("emergency")
+            || lower.contains("local_stop")
+            || lower.contains("device_stop")
         {
             return Err(format!(
                 "protected_host_mutation_rejected: target '{}' is immutable",
@@ -606,6 +657,8 @@ fn is_protected_desktop_anchor(anchor: &str) -> bool {
         || lower.starts_with("trusted_shell.")
         || lower.contains("approval")
         || lower.contains("emergency")
+        || lower.contains("local_stop")
+        || lower.contains("device_stop")
 }
 
 /// Renders a single Platform 2.0 `SlotId` directly inside its real product UI anchor.
