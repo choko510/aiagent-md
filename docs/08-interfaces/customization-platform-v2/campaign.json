@@ -4,7 +4,7 @@
   "integration_branch": "integration/customization-platform-v2",
   "base_pr": 168,
   "base_branch": "integration/rust-mobile-r5-final",
-  "base_sha": "5d1d5b6e",
+  "base_sha": "5d1d5b6e509a7d6e5f3aad34b51d0bad1412a3b3",
   "parallel_prs": {
     "169": {
       "branch": "integration/docker-first-selfhosting",
@@ -13,7 +13,7 @@
     },
     "170": {
       "branch": "integration/device-native-exec-fastsh",
-      "sha": "7b47830050e02ab66f552c8739541d8a0e9ee782",
+      "sha": "762e95873924e5fce0fe85d079d5c02afc5aead5",
       "schema_version": 62
     }
   },
@@ -60,12 +60,15 @@
     },
     "r10": {
       "status": "COMPLETED"
+    },
+    "r11": {
+      "status": "COMPLETED"
     }
   },
-  "status": "R10_CLOSED_WITH_EXTERNAL_GATES",
-  "verdict": "R10_PRODUCT_REACHABILITY_AND_SAFETY_CLOSED_WITH_EXTERNAL_GATES",
-  "codeHead": "490f304b89fbf853d83b9906978b6fec25274487",
-  "parent168Head": "5d1d5b6e",
+  "status": "R11_CODE_COMPLETE_WITH_EXTERNAL_GATES",
+  "verdict": "R11_CODE_COMPLETE_WITH_EXTERNAL_GATES",
+  "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412",
+  "parent168Head": "5d1d5b6e509a7d6e5f3aad34b51d0bad1412a3b3",
   "prNumber": 171,
   "prUrl": "https://github.com/choko510/aiagent-md/pull/171",
   "updatedAt": "2026-12-10"
