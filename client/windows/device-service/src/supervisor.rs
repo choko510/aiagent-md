@@ -44,6 +44,9 @@ impl BoundWssEndpoint {
                 .with_pair_url(p_url.to_owned())
                 .map_err(|code| ServiceError::recoverable(code, "invalid WSS pair URL"))?;
         }
+        wss = wss
+            .with_ca_pin_sha256(pin.clone())
+            .map_err(|code| ServiceError::recoverable(code, "invalid CA pin SHA-256"))?;
         Ok(Self {
             wss,
             ca_pin_sha256: pin,
@@ -219,6 +222,10 @@ impl RuntimeSupervisor {
 
     pub fn active_wss_epoch_arc(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.active_wss_epoch)
+    }
+
+    pub fn active_wss_epoch(&self) -> u64 {
+        self.active_wss_epoch.load(Ordering::SeqCst)
     }
 
     pub fn set_live_control(&self, ctrl: GatewayControlHandle) {
