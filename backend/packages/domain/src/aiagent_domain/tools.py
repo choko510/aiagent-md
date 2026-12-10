@@ -503,7 +503,10 @@ TOOLS: dict[str, ToolSpec] = {
         "Run read-only Entity Resolution, Source Reliability, Trend Fusion, Decision Risk, or bounded Opportunity Radar over owner-scoped records.",
         _obj(
             {
-                "action": {"type": "string", "enum": ["analyze", "compare", "radar", "reliability"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["analyze", "compare", "radar", "reliability", "x_deep_research"],
+                },
                 "entityKind": {
                     "type": "string",
                     "enum": [
@@ -531,6 +534,8 @@ TOOLS: dict[str, ToolSpec] = {
                     "items": {"type": "string", "minLength": 1, "maxLength": 32},
                 },
                 "maxCandidates": {"type": "integer", "minimum": 1, "maximum": 200},
+                "xQuery": {"type": "string", "minLength": 1, "maxLength": 512},
+                "xProvider": {"type": "string", "enum": ["twifork", "twscrape", "official_x_api"]},
             },
             ["action"],
         ),

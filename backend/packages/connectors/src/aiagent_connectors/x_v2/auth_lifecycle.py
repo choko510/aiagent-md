@@ -28,7 +28,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, NoReturn
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from aiagent_core.logging import register_secret
 from aiagent_domain import uuid7
@@ -45,6 +45,11 @@ from aiagent_connectors.x_v2.contracts import (
     XProviderId,
 )
 from aiagent_connectors.x_v2.port import XProviderPort
+
+if TYPE_CHECKING:
+    from aiagent_connectors.x_v2.browser_handoff_bridge import PostgresBrowserHandoffBridge
+    from aiagent_connectors.x_v2.permission_authority import XPermissionAuthority
+    from aiagent_connectors.x_v2.pg_credential_store import PostgresXCredentialBrokerAdapter
 
 X_BOUND_ORIGIN = "https://x.com"
 X_LOGIN_URL = "https://x.com/i/flow/login"
@@ -635,6 +640,7 @@ class _AccountConnectionRecord:
     write_enabled: bool = False
     last_validated_at: str | None = None
     reason_code: str | None = None
+    purpose: str = "x_research"
     capability_health: dict[str, XCapabilityHealth] = field(default_factory=dict)
 
 
@@ -644,15 +650,27 @@ class XAccountLifecycleManager:
     def __init__(
         self,
         *,
-        crypto: CredentialVaultCrypto,
+        crypto: CredentialVaultCrypto | None = None,
         handoff_service: XBrowserHandoffService | None = None,
         lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
         clock: Callable[[], datetime] = _utc_now,
+        permission_authority: XPermissionAuthority | None = None,
+        credential_broker: PostgresXCredentialBrokerAdapter | None = None,
+        browser_handoff_bridge: PostgresBrowserHandoffBridge | None = None,
     ) -> None:
-        self._crypto = crypto
+        resolved_crypto = crypto or (credential_broker.crypto if credential_broker is not None else None)
+        if resolved_crypto is None:
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                "CredentialVaultCrypto or credential_broker is required for XAccountLifecycleManager",
+            )
+        self._crypto = resolved_crypto
         self.handoff_service = handoff_service or XBrowserHandoffService(clock=clock)
         self._lease_ttl_s = lease_ttl_s
         self._clock = clock
+        self._permission_authority = permission_authority
+        self._credential_broker = credential_broker
+        self._browser_handoff_bridge = browser_handoff_bridge
         self._records: dict[tuple[str, str, str, XProviderId], _AccountConnectionRecord] = {}
         self._vault: dict[str, _EncryptedVaultRecord] = {}
         self._session_locks: dict[tuple[str, str, str, str], asyncio.Lock] = {}
@@ -686,6 +704,57 @@ class XAccountLifecycleManager:
                 session_mode=evaluate_session_compatibility((provider_id,)),
             )
             self._records[key] = rec
+        return rec
+
+    def _hydrate_record_from_broker(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_id: XProviderId,
+    ) -> _AccountConnectionRecord | None:
+        if self._credential_broker is None:
+            return None
+        conn = self._credential_broker.get_connection_record(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            provider_id=provider_id,
+        )
+        if conn is None:
+            return None
+        if conn.status == "revoked":
+            state = XConnectionState.REVOKED
+            read_ok = False
+            write_ok = False
+        elif conn.status == "auth_required":
+            state = XConnectionState.NEEDS_REAUTH
+            read_ok = False
+            write_ok = False
+        elif conn.status == "active" and conn.enabled and conn.credential_ref:
+            write_ok = "write" in conn.granted_scopes
+            read_ok = True
+            state = XConnectionState.CONNECTED_READ_WRITE if write_ok else XConnectionState.CONNECTED_READ_ONLY
+        else:
+            state = XConnectionState.DISCONNECTED
+            read_ok = False
+            write_ok = False
+        rec = _AccountConnectionRecord(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            provider_id=provider_id,
+            state=state,
+            connected_account_id=conn.id if conn.credential_ref else None,
+            credential_ref=conn.credential_ref,
+            credential_version=conn.version,
+            session_mode=evaluate_session_compatibility((provider_id,)),
+            read_enabled=read_ok,
+            write_enabled=write_ok,
+            last_validated_at=conn.last_health_at,
+            reason_code=conn.last_error_code,
+        )
+        self._records[self._record_key(tenant_id, owner_id, workspace_id, provider_id)] = rec
         return rec
 
     def _transition(
@@ -861,6 +930,8 @@ class XAccountLifecycleManager:
         session_mode: XSessionMode | None = None,
         expected_account_id: str | None = None,
         browser_session_id: str | None = None,
+        purpose: str = "x_research",
+        expected_policy_revision: int | None = None,
     ) -> XHandoffSession:
         """Start lifecycle `POLICY_CHECK -> LOGIN_REQUIRED -> WAITING_USER_LOGIN` (fails closed)."""
         record = self._get_or_create_record(tenant_id, owner_id, workspace_id, provider_id)
@@ -870,13 +941,34 @@ class XAccountLifecycleManager:
         if record.ct0_conflict_detected:
             effective_mode = "separated_per_provider"
 
+        effective_written_permission = written_permission_attested
+        if self._permission_authority is not None and provider_id in UNOFFICIAL_X_PROVIDERS:
+            # X-P03: Never trust caller-supplied written_permission_attested when authority is wired.
+            try:
+                self._permission_authority.assert_permitted(
+                    tenant_id,
+                    owner_id,
+                    provider_id,
+                    purpose=purpose,
+                    workspace_id=workspace_id,
+                    require_write=(requested_scope == "read_write"),
+                    expected_policy_revision=expected_policy_revision,
+                )
+            except XProviderError as exc:
+                if exc.code == XErrorCode.BLOCKED_POLICY:
+                    record.read_enabled = False
+                    record.write_enabled = False
+                    self._transition(record, XConnectionState.BLOCKED_POLICY, reason_code="policy_gate_blocked")
+                raise
+            effective_written_permission = True
+
         try:
             session = self.handoff_service.begin_handoff(
                 tenant_id,
                 owner_id,
                 provider_id=provider_id,
                 workspace_id=workspace_id,
-                written_permission_attested=written_permission_attested,
+                written_permission_attested=effective_written_permission,
                 user_consent_attested=user_consent_attested,
                 requested_scope=requested_scope,
                 session_mode=effective_mode,
@@ -890,9 +982,26 @@ class XAccountLifecycleManager:
                 self._transition(record, XConnectionState.BLOCKED_POLICY, reason_code="policy_gate_blocked")
             raise
 
+        if self._browser_handoff_bridge is not None and browser_session_id is not None:
+            try:
+                self._browser_handoff_bridge.start_takeover_handoff(
+                    handoff_id=session.handoff_id,
+                    browser_session_id=browser_session_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=provider_id,
+                    purpose=purpose,
+                    expires_at=session.expires_at,
+                )
+            except XProviderError:
+                self.handoff_service.consume_handoff(session.handoff_id)
+                raise
+
         self._transition(record, XConnectionState.LOGIN_REQUIRED, reason_code="awaiting_handoff_launch")
         self._transition(record, XConnectionState.WAITING_USER_LOGIN, reason_code="waiting_user_login")
         record.session_mode = session.session_mode
+        record.purpose = purpose
         return session
 
     async def complete_handoff_and_validate(
@@ -907,17 +1016,57 @@ class XAccountLifecycleManager:
         expected_account_id: str | None = None,
         write_scope_granted: bool = False,
         require_ct0: bool = False,
+        purpose: str | None = None,
+        expected_policy_revision: int | None = None,
     ) -> XConnectionStatus:
         """Extract cookies, encrypt in Vault, run `provider.verify_session`, and enforce account match."""
+        peek_session = self.handoff_service.get_handoff(
+            handoff_id,
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+        )
+        record = self._get_or_create_record(tenant_id, owner_id, workspace_id, peek_session.provider_id)
+        eff_purpose = purpose or record.purpose
+        grant_write = bool(write_scope_granted and peek_session.requested_scope == "read_write")
+
+        if self._permission_authority is not None and peek_session.provider_id in UNOFFICIAL_X_PROVIDERS:
+            try:
+                self._permission_authority.assert_permitted(
+                    tenant_id,
+                    owner_id,
+                    peek_session.provider_id,
+                    purpose=eff_purpose,
+                    workspace_id=workspace_id,
+                    require_write=grant_write,
+                    expected_policy_revision=expected_policy_revision,
+                )
+            except XProviderError as exc:
+                self.handoff_service.consume_handoff(handoff_id)
+                if exc.code == XErrorCode.BLOCKED_POLICY:
+                    record.read_enabled = False
+                    record.write_enabled = False
+                    self._transition(record, XConnectionState.BLOCKED_POLICY, reason_code="policy_gate_blocked")
+                raise
+
+        resolved_storage_state = storage_state
+        if resolved_storage_state is None and self._browser_handoff_bridge is not None:
+            resolved_storage_state = await self._browser_handoff_bridge.storage_state_fetcher(
+                handoff_id,
+                tenant_id,
+                owner_id,
+                peek_session.browser_session_id,
+                workspace_id=workspace_id,
+            )
+
         session, material = await self.handoff_service.extract_cookies_for_handoff(
             handoff_id,
             tenant_id=tenant_id,
             owner_id=owner_id,
             workspace_id=workspace_id,
-            storage_state=storage_state,
+            storage_state=resolved_storage_state,
             require_ct0=require_ct0,
         )
-        record = self._get_or_create_record(tenant_id, owner_id, workspace_id, session.provider_id)
         self._transition(record, XConnectionState.VALIDATING, reason_code="validating_session")
 
         provider_scope = (
@@ -925,15 +1074,44 @@ class XAccountLifecycleManager:
             if (session.session_mode == "shared_serialized" and session.provider_id in UNOFFICIAL_X_PROVIDERS)
             else session.provider_id
         )
-        next_version = record.credential_version + 1
-        vault_entry = self._seal_to_vault(
-            tenant_id=tenant_id,
-            owner_id=owner_id,
-            workspace_id=workspace_id,
-            provider_scope=provider_scope,
-            material=material,
-            secret_version=next_version,
-        )
+        granted_scopes: tuple[str, ...] = ("read", "write") if grant_write else ("read",)
+        if self._credential_broker is not None:
+            stored_meta, _ = self._credential_broker.store_session_credential(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id=session.provider_id,
+                material=material,
+                provider_scope=provider_scope,
+                granted_scopes=granted_scopes,
+            )
+            active_credential_ref = stored_meta.credential_ref
+            active_secret_version = stored_meta.secret_version
+        else:
+            next_version = record.credential_version + 1
+            vault_entry = self._seal_to_vault(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_scope=provider_scope,
+                material=material,
+                secret_version=next_version,
+            )
+            active_credential_ref = vault_entry.credential_ref
+            active_secret_version = vault_entry.secret_version
+
+        def _cleanup_failed_cred() -> None:
+            if self._credential_broker is not None:
+                self._credential_broker.revoke_session_credential(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=session.provider_id,
+                    credential_ref=active_credential_ref,
+                    reason="validation_failed",
+                )
+            else:
+                self._wipe_vault_entry(active_credential_ref)
 
         verify_ctx = XExecutionContext(
             tenant_id=tenant_id,
@@ -943,13 +1121,13 @@ class XAccountLifecycleManager:
             user_consent_attested=session.user_consent_attested,
             read_scope_granted=True,
             write_scope_granted=write_scope_granted and session.requested_scope == "read_write",
-            credential_ref=vault_entry.credential_ref,
+            credential_ref=active_credential_ref,
         )
 
         try:
             verified_status = await provider.verify_session(verify_ctx)
         except XProviderError as exc:
-            self._wipe_vault_entry(vault_entry.credential_ref)
+            _cleanup_failed_cred()
             self.handoff_service.consume_handoff(handoff_id)
             record.read_enabled = False
             record.write_enabled = False
@@ -965,7 +1143,7 @@ class XAccountLifecycleManager:
             XConnectionState.CONNECTED_READ_ONLY,
             XConnectionState.CONNECTED_READ_WRITE,
         }:
-            self._wipe_vault_entry(vault_entry.credential_ref)
+            _cleanup_failed_cred()
             self.handoff_service.consume_handoff(handoff_id)
             record.read_enabled = False
             record.write_enabled = False
@@ -982,7 +1160,7 @@ class XAccountLifecycleManager:
 
         verified_account_id = verified_status.connected_account_id
         if not verified_account_id:
-            self._wipe_vault_entry(vault_entry.credential_ref)
+            _cleanup_failed_cred()
             self.handoff_service.consume_handoff(handoff_id)
             record.read_enabled = False
             record.write_enabled = False
@@ -995,7 +1173,7 @@ class XAccountLifecycleManager:
 
         required_account_id = expected_account_id or session.expected_account_id
         if required_account_id is not None and verified_account_id != required_account_id:
-            self._wipe_vault_entry(vault_entry.credential_ref)
+            _cleanup_failed_cred()
             self.handoff_service.consume_handoff(handoff_id)
             record.read_enabled = False
             record.write_enabled = False
@@ -1006,23 +1184,29 @@ class XAccountLifecycleManager:
                 provider_id=session.provider_id,
             )
 
-        grant_write = bool(write_scope_granted and session.requested_scope == "read_write")
         target_state = XConnectionState.CONNECTED_READ_WRITE if grant_write else XConnectionState.CONNECTED_READ_ONLY
         validated_at = verified_status.last_validated_at or _iso_utc(self._clock())
 
         # Clean up any previous credential_ref replaced by this re-login.
         old_ref = record.credential_ref
-        if old_ref and old_ref != vault_entry.credential_ref:
-            self._wipe_vault_entry(old_ref)
+        if old_ref and old_ref != active_credential_ref:
+            if self._credential_broker is not None:
+                self._credential_broker.store.revoke_credential_ref(
+                    ConnectorScope(tenant_id=tenant_id, owner_user_id=owner_id, workspace_id=workspace_id),
+                    old_ref,
+                )
+            else:
+                self._wipe_vault_entry(old_ref)
 
         record.connected_account_id = verified_account_id
         record.connected_username = verified_status.connected_username
-        record.credential_ref = vault_entry.credential_ref
-        record.credential_version = vault_entry.secret_version
+        record.credential_ref = active_credential_ref
+        record.credential_version = active_secret_version
         record.session_mode = session.session_mode
         record.read_enabled = True
         record.write_enabled = grant_write
         record.last_validated_at = validated_at
+        record.purpose = eff_purpose
         record.capability_health = dict(verified_status.capability_health)
         self._transition(record, target_state, reason_code=None)
 
@@ -1046,14 +1230,24 @@ class XAccountLifecycleManager:
                 )
                 peer.connected_account_id = verified_account_id
                 peer.connected_username = verified_status.connected_username
-                peer.credential_ref = vault_entry.credential_ref
-                peer.credential_version = vault_entry.secret_version
+                peer.credential_ref = active_credential_ref
+                peer.credential_version = active_secret_version
                 peer.session_mode = "shared_serialized"
                 peer.read_enabled = True
                 peer.write_enabled = peer_write_enabled
                 peer.last_validated_at = validated_at
+                peer.purpose = eff_purpose
                 peer.state = peer_state
                 peer.reason_code = None
+                if self._credential_broker is not None:
+                    self._credential_broker.bind_shared_connection(
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        provider_id=peer_pid,
+                        credential_ref=active_credential_ref,
+                        granted_scopes=("read", "write") if peer_write_enabled else ("read",),
+                    )
 
         self.handoff_service.consume_handoff(handoff_id)
         return self.get_ui_status(tenant_id, owner_id, session.provider_id, workspace_id=workspace_id)
@@ -1068,30 +1262,58 @@ class XAccountLifecycleManager:
         workspace_id: str = "default",
         credential_ref: str | None = None,
         ttl_s: float | None = None,
+        purpose: str | None = None,
+        expected_policy_revision: int | None = None,
+        expected_credential_version: int | None = None,
     ) -> _LeaseAcquisition:
         """Acquire a short-lived, revocable, single-flight-locked `XCredentialLease`."""
 
         async def _acquire() -> XCredentialLease:
             # 1. Explicit tenant/owner isolation check on caller-supplied credential_ref.
             if credential_ref is not None:
-                ref_entry = self._vault.get(credential_ref)
-                if ref_entry is not None and (
-                    ref_entry.tenant_id != tenant_id
-                    or ref_entry.owner_id != owner_id
-                    or ref_entry.workspace_id != workspace_id
-                ):
-                    raise XProviderError(
-                        XErrorCode.TENANT_ISOLATION_VIOLATION,
-                        "Cross-tenant or cross-owner credential lease denied",
+                if self._credential_broker is not None:
+                    # Broker enforces cross-tenant/owner isolation on known credential_refs.
+                    self._credential_broker.load_session_credential(
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
                         provider_id=provider_id,
+                        credential_ref=credential_ref,
+                        expected_version=expected_credential_version,
                     )
+                else:
+                    ref_entry = self._vault.get(credential_ref)
+                    if ref_entry is not None and (
+                        ref_entry.tenant_id != tenant_id
+                        or ref_entry.owner_id != owner_id
+                        or ref_entry.workspace_id != workspace_id
+                    ):
+                        raise XProviderError(
+                            XErrorCode.TENANT_ISOLATION_VIOLATION,
+                            "Cross-tenant or cross-owner credential lease denied",
+                            provider_id=provider_id,
+                        )
 
             record = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, provider_id))
+            if record is None and self._credential_broker is not None:
+                record = self._hydrate_record_from_broker(tenant_id, owner_id, workspace_id, provider_id)
             if record is None:
                 raise XProviderError(
                     XErrorCode.LOGIN_REQUIRED,
                     f"No X connection record for provider={provider_id}",
                     provider_id=provider_id,
+                )
+
+            eff_purpose = purpose or record.purpose
+            if self._permission_authority is not None and provider_id in UNOFFICIAL_X_PROVIDERS:
+                self._permission_authority.assert_permitted(
+                    tenant_id,
+                    owner_id,
+                    provider_id,
+                    purpose=eff_purpose,
+                    workspace_id=workspace_id,
+                    require_write=(scope == "read_write"),
+                    expected_policy_revision=expected_policy_revision,
                 )
 
             while True:
@@ -1110,7 +1332,17 @@ class XAccountLifecycleManager:
                 )
                 await lock.acquire()
                 try:
-                    # Re-validate after acquiring single-flight lock (state may have changed while waiting).
+                    # Re-validate after acquiring single-flight lock (state or permission may have changed).
+                    if self._permission_authority is not None and provider_id in UNOFFICIAL_X_PROVIDERS:
+                        self._permission_authority.assert_permitted(
+                            tenant_id,
+                            owner_id,
+                            provider_id,
+                            purpose=eff_purpose,
+                            workspace_id=workspace_id,
+                            require_write=(scope == "read_write"),
+                            expected_policy_revision=expected_policy_revision,
+                        )
                     self._assert_record_leasable(record, scope=scope)
                     if record.session_mode != observed_mode or record.connected_account_id != observed_account_id:
                         lock.release()
@@ -1130,13 +1362,46 @@ class XAccountLifecycleManager:
                             provider_id=provider_id,
                         )
 
-                    vault_entry, material = self._unseal_from_vault(
-                        tenant_id=tenant_id,
-                        owner_id=owner_id,
-                        workspace_id=workspace_id,
-                        credential_ref=active_ref,
-                        provider_id=provider_id,
-                    )
+                    if self._credential_broker is not None:
+                        allowed_scopes = (
+                            frozenset({provider_id, SHARED_SESSION_PROVIDER_SCOPE})
+                            if (observed_mode == "shared_serialized" and provider_id in UNOFFICIAL_X_PROVIDERS)
+                            else frozenset({provider_id})
+                        )
+                        meta, material = self._credential_broker.load_session_credential(
+                            tenant_id=tenant_id,
+                            owner_id=owner_id,
+                            workspace_id=workspace_id,
+                            provider_id=provider_id,
+                            credential_ref=active_ref,
+                            expected_version=expected_credential_version,
+                            allowed_provider_scopes=allowed_scopes,
+                        )
+                        resolved_ref = meta.credential_ref
+                        resolved_version = meta.secret_version
+                    else:
+                        vault_entry, material = self._unseal_from_vault(
+                            tenant_id=tenant_id,
+                            owner_id=owner_id,
+                            workspace_id=workspace_id,
+                            credential_ref=active_ref,
+                            provider_id=provider_id,
+                        )
+                        if (
+                            expected_credential_version is not None
+                            and vault_entry.secret_version != expected_credential_version
+                        ):
+                            raise XProviderError(
+                                XErrorCode.AUTH_EXPIRED,
+                                (
+                                    f"Stale credential version "
+                                    f"(expected={expected_credential_version}, current={vault_entry.secret_version})"
+                                ),
+                                provider_id=provider_id,
+                            )
+                        resolved_ref = vault_entry.credential_ref
+                        resolved_version = vault_entry.secret_version
+
                     now = self._clock()
                     effective_ttl = self._lease_ttl_s if ttl_s is None else ttl_s
                     expires_dt = now + timedelta(seconds=effective_ttl)
@@ -1150,8 +1415,8 @@ class XAccountLifecycleManager:
                         workspace_id=workspace_id,
                         provider_id=provider_id,
                         connected_account_id=observed_account_id,
-                        credential_ref=vault_entry.credential_ref,
-                        credential_version=vault_entry.secret_version,
+                        credential_ref=resolved_ref,
+                        credential_version=resolved_version,
                         scope=scope,
                         session_mode=observed_mode,
                         issued_at=_iso_utc(now),
@@ -1228,6 +1493,14 @@ class XAccountLifecycleManager:
         record.credential_ref = None
         self._revoke_leases_for(tenant_id, owner_id, workspace_id, frozenset({provider_id}))
         self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code=reason)
+        if self._credential_broker is not None:
+            self._credential_broker.mark_connection_auth_required(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id=provider_id,
+                reason=reason,
+            )
 
         # Isolate any peer unofficial provider onto its own separated provider-scoped Vault record.
         if provider_id in UNOFFICIAL_X_PROVIDERS:
@@ -1241,13 +1514,22 @@ class XAccountLifecycleManager:
                 peer.session_mode = "separated_per_provider"
                 if shared_ref and peer.credential_ref == shared_ref:
                     try:
-                        _, peer_material = self._unseal_from_vault(
-                            tenant_id=tenant_id,
-                            owner_id=owner_id,
-                            workspace_id=workspace_id,
-                            credential_ref=shared_ref,
-                            provider_id=peer_pid,
-                        )
+                        if self._credential_broker is not None:
+                            _, peer_material = self._credential_broker.load_session_credential(
+                                tenant_id=tenant_id,
+                                owner_id=owner_id,
+                                workspace_id=workspace_id,
+                                provider_id=peer_pid,
+                                credential_ref=shared_ref,
+                            )
+                        else:
+                            _, peer_material = self._unseal_from_vault(
+                                tenant_id=tenant_id,
+                                owner_id=owner_id,
+                                workspace_id=workspace_id,
+                                credential_ref=shared_ref,
+                                provider_id=peer_pid,
+                            )
                     except XProviderError:
                         peer.credential_ref = None
                         peer.read_enabled = False
@@ -1255,19 +1537,38 @@ class XAccountLifecycleManager:
                         peer.state = XConnectionState.NEEDS_REAUTH
                         peer.reason_code = reason
                     else:
-                        new_entry = self._seal_to_vault(
-                            tenant_id=tenant_id,
-                            owner_id=owner_id,
-                            workspace_id=workspace_id,
-                            provider_scope=peer_pid,
-                            material=peer_material,
-                            secret_version=peer.credential_version + 1,
-                        )
-                        peer.credential_ref = new_entry.credential_ref
-                        peer.credential_version = new_entry.secret_version
+                        if self._credential_broker is not None:
+                            peer_meta, _ = self._credential_broker.store_session_credential(
+                                tenant_id=tenant_id,
+                                owner_id=owner_id,
+                                workspace_id=workspace_id,
+                                provider_id=peer_pid,
+                                material=peer_material,
+                                provider_scope=peer_pid,
+                                granted_scopes=("read", "write") if peer.write_enabled else ("read",),
+                            )
+                            peer.credential_ref = peer_meta.credential_ref
+                            peer.credential_version = peer_meta.secret_version
+                        else:
+                            new_entry = self._seal_to_vault(
+                                tenant_id=tenant_id,
+                                owner_id=owner_id,
+                                workspace_id=workspace_id,
+                                provider_scope=peer_pid,
+                                material=peer_material,
+                                secret_version=peer.credential_version + 1,
+                            )
+                            peer.credential_ref = new_entry.credential_ref
+                            peer.credential_version = new_entry.secret_version
 
         # Wipe the old shared Vault entry now that providers are separated.
-        self._wipe_vault_entry(shared_ref)
+        if self._credential_broker is not None and shared_ref:
+            self._credential_broker.store.revoke_credential_ref(
+                ConnectorScope(tenant_id=tenant_id, owner_user_id=owner_id, workspace_id=workspace_id),
+                shared_ref,
+            )
+        else:
+            self._wipe_vault_entry(shared_ref)
 
         await self._emit_monitoring_stop(
             MonitoringStopEvent(
@@ -1312,6 +1613,14 @@ class XAccountLifecycleManager:
             rec.read_enabled = False
             rec.write_enabled = False
             self._transition(rec, XConnectionState.NEEDS_REAUTH, reason_code=reason)
+            if self._credential_broker is not None:
+                self._credential_broker.mark_connection_auth_required(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=rec.provider_id,
+                    reason=reason,
+                )
             await self._emit_monitoring_stop(
                 MonitoringStopEvent(
                     tenant_id=tenant_id,
@@ -1360,9 +1669,19 @@ class XAccountLifecycleManager:
         statuses: list[XConnectionStatus] = []
         for rec in targets:
             old_ref = rec.credential_ref
-            self._wipe_vault_entry(old_ref)
-            if old_ref:
-                self._vault.pop(old_ref, None)
+            if self._credential_broker is not None:
+                self._credential_broker.revoke_session_credential(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=rec.provider_id,
+                    credential_ref=old_ref,
+                    reason=reason,
+                )
+            else:
+                self._wipe_vault_entry(old_ref)
+                if old_ref:
+                    self._vault.pop(old_ref, None)
             rec.credential_ref = None
             rec.read_enabled = False
             rec.write_enabled = False
@@ -1393,6 +1712,8 @@ class XAccountLifecycleManager:
     ) -> XConnectionStatus:
         """Return strictly UI-safe `XConnectionStatus` with ZERO cookies, tokens, or secrets."""
         record = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, provider_id))
+        if record is None and self._credential_broker is not None:
+            record = self._hydrate_record_from_broker(tenant_id, owner_id, workspace_id, provider_id)
         if record is None:
             return XConnectionStatus(
                 provider_id=provider_id,
@@ -1444,8 +1765,17 @@ class XAccountLifecycleManager:
     ) -> bytes | None:
         """Return raw AEAD ciphertext for audit/verification (never plaintext; tenant-isolated)."""
         record = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, provider_id))
+        if record is None and self._credential_broker is not None:
+            record = self._hydrate_record_from_broker(tenant_id, owner_id, workspace_id, provider_id)
         if record is None or not record.credential_ref:
             return None
+        if self._credential_broker is not None:
+            return self._credential_broker.inspect_ciphertext(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                credential_ref=record.credential_ref,
+            )
         entry = self._vault.get(record.credential_ref)
         if entry is None:
             return None

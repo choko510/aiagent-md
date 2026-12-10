@@ -1,0 +1,4 @@
+# Rust-First Client Reachability & PR #168 Compatibility (X-P10)
+
+- Backend exposes authenticated `GET /v1/connectors/x/ui-ir/settings` returning `aiagent.basic.v1` (`schema_version=1`) plus `canonicalSurface` conforming to PR #168 `client-ui-rs/crates/client-ui-model` `CanonicalUiSurfaceV1` (`schemaVersion=1`, `catalog='aiagent.basic.v1'`, `MAX_NODES=256`, `MAX_ACTIONS=64`, PascalCase `ComponentKind`/`ActionKind`).
+- **Internal Integration Gate**: Because PR #168 (`integration/rust-mobile-r5-final`, adding `client-ui-rs/`) is not yet merged to `main`, native Rust client screen wiring and end-to-end Rust UI rendering tests cannot be committed inside PR #172 without violating the non-interference boundary on PR #168. Once PR #168 merges, bind the X Connector settings screen to `GET /v1/connectors/x/ui-ir/settings`.

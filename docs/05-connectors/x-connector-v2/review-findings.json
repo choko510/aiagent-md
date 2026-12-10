@@ -1,0 +1,204 @@
+{
+  "campaign": "X Connector 2.0 R11-R15 Production Integration, Durability & Final Acceptance",
+  "base_main": "9bf0036d8b773752c3c511004e8341acfdc53393",
+  "start_head": "00f6f005fcc1181acc733ab2ed91fbef31770d8c",
+  "findings": [
+    {
+      "id": "X-P01",
+      "severity": "P0",
+      "title": "TwiFork and twscrape unregistered in production Provider Registry",
+      "files": [
+        "backend/packages/api/src/aiagent_api/app.py",
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/composition.py"
+      ],
+      "root_cause": "app.py only registered OfficialXApiV2Provider() without transport wiring; TwiForkProvider and TwscrapeProvider were omitted from the production Composition Root.",
+      "remediation": "Added unified build_x_connector_bundle() in composition.py registering all 3 real providers (twifork enabled_by_default=True, twscrape enabled_by_default=False, official_x_api enabled_by_default=True), bound OfficialXApiV2Provider to ForwardProxyConnectorTransport, separated registered vs available diagnostics, and wired app.py to consume the shared bundle.",
+      "regression_tests": [
+        "backend/packages/connectors/tests/test_x_v2_r11_composition_and_tools.py",
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py::test_e2e_01_composition_root_registers_all_three_real_providers_and_production_vault_guard"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P02",
+      "severity": "P0",
+      "title": "Human Browser Handoff disconnected from existing Browser infrastructure",
+      "files": [
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/browser_handoff_bridge.py",
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/auth_lifecycle.py"
+      ],
+      "root_cause": "XAccountLifecycleManager generated local handoff tickets without invoking agent.browser_sessions or agent.browser_session_takeover_*.",
+      "remediation": "Implemented PostgresBrowserHandoffBridge wired to agent.browser_sessions, agent.browser_session_takeover_start/end, AEAD browser-storage-v1 decrypt, cookie extraction, and automatic storage_state_ciphertext wipe in PostgreSQL.",
+      "regression_tests": [
+        "backend/packages/connectors/tests/test_x_v2_r12_security_closure.py",
+        "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py::test_r12_pg_browser_handoff_bridge_takeover_and_storage_wipe"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P03",
+      "severity": "P0",
+      "title": "Permission check relied on user-supplied written_permission_attested boolean",
+      "files": [
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/permission_authority.py",
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/port.py",
+        "backend/packages/api/src/aiagent_api/x_connector_routes.py",
+        "backend/packages/api/src/aiagent_api/intelligence_routes.py",
+        "backend/packages/gateways/src/aiagent_gateways/connector_executor.py",
+        "backend/packages/gateways/src/aiagent_gateways/intelligence_executor.py"
+      ],
+      "root_cause": "Routes, executors, and XProviderRouter accepted caller-supplied written_permission_attested booleans.",
+      "remediation": "Implemented XPermissionAuthority backed by PostgresXPermissionStore (agent.connector_connections) + verify_tenant_admin() DB role verification; wired into XProviderRouter, XAccountLifecycleManager, and admin-only routes; ignored caller-supplied written_permission_attested across routes and executors.",
+      "regression_tests": [
+        "backend/packages/connectors/tests/test_x_v2_r12_security_closure.py",
+        "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py::test_r12_pg_permission_authority_admin_rls_and_restart",
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P04",
+      "severity": "P0",
+      "title": "Sentinel Forward Proxy real transport wiring incomplete",
+      "files": [
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/sentinel_transport.py",
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/composition.py"
+      ],
+      "root_cause": "SentinelHttpxTransport allowed direct fallback when egress_proxy_url was missing and did not enforce forward proxy routing in production.",
+      "remediation": "Enforced require_forward_proxy=True in production, wired single-use permit issuance + send_via_forward_proxy_raw / ForwardProxyConnectorTransport across all 3 providers, and added SSRF/redirect/non-X host rejection tests.",
+      "regression_tests": [
+        "backend/packages/connectors/tests/test_x_v2_r12_sentinel_proxy.py",
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py::test_e2e_07_09_10_sentinel_fail_closed_redirect_ssrf_and_permission_enforcement"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P05",
+      "severity": "P1",
+      "title": "Agent Tools not registered in production Tool Registry / Gateway",
+      "files": [
+        "backend/packages/domain/src/aiagent_domain/tools.py",
+        "backend/packages/gateways/src/aiagent_gateways/connector_executor.py",
+        "backend/packages/runtime/src/aiagent_runtime/agent.py",
+        "backend/packages/api/src/aiagent_api/app.py"
+      ],
+      "root_cause": "X_AGENT_TOOL_SPECS and XAgentToolDispatcher were not wired into ConnectorToolExecutor or Agent Runtime tool discovery.",
+      "remediation": "Extended TOOLS['connector_invoke_readonly'] with x_v2 provider and 8 read-only x.* operations, wired XAgentToolDispatcher into ConnectorToolExecutor._execute_x_v2 and app.py, and added runtime discovery hints.",
+      "regression_tests": [
+        "backend/packages/connectors/tests/test_x_v2_r11_composition_and_tools.py",
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py::test_e2e_02_03_04_agent_tool_discovery_and_execution_via_connector_executor"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P06",
+      "severity": "P1",
+      "title": "Deep Research not integrated into existing Intelligence execution path",
+      "files": [
+        "backend/packages/gateways/src/aiagent_gateways/intelligence_executor.py",
+        "backend/packages/api/src/aiagent_api/intelligence_routes.py",
+        "backend/packages/domain/src/aiagent_domain/tools.py"
+      ],
+      "root_cause": "XDeepResearchPipeline was isolated from IntelligenceToolExecutor and intelligence_routes.",
+      "remediation": "Added action='x_deep_research' to TOOLS['intelligence_analyze'] and IntelligenceToolExecutor, added authenticated POST /v1/intelligence/x-research route, and verified SourceRecord persistence via IntelligenceService.",
+      "regression_tests": [
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py::test_e2e_05_06_deep_research_via_intelligence_executor_and_api_route"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P07",
+      "severity": "P1",
+      "title": "Autonomous Monitoring disconnected from Scheduler and PostgreSQL",
+      "files": [
+        "backend/packages/event_ingestion/src/aiagent_event_ingestion/x_v2_pg_store.py",
+        "backend/packages/event_ingestion/src/aiagent_event_ingestion/x_v2_monitor.py",
+        "backend/packages/event_ingestion/src/aiagent_event_ingestion/service_worker.py",
+        "backend/packages/api/src/aiagent_api/x_connector_routes.py"
+      ],
+      "root_cause": "XAutonomousMonitorService used in-memory storage and was not polled by EventWorkerSupervisor.",
+      "remediation": "Implemented PostgresXMonitorStore using agent.event_subscriptions, agent.event_ingress_receipts, agent.event_dispatch_receipts (SHA-256 idempotency key), agent.outbox_messages, and agent.tasks in a single transaction; wired EventWorkerSupervisor polling and API CRUD routes.",
+      "regression_tests": [
+        "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py::test_r13_pg_monitor_store_lease_contention_restart_cursor_and_single_tx_dispatch",
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py::test_e2e_11_12_13_14_supervisor_monitor_polling_write_fail_closed_and_ui_ir"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P08",
+      "severity": "P1",
+      "title": "Credential management relied on process memory and silent ephemeral Vault key",
+      "files": [
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/pg_credential_store.py",
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/composition.py"
+      ],
+      "root_cause": "XAccountLifecycleManager stored sessions in process memory and fell back to ephemeral keys when env keys were missing.",
+      "remediation": "Implemented PostgresXCredentialBrokerAdapter backed by PostgresConnectorStore (agent.connector_credential_refs + agent.connector_connections) with optimistic CAS rotation and atomic revocation; resolve_x_vault_crypto() fails closed in production when Vault keys are absent.",
+      "regression_tests": [
+        "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py::test_r12_pg_credential_broker_restart_cas_rotation_rls_and_revocation",
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py::test_e2e_01_composition_root_registers_all_three_real_providers_and_production_vault_guard"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P09",
+      "severity": "P1",
+      "title": "Effect Ledger and Approval not integrated with existing PostgreSQL tables",
+      "files": [
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/pg_write_bridge.py",
+        "backend/packages/connectors/src/aiagent_connectors/x_v2/composition.py"
+      ],
+      "root_cause": "XControlledWriteController used an in-memory effect ledger disconnected from agent.tool_intents and agent.approval_records.",
+      "remediation": "Implemented PostgresXApprovalEffectBridge & PostgresXEffectLedger persisting intents, approvals, attempts, and side-effect records in PostgreSQL with concurrent approval race protection and UNKNOWN -> RECONCILED_SENT reconciliation.",
+      "regression_tests": [
+        "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py::test_r13_pg_approval_effect_ledger_race_unknown_and_reconciliation"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P10",
+      "severity": "P1",
+      "title": "Rust client reachability insufficient",
+      "files": [
+        "backend/packages/api/src/aiagent_api/x_connector_routes.py",
+        "docs/05-connectors/x-connector-v2/rust-client-reachability.md"
+      ],
+      "root_cause": "No aiagent.basic.v1 Declarative UI IR endpoint existed for Rust-first clients; PR #168 (client-ui-rs/) is unmerged on main.",
+      "remediation": "Added authenticated GET /v1/connectors/x/ui-ir/settings returning aiagent.basic.v1 + canonicalSurface matching PR #168 client-ui-model CanonicalUiSurfaceV1 (schemaVersion=1, catalog='aiagent.basic.v1', PascalCase ComponentKind/ActionKind). Recorded unmerged PR #168 client-side rendering integration as an explicit Internal Integration Gate.",
+      "regression_tests": [
+        "backend/packages/api/tests/test_x_v2_r8_ui_api.py",
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py::test_e2e_11_12_13_14_supervisor_monitor_polling_write_fail_closed_and_ui_ir"
+      ],
+      "status": "PARTIAL_INTERNAL_GATE_PR168_UNMERGED"
+    },
+    {
+      "id": "X-P11",
+      "severity": "P1",
+      "title": "Product startup path E2E tests missing",
+      "files": [
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
+        "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py"
+      ],
+      "root_cause": "Prior tests instantiated modules directly instead of traversing Composition Root, Tool Executor, Intelligence Executor, FastAPI routes, EventWorkerSupervisor, and real PostgreSQL.",
+      "remediation": "Added test_x_v2_r15_product_e2e.py (E2E-01..E2E-14) and test_x_v2_r13_pg_durability.py (real PostgreSQL 15.20 with all 62 migrations + RLS + concurrency + restart); all 112 tests pass.",
+      "regression_tests": [
+        "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
+        "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py"
+      ],
+      "status": "CODE_REMEDIATED_PENDING_INDEPENDENT_REVIEW"
+    },
+    {
+      "id": "X-P12",
+      "severity": "P2",
+      "title": "PR description, docs, and acceptance verdict inconsistent with actual wiring",
+      "files": [
+        "docs/05-connectors/x-connector-v2/",
+        "docs/05-connectors/x-research.md"
+      ],
+      "root_cause": "R0-R10 docs claimed X_CONNECTOR_CODE_ACCEPTED_WITH_EXTERNAL_GATES despite missing Composition Root, DB durability, and client UI wiring.",
+      "remediation": "Regenerated all Section 15 acceptance artifacts, updated docs/05-connectors/x-research.md, and aligned PR #172 description with actual verified evidence and honest remaining internal/external gates.",
+      "regression_tests": [],
+      "status": "REMEDIATED"
+    }
+  ]
+}

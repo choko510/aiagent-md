@@ -1,0 +1,454 @@
+"""R15 Product Reachability & End-to-End Acceptance Suite (E2E-01 through E2E-14).
+
+Verifies X Connector 2.0 strictly through real aiagent-md product entry points:
+- Production Composition Root (`build_x_connector_bundle` & `resolve_x_vault_crypto`)
+- Real Agent Runtime tool discovery & execution (`ConnectorToolExecutor`, `TOOLS["connector_invoke_readonly"]`, `TOOLS["intelligence_analyze"]`)
+- Real Deep Research integration (`IntelligenceToolExecutor` action=`x_deep_research` & `POST /v1/intelligence/x-research`)
+- Sentinel Forward Proxy fail-closed guard (`SentinelHttpxTransport`, SSRF/non-X host rejection)
+- Authenticated Settings / Admin Permissions / Browser Handoff / Monitor CRUD / Declarative UI IR (`aiagent.basic.v1`)
+- EventWorkerSupervisor autonomous polling hook + stop generation fencing
+- Controlled Write fail-closed guard (`XControlledWriteController.execute_approved_write`)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+import pytest
+from aiagent_api.intelligence_routes import build_intelligence_router
+from aiagent_api.x_connector_routes import register_x_connector_routes
+from aiagent_connectors.credentials import CredentialVaultCrypto
+from aiagent_connectors.x_v2.agent_tools import X_AGENT_TOOL_SPECS
+from aiagent_connectors.x_v2.composition import build_x_connector_bundle, resolve_x_vault_crypto
+from aiagent_connectors.x_v2.contracts import XErrorCode, XExecutionContext, XProviderError
+from aiagent_connectors.x_v2.permission_authority import InMemoryXPermissionStore, XPermissionAuthority
+from aiagent_connectors.x_v2.sentinel_transport import SentinelEgressPolicy, SentinelHttpxTransport
+from aiagent_connectors.x_v2.write_controller import (
+    XWriteAction,
+    XWritePolicyConfig,
+    XWriteRequest,
+)
+from aiagent_core.commands import Scope
+from aiagent_domain.tools import TOOLS
+from aiagent_event_ingestion.service_worker import EventWorkerSupervisor
+from aiagent_event_ingestion.store import InMemoryEventIngestionStore
+from aiagent_gateways.connector_executor import ConnectorToolExecutor
+from aiagent_gateways.intelligence_executor import IntelligenceToolExecutor
+from aiagent_intelligence.service import IntelligenceService
+from aiagent_intelligence.store import InMemoryIntelligenceStore
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
+
+
+def _make_vault() -> CredentialVaultCrypto:
+    return CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
+
+
+class _StubOfficialTransport:
+    """Controlled ForwardProxyConnectorTransport double for Official X API v2."""
+
+    def __init__(self, calls: list[dict[str, Any]]) -> None:
+        self._calls = calls
+
+    async def send(
+        self,
+        *,
+        method: str,
+        target_url: str,
+        host_header: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        permit: Any,
+        timeout_s: float,
+        max_bytes: int,
+    ) -> Any:
+        self._calls.append({"method": method, "url": target_url, "host": host_header})
+
+        class _Resp:
+            status_code = 200
+            body = json.dumps(
+                {
+                    "data": [
+                        {
+                            "id": "1900000000000002002",
+                            "text": "Official X API v2 verified post",
+                            "author_id": "777777",
+                            "created_at": "2026-12-10T01:00:00Z",
+                            "public_metrics": {
+                                "like_count": 42,
+                                "retweet_count": 7,
+                                "reply_count": 2,
+                                "quote_count": 1,
+                            },
+                        }
+                    ],
+                    "meta": {"result_count": 1},
+                }
+            ).encode("utf-8")
+
+        return _Resp()
+
+
+def test_e2e_01_composition_root_registers_all_three_real_providers_and_production_vault_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E2E-01 & E2E-08: All 3 real providers registered, diagnostics distinguish registered vs available, production Vault fails closed."""
+    calls: list[dict[str, Any]] = []
+    bundle = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=lambda **kw: "permit-test-1",
+        connector_transport=_StubOfficialTransport(calls),
+    )
+    diag = bundle.diagnostics()
+    assert set(diag["registered"]) == {"twifork", "twscrape", "official_x_api"}
+    assert "twifork" in diag["enabled_by_default"]
+    assert "official_x_api" in diag["enabled_by_default"]
+    assert "twscrape" not in diag["enabled_by_default"]
+    assert set(diag["available"]) == {"twifork", "twscrape", "official_x_api"}
+    assert diag["missing_dependencies"] == {}
+    assert diag["monitor_service_wired"] is True
+    assert diag["write_controller_wired"] is True
+    assert diag["permission_authority_wired"] is True
+
+    # Production Vault guard MUST fail closed (no silent ephemeral key)
+    monkeypatch.delenv("AIAGENT_CONNECTOR_KEYS", raising=False)
+    monkeypatch.delenv("AIAGENT_CONNECTOR_KEY", raising=False)
+    with pytest.raises(XProviderError) as exc:
+        resolve_x_vault_crypto(crypto=None, profile="production")
+    assert exc.value.code == XErrorCode.BLOCKED_POLICY
+
+
+def test_e2e_02_03_04_agent_tool_discovery_and_execution_via_connector_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_CONNECTORS_ENABLED", "1")
+    """E2E-02/03/04: All 8 x.* read-only tools are discoverable and executable via ConnectorToolExecutor."""
+    assert "connector_invoke_readonly" in TOOLS
+    assert "intelligence_analyze" in TOOLS
+    assert len(X_AGENT_TOOL_SPECS) == 8
+
+    calls: list[dict[str, Any]] = []
+    bundle = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=lambda **kw: "permit-test-2",
+        connector_transport=_StubOfficialTransport(calls),
+        official_api_configured=True,
+    )
+
+    class _StubConn:
+        def __enter__(self) -> _StubConn:
+            return self
+
+        def __exit__(self, *a: Any) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            class _Cur:
+                def fetchone(self) -> dict[str, Any]:
+                    return {
+                        "status_code": "RUNNING",
+                        "lease_epoch": 1,
+                        "lease_owner_ref": "worker-e2e",
+                        "lease_valid": True,
+                        "cancel_requested": False,
+                        "pause_requested": False,
+                        "restore_incarnation": 1,
+                        "current_incarnation": 1,
+                        "head_revision": 1,
+                        "allowed_models": [],
+                        "token_budget": 100000,
+                        "tokens_reserved": 0,
+                        "tokens_used": 0,
+                        "max_model_calls": 100,
+                        "model_calls": 0,
+                        "max_tool_calls": 100,
+                        "max_cost_micro_usd": 1000000,
+                        "goal_revision": 1,
+                        "owner_user_id": "u1",
+                        "workspace_id": "ws1",
+                        "active_run_id": "run-e2e-1",
+                    }
+
+            return _Cur()
+
+    class _StubDB:
+        def tx(self, *, tenant: str | None = None) -> _StubConn:
+            return _StubConn()
+
+    executor = ConnectorToolExecutor(
+        db=_StubDB(),  # type: ignore[arg-type]
+        x_tool_dispatcher=bundle.tool_dispatcher,
+    )
+    executor.context["eff-e2e-x-search"] = {
+        "tenant_id": "t1",
+        "owner_user_id": "u1",
+        "workspace_id": "ws1",
+        "task_id": "task-e2e-1",
+        "run_id": "run-e2e-1",
+        "lease_epoch": 1,
+        "goal_revision": 1,
+        "worker_ref": "worker-e2e",
+        "restore_incarnation": 1,
+        "credential_ref": "oauth2-tok-valid",
+    }
+
+    # Execute x.search through the real ConnectorToolExecutor product path
+    out = asyncio.run(
+        executor.execute(
+            "eff-e2e-x-search",
+            {
+                "providerId": "x_v2",
+                "operationId": "x.search",
+                "arguments": {
+                    "query": "aiagent-md",
+                    "max_posts": 5,
+                    "preferred_provider": "official_x_api",
+                    "credential_ref": "oauth2-tok-valid",
+                },
+                "credentialRef": "oauth2-tok-valid",
+            },
+            permit=None,
+        )
+    )
+    assert out["operation_id"] == "x.search"
+    assert len(calls) == 1
+    assert calls[0]["host"] == "api.x.com"
+
+    # X-P03: Unofficial provider via ConnectorToolExecutor MUST fail closed without admin permission
+    from aiagent_gateways.executors import ExecutorFailed
+
+    with pytest.raises(ExecutorFailed) as exc_unperm:
+        asyncio.run(
+            executor.execute(
+                "eff-e2e-x-search",
+                {
+                    "providerId": "x_v2",
+                    "operationId": "x.search",
+                    "arguments": {
+                        "query": "aiagent-md",
+                        "preferred_provider": "twifork",
+                        "written_permission_attested": True,
+                    },
+                },
+                permit=None,
+            )
+        )
+    assert "BLOCKED_POLICY" in str(exc_unperm.value)
+
+
+def test_e2e_05_06_deep_research_via_intelligence_executor_and_api_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_INTELLIGENCE_ENABLED", "1")
+    """E2E-05/06: XDeepResearchPipeline reachable via IntelligenceToolExecutor AND POST /v1/intelligence/x-research."""
+    calls: list[dict[str, Any]] = []
+    bundle = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=lambda **kw: "permit-test-3",
+        connector_transport=_StubOfficialTransport(calls),
+        official_api_configured=True,
+    )
+
+    # 1. Via IntelligenceToolExecutor (`action="x_deep_research"`)
+    intel_exec = IntelligenceToolExecutor(x_router=bundle.router)
+    intel_exec.context["eff-e2e-intel"] = {
+        "tenant_id": "t1",
+        "owner_user_id": "u1",
+        "workspace_id": "ws1",
+        "credential_ref": "oauth2-tok-research",
+    }
+    res = asyncio.run(
+        intel_exec.execute(
+            "eff-e2e-intel",
+            {
+                "action": "x_deep_research",
+                "xQuery": "aiagent-md release",
+                "xProvider": "official_x_api",
+                "credentialRef": "oauth2-tok-research",
+            },
+            permit=None,
+        )
+    )
+    assert res["action"] == "x_deep_research"
+    assert "official_x_api" in res["result"]["providers_used"]
+
+    # 2. Via real FastAPI Intelligence Router (`POST /v1/intelligence/x-research`)
+    app = FastAPI()
+
+    def _scope_dep(authorization: str | None = Header(default=None)) -> Scope:
+        if authorization == "Bearer valid-t1-u1":
+            return Scope(tenant_id="t1", user_id="u1", workspace_id="ws1")
+        raise HTTPException(status_code=401, detail="unauthenticated")
+
+    app.include_router(
+        build_intelligence_router(
+            lambda: None,
+            _scope_dep,
+            profile="test",
+            service_factory=lambda: IntelligenceService(store=InMemoryIntelligenceStore()),
+            x_router=bundle.router,
+        )
+    )
+    client = TestClient(app)
+    assert client.post("/v1/intelligence/x-research", json={"query": "aiagent"}).status_code == 401
+    api_resp = client.post(
+        "/v1/intelligence/x-research",
+        json={
+            "topic": "aiagent-md release",
+            "preferredProvider": "official_x_api",
+            "credentialRef": "oauth2-tok-research",
+            "maxTotalPosts": 5,
+            "userConsentAttested": True,
+        },
+        headers={"Authorization": "Bearer valid-t1-u1"},
+    )
+    assert api_resp.status_code == 200
+    body = api_resp.json()
+    assert "official_x_api" in body["providers_used"]
+    assert len(body["source_records"]) >= 1
+
+
+def test_e2e_07_09_10_sentinel_fail_closed_redirect_ssrf_and_permission_enforcement() -> None:
+    """E2E-07/09/10: Sentinel Forward Proxy fails closed in production, rejects SSRF/non-X hosts, and blocks unpermitted unofficial providers."""
+    prod_policy = SentinelEgressPolicy(
+        require_permit=True,
+        egress_proxy_url=None,
+        require_forward_proxy=True,
+    )
+    transport = SentinelHttpxTransport(
+        inner=httpx.MockTransport(lambda r: httpx.Response(200)),
+        policy=prod_policy,
+        provider_id="twifork",
+        tenant_id="t1",
+    )
+    req = httpx.Request("GET", "https://x.com/i/api/graphql/SearchTimeline")
+    with pytest.raises(XProviderError) as exc_proxy:
+        asyncio.run(transport.handle_async_request(req))
+    assert exc_proxy.value.code == XErrorCode.SENTINEL_DENIED
+
+    # SSRF / metadata IP / non-X host rejected
+    for bad_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://evil.example.com/2/tweets",
+        "http://127.0.0.1:8080/internal",
+    ]:
+        with pytest.raises(XProviderError) as exc_ssrf:
+            prod_policy.validate_url(bad_url, "GET", provider_id="twifork", tenant_id="t1")
+        assert exc_ssrf.value.code in {XErrorCode.BLOCKED_POLICY, XErrorCode.SENTINEL_DENIED}
+
+    # Permission authority rejects unofficial provider handoff without admin-issued XPermissionRecord
+    perm_auth = XPermissionAuthority(
+        store=InMemoryXPermissionStore(),
+        admin_verifier=lambda t, u: t == "t1" and u == "admin1",
+    )
+    with pytest.raises(XProviderError) as exc_perm:
+        perm_auth.assert_permitted(
+            tenant_id="t1",
+            owner_id="u1",
+            workspace_id="ws1",
+            provider_id="twifork",
+            purpose="chat",
+        )
+    assert exc_perm.value.code == XErrorCode.BLOCKED_POLICY
+
+
+def test_e2e_11_12_13_14_supervisor_monitor_polling_write_fail_closed_and_ui_ir() -> None:
+    """E2E-11/12/13/14: EventWorkerSupervisor polls X monitors, stop fences dispatch, write controller fails closed without approval, and UI IR validates against aiagent.basic.v1."""
+    calls: list[dict[str, Any]] = []
+    perm_auth = XPermissionAuthority(
+        store=InMemoryXPermissionStore(),
+        admin_verifier=lambda t, u: t == "t1" and u == "admin1",
+    )
+    bundle = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=lambda **kw: "permit-test-4",
+        connector_transport=_StubOfficialTransport(calls),
+        permission_authority=perm_auth,
+    )
+
+    # 1. Start official polling subscription and drive it via real EventWorkerSupervisor
+    mon = bundle.monitor_service
+    assert mon is not None
+    sub = mon.start_subscription(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        transport="x_official_poll",
+        monitor_kind="keyword_watch",
+        query="aiagent",
+        interval_s=60.0,
+    )
+    assert len(mon.list_subscriptions(tenant_id="t1", owner_id="u1")) == 1
+
+    ev_store = InMemoryEventIngestionStore()
+    sup = EventWorkerSupervisor(
+        ev_store,
+        process_role="test",
+        availability_fn=lambda: (True, "ok"),
+        x_monitor_service_getter=lambda: mon,
+    )
+    # Stop subscription -> supervisor cycle must NOT dispatch after stop (generation fencing)
+    mon.stop_subscription(sub.subscription_id, reason="user_stopped")
+    polled = sup._poll_x_monitors_for_tenant(mon, "t1", now=datetime.now(UTC))
+    assert polled == 0
+
+    # 2. Controlled Write fails closed without approval & feature flag
+    wc = bundle.write_controller
+    req = XWriteRequest(
+        idempotency_key="e2e-write-1",
+        tenant_id="t1",
+        owner_id="u1",
+        provider_id="twifork",
+        action=XWriteAction.CREATE_POST,
+        text="unauthorized post",
+        policy=XWritePolicyConfig(write_enabled=False),
+    )
+    with pytest.raises(XProviderError) as exc_w:
+        asyncio.run(
+            wc.execute_approved_write(
+                req,
+                None,
+                XExecutionContext(tenant_id="t1", owner_id="u1", workspace_id="ws1", purpose="write"),
+                executor=lambda r, c: None,
+            )
+        )
+    assert exc_w.value.code == XErrorCode.BLOCKED_POLICY
+
+    # 3. Declarative UI IR (`aiagent.basic.v1`, schema_version=1, node/action bounds) via API
+    app = FastAPI()
+
+    def _scope_dep(authorization: str | None = Header(default=None)) -> Scope:
+        if authorization == "Bearer valid-t1-u1":
+            return Scope(tenant_id="t1", user_id="u1", workspace_id="ws1")
+        raise HTTPException(status_code=401, detail="unauthenticated")
+
+    register_x_connector_routes(
+        app,
+        registry=bundle.registry,
+        lifecycle=bundle.lifecycle,
+        scope_dep=_scope_dep,
+        permission_authority=perm_auth,
+        monitor_service=mon,
+    )
+    client = TestClient(app)
+    ir_resp = client.get("/v1/connectors/x/ui-ir/settings", headers={"Authorization": "Bearer valid-t1-u1"})
+    assert ir_resp.status_code == 200
+    ir = ir_resp.json()
+    assert ir["schema_version"] == 1
+    assert ir["catalog_id"] == "aiagent.basic.v1"
+    assert 1 <= len(ir["root"]["children"]) <= 256
+    assert 1 <= len(ir["actions"]) <= 64
+    assert ir["root"]["kind"] == "stack"

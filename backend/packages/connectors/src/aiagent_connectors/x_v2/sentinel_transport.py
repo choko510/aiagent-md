@@ -1,4 +1,4 @@
-"""Sentinel-bound HTTP transport enforcing egress allowlists, permits, redirect safety, and byte caps."""
+"""Sentinel-bound HTTP transport enforcing egress allowlists, permits, forward proxy, redirect safety, and byte caps."""
 
 from __future__ import annotations
 
@@ -10,6 +10,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from aiagent_core import config as core_config
+from aiagent_core.egress_http import (
+    ForwardProxyError,
+    is_authenticated_proxy_denial,
+    send_via_forward_proxy_raw,
+)
 
 from aiagent_connectors.contracts import HARD_MAX_DEADLINE_S, HARD_MAX_RESPONSE_BYTES
 from aiagent_connectors.x_v2.contracts import XErrorCode, XProviderError, XProviderId
@@ -47,6 +53,7 @@ class SentinelAuditRecord:
 
 
 PermitVerifier = Callable[[str, str, str, str], Awaitable[bool] | bool]
+PermitIssuer = Callable[[str, str, str, str], Awaitable[str] | str]
 
 
 @dataclass
@@ -59,7 +66,30 @@ class SentinelEgressPolicy:
     max_timeout_s: float = HARD_MAX_DEADLINE_S
     require_permit: bool = True
     permit_verifier: PermitVerifier | None = None
+    egress_proxy_url: str | None = None
+    permit_issuer: PermitIssuer | None = None
+    gateway_identity: str = "connector_control"
+    require_forward_proxy: bool = False
     audit_log: list[SentinelAuditRecord] = field(default_factory=list)
+
+    def should_use_forward_proxy(self, inner: httpx.AsyncBaseTransport) -> bool:
+        """Return True when outbound requests MUST traverse the Sentinel Forward Proxy.
+
+        Enforced whenever:
+        - `egress_proxy_url` is explicitly configured, OR
+        - `require_forward_proxy=True`, OR
+        - `AIAGENT_PROFILE == "production"` and `inner` is a real network transport
+          (`httpx.AsyncHTTPTransport`), preventing direct internet egress in production
+          while preserving `httpx.MockTransport` compatibility in unit tests.
+        """
+        if self.egress_proxy_url is not None or self.require_forward_proxy:
+            return True
+        if isinstance(inner, httpx.AsyncHTTPTransport):
+            try:
+                return core_config.profile() == "production"
+            except core_config.ConfigError:
+                return True
+        return False
 
     def validate_url(self, url_str: str, method: str, *, provider_id: XProviderId, tenant_id: str) -> tuple[str, str]:
         parsed = urlparse(url_str)
@@ -157,6 +187,27 @@ class SentinelEgressPolicy:
                 provider_id=provider_id,
             )
 
+    async def issue_permit(self, *, tenant_id: str, provider_id: XProviderId, method: str, host: str, path: str) -> str:
+        """Mint a fresh single-use Sentinel egress permit for one outbound HTTP hop."""
+        if self.permit_issuer is None:
+            self._record(provider_id, tenant_id, method, host, path, None, False, "missing_permit_issuer")
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                "Sentinel forward proxy permit_issuer is not configured (fail-closed)",
+                provider_id=provider_id,
+            )
+        raw_permit = self.permit_issuer(tenant_id, method, host, path)
+        permit = str(await raw_permit) if hasattr(raw_permit, "__await__") else str(raw_permit)
+        permit = permit.strip()
+        if not permit:
+            self._record(provider_id, tenant_id, method, host, path, None, False, "empty_permit")
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                f"Sentinel permit_issuer returned empty permit for {method} https://{host}{path}",
+                provider_id=provider_id,
+            )
+        return permit
+
     def _record(
         self,
         provider_id: XProviderId,
@@ -186,7 +237,7 @@ class SentinelEgressPolicy:
 
 
 class SentinelHttpxTransport(httpx.AsyncBaseTransport):
-    """httpx AsyncBaseTransport enforcing Sentinel egress policy on every hop."""
+    """httpx AsyncBaseTransport enforcing Sentinel egress policy and Forward Proxy routing on every hop."""
 
     def __init__(
         self,
@@ -201,6 +252,217 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
         self._provider_id = provider_id
         self._tenant_id = tenant_id
 
+    async def _handle_via_forward_proxy(
+        self,
+        request: httpx.Request,
+        *,
+        url_str: str,
+        host: str,
+        path: str,
+    ) -> httpx.Response:
+        method = request.method.upper()
+        proxy_url = (self._policy.egress_proxy_url or "").strip()
+        if not proxy_url:
+            self._policy._record(
+                self._provider_id,
+                self._tenant_id,
+                method,
+                host,
+                path,
+                None,
+                False,
+                "missing_forward_proxy_url",
+            )
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                "Sentinel forward proxy is required but egress_proxy_url is not configured (fail-closed)",
+                provider_id=self._provider_id,
+            )
+
+        if self._policy.require_permit and self._policy.permit_verifier is not None:
+            await self._policy.verify_permit(
+                tenant_id=self._tenant_id,
+                provider_id=self._provider_id,
+                method=method,
+                host=host,
+                path=path,
+            )
+
+        permit = await self._policy.issue_permit(
+            tenant_id=self._tenant_id,
+            provider_id=self._provider_id,
+            method=method,
+            host=host,
+            path=path,
+        )
+
+        # Read full request body so send_via_forward_proxy_raw sends explicit Content-Length (never chunked).
+        raw_body = await request.aread()
+        fwd_headers: dict[str, str] = {}
+        for k, v in request.headers.items():
+            if k.lower() in {"host", "proxy-authorization", "connection", "content-length", "transfer-encoding"}:
+                continue
+            fwd_headers[k] = v
+
+        try:
+            proxy_resp = await send_via_forward_proxy_raw(
+                proxy_url,
+                identity=self._policy.gateway_identity,
+                permit=permit,
+                method=method,
+                target_url=url_str,
+                host_header=host,
+                headers=fwd_headers,
+                body=raw_body,
+                timeout_s=self._policy.max_timeout_s,
+                max_response_bytes=self._policy.max_response_bytes,
+            )
+        except ForwardProxyError as exc:
+            if exc.http_status in (403, 407):
+                self._policy._record(
+                    self._provider_id,
+                    self._tenant_id,
+                    method,
+                    host,
+                    path,
+                    exc.http_status,
+                    False,
+                    f"proxy_denied:{exc.code}",
+                )
+                raise XProviderError(
+                    XErrorCode.SENTINEL_DENIED,
+                    f"Sentinel forward proxy denied {method} https://{host}{path}: {exc.code}",
+                    provider_id=self._provider_id,
+                    http_status=exc.http_status,
+                ) from exc
+            if exc.code == "RESPONSE_TOO_LARGE":
+                self._policy._record(
+                    self._provider_id,
+                    self._tenant_id,
+                    method,
+                    host,
+                    path,
+                    exc.http_status,
+                    False,
+                    "response_too_large",
+                )
+                raise XProviderError(
+                    XErrorCode.BUDGET_EXCEEDED,
+                    f"Forward proxy response exceeded max_response_bytes ({self._policy.max_response_bytes})",
+                    provider_id=self._provider_id,
+                    http_status=exc.http_status,
+                ) from exc
+            if exc.code in {"EGRESS_PROXY_TIMEOUT", "PROXY_TIMEOUT"}:
+                self._policy._record(
+                    self._provider_id,
+                    self._tenant_id,
+                    method,
+                    host,
+                    path,
+                    exc.http_status,
+                    False,
+                    exc.code.lower(),
+                )
+                raise XProviderError(
+                    XErrorCode.TIMEOUT,
+                    f"Sentinel forward proxy timed out for {method} https://{host}{path}",
+                    provider_id=self._provider_id,
+                    http_status=exc.http_status,
+                    retryable=not exc.post_send,
+                ) from exc
+            self._policy._record(
+                self._provider_id,
+                self._tenant_id,
+                method,
+                host,
+                path,
+                exc.http_status,
+                False,
+                f"proxy_error:{exc.code}",
+            )
+            raise XProviderError(
+                XErrorCode.UPSTREAM_ERROR,
+                f"Sentinel forward proxy error ({exc.code}) for {method} https://{host}{path}",
+                provider_id=self._provider_id,
+                http_status=exc.http_status,
+                retryable=not exc.post_send,
+            ) from exc
+
+        hmap = {k.lower(): v for k, v in proxy_resp.headers}
+        if (
+            proxy_resp.status == 407
+            or is_authenticated_proxy_denial(proxy_resp.status, hmap, permit)
+            or (proxy_resp.status == 403 and hmap.get("x-aiagent-egress") == "denied")
+        ):
+            reason = hmap.get("x-aiagent-egress-proof", "proxy_denied")
+            self._policy._record(
+                self._provider_id,
+                self._tenant_id,
+                method,
+                host,
+                path,
+                proxy_resp.status,
+                False,
+                f"proxy_denied:{reason}",
+            )
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                f"Sentinel forward proxy denied {method} https://{host}{path} (HTTP {proxy_resp.status})",
+                provider_id=self._provider_id,
+                http_status=proxy_resp.status,
+            )
+
+        # Single-hop only (follow_redirects=False at proxy layer): validate redirect target
+        # before returning so any follow-up hop through httpx requires a fresh permit.
+        if proxy_resp.status in {301, 302, 303, 307, 308}:
+            location = proxy_resp.header("location")
+            if location:
+                target = str(request.url.join(location))
+                redirect_method = method if proxy_resp.status in {307, 308} else "GET"
+                self._policy.validate_url(
+                    target,
+                    redirect_method,
+                    provider_id=self._provider_id,
+                    tenant_id=self._tenant_id,
+                )
+
+        if len(proxy_resp.body) > self._policy.max_response_bytes:
+            self._policy._record(
+                self._provider_id,
+                self._tenant_id,
+                method,
+                host,
+                path,
+                proxy_resp.status,
+                False,
+                "response_too_large",
+                len(proxy_resp.body),
+            )
+            raise XProviderError(
+                XErrorCode.BUDGET_EXCEEDED,
+                f"Response body size {len(proxy_resp.body)} exceeds limit {self._policy.max_response_bytes}",
+                provider_id=self._provider_id,
+                http_status=proxy_resp.status,
+            )
+
+        self._policy._record(
+            self._provider_id,
+            self._tenant_id,
+            method,
+            host,
+            path,
+            proxy_resp.status,
+            True,
+            "ok_forward_proxy",
+            len(proxy_resp.body),
+        )
+        return httpx.Response(
+            status_code=proxy_resp.status,
+            headers=list(proxy_resp.headers),
+            content=proxy_resp.body,
+            request=request,
+        )
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         url_str = str(request.url)
         host, path = self._policy.validate_url(
@@ -209,6 +471,16 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
             provider_id=self._provider_id,
             tenant_id=self._tenant_id,
         )
+
+        # Strip sensitive credentials if request targets static CDN (abs.twimg.com / pbs.twimg.com).
+        if host.endswith(".twimg.com"):
+            for h in list(request.headers.keys()):
+                if h.lower() in _SENSITIVE_HEADER_NAMES:
+                    del request.headers[h]
+
+        if self._policy.should_use_forward_proxy(self._inner):
+            return await self._handle_via_forward_proxy(request, url_str=url_str, host=host, path=path)
+
         await self._policy.verify_permit(
             tenant_id=self._tenant_id,
             provider_id=self._provider_id,
@@ -216,12 +488,6 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
             host=host,
             path=path,
         )
-
-        # Strip sensitive credentials if request targets static CDN (abs.twimg.com / pbs.twimg.com).
-        if host.endswith(".twimg.com"):
-            for h in list(request.headers.keys()):
-                if h.lower() in _SENSITIVE_HEADER_NAMES:
-                    del request.headers[h]
 
         response = await self._inner.handle_async_request(request)
 

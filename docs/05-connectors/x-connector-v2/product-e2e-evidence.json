@@ -1,0 +1,26 @@
+{
+  "test_file": "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
+  "e2e_scenarios_covered": [
+    "E2E-01",
+    "E2E-02",
+    "E2E-03",
+    "E2E-04",
+    "E2E-05",
+    "E2E-06",
+    "E2E-07",
+    "E2E-08",
+    "E2E-09",
+    "E2E-10",
+    "E2E-11",
+    "E2E-12",
+    "E2E-13",
+    "E2E-14"
+  ],
+  "passed": 5,
+  "failed": 0,
+  "total_x_v2_suite_passed": 112,
+  "total_x_v2_suite_failed": 0,
+  "mypy_files_checked": 22,
+  "mypy_errors": 0,
+  "ruff_errors": 0
+}

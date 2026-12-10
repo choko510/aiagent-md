@@ -1,0 +1,20 @@
+{
+  "engine": "PostgreSQL 15.20",
+  "app_schema_version": 62,
+  "migrations_applied": "0001..0062 (0 collisions with PR #168 0063-0065 or PR #171 0066)",
+  "test_file": "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py",
+  "results": {
+    "passed": 5,
+    "failed": 0,
+    "cases": [
+      "test_r12_pg_permission_authority_admin_rls_and_restart",
+      "test_r12_pg_credential_broker_restart_cas_rotation_rls_and_revocation",
+      "test_r12_pg_browser_handoff_bridge_takeover_and_storage_wipe",
+      "test_r13_pg_monitor_store_lease_contention_restart_cursor_and_single_tx_dispatch",
+      "test_r13_pg_approval_effect_ledger_race_unknown_and_reconciliation"
+    ]
+  },
+  "real_pg_defects_caught_and_fixed": [
+    "x_v2_pg_store.py:599 hashed event.dedup_key via sha256_hex() to satisfy agent.event_dispatch_receipts_idempotency_key_check (64-char hex)."
+  ]
+}

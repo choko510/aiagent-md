@@ -1,8 +1,9 @@
-"""Gateway-mediated, owner-scoped read-only Connector Tool Executor (AI-05)."""
+"""Gateway-mediated, owner-scoped read-only Connector Tool Executor (AI-05 + X-P05)."""
 
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -13,6 +14,9 @@ from aiagent_connectors.contracts import (
     ConnectorManifest,
     ConnectorScope,
     CredentialAccessError,
+    EvidenceRef,
+    NormalizedObservation,
+    PaginationCoverage,
     canonical_request_digest,
 )
 from aiagent_connectors.credentials import CredentialVaultCrypto
@@ -23,6 +27,9 @@ from aiagent_connectors.dispatcher import (
 )
 from aiagent_connectors.service import ConnectorService, connector_availability_decision
 from aiagent_connectors.store import ConnectorStore, InMemoryConnectorStore, PostgresConnectorStore
+from aiagent_connectors.x_v2.agent_tools import X_AGENT_TOOL_SPECS, XAgentToolDispatcher
+from aiagent_connectors.x_v2.composition import XConnectorRuntimeBundle, build_x_connector_bundle
+from aiagent_connectors.x_v2.contracts import XExecutionContext, XProviderError
 from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
@@ -31,6 +38,7 @@ from aiagent_domain.canonical import sha256_bytes
 from .executors import Destination, ExecutorFailed, ExecutorUnknown
 
 _EMPTY_BODY_SHA256 = sha256_bytes(b"")
+_X_V2_PROVIDER_ID = "x_v2"
 
 
 class ConnectorToolExecutor:
@@ -47,6 +55,8 @@ class ConnectorToolExecutor:
         static_manifests: tuple[ConnectorManifest, ...] = BUILTIN_STATIC_MANIFESTS,
         sentinel: Any = None,
         allow_insecure_for_tests: bool = False,
+        x_tool_dispatcher: XAgentToolDispatcher | None = None,
+        x_bundle: XConnectorRuntimeBundle | None = None,
     ) -> None:
         self.db = db
         self.sentinel = sentinel
@@ -59,6 +69,25 @@ class ConnectorToolExecutor:
             static_manifests=static_manifests,
             allow_insecure_for_tests=allow_insecure_for_tests,
         )
+        self.x_bundle: XConnectorRuntimeBundle | None = x_bundle
+        if x_tool_dispatcher is not None:
+            self.x_tool_dispatcher: XAgentToolDispatcher | None = x_tool_dispatcher
+        elif x_bundle is not None:
+            self.x_tool_dispatcher = x_bundle.tool_dispatcher
+        elif db is not None or proxy_url is not None:
+            try:
+                self.x_bundle = build_x_connector_bundle(
+                    profile=config.profile(),
+                    crypto=eff_crypto,
+                    egress_proxy_url=proxy_url,
+                    connector_service=self.service,
+                )
+                self.x_tool_dispatcher = self.x_bundle.tool_dispatcher
+            except XProviderError:
+                self.x_bundle = None
+                self.x_tool_dispatcher = None
+        else:
+            self.x_tool_dispatcher = None
         self.context: dict[str, dict[str, Any]] = {}
 
     def destination(self) -> Destination | None:
@@ -87,6 +116,15 @@ class ConnectorToolExecutor:
             workspace_id=workspace_id,
         )
 
+    def _has_enabled_x_v2_provider(self, tenant_id: str) -> bool:
+        if self.x_tool_dispatcher is None:
+            return False
+        router = getattr(self.x_tool_dispatcher, "_router", None)
+        registry = getattr(router, "_registry", None)
+        if registry is None:
+            return True
+        return any(registry.is_enabled(tenant_id, pid) for pid in registry.list_providers())
+
     def list_run_connectors(self, claim: Claim) -> list[dict[str, Any]]:
         if not connector_availability_decision(profile=config.profile())[0]:
             return []
@@ -94,7 +132,29 @@ class ConnectorToolExecutor:
             scope = self._scope_for_claim(claim)
         except ExecutorFailed:
             return []
-        return self.service.list_published_for_run(scope)
+        published = self.service.list_published_for_run(scope)
+        if self.x_tool_dispatcher is not None and self._has_enabled_x_v2_provider(scope.tenant_id):
+            x_ops = [
+                {
+                    "operationId": meta["operationId"],
+                    "description": meta["description"],
+                    "inputSchema": meta["inputSchema"],
+                    "readOnly": True,
+                    "capability": meta["capability"],
+                }
+                for meta in self.x_tool_dispatcher.gateway_tool_metadata()
+            ]
+            published.append(
+                {
+                    "providerId": _X_V2_PROVIDER_ID,
+                    "displayName": "X Connector 2.0",
+                    "version": "2.0.0",
+                    "origin": "https://x.com",
+                    "eligibility": "ready",
+                    "operations": x_ops,
+                }
+            )
+        return published
 
     def destination_for_tool(
         self,
@@ -115,6 +175,17 @@ class ConnectorToolExecutor:
         provider_id = str(args.get("providerId") or "")
         operation_id = str(args.get("operationId") or "")
         op_args = dict(args.get("arguments") or {})
+
+        if provider_id == _X_V2_PROVIDER_ID:
+            if self.x_tool_dispatcher is None:
+                raise ExecutorFailed("X_V2_UNCONFIGURED")
+            if operation_id not in X_AGENT_TOOL_SPECS:
+                raise ExecutorFailed("UNSUPPORTED_OPERATION")
+            if not self._has_enabled_x_v2_provider(scope.tenant_id):
+                raise ExecutorFailed("CONNECTOR_DISABLED")
+            # X v2 providers enforce SentinelEgressPolicy per outbound request.
+            return None
+
         try:
             manifest, op, _ = self.service.registry.resolve_for_execution(scope, provider_id, operation_id)
             target_url, target_path, _, _, body_bytes = build_operation_target(
@@ -161,6 +232,98 @@ class ConnectorToolExecutor:
             body_sha256=body_sha,
         )
 
+    async def _execute_x_v2(
+        self,
+        scope: ConnectorScope,
+        claim: Claim,
+        *,
+        operation_id: str,
+        op_args: dict[str, Any],
+        max_pages_ovr: Any,
+        max_items_ovr: Any,
+    ) -> dict[str, Any]:
+        if self.x_tool_dispatcher is None:
+            raise ExecutorFailed("X_V2_UNCONFIGURED")
+        call_args = dict(op_args)
+        call_args.pop("written_permission_attested", None)
+        written_perm = False  # X-P03: never trust caller boolean; enforced by XPermissionAuthority
+        user_consent = bool(call_args.pop("user_consent_attested", True))
+        cred_ref_raw = call_args.pop("credential_ref", None)
+        cred_ref = str(cred_ref_raw) if isinstance(cred_ref_raw, str) and cred_ref_raw.strip() else None
+
+        if isinstance(max_pages_ovr, int) and "max_pages" not in call_args:
+            call_args["max_pages"] = max_pages_ovr
+        if isinstance(max_items_ovr, int) and "max_posts" not in call_args:
+            call_args["max_posts"] = max_items_ovr
+
+        x_ctx = XExecutionContext(
+            tenant_id=scope.tenant_id,
+            owner_id=scope.owner_user_id,
+            workspace_id=scope.workspace_id,
+            run_id=claim.run_id,
+            run_lease_epoch=claim.lease_epoch,
+            expected_lease_epoch=claim.lease_epoch,
+            written_permission_attested=written_perm,
+            user_consent_attested=user_consent,
+            read_scope_granted=True,
+            write_scope_granted=False,
+            credential_ref=cred_ref,
+        )
+        try:
+            x_res = await self.x_tool_dispatcher.invoke(operation_id, call_args, x_ctx)
+        except XProviderError as exc:
+            raise ExecutorFailed(exc.code.value) from exc
+        except ValueError as exc:
+            raise ExecutorFailed(f"INVALID_ARGUMENTS:{exc}") from exc
+
+        fetched_at = datetime.now(UTC).isoformat()
+        items: list[dict[str, Any]] = []
+        items.extend(x_res.posts)
+        items.extend(x_res.users)
+        items.extend(x_res.trends)
+
+        first_ev = x_res.evidence_refs[0] if x_res.evidence_refs else None
+        ev_ref = EvidenceRef(
+            source_id=str(first_ev["source_id"]) if first_ev else f"x:{x_res.provider_id}:{operation_id}",
+            source_url=str(first_ev["source_url"]) if first_ev else f"https://x.com/i/x_v2/{operation_id}",
+            fetched_at=str(first_ev["fetched_at"]) if first_ev else fetched_at,
+            event_at=str(first_ev["event_at"]) if first_ev and first_ev.get("event_at") else None,
+            raw_ref=str(first_ev["raw_ref"]) if first_ev else f"x_v2:{operation_id}",
+            extractor_revision=(
+                str(first_ev["extractor_revision"])
+                if first_ev
+                else f"{x_res.provider_id}@{x_res.coverage.provider_version}"
+            ),
+        )
+        obs = NormalizedObservation(
+            status="partial" if x_res.coverage.partial else "ok",
+            provider_id=_X_V2_PROVIDER_ID,
+            operation_id=operation_id,
+            claim_kind="observed",
+            source_id=f"x:{x_res.provider_id}",
+            fetched_at=fetched_at,
+            event_at=ev_ref.event_at,
+            conditions={
+                "xProviderId": x_res.provider_id,
+                "purpose": x_res.purpose,
+                "promptInjectionQuarantined": x_res.prompt_injection_quarantined,
+                "detectedInjectionSignals": list(x_res.detected_injection_signals),
+                "warnings": list(x_res.warnings),
+                "evidenceRefs": list(x_res.evidence_refs),
+            },
+            items=items,
+            evidence=ev_ref,
+            pagination_coverage=PaginationCoverage(
+                pages_fetched=x_res.coverage.pages_read,
+                items_returned=x_res.coverage.returned_count,
+                truncated=x_res.coverage.partial,
+                truncated_reason=x_res.coverage.truncated_reason,
+                complete=x_res.coverage.complete,
+            ),
+            untrusted_data=True,
+        )
+        return obs.to_wire()
+
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         allowed, reason = connector_availability_decision(profile=config.profile())
         if not allowed:
@@ -184,6 +347,16 @@ class ConnectorToolExecutor:
         op_args = dict(args.get("arguments") or {})
         max_pages_ovr = args.get("maxPages")
         max_items_ovr = args.get("maxItems")
+
+        if provider_id == _X_V2_PROVIDER_ID:
+            return await self._execute_x_v2(
+                scope,
+                claim,
+                operation_id=operation_id,
+                op_args=op_args,
+                max_pages_ovr=max_pages_ovr,
+                max_items_ovr=max_items_ovr,
+            )
 
         exec_ctx = ConnectorExecutionContext(
             tenant_id=scope.tenant_id,

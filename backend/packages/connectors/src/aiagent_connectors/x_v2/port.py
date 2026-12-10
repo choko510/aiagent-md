@@ -247,8 +247,9 @@ class XProviderRegistry:
 class XProviderRouter:
     """Policy-enforcing, purpose-aware router across TwiFork, twscrape, and Official X API."""
 
-    def __init__(self, registry: XProviderRegistry) -> None:
+    def __init__(self, registry: XProviderRegistry, *, permission_authority: Any = None) -> None:
         self._registry = registry
+        self._permission_authority = permission_authority
 
     def _candidate_order(self, query: XResearchQuery, tenant_id: str) -> list[XProviderId]:
         if query.preferred_provider is not None:
@@ -283,13 +284,23 @@ class XProviderRouter:
                 capability=query.capability,
             )
 
-        if provider.requires_written_permission and not ctx.written_permission_attested:
-            raise XProviderError(
-                XErrorCode.BLOCKED_POLICY,
-                f"Provider {provider.provider_id} requires verified X written permission (fail-closed)",
-                provider_id=provider.provider_id,
-                capability=query.capability,
-            )
+        if provider.requires_written_permission:
+            if self._permission_authority is not None:
+                # X-P03: Never trust caller-supplied written_permission_attested; verify trusted admin record.
+                self._permission_authority.assert_permitted(
+                    tenant_id=ctx.tenant_id,
+                    owner_id=ctx.owner_id,
+                    workspace_id=ctx.workspace_id,
+                    provider_id=provider.provider_id,
+                    purpose=query.purpose,
+                )
+            elif not ctx.written_permission_attested:
+                raise XProviderError(
+                    XErrorCode.BLOCKED_POLICY,
+                    f"Provider {provider.provider_id} requires verified X written permission (fail-closed)",
+                    provider_id=provider.provider_id,
+                    capability=query.capability,
+                )
 
         if not ctx.user_consent_attested:
             raise XProviderError(
@@ -366,8 +377,13 @@ class XProviderRouter:
             self._registry.rate_budget.check_and_consume(ctx.tenant_id, pid)
 
             try:
+                eff_ctx = (
+                    ctx.model_copy(update={"written_permission_attested": True})
+                    if (provider.requires_written_permission and self._permission_authority is not None)
+                    else ctx
+                )
                 result = await asyncio.wait_for(
-                    provider.execute(query, ctx),
+                    provider.execute(query, eff_ctx),
                     timeout=query.budget.timeout_s,
                 )
             except TimeoutError as exc:

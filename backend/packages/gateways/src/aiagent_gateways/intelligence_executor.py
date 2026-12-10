@@ -1,11 +1,13 @@
-"""Gateway-mediated, owner-scoped read-only Intelligence Foundation executor."""
+"""Gateway-mediated, owner-scoped read-only Intelligence Foundation executor (with X Deep Research)."""
 
 from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
+from aiagent_connectors.x_v2.contracts import XExecutionContext, XProviderError, XProviderId
+from aiagent_connectors.x_v2.port import XProviderRouter
 from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
@@ -24,6 +26,7 @@ from aiagent_intelligence import (
     SourceRecord,
     intelligence_availability_decision,
 )
+from aiagent_intelligence.x_research import XDeepResearchPipeline, XResearchBudget
 
 from .executors import Destination, ExecutorFailed
 
@@ -38,11 +41,13 @@ class IntelligenceToolExecutor:
         store: IntelligenceStore | None = None,
         web_artifact_store: Any = None,
         mmi_store: Any = None,
+        x_router: XProviderRouter | None = None,
     ) -> None:
         self.db = db
         self._store = store
         self._web_artifact_store = web_artifact_store
         self._mmi_store = mmi_store
+        self._x_router = x_router
         self.context: dict[str, dict[str, Any]] = {}
 
     def destination(self) -> Destination | None:
@@ -93,6 +98,76 @@ class IntelligenceToolExecutor:
         )
         return principal, self._store or InMemoryIntelligenceStore(), None
 
+    def _recheck_run_fence(self, claim: Claim | None, principal: Principal) -> None:
+        if self.db is not None and claim is not None:
+            with self.db.tx(tenant=claim.tenant_id) as c:
+                try:
+                    control.check_current(c, claim, for_update=True)
+                except control.ControlError as exc:
+                    raise ExecutorFailed(exc.code) from exc
+                if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, principal.workspace_id):
+                    raise ExecutorFailed("SCOPE_REVOKED")
+
+    async def _run_x_deep_research(self, ctx: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+        allowed, reason = intelligence_availability_decision(profile=config.profile())
+        if not allowed:
+            raise ExecutorFailed(reason)
+        if self._x_router is None:
+            raise ExecutorFailed("X_RESEARCH_ROUTER_UNCONFIGURED")
+
+        principal, store, claim = await asyncio.to_thread(self._resolve_principal_and_store, ctx)
+        service = IntelligenceService(store=store)
+
+        topic = str(args.get("xQuery") or args.get("query") or "").strip()
+        if not topic:
+            raise ExecutorFailed("X_RESEARCH_TOPIC_REQUIRED")
+
+        raw_provider = args.get("xProvider")
+        preferred_provider: XProviderId | None = None
+        if raw_provider in ("twifork", "twscrape", "official_x_api"):
+            preferred_provider = raw_provider
+
+        max_cand = int(args.get("maxCandidates") or 50)
+        budget = XResearchBudget(
+            max_queries=min(4, max(1, int(args.get("maxQueries") or 4))),
+            max_total_posts=min(max(1, max_cand), 500),
+            max_posts_per_query=min(max(1, max_cand), 500),
+        )
+
+        x_ctx = XExecutionContext(
+            tenant_id=principal.tenant_id,
+            owner_id=principal.owner_user_id,
+            workspace_id=principal.workspace_id,
+            run_id=claim.run_id if claim is not None else None,
+            run_lease_epoch=claim.lease_epoch if claim is not None else None,
+            expected_lease_epoch=claim.lease_epoch if claim is not None else None,
+            written_permission_attested=False,  # X-P03: enforced by XPermissionAuthority
+            user_consent_attested=True,
+            read_scope_granted=True,
+            write_scope_granted=False,
+            credential_ref=str(args["credentialRef"]) if args.get("credentialRef") else None,
+        )
+
+        pipeline = XDeepResearchPipeline(self._x_router, intelligence_service=service)
+        try:
+            report = await pipeline.run(
+                topic,
+                x_ctx,
+                budget=budget,
+                preferred_provider=preferred_provider,
+            )
+        except XProviderError as exc:
+            raise ExecutorFailed(exc.code.value) from exc
+        except IntelligenceError as exc:
+            raise ExecutorFailed(exc.code) from exc
+
+        await asyncio.to_thread(self._recheck_run_fence, claim, principal)
+        return {
+            "untrustedData": True,
+            "action": "x_deep_research",
+            "result": report.model_dump(mode="json"),
+        }
+
     def _run_sync(self, ctx: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         allowed, reason = intelligence_availability_decision(profile=config.profile())
         if not allowed:
@@ -139,7 +214,16 @@ class IntelligenceToolExecutor:
                 res = {"profiles": service.get_reliability_summary(principal)}
             elif action == "radar":
                 query = str(args.get("query") or "discovery")
-                kind = str(args.get("entityKind") or "product")
+                kind: Literal[
+                    "product",
+                    "hotel_property",
+                    "hotel_rate",
+                    "organization",
+                    "retailer_storefront",
+                    "public_person",
+                    "service",
+                    "topic",
+                ] = args.get("entityKind") or "product"
                 regions = tuple(str(r) for r in (args.get("regions") or ["JP"]))
                 max_cand = int(args.get("maxCandidates") or 50)
                 now = datetime.now(UTC)
@@ -149,7 +233,7 @@ class IntelligenceToolExecutor:
                     owner_user_id=principal.owner_user_id,
                     workspace_id=principal.workspace_id,
                     goal_revision=claim.goal_revision if claim is not None else 1,
-                    target_classes=(kind,),  # type: ignore[arg-type]
+                    target_classes=(kind,),
                     regions=regions,
                     slots=(
                         DiscoverySlot(
@@ -157,7 +241,7 @@ class IntelligenceToolExecutor:
                             strategy="search_expansion",
                             query=query,
                             region=regions[0],
-                            entity_kind=kind,  # type: ignore[arg-type]
+                            entity_kind=kind,
                             is_exploration=True,
                         ),
                     ),
@@ -175,15 +259,7 @@ class IntelligenceToolExecutor:
         except IntelligenceError as exc:
             raise ExecutorFailed(exc.code) from exc
 
-        if self.db is not None and claim is not None:
-            with self.db.tx(tenant=claim.tenant_id) as c:
-                try:
-                    control.check_current(c, claim, for_update=True)
-                except control.ControlError as exc:
-                    raise ExecutorFailed(exc.code) from exc
-                if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, principal.workspace_id):
-                    raise ExecutorFailed("SCOPE_REVOKED")
-
+        self._recheck_run_fence(claim, principal)
         return {
             "untrustedData": True,
             "action": action,
@@ -193,6 +269,8 @@ class IntelligenceToolExecutor:
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         del permit
         ctx = self.context.pop(effect_key, {})
+        if str(args.get("action") or "") == "x_deep_research":
+            return await self._run_x_deep_research(ctx, args)
         return await asyncio.to_thread(self._run_sync, ctx, args)
 
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:

@@ -1,0 +1,588 @@
+"""R12/R13 Real PostgreSQL 15.20 durability, RLS isolation, concurrency, and restart-recovery tests.
+
+Requires ``DATABASE_URL`` (or ``AIAGENT_TEST_DATABASE_URL``) pointing to a migrated PostgreSQL
+database (``APP_SCHEMA_VERSION >= 62``). Automatically skipped when no PostgreSQL DSN is set.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import os
+import secrets
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from aiagent_connectors.credentials import CredentialVaultCrypto, SecretMaterial
+from aiagent_connectors.store import PostgresConnectorStore
+from aiagent_connectors.x_v2.browser_handoff_bridge import PostgresBrowserHandoffBridge
+from aiagent_connectors.x_v2.contracts import XErrorCode, XProviderError
+from aiagent_connectors.x_v2.permission_authority import (
+    PostgresXPermissionStore,
+    XPermissionAuthority,
+    verify_tenant_admin,
+)
+from aiagent_connectors.x_v2.pg_credential_store import PostgresXCredentialBrokerAdapter
+from aiagent_connectors.x_v2.pg_write_bridge import (
+    PostgresXApprovalEffectBridge,
+    PostgresXEffectLedger,
+)
+from aiagent_core.db import Database
+from aiagent_domain import uuid7
+from aiagent_event_ingestion.contracts import NormalizedExternalEvent
+from aiagent_event_ingestion.x_v2_monitor import (
+    XMonitorCursor,
+    XMonitorEvent,
+    XMonitorSubscription,
+)
+from aiagent_event_ingestion.x_v2_pg_store import PostgresXMonitorStore
+
+_TEST_DSN = os.environ.get("AIAGENT_TEST_DATABASE_URL") or os.environ.get("DATABASE_URL") or ""
+pytestmark = pytest.mark.skipif(not _TEST_DSN, reason="PostgreSQL DATABASE_URL not configured")
+
+
+def _make_vault() -> CredentialVaultCrypto:
+    return CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
+
+
+@pytest.fixture
+def pg_db():
+    db = Database(_TEST_DSN)
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _seed_tenant_and_users(db: Database) -> dict[str, str]:
+    """Create two isolated tenants with admin/member users, workspaces, tasks, and runs for FK integrity."""
+    t1 = uuid7()
+    t2 = uuid7()
+    admin1 = uuid7()
+    member1 = uuid7()
+    member2 = uuid7()
+    ws1 = uuid7()
+    ws2 = uuid7()
+    task1 = uuid7()
+    run1 = uuid7()
+    with db.tx() as c:
+        for tid in (t1, t2):
+            c.execute("INSERT INTO agent.tenants(id) VALUES (%s)", (tid,))
+        for uid in (admin1, member1, member2):
+            c.execute("INSERT INTO agent.users(id) VALUES (%s)", (uid,))
+    with db.tx(tenant=t1) as c:
+        c.execute(
+            "INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s, %s, 'admin')",
+            (t1, admin1),
+        )
+        c.execute(
+            "INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s, %s, 'member')",
+            (t1, member1),
+        )
+        c.execute(
+            "INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s, %s, %s)",
+            (t1, ws1, member1),
+        )
+        c.execute(
+            "INSERT INTO agent.tasks(tenant_id, id, owner_user_id, workspace_id, profile_code, status_code)"
+            " VALUES (%s, %s, %s, %s, 'default', 'RUNNING')",
+            (t1, task1, member1, ws1),
+        )
+        c.execute(
+            "INSERT INTO agent.task_goal_revisions(tenant_id, task_id, revision, goal_text, goal_sha256, created_by_user_id)"
+            " VALUES (%s, %s, 1, 'x-connector-test', %s, %s)",
+            (t1, task1, "b" * 64, member1),
+        )
+        c.execute(
+            "INSERT INTO agent.runs(tenant_id, id, task_id, attempt_no, input_goal_revision, lease_epoch, status_code)"
+            " VALUES (%s, %s, %s, 1, 1, 1, 'RUNNING')",
+            (t1, run1, task1),
+        )
+        c.execute(
+            "UPDATE agent.tasks SET active_run_id=%s WHERE tenant_id=%s AND id=%s",
+            (run1, t1, task1),
+        )
+    with db.tx(tenant=t2) as c:
+        c.execute(
+            "INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s, %s, 'member')",
+            (t2, member2),
+        )
+        c.execute(
+            "INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s, %s, %s)",
+            (t2, ws2, member2),
+        )
+    return {
+        "t1": t1,
+        "t2": t2,
+        "admin1": admin1,
+        "member1": member1,
+        "member2": member2,
+        "ws1": ws1,
+        "ws2": ws2,
+        "task1": task1,
+        "run1": run1,
+    }
+
+
+def test_r12_pg_permission_authority_admin_rls_and_restart(pg_db: Database) -> None:
+    db = pg_db
+    ids = _seed_tenant_and_users(db)
+
+    assert verify_tenant_admin(db, ids["t1"], ids["admin1"]) is True
+    assert verify_tenant_admin(db, ids["t1"], ids["member1"]) is False
+    assert verify_tenant_admin(db, ids["t2"], ids["admin1"]) is False
+
+    auth1 = XPermissionAuthority(
+        store=PostgresXPermissionStore(db),
+        admin_verifier=lambda t, u: verify_tenant_admin(db, t, u),
+    )
+
+    with pytest.raises(XProviderError) as exc_non_admin:
+        auth1.issue_permission(
+            tenant_id=ids["t1"],
+            owner_id=ids["member1"],
+            workspace_id=ids["ws1"],
+            provider_id="twifork",
+            purpose="chat",
+            evidence_ref="legal-ref-001",
+            reviewed_by=ids["member1"],
+            expires_at=(datetime.now(UTC) + timedelta(days=30)).isoformat(),
+        )
+    assert exc_non_admin.value.code == XErrorCode.BLOCKED_POLICY
+
+    rec = auth1.issue_permission(
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        workspace_id=ids["ws1"],
+        provider_id="twifork",
+        purpose="chat",
+        evidence_ref="legal-ref-002",
+        reviewed_by=ids["admin1"],
+        expires_at=(datetime.now(UTC) + timedelta(days=30)).isoformat(),
+    )
+    assert rec.reviewed_by == ids["admin1"]
+
+    # Process restart simulation: brand-new XPermissionAuthority reads from PostgreSQL
+    auth2 = XPermissionAuthority(
+        store=PostgresXPermissionStore(db),
+        admin_verifier=lambda t, u: verify_tenant_admin(db, t, u),
+    )
+    verified = auth2.assert_permitted(
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        workspace_id=ids["ws1"],
+        provider_id="twifork",
+        purpose="chat",
+    )
+    assert verified.permission_id == rec.permission_id
+
+    # Cross-tenant isolation: t2 cannot see t1's permission
+    with pytest.raises(XProviderError) as exc_cross:
+        auth2.assert_permitted(
+            tenant_id=ids["t2"],
+            owner_id=ids["member1"],
+            workspace_id=ids["ws1"],
+            provider_id="twifork",
+            purpose="chat",
+        )
+    assert exc_cross.value.code == XErrorCode.BLOCKED_POLICY
+
+    # Revoke takes effect immediately
+    auth2.revoke_permission(
+        ids["t1"],
+        ids["member1"],
+        "twifork",
+        revoked_by=ids["admin1"],
+        workspace_id=ids["ws1"],
+    )
+    with pytest.raises(XProviderError) as exc_revoked:
+        auth2.assert_permitted(
+            tenant_id=ids["t1"],
+            owner_id=ids["member1"],
+            workspace_id=ids["ws1"],
+            provider_id="twifork",
+            purpose="chat",
+        )
+    assert exc_revoked.value.code == XErrorCode.BLOCKED_POLICY
+
+
+def test_r12_pg_credential_broker_restart_cas_rotation_rls_and_revocation(pg_db: Database) -> None:
+    db = pg_db
+    ids = _seed_tenant_and_users(db)
+    vault = _make_vault()
+
+    broker1 = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(db), crypto=vault)
+    mat1 = SecretMaterial(
+        credential_type="session_ref",
+        _cookies={"auth_token": "tok_secret_1", "ct0": "ct0_secret_1"},
+    )
+    meta1, conn1 = broker1.store_session_credential(
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        workspace_id=ids["ws1"],
+        provider_id="twifork",
+        material=mat1,
+    )
+    assert meta1.secret_version == 1
+    assert meta1.credential_ref
+    assert conn1.status == "active"
+
+    # Raw DB ciphertext must NOT contain plaintext cookies
+    ct = broker1.inspect_ciphertext(
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        workspace_id=ids["ws1"],
+        credential_ref=meta1.credential_ref,
+    )
+    assert ct is not None
+    assert b"tok_secret_1" not in ct
+
+    # Process restart: new broker instance recovers decrypted cookies from PostgreSQL
+    broker2 = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(db), crypto=vault)
+    meta_loaded, mat_loaded = broker2.load_session_credential(
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        workspace_id=ids["ws1"],
+        provider_id="twifork",
+        credential_ref=meta1.credential_ref,
+    )
+    assert meta_loaded.secret_version == 1
+    assert json.loads(mat_loaded.to_sealed_json().decode("utf-8"))["cookies"]["auth_token"] == "tok_secret_1"  # noqa: S105
+
+    # Cross-tenant RLS isolation: t2 cannot load t1's credential_ref
+    with pytest.raises(XProviderError):
+        broker2.load_session_credential(
+            tenant_id=ids["t2"],
+            owner_id=ids["member2"],
+            workspace_id=ids["ws2"],
+            provider_id="twifork",
+            credential_ref=meta1.credential_ref,
+        )
+
+    # CAS rotation: stale expected_version fails, current version succeeds
+    mat2 = SecretMaterial(
+        credential_type="session_ref",
+        _cookies={"auth_token": "tok_secret_2", "ct0": "ct0_secret_2"},
+    )
+    with pytest.raises(XProviderError):
+        broker2.store_session_credential(
+            tenant_id=ids["t1"],
+            owner_id=ids["member1"],
+            workspace_id=ids["ws1"],
+            provider_id="twifork",
+            material=mat2,
+            credential_ref=meta1.credential_ref,
+            expected_version=99,
+        )
+    meta2, _ = broker2.store_session_credential(
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        workspace_id=ids["ws1"],
+        provider_id="twifork",
+        material=mat2,
+        credential_ref=meta1.credential_ref,
+        expected_version=1,
+    )
+    assert meta2.secret_version == 2
+
+    # Atomic revocation wipes credential & blocks subsequent loads
+    broker2.revoke_session_credential(
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        workspace_id=ids["ws1"],
+        provider_id="twifork",
+        credential_ref=meta2.credential_ref,
+    )
+    with pytest.raises(XProviderError):
+        broker2.load_session_credential(
+            tenant_id=ids["t1"],
+            owner_id=ids["member1"],
+            workspace_id=ids["ws1"],
+            provider_id="twifork",
+            credential_ref=meta2.credential_ref,
+        )
+
+
+def test_r12_pg_browser_handoff_bridge_takeover_and_storage_wipe(pg_db: Database) -> None:
+    db = pg_db
+    ids = _seed_tenant_and_users(db)
+
+    # Create a real browser_sessions row bound to task1
+    browser_session_id = uuid7()
+    with db.tx(tenant=ids["t1"]) as c:
+        c.execute(
+            "INSERT INTO agent.browser_sessions("
+            " tenant_id, id, owner_user_id, task_id, run_id, goal_revision, lease_epoch, mode, state)"
+            " VALUES (%s, %s, %s, %s, %s, 1, 1, 'AGENT', 'ACTIVE')",
+            (ids["t1"], browser_session_id, ids["member1"], ids["task1"], ids["run1"]),
+        )
+
+    bridge = PostgresBrowserHandoffBridge(db=db, storage_keyring={"v1": secrets.token_bytes(32)})
+    handoff_id = uuid7()
+    binding = bridge.start_takeover_handoff(
+        handoff_id=handoff_id,
+        browser_session_id=browser_session_id,
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        workspace_id=ids["ws1"],
+        provider_id="twifork",
+    )
+    assert binding.browser_session_id == browser_session_id
+    assert binding.task_id == ids["task1"] and binding.consumed is False
+
+    # Store encrypted storage_state using browser-storage-v1 AAD
+    sample_state = {
+        "cookies": [
+            {"name": "auth_token", "value": "br_tok_999", "domain": ".x.com", "path": "/"},
+            {"name": "ct0", "value": "br_ct0_999", "domain": ".x.com", "path": "/"},
+        ]
+    }
+    bridge.store_takeover_storage_state(
+        handoff_id=handoff_id,
+        tenant_id=ids["t1"],
+        owner_id=ids["member1"],
+        storage_state=sample_state,
+        current_url="https://x.com/home",
+    )
+
+    # Fetch storage_state via server-side bridge and verify automatic storage wipe in agent.browser_sessions
+    fetched = asyncio.run(
+        bridge.storage_state_fetcher(
+            handoff_id,
+            ids["t1"],
+            ids["member1"],
+            browser_session_id,
+            workspace_id=ids["ws1"],
+        )
+    )
+    assert len(fetched["cookies"]) == 2
+    assert any(c["name"] == "auth_token" and c["value"] == "br_tok_999" for c in fetched["cookies"])
+
+    with db.tx(tenant=ids["t1"]) as c:
+        row = c.execute(
+            "SELECT storage_state_ciphertext, state FROM agent.browser_sessions WHERE id=%s",
+            (browser_session_id,),
+        ).fetchone()
+    assert row is not None
+    assert row["storage_state_ciphertext"] is None
+
+
+def test_r13_pg_monitor_store_lease_contention_restart_cursor_and_single_tx_dispatch(pg_db: Database) -> None:
+    db = pg_db
+    ids = _seed_tenant_and_users(db)
+    t1, u1, ws1 = ids["t1"], ids["member1"], ids["ws1"]
+
+    store1 = PostgresXMonitorStore(db, tenant_id=t1)
+    now = datetime.now(UTC)
+    sub = XMonitorSubscription(
+        subscription_id=uuid7(),
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        transport="x_twifork_poll",
+        provider_id="twifork",
+        monitor_kind="keyword_watch",
+        query="aiagent-pg-test",
+        interval_s=60.0,
+        status="active",
+        generation=1,
+        created_at=now,
+        updated_at=now,
+    )
+    store1.save_subscription(sub)
+
+    # Multi-worker concurrent lease contention: exactly 1 of 4 workers wins!
+    def _try_win(worker_idx: int) -> bool:
+        s = PostgresXMonitorStore(db, tenant_id=t1)
+        lease = s.try_acquire_poll_lease(
+            sub.subscription_id,
+            worker_id=f"worker-{worker_idx}",
+            ttl_s=60.0,
+            now=now,
+        )
+        return lease is not None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_try_win, range(4)))
+    assert results.count(True) == 1
+    assert results.count(False) == 3
+
+    # Lease expiry takeover works after TTL elapses
+    later = now + timedelta(seconds=65)
+    takeover = store1.try_acquire_poll_lease(sub.subscription_id, worker_id="worker-recovery", ttl_s=60.0, now=later)
+    assert takeover is not None
+
+    # Cursor persistence across process restart
+    store1.save_cursor(
+        sub.subscription_id,
+        XMonitorCursor(latest_seen_post_id="1900000000000000001", last_complete_poll_at=later),
+    )
+    store2 = PostgresXMonitorStore(db, tenant_id=t1)
+    recovered_sub = store2.get_subscription(sub.subscription_id)
+    recovered_cursor = store2.get_cursor(sub.subscription_id)
+    assert recovered_sub is not None
+    assert recovered_sub.query == "aiagent-pg-test"
+    assert recovered_cursor.latest_seen_post_id == "1900000000000000001"
+
+    # Single-transaction Task + Outbox + Dispatch receipt + Deduplication
+    dedup_key = f"x-dedup-{uuid7()}"
+    norm = NormalizedExternalEvent(
+        subscription_id=recovered_sub.subscription_id,
+        subscription_generation=recovered_sub.generation,
+        provider="x",
+        transport="connector_poll",
+        native_event_id="1900000000000000002",
+        event_type="x.post.observed",
+        post_kind="original",
+        actor_stable_id="123456",
+        source_created_at=later,
+        fetched_at=later,
+        received_at=later,
+        source_url="https://x.com/tester/status/1900000000000000002",
+        content_excerpt="hello pg monitor",
+    )
+    ev = XMonitorEvent(
+        event_id=uuid7(),
+        subscription_id=recovered_sub.subscription_id,
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        generation=recovered_sub.generation,
+        transport="x_twifork_poll",
+        provider_id="twifork",
+        monitor_kind="keyword_watch",
+        dedup_key=dedup_key,
+        post_id="1900000000000000002",
+        author_user_id="123456",
+        author_username="tester",
+        text="hello pg monitor",
+        source_url="https://x.com/tester/status/1900000000000000002",
+        created_at=later.isoformat(),
+        retrieved_at=later.isoformat(),
+        normalized_event=norm,
+    )
+    disp1 = store2.dispatch_event_to_task_tx(
+        subscription_id=recovered_sub.subscription_id,
+        expected_generation=recovered_sub.generation,
+        event=ev,
+        goal="Investigate X keyword match",
+    )
+    assert disp1 is not None
+    assert disp1["task_id"]
+
+    # Duplicate event with same dedup_key returns the exact same task_id idempotently (zero duplicate tasks!)
+    disp2 = store2.dispatch_event_to_task_tx(
+        subscription_id=recovered_sub.subscription_id,
+        expected_generation=recovered_sub.generation,
+        event=ev,
+        goal="Investigate X keyword match",
+    )
+    assert disp2 is not None
+    assert disp2["task_id"] == disp1["task_id"]
+    assert disp2["dispatch_id"] == disp1["dispatch_id"]
+
+    # Verify rows exist in agent.tasks and agent.outbox_messages (exactly 1 task, 1 outbox message)
+    with db.tx(tenant=t1) as c:
+        t_row = c.execute("SELECT id, status_code FROM agent.tasks WHERE id=%s", (disp1["task_id"],)).fetchone()
+        o_rows = c.execute(
+            "SELECT id, topic FROM agent.outbox_messages WHERE tenant_id=%s AND topic='run'",
+            (t1,),
+        ).fetchall()
+    assert t_row is not None
+    assert len(o_rows) >= 1
+
+
+def test_r13_pg_approval_effect_ledger_race_unknown_and_reconciliation(pg_db: Database) -> None:
+    db = pg_db
+    ids = _seed_tenant_and_users(db)
+    t1, u1, task1, run1 = ids["t1"], ids["member1"], ids["task1"], ids["run1"]
+
+    bridge1 = PostgresXApprovalEffectBridge(db)
+    intent_id = uuid7()
+    approval_id = uuid7()
+    idem_key = f"idem-{uuid7()}"
+    args_hash = "a" * 64
+    now = datetime.now(UTC)
+
+    # Seed real tool_intent + approved approval_record in PostgreSQL
+    with db.tx(tenant=t1) as c:
+        c.execute(
+            "INSERT INTO agent.tool_intents("
+            " tenant_id, id, task_id, run_id, tool_key, invocation_key, request_sha256,"
+            " request_schema_version, safe_arguments_json, risk_class, goal_revision, status_code, stream)"
+            " VALUES (%s, %s, %s, %s, 'x.create_post', %s, %s, 1, '{}'::jsonb, 'external_irreversible', 1, 'PENDING_APPROVAL', false)",
+            (t1, intent_id, task1, run1, idem_key, args_hash),
+        )
+        c.execute(
+            "INSERT INTO agent.approval_records("
+            " tenant_id, id, tool_intent_id, task_id, run_id, owner_user_id, tool_key,"
+            " request_sha256, goal_revision, safe_summary, decision_code, decided_by_json, expires_at, decided_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, 'x.create_post', %s, 1, 'Create X post', 'APPROVED',"
+            " jsonb_build_object('user_id', %s::text), %s, %s)",
+            (t1, approval_id, intent_id, task1, run1, u1, args_hash, u1, now + timedelta(minutes=10), now),
+        )
+
+    # Forged approval_id that does NOT exist in PostgreSQL is rejected
+    with pytest.raises(XProviderError):
+        bridge1.verify_and_reserve_write_tx(
+            tenant_id=t1,
+            owner_user_id=u1,
+            approval_id=uuid7(),
+            tool_intent_id=intent_id,
+            effect_key=f"idem-forged-{uuid7()}",
+            request_sha256=args_hash,
+            expected_goal_revision=1,
+            run_lease_epoch=1,
+        )
+
+    # Concurrent reservation race on the SAME approval_id: exactly 1 succeeds to SENDING!
+    def _race_reserve(idx: int) -> tuple[str, int]:
+        b = PostgresXApprovalEffectBridge(db)
+        try:
+            res = b.verify_and_reserve_write_tx(
+                tenant_id=t1,
+                owner_user_id=u1,
+                approval_id=approval_id,
+                tool_intent_id=intent_id,
+                effect_key=idem_key,
+                request_sha256=args_hash,
+                expected_goal_revision=1,
+                run_lease_epoch=1,
+            )
+            return ("SENDING", int(res.fence_token))
+        except XProviderError as exc:
+            return (f"ERR:{exc.code.value}", 0)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(_race_reserve, range(4)))
+    winners = [tok for status, tok in outcomes if status == "SENDING"]
+    assert len(winners) == 1
+    fence_token = winners[0]
+
+    # Mark UNKNOWN (simulating timeout/crash mid-send) -> persists across process restart
+    bridge1.mark_unknown_tx(
+        tenant_id=t1,
+        tool_intent_id=intent_id,
+        fence_token=fence_token,
+        error_detail="network_timeout_after_send",
+    )
+    bridge2 = PostgresXApprovalEffectBridge(db)
+    ledger2 = PostgresXEffectLedger(bridge2)
+    rec_after_restart = ledger2.get(t1, idem_key)
+    assert rec_after_restart is not None
+    assert rec_after_restart.state == "UNKNOWN"
+
+    # Reconcile UNKNOWN -> COMMITTED with confirmed external_post_id
+    reconciled = bridge2.reconcile_unknown_tx(
+        tenant_id=t1,
+        tool_intent_id=intent_id,
+        reconciled_sent=True,
+        external_receipt_ref="1900000000000009999",
+        evidence_summary="Verified on timeline",
+    )
+    assert reconciled == "RECONCILED_SENT"
+    rec_final = ledger2.get(t1, idem_key)
+    assert rec_final is not None
+    assert rec_final.state == "COMMITTED"
+    assert rec_final.receipt is not None and rec_final.receipt.reconciled_from_unknown is True

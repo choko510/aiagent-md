@@ -83,6 +83,7 @@ class EventWorkerSupervisor:
         connector_pollers: Mapping[str, ConnectorPollPort] | None = None,
         availability_fn: Callable[[], tuple[bool, str]] | None = None,
         governor: Any | None = None,
+        x_monitor_service_getter: Callable[[], Any | None] | None = None,
     ) -> None:
         self.store = store
         self._db = db
@@ -98,6 +99,7 @@ class EventWorkerSupervisor:
             lambda: event_ingestion_availability_decision(profile=config.profile())
         )
         self._governor = governor
+        self._x_monitor_service_getter = x_monitor_service_getter
 
         self.stop_event = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -277,6 +279,35 @@ class EventWorkerSupervisor:
                 now=now,
             )
 
+    def _poll_x_monitors_for_tenant(self, x_mon: Any, tenant_id: str, *, now: datetime) -> int:
+        """Poll due X Connector 2.0 autonomous monitor subscriptions for a tenant under worker lease."""
+        from aiagent_connectors.x_v2.contracts import XExecutionContext
+
+        subs = x_mon.list_subscriptions(tenant_id=tenant_id)
+        polled = 0
+        for sub in subs:
+            if self.stop_event.is_set():
+                break
+            if getattr(sub, "status", None) != "active":
+                continue
+            ctx = XExecutionContext(
+                tenant_id=sub.tenant_id,
+                owner_id=sub.owner_id,
+                workspace_id=sub.workspace_id,
+                purpose="monitoring",
+            )
+            outcome = asyncio.run(
+                x_mon.poll_once(
+                    sub.subscription_id,
+                    ctx,
+                    worker_id=self.worker_id,
+                    now=now,
+                )
+            )
+            if getattr(outcome, "polled", False):
+                polled += 1
+        return polled
+
     def run_poll_cycle(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Run one bounded round-robin poll cycle across tenants, updating health and surfacing errors."""
         if self.stop_event.is_set():
@@ -334,6 +365,19 @@ class EventWorkerSupervisor:
                         err_msg = f"poll tenant={tid}: {type(exc).__name__}: {redact_secrets(str(exc))[:180]}"
                         _LOG.warning("connector poll failed: %s", err_msg)
                         cycle_errors.append(err_msg)
+
+            if self._x_monitor_service_getter is not None:
+                x_mon = self._x_monitor_service_getter()
+                if x_mon is not None:
+                    for tid in ordered:
+                        if self.stop_event.is_set() or tid is None:
+                            continue
+                        try:
+                            self._poll_x_monitors_for_tenant(x_mon, tid, now=eval_now)
+                        except Exception as exc:
+                            err_msg = f"x_monitor tenant={tid}: {type(exc).__name__}: {redact_secrets(str(exc))[:180]}"
+                            _LOG.warning("x monitor poll failed: %s", err_msg)
+                            cycle_errors.append(err_msg)
 
             # Multi-round round-robin fairness: serve 1 receipt per tenant per pass up to batch_size.
             active_tenants = list(ordered)

@@ -428,22 +428,43 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
 
     from aiagent_connectors.credentials import CredentialVaultCrypto
     from aiagent_connectors.service import connector_availability_decision
+    from aiagent_connectors.x_v2.composition import XConnectorRuntimeBundle, build_x_connector_bundle
+    from aiagent_connectors.x_v2.contracts import XProviderError
+    from aiagent_intelligence import intelligence_availability_decision
 
     conn_ok, _ = connector_availability_decision(profile=config.profile())
+    intel_ok, _ = intelligence_availability_decision(profile=config.profile())
+
+    x_bundle: XConnectorRuntimeBundle | None = None
+    crypto: CredentialVaultCrypto | None = None
+    if db is not None and (conn_ok or intel_ok):
+        crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
+        try:
+            x_bundle = build_x_connector_bundle(
+                profile=config.profile(),
+                crypto=crypto,
+                egress_proxy_url=proxy_url,
+            )
+        except XProviderError:
+            x_bundle = None
+
     if db is not None and conn_ok:
         from .connector_executor import ConnectorToolExecutor
 
-        crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
-        out["connector"] = ConnectorToolExecutor(db, proxy_url=proxy_url, crypto=crypto, sentinel=sentinel)
+        out["connector"] = ConnectorToolExecutor(
+            db,
+            proxy_url=proxy_url,
+            crypto=crypto,
+            sentinel=sentinel,
+            x_bundle=x_bundle,
+        )
 
-    from aiagent_intelligence import intelligence_availability_decision
-
-    intel_ok, _ = intelligence_availability_decision(profile=config.profile())
     if intel_ok and db is not None:
         from .intelligence_executor import IntelligenceToolExecutor
 
         out["intelligence"] = IntelligenceToolExecutor(
             db,
             web_artifact_store=web_exec.service.store if web_exec is not None else None,
+            x_router=x_bundle.router if x_bundle is not None else None,
         )
     return out

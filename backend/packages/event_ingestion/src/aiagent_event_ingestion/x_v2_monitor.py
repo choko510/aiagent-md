@@ -1017,6 +1017,19 @@ class XAutonomousMonitorService:
             raise EventNotFoundError("SUBSCRIPTION_NOT_FOUND", detail=subscription_id)
         return sub
 
+    def list_subscriptions(
+        self,
+        *,
+        tenant_id: str | None = None,
+        owner_id: str | None = None,
+    ) -> list[XMonitorSubscription]:
+        subs = self._store.list_subscriptions()
+        if tenant_id is not None:
+            subs = [sub for sub in subs if sub.tenant_id == tenant_id]
+        if owner_id is not None:
+            subs = [sub for sub in subs if sub.owner_id == owner_id]
+        return subs
+
     def pause_subscription(self, subscription_id: str, *, reason: str = "user_paused") -> XMonitorSubscription:
         sub = self.get_subscription(subscription_id)
         if sub.status in {"stopped", "expired"}:
