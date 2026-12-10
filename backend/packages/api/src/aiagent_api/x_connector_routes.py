@@ -500,8 +500,7 @@ def create_x_connector_router(
             return [
                 _serialize_monitor(m)
                 for m in raw_mons
-                if (m.get("workspace_id") if isinstance(m, dict) else getattr(m, "workspace_id", workspace_id))
-                == workspace_id
+                if (m.get("workspace_id") if isinstance(m, dict) else getattr(m, "workspace_id", None)) == workspace_id
             ]
         if monitor_service is not None and hasattr(monitor_service, "list_subscriptions"):
             subs = monitor_service.list_subscriptions(
@@ -731,7 +730,7 @@ def create_x_connector_router(
                 status_code=400,
                 detail={
                     "code": XErrorCode.BLOCKED_POLICY.value,
-                    "message": "Official X API uses standard OAuth (/v1/connectors/oauth/start), not unofficial Browser Handoff",
+                    "message": "Official X API uses standard OAuth (/v1/connectors/providers/official_x_api/oauth/start), not unofficial Browser Handoff",
                 },
             )
         if eff_perm_auth is None:
@@ -770,9 +769,7 @@ def create_x_connector_router(
                 detail={"code": exc.code.value, "message": exc.message, "state": XConnectionState.BLOCKED_POLICY.value},
             ) from exc
         takeover_route = (
-            f"/v1/browser/sessions/{handoff.browser_session_id}/takeover/start"
-            if handoff.browser_session_id
-            else None
+            f"/v1/browser/sessions/{handoff.browser_session_id}/takeover/start" if handoff.browser_session_id else None
         )
         return {
             "provider_id": body.provider_id,
@@ -998,7 +995,17 @@ def create_x_connector_router(
             requested_owner_id=owner_id,
         )
         if callable(monitor_stop_fn):
-            stopped = monitor_stop_fn(auth_tenant, auth_owner, subscription_id)
+            if monitor_service is not None and hasattr(monitor_service, "get_subscription"):
+                _assert_monitor_owner(subscription_id, auth_tenant, auth_owner, str(caller_scope.workspace_id))
+            try:
+                stopped = monitor_stop_fn(
+                    auth_tenant,
+                    auth_owner,
+                    subscription_id,
+                    workspace_id=str(caller_scope.workspace_id),
+                )
+            except TypeError:
+                stopped = monitor_stop_fn(auth_tenant, auth_owner, subscription_id)
             return {"subscription_id": subscription_id, "stopped": bool(stopped)}
         _assert_monitor_owner(subscription_id, auth_tenant, auth_owner, str(caller_scope.workspace_id))
         sub = monitor_service.stop_subscription(subscription_id, reason="user_stopped")

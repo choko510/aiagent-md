@@ -111,10 +111,20 @@ def _seed_tenant_user_two_workspaces(db: DB) -> tuple[str, str, str, str, str]:
         c.execute("INSERT INTO agent.users(id) VALUES (%s)", (admin_id,))
         c.execute("INSERT INTO agent.users(id) VALUES (%s)", (user_id,))
     with db.tx(tenant=tenant_id) as c:
-        c.execute("INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s, %s, 'admin')", (tenant_id, admin_id))
-        c.execute("INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s, %s, 'member')", (tenant_id, user_id))
-        c.execute("INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s, %s, %s)", (tenant_id, ws1, user_id))
-        c.execute("INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s, %s, %s)", (tenant_id, ws2, user_id))
+        c.execute(
+            "INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s, %s, 'admin')",
+            (tenant_id, admin_id),
+        )
+        c.execute(
+            "INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s, %s, 'member')",
+            (tenant_id, user_id),
+        )
+        c.execute(
+            "INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s, %s, %s)", (tenant_id, ws1, user_id)
+        )
+        c.execute(
+            "INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s, %s, %s)", (tenant_id, ws2, user_id)
+        )
     return tenant_id, admin_id, user_id, ws1, ws2
 
 
@@ -386,7 +396,9 @@ def test_r19_f02_and_f03_product_api_contracts_and_browser_takeover_e2e(
     assert r_sub_bs.status_code == 403
 
     # Substituting another provider_id MUST be denied (403)
-    registry.register(_SentinelVerifyingFakeProvider("twscrape", sentinel=sentinel, account_id="91900001", username="r19f_user"))  # type: ignore[arg-type]
+    registry.register(
+        _SentinelVerifyingFakeProvider("twscrape", sentinel=sentinel, account_id="91900001", username="r19f_user")
+    )  # type: ignore[arg-type]
     r_sub_prov = client.post(
         "/v1/connectors/x/handoff/complete",
         json={"handoff_id": h3["handoff_id"], "browser_session_id": bsid3, "provider_id": "twscrape"},
@@ -449,13 +461,17 @@ def test_r19_f04_permission_race_and_concurrent_commit_safety_pg15(pg_db: DB) ->
         owner_id=user_id,
         workspace_id=ws1,
         provider_id="twifork",
-        material=SecretMaterial(credential_type="session_ref", _cookies={"auth_token": "healthy_tok", "ct0": "healthy_ct0"}),
+        material=SecretMaterial(
+            credential_type="session_ref", _cookies={"auth_token": "healthy_tok", "ct0": "healthy_ct0"}
+        ),
         connected_account_id="91900004",
         connected_username="healthy_acct",
     )
 
     # Scenario A: Concurrent permission revocation vs atomic commit (barrier-synchronized)
-    bs_a = bridge.provision_handoff_browser_session(tenant_id=tenant_id, owner_id=user_id, workspace_id=ws1, provider_id="twifork")
+    bs_a = bridge.provision_handoff_browser_session(
+        tenant_id=tenant_id, owner_id=user_id, workspace_id=ws1, provider_id="twifork"
+    )
     hid_a = f"xh_f04_a_{uuid7()}"
     bridge.start_takeover_handoff(
         handoff_id=hid_a,
@@ -467,13 +483,17 @@ def test_r19_f04_permission_race_and_concurrent_commit_safety_pg15(pg_db: DB) ->
         purpose="chat",
     )
     _seed_browser_cookies(pg_db, storage_keyring, tenant_id, user_id, bs_a, "new_tok_a", "new_ct0_a")
-    claim_a, _state_a = asyncio.run(bridge.claim_and_fetch_storage_state(hid_a, tenant_id, user_id, bs_a, workspace_id=ws1))
+    claim_a, _state_a = asyncio.run(
+        bridge.claim_and_fetch_storage_state(hid_a, tenant_id, user_id, bs_a, workspace_id=ws1)
+    )
     pending_a = broker.store_pending_session_credential(
         tenant_id=tenant_id,
         owner_id=user_id,
         workspace_id=ws1,
         provider_id="twifork",
-        material=SecretMaterial(credential_type="session_ref", _cookies={"auth_token": "new_tok_a", "ct0": "new_ct0_a"}),
+        material=SecretMaterial(
+            credential_type="session_ref", _cookies={"auth_token": "new_tok_a", "ct0": "new_ct0_a"}
+        ),
     )
     bridge.bind_pending_credential(
         handoff_id=hid_a,
@@ -531,7 +551,9 @@ def test_r19_f04_permission_race_and_concurrent_commit_safety_pg15(pg_db: DB) ->
         assert isinstance(commit_err[0], XProviderError)
         assert commit_err[0].code == XErrorCode.BLOCKED_POLICY
         # Healthy connection must still be intact!
-        conn_now = broker.get_connection_record(tenant_id=tenant_id, owner_id=user_id, workspace_id=ws1, provider_id="twifork")
+        conn_now = broker.get_connection_record(
+            tenant_id=tenant_id, owner_id=user_id, workspace_id=ws1, provider_id="twifork"
+        )
         assert conn_now is not None
         assert conn_now.credential_ref == healthy_meta.credential_ref
 
@@ -548,7 +570,9 @@ def test_r19_f04_permission_race_and_concurrent_commit_safety_pg15(pg_db: DB) ->
         expires_at=(datetime.now(UTC) + timedelta(days=30)).isoformat(),
         evidence_ref="r19-f04-rev2",
     )
-    bs_b = bridge.provision_handoff_browser_session(tenant_id=tenant_id, owner_id=user_id, workspace_id=ws1, provider_id="twifork")
+    bs_b = bridge.provision_handoff_browser_session(
+        tenant_id=tenant_id, owner_id=user_id, workspace_id=ws1, provider_id="twifork"
+    )
     hid_b = f"xh_f04_b_{uuid7()}"
     bridge.start_takeover_handoff(
         handoff_id=hid_b,
@@ -566,7 +590,9 @@ def test_r19_f04_permission_race_and_concurrent_commit_safety_pg15(pg_db: DB) ->
         owner_id=user_id,
         workspace_id=ws1,
         provider_id="twifork",
-        material=SecretMaterial(credential_type="session_ref", _cookies={"auth_token": "new_tok_b", "ct0": "new_ct0_b"}),
+        material=SecretMaterial(
+            credential_type="session_ref", _cookies={"auth_token": "new_tok_b", "ct0": "new_ct0_b"}
+        ),
     )
     bridge.bind_pending_credential(
         handoff_id=hid_b,
@@ -737,7 +763,9 @@ def test_r19_f06_fail_closed_required_bindings_and_prod_storage_state_block(pg_d
         evidence_ref="r19-f06",
     )
 
-    bs = bridge.provision_handoff_browser_session(tenant_id=tenant_id, owner_id=user_id, workspace_id=ws1, provider_id="twifork")
+    bs = bridge.provision_handoff_browser_session(
+        tenant_id=tenant_id, owner_id=user_id, workspace_id=ws1, provider_id="twifork"
+    )
     hid = f"xh_f06_{uuid7()}"
     bridge.start_takeover_handoff(
         handoff_id=hid,

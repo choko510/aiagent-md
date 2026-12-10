@@ -154,8 +154,6 @@ class InMemoryXPermissionStore:
             return revoked
 
 
-
-
 def acquire_permission_xact_lock(
     cursor: Any,
     tenant_id: str,
@@ -178,12 +176,24 @@ class PostgresXPermissionStore:
 
     def save_permission(self, record: XPermissionRecord) -> XPermissionRecord:
         manifest_provider_id = _manifest_provider_key(record.provider_id)
-        version = f"1.0.{record.policy_revision}"
-        manifest_json: dict[str, Any] = {"x_permission_record": record.model_dump(mode="json")}
-        digest = sha256_hex(manifest_json)
         stage = "revoked" if record.revoked_at is not None else "published"
         with self._db.tx(tenant=record.tenant_id) as c:
             acquire_permission_xact_lock(c, record.tenant_id, record.owner_id, record.workspace_id, record.provider_id)
+            # B-P2-1: Compute strictly monotonic activation_revision inside the advisory-locked transaction.
+            max_row = c.execute(
+                "SELECT COALESCE(MAX(activation_revision), 0) AS max_rev"
+                " FROM agent.connector_manifests"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+                (record.tenant_id, record.owner_id, record.workspace_id, manifest_provider_id),
+            ).fetchone()
+            max_rev = int(max_row["max_rev"]) if max_row is not None else 0
+            eff_rev = max(record.policy_revision, max_rev + 1)
+            eff_record = (
+                record.model_copy(update={"policy_revision": eff_rev}) if eff_rev != record.policy_revision else record
+            )
+            version = f"1.0.{eff_record.policy_revision}"
+            manifest_json: dict[str, Any] = {"x_permission_record": eff_record.model_dump(mode="json")}
+            digest = sha256_hex(manifest_json)
             c.execute(
                 "INSERT INTO agent.connector_manifests("
                 " tenant_id, id, owner_user_id, workspace_id, provider_id, version,"
@@ -195,30 +205,31 @@ class PostgresXPermissionStore:
                 " manifest_json=EXCLUDED.manifest_json,"
                 " stage=EXCLUDED.stage,"
                 " activation_revision=EXCLUDED.activation_revision,"
+                " revocation_epoch=EXCLUDED.revocation_epoch,"
                 " tos_approved=EXCLUDED.tos_approved,"
                 " compliance_expires_at=EXCLUDED.compliance_expires_at,"
                 " reviewed_by=EXCLUDED.reviewed_by,"
                 " reviewed_at=EXCLUDED.reviewed_at,"
                 " updated_at=clock_timestamp()",
                 (
-                    record.tenant_id,
-                    record.permission_id,
-                    record.owner_id,
-                    record.workspace_id,
+                    eff_record.tenant_id,
+                    eff_record.permission_id,
+                    eff_record.owner_id,
+                    eff_record.workspace_id,
                     manifest_provider_id,
                     version,
                     digest,
                     Jsonb(manifest_json),
                     stage,
-                    record.policy_revision,
-                    1 if record.revoked_at is not None else 0,
+                    eff_record.policy_revision,
+                    1 if eff_record.revoked_at is not None else 0,
                     True,
-                    record.expires_at,
-                    record.reviewed_by,
-                    record.reviewed_at,
+                    eff_record.expires_at,
+                    eff_record.reviewed_by,
+                    eff_record.reviewed_at,
                 ),
             )
-        return record
+        return eff_record
 
     def get_permission(
         self,
@@ -256,34 +267,36 @@ class PostgresXPermissionStore:
         revoked_at: str,
         revoked_by: str,
     ) -> XPermissionRecord | None:
-        existing = self.get_permission(tenant_id, owner_id, workspace_id, provider_id)
-        if existing is None:
-            return None
-        revoked = existing.model_copy(update={"revoked_at": revoked_at})
         manifest_provider_id = _manifest_provider_key(provider_id)
-        version = f"1.0.{revoked.policy_revision}"
-        manifest_json: dict[str, Any] = {
-            "x_permission_record": revoked.model_dump(mode="json"),
-            "revoked_by": revoked_by,
-        }
-        digest = sha256_hex(manifest_json)
         with self._db.tx(tenant=tenant_id) as c:
             acquire_permission_xact_lock(c, tenant_id, owner_id, workspace_id, provider_id)
+            # B-P1-3: Read & lock the latest row INSIDE the advisory-locked transaction to eliminate TOCTOU.
+            row = c.execute(
+                "SELECT id, version, stage, manifest_json"
+                " FROM agent.connector_manifests"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s"
+                " ORDER BY activation_revision DESC, created_at DESC LIMIT 1"
+                " FOR UPDATE",
+                (tenant_id, owner_id, workspace_id, manifest_provider_id),
+            ).fetchone()
+            if row is None:
+                return None
+            mj = row.get("manifest_json")
+            if not isinstance(mj, dict) or not isinstance(mj.get("x_permission_record"), dict):
+                return None
+            existing = XPermissionRecord.model_validate(mj["x_permission_record"])
+            revoked = existing.model_copy(update={"revoked_at": revoked_at})
+            manifest_json: dict[str, Any] = {
+                "x_permission_record": revoked.model_dump(mode="json"),
+                "revoked_by": revoked_by,
+            }
+            digest = sha256_hex(manifest_json)
             c.execute(
                 "UPDATE agent.connector_manifests"
                 " SET stage='revoked', revocation_epoch=revocation_epoch+1,"
                 " manifest_digest=%s, manifest_json=%s, updated_at=clock_timestamp()"
-                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
-                " AND provider_id=%s AND version=%s",
-                (
-                    digest,
-                    Jsonb(manifest_json),
-                    tenant_id,
-                    owner_id,
-                    workspace_id,
-                    manifest_provider_id,
-                    version,
-                ),
+                " WHERE tenant_id=%s AND id=%s",
+                (digest, Jsonb(manifest_json), tenant_id, row["id"]),
             )
         return revoked
 

@@ -604,7 +604,7 @@ fn render_x_connector_section(ws: &ProductWorkspaceState) -> String {
             let connect_label = if is_official {
                 "OAuth 接続 (公式 X API)"
             } else {
-                match xp.connection_state.as_str() {
+                match xp.connection_state.to_ascii_lowercase().as_str() {
                     "needs_reauth" | "revoked" => "再認証 (Browser Takeover)",
                     "connected_read_only" | "connected_read_write" => "再認証 (Browser Takeover)",
                     _ => "アカウント接続 (Browser Takeover)",
@@ -1687,7 +1687,8 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                                 .unwrap_or("")
                                 .to_owned(),
                             state: v
-                                .get("state")
+                                .get("status")
+                                .or_else(|| v.get("state"))
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("active")
                                 .to_owned(),
@@ -2034,7 +2035,7 @@ mod x_connector_ui_tests {
                     "transport": "x_twifork_poll",
                     "monitor_kind": "keyword_watch",
                     "query": "aiagent-r19",
-                    "state": "active",
+                    "status": "paused",
                     "interval_s": 60.0
                 }
             ]
@@ -2059,6 +2060,7 @@ mod x_connector_ui_tests {
         );
         assert_eq!(ws.x_monitors.len(), 1);
         assert_eq!(ws.x_monitors[0].subscription_id, "sub_x_01");
+        assert_eq!(ws.x_monitors[0].state, "paused");
 
         ws.x_active_handoff = Some(XHandoffActiveState {
             handoff_id: "xhnd_live_1".to_owned(),

@@ -1059,11 +1059,11 @@ class PostgresXCredentialBrokerAdapter:
             and provider_id in ("twifork", "twscrape")
             and (expected_policy_revision is None or int(expected_policy_revision) < 1)
         ):
-                raise XProviderError(
-                    XErrorCode.BLOCKED_POLICY,
-                    f"Missing required permission_revision for {provider_id!r} atomic commit",
-                    provider_id=provider_id,
-                )
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                f"Missing required permission_revision for {provider_id!r} atomic commit",
+                provider_id=provider_id,
+            )
 
         with db.tx(tenant=tenant_id) as c:
             # Step 1: Lock & re-verify Handoff ownership claim, expiry, and non-revoked status.
@@ -1365,14 +1365,25 @@ class PostgresXCredentialBrokerAdapter:
                     revoked_at=None,
                 )
 
-            stored_conn = _upsert_conn_in_tx(provider_id, granted_scopes)
+            # Lock & upsert primary + shared peer rows in canonical sorted provider_id order (prevents AB-BA deadlock).
+            upsert_targets: list[tuple[XProviderId, tuple[str, ...]]] = [(provider_id, granted_scopes)]
+            if (
+                shared_peer_provider_id is not None
+                and shared_peer_provider_id in SHARED_SESSION_PROVIDERS
+                and shared_peer_provider_id != provider_id
+            ):
+                upsert_targets.append((shared_peer_provider_id, shared_peer_scopes))
+            upsert_targets.sort(key=lambda item: item[0])
 
-            if _fail_after_step == "primary_connection_updated":
-                raise RuntimeError("simulated_crash_after_primary_connection_updated")
-
-            # Step 5: Reflect shared peer connection in the exact same transaction.
-            if shared_peer_provider_id is not None and shared_peer_provider_id in SHARED_SESSION_PROVIDERS:
-                _upsert_conn_in_tx(shared_peer_provider_id, shared_peer_scopes)
+            stored_conn_opt: ConnectionRecord | None = None
+            for target_pid, target_scopes in upsert_targets:
+                upserted = _upsert_conn_in_tx(target_pid, target_scopes)
+                if target_pid == provider_id:
+                    stored_conn_opt = upserted
+                    if _fail_after_step == "primary_connection_updated":
+                        raise RuntimeError("simulated_crash_after_primary_connection_updated")
+            assert stored_conn_opt is not None
+            stored_conn = stored_conn_opt
 
             if _fail_after_step == "shared_peer_updated":
                 raise RuntimeError("simulated_crash_after_shared_peer_updated")
@@ -1534,7 +1545,16 @@ class PostgresXCredentialBrokerAdapter:
                             "     secret_version=secret_version+1, updated_at=clock_timestamp()"
                             " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
                             "   AND credential_ref=%s AND state='ACTIVE'"
-                            "   AND 'pending_verify' = ANY(granted_scopes)",
+                            "   AND 'pending_verify' = ANY(granted_scopes)"
+                            "   AND NOT EXISTS ("
+                            "     SELECT 1 FROM agent.connector_connections h"
+                            "     WHERE h.tenant_id = agent.connector_credential_refs.tenant_id"
+                            "       AND h.owner_user_id = agent.connector_credential_refs.owner_user_id"
+                            "       AND h.workspace_id = agent.connector_credential_refs.workspace_id"
+                            "       AND h.provider_id LIKE 'x-handoff-%%'"
+                            "       AND h.status = 'active'"
+                            "       AND ('credential_ref=' || agent.connector_credential_refs.credential_ref) = ANY(h.granted_scopes)"
+                            "   )",
                             (tid, owner, ws, cref),
                         )
                         if getattr(cur, "rowcount", 0) > 0:

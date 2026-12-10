@@ -12135,8 +12135,16 @@ pub mod wasm_net {
                     if action == "task_inspect" {
                         set_task_url_param(&target_id);
                         spawn_task_sse_stream(target_id.clone(), with_ctrl, patch_ui);
-                    } else if action == "browser_takeover_start" {
-                        spawn_browser_observe(target_id.clone(), with_ctrl, patch_ui);
+                    } else if action == "browser_takeover_start" || action == "x_handoff_open_takeover" {
+                        let mut obs_sid = target_id.clone();
+                        if action == "x_handoff_open_takeover" {
+                            with_ctrl(&mut |c| {
+                                if let Some(ref sid) = c.state.workspace.selected_browser_session_id {
+                                    obs_sid = sid.clone();
+                                }
+                            });
+                        }
+                        spawn_browser_observe(obs_sid, with_ctrl, patch_ui);
                     }
                     if should_refresh_mkt {
                         spawn_refresh_marketplace(with_ctrl, patch_ui);

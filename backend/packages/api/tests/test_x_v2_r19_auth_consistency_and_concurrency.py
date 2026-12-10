@@ -63,11 +63,7 @@ def encode_x_runtime_binding(payload: dict[str, Any]) -> str:
 
 
 def _pg_admin_url() -> str:
-    return (
-        os.environ.get("AIAGENT_TEST_PG_URL")
-        or os.environ.get("DATABASE_URL")
-        or "postgresql://postgres@127.0.0.1:55439/postgres"
-    )
+    return os.environ.get("AIAGENT_TEST_PG_URL") or os.environ.get("DATABASE_URL") or ""
 
 
 def _db_url_with_dbname(base_url: str, dbname: str) -> str:
@@ -78,6 +74,8 @@ def _db_url_with_dbname(base_url: str, dbname: str) -> str:
 @pytest.fixture()
 def pg_db() -> Any:
     admin_url = _pg_admin_url()
+    if not admin_url:
+        pytest.skip("AIAGENT_TEST_PG_URL / DATABASE_URL not configured")
     db_name = f"x_v2_r19_{uuid.uuid4().hex[:10]}"
     with psycopg.connect(admin_url, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{db_name}"')

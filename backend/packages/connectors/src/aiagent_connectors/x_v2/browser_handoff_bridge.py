@@ -957,9 +957,6 @@ class PostgresBrowserHandoffBridge:
             self._assert_claim_owner(binding, claim_token=claim_token, claim_generation=claim_generation)
             binding.pending_credential_ref = credential_ref
             binding.verifying = True
-            if handoff_id in self._bindings:
-                self._bindings[handoff_id].pending_credential_ref = credential_ref
-                self._bindings[handoff_id].verifying = True
             if pg_row_id is not None:
                 scopes = self._encode_binding_scopes(binding, phase="verifying")
                 c.execute(
@@ -968,6 +965,10 @@ class PostgresBrowserHandoffBridge:
                     " WHERE tenant_id=%s AND id=%s AND status='active'",
                     (scopes, tenant_id, pg_row_id),
                 )
+        with self._local_lock:
+            if handoff_id in self._bindings:
+                self._bindings[handoff_id].pending_credential_ref = credential_ref
+                self._bindings[handoff_id].verifying = True
 
     def finalize_handoff(
         self,
@@ -1006,8 +1007,8 @@ class PostgresBrowserHandoffBridge:
                     "Cannot finalize browser handoff belonging to another tenant, owner, or workspace",
                     provider_id=binding.provider_id,
                 )
-            if binding.claim_token is not None:
-                # R19-02: Only the active claim holder may finalize OR fail a claimed handoff.
+            if succeeded or binding.claim_token is not None:
+                # R19-02 / R19-F06: Only the active claim holder may finalize (or fail a claimed handoff).
                 # Duplicate requests without the matching claim are rejected without modifying state.
                 self._assert_claim_owner(
                     binding,
@@ -1027,9 +1028,6 @@ class PostgresBrowserHandoffBridge:
                 return False
             binding.consumed = True
             binding.verifying = False
-            if handoff_id in self._bindings:
-                self._bindings[handoff_id].consumed = True
-                self._bindings[handoff_id].verifying = False
             if pg_row_id is not None:
                 final_scopes = self._encode_binding_scopes(binding, phase=target_phase)
                 if succeeded:
@@ -1053,6 +1051,10 @@ class PostgresBrowserHandoffBridge:
                         " WHERE tenant_id=%s AND id=%s",
                         (target_status, final_scopes, tenant_id, pg_row_id),
                     )
+        with self._local_lock:
+            if handoff_id in self._bindings:
+                self._bindings[handoff_id].consumed = True
+                self._bindings[handoff_id].verifying = False
         return True
 
     def abort_handoff(
@@ -1062,6 +1064,7 @@ class PostgresBrowserHandoffBridge:
         tenant_id: str,
         owner_id: str,
         workspace_id: str | None = None,
+        provider_id: XProviderId | None = None,
         browser_session_id: str | None = None,
     ) -> bool:
         """Abort a pending handoff, immediately wiping storage and closing the browser session."""
@@ -1082,29 +1085,35 @@ class PostgresBrowserHandoffBridge:
                 binding.tenant_id != tenant_id
                 or binding.owner_id != owner_id
                 or (workspace_id is not None and binding.workspace_id != workspace_id)
+                or (provider_id is not None and binding.provider_id != provider_id)
                 or (browser_session_id is not None and binding.browser_session_id != browser_session_id)
             ):
                 raise XProviderError(
                     XErrorCode.TENANT_ISOLATION_VIOLATION,
-                    "Cannot abort browser handoff belonging to another tenant, owner, workspace, or browser session",
+                    "Cannot abort browser handoff belonging to another tenant, owner, workspace, provider, or browser session",
                     provider_id=binding.provider_id,
                 )
+            if binding.consumed:
+                return False
             binding.consumed = True
             binding.verifying = False
-            if handoff_id in self._bindings:
-                self._bindings[handoff_id].consumed = True
-                self._bindings[handoff_id].verifying = False
             if pg_row_id is not None:
                 abort_scopes = self._encode_binding_scopes(binding, phase="aborted")
-                c.execute(
+                cur = c.execute(
                     "UPDATE agent.connector_connections"
                     " SET status='revoked', enabled=false, revoked_at=COALESCE(revoked_at, now()),"
                     "     granted_scopes=%s, updated_at=now(), version=version+1"
-                    " WHERE tenant_id=%s AND id=%s",
+                    " WHERE tenant_id=%s AND id=%s AND status='active'",
                     (abort_scopes, tenant_id, pg_row_id),
                 )
+                if getattr(cur, "rowcount", 1) == 0:
+                    return False
             row = c.execute(
                 "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
                 (binding.tenant_id, binding.browser_session_id, binding.owner_id),
             ).fetchone()
+        with self._local_lock:
+            if handoff_id in self._bindings:
+                self._bindings[handoff_id].consumed = True
+                self._bindings[handoff_id].verifying = False
         return bool(row and row.get("ok"))

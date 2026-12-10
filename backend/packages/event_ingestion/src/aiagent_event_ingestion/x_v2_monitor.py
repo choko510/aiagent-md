@@ -1370,7 +1370,7 @@ class XAutonomousMonitorService:
         """Execute one leased, deduplicated, fenced polling cycle for a subscription."""
         eval_now = (now or self._clock()).astimezone(UTC)
         sub = self.get_subscription(subscription_id)
-        if ctx.tenant_id != sub.tenant_id or ctx.owner_id != sub.owner_id:
+        if ctx.tenant_id != sub.tenant_id or ctx.owner_id != sub.owner_id or ctx.workspace_id != sub.workspace_id:
             raise XProviderError(
                 XErrorCode.TENANT_ISOLATION_VIOLATION,
                 "Execution context tenant/owner does not match subscription scope",

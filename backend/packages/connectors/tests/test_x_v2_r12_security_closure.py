@@ -339,6 +339,16 @@ class _FakePermissionDB:
                 "manifest_digest": digest,
             }
             return _FakeCursor(None)
+        if "pg_advisory_xact_lock" in sql:
+            return _FakeCursor(None)
+        if "MAX(activation_revision)" in sql and "FROM agent.connector_manifests" in sql:
+            tid, uid, wid, pid = (str(p) for p in params)
+            matches = [
+                int(row["activation_revision"])
+                for (rt, ru, rw, rp, _rv), row in self.rows.items()
+                if (rt, ru, rw, rp) == (tid, uid, wid, pid)
+            ]
+            return _FakeCursor({"max_rev": max(matches) if matches else 0})
         if "FROM agent.connector_manifests" in sql:
             tid, uid, wid, pid = (str(p) for p in params)
             matches = [
@@ -349,6 +359,15 @@ class _FakePermissionDB:
             matches.sort(key=lambda r: int(r["activation_revision"]), reverse=True)
             return _FakeCursor(dict(matches[0]))
         if "UPDATE agent.connector_manifests" in sql:
+            if len(params) == 4:
+                digest, manifest_jsonb, tid, row_id = params
+                for (rt, _ru, _rw, _rp, _rv), row in self.rows.items():
+                    if rt == str(tid) and str(row["id"]) == str(row_id):
+                        row["stage"] = "revoked"
+                        row["revocation_epoch"] += 1
+                        row["manifest_digest"] = digest
+                        row["manifest_json"] = manifest_jsonb.obj
+                return _FakeCursor(None)
             digest, manifest_jsonb, tid, uid, wid, pid, ver = params
             key = (str(tid), str(uid), str(wid), str(pid), str(ver))
             if key in self.rows:
