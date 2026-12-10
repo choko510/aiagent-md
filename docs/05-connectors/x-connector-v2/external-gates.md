@@ -1,0 +1,11 @@
+# X Connector 2.0 — External Verification Gates
+
+The following verification gates **cannot** be executed inside the offline sandbox or standard CI and are explicitly **NOT** claimed as verified. Code completion and offline/PostgreSQL verification are strictly separated from these external gates.
+
+| Gate ID | Gate Name | Status | Prerequisites / Blocker | Acceptance Criteria |
+| --- | --- | --- | --- | --- |
+| **EG-1** | Written X Permission & Legal Compliance Sign-Off | `PENDING_EXTERNAL` | Written authorization from X Corp. for unofficial web-session scraping/automation (`TwiFork` / `twscrape`) and legal review of target jurisdiction & ToS. | Signed written permission recorded; `written_permission_attested=True` enabled only for authorized tenants. |
+| **EG-2** | Live X Smoke & Canary Execution (`TwiFork` + `twscrape`) | `PENDING_EXTERNAL` | EG-1 + dedicated authorized test X account + Sentinel egress permit for live `x.com` / `api.x.com` endpoints. | Execute read-only canary (`CanaryGateConfig` with all 3 fail-closed flags satisfied) verifying search, user lookup, tweet detail, and `verify_session` without 401/403/429 or challenge triggers. |
+| **EG-3** | Live Human Browser Handoff End-to-End | `PENDING_EXTERNAL` | EG-1 + EG-2 + live browser runtime + Credential Broker Vault backed by production KMS key. | Complete interactive login at `https://x.com/i/flow/login`, capture encrypted `session_ref`, verify zero raw cookies in logs/UI/DB plaintext, and verify instant disconnect/revocation. |
+| **EG-4** | Cross-Platform Rust-First UI Device Verification | `PENDING_EXTERNAL` | Merge/integration with Rust-first UI branch (PR #168 `client-ui-rs/`) + physical Web / Windows / Android / iOS test devices. | Render `x-connector-ui-v2` settings status, `x_search_panel`, `x_post_card`, and `x_write_approval_card` against `/v1/connectors/x/*` on target devices. |
+| **EG-5** | Controlled Write Live Canary (Optional, Default-Disabled) | `PENDING_EXTERNAL` | EG-1 + EG-2 + EG-3 + explicit owner opt-in (`writes_enabled=True`) on a dedicated sandbox X account. | Verify preview -> hash-bound approval -> single create/delete post round-trip and Effect Ledger `COMMITTED` receipt on live X. |

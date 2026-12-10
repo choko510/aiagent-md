@@ -1,0 +1,89 @@
+{
+  "campaign": "X Connector 2.0 — Dual Provider Integration & Productization",
+  "verdict": "X_CONNECTOR_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "repository": "https://github.com/choko510/aiagent-md",
+  "branch": "integration/x-connector-v2",
+  "draft_pr_url": "https://github.com/choko510/aiagent-md/pull/172",
+  "base_head": "9bf0036d8b773752c3c511004e8341acfdc53393",
+  "final_code_head": "0ea5051c7859aafa4c53c8d1bd66dc2a675ff8e8",
+  "recorded_at_utc": "2026-12-10T07:36:00Z",
+  "pinned_upstream_libraries": {
+    "twifork": {
+      "version": "2.5.0",
+      "tag": "version2.5.0",
+      "commit_sha": "fca7cc4fe37a6058405057862c42e510e3f8d3bb",
+      "license": "MIT",
+      "import_module": "twikit"
+    },
+    "twscrape": {
+      "version": "0.21.1",
+      "tag": "v0.21.1",
+      "commit_sha": "840a475944e19d3bfccff1d4a5ec0e3a723b0c61",
+      "license": "MIT",
+      "import_module": "twscrape"
+    }
+  },
+  "local_verification": {
+    "python_version": "3.13.18",
+    "pytest_total_passed": 114,
+    "pytest_total_failed": 0,
+    "pytest_targets": [
+      "packages/connectors/tests/",
+      "packages/event_ingestion/tests/",
+      "packages/api/tests/test_x_v2_r8_ui_api.py",
+      "tests/test_combined_surface.py"
+    ],
+    "ruff_check": "PASS (0 errors across backend/ and deploy/kvm)",
+    "ruff_format_check": "PASS (645 files already formatted)",
+    "mypy": "PASS (0 errors across 13 X Connector 2.0 source files)",
+    "real_postgresql_verification": {
+      "engine": "PostgreSQL 15.20 (Debian 15.20-0+deb12u1)",
+      "up_migrations_applied": 62,
+      "app_schema_version": 62,
+      "schemas_verified": {
+        "agent": 140,
+        "lg_checkpoint": 4,
+        "queue": 4
+      },
+      "status": "PASS"
+    }
+  },
+  "offline_parity_benchmark": {
+    "fixture_raw_posts": 60,
+    "fixture_deduped_posts": 58,
+    "fixture_pages": 3,
+    "output_parity_percent": 100.0,
+    "missing_metrics_preserved_as_none": "83/83",
+    "twifork": {
+      "wall_ms": 790.18,
+      "cpu_ms": 789.18,
+      "peak_ram_kib": 10360.0,
+      "cancel_latency_ms": 0.99
+    },
+    "twscrape": {
+      "wall_ms": 3.92,
+      "cpu_ms": 3.92,
+      "peak_ram_kib": 236.2,
+      "cancel_latency_ms": 1.56
+    }
+  },
+  "independent_security_review": {
+    "round_1_findings": { "P0": 2, "P1": 7, "P2": 6, "all_remediated": true },
+    "round_2_findings": { "P0": 1, "P1": 1, "P2": 2, "all_remediated": true },
+    "final_open_findings": { "P0": 0, "P1": 0, "P2": 0 },
+    "verdict": "ACCEPTED"
+  },
+  "guardrails": {
+    "web_dir_edits": 0,
+    "new_db_migrations": 0,
+    "open_pr_edits": 0,
+    "live_x_calls_executed": 0
+  },
+  "external_gates": [
+    { "id": "EG-1", "name": "Written X Permission & Legal Compliance Sign-Off", "status": "PENDING_EXTERNAL" },
+    { "id": "EG-2", "name": "Live X Smoke & Canary Execution (TwiFork + twscrape)", "status": "PENDING_EXTERNAL" },
+    { "id": "EG-3", "name": "Live Human Browser Handoff End-to-End", "status": "PENDING_EXTERNAL" },
+    { "id": "EG-4", "name": "Cross-Platform Rust-First UI Device Verification", "status": "PENDING_EXTERNAL" },
+    { "id": "EG-5", "name": "Controlled Write Live Canary (Default-Disabled)", "status": "PENDING_EXTERNAL" }
+  ]
+}

@@ -18,16 +18,102 @@
     }
   },
   "requirements": [
-    {"id": "R0-AUDIT", "round": "R0", "summary": "Baseline audit, upstream OSS audit, capability matrix, license & conflict audit", "status": "COMPLETED", "artifacts": ["docs/05-connectors/x-connector-v2/baseline-audit.md", "docs/05-connectors/x-connector-v2/upstream-comparison.md", "docs/05-connectors/x-connector-v2/capability-matrix.md", "docs/05-connectors/x-connector-v2/dependency-and-license-audit.md", "docs/05-connectors/x-connector-v2/integration-conflict-matrix.md"], "tests": []},
-    {"id": "R1-ARCH", "round": "R1", "summary": "Unified XProviderPort, Registry, Router, Capabilities, Normalized Models (str IDs), Circuit Breaker, Error Normalization, Evidence", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R2-TWIFORK", "round": "R2", "summary": "TwiFork 2.5.0 production adapter with Sentinel-bound httpx transport, pagination, cancel, auth expiry, no evasion", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R3-TWSCRAPE", "round": "R3", "summary": "twscrape 0.21.1 research adapter with zero-disk in-memory single-account pool, no rotation, Sentinel egress, parity benchmark", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R4-AUTH", "round": "R4", "summary": "Unified Browser Handoff -> Credential Broker session_ref encryption, provider-scoped leases, single-flight ct0 lock, revocation", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R5-AGENT-RESEARCH", "round": "R5", "summary": "Agent Runtime tool registration, purpose-based Provider Router (chat->TwiFork, Deep Research->twscrape, official->API), Research pipeline & untrusted input quarantine", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R6-MONITORING", "round": "R6", "summary": "Autonomous polling monitor (x_twifork_poll/x_twscrape_poll), stable User ID, cursor persistence, dedup, RunFence/generation, reject x_filtered_stream", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R7-WRITES", "round": "R7", "summary": "Default-disabled controlled write framework: Read/Write scope split, Preview, Hash-bound Approval, Idempotency, Effect Ledger, Receipt, UNKNOWN reconciliation", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R8-UI", "round": "R8", "summary": "Rust-first UI API projections & contracts (Settings + Chat cards + Approval UI) without touching deleted web/", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R9-MAINTENANCE", "round": "R9", "summary": "Upstream maintenance automation, compat test suite, capability-level health/circuit states, offline CI + gated canary", "status": "PENDING", "artifacts": [], "tests": []},
-    {"id": "R10-ACCEPTANCE", "round": "R10", "summary": "Full integration, fault injection (23 scenarios), real PostgreSQL tests, CI green, independent acceptance review, external gates separation", "status": "PENDING", "artifacts": [], "tests": []}
-  ]
+    {
+      "id": "R0-AUDIT",
+      "round": "R0",
+      "summary": "Baseline audit, upstream OSS audit, capability matrix, license & conflict audit",
+      "status": "COMPLETED",
+      "artifacts": [
+        "docs/05-connectors/x-connector-v2/baseline-audit.md",
+        "docs/05-connectors/x-connector-v2/upstream-comparison.md",
+        "docs/05-connectors/x-connector-v2/capability-matrix.md",
+        "docs/05-connectors/x-connector-v2/dependency-and-license-audit.md",
+        "docs/05-connectors/x-connector-v2/integration-conflict-matrix.md"
+      ],
+      "tests": []
+    },
+    {
+      "id": "R1-ARCH",
+      "round": "R1",
+      "summary": "Unified XProviderPort, Registry, Router, Capabilities, Normalized Models (str IDs), Circuit Breaker, Error Normalization, Evidence",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R2-TWIFORK",
+      "round": "R2",
+      "summary": "TwiFork 2.5.0 production adapter with Sentinel-bound httpx transport, pagination, cancel, auth expiry, no evasion",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R3-TWSCRAPE",
+      "round": "R3",
+      "summary": "twscrape 0.21.1 research adapter with zero-disk in-memory single-account pool, no rotation, Sentinel egress, parity benchmark",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R4-AUTH",
+      "round": "R4",
+      "summary": "Unified Browser Handoff -> Credential Broker session_ref encryption, provider-scoped leases, single-flight ct0 lock, revocation",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R5-AGENT-RESEARCH",
+      "round": "R5",
+      "summary": "Agent Runtime tool registration, purpose-based Provider Router (chat->TwiFork, Deep Research->twscrape, official->API), Research pipeline & untrusted input quarantine",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R6-MONITORING",
+      "round": "R6",
+      "summary": "Autonomous polling monitor (x_twifork_poll/x_twscrape_poll), stable User ID, cursor persistence, dedup, RunFence/generation, reject x_filtered_stream",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R7-WRITES",
+      "round": "R7",
+      "summary": "Default-disabled controlled write framework: Read/Write scope split, Preview, Hash-bound Approval, Idempotency, Effect Ledger, Receipt, UNKNOWN reconciliation",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R8-UI",
+      "round": "R8",
+      "summary": "Rust-first UI API projections & contracts (Settings + Chat cards + Approval UI) without touching deleted web/",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R9-MAINTENANCE",
+      "round": "R9",
+      "summary": "Upstream maintenance automation, compat test suite, capability-level health/circuit states, offline CI + gated canary",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    },
+    {
+      "id": "R10-ACCEPTANCE",
+      "round": "R10",
+      "summary": "Full integration, fault injection (23 scenarios), real PostgreSQL tests, CI green, independent acceptance review, external gates separation",
+      "status": "COMPLETED",
+      "artifacts": [],
+      "tests": []
+    }
+  ],
+  "final_code_head": "0ea5051c7859aafa4c53c8d1bd66dc2a675ff8e8",
+  "verdict": "X_CONNECTOR_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "updated_at_utc": "2026-12-10T07:36:30Z"
 }
