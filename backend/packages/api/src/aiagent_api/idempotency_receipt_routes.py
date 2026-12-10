@@ -446,6 +446,7 @@ def _lookup_approval_decision(
     )
     is_expired = decision_code == "EXPIRED" or (decision_code == "PENDING" and bool(row["is_expired"]))
     approval_dto: dict[str, Any] = {
+        "id": str(row["id"]),
         "decision": decision_code,
         "decidedBy": decided_by,
         "recordVersion": int(row["record_version"]),

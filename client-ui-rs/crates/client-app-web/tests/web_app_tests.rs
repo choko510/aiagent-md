@@ -3885,18 +3885,20 @@ fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() 
     let mut ctrl = authed_controller("tenant-1", "user-1", "ws-1");
     let t0 = 30_000_000u64;
 
-    // 1. Verify every Mutation family maps cleanly to its authoritative Backend receipt operationName.
-    let family_cases: [(&str, OperationKind, Option<&str>); 11] = [
+    // 1. Verify every Mutation family maps cleanly (and non-reconcilable families fail closed to None).
+    let family_cases: [(&str, OperationKind, Option<&str>); 13] = [
         ("web-msg-ch1-abc", OperationKind::SendMessage, Some("chat.send_message")),
         ("console-task:1", OperationKind::TaskCreate, Some("task.submit")),
         ("appr-42", OperationKind::ApprovalDecision, Some("approval.decision")),
         ("skill:enable:s1", OperationKind::SkillLifecycle, Some("skill.lifecycle")),
         ("mcp:install:m1", OperationKind::McpLifecycle, Some("marketplace.job")),
-        ("connector:sync:c1", OperationKind::ConnectorControl, Some("marketplace.job")),
+        ("connector:sync:c1", OperationKind::ConnectorControl, None),
         ("mmi-upload:u1", OperationKind::UploadInit, Some("multimodal.upload")),
-        ("mmi:job:j1", OperationKind::MultimodalControl, Some("multimodal.job")),
+        ("mmi:job:j1", OperationKind::MultimodalControl, None),
         ("artifact:gen:a1", OperationKind::ArtifactControl, Some("artifact.job")),
         ("space-proposal:sp1", OperationKind::StudioLifecycle, Some("space.proposal")),
+        ("ws:studio_generate:g1", OperationKind::StudioLifecycle, None),
+        ("ws:studio_release:r1", OperationKind::StudioLifecycle, None),
         ("notify:send:n1", OperationKind::NotificationControl, None),
     ];
 
@@ -3919,7 +3921,13 @@ fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() 
             .unwrap();
         assert_eq!(receipt_operation_name_for_snapshot(&snap), expected_op_name);
         let req_opt = build_receipt_lookup_request("https://app.example.com", &snap).unwrap();
-        if let Some(op_name) = expected_op_name {
+        if expected_op_name == Some("approval.decision") {
+            // Finding #1: approval.decision without approval_expectation.approval_id fails closed to None.
+            assert!(
+                req_opt.is_none(),
+                "approval.decision without approval_expectation must not query with idem-apr key"
+            );
+        } else if let Some(op_name) = expected_op_name {
             let req = req_opt.expect("reconcilable family must build GET receipt request");
             assert!(req.plan.url.contains("/v1/idempotency/receipts/"));
             assert!(req.plan.url.contains(&format!("operationName={op_name}")));
@@ -4339,5 +4347,232 @@ fn r11_final_suite4_strict_approval_reconciliation() {
             assert_eq!(error_code.as_deref(), Some("APPROVAL_DECISION_CONFLICT"));
         }
         other => panic!("receipt conflict expected APPROVAL_DECISION_CONFLICT, got {other:?}"),
+    }
+}
+
+
+#[test]
+fn r11_final_round2_approval_lookup_uses_uuid_http409_not_succeeded_and_incomplete_expectation_locked() {
+    use client_app_web::browser_executor::{
+        ReceiptApprovalDto, ReceiptLookupDto, WorkspaceIdempotencySettlement,
+        apply_receipt_reconciliation, begin_workspace_idempotent_op, build_receipt_lookup_request,
+        settle_workspace_idempotent_op,
+    };
+    use client_core::{
+        ApprovalDecisionExpectation, OperationKind, OperationOutcome, ReconciliationUiStatus,
+    };
+
+    let mut ctrl = authed_controller("tenant-r2", "user-r2", "ws-r2");
+    let t0 = 40_000_000u64;
+    let approval_uuid = "11111111-2222-4333-8444-555555555555";
+
+    // Finding #1: approval.decision MUST use approval_id UUID as {operation_key} (not idem-apr-...)
+    // and accept matching approval DTO (both with ap.id populated and resource_id fallback).
+    let h_ap = begin_workspace_idempotent_op(
+        &mut ctrl,
+        "approval:r2-1",
+        OperationKind::ApprovalDecision,
+        b"approve",
+        t0,
+    )
+    .unwrap();
+    let exp = ApprovalDecisionExpectation {
+        approval_id: approval_uuid.to_owned(),
+        requested_decision: "APPROVED".to_owned(),
+        request_sha256: "sha-r2-ok".to_owned(),
+        expected_record_version: 3,
+        actor_user_id: "user-r2".to_owned(),
+    };
+    ctrl.state
+        .idempotency
+        .set_approval_expectation(&h_ap.scoped_op, exp);
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h_ap,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "drop".to_owned(),
+        },
+        t0 + 1,
+    );
+    let snap = ctrl
+        .state
+        .idempotency
+        .unresolved_snapshots()
+        .into_iter()
+        .find(|s| s.logical_op_id == h_ap.scoped_op)
+        .unwrap();
+    let req = build_receipt_lookup_request("https://app.example.com", &snap)
+        .unwrap()
+        .expect("approval.decision with approval_expectation must build receipt request");
+    assert!(
+        req.plan
+            .url
+            .contains(&format!("/v1/idempotency/receipts/{approval_uuid}?operationName=approval.decision")),
+        "approval lookup must use approval UUID, got: {}",
+        req.plan.url
+    );
+    let st_ok = apply_receipt_reconciliation(
+        &mut ctrl,
+        &h_ap.scoped_op,
+        &ReceiptLookupDto {
+            status: "COMMITTED".to_owned(),
+            operation_name: "approval.decision".to_owned(),
+            operation_key: approval_uuid.to_owned(),
+            http_status: Some(200),
+            resource_id: Some(approval_uuid.to_owned()),
+            authoritative_proof: true,
+            approval: Some(ReceiptApprovalDto {
+                id: approval_uuid.to_owned(),
+                decision: "APPROVED".to_owned(),
+                request_sha256: "sha-r2-ok".to_owned(),
+                record_version: serde_json::json!(4),
+                expired: false,
+                decided_by: Some("user-r2".to_owned()),
+            }),
+            ..Default::default()
+        },
+        t0 + 2,
+    );
+    assert_eq!(st_ok, ReconciliationUiStatus::ConfirmedCommitted);
+    assert!(matches!(
+        ctrl.state.idempotency.get(&h_ap.scoped_op).unwrap().outcome,
+        OperationOutcome::Succeeded { .. }
+    ));
+
+    // Finding #2: COMMITTED receipt with httpStatus=409 MUST reconcile as FailedDefinitive, NOT Succeeded.
+    let h_fail = begin_workspace_idempotent_op(
+        &mut ctrl,
+        "artifact:r2-failed-job",
+        OperationKind::ArtifactControl,
+        b"gen",
+        t0 + 10,
+    )
+    .unwrap();
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h_fail,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "drop".to_owned(),
+        },
+        t0 + 11,
+    );
+    let gen_before = ctrl
+        .state
+        .idempotency
+        .current_generation("artifact:r2-failed-job");
+    let st_409 = apply_receipt_reconciliation(
+        &mut ctrl,
+        &h_fail.scoped_op,
+        &ReceiptLookupDto {
+            status: "COMMITTED".to_owned(),
+            operation_name: "artifact.job".to_owned(),
+            operation_key: h_fail.key.clone(),
+            http_status: Some(409),
+            resource_id: Some("job-failed-1".to_owned()),
+            authoritative_proof: true,
+            ..Default::default()
+        },
+        t0 + 12,
+    );
+    assert_eq!(st_409, ReconciliationUiStatus::Unreconcilable);
+    assert!(
+        matches!(
+            ctrl.state.idempotency.get(&h_fail.scoped_op).unwrap().outcome,
+            OperationOutcome::FailedDefinitive {
+                http_status: Some(409),
+                ..
+            }
+        ),
+        "COMMITTED with httpStatus=409 must settle to FailedDefinitive"
+    );
+    assert_eq!(
+        ctrl.state
+            .idempotency
+            .current_generation("artifact:r2-failed-job"),
+        gen_before,
+        "Failed terminal receipt must NOT advance completed generation as a success"
+    );
+
+    // Finding #4: Partially populated ApprovalDecisionExpectation (empty sha / version=0 / empty actor)
+    // MUST stay conservatively UnknownLocked (never fail open).
+    let partial_cases = [
+        ApprovalDecisionExpectation {
+            approval_id: approval_uuid.to_owned(),
+            requested_decision: "APPROVED".to_owned(),
+            request_sha256: String::new(),
+            expected_record_version: 3,
+            actor_user_id: "user-r2".to_owned(),
+        },
+        ApprovalDecisionExpectation {
+            approval_id: approval_uuid.to_owned(),
+            requested_decision: "APPROVED".to_owned(),
+            request_sha256: "sha-r2-ok".to_owned(),
+            expected_record_version: 0,
+            actor_user_id: "user-r2".to_owned(),
+        },
+        ApprovalDecisionExpectation {
+            approval_id: approval_uuid.to_owned(),
+            requested_decision: "APPROVED".to_owned(),
+            request_sha256: "sha-r2-ok".to_owned(),
+            expected_record_version: 3,
+            actor_user_id: String::new(),
+        },
+    ];
+    for (i, partial_exp) in partial_cases.into_iter().enumerate() {
+        let base = format!("approval:r2-partial-{i}");
+        let h_p = begin_workspace_idempotent_op(
+            &mut ctrl,
+            &base,
+            OperationKind::ApprovalDecision,
+            b"approve",
+            t0 + 20 + i as u64,
+        )
+        .unwrap();
+        ctrl.state
+            .idempotency
+            .set_approval_expectation(&h_p.scoped_op, partial_exp);
+        settle_workspace_idempotent_op(
+            &mut ctrl,
+            &h_p,
+            &WorkspaceIdempotencySettlement::Unknown {
+                reason: "drop".to_owned(),
+            },
+            t0 + 21 + i as u64,
+        );
+        let st = apply_receipt_reconciliation(
+            &mut ctrl,
+            &h_p.scoped_op,
+            &ReceiptLookupDto {
+                status: "COMMITTED".to_owned(),
+                operation_name: "approval.decision".to_owned(),
+                operation_key: approval_uuid.to_owned(),
+                http_status: Some(200),
+                resource_id: Some(approval_uuid.to_owned()),
+                authoritative_proof: true,
+                approval: Some(ReceiptApprovalDto {
+                    id: approval_uuid.to_owned(),
+                    decision: "APPROVED".to_owned(),
+                    request_sha256: "sha-r2-ok".to_owned(),
+                    record_version: serde_json::json!(4),
+                    expired: false,
+                    decided_by: Some("user-r2".to_owned()),
+                }),
+                ..Default::default()
+            },
+            t0 + 22 + i as u64,
+        );
+        assert_eq!(
+            st,
+            ReconciliationUiStatus::UnknownLocked,
+            "partial expectation #{i} must stay conservatively locked"
+        );
+        assert!(
+            ctrl.state
+                .idempotency
+                .get(&h_p.scoped_op)
+                .unwrap()
+                .outcome
+                .is_unresolved()
+        );
     }
 }

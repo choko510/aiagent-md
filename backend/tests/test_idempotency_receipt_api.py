@@ -297,6 +297,7 @@ def test_approval_decision_receipt_and_task_dto_decided_by(
     assert b_pending["authoritativeProof"] is True
     assert b_pending["absenceProvesNotExecuted"] is False
     assert b_pending["approval"] == {
+        "id": approval_id,
         "decision": "PENDING",
         "decidedBy": None,
         "recordVersion": 1,
@@ -332,6 +333,7 @@ def test_approval_decision_receipt_and_task_dto_decided_by(
     assert b_approved["completedAt"] is not None
     assert b_approved["authoritativeProof"] is True
     assert b_approved["approval"] == {
+        "id": approval_id,
         "decision": "APPROVED",
         "decidedBy": tenant["userId"],
         "recordVersion": 2,

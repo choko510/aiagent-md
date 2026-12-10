@@ -3275,14 +3275,21 @@ fn evaluate_approval_reconciliation(
     // expectation stays conservatively locked instead of blindly marking Succeeded.
     let exp = expectation?;
     let expected_decision = normalize_approval_decision(&exp.requested_decision);
+    // Fail closed if expectation is incomplete: never allow empty fields to bypass strict verification.
+    if exp.approval_id.trim().is_empty()
+        || expected_decision.is_empty()
+        || exp.request_sha256.trim().is_empty()
+        || exp.expected_record_version == 0
+        || exp.actor_user_id.trim().is_empty()
+    {
+        return None;
+    }
     let id_ok = ap_id == exp.approval_id;
-    let decision_ok = !expected_decision.is_empty() && norm_decision == expected_decision;
-    let sha_ok = exp.request_sha256.is_empty() || ap_request_sha256 == exp.request_sha256;
-    let version_ok = exp.expected_record_version == 0
-        || parse_record_version_u64(ap_record_version)
-            == Some(exp.expected_record_version.saturating_add(1));
-    let actor_ok = exp.actor_user_id.is_empty()
-        || ap_decided_by.is_some_and(|actor| actor == exp.actor_user_id);
+    let decision_ok = norm_decision == expected_decision;
+    let sha_ok = ap_request_sha256 == exp.request_sha256;
+    let version_ok = parse_record_version_u64(ap_record_version)
+        == Some(exp.expected_record_version.saturating_add(1));
+    let actor_ok = ap_decided_by.is_some_and(|actor| actor == exp.actor_user_id);
 
     if id_ok && decision_ok && sha_ok && version_ok && actor_ok {
         Some((
@@ -3456,15 +3463,12 @@ pub fn receipt_operation_name_for_snapshot(
     {
         return Some("multimodal.upload");
     }
-    if base.starts_with("mmi:") || snap.kind == OperationKind::MultimodalControl {
-        return Some("multimodal.job");
-    }
+    // MultimodalControl uses `idem-mmi-...` keys whereas `multimodal.job` requires a 64-hex parse_key
+    // or UUID job ID; fail closed (`None`) unless a compatible receipt key is present.
     if base.starts_with("mcp:")
         || base.starts_with("mkt:")
-        || base.starts_with("connector:")
         || base.contains(":mkt_")
         || snap.kind == OperationKind::McpLifecycle
-        || snap.kind == OperationKind::ConnectorControl
     {
         return Some("marketplace.job");
     }
@@ -3477,9 +3481,11 @@ pub fn receipt_operation_name_for_snapshot(
     if base.starts_with("artifact:") || snap.kind == OperationKind::ArtifactControl {
         return Some("artifact.job");
     }
+    // Restrict `space.proposal` strictly to space-proposal operations (NOT `ws:studio_generate:*`
+    // or `ws:studio_release:*`, which do not write to `agent.ui_space_proposals`).
     if base.starts_with("space-proposal:")
+        || base.starts_with("ws:studio_space_proposal:")
         || base.contains("space-proposal")
-        || snap.kind == OperationKind::StudioLifecycle
     {
         return Some("space.proposal");
     }
@@ -3495,7 +3501,20 @@ pub fn build_receipt_lookup_request(
     let Some(operation_name) = receipt_operation_name_for_snapshot(snap) else {
         return Ok(None);
     };
-    let path = client_transport::routes::idempotency_receipt(&snap.idempotency_key, operation_name);
+    let lookup_key = if operation_name == "approval.decision" {
+        let Some(approval_id) = snap
+            .approval_expectation
+            .as_ref()
+            .map(|e| e.approval_id.trim())
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        approval_id
+    } else {
+        snap.idempotency_key.as_str()
+    };
+    let path = client_transport::routes::idempotency_receipt(lookup_key, operation_name);
     let plan = build_same_origin_fetch_plan(origin, &path, HttpMethod::Get, None)
         .map_err(|e| format!("receipt lookup fetch plan error: {e:?}"))?;
     Ok(Some(WebApiRequest::from_plan(plan, None)))
@@ -3536,9 +3555,14 @@ pub fn apply_receipt_reconciliation(
                     ));
                     return ReconciliationUiStatus::UnknownLocked;
                 };
+                let effective_ap_id = if ap.id.is_empty() {
+                    receipt.resource_id.as_deref().unwrap_or("")
+                } else {
+                    ap.id.as_str()
+                };
                 let Some((is_own_success, result)) = evaluate_approval_reconciliation(
                     op.approval_expectation.as_ref(),
-                    &ap.id,
+                    effective_ap_id,
                     &ap.decision,
                     &ap.request_sha256,
                     &ap.record_version,
@@ -3579,6 +3603,38 @@ pub fn apply_receipt_reconciliation(
                 ctrl.state.workspace.safe_start.reconciliation_status =
                     ReconciliationUiStatus::UnknownLocked;
                 return ReconciliationUiStatus::UnknownLocked;
+            }
+
+            // Finding #2: Backend returns COMMITTED with httpStatus >= 400 (e.g. 409) for terminal
+            // failed jobs/responses. Never classify httpStatus >= 400 as ConfirmedSucceeded.
+            if let Some(code) = receipt.http_status {
+                if code >= 400 {
+                    let _ = ctrl.state.idempotency.reconcile_outcome(
+                        logical_op_id,
+                        ReconciliationResult::ConfirmedFailedDefinitive {
+                            http_status: Some(code),
+                            error_code: Some(format!("RECEIPT_HTTP_{code}")),
+                            reason: format!(
+                                "authoritative receipt reported terminal failure HTTP {code}"
+                            ),
+                        },
+                        now_ms,
+                    );
+                    ctrl.state.workspace.safe_start.reconciliation_status =
+                        ReconciliationUiStatus::Unreconcilable;
+                    ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                        "操作 '{logical_op_id}' はサーバー側で失敗確定 (HTTP {code}) しました"
+                    ));
+                    return ReconciliationUiStatus::Unreconcilable;
+                }
+                if !(200..=299).contains(&code) {
+                    ctrl.state.workspace.safe_start.reconciliation_status =
+                        ReconciliationUiStatus::UnknownLocked;
+                    ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                        "操作 '{logical_op_id}' のレシート HTTP {code} は確定成功ではないためロックを維持します"
+                    ));
+                    return ReconciliationUiStatus::UnknownLocked;
+                }
             }
 
             if ctrl
