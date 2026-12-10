@@ -1,3 +1,11 @@
 [workspace]
-members = ["crates/device-core", "crates/device-exec", "crates/device-drivers", "crates/device-transport", "src-tauri"]
+members = [
+    "crates/device-core",
+    "crates/device-exec",
+    "crates/device-drivers",
+    "crates/device-transport",
+    "crates/device-ipc",
+    "crates/client-device-bridge",
+    "src-tauri",
+]
 resolver = "2"
