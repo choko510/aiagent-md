@@ -13,6 +13,7 @@ use client_app_ios::{
     MobileDomPatchRegion, SessionInstanceId, TransportIdentityEnvelope, TransportInstanceId,
     aiagent_ios_create_session, aiagent_ios_destroy_session, aiagent_ios_dispatch_json,
     aiagent_ios_free_string, aiagent_ios_poll_dom_patch_json, aiagent_ios_render_shell_html,
+    aiagent_ios_render_shell_js,
     aiagent_ios_reset_dom_patch_tracker,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -747,7 +748,8 @@ fn a07_incremental_dom_patch_emits_minimal_diffs_and_preserves_composer_and_ime(
     let html = unsafe { take_c_string(aiagent_ios_render_shell_html(handle)) };
     assert!(html.contains(r#"id="v8-composer""#));
     assert!(html.contains(r#"id="v8-input""#));
-    assert!(html.contains("window.aiagentApplyDomPatch"));
+    let js = unsafe { take_c_string(aiagent_ios_render_shell_js()) };
+    assert!(js.contains("window.aiagentApplyDomPatch"));
 
     // No state change -> empty patch.
     let p0: MobileDomPatch =

@@ -117,6 +117,18 @@ char *aiagent_ios_submit_sse_event_json(
 char *aiagent_ios_render_shell_html(AiAgentIosSession *session);
 
 /**
+ * Renders the static local-scheme stylesheet for aiagent-app://shell/app.css (hardened CSP).
+ * Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_render_shell_css(AiAgentIosSession *session);
+
+/**
+ * Renders the static local-scheme script for aiagent-app://shell/app.js (hardened CSP).
+ * Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_render_shell_js(void);
+
+/**
  * Computes and returns a minimal incremental MobileDomPatch JSON payload for
  * window.aiagentApplyDomPatch(...) in iOS WKWebView without full WebView reload.
  * Never patches #v8-composer or #v8-input, preserving IME composition, focus, caret, and selection.

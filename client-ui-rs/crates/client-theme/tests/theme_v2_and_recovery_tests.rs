@@ -614,3 +614,178 @@ fn watchdog_global_rate_cap_30_per_sec_and_ddmin_safety_guards() {
     let out_host_fault = safe_ddmin.minimize(&elems, |_| ProbeResult::Fail);
     assert!(matches!(out_host_fault, DdminOutcome::Inconclusive { probes_used: 2, .. }));
 }
+
+#[test]
+fn r10_06_lkg_restore_revalidates_revocation_quarantine_digest_deps_and_caps() {
+    use client_theme::recovery::{LkgRestoreRejectReason, LkgRestoreValidationContext};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut exts = BTreeMap::new();
+    exts.insert("ext.core".to_string(), "1".repeat(64));
+    exts.insert("ext.plugin".to_string(), "2".repeat(64));
+
+    let snap = ConfigSnapshotLkg::new(10, 5, "theme.default", "3".repeat(64), exts, "{}");
+    let mut safe = WholeConfigSafeStart::new();
+    let mut tombstones = RevocationTombstoneStore::new("https://app.example", "principal-hash");
+    tombstones.advance_min_epoch(5);
+
+    let mut ctx = LkgRestoreValidationContext::default();
+    ctx.expected_artifact_digests
+        .insert("theme".to_string(), "3".repeat(64));
+    ctx.expected_artifact_digests
+        .insert("ext.core".to_string(), "1".repeat(64));
+    ctx.expected_artifact_digests
+        .insert("ext.plugin".to_string(), "2".repeat(64));
+    ctx.extension_versions
+        .insert("ext.core".to_string(), "1.4.0".to_string());
+    ctx.extension_dependencies.insert(
+        "ext.plugin".to_string(),
+        BTreeMap::from([("ext.core".to_string(), "^1.0.0".to_string())]),
+    );
+    ctx.extension_required_capabilities.insert(
+        "ext.plugin".to_string(),
+        BTreeSet::from(["context.usage.read".to_string()]),
+    );
+    ctx.approved_capabilities.insert(
+        "ext.plugin".to_string(),
+        BTreeSet::from(["context.usage.read".to_string()]),
+    );
+
+    // 1. Clean candidate passes full restore re-validation
+    assert!(
+        safe.validate_lkg_candidate_for_restore(&snap, &tombstones, Some(&ctx))
+            .is_ok()
+    );
+
+    // 2. Artifact digest mismatch rejected
+    let mut bad_digest_ctx = ctx.clone();
+    bad_digest_ctx
+        .expected_artifact_digests
+        .insert("ext.plugin".to_string(), "f".repeat(64));
+    assert!(matches!(
+        safe.validate_lkg_candidate_for_restore(&snap, &tombstones, Some(&bad_digest_ctx)),
+        Err(LkgRestoreRejectReason::ArtifactDigestMismatch { ref target, .. }) if target == "ext.plugin"
+    ));
+
+    // 3. Broken SemVer dependency rejected
+    let mut bad_dep_ctx = ctx.clone();
+    bad_dep_ctx
+        .extension_versions
+        .insert("ext.core".to_string(), "2.0.0".to_string());
+    assert!(matches!(
+        safe.validate_lkg_candidate_for_restore(&snap, &tombstones, Some(&bad_dep_ctx)),
+        Err(LkgRestoreRejectReason::UnsatisfiedDependency { ref extension_id, ref dependency_id, .. })
+            if extension_id == "ext.plugin" && dependency_id == "ext.core"
+    ));
+
+    // 4. Unapproved capability rejected
+    let mut bad_cap_ctx = ctx.clone();
+    bad_cap_ctx.approved_capabilities.clear();
+    assert!(matches!(
+        safe.validate_lkg_candidate_for_restore(&snap, &tombstones, Some(&bad_cap_ctx)),
+        Err(LkgRestoreRejectReason::UnapprovedCapability { ref extension_id, ref capability })
+            if extension_id == "ext.plugin" && capability == "context.usage.read"
+    ));
+
+    // 5. Quarantined release rejected
+    safe.quarantine_release("2".repeat(64));
+    assert!(matches!(
+        safe.validate_lkg_candidate_for_restore(&snap, &tombstones, Some(&ctx)),
+        Err(LkgRestoreRejectReason::QuarantinedRelease { .. })
+    ));
+    safe.explicit_user_unquarantine(&"2".repeat(64));
+
+    // 6. Revoked by tombstones rejected
+    tombstones.revoke_extension_id("ext.core");
+    assert_eq!(
+        safe.validate_lkg_candidate_for_restore(&snap, &tombstones, Some(&ctx)),
+        Err(LkgRestoreRejectReason::RevokedByTombstone)
+    );
+}
+
+#[test]
+fn r10_06_interactive_bisect_and_real_diagnostic_probe_enforce_zero_side_effects() {
+    use client_theme::recovery::{
+        BisectSessionStep, BisectUserVerdict, DiagnosticProbeSignals, InteractiveBisectSession,
+        evaluate_diagnostic_probe,
+    };
+
+    // Real diagnostic probe evaluation
+    assert_eq!(
+        evaluate_diagnostic_probe(&DiagnosticProbeSignals::default()),
+        ProbeResult::Pass
+    );
+    assert_eq!(
+        evaluate_diagnostic_probe(&DiagnosticProbeSignals {
+            wcag_contrast_failed: true,
+            ..Default::default()
+        }),
+        ProbeResult::Fail
+    );
+    assert_eq!(
+        evaluate_diagnostic_probe(&DiagnosticProbeSignals {
+            probe_indeterminate: true,
+            ..Default::default()
+        }),
+        ProbeResult::Indeterminate
+    );
+
+    let candidates = vec![
+        ExtensionCandidate {
+            id: "ext.a".to_string(),
+            recently_changed: false,
+            changed_at_epoch: 1,
+        },
+        ExtensionCandidate {
+            id: "ext.b".to_string(),
+            recently_changed: true,
+            changed_at_epoch: 10,
+        },
+        ExtensionCandidate {
+            id: "ext.c".to_string(),
+            recently_changed: false,
+            changed_at_epoch: 2,
+        },
+        ExtensionCandidate {
+            id: "ext.d".to_string(),
+            recently_changed: false,
+            changed_at_epoch: 3,
+        },
+    ];
+
+    // Disabling side_effects_disabled MUST fail closed immediately
+    let (_, rejected) = InteractiveBisectSession::start(&candidates, 16, false);
+    assert!(matches!(
+        rejected,
+        BisectSessionStep::Finished {
+            outcome: BisectOutcome::Inconclusive { .. }
+        }
+    ));
+
+    // Interactive step-by-step user Good/Bad verdicts isolate ext.c
+    let (mut session, mut step) = InteractiveBisectSession::start(&candidates, 16, true);
+    loop {
+        match step {
+            BisectSessionStep::PendingProbe {
+                candidate_ids,
+                side_effects_disabled,
+                ..
+            } => {
+                assert!(side_effects_disabled);
+                let verdict = if candidate_ids.iter().any(|id| id == "ext.c") {
+                    BisectUserVerdict::Bad
+                } else {
+                    BisectUserVerdict::Good
+                };
+                step = session.submit_verdict(verdict);
+            }
+            BisectSessionStep::Finished { outcome } => {
+                assert!(matches!(
+                    outcome,
+                    BisectOutcome::Isolated { ref culprit_id, .. } if culprit_id == "ext.c"
+                ));
+                break;
+            }
+        }
+    }
+}

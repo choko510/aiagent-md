@@ -1,4 +1,5 @@
 use crate::sha256::sha256_hex;
+use client_ui_model::matches_req_str;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -202,6 +203,47 @@ pub enum RecoveryBlockReason {
     QuarantinedCannotAutoRestore,
 }
 
+/// Optional deep validation context supplied when restoring an LKG snapshot so restore
+/// re-verifies artifact digests, active SemVer dependencies, and approved capability grants.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LkgRestoreValidationContext {
+    /// Expected SHA-256 digests keyed by `"theme"` or `extension_id`.
+    pub expected_artifact_digests: BTreeMap<String, String>,
+    /// Installed/known SemVer version per `extension_id` (e.g. `"ext.shared" -> "1.2.0"`).
+    pub extension_versions: BTreeMap<String, String>,
+    /// Required SemVer dependencies per `extension_id` (`ext_id -> { dep_id -> "^1.0.0" }`).
+    pub extension_dependencies: BTreeMap<String, BTreeMap<String, String>>,
+    /// Required capabilities per `extension_id`.
+    pub extension_required_capabilities: BTreeMap<String, BTreeSet<String>>,
+    /// Currently approved capabilities per `extension_id`.
+    pub approved_capabilities: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LkgRestoreRejectReason {
+    CorruptedIntegrity,
+    RevokedByTombstone,
+    QuarantinedRelease {
+        sha256: String,
+    },
+    ArtifactDigestMismatch {
+        target: String,
+        expected: String,
+        actual: String,
+    },
+    UnsatisfiedDependency {
+        extension_id: String,
+        dependency_id: String,
+        reason: String,
+    },
+    UnapprovedCapability {
+        extension_id: String,
+        capability: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootDecision {
@@ -273,43 +315,144 @@ impl WholeConfigSafeStart {
         self.in_safe_mode = false;
     }
 
+    /// Full fail-closed LKG restore re-validation (R10-06):
+    /// 1. Snapshot SHA-256 digest integrity (`verify_integrity`).
+    /// 2. Current `revocation_epoch` & `RevocationTombstoneStore` (snapshot, theme, extensions).
+    /// 3. `quarantined_releases` (snapshot, theme, extensions).
+    /// 4. Optional `LkgRestoreValidationContext`: expected `artifact_sha256` digests,
+    ///    active SemVer dependencies, and approved capability grants.
+    pub fn validate_lkg_candidate_for_restore(
+        &self,
+        candidate: &ConfigSnapshotLkg,
+        tombstones: &RevocationTombstoneStore,
+        ctx: Option<&LkgRestoreValidationContext>,
+    ) -> Result<(), LkgRestoreRejectReason> {
+        if !candidate.verify_integrity() {
+            return Err(LkgRestoreRejectReason::CorruptedIntegrity);
+        }
+        if tombstones.is_snapshot_revoked(candidate) {
+            return Err(LkgRestoreRejectReason::RevokedByTombstone);
+        }
+        if self.quarantined_releases.contains(&candidate.snapshot_sha256) {
+            return Err(LkgRestoreRejectReason::QuarantinedRelease {
+                sha256: candidate.snapshot_sha256.clone(),
+            });
+        }
+        if self.quarantined_releases.contains(&candidate.theme_sha256) {
+            return Err(LkgRestoreRejectReason::QuarantinedRelease {
+                sha256: candidate.theme_sha256.clone(),
+            });
+        }
+        for rel_sha in candidate.active_extensions.values() {
+            if self.quarantined_releases.contains(rel_sha) {
+                return Err(LkgRestoreRejectReason::QuarantinedRelease {
+                    sha256: rel_sha.clone(),
+                });
+            }
+        }
+        if let Some(ctx) = ctx {
+            if let Some(expected_theme) = ctx.expected_artifact_digests.get("theme")
+                && expected_theme != &candidate.theme_sha256
+            {
+                return Err(LkgRestoreRejectReason::ArtifactDigestMismatch {
+                    target: "theme".to_string(),
+                    expected: expected_theme.clone(),
+                    actual: candidate.theme_sha256.clone(),
+                });
+            }
+            for (ext_id, rel_sha) in &candidate.active_extensions {
+                if let Some(expected_sha) = ctx.expected_artifact_digests.get(ext_id)
+                    && expected_sha != rel_sha
+                {
+                    return Err(LkgRestoreRejectReason::ArtifactDigestMismatch {
+                        target: ext_id.clone(),
+                        expected: expected_sha.clone(),
+                        actual: rel_sha.clone(),
+                    });
+                }
+                if let Some(deps) = ctx.extension_dependencies.get(ext_id) {
+                    for (dep_id, req) in deps {
+                        if !candidate.active_extensions.contains_key(dep_id) {
+                            return Err(LkgRestoreRejectReason::UnsatisfiedDependency {
+                                extension_id: ext_id.clone(),
+                                dependency_id: dep_id.clone(),
+                                reason: "dependency not active in LKG snapshot".to_string(),
+                            });
+                        }
+                        if tombstones.revoked_extension_ids.contains(dep_id) {
+                            return Err(LkgRestoreRejectReason::UnsatisfiedDependency {
+                                extension_id: ext_id.clone(),
+                                dependency_id: dep_id.clone(),
+                                reason: "dependency is revoked".to_string(),
+                            });
+                        }
+                        if let Some(dep_ver) = ctx.extension_versions.get(dep_id) {
+                            match matches_req_str(dep_ver, req) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    return Err(LkgRestoreRejectReason::UnsatisfiedDependency {
+                                        extension_id: ext_id.clone(),
+                                        dependency_id: dep_id.clone(),
+                                        reason: format!(
+                                            "version {dep_ver} does not satisfy {req}"
+                                        ),
+                                    });
+                                }
+                                Err(e) => {
+                                    return Err(LkgRestoreRejectReason::UnsatisfiedDependency {
+                                        extension_id: ext_id.clone(),
+                                        dependency_id: dep_id.clone(),
+                                        reason: format!("invalid semver/range: {e}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(required_caps) = ctx.extension_required_capabilities.get(ext_id) {
+                    let approved = ctx.approved_capabilities.get(ext_id);
+                    for cap in required_caps {
+                        if !approved.is_some_and(|set| set.contains(cap)) {
+                            return Err(LkgRestoreRejectReason::UnapprovedCapability {
+                                extension_id: ext_id.clone(),
+                                capability: cap.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn select_lkg_for_restore(
+        &self,
+        start_idx: usize,
+        tombstones: &RevocationTombstoneStore,
+        ctx: Option<&LkgRestoreValidationContext>,
+        warnings: &mut Vec<String>,
+    ) -> Option<(usize, ConfigSnapshotLkg)> {
+        for (offset, candidate) in self.lkg_ring.iter().enumerate().skip(start_idx) {
+            match self.validate_lkg_candidate_for_restore(candidate, tombstones, ctx) {
+                Ok(()) => return Some((offset, candidate.clone())),
+                Err(reason) => {
+                    warnings.push(format!(
+                        "LKG[{offset}] ({}) rejected for restore ({reason:?}); skipped",
+                        candidate.snapshot_sha256
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     fn select_lkg_from(
         &self,
         start_idx: usize,
         tombstones: &RevocationTombstoneStore,
         warnings: &mut Vec<String>,
     ) -> Option<(usize, ConfigSnapshotLkg)> {
-        for (offset, candidate) in self.lkg_ring.iter().enumerate().skip(start_idx) {
-            if !candidate.verify_integrity() {
-                warnings.push(format!(
-                    "LKG[{offset}] ({}) failed SHA-256 integrity check; skipped",
-                    candidate.snapshot_sha256
-                ));
-                continue;
-            }
-            if tombstones.is_snapshot_revoked(candidate) {
-                warnings.push(format!(
-                    "LKG[{offset}] ({}) is revoked by tombstones; skipped",
-                    candidate.snapshot_sha256
-                ));
-                continue;
-            }
-            if self.quarantined_releases.contains(&candidate.snapshot_sha256)
-                || self.quarantined_releases.contains(&candidate.theme_sha256)
-                || candidate
-                    .active_extensions
-                    .values()
-                    .any(|rel_sha| self.quarantined_releases.contains(rel_sha))
-            {
-                warnings.push(format!(
-                    "LKG[{offset}] ({}) references a quarantined release; skipped",
-                    candidate.snapshot_sha256
-                ));
-                continue;
-            }
-            return Some((offset, candidate.clone()));
-        }
-        None
+        self.select_lkg_for_restore(start_idx, tombstones, None, warnings)
     }
 
     /// Executes the deterministic ADR-044 startup recovery ladder:
@@ -1065,5 +1208,276 @@ impl DeltaDebugger {
             subset: current,
             probes_used: probes,
         }
+    }
+}
+
+// =========================================================================
+// 7. Real Diagnostic Probe & Interactive Step-by-Step Bisect Session (R10-06)
+// =========================================================================
+
+/// Structured diagnostic signals collected from the real host pipeline (composition,
+/// WCAG/theme validation, surface rendering, and watchdog health) so Bisect and `ddmin`
+/// never rely on a fixed `ProbeResult::Pass` placeholder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticProbeSignals {
+    pub composition_blocked: bool,
+    pub wcag_contrast_failed: bool,
+    pub render_error: bool,
+    pub watchdog_violated: bool,
+    pub probe_indeterminate: bool,
+}
+
+/// Evaluates real host diagnostic signals into a deterministic [`ProbeResult`].
+pub fn evaluate_diagnostic_probe(signals: &DiagnosticProbeSignals) -> ProbeResult {
+    if signals.probe_indeterminate {
+        return ProbeResult::Indeterminate;
+    }
+    if signals.composition_blocked
+        || signals.wcag_contrast_failed
+        || signals.render_error
+        || signals.watchdog_violated
+    {
+        ProbeResult::Fail
+    } else {
+        ProbeResult::Pass
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BisectUserVerdict {
+    Good,
+    Bad,
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BisectSessionStep {
+    PendingProbe {
+        candidate_ids: Vec<String>,
+        step_number: usize,
+        side_effects_disabled: bool,
+    },
+    Finished {
+        outcome: BisectOutcome,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractivePhase {
+    BaselineFull,
+    BaselineEmpty,
+    LeftHalf,
+    RightHalf,
+    Done,
+}
+
+/// Interactive, non-blocking, side-effect-free Bisect state machine for UI surfaces
+/// (Desktop, Web, Android, iOS). Each step yields the exact extension subset to mount
+/// in read-only diagnostic mode and waits for either an automated diagnostic verdict or
+/// an explicit user `Good` / `Bad` verdict.
+#[derive(Debug, Clone)]
+pub struct InteractiveBisectSession {
+    pub max_steps: usize,
+    pub side_effects_disabled: bool,
+    active: Vec<String>,
+    steps_used: usize,
+    phase: InteractivePhase,
+    finished_outcome: Option<BisectOutcome>,
+}
+
+impl InteractiveBisectSession {
+    pub fn start(
+        candidates: &[ExtensionCandidate],
+        max_steps: usize,
+        side_effects_disabled: bool,
+    ) -> (Self, BisectSessionStep) {
+        if !side_effects_disabled {
+            let outcome = BisectOutcome::Inconclusive {
+                steps_used: 0,
+                reason: "interactive bisect requires side_effects_disabled = true".to_string(),
+            };
+            let session = Self {
+                max_steps: max_steps.max(1),
+                side_effects_disabled: false,
+                active: Vec::new(),
+                steps_used: 0,
+                phase: InteractivePhase::Done,
+                finished_outcome: Some(outcome.clone()),
+            };
+            return (session, BisectSessionStep::Finished { outcome });
+        }
+        if candidates.is_empty() {
+            let outcome = BisectOutcome::NonReproducible { steps_used: 0 };
+            let session = Self {
+                max_steps: max_steps.max(1),
+                side_effects_disabled: true,
+                active: Vec::new(),
+                steps_used: 0,
+                phase: InteractivePhase::Done,
+                finished_outcome: Some(outcome.clone()),
+            };
+            return (session, BisectSessionStep::Finished { outcome });
+        }
+
+        let mut ordered = candidates.to_vec();
+        ordered.sort_by(|a, b| {
+            b.recently_changed
+                .cmp(&a.recently_changed)
+                .then_with(|| b.changed_at_epoch.cmp(&a.changed_at_epoch))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let active: Vec<String> = ordered.into_iter().map(|c| c.id).collect();
+        let step = BisectSessionStep::PendingProbe {
+            candidate_ids: active.clone(),
+            step_number: 1,
+            side_effects_disabled: true,
+        };
+        let session = Self {
+            max_steps: max_steps.max(1),
+            side_effects_disabled: true,
+            active,
+            steps_used: 0,
+            phase: InteractivePhase::BaselineFull,
+            finished_outcome: None,
+        };
+        (session, step)
+    }
+
+    pub fn submit_verdict(&mut self, verdict: BisectUserVerdict) -> BisectSessionStep {
+        if let Some(outcome) = self.finished_outcome.clone() {
+            return BisectSessionStep::Finished { outcome };
+        }
+        if !self.side_effects_disabled {
+            return self.finish(BisectOutcome::Inconclusive {
+                steps_used: self.steps_used,
+                reason: "interactive bisect requires side_effects_disabled = true".to_string(),
+            });
+        }
+
+        self.steps_used += 1;
+
+        match self.phase {
+            InteractivePhase::Done => {
+                let outcome = self.finished_outcome.clone().unwrap_or(
+                    BisectOutcome::Inconclusive {
+                        steps_used: self.steps_used,
+                        reason: "session already finished".to_string(),
+                    },
+                );
+                BisectSessionStep::Finished { outcome }
+            }
+            InteractivePhase::BaselineFull => match verdict {
+                BisectUserVerdict::Good => self.finish(BisectOutcome::NonReproducible {
+                    steps_used: self.steps_used,
+                }),
+                BisectUserVerdict::Indeterminate => self.finish(BisectOutcome::Inconclusive {
+                    steps_used: self.steps_used,
+                    reason: "baseline probe returned indeterminate".to_string(),
+                }),
+                BisectUserVerdict::Bad => {
+                    if self.steps_used >= self.max_steps {
+                        return self.finish(BisectOutcome::Inconclusive {
+                            steps_used: self.steps_used,
+                            reason: "max_steps exhausted before baseline empty probe".to_string(),
+                        });
+                    }
+                    self.phase = InteractivePhase::BaselineEmpty;
+                    BisectSessionStep::PendingProbe {
+                        candidate_ids: Vec::new(),
+                        step_number: self.steps_used + 1,
+                        side_effects_disabled: true,
+                    }
+                }
+            },
+            InteractivePhase::BaselineEmpty => match verdict {
+                BisectUserVerdict::Bad => self.finish(BisectOutcome::Inconclusive {
+                    steps_used: self.steps_used,
+                    reason: "fault reproduces with zero extensions enabled (host fault)"
+                        .to_string(),
+                }),
+                BisectUserVerdict::Indeterminate => self.finish(BisectOutcome::Inconclusive {
+                    steps_used: self.steps_used,
+                    reason: "empty baseline probe returned indeterminate".to_string(),
+                }),
+                BisectUserVerdict::Good => self.advance_to_split_or_isolate(),
+            },
+            InteractivePhase::LeftHalf => match verdict {
+                BisectUserVerdict::Bad => {
+                    let mid = self.active.len() / 2;
+                    self.active.truncate(mid);
+                    self.advance_to_split_or_isolate()
+                }
+                BisectUserVerdict::Indeterminate => self.finish(BisectOutcome::Inconclusive {
+                    steps_used: self.steps_used,
+                    reason: "left-half probe returned indeterminate".to_string(),
+                }),
+                BisectUserVerdict::Good => {
+                    if self.steps_used >= self.max_steps {
+                        return self.finish(BisectOutcome::Inconclusive {
+                            steps_used: self.steps_used,
+                            reason: format!("max_steps ({}) exhausted", self.max_steps),
+                        });
+                    }
+                    let mid = self.active.len() / 2;
+                    self.phase = InteractivePhase::RightHalf;
+                    BisectSessionStep::PendingProbe {
+                        candidate_ids: self.active[mid..].to_vec(),
+                        step_number: self.steps_used + 1,
+                        side_effects_disabled: true,
+                    }
+                }
+            },
+            InteractivePhase::RightHalf => match verdict {
+                BisectUserVerdict::Bad => {
+                    let mid = self.active.len() / 2;
+                    self.active = self.active[mid..].to_vec();
+                    self.advance_to_split_or_isolate()
+                }
+                BisectUserVerdict::Indeterminate => self.finish(BisectOutcome::Inconclusive {
+                    steps_used: self.steps_used,
+                    reason: "right-half probe returned indeterminate".to_string(),
+                }),
+                BisectUserVerdict::Good => self.finish(BisectOutcome::MultiExtensionInteraction {
+                    steps_used: self.steps_used,
+                    remaining_candidates: self.active.clone(),
+                }),
+            },
+        }
+    }
+
+    fn advance_to_split_or_isolate(&mut self) -> BisectSessionStep {
+        if self.active.len() <= 1 {
+            let culprit = self.active.first().cloned().unwrap_or_default();
+            return self.finish(BisectOutcome::Isolated {
+                culprit_id: culprit,
+                steps_used: self.steps_used,
+            });
+        }
+        if self.steps_used >= self.max_steps {
+            return self.finish(BisectOutcome::Inconclusive {
+                steps_used: self.steps_used,
+                reason: format!(
+                    "max_steps ({}) exhausted with {} candidates remaining",
+                    self.max_steps,
+                    self.active.len()
+                ),
+            });
+        }
+        let mid = self.active.len() / 2;
+        self.phase = InteractivePhase::LeftHalf;
+        BisectSessionStep::PendingProbe {
+            candidate_ids: self.active[..mid].to_vec(),
+            step_number: self.steps_used + 1,
+            side_effects_disabled: true,
+        }
+    }
+
+    fn finish(&mut self, outcome: BisectOutcome) -> BisectSessionStep {
+        self.phase = InteractivePhase::Done;
+        self.finished_outcome = Some(outcome.clone());
+        BisectSessionStep::Finished { outcome }
     }
 }

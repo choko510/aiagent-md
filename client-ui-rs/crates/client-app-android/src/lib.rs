@@ -371,7 +371,33 @@ pub enum AndroidCommand {
         base_release_id: String,
         prompt: String,
     },
+    StudioV2Approve {
+        draft_id: String,
+    },
+    StudioV2Activate {
+        release_id: String,
+    },
     StudioV2Rollback,
+    ExtensionV2Toggle {
+        extension_id: String,
+        enabled: bool,
+    },
+    ExtensionV2Revoke {
+        extension_id: String,
+    },
+    SyncV2 {
+        #[serde(default)]
+        since_revision: Option<u64>,
+    },
+    LkgV2Promote {
+        release_id: String,
+    },
+    CapabilityV2Execute {
+        extension_id: String,
+        capability: String,
+        #[serde(default)]
+        payload_json: String,
+    },
     Logout,
 }
 
@@ -448,6 +474,29 @@ pub struct AndroidPollEventsResponse {
     pub status: AndroidStatusSnapshot,
 }
 
+/// Outbound `/v1/ui/v2/*` HTTP request queued by [`AndroidAppSession`] for the Android host transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidV2TransportRequest {
+    pub request_id: String,
+    pub operation: String,
+    pub method: String,
+    pub path: String,
+    pub url: String,
+    pub body_json: Option<String>,
+    pub session_epoch: u64,
+    pub identity: TransportIdentityEnvelope,
+}
+
+/// Raw HTTP response delivered back to [`AndroidAppSession`] after executing an outbound `/v1/ui/v2/*` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidV2TransportResponse {
+    pub request_id: String,
+    pub status: u16,
+    pub body_json: String,
+}
+
 /// Per-Activity Android session owning shared `client-core` state, background transport worker,
 /// incremental DOM patch tracker, and fail-closed security guards.
 #[derive(Debug)]
@@ -465,6 +514,9 @@ pub struct AndroidAppSession {
     pub patch_tracker: MobileDomPatchTracker,
     pub selectable_models: Vec<String>,
     pub customization_v2: MobileCustomizationV2State,
+    pending_v2_requests: Vec<AndroidV2TransportRequest>,
+    inflight_v2_requests: BTreeMap<String, AndroidV2TransportRequest>,
+    next_v2_request_seq: u64,
     session_instance_id: SessionInstanceId,
     transport_instance_id: TransportInstanceId,
     session_generation: u64,
@@ -513,6 +565,9 @@ impl AndroidAppSession {
             patch_tracker: MobileDomPatchTracker::default(),
             selectable_models: Vec::new(),
             customization_v2: MobileCustomizationV2State::default_for_platform(MobilePlatform::Android),
+            pending_v2_requests: Vec::new(),
+            inflight_v2_requests: BTreeMap::new(),
+            next_v2_request_seq: 1,
             session_instance_id,
             transport_instance_id,
             session_generation: 1,
@@ -767,6 +822,8 @@ impl AndroidAppSession {
             let _ = self.dispatch_core(Action::LogoutAndPurge {
                 reason: Some("android_backend_origin_changed".to_owned()),
             });
+            self.pending_v2_requests.clear();
+            self.inflight_v2_requests.clear();
             self.patch_tracker.reset();
         }
 
@@ -1857,9 +1914,16 @@ impl AndroidAppSession {
                     return self.err_response("studio_v2_prompt_required".to_string());
                 }
                 self.customization_v2.studio.open = true;
-                self.customization_v2.studio.prompt_draft = prompt;
+                self.customization_v2.studio.prompt_draft = prompt.clone();
+                let body = serde_json::json!({ "prompt": prompt }).to_string();
+                self.enqueue_v2_request(
+                    "studio_v2_generate",
+                    "POST",
+                    "/v1/ui/v2/studio/generate",
+                    Some(body),
+                );
                 self.customization_v2.studio.status_message =
-                    "Draft queued for Studio 2.0 generation".to_owned();
+                    "Pending server response: POST /v1/ui/v2/studio/generate".to_owned();
                 self.ok_response(true, 1)
             }
             AndroidCommand::StudioV2Patch {
@@ -1870,16 +1934,134 @@ impl AndroidAppSession {
                     return self.err_response("studio_v2_patch_args_required".to_string());
                 }
                 self.customization_v2.studio.open = true;
-                self.customization_v2.studio.base_release_id = Some(base_release_id);
-                self.customization_v2.studio.prompt_draft = prompt;
+                self.customization_v2.studio.base_release_id = Some(base_release_id.clone());
+                self.customization_v2.studio.prompt_draft = prompt.clone();
+                let body = serde_json::json!({
+                    "base_release_id": base_release_id,
+                    "prompt": prompt,
+                })
+                .to_string();
+                self.enqueue_v2_request(
+                    "studio_v2_patch",
+                    "POST",
+                    "/v1/ui/v2/studio/patch",
+                    Some(body),
+                );
                 self.customization_v2.studio.status_message =
-                    "CAS patch queued for Studio 2.0".to_owned();
+                    "Pending server response: POST /v1/ui/v2/studio/patch".to_owned();
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::StudioV2Approve { draft_id } => {
+                if draft_id.trim().is_empty() {
+                    return self.err_response("studio_v2_draft_id_required".to_string());
+                }
+                let path = format!("/v1/ui/v2/studio/drafts/{}/approve", draft_id.trim());
+                let body = serde_json::json!({ "draft_id": draft_id }).to_string();
+                self.enqueue_v2_request("studio_v2_approve", "POST", &path, Some(body));
+                self.customization_v2.studio.status_message =
+                    format!("Pending server response: POST {path}");
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::StudioV2Activate { release_id } => {
+                if release_id.trim().is_empty() {
+                    return self.err_response("studio_v2_release_id_required".to_string());
+                }
+                let path = format!("/v1/ui/v2/studio/releases/{}/activate", release_id.trim());
+                let body = serde_json::json!({ "release_id": release_id }).to_string();
+                self.enqueue_v2_request("studio_v2_activate", "POST", &path, Some(body));
+                self.customization_v2.studio.status_message =
+                    format!("Pending server response: POST {path}");
                 self.ok_response(true, 1)
             }
             AndroidCommand::StudioV2Rollback => {
-                self.customization_v2.exit_safe_mode();
+                // Fail-closed: NEVER exit Safe Mode or mutate active state before real 2xx server response.
+                let body = serde_json::json!({ "target": "lkg" }).to_string();
+                self.enqueue_v2_request(
+                    "studio_v2_rollback",
+                    "POST",
+                    "/v1/ui/v2/recovery/rollback",
+                    Some(body),
+                );
                 self.customization_v2.studio.status_message =
-                    "Rolled back to Last Known Good configuration".to_owned();
+                    "Pending server response: POST /v1/ui/v2/recovery/rollback".to_owned();
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::ExtensionV2Toggle {
+                extension_id,
+                enabled,
+            } => {
+                if extension_id.trim().is_empty() {
+                    return self.err_response("extension_id_required".to_string());
+                }
+                let path = format!("/v1/ui/v2/extensions/{}/toggle", extension_id.trim());
+                let body = serde_json::json!({
+                    "extension_id": extension_id,
+                    "enabled": enabled,
+                })
+                .to_string();
+                self.enqueue_v2_request("extension_v2_toggle", "POST", &path, Some(body));
+                self.customization_v2.studio.status_message =
+                    format!("Pending server response: POST {path}");
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::ExtensionV2Revoke { extension_id } => {
+                if extension_id.trim().is_empty() {
+                    return self.err_response("extension_id_required".to_string());
+                }
+                let path = format!("/v1/ui/v2/extensions/{}/revoke", extension_id.trim());
+                let body = serde_json::json!({ "extension_id": extension_id }).to_string();
+                self.enqueue_v2_request("extension_v2_revoke", "POST", &path, Some(body));
+                self.customization_v2.studio.status_message =
+                    format!("Pending server response: POST {path}");
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::SyncV2 { since_revision } => {
+                let path = match since_revision {
+                    Some(rev) => format!("/v1/ui/v2/sync?since_revision={rev}"),
+                    None => "/v1/ui/v2/sync".to_owned(),
+                };
+                self.enqueue_v2_request("sync_v2", "GET", &path, None);
+                self.customization_v2.studio.status_message =
+                    format!("Pending server response: GET {path}");
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::LkgV2Promote { release_id } => {
+                if release_id.trim().is_empty() {
+                    return self.err_response("lkg_release_id_required".to_string());
+                }
+                let body = serde_json::json!({ "release_id": release_id }).to_string();
+                self.enqueue_v2_request(
+                    "lkg_v2_promote",
+                    "POST",
+                    "/v1/ui/v2/recovery/lkg/promote",
+                    Some(body),
+                );
+                self.customization_v2.studio.status_message =
+                    "Pending server response: POST /v1/ui/v2/recovery/lkg/promote".to_owned();
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::CapabilityV2Execute {
+                extension_id,
+                capability,
+                payload_json,
+            } => {
+                if extension_id.trim().is_empty() || capability.trim().is_empty() {
+                    return self.err_response("capability_v2_args_required".to_string());
+                }
+                let body = serde_json::json!({
+                    "extension_id": extension_id,
+                    "capability": capability,
+                    "payload_json": payload_json,
+                })
+                .to_string();
+                self.enqueue_v2_request(
+                    "capability_v2_execute",
+                    "POST",
+                    "/v1/ui/v2/capabilities/execute",
+                    Some(body),
+                );
+                self.customization_v2.studio.status_message =
+                    "Pending server response: POST /v1/ui/v2/capabilities/execute".to_owned();
                 self.ok_response(true, 1)
             }
             AndroidCommand::Logout => {
@@ -1898,6 +2080,8 @@ impl AndroidAppSession {
                 self.selectable_models.clear();
                 self.customization_v2 =
                     MobileCustomizationV2State::default_for_platform(MobilePlatform::Android);
+                self.pending_v2_requests.clear();
+                self.inflight_v2_requests.clear();
                 self.state.browser_observe.purge();
                 let _ = self.worker.send(WorkerCommand::Logout {
                     session_epoch: current_epoch,
@@ -2626,6 +2810,206 @@ impl AndroidAppSession {
         }
     }
 
+    fn enqueue_v2_request(
+        &mut self,
+        operation: &str,
+        method: &str,
+        path: &str,
+        body_json: Option<String>,
+    ) {
+        let seq = self.next_v2_request_seq;
+        self.next_v2_request_seq = self.next_v2_request_seq.saturating_add(1);
+        let request_id = format!("android-v2-req-{seq}");
+        let url = match &self.backend_origin {
+            Some(origin) => format!("{}{}", origin.origin().trim_end_matches('/'), path),
+            None => path.to_owned(),
+        };
+        let req = AndroidV2TransportRequest {
+            request_id,
+            operation: operation.to_owned(),
+            method: method.to_owned(),
+            path: path.to_owned(),
+            url,
+            body_json,
+            session_epoch: self.state.session.scope.session_epoch,
+            identity: self.identity.clone(),
+        };
+        self.pending_v2_requests.push(req);
+    }
+
+    /// Drains queued outbound `/v1/ui/v2/*` HTTP requests for the Android host transport.
+    pub fn poll_requests(&mut self) -> Vec<AndroidV2TransportRequest> {
+        let drained = std::mem::take(&mut self.pending_v2_requests);
+        for req in &drained {
+            self.inflight_v2_requests
+                .insert(req.request_id.clone(), req.clone());
+        }
+        drained
+    }
+
+    /// Reconciles authoritative Customization Platform 2.0 state strictly from a real `/v1/ui/v2/*`
+    /// server HTTP response. Non-2xx responses fail closed without mutating authoritative state.
+    pub fn deliver_response(
+        &mut self,
+        response: AndroidV2TransportResponse,
+    ) -> Result<(), String> {
+        let req = self
+            .inflight_v2_requests
+            .remove(&response.request_id)
+            .ok_or_else(|| format!("unknown_v2_request_id:{}", response.request_id))?;
+
+        if req.session_epoch != self.state.session.scope.session_epoch
+            || self.identity.verify_match(&req.identity).is_err()
+        {
+            return Err("stale_v2_response_identity_mismatch".to_owned());
+        }
+
+        if !(200..300).contains(&response.status) {
+            self.customization_v2.studio.status_message = format!(
+                "Server rejected {} (HTTP {})",
+                req.path, response.status
+            );
+            return Err(format!("server_http_error:{}", response.status));
+        }
+
+        let parsed: serde_json::Value = if response.body_json.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&response.body_json)
+                .map_err(|err| format!("invalid_v2_response_json:{err}"))?
+        };
+
+        if let Some(rev) = parsed
+            .get("config_revision")
+            .or_else(|| parsed.get("configRevision"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.customization_v2.config_revision = rev;
+        }
+
+        match req.operation.as_str() {
+            "studio_v2_generate" | "studio_v2_patch" => {
+                if let Some(rel) = parsed
+                    .get("release_id")
+                    .or_else(|| parsed.get("draft_id"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.customization_v2.studio.base_release_id = Some(rel.to_owned());
+                    self.customization_v2.studio.status_message =
+                        format!("Server draft ready: {rel}");
+                } else {
+                    self.customization_v2.studio.status_message =
+                        format!("Server accepted {}", req.operation);
+                }
+            }
+            "studio_v2_approve" => {
+                let draft = parsed
+                    .get("draft_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("draft");
+                self.customization_v2.studio.status_message =
+                    format!("Server approved draft: {draft}");
+            }
+            "studio_v2_activate" => {
+                if parsed.get("contributions").is_some()
+                    || parsed.get("themeOverrides").is_some()
+                    || parsed.get("loadReferenceExtensions").is_some()
+                {
+                    let _ = self
+                        .customization_v2
+                        .apply_json_payload(&response.body_json)?;
+                }
+                let rel = parsed
+                    .get("release_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("active");
+                self.customization_v2.studio.base_release_id = Some(rel.to_owned());
+                self.customization_v2.studio.status_message =
+                    format!("Server activated release: {rel}");
+            }
+            "studio_v2_rollback" => {
+                if parsed.get("contributions").is_some()
+                    || parsed.get("themeOverrides").is_some()
+                    || parsed.get("loadReferenceExtensions").is_some()
+                {
+                    let _ = self
+                        .customization_v2
+                        .apply_json_payload(&response.body_json)?;
+                }
+                self.customization_v2.exit_safe_mode();
+                let rel = parsed
+                    .get("release_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("lkg");
+                self.customization_v2.studio.status_message =
+                    format!("Server rolled back to LKG release: {rel}");
+            }
+            "extension_v2_toggle" => {
+                let ext_id = parsed
+                    .get("extension_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let enabled = parsed
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                for contrib in &mut self.customization_v2.contributions {
+                    if contrib.extension_id == ext_id {
+                        contrib.enabled = enabled;
+                    }
+                }
+                self.customization_v2.studio.status_message = format!(
+                    "Server toggled {ext_id}: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+            }
+            "extension_v2_revoke" => {
+                let ext_id = parsed
+                    .get("extension_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                self.customization_v2
+                    .contributions
+                    .retain(|c| c.extension_id != ext_id);
+                self.customization_v2.studio.status_message =
+                    format!("Server revoked extension: {ext_id}");
+            }
+            "sync_v2" => {
+                if parsed.get("contributions").is_some()
+                    || parsed.get("themeOverrides").is_some()
+                    || parsed.get("loadReferenceExtensions").is_some()
+                    || parsed.get("safeMode").is_some()
+                {
+                    let _ = self
+                        .customization_v2
+                        .apply_json_payload(&response.body_json)?;
+                }
+                self.customization_v2.studio.status_message = format!(
+                    "Synced v2 config revision {}",
+                    self.customization_v2.config_revision
+                );
+            }
+            "lkg_v2_promote" => {
+                let rel = parsed
+                    .get("release_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("lkg");
+                self.customization_v2.studio.status_message =
+                    format!("Server promoted LKG release: {rel}");
+            }
+            "capability_v2_execute" => {
+                let cap = parsed
+                    .get("capability")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("capability");
+                self.customization_v2.studio.status_message =
+                    format!("Server executed capability: {cap}");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Returns an unattached fail-closed [`AndroidKeystoreAdapter`] reflecting this session's policy.
     #[must_use]
     pub fn unattached_keystore_adapter(&self) -> AndroidKeystoreAdapter {
@@ -2788,6 +3172,36 @@ pub fn upload_attachment_file_json(
         let _ = fs::remove_file(file_path);
         error_json_without_session("unknown_session_handle", false)
     })
+}
+
+/// Drains queued outbound `/v1/ui/v2/*` HTTP requests for the session as JSON.
+#[must_use]
+pub fn poll_v2_requests_json(handle: u64) -> String {
+    with_session(handle, |session| {
+        let reqs = session.poll_requests();
+        serde_json::to_string(&reqs).unwrap_or_else(|_| "[]".to_owned())
+    })
+    .unwrap_or_else(|| "[]".to_owned())
+}
+
+/// Delivers a real `/v1/ui/v2/*` HTTP response JSON back to the session for authoritative reconciliation.
+#[must_use]
+pub fn deliver_v2_response_json(handle: u64, response_json: &str) -> String {
+    let parsed: Result<AndroidV2TransportResponse, _> = serde_json::from_str(response_json);
+    match parsed {
+        Ok(resp) => with_session(handle, |session| match session.deliver_response(resp) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "configRevision": session.customization_v2.config_revision,
+                "safeMode": session.customization_v2.safe_mode,
+                "statusMessage": session.customization_v2.studio.status_message,
+            })
+            .to_string(),
+            Err(err) => error_json_without_session(err, false),
+        })
+        .unwrap_or_else(|| error_json_without_session("unknown_session_handle", false)),
+        Err(err) => error_json_without_session(format!("invalid_v2_response_json:{err}"), false),
+    }
 }
 
 /// Drains pending background transport events for the session and returns serialized JSON.

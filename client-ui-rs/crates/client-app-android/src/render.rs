@@ -29,8 +29,9 @@ pub fn render_theme_css(theme: &ThemeSnapshot) -> String {
 }
 
 pub use client_mobile_shell::customization_v2::{
-    MobileCustomizationV2State, MobileV2ApplySummary, render_mobile_customization_v2_html,
-    theme_v2_cssom_json, theme_v2_cssom_properties, theme_v2_root_css_vars,
+    ALL_16_STABLE_SLOTS, MobileCustomizationV2State, MobileV2ApplySummary,
+    render_mobile_customization_v2_html, render_mobile_slot_anchor_html, theme_v2_cssom_json,
+    theme_v2_cssom_properties, theme_v2_root_css_vars,
 };
 pub use client_mobile_shell::dom_patch::{
     MobileDomAttributes, MobileDomPatch, MobileDomPatchItem, MobileDomPatchRegion,
@@ -592,10 +593,74 @@ pub fn render_skeleton_with_customization_v2(
     let html = render_skeleton_html(session);
     let cssom_json_escaped = escape_html(&render_android_theme_v2_cssom_json(v2_state));
     let v2_html = render_android_customization_v2_html(v2_state);
+
+    // Mount all 16 stable mobile slots at their real product UI anchors
+    // (Protected `.trusted-shell-bar` and `#v8-composer`/`#v8-input` remain untouched).
+    let header_strip_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"chat-header\">{}{}{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "chat.header.widgets"),
+        render_mobile_slot_anchor_html(v2_state, "chat.header.actions"),
+        render_mobile_slot_anchor_html(v2_state, "notifications.items"),
+        render_mobile_slot_anchor_html(v2_state, "command.palette"),
+    );
+    let drawer_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"navigation-drawer\">{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "navigation.items"),
+        render_mobile_slot_anchor_html(v2_state, "settings.sections"),
+    );
+    let workspace_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"workspace-main\">{}{}{}{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "workspace.panels"),
+        render_mobile_slot_anchor_html(v2_state, "workspace.dashboard"),
+        render_mobile_slot_anchor_html(v2_state, "home.layout"),
+        render_mobile_slot_anchor_html(v2_state, "home.widgets"),
+        render_mobile_slot_anchor_html(v2_state, "app.routes"),
+    );
+    let feed_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"message-feed\">{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "chat.message.actions"),
+        render_mobile_slot_anchor_html(v2_state, "chat.message.footer"),
+    );
+    let composer_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"composer-bar\">{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "composer.actions"),
+        render_mobile_slot_anchor_html(v2_state, "composer.shortcuts"),
+    );
+    let bottom_nav_slot = format!(
+        "<nav class=\"v8-slot-anchor-group v8-mobile-bottom-nav\" data-anchor=\"bottom-navigation\" aria-label=\"Mobile Bottom Navigation\">{}</nav>",
+        render_mobile_slot_anchor_html(v2_state, "mobile.bottom_navigation"),
+    );
+
     html.replace(
+        "  </header>\n",
+        &format!("  </header>\n  {header_strip_slots}\n"),
+    )
+    .replace(
+        "      <ul id=\"v8-channel-list\" class=\"channel-list\" role=\"list\"></ul>\n",
+        &format!(
+            "      <ul id=\"v8-channel-list\" class=\"channel-list\" role=\"list\"></ul>\n      {drawer_slots}\n"
+        ),
+    )
+    .replace(
         "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>",
         &format!(
-            "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\" data-theme-v2-cssom=\"{cssom_json_escaped}\">{v2_html}</div>"
+            "{workspace_slots}<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\" data-theme-v2-cssom=\"{cssom_json_escaped}\">{v2_html}</div>"
         ),
+    )
+    .replace(
+        "      <section id=\"v8-feed\" class=\"timeline\" aria-label=\"Messages\" role=\"log\"><div id=\"v8-message-list\" class=\"v8-message-list\"></div></section>\n",
+        &format!(
+            "      <section id=\"v8-feed\" class=\"timeline\" aria-label=\"Messages\" role=\"log\"><div id=\"v8-message-list\" class=\"v8-message-list\"></div></section>\n      {feed_slots}\n"
+        ),
+    )
+    .replace(
+        "      <form id=\"v8-composer\" class=\"composer-bar\" data-composer=\"true\" autocomplete=\"off\">\n",
+        &format!(
+            "      {composer_slots}\n      <form id=\"v8-composer\" class=\"composer-bar\" data-composer=\"true\" autocomplete=\"off\">\n"
+        ),
+    )
+    .replace(
+        "  </div>\n</div>\n",
+        &format!("  </div>\n  {bottom_nav_slot}\n</div>\n"),
     )
 }

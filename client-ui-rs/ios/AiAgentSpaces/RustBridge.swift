@@ -460,6 +460,31 @@ final class RustSessionBridge: ObservableObject {
         #endif
     }
 
+    func renderShellCSS() -> String {
+        #if canImport(ClientAppIosFFI)
+        guard let handle = sessionHandle,
+              let rawPtr = aiagent_ios_render_shell_css(handle) else {
+            return ""
+        }
+        defer { aiagent_ios_free_string(rawPtr) }
+        return String(cString: rawPtr)
+        #else
+        return ""
+        #endif
+    }
+
+    func renderShellJS() -> String {
+        #if canImport(ClientAppIosFFI)
+        guard let rawPtr = aiagent_ios_render_shell_js() else {
+            return ""
+        }
+        defer { aiagent_ios_free_string(rawPtr) }
+        return String(cString: rawPtr)
+        #else
+        return ""
+        #endif
+    }
+
     /// Polls a minimal incremental `MobileDomPatch` JSON payload for `window.aiagentApplyDomPatch(...)`.
     func pollDomPatchJSON() -> String? {
         #if canImport(ClientAppIosFFI)
