@@ -1,18 +1,21 @@
 {
-  "final_code_head": "34a20a587da021a246bdd5809fba9582cd5a64dd",
+  "final_code_head": "1be20d0878c9cddaafc45e386a1fe7760089eb1b",
   "engine": "PostgreSQL 15.20 (local & GitHub Actions CI py3.12/py3.13 core/e2e)",
   "app_schema_version": 67,
-  "migrations_applied": "0001..0063 via aiagent_core.migrate.up() (0063_r17_x_connector_sentinel_authority adds x_connector_runtime nonce op, column-limited aiagent_sentinel grants, and SECURITY DEFINER browser_session_provision_handoff)",
+  "migrations_applied": "0001..0067 via aiagent_core.migrate.up() (0001..0066 untouched from origin/main; 0067_r17_x_connector_sentinel_authority untouched since R18)",
   "test_files": [
     "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py",
     "backend/packages/connectors/tests/test_x_v2_r17_trust_boundary_and_state.py",
-    "backend/packages/api/tests/test_x_v2_r17_product_e2e.py"
+    "backend/packages/api/tests/test_x_v2_r17_product_e2e.py",
+    "backend/packages/api/tests/test_x_v2_r18_auth_lifecycle_e2e.py",
+    "backend/packages/api/tests/test_x_v2_r19_auth_consistency_and_concurrency.py",
+    "backend/packages/api/tests/test_x_v2_r19_final_closure.py"
   ],
   "results": {
     "r13_pg_durability_passed": 8,
     "r17_trust_boundary_and_state_passed": 6,
     "r17_product_e2e_passed": 1,
-    "total_x_v2_real_pg_suite_passed": 127,
+    "total_x_v2_real_pg_suite_passed": 140,
     "failed": 0,
     "skipped": 0,
     "r17_cases": [
@@ -23,7 +26,9 @@
       "test_r17_05_browser_handoff_auto_provision_restart_expiry_abort_replay_and_multi_instance",
       "test_r17_round2_audit_remediation_on_real_postgres",
       "test_r17_06_full_product_e2e_on_real_postgres_and_sentinel"
-    ]
+    ],
+    "r19_auth_consistency_and_concurrency_passed": 7,
+    "r19_final_closure_passed": 6
   },
   "real_pg_defects_caught_and_fixed_in_r17": [
     "twscrape_adapter.py: wired SentinelPermitContext into SentinelHttpxTransport for real Sentinel permit binding.",
@@ -39,5 +44,11 @@
   "r18_least_privilege_roles_verified": [
     "aiagent_sentinel",
     "aiagent_api"
+  ],
+  "r19_final_pg15_hardening": [
+    "commit_verified_handoff_atomic(): canonical sorted provider_id locking prevents twifork/twscrape AB-BA deadlock.",
+    "sweep_orphaned_pending_credentials(): MVCC NOT EXISTS active-handoff guard prevents SKIP LOCKED race from wiping live pending_verify credentials.",
+    "PostgresXPermissionStore.save_permission() & revoke_permission(): pg_advisory_xact_lock + monotonic activation_revision + SELECT ... FOR UPDATE eliminate permission TOCTOU races.",
+    "PostgresBrowserHandoffBridge: defers in-memory _bindings mutations until post-commit, guards abort_handoff() with status='active', and clears claim_token/claim_expires_at on finalize/abort/commit."
   ]
 }
