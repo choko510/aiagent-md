@@ -1,7 +1,7 @@
 {
   "campaign_id": "SPEC-AUDIT-01",
   "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
-  "generated_at_utc": "2026-12-10T17:47:20.556346+00:00",
+  "generated_at_utc": "2026-12-10T18:03:39.679409+00:00",
   "total_campaigns": 11,
   "total_assigned_findings": 116,
   "max_parallel_campaigns_per_wave": 3,
@@ -14,7 +14,7 @@
       "depends_on": [],
       "complexity": "L",
       "parallel_group": "Wave 1 (Foundation — Security & Prod Unblock)",
-      "objective": "Eliminate P0 AIAGENT_FAULT production kill switch, replace blanket *_PRODUCTION_DISABLED flags with granular capability-gated production enablement, wire OpenTelemetry/Prometheus observability, fix ResourceGovernor pressure refresh, and close DSAR/erasure/cost-guard gaps.",
+      "objective": "Eliminate P0 AIAGENT_FAULT production kill switch, introduce Production Capability Gate framework (STRICTLY PROHIBITING blanket unlock of the 13 *_PRODUCTION_DISABLED features — each remains disabled until its owning downstream Campaign satisfies its Activation Contract & Acceptance Test), fix ResourceGovernor pressure refresh, wire OpenTelemetry/Prometheus observability, implement DSAR/Erasure/Retention, and fix residual Cost Guard gaps (SPEC-GAP-0103).",
       "target_packages": [
         "backend/packages/core",
         "backend/packages/sentinel",
@@ -22,7 +22,7 @@
         "backend/packages/api",
         "deploy/"
       ],
-      "db_migration": "0068 (DSAR/erasure audit & retention state if needed)",
+      "db_migration": "Conditional: if DSAR/erasure requires new tables, rebase on PR #172 Migration 0067 (if merged first) or ship as 0067 with additive-only DDL and coordinate PR #172 renumbering to 0068 (schema compatibility verified via additive DDL check, not number reservation alone).",
       "shared_files": [
         "backend/packages/api/src/aiagent_api/app.py",
         "deploy/compose.yaml",
@@ -59,13 +59,28 @@
         "EGR-001",
         "JQ-001",
         "OBS-001",
+        "OBS-001__dup2",
         "OBS-002",
+        "OBS-002__dup2",
         "OBS-006",
+        "OBS-006__dup2",
         "OBS-007",
+        "OBS-007__dup2",
         "OBS-008",
+        "OBS-008__dup2",
         "OBS-010",
+        "OBS-010__dup2",
         "OBS-011",
+        "OBS-011__dup2",
         "OBS-017",
+        "OBS-017__dup2",
+        "PRD-003",
+        "PRD-005",
+        "PRD-006",
+        "PRD-007",
+        "PRD-017",
+        "PRD-025",
+        "PRD-027",
         "PRIV-001",
         "PRIV-003",
         "PRIV-004",
@@ -89,7 +104,9 @@
         "Production-profile composition root tests (AIAGENT_PROFILE=production)",
         "Negative authorization / fail-closed tests",
         "End-to-end product-path verification with persisted receipt/evidence"
-      ]
+      ],
+      "scope_freeze_doc": "docs/18-specification-product-audit/camp-k-scope-freeze.md",
+      "blanket_unlock_prohibited": true
     },
     {
       "campaign_id": "CAMP-A",
@@ -164,6 +181,7 @@
         "MWL-007",
         "MWL-008",
         "OBS-001",
+        "OBS-001__dup2",
         "PIP-001",
         "PIP-002",
         "PIP-003",
@@ -174,6 +192,16 @@
         "PIP-008",
         "PIP-009",
         "PIP-015",
+        "PRD-001",
+        "PRD-004",
+        "PRD-006",
+        "PRD-008",
+        "PRD-016",
+        "PRD-017",
+        "PRD-019",
+        "PRD-020",
+        "PRD-024",
+        "PRD-026",
         "RVF-1",
         "RVF-10",
         "RVF-2",
@@ -286,6 +314,9 @@
         "LP-004",
         "LP-008",
         "LP-009",
+        "PRD-002",
+        "PRD-013",
+        "PRD-033",
         "SCR-003",
         "SCR-006",
         "SCR-014",
@@ -370,7 +401,11 @@
         "MMI-017",
         "MMI-022",
         "MMI-023",
+        "OBS-019",
         "OBS-019__dup2",
+        "PRD-003",
+        "PRD-004",
+        "PRD-014",
         "TRD-003"
       ],
       "external_gates": [
@@ -451,6 +486,10 @@
         "PLG-013",
         "PLG-014",
         "PLG-015",
+        "PRD-006",
+        "PRD-013",
+        "PRD-015",
+        "PRD-023",
         "SSK-001",
         "SSK-002",
         "SSK-003",
@@ -523,6 +562,12 @@
         "NIR-008",
         "NIR-009",
         "NIR-012",
+        "PRD-001",
+        "PRD-005",
+        "PRD-009",
+        "PRD-010",
+        "PRD-012",
+        "PRD-036",
         "RAD-001",
         "RAD-002",
         "RAD-003",
@@ -619,7 +664,11 @@
         "HTL-007",
         "HTL-014",
         "MCP-001",
-        "MCP-006"
+        "MCP-006",
+        "PRD-007",
+        "PRD-008",
+        "PRD-012",
+        "PRD-021"
       ],
       "external_gates": [
         "Amadeus production API credentials and partner agreements for additional hotel/OTA providers.",
@@ -654,7 +703,7 @@
         "backend/packages/connectors",
         "backend/packages/api"
       ],
-      "db_migration": "0067 (from PR #172, coordinated before 0068+)",
+      "db_migration": "0067 from PR #172 (HEAD a6b2f6760ae1): alters agent.connector_control_nonces CHECK constraint & adds Sentinel authority state; APP_SCHEMA_VERSION 66 -> 67.",
       "shared_files": [
         "backend/packages/event_ingestion/src/aiagent_event_ingestion/service_worker.py"
       ],
@@ -693,6 +742,12 @@
         "HITL-009",
         "NOT-003",
         "NOT-005",
+        "PRD-003",
+        "PRD-008",
+        "PRD-009",
+        "PRD-010",
+        "PRD-011",
+        "PRD-012",
         "PRD-018",
         "RAD-012",
         "RAD-013",
@@ -793,7 +848,16 @@
         "DEV-REQ-24",
         "DEV-REQ-25",
         "DEV-REQ-26",
-        "DEV-REQ-27"
+        "DEV-REQ-27",
+        "PRD-020",
+        "PRD-026",
+        "PRD-028",
+        "PRD-029",
+        "PRD-032",
+        "PRD-034",
+        "PRD-035",
+        "PRD-036",
+        "PRD-037"
       ],
       "external_gates": [
         "Isolated production validation/navigation Cell and attested SCIP indexer container images.",
@@ -864,7 +928,9 @@
         "LDC-REQ-11",
         "LDC-REQ-12",
         "LDC-REQ-13",
-        "LDC-REQ-14"
+        "LDC-REQ-14",
+        "PRD-009",
+        "PRD-025"
       ],
       "external_gates": [
         "EXT-DEV-ANDROID-USB",
@@ -877,7 +943,8 @@
         "Production-profile composition root tests (AIAGENT_PROFILE=production)",
         "Negative authorization / fail-closed tests",
         "End-to-end product-path verification with persisted receipt/evidence"
-      ]
+      ],
+      "pr_173_coordination": "PR #173 (HEAD 56c641f094f6) is currently R0 planning docs only under docs/08-interfaces/unified-client-progress/; reconcile ADR & feature ledger before code implementation."
     },
     {
       "campaign_id": "CAMP-I",
@@ -929,6 +996,7 @@
         "DASH-012",
         "MKT-1",
         "MKT-2",
+        "PRD-033",
         "UX-05"
       ],
       "external_gates": [
@@ -944,7 +1012,9 @@
         "Production-profile composition root tests (AIAGENT_PROFILE=production)",
         "Negative authorization / fail-closed tests",
         "End-to-end product-path verification with persisted receipt/evidence"
-      ]
+      ],
+      "pr_173_coordination": "PR #173 (HEAD 56c641f094f6) is currently R0 planning docs only under docs/08-interfaces/unified-client-progress/; reconcile ADR & feature ledger before code implementation."
     }
-  ]
+  ],
+  "r17_remediation_applied": true
 }

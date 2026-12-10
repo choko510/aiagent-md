@@ -1,7 +1,7 @@
 {
   "campaign_id": "SPEC-AUDIT-01",
   "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
-  "generated_at_utc": "2026-12-10T17:47:20.556346+00:00",
+  "generated_at_utc": "2026-12-10T18:03:39.679409+00:00",
   "total_findings": 116,
   "counts_by_severity": {
     "P0": 1,
@@ -45,8 +45,8 @@
         "AUD-INF-018"
       ],
       "specification_status": "EXPERIMENTAL",
-      "implementation_status": "STUB_OR_MOCK",
-      "reachability_status": "GATED_OFF",
+      "implementation_status": "STUB_OR_NOOP",
+      "reachability_status": "PRODUCTION_DISABLED",
       "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "When Jev advisory mode is enabled, BrowserService obtains advisory action proposals from jev-browser and filters them fail-closed before execution.",
@@ -94,7 +94,11 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:STUB_OR_MOCK",
+        "reachability_status:normalized_from:GATED_OFF"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0002",
@@ -113,7 +117,7 @@
         "AUD-INF-019"
       ],
       "specification_status": "EXPERIMENTAL",
-      "implementation_status": "STUB_OR_MOCK",
+      "implementation_status": "STUB_OR_NOOP",
       "reachability_status": "UNREACHABLE",
       "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
@@ -161,7 +165,10 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:STUB_OR_MOCK"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0003",
@@ -180,7 +187,7 @@
         "AUD-INF-020"
       ],
       "specification_status": "ACTIVE_OPTIONAL",
-      "implementation_status": "STUB_OR_MOCK",
+      "implementation_status": "STUB_OR_NOOP",
       "reachability_status": "UNREACHABLE",
       "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
@@ -228,7 +235,10 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:STUB_OR_MOCK"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0004",
@@ -247,9 +257,9 @@
         "CONN-X-02"
       ],
       "specification_status": "ACTIVE_OPTIONAL",
-      "implementation_status": "NOT_IMPLEMENTED",
+      "implementation_status": "SPEC_ONLY",
       "reachability_status": "UNREACHABLE",
-      "verification_status": "NOT_VERIFIED",
+      "verification_status": "NOT_TESTED",
       "branch_status": "IN_OPEN_PR",
       "expected_behavior": "X Connector 2.0 provides dual-provider read-only X/Twitter retrieval via TwiFork (primary) and twscrape (secondary) plus Official X API.",
       "actual_behavior": "0 occurrences of twifork or twscrape exist on main HEAD 64cc9948cdb4f5ebab8084e2358809a7da663ceb. The full 92-file implementation (migration 0067) resides unmerged in Open PR #172 (head 34a20a587da021a246bdd5809fba9582cd5a64dd) with status X_CONNECTOR_BLOCKED_INTERNAL_INTEGRATION.",
@@ -300,7 +310,11 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:NOT_IMPLEMENTED",
+        "verification_status:normalized_from:NOT_VERIFIED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0005",
@@ -312,16 +326,18 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "OBS-019__dup2"
+        "OBS-019__dup2",
+        "OBS-019",
+        "PRD-014"
       ],
       "raw_requirement_refs": [
         "MMI-OCR-01",
         "AUD-MM-005"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "PARTIAL",
-      "reachability_status": "REACHABLE_FAILS_IN_CONTAINER",
-      "verification_status": "NOT_VERIFIED",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "PARTIALLY_WIRED",
+      "verification_status": "NOT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Multimodal image and scanned-PDF parsers perform local offline OCR via Tesseract (including Japanese/English) inside production containers.",
       "actual_behavior": "TesseractOcr in backend/packages/multimodal/src/aiagent_multimodal/ocr/tesseract.py invokes 'tesseract' via subprocess, but neither deploy/docker/Dockerfile nor Dockerfile.cell installs tesseract-ocr or language traineddata. Every container OCR call raises TesseractUnavailable. Additionally, 0 test files in backend/ test TesseractOcr.",
@@ -369,7 +385,12 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:PARTIAL",
+        "reachability_status:normalized_from:REACHABLE_FAILS_IN_CONTAINER",
+        "verification_status:normalized_from:NOT_VERIFIED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0006",
@@ -381,15 +402,16 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "AUD-RT-004.a"
+        "AUD-RT-004.a",
+        "PRD-014"
       ],
       "raw_requirement_refs": [
         "MMI-PDF-01",
         "AUD-MM-003"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "PARTIAL",
-      "reachability_status": "REACHABLE_FAILS_IN_CONTAINER",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "PARTIALLY_WIRED",
       "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Production containers extract native text and tables from PDF attachments using pdfplumber after preflight validation.",
@@ -436,7 +458,11 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:PARTIAL",
+        "reachability_status:normalized_from:REACHABLE_FAILS_IN_CONTAINER"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0007",
@@ -455,9 +481,9 @@
         "AUD-INF-008"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "NOT_IMPLEMENTED",
+      "implementation_status": "SPEC_ONLY",
       "reachability_status": "UNREACHABLE",
-      "verification_status": "NOT_VERIFIED",
+      "verification_status": "NOT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Backend services emit OpenTelemetry traces and metrics correlating run_id/task_id across API, runtime, gateways, and Sentinel.",
       "actual_behavior": "Neither opentelemetry-api nor opentelemetry-sdk is declared in any pyproject.toml. opentelemetry-api==1.45.2 appears in backend/uv.lock solely as a transitive dependency; opentelemetry-sdk is absent; grep across backend/packages/ finds 0 imports and 0 tests.",
@@ -502,7 +528,11 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:NOT_IMPLEMENTED",
+        "verification_status:normalized_from:NOT_VERIFIED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0008",
@@ -514,15 +544,17 @@
       "original_severity": "P2",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "AUD-RT-001"
+        "AUD-RT-001",
+        "PRD-020",
+        "PRD-035"
       ],
       "raw_requirement_refs": [
         "DEV-13",
         "AUD-DEV-006"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "PARTIAL",
-      "reachability_status": "REACHABLE_FAILS_IN_CONTAINER",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "PARTIALLY_WIRED",
       "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Cell containers pre-provision Node.js and scip-python 0.6.8 on a read-only mount so DEV-13 can generate and decode SCIP indexes.",
@@ -564,7 +596,11 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:PARTIAL",
+        "reachability_status:normalized_from:REACHABLE_FAILS_IN_CONTAINER"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0009",
@@ -576,7 +612,9 @@
       "original_severity": "P2",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "DEP-020"
+        "DEP-020",
+        "PRD-020",
+        "PRD-035"
       ],
       "raw_requirement_refs": [
         "DEV-15",
@@ -647,8 +685,8 @@
         "AUD-INF-017"
       ],
       "specification_status": "ACTIVE_OPTIONAL",
-      "implementation_status": "PARTIAL",
-      "reachability_status": "GATED_OFF",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "PRODUCTION_DISABLED",
       "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Optional DeckCraft MCP renderer can be enabled via pinned binary for enhanced PPTX deck generation.",
@@ -692,7 +730,11 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:PARTIAL",
+        "reachability_status:normalized_from:GATED_OFF"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0011",
@@ -711,8 +753,8 @@
         "AUD-INF-012"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "PARTIAL",
-      "reachability_status": "REQUIRES_EXTERNAL_CONFIG",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "PRODUCTION_CONDITIONAL",
       "verification_status": "INTEGRATION_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Self-hosted Docker Compose deployment includes an out-of-the-box SearXNG service (or documented profile) matching the default AIAGENT_SEARCH_BACKEND=searxng.",
@@ -754,7 +796,11 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:PARTIAL",
+        "reachability_status:normalized_from:REQUIRES_EXTERNAL_CONFIG"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0012",
@@ -772,9 +818,9 @@
         "MMI-IMG-01"
       ],
       "specification_status": "ACTIVE_OPTIONAL",
-      "implementation_status": "PARTIAL",
-      "reachability_status": "UNUSED_EXTRA",
-      "verification_status": "NOT_VERIFIED",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "UNREACHABLE",
+      "verification_status": "NOT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Declared optional dependencies in aiagent-multimodal correspond to real code paths, and unchosen candidates (PyMuPDF, PaddleOCR) are clearly marked as non-adopted.",
       "actual_behavior": "backend/packages/multimodal/pyproject.toml declares `image = ['Pillow>=12.2,<14']` and `__init__.py` claims Pillow is lazily imported, yet 0 files in aiagent_multimodal/src import PIL/Pillow (image parsing uses pure-Python header inspection). PyMuPDF and PaddleOCR have 0 occurrences in code or lockfiles.",
@@ -815,7 +861,12 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:PARTIAL",
+        "reachability_status:normalized_from:UNUSED_EXTRA",
+        "verification_status:normalized_from:NOT_VERIFIED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0013",
@@ -834,7 +885,8 @@
         "GPL-6",
         "GPL-7",
         "GPL-9",
-        "GPL-10"
+        "GPL-10",
+        "PRD-001"
       ],
       "raw_requirement_refs": [
         "GPL-1",
@@ -953,7 +1005,9 @@
         "RVF-8",
         "RVF-9",
         "RVF-10",
-        "GPL-8"
+        "GPL-8",
+        "PRD-001",
+        "PRD-004"
       ],
       "raw_requirement_refs": [
         "RVF-1",
@@ -1063,7 +1117,11 @@
         "MWL-005",
         "MWL-006",
         "MWL-007",
-        "MWL-008"
+        "MWL-008",
+        "PRD-001",
+        "PRD-006",
+        "PRD-017",
+        "PRD-024"
       ],
       "raw_requirement_refs": [
         "MWL-001",
@@ -1170,7 +1228,8 @@
         "SUB-010",
         "SUB-011",
         "SUB-013",
-        "BDG-007"
+        "BDG-007",
+        "PRD-017"
       ],
       "raw_requirement_refs": [
         "SUB-002",
@@ -1290,7 +1349,10 @@
         "PIP-007",
         "PIP-008",
         "PIP-009",
-        "PIP-015"
+        "PIP-015",
+        "PRD-020",
+        "PRD-024",
+        "PRD-026"
       ],
       "raw_requirement_refs": [
         "PIP-001",
@@ -1466,7 +1528,9 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "STR-1",
-        "STR-8"
+        "STR-8",
+        "PRD-008",
+        "PRD-016"
       ],
       "raw_requirement_refs": [
         "STR-1",
@@ -1539,7 +1603,8 @@
       "original_severity": "P2",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "AUD-TL-001.b"
+        "AUD-TL-001.b",
+        "PRD-006"
       ],
       "raw_requirement_refs": [
         "TRG-001",
@@ -1614,7 +1679,8 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "MRT-001",
-        "MRT-003"
+        "MRT-003",
+        "PRD-004"
       ],
       "raw_requirement_refs": [
         "MRT-001",
@@ -1689,7 +1755,8 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "CPR-4",
-        "OBS-001"
+        "OBS-001",
+        "OBS-001__dup2"
       ],
       "raw_requirement_refs": [
         "CPR-4",
@@ -1774,7 +1841,8 @@
         "SSK-005",
         "SSK-008",
         "SSK-009",
-        "SSK-011"
+        "SSK-011",
+        "PRD-023"
       ],
       "raw_requirement_refs": [
         "SSK-001",
@@ -1836,7 +1904,8 @@
         "SSK-006",
         "SSK-010",
         "SSK-014",
-        "SSK-015"
+        "SSK-015",
+        "PRD-023"
       ],
       "raw_requirement_refs": [
         "SSK-003",
@@ -1894,7 +1963,8 @@
         "SSK-007",
         "SSK-008",
         "SSK-012",
-        "SSK-013"
+        "SSK-013",
+        "PRD-023"
       ],
       "raw_requirement_refs": [
         "SSK-007",
@@ -2011,7 +2081,8 @@
         "PLG-003",
         "PLG-006",
         "PLG-011",
-        "PLG-014"
+        "PLG-014",
+        "PRD-006"
       ],
       "raw_requirement_refs": [
         "PLG-003",
@@ -2072,7 +2143,8 @@
         "PLG-008",
         "PLG-009",
         "PLG-013",
-        "PLG-015"
+        "PLG-015",
+        "PRD-023"
       ],
       "raw_requirement_refs": [
         "PLG-001",
@@ -2133,7 +2205,8 @@
         "LBA-002",
         "LBA-003",
         "LBA-004",
-        "LBA-005"
+        "LBA-005",
+        "PRD-013"
       ],
       "raw_requirement_refs": [
         "LBA-001",
@@ -2283,7 +2356,8 @@
       "original_severity": "P2",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "AUD-RT-001"
+        "AUD-RT-001",
+        "PRD-015"
       ],
       "raw_requirement_refs": [
         "FBL-SCOPE",
@@ -2380,7 +2454,8 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "SRCH-017",
-        "SRCH-021"
+        "SRCH-021",
+        "PRD-002"
       ],
       "raw_requirement_refs": [
         "SRCH-017",
@@ -2441,7 +2516,8 @@
         "SRCH-010",
         "SRCH-013",
         "SRCH-014",
-        "SRCH-020"
+        "SRCH-020",
+        "PRD-002"
       ],
       "raw_requirement_refs": [
         "SRCH-001",
@@ -2505,7 +2581,8 @@
         "LBA-004",
         "LBA-005",
         "LBA-006",
-        "LBA-007"
+        "LBA-007",
+        "PRD-013"
       ],
       "raw_requirement_refs": [
         "LBA-001",
@@ -2564,7 +2641,8 @@
         "BLO-002",
         "BLO-005",
         "BLO-011",
-        "BLO-017"
+        "BLO-017",
+        "PRD-033"
       ],
       "raw_requirement_refs": [
         "BLO-001",
@@ -2691,7 +2769,8 @@
         "SCR-003",
         "SCR-006",
         "EXT-001",
-        "EXT-002"
+        "EXT-002",
+        "PRD-002"
       ],
       "raw_requirement_refs": [
         "SCR-003",
@@ -2747,7 +2826,8 @@
       "requirement_ids": [
         "BACT-001",
         "BACT-002",
-        "BACT-005"
+        "BACT-005",
+        "PRD-002"
       ],
       "raw_requirement_refs": [
         "BACT-001",
@@ -2954,7 +3034,9 @@
         "CON-FW-002",
         "CON-FW-003",
         "CON-FW-007",
-        "CON-FW-015"
+        "CON-FW-015",
+        "PRD-008",
+        "PRD-021"
       ],
       "raw_requirement_refs": [
         "CON-FW-002",
@@ -3013,7 +3095,10 @@
         "Checked production callers and fail-closed gates for SPEC-GAP-0044 at commit 64cc9948cdb4f5ebab8084e2358809a7da663ceb",
         "Verified specification_status=ACTIVE_REQUIRED and branch_status=ON_MAIN",
         "Verified CONNECTORS_PRODUCTION_DISABLED in backend/packages/connectors/src/aiagent_connectors/service.py:58 (REPRO-C-03)",
-        "Checked for any production override env var"
+        "Checked for any production override env var",
+        "Inspected backend/packages/connectors/src/aiagent_connectors/service.py:51-59: connector_availability_decision() unconditionally returns (False, 'CONNECTORS_PRODUCTION_DISABLED') when prof == 'production', even when AIAGENT_CONNECTORS_ENABLED=1",
+        "Inspected backend/packages/gateways/src/aiagent_gateways/executors.py:438-443: skips registering out['connector'] = ConnectorToolExecutor(...) whenever connector_availability_decision() returns False",
+        "Confirmed dev/test profile wiring works when AIAGENT_CONNECTORS_ENABLED=1, but zero production override or conditional activation path exists"
       ],
       "existing_prs": [],
       "external_gates": [
@@ -3028,11 +3113,11 @@
       "review_status": "CONFIRMED",
       "review_verdicts": [
         "reviewer-b(PRIMARY):CONFIRMED",
-        "reviewer-c(SECONDARY):CONFIRMED"
+        "reviewer-a(SECONDARY):CONFIRMED"
       ],
       "reviewer_ids": [
-        "reviewer-b",
-        "reviewer-c"
+        "reviewer-a",
+        "reviewer-b"
       ],
       "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
     },
@@ -3219,7 +3304,8 @@
         "AMK-006",
         "AMK-007",
         "AMK-011",
-        "AMK-012"
+        "AMK-012",
+        "PRD-012"
       ],
       "raw_requirement_refs": [
         "AMK-003",
@@ -3279,7 +3365,10 @@
         "Inspected adapters.py:1045-1070 and credentials.py:118-138 for query-param secret injection",
         "Checked docs/05-connectors/amazon-keepa.md (AMK-003..007)",
         "Verified Keepa connector auth header vs Keepa API ?key= query parameter requirement",
-        "Confirmed missing keyword search and price history operations"
+        "Confirmed missing keyword search and price history operations",
+        "Inspected backend/packages/connectors/src/aiagent_connectors/credentials.py:120-124: SecretMaterial.egress_headers() injects api_key only into HTTP headers (no ?key= query-parameter injection path)",
+        "Inspected backend/packages/connectors/src/aiagent_connectors/adapters.py:1046-1070: amazon_keepa manifest declares only get_product (/product) with additionalProperties: False and domain/asin/stats — no /search or /query operation",
+        "Confirmed negative sentinel conversion (-1, -2 -> None) works, but live Keepa auth (?key=), keyword search, CSV price history, condition/offer normalization, and token pre-reservation are missing"
       ],
       "existing_prs": [],
       "external_gates": [
@@ -3295,11 +3384,11 @@
       "review_status": "CONFIRMED",
       "review_verdicts": [
         "reviewer-b(PRIMARY):CONFIRMED",
-        "reviewer-c(SECONDARY):CONFIRMED"
+        "reviewer-a(SECONDARY):CONFIRMED"
       ],
       "reviewer_ids": [
-        "reviewer-b",
-        "reviewer-c"
+        "reviewer-a",
+        "reviewer-b"
       ],
       "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
     },
@@ -3398,7 +3487,8 @@
         "BBP-009",
         "BBP-010",
         "BBP-011",
-        "BBP-012"
+        "BBP-012",
+        "PRD-012"
       ],
       "raw_requirement_refs": [
         "BBP-001",
@@ -3448,7 +3538,9 @@
         "Checked production callers and fail-closed gates for SPEC-GAP-0049 at commit 64cc9948cdb4f5ebab8084e2358809a7da663ceb",
         "Verified specification_status=CONDITIONAL_REQUIRED and branch_status=ABSENT",
         "Searched backend/packages/connectors/ for any buyback price provider implementation or alias",
-        "Confirmed zero implementation exists on main HEAD"
+        "Confirmed zero implementation exists on main HEAD",
+        "Ran case-insensitive grep for 'buyback' across backend/packages/connectors/: ZERO_MATCHES",
+        "Verified downstream buyback quote risk modeling exists in backend/packages/intelligence/, but zero Buyback Price Provider connector manifests, adapters, or merchant parsers exist in connectors"
       ],
       "existing_prs": [],
       "external_gates": [
@@ -3462,11 +3554,11 @@
       "review_status": "CONFIRMED",
       "review_verdicts": [
         "reviewer-b(PRIMARY):CONFIRMED",
-        "reviewer-c(SECONDARY):CONFIRMED"
+        "reviewer-a(SECONDARY):CONFIRMED"
       ],
       "reviewer_ids": [
-        "reviewer-b",
-        "reviewer-c"
+        "reviewer-a",
+        "reviewer-b"
       ],
       "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
     },
@@ -3487,7 +3579,8 @@
         "HTL-005",
         "HTL-006",
         "HTL-007",
-        "HTL-014"
+        "HTL-014",
+        "PRD-012"
       ],
       "raw_requirement_refs": [
         "HTL-001",
@@ -3539,7 +3632,10 @@
         "HotelResearchReadonlyAdapter DOES track missing 'taxes' and 'cancellation_policy' in missing_fields, redacts url_hint secrets, and enforces read-only no-booking semantics (HTL-008).",
         "Inspected adapters.py:1130-1165 for Amadeus origin override or production host config",
         "Verified Hotel Research connector hardcodes Amadeus sandbox origin and sends broken OAuth grant type",
-        "Confirmed no secondary hotel providers exist"
+        "Confirmed no secondary hotel providers exist",
+        "Inspected backend/packages/connectors/src/aiagent_connectors/adapters.py:1132-1162: hotel_research manifest hardcodes origin='https://test.api.amadeus.com' and declares only search_hotel_offers (/v3/shopping/hotel-offers requiring pre-known hotelIds)",
+        "Confirmed credential_type='oauth2' uses Authorization Code PKCE flow against a non-existent Amadeus /authorize endpoint instead of Amadeus v1 client_credentials",
+        "Confirmed no city/geocode hotel lookup, no non-Amadeus providers, and missing parking/fee/cancellation structured normalization"
       ],
       "existing_prs": [],
       "external_gates": [
@@ -3554,11 +3650,11 @@
       "review_status": "CONFIRMED",
       "review_verdicts": [
         "reviewer-b(PRIMARY):CONFIRMED",
-        "reviewer-c(SECONDARY):CONFIRMED"
+        "reviewer-a(SECONDARY):CONFIRMED"
       ],
       "reviewer_ids": [
-        "reviewer-b",
-        "reviewer-c"
+        "reviewer-a",
+        "reviewer-b"
       ],
       "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
     },
@@ -3573,7 +3669,8 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "EDA-018",
-        "CON-FW-026"
+        "CON-FW-026",
+        "PRD-011"
       ],
       "raw_requirement_refs": [
         "EDA-018",
@@ -3666,7 +3763,8 @@
         "APV-010",
         "HITL-009",
         "AUTH-015",
-        "PRD-018"
+        "PRD-018",
+        "PRD-008"
       ],
       "raw_requirement_refs": [
         "TG-001",
@@ -3727,7 +3825,10 @@
         "Checked production callers and fail-closed gates for SPEC-GAP-0052 at commit 64cc9948cdb4f5ebab8084e2358809a7da663ceb",
         "Verified specification_status=ACTIVE_REQUIRED and branch_status=ON_MAIN",
         "Verified Telegram adapter lacks real Bot API webhook/poller and drops /approve, /reject, /pause, /resume commands",
-        "Checked backend/packages/api/ and gateways/ for alternate Telegram webhook endpoints"
+        "Checked backend/packages/api/ and gateways/ for alternate Telegram webhook endpoints",
+        "Inspected backend/packages/api/src/aiagent_api/completion_routes.py:460-484: POST /v1/channels/telegram/inbound handles only /task and /cancel and raises HTTP 400 'unsupported telegram command' at line 481 for /approve, /reject, /pause, and /resume",
+        "Ran grep for TelegramBidirectionalAdapter across backend/packages/: only defined at connectors/telegram_adapter.py:43 and called in test_wave5_integrations_completion.py:25 (0 production callers)",
+        "Confirmed outbound one-way Telegram notifications exist in core/notifications.py and PG pairing/dedup tables exist, but real Bot API webhook/poller and bidirectional approval/control commands are missing"
       ],
       "existing_prs": [],
       "external_gates": [
@@ -3743,11 +3844,11 @@
       "review_status": "CONFIRMED",
       "review_verdicts": [
         "reviewer-b(PRIMARY):CONFIRMED",
-        "reviewer-c(SECONDARY):CONFIRMED"
+        "reviewer-a(SECONDARY):CONFIRMED"
       ],
       "reviewer_ids": [
-        "reviewer-b",
-        "reviewer-c"
+        "reviewer-a",
+        "reviewer-b"
       ],
       "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
     },
@@ -3773,7 +3874,8 @@
         "XRS-013",
         "XRS-016",
         "XRS-017",
-        "XRS-018"
+        "XRS-018",
+        "PRD-011"
       ],
       "raw_requirement_refs": [
         "XRS-001",
@@ -3831,7 +3933,10 @@
         "Verified git diff origin/integration/x-connector-v2 (Open PR #172: 171 files, +34,482 lines)",
         "Verified docs/05-connectors/x-research.md:3 Status='Draft / provisional'",
         "Verified /tmp/pr172_detail.json confirms Open PR #172 actively implements X Connector 2.0",
-        "Confirmed specification_status is PROVISIONAL and branch_status is IN_OPEN_PR"
+        "Confirmed specification_status is PROVISIONAL and branch_status is IN_OPEN_PR",
+        "Inspected backend/packages/connectors/src/aiagent_connectors/adapters.py:1086-1110 at fixed main HEAD 64cc9948: x_research only declares official API v2 search_recent",
+        "Verified git diff 64cc9948cdb4f5ebab8084e2358809a7da663ceb..a6b2f6760ae12a381a842321f26fe96f624a1eef (Open PR #172 HEAD): adds full aiagent_connectors/x_v2/* (twifork_adapter, twscrape_adapter, auth_lifecycle, browser_handoff_bridge, sentinel_transport, agent_tools, write_controller, etc.), x_connector_routes.py, migration 0067, and E2E test suites",
+        "Confirmed specification_status=PROVISIONAL and branch_status=IN_OPEN_PR"
       ],
       "existing_prs": [
         "#172"
@@ -3847,11 +3952,11 @@
       "review_status": "RECLASSIFIED_IN_OPEN_PR",
       "review_verdicts": [
         "reviewer-b(PRIMARY):RECLASSIFIED_IN_OPEN_PR",
-        "reviewer-c(SECONDARY):RECLASSIFIED_IN_OPEN_PR"
+        "reviewer-a(SECONDARY):RECLASSIFIED_IN_OPEN_PR"
       ],
       "reviewer_ids": [
-        "reviewer-b",
-        "reviewer-c"
+        "reviewer-a",
+        "reviewer-b"
       ],
       "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
     },
@@ -3867,7 +3972,9 @@
       "requirement_ids": [
         "MCP-001",
         "MCP-006",
-        "AUD-TL-001.b"
+        "AUD-TL-001.b",
+        "PRD-007",
+        "PRD-021"
       ],
       "raw_requirement_refs": [
         "MCP-001",
@@ -3948,7 +4055,8 @@
         "RAD-004",
         "RAD-011",
         "RAD-014",
-        "RAD-015"
+        "RAD-015",
+        "PRD-012"
       ],
       "raw_requirement_refs": [
         "RAD-001",
@@ -4058,7 +4166,8 @@
         "GOL-003",
         "GOL-007",
         "GOL-010",
-        "GOL-011"
+        "GOL-011",
+        "PRD-001"
       ],
       "raw_requirement_refs": [
         "GOL-001",
@@ -4152,7 +4261,11 @@
         "WAT-001",
         "WAT-013",
         "CHG-008",
-        "NOT-005"
+        "NOT-005",
+        "PRD-003",
+        "PRD-009",
+        "PRD-010",
+        "PRD-011"
       ],
       "raw_requirement_refs": [
         "EDA-001",
@@ -4265,7 +4378,8 @@
         "EDA-002",
         "EDA-003",
         "EDA-007",
-        "EDA-011"
+        "EDA-011",
+        "PRD-011"
       ],
       "raw_requirement_refs": [
         "EDA-002",
@@ -4353,7 +4467,8 @@
         "EDA-001",
         "EDA-003",
         "EDA-007",
-        "EDA-011"
+        "EDA-011",
+        "PRD-011"
       ],
       "raw_requirement_refs": [
         "EDA-001",
@@ -4452,7 +4567,9 @@
         "AUD-AUT-001",
         "AUD-AUT-002",
         "AUD-AUT-003",
-        "AUD-AUT-004"
+        "AUD-AUT-004",
+        "PRD-005",
+        "PRD-036"
       ],
       "raw_requirement_refs": [
         "AUD-AUT-001",
@@ -4541,7 +4658,8 @@
       "requirement_ids": [
         "EDA-014",
         "EDA-015",
-        "NOT-003"
+        "NOT-003",
+        "PRD-010"
       ],
       "raw_requirement_refs": [
         "EDA-014",
@@ -4621,7 +4739,8 @@
       "requirement_ids": [
         "SCH-001",
         "SCH-002",
-        "SCH-008"
+        "SCH-008",
+        "PRD-009"
       ],
       "raw_requirement_refs": [
         "SCH-001",
@@ -4691,7 +4810,8 @@
         "NIR-004",
         "NIR-008",
         "NIR-009",
-        "NIR-012"
+        "NIR-012",
+        "PRD-010"
       ],
       "raw_requirement_refs": [
         "NIR-001",
@@ -4776,7 +4896,8 @@
       "requirement_ids": [
         "RAD-012",
         "RAD-013",
-        "TRND-004"
+        "TRND-004",
+        "PRD-012"
       ],
       "raw_requirement_refs": [
         "RAD-012",
@@ -4954,7 +5075,9 @@
       "requirement_ids": [
         "MMI-014",
         "MMI-001",
-        "EVD-001"
+        "EVD-001",
+        "PRD-003",
+        "PRD-014"
       ],
       "raw_requirement_refs": [
         "MMI-014",
@@ -5152,7 +5275,9 @@
         "EVD-003",
         "EVD-008",
         "EVD-010",
-        "EVD-013"
+        "EVD-013",
+        "PRD-003",
+        "PRD-004"
       ],
       "raw_requirement_refs": [
         "EVD-002",
@@ -5410,7 +5535,8 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "MMI-007",
-        "MMI-022"
+        "MMI-022",
+        "PRD-014"
       ],
       "raw_requirement_refs": [
         "MMI-007",
@@ -5560,7 +5686,8 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "DEV-REQ-27"
+        "DEV-REQ-27",
+        "PRD-034"
       ],
       "raw_requirement_refs": [
         "DEV-REQ-27"
@@ -5665,7 +5792,11 @@
         "DEV-REQ-02",
         "DEV-REQ-07",
         "DEV-REQ-08",
-        "DEV-REQ-09"
+        "DEV-REQ-09",
+        "PRD-026",
+        "PRD-028",
+        "PRD-029",
+        "PRD-034"
       ],
       "raw_requirement_refs": [
         "DEV-REQ-02",
@@ -5777,7 +5908,8 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "DEV-REQ-23"
+        "DEV-REQ-23",
+        "PRD-029"
       ],
       "raw_requirement_refs": [
         "DEV-REQ-23"
@@ -5863,7 +5995,8 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "DEV-REQ-24"
+        "DEV-REQ-24",
+        "PRD-028"
       ],
       "raw_requirement_refs": [
         "DEV-REQ-24"
@@ -6033,7 +6166,8 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "DEV-REQ-26"
+        "DEV-REQ-26",
+        "PRD-035"
       ],
       "raw_requirement_refs": [
         "DEV-REQ-26"
@@ -6212,7 +6346,8 @@
       "original_severity": "P2",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "AUD-DEV-001"
+        "AUD-DEV-001",
+        "PRD-034"
       ],
       "raw_requirement_refs": [
         "AUD-DEV-001"
@@ -6298,7 +6433,8 @@
       "requirement_ids": [
         "DEV-REQ-05",
         "DEV-REQ-20",
-        "DEV-REQ-22"
+        "DEV-REQ-22",
+        "PRD-032"
       ],
       "raw_requirement_refs": [
         "DEV-REQ-05",
@@ -6393,7 +6529,9 @@
         "DEV-REQ-10",
         "DEV-REQ-11",
         "DEV-REQ-15",
-        "DEV-REQ-16"
+        "DEV-REQ-16",
+        "PRD-036",
+        "PRD-037"
       ],
       "raw_requirement_refs": [
         "DEV-REQ-10",
@@ -6549,7 +6687,8 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "UX-05"
+        "UX-05",
+        "PRD-033"
       ],
       "raw_requirement_refs": [
         "REQ-UI-BROWSER-LIVE-OBSERVE",
@@ -7253,9 +7392,9 @@
         "BE-54"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "IMPLEMENTED_DEV_ONLY",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCTION_DISABLED",
-      "verification_status": "INTEGRATION_TESTED_NON_PROD",
+      "verification_status": "INTEGRATION_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "In production, operators who explicitly enable local device execution should be able to deploy device-gateway, pair/approve devices, manage consents, and route admitted device tool intents to enrolled devices (fail-closed by default, opt-in when preconditions are met).",
       "actual_behavior": "device_real_drivers_enabled() unconditionally returns (False, 'DEVICE_PRODUCTION_DISABLED') whenever AIAGENT_PROFILE=production even if AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1. Nine device management endpoints in device_routes.py return HTTP 503 DEVICE_MANAGEMENT_DISABLED_IN_PRODUCTION in production. backend/device_gateway/server.py refuses to run in production, and deploy/compose/compose.yaml omits device-gateway completely (even as an optional profile).",
@@ -7313,7 +7452,11 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:IMPLEMENTED_DEV_ONLY",
+        "verification_status:normalized_from:INTEGRATION_TESTED_NON_PROD"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0095",
@@ -7336,8 +7479,8 @@
       ],
       "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "LIBRARY_ONLY",
-      "reachability_status": "UNREACHABLE_FROM_RUNTIME",
-      "verification_status": "UNIT_TEST_ONLY",
+      "reachability_status": "UNREACHABLE",
+      "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Tool dispatch should advertise live device capabilities into a persistent router, select a suitable online device or fall back to cloud/pause on disconnect, and support durable cross-device task handoff with workspace state/artifact transfer and CAS fencing.",
       "actual_behavior": "LocalCloudRouter (device_routing.py:61-116) and CrossDeviceHandoffManager (device_routing.py:132-182) use pure in-memory Python dicts/sets with zero PostgreSQL persistence, zero workspace file sync/transfer, and zero API endpoints. RpcDeviceDispatcher.__init__ (device_dispatch.py:440-441) instantiates both on self.router and self.handoff_manager, and line 452 only reads self.router._emergency_stopped; .route(), .register(), .emergency_stop(), and .handoff() are never called anywhere outside backend/tests/test_wave7_device_completion.py. GatewayDeviceRegistry.update_capabilities() (device_gateway/server.py:72-95) stores capabilities in-memory without feeding LocalCloudRouter or PG.",
@@ -7388,7 +7531,11 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "reachability_status:normalized_from:UNREACHABLE_FROM_RUNTIME",
+        "verification_status:normalized_from:UNIT_TEST_ONLY"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0096",
@@ -7417,9 +7564,9 @@
         "BE-54"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "PARTIALLY_WIRED",
-      "reachability_status": "UNREACHABLE_FROM_WSS_GATEWAY",
-      "verification_status": "UNIT_TEST_ONLY",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "UNREACHABLE",
+      "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Admitted WSS gateway dispatches for ROI capture, CUA actions, Chrome extension actions, scoped build recipes, Android ADB logcat/install/launch, and project discovery should execute through the corresponding host drivers when locally authorized.",
       "actual_behavior": "gateway_dispatch.rs:970-1039 (execute_readonly_or_scoped_snapshot) only executes DesktopEnumerateWindows, ProjectDiscover (which only validates workspaceId and returns static metadata without calling discover_projects()), AndroidListDevices, and the 12 PR #170 native read-only workspace operations. All other declared operations (DesktopCaptureRoi, DesktopInput, CuaGetWindowState, CuaAction, ChromeTabInspect, ChromeAction, BuildRecipe, AndroidLogcatReadonly, AndroidInstall, AndroidLaunch) unconditionally return Err(GateError::DriverFailed('OPERATION_REQUIRES_HOST_DRIVER_OPT_IN')), even though runtime.rs already implements capture_roi (:618), run_cua_action (:674), run_chrome_action (:730), run_build_recipe (:759), and run_adb_install (:823). Furthermore, DesktopInput has no concrete Win32/OS input driver implementation anywhere in device-drivers.",
@@ -7473,7 +7620,12 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:PARTIALLY_WIRED",
+        "reachability_status:normalized_from:UNREACHABLE_FROM_WSS_GATEWAY",
+        "verification_status:normalized_from:UNIT_TEST_ONLY"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0097",
@@ -7492,9 +7644,9 @@
         "R10-RUST-WEB-DEFAULT"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "MISSING_PACKAGING_WIRING",
-      "reachability_status": "UNREACHABLE_IN_PROD_COMPOSE",
-      "verification_status": "UNVERIFIED_IN_PROD_COMPOSE",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "UNREACHABLE",
+      "verification_status": "NOT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Booting the standard Docker-first production stack (deploy/compose/compose.yaml) should serve the default Rust/WASM Web UI from the api service at http://127.0.0.1:8080/.",
       "actual_behavior": "deploy/docker/Dockerfile and deploy/docker/build.sh (lines 105-114) never invoke deploy/docker/Dockerfile.rust-web or copy /opt/aiagent/rust-web-dist into the api image. deploy/compose/compose.yaml:162-200 neither sets AIAGENT_RUST_WEB_DIST_DIR nor mounts a rust-web-dist volume (only compose.dev.yaml:18-21 does). Consequently, aiagent_api.app._resolve_rust_web_dist_dir() (app.py:525-538) returns None inside the production api container, so GET / and /rust-web/ do not serve the Web UI.",
@@ -7548,7 +7700,12 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:MISSING_PACKAGING_WIRING",
+        "reachability_status:normalized_from:UNREACHABLE_IN_PROD_COMPOSE",
+        "verification_status:normalized_from:UNVERIFIED_IN_PROD_COMPOSE"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0098",
@@ -7560,7 +7717,8 @@
       "original_severity": "P2",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "DEP-009"
+        "DEP-009",
+        "PRD-009"
       ],
       "raw_requirement_refs": [
         "DEP-009",
@@ -7568,9 +7726,9 @@
         "EVT-WORKER-PROD"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "IMPLEMENTED_DEV_ONLY",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCTION_DISABLED",
-      "verification_status": "UNIT_AND_DEV_TESTED",
+      "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Optional background workers (WatchRunner for watch auto-dispatch and EventWorkerSupervisor for event ingestion) should be off by default in production and start when operators explicitly enable their opt-in flags and satisfy resource/profile feasibility.",
       "actual_behavior": "relay_main.py:25-83 (_build_optional_runners) wraps both WatchRunner and EventWorkerSupervisor in `if prof != 'production':`, making it impossible to start them in production even when AIAGENT_WATCH_AUTO_DISPATCH_ENABLED=1 and AIAGENT_EVENT_INGESTION_AUTO_WORKER=1 are set. ops.py:1076-1142 marks both `production_allowed=False`, and ops.py:3032-3038 explicitly overwrites both env vars to '0' during `start()` in production.",
@@ -7615,7 +7773,11 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:IMPLEMENTED_DEV_ONLY",
+        "verification_status:normalized_from:UNIT_AND_DEV_TESTED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0099",
@@ -7641,8 +7803,8 @@
       ],
       "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
-      "reachability_status": "PLATFORM_BLOCKED_NON_WINDOWS",
-      "verification_status": "FAIL_CLOSED_TESTED",
+      "reachability_status": "PRODUCTION_CONDITIONAL",
+      "verification_status": "CONTRACT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Local Device Client should support Windows, macOS, and Linux with platform-native secure key storage (DPAPI / macOS Keychain / Linux Secret Service), interactive desktop inspection/capture, file watching, and pinned command execution.",
       "actual_behavior": "DpapiIdentityProvider (wss_runtime.rs:124-174) fails closed with SECURE_IDENTITY_STORE_UNSUPPORTED on all non-Windows platforms (no macOS Keychain or Linux Secret Service backend). win32_driver.rs:916-951 returns UnsupportedPlatform on Linux/macOS with no X11/Wayland or macOS ScreenCaptureKit driver. device-exec/src/cache/watcher.rs:40-54 only implements ReadDirectoryChangesW on Windows (non-Windows falls back to active=false stat validation). device-exec/src/windows/unix_runner.rs:183-203 fails closed on macOS/BSD (NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE), though Linux IS implemented via memfd_create + F_ADD_SEALS.",
@@ -7690,7 +7852,11 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "reachability_status:normalized_from:PLATFORM_BLOCKED_NON_WINDOWS",
+        "verification_status:normalized_from:FAIL_CLOSED_TESTED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0100",
@@ -7709,9 +7875,9 @@
         "DEP-006"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "INITIALIZED_ONLY",
-      "reachability_status": "DEAD_FIELD",
-      "verification_status": "UNIT_TEST_ONLY",
+      "implementation_status": "SKELETON_ONLY",
+      "reachability_status": "INITIALIZED_ONLY",
+      "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Either HostResourceGovernor's admission/kill/queue-depth controls should be actively invoked by ResourceGovernor during admission/evaluation, or redundant governor code should be consolidated into ResourceGovernor.",
       "actual_behavior": "backend/packages/core/src/aiagent_core/resources.py:846 instantiates `self._host_governor = HostResourceGovernor(ResourceLimits())` inside ResourceGovernor.__init__, but `git grep _host_governor backend/packages/` confirms it is never read or called anywhere in production code. Meanwhile, ResourceGovernor itself implements and enforces real cgroup v2 / RSS / PSI admission control and leak detection.",
@@ -7754,7 +7920,12 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:INITIALIZED_ONLY",
+        "reachability_status:normalized_from:DEAD_FIELD",
+        "verification_status:normalized_from:UNIT_TEST_ONLY"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0101",
@@ -7767,7 +7938,8 @@
       "confidence": "HIGH_CONFIDENCE",
       "requirement_ids": [
         "DEP-019",
-        "DEP-023"
+        "DEP-023",
+        "PRD-025"
       ],
       "raw_requirement_refs": [
         "ADR-043",
@@ -7775,9 +7947,9 @@
         "DEP-023"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "DOC_AND_CONFIG_DRIFT",
-      "reachability_status": "OPERATOR_CONFUSION",
-      "verification_status": "STATIC_INSPECTION",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "PARTIALLY_WIRED",
+      "verification_status": "NOT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Deployment docs and ops.py should consistently reflect ADR-043 (Docker-first as default production standard, KVM as Legacy Isolation Profile), Rust/WASM Web UI (not React), and the exact runtime env var names checked by code.",
       "actual_behavior": "1) deploy/README.md:6-10,51-67,88 still states 2-VM KVM/QEMU + /etc/aiagent/isolation.json (verify-topology.sh) is the mandatory Production default, contradicting ADR-043 and compose.yaml (AIAGENT_DEPLOYMENT_MODE=docker, /run/aiagent/attestation:ro). 2) deploy/README.md:112 and ops.py:3036 reference AIAGENT_DEVICE_ENABLED=0, whereas device_executor.py:90-98 and executors.py:390 check AIAGENT_DEVICE_REAL_DRIVERS_ENABLED. 3) docs/10-infrastructure/docker-deployment.md:7,51,95 still mandates 2-VM KVM and references React static UI without an ADR-043 supersession header.",
@@ -7821,7 +7993,12 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:DOC_AND_CONFIG_DRIFT",
+        "reachability_status:normalized_from:OPERATOR_CONFUSION",
+        "verification_status:normalized_from:STATIC_INSPECTION"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0102",
@@ -7841,8 +8018,8 @@
         "LDC-REQ-14"
       ],
       "specification_status": "ACTIVE_REQUIRED",
-      "implementation_status": "SIMULATOR_DEFAULT_WITH_OPT_IN_REAL_WSS",
-      "reachability_status": "USER_VISIBLE_IN_TAURI",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "reachability_status": "PRODUCTION_CONDITIONAL",
       "verification_status": "UNIT_TESTED",
       "branch_status": "ON_MAIN",
       "expected_behavior": "Production Tauri builds should default to an unpaired real-device posture without mock tenant/owner IDs or mock build/Android policy toggles exposed in the primary runtime state.",
@@ -7888,7 +8065,11 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "implementation_status:normalized_from:SIMULATOR_DEFAULT_WITH_OPT_IN_REAL_WSS",
+        "reachability_status:normalized_from:USER_VISIBLE_IN_TAURI"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0103",
@@ -7902,18 +8083,23 @@
       "requirement_ids": [
         "OBS-006",
         "OBS-007",
-        "OBS-008"
+        "OBS-008",
+        "OBS-006__dup2",
+        "OBS-007__dup2",
+        "OBS-008__dup2",
+        "PRD-006",
+        "PRD-017"
       ],
       "raw_requirement_refs": [
         "OBS-006",
         "OBS-007",
         "OBS-008"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCT_REACHABLE",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "Estimated, observed, and billed model costs must be distinguished; unknown pricing or usage must never be coerced to zero (OBS-006), effective price revision metadata must be preserved (OBS-007), and pre-call budget checks must fail closed rather than allow unpriced calls to bypass micro-USD limits (OBS-008).",
       "actual_behavior": "In ModelGateway._cost_budget_exceeded(), when catalog.resolve_rate() returns None, the method immediately returns False, bypassing both run_micro_usd_limit and daily_micro_usd_limit. Across multiple call sites, missing rate or usage estimates are coerced to 0 via `or 0` / `if rate is not None else 0`. Additionally, default production deploy/compose/compose.yaml omits AIAGENT_MODEL_RATES_JSON, AIAGENT_RUN_MAX_MICRO_USD, and AIAGENT_DAILY_MAX_MICRO_USD.",
       "root_cause": "ModelGateway._cost_budget_exceeded() treats missing rate metadata as non-blocking (return False) and falls back to 0 micro-USD in cost reservation/settlement, while default production Compose does not supply rate tables or micro-USD budget env vars.",
@@ -7965,7 +8151,12 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0104",
@@ -7981,7 +8172,13 @@
         "OBS-002",
         "OBS-010",
         "OBS-011",
-        "OBS-017"
+        "OBS-017",
+        "OBS-001__dup2",
+        "OBS-002__dup2",
+        "OBS-010__dup2",
+        "OBS-011__dup2",
+        "OBS-017__dup2",
+        "PRD-017"
       ],
       "raw_requirement_refs": [
         "OBS-001",
@@ -7990,11 +8187,11 @@
         "OBS-011",
         "OBS-017"
       ],
-      "specification_status": "MUST",
-      "implementation_status": "NOT_IMPLEMENTED",
+      "specification_status": "ACTIVE_REQUIRED",
+      "implementation_status": "SPEC_ONLY",
       "reachability_status": "INITIALIZED_ONLY",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "API, queue, model, tool, browser, watch, and outbox operations must emit bounded causal spans with stable trace correlation (OBS-001, OBS-002), bounded-cardinality metrics (OBS-011), non-blocking exporter backpressure (OBS-010), and a replaceable/opt-out OTel backend (OBS-017).",
       "actual_behavior": "Zero OpenTelemetry instrumentation or Prometheus /metrics endpoints exist in backend/packages/*/src/. ObservabilityCostTracer (recovery_observability.py:146) is instantiated on RuntimeWorker.cost_tracer (worker.py:62) but never receives .record() calls and is never exposed via any endpoint. Meanwhile, docs/17-backend-completion/production-activation-checklist.md:23,29 cites BE-60 ('24h/72h continuous soak test with Prometheus/RSS tracking') as PARKED_EXTERNAL and instructs operators to monitor ObservabilityCostTracer p50/p95 metrics, masking the absence of instrumentation.",
       "root_cause": "ObservabilityCostTracer was implemented as a standalone unit-tested class without wiring into RuntimeWorker/API/Gateways, and neither OpenTelemetry nor Prometheus exporters were added to the production composition root.",
@@ -8045,7 +8242,13 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "implementation_status:normalized_from:NOT_IMPLEMENTED",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0105",
@@ -8064,7 +8267,8 @@
         "PRIV-008",
         "PRIV-011",
         "PRIV-012",
-        "PRIV-014"
+        "PRIV-014",
+        "PRD-027"
       ],
       "raw_requirement_refs": [
         "PRIV-001",
@@ -8076,11 +8280,11 @@
         "PRIV-012",
         "PRIV-014"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
-      "reachability_status": "NOT_WIRED",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "reachability_status": "UNREACHABLE",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "Owners must be able to trigger authenticated, CSRF-protected data export (encrypted, time-limited, secret-free manifest; PRIV-003, PRIV-012) and durable deletion with an operation ID, immutable manifest, tombstone, and verified multi-store sweep across DB, Blob, Browser storage, Memory, Evidence, Trace, search/cache, and notifications/outbox (PRIV-004, PRIV-006, PRIV-008), alongside bounded legal holds (PRIV-014) and a background retention GC sweeper (PRIV-011).",
       "actual_behavior": "Memory tombstones (memory_tombstones.py, memory_restore.py) and manual per-feature artifact purge endpoints (e.g., POST /v1/multimodal/maintenance/purge, ArtifactGenStore.purge_expired) exist, as does agent.gc_terminal_runs() in SQL. However, there is no user/tenant DSAR export API, no durable cross-store deletion operation/manifest workflow, no legal-hold table or enforcement, and no scheduled retention GC daemon running in production Compose.",
       "root_cause": "Privacy/retention primitives were built per-subsystem (memory tombstones, multimodal/artgen TTL) without a unified privacy orchestration service, export API, deletion manifest table, or background retention worker.",
@@ -8128,7 +8332,13 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "reachability_status:normalized_from:NOT_WIRED",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0106",
@@ -8141,17 +8351,18 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "DEP-001",
-        "REC-016"
+        "REC-016",
+        "PRD-017"
       ],
       "raw_requirement_refs": [
         "DEP-001",
         "REC-016"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PARTIALLY_WIRED",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "Resource Governor must actively evaluate memory, CPU, FD, and queue-depth pressure before admitting heavy operations across all services (API, RuntimeWorker, ModelGateway, ToolGateway), shedding load promptly before OOM.",
       "actual_behavior": "HostResourceGovernor (resource_governor.py:53, which implements CPU, FD, queue-depth, and worker RSS leak checks) is initialized as self._host_governor at resources.py:846 and never called anywhere. Meanwhile, the active ResourceGovernor.admit() (resources.py:990-1059) checks self._pressure without invoking self.evaluate(); in model_gateway.py (lines 1937, 2695, 3114) and tool_gateway.py (line 2052), evaluate()/current_decision() is never called on RPC admission, so pressure updates rely solely on Docker's 15-second /readyz healthcheck poll (service.py:53, compose.yaml:45).",
       "root_cause": "HostResourceGovernor was bolted onto ResourceGovernor.__init__ without delegation, and ResourceGovernor.admit() assumes an external loop calls evaluate() rather than refreshing via current_decision(max_age_s=1.0).",
@@ -8200,7 +8411,12 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0107",
@@ -8213,17 +8429,18 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "DEP-001",
-        "REC-012"
+        "REC-012",
+        "PRD-005"
       ],
       "raw_requirement_refs": [
         "DEP-001",
         "REC-012"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCT_REACHABLE",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "Test-only fault injection hooks must be strictly disabled when AIAGENT_PROFILE=production so test/dev knobs cannot leak into or destabilize production processes.",
       "actual_behavior": "Four core services (`relay.py:28-30`, `model_gateway.py:184-186`, `tool_gateway.py:89-91`, `runtime/agent.py:81-84`) unconditionally read `os.environ.get('AIAGENT_FAULT', '')` and call `os._exit(137)` without checking `config.profile() != 'production'`.",
       "root_cause": "Crash-recovery fault-injection helpers were written directly in production modules for test harnesses without a profile guard.",
@@ -8272,7 +8489,12 @@
         "reviewer-a",
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0108",
@@ -8286,18 +8508,20 @@
       "requirement_ids": [
         "DEP-001",
         "EGR-001",
-        "SBOX-001"
+        "SBOX-001",
+        "PRD-007",
+        "PRD-025"
       ],
       "raw_requirement_refs": [
         "DEP-001",
         "EGR-001",
         "SBOX-001"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCT_REACHABLE",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "All packages must inherit aiagent_core.config.profile()'s fail-closed default ('production') when AIAGENT_PROFILE is unset, and private-IP SSRF exemptions must never be parsed in production.",
       "actual_behavior": "Seven modules default unset AIAGENT_PROFILE to 'development' instead of 'production' (change_routes.py:36, artifact_generation/contracts.py:90, browser/live_observe.py:39, browser/worker.py:141, intelligence/contracts.py:112, multimodal/limits.py:22, multimodal/service.py:436, web_extraction/service.py:48,118), and sandbox/supervisor.py:1530 checks `os.environ.get('AIAGENT_PROFILE') == 'production'` (disabling require_browser_cgroup if unset). Separately, automation/watch_runner.py:369-371 parses AIAGENT_WEB_FETCH_ALLOW_PRIVATE without checking `profile != 'production'`.",
       "root_cause": "Newer packages read `os.environ.get('AIAGENT_PROFILE', 'development')` directly instead of calling `aiagent_core.config.profile()`, creating fail-open drift whenever `AIAGENT_PROFILE` is omitted.",
@@ -8347,7 +8571,12 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0109",
@@ -8360,17 +8589,18 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "AUTH-001",
-        "AUTH-002"
+        "AUTH-002",
+        "PRD-027"
       ],
       "raw_requirement_refs": [
         "AUTH-001",
         "AUTH-002"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCT_REACHABLE",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "All `/v1/*` operational and capability projection endpoints must require authentication (consistent with `/v1/step4/capabilities`, `/v1/devices/capabilities`, `/v1/events/capabilities`, `/v1/resources`, and `/v1/system/status`).",
       "actual_behavior": "GET /v1/artifacts/generated/capabilities (artifact_gen_routes.py:149), GET /v1/web-extraction/capabilities (extraction_routes.py:155), and GET /v1/multimodal/capabilities (multimodal_api.py:159, also exempted in production_gate at multimodal_api.py:42) accept unauthenticated requests and return runtime profile, isolation label, deck backend status, parser name/version, and resource governance flags.",
       "root_cause": "The three capability handlers omitted the `p: P` (`Depends(scope)`) parameter that all sibling routes in the same routers enforce.",
@@ -8412,7 +8642,12 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0110",
@@ -8433,11 +8668,11 @@
         "REC-004",
         "REC-016"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCT_REACHABLE",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "Backups must support base backup + WAL archiving for approved PITR timestamps (REC-001), detect WAL gaps/corruption (REC-016), and verify cryptographic signature/authentication and encryption to reject tampered backups (REC-004).",
       "actual_behavior": "ops.backup() (ops.py:3479-3607) and ops.restore() (ops.py:3608-3730) produce and verify a plaintext `pg_dump --format=custom` (or logical JSON) bundle with an unkeyed `manifest.sha256` checksum. An attacker with write access to the backup directory can rewrite both `db.dump` and `manifest.sha256` undetected, backup contents are not encrypted at rest, and no WAL archiving or PITR restore workflow exists.",
       "root_cause": "ops.backup()/restore() implemented basic snapshot integrity via SHA-256 checksums without keyed HMAC/Ed25519 manifest signing, bundle encryption, or pg_basebackup/WAL archiving.",
@@ -8481,7 +8716,12 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0111",
@@ -8495,18 +8735,19 @@
       "requirement_ids": [
         "DEP-001",
         "CELL-001",
-        "REC-007"
+        "REC-007",
+        "PRD-007"
       ],
       "raw_requirement_refs": [
         "DEP-001",
         "CELL-001",
         "REC-007"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCT_REACHABLE",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "Startup configs (`deploy/compose/compose.yaml`), secret generators (`gen-secrets.sh`), egress templates, and operational runbooks must be mutually consistent with production code paths.",
       "actual_behavior": "Multiple config/runbook contradictions exist: (1) `compose.yaml:318-347` (`cell`) does not mount `attestation` or `attestation_verify_key`, so `sandbox/supervisor.py` performs no independent live attestation check (relying solely on `tool-gateway`); (2) `gen-secrets.sh:215-218` generates `openai_api_key`, `gemini_api_key`, and `openai_compat_api_key`, but `compose.yaml:250-275` (`model-gateway`) mounts only `anthropic_api_key`; (3) `deploy/compose/egress.json.example` defines only `anthropic` and `message-receiver`, omitting `web-fetch` and other providers; (4) `production-activation-checklist.md:26-29` instructs operators to invoke dead/uncalled classes (`evaluate_production_preflight`, `RestoreIncarnationFence.bump_incarnation_on_restore()`, `HostResourceGovernor`, `ObservabilityCostTracer`) instead of the real production mechanisms (`aiagent-ops`, `admin.quarantine_after_restore`, `ResourceGovernor`).",
       "root_cause": "Deploy templates and Wave 17 completion runbooks drifted from the actual Docker-first production composition root.",
@@ -8552,7 +8793,12 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0112",
@@ -8565,17 +8811,18 @@
       "confidence": "CONFIRMED",
       "requirement_ids": [
         "JQ-001",
-        "REC-007"
+        "REC-007",
+        "PRD-005"
       ],
       "raw_requirement_refs": [
         "JQ-001",
         "REC-007"
       ],
-      "specification_status": "MUST",
+      "specification_status": "ACTIVE_REQUIRED",
       "implementation_status": "PARTIALLY_IMPLEMENTED",
       "reachability_status": "PRODUCT_REACHABLE",
-      "verification_status": "CONFIRMED",
-      "branch_status": "PRESENT_ON_HEAD",
+      "verification_status": "UNIT_TESTED",
+      "branch_status": "ON_MAIN",
       "expected_behavior": "Outbox rows minted under an older restore incarnation must never be dispatched and should be cleanly retired/quarantined so they do not permanently occupy relay claim batches.",
       "actual_behavior": "In OutboxRelay.run_once() (relay.py:94-96), rows with `m.incarnation != inc_row['restore_incarnation']` call `self.mark(m, error='RESTORE_STALE')`. Because `mark(..., error=...)` (relay.py:78-84) leaves `dispatched_at IS NULL` and reschedules `next_attempt_at` up to 300s later, stale rows are safely never published but are re-claimed every 300 seconds indefinitely, consuming relay batch slots.",
       "root_cause": "`OutboxRelay.mark()` lacks a terminal dead-letter/quarantine status (or `dispatched_at` / `retired_at` column) for `RESTORE_STALE` rows.",
@@ -8617,7 +8864,12 @@
       "reviewer_ids": [
         "reviewer-c"
       ],
-      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
+      "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+      "original_status_notes": [
+        "branch_status:normalized_from:PRESENT_ON_HEAD",
+        "specification_status:normalized_from:MUST",
+        "verification_status:normalized_from:CONFIRMED"
+      ]
     },
     {
       "finding_id": "SPEC-GAP-0113",
@@ -8679,7 +8931,8 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "AUD-QA-001"
+        "AUD-QA-001",
+        "PRD-019"
       ],
       "raw_requirement_refs": [
         "R7-05",
@@ -8729,7 +8982,8 @@
       "original_severity": "P1",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "AUD-QA-001"
+        "AUD-QA-001",
+        "PRD-003"
       ],
       "raw_requirement_refs": [
         "PROD-ACTIVATION"
@@ -8779,7 +9033,8 @@
       "original_severity": "P2",
       "confidence": "CONFIRMED",
       "requirement_ids": [
-        "AUD-RT-003.c"
+        "AUD-RT-003.c",
+        "PRD-019"
       ],
       "raw_requirement_refs": [
         "TEST-INTEGRITY"
@@ -8816,5 +9071,6 @@
       ],
       "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb"
     }
-  ]
+  ],
+  "r17_remediation_applied": true
 }

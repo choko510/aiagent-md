@@ -1,7 +1,7 @@
 {
   "campaign_id": "SPEC-AUDIT-01",
   "audited_commit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
-  "generated_at_utc": "2026-12-10T17:21:07.302187+00:00",
+  "generated_at_utc": "2026-12-10T18:03:39.679409+00:00",
   "total_requirements": 1726,
   "deduplicated_removed": 0,
   "counts_by_specification_status": {
