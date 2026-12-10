@@ -1127,11 +1127,19 @@ def test_r12_final_v2_capability_response_lost_reload_receipt_chromium_e2e(
             assert exp.get("extensionId") == "ext.context-meter"
             assert exp.get("capabilityId") == "context.compact.run"
 
-            # Verify strictly 1 downstream compaction task in PG15
-            tasks_before = api_a.get("/v1/tasks")
-            assert tasks_before.status_code == 200
-            items_before = tasks_before.json().get("items") or tasks_before.json().get("tasks") or []
-            assert len(items_before) == 1, f"Expected strictly 1 PG15 compaction task: {items_before}"
+            # Verify strictly 1 downstream compaction summary message committed in PG15
+            msgs_before = api_a.get(f"/v1/ui/channels/{channel_id}/messages")
+            assert msgs_before.status_code == 200, msgs_before.text
+            compact_msgs_before = [
+                m
+                for m in (msgs_before.json().get("items") or [])
+                if "[Context compacted:" in str(m.get("content") or "")
+            ]
+            assert len(compact_msgs_before) == 1, (
+                f"Expected strictly 1 PG15 compaction summary message: {msgs_before.json()}"
+            )
+            compact_msg_id = str(compact_msgs_before[0].get("id") or "")
+            assert compact_msg_id
 
             # 4. Repeat click BEFORE reload -> blocked by lock, ZERO duplicate POST
             compact_btn.click()
@@ -1176,10 +1184,17 @@ def test_r12_final_v2_capability_response_lost_reload_receipt_chromium_e2e(
                 assert len(parsed_after.get("unresolved") or []) == 0, parsed_after
 
             assert len(observed_compact_executes) == 2, observed_compact_executes
-            tasks_after = api_a.get("/v1/tasks")
-            assert tasks_after.status_code == 200
-            items_after = tasks_after.json().get("items") or tasks_after.json().get("tasks") or []
-            assert len(items_after) == 1, f"Expected strictly 1 PG15 compaction task after recovery: {items_after}"
+            msgs_after = api_a.get(f"/v1/ui/channels/{channel_id}/messages")
+            assert msgs_after.status_code == 200, msgs_after.text
+            compact_msgs_after = [
+                m
+                for m in (msgs_after.json().get("items") or [])
+                if "[Context compacted:" in str(m.get("content") or "")
+            ]
+            assert len(compact_msgs_after) == 1, (
+                f"Expected strictly 1 PG15 compaction summary message after recovery: {msgs_after.json()}"
+            )
+            assert str(compact_msgs_after[0].get("id") or "") == compact_msg_id
 
             context.close()
             browser.close()
