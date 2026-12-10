@@ -1,0 +1,41 @@
+{
+  "campaign": "Unified Rust Client & Windows Local Device Agent",
+  "base_sha": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+  "started_at_jst": "2026-12-11T02:03:11+09:00",
+  "branch": "integration/unified-rust-client",
+  "draft_pr_title": "feat(client): Unified Rust Client and Windows Local Device Agent",
+  "open_prs_at_start": [
+    {
+      "number": 172,
+      "branch": "integration/x-connector-v2",
+      "is_draft": true
+    }
+  ],
+  "evidence_dir": "docs/08-interfaces/unified-client-progress",
+  "phases": {
+    "R0": "COMPLETED",
+    "R1": "PENDING",
+    "R2": "PENDING",
+    "R3": "PENDING",
+    "R4": "PENDING",
+    "R5": "PENDING",
+    "R6": "PENDING",
+    "R7": "PENDING",
+    "R8": "PENDING",
+    "R9": "PENDING",
+    "R10": "PENDING"
+  },
+  "performance_budgets": {
+    "non_windows_device_crate_leakage": 0,
+    "mobile_web_release_artifact_size_max_increase": "max(1%, 128 KiB)",
+    "existing_ui_startup_rss_p95_frame_latency_max_increase_pct": 5.0,
+    "windows_ui_only_agent_sidecar_processes": 0
+  },
+  "external_gates": [
+    "Physical Windows 10/11 interactive GUI, IME, Named Pipe, DPAPI, UAC secure desktop, and sleep/lock/RDP lifecycle verification",
+    "Authenticode / Apple Developer / Google Play code signing and public store release",
+    "macOS/Xcode iOS Simulator & physical iOS device build/test",
+    "Physical Android device/emulator end-to-end runtime verification",
+    "Dedicated 60+ minute Windows production soak host (Linux-side integrated soak executed where runnable)"
+  ]
+}
