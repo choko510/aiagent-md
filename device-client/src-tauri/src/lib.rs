@@ -102,8 +102,10 @@ struct UiSessionBootstrap {
 ///
 /// The `control` handle is lock-free so `Local Stop`, `Revoke`, `Disconnect`, and `Pause`
 /// cancel in-flight native executions immediately without waiting on `handler`.
+pub type SharedGatewayHandler = SharedGatewayHandler;
+
 struct GatewayRuntimeBinding {
-    handler: Arc<Mutex<GatewayDispatchHandler<LocalJournalFence>>>,
+    handler: SharedGatewayHandler,
     control: GatewayControlHandle,
     real_drivers_enabled: bool,
 }
@@ -758,13 +760,7 @@ impl UiState {
         server_verifying_key: [u8; 32],
         active_scope: DriverScopeBinding,
         real_drivers_enabled: bool,
-    ) -> Result<
-        (
-            Arc<Mutex<GatewayDispatchHandler<LocalJournalFence>>>,
-            GatewayControlHandle,
-        ),
-        String,
-    > {
+    ) -> Result<(SharedGatewayHandler, GatewayControlHandle), String> {
         if self.stopped || self.revoked || self.init_error.is_some() {
             return Err("LOCAL_STOP_OR_REVOKED".into());
         }
@@ -869,9 +865,7 @@ impl UiState {
         Ok((shared, control))
     }
 
-    fn gateway_dispatch_handle(
-        &self,
-    ) -> Option<Arc<Mutex<GatewayDispatchHandler<LocalJournalFence>>>> {
+    fn gateway_dispatch_handle(&self) -> Option<SharedGatewayHandler> {
         self.gateway_runtime
             .as_ref()
             .map(|rt| Arc::clone(&rt.handler))
@@ -1149,7 +1143,7 @@ impl AppState {
         server_verifying_key: [u8; 32],
         active_scope: DriverScopeBinding,
         real_drivers_enabled: bool,
-    ) -> Result<Arc<Mutex<GatewayDispatchHandler<LocalJournalFence>>>, String> {
+    ) -> Result<SharedGatewayHandler, String> {
         let mut guard = self.ui.lock().map_err(|_| "STATE_LOCKED".to_string())?;
         let (handler, control) = guard.attach_gateway_runtime(
             server_endpoint,
