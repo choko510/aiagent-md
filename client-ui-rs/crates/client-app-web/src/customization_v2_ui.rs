@@ -1536,6 +1536,47 @@ pub fn render_trusted_confirm_modal_html_with_guard(
     )
 }
 
+/// Renders a CUI-T18-safe Trusted Shell recovery banner for unresolved Customization V2
+/// side-effect capability operations so the user can trigger read-only receipt reconciliation
+/// (`GET /v1/idempotency/receipts/{key}?operationName=ui.v2.capability&extensionId={ext}`)
+/// directly from the product UI (R12-Final).
+#[must_use]
+pub fn render_v2_unresolved_capability_recovery_html(
+    unresolved_ops: &[client_core::UnresolvedOperationSnapshot],
+) -> String {
+    let v2_ops: Vec<&client_core::UnresolvedOperationSnapshot> = unresolved_ops
+        .iter()
+        .filter(|op| {
+            op.kind == client_core::OperationKind::CustomizationV2Capability
+                && op.outcome.is_unresolved()
+                && op
+                    .v2_capability_expectation
+                    .as_ref()
+                    .is_some_and(|e| !e.extension_id.trim().is_empty())
+        })
+        .collect();
+    if v2_ops.is_empty() {
+        return String::new();
+    }
+    let mut items_html = String::new();
+    for op in &v2_ops {
+        let Some(exp) = op.v2_capability_expectation.as_ref() else {
+            continue;
+        };
+        let logical_id = escape_html(&op.logical_op_id);
+        let op_key = escape_html(&op.idempotency_key);
+        let ext_id = escape_html(&exp.extension_id);
+        let cap_id = escape_html(&exp.capability_id);
+        items_html.push_str(&format!(
+            r#"<li class="v2-recovery-item"><span>{ext_id} / {cap_id}</span> <button type="button" class="v2-btn v2-btn-primary v2-touch-44" data-v2-reconcile-capability-receipt="true" data-logical-op-id="{logical_id}" data-operation-key="{op_key}" data-extension-id="{ext_id}">Check Capability Receipt</button></li>"#
+        ));
+    }
+    format!(
+        r#"<div class="v2-capability-recovery-banner" role="alert" data-protected-shell="true" data-v2-unresolved-count="{}"><p class="v2-recovery-title">Unresolved extension capability outcome — verify receipt before retrying:</p><ul class="v2-recovery-list">{items_html}</ul></div>"#,
+        v2_ops.len()
+    )
+}
+
 /// Returns monotonic timestamp in milliseconds (`performance.now()` on wasm32, `0.0` on native tests).
 #[must_use]
 pub fn monotonic_now_ms() -> f64 {

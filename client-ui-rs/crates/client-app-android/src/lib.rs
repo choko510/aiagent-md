@@ -421,6 +421,8 @@ pub enum AndroidCommand {
     },
     FetchCapabilityReceiptV2 {
         operation_key: String,
+        #[serde(default)]
+        extension_id: String,
     },
     Logout,
 }
@@ -542,6 +544,7 @@ pub struct AndroidAppSession {
     pub customization_v2: MobileCustomizationV2State,
     pending_v2_requests: Vec<AndroidV2TransportRequest>,
     inflight_v2_requests: BTreeMap<String, AndroidV2TransportRequest>,
+    last_capability_receipt_expectation: Option<(String, String)>,
     next_v2_request_seq: u64,
     session_instance_id: SessionInstanceId,
     transport_instance_id: TransportInstanceId,
@@ -595,6 +598,7 @@ impl AndroidAppSession {
             ),
             pending_v2_requests: Vec::new(),
             inflight_v2_requests: BTreeMap::new(),
+            last_capability_receipt_expectation: None,
             next_v2_request_seq: 1,
             session_instance_id,
             transport_instance_id,
@@ -854,6 +858,7 @@ impl AndroidAppSession {
                 MobileCustomizationV2State::default_for_platform(MobilePlatform::Android);
             self.pending_v2_requests.clear();
             self.inflight_v2_requests.clear();
+            self.last_capability_receipt_expectation = None;
             self.patch_tracker.reset();
         }
 
@@ -2396,17 +2401,25 @@ impl AndroidAppSession {
                     Err(err) => self.err_response(format!("declarative_form_input_rejected:{err}")),
                 }
             }
-            AndroidCommand::FetchCapabilityReceiptV2 { operation_key } => {
+            AndroidCommand::FetchCapabilityReceiptV2 {
+                operation_key,
+                extension_id,
+            } => {
                 let req = match client_transport::customization_v2::build_capability_receipt_request(
                     &operation_key,
+                    &extension_id,
                 ) {
                     Ok(r) => r,
                     Err(err) => {
                         return self.err_response(format!(
-                            "capability_receipt_operation_key_invalid:{err}"
+                            "capability_receipt_request_invalid:{err}"
                         ));
                     }
                 };
+                self.last_capability_receipt_expectation = Some((
+                    operation_key.trim().to_owned(),
+                    extension_id.trim().to_owned(),
+                ));
                 self.enqueue_v2_request("capability_v2_receipt", &req.method, &req.path, None);
                 self.customization_v2.studio.status_message =
                     format!("Pending server response: {} {}", req.method, req.path);
@@ -2430,6 +2443,7 @@ impl AndroidAppSession {
                     MobileCustomizationV2State::default_for_platform(MobilePlatform::Android);
                 self.pending_v2_requests.clear();
                 self.inflight_v2_requests.clear();
+            self.last_capability_receipt_expectation = None;
                 self.state.browser_observe.purge();
                 let _ = self.worker.send(WorkerCommand::Logout {
                     session_epoch: current_epoch,
@@ -3582,12 +3596,72 @@ impl AndroidAppSession {
                     "Confirmation accepted; executing capability with single-use token.".to_owned();
             }
             "capability_v2_receipt" => {
-                let status = parsed
-                    .get("status")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                self.customization_v2.studio.status_message =
-                    format!("Capability receipt status: {status}");
+                let Some((exp_key, exp_ext)) = self.last_capability_receipt_expectation.as_ref()
+                else {
+                    self.customization_v2.studio.status_message =
+                        "Capability receipt rejected (fail-closed): no pending receipt expectation"
+                            .to_owned();
+                    return Err(
+                        "capability_receipt_verification_failed:missing_expectation".to_owned(),
+                    );
+                };
+                match client_transport::verify_capability_receipt_json(&parsed, exp_key, exp_ext) {
+                    Ok(client_transport::VerifiedCapabilityReceiptOutcome::CommittedSuccess {
+                        ..
+                    }) => {
+                        self.last_outcome_unknown = false;
+                        self.customization_v2.studio.status_message =
+                            "Capability receipt verified: COMMITTED_SUCCESS".to_owned();
+                    }
+                    Ok(client_transport::VerifiedCapabilityReceiptOutcome::CommittedFailure {
+                        reason,
+                        ..
+                    }) => {
+                        self.last_outcome_unknown = false;
+                        self.customization_v2.studio.status_message =
+                            format!("Capability receipt verified: COMMITTED_FAILURE ({reason})");
+                    }
+                    Ok(
+                        client_transport::VerifiedCapabilityReceiptOutcome::ReconciledNotExecuted {
+                            reason,
+                        },
+                    ) => {
+                        self.last_outcome_unknown = false;
+                        self.customization_v2.studio.status_message = format!(
+                            "Capability receipt verified: RECONCILED_NOT_EXECUTED ({reason})"
+                        );
+                    }
+                    Ok(client_transport::VerifiedCapabilityReceiptOutcome::InProgress) => {
+                        self.last_outcome_unknown = true;
+                        self.customization_v2.studio.status_message =
+                            "Capability receipt status: IN_PROGRESS (locked)".to_owned();
+                    }
+                    Ok(client_transport::VerifiedCapabilityReceiptOutcome::OutcomeUnknown {
+                        reason,
+                    }) => {
+                        self.last_outcome_unknown = true;
+                        self.customization_v2.studio.status_message =
+                            format!("Capability receipt status: OUTCOME_UNKNOWN ({reason})");
+                    }
+                    Ok(
+                        client_transport::VerifiedCapabilityReceiptOutcome::NotFoundOrExpired {
+                            status,
+                        },
+                    ) => {
+                        self.last_outcome_unknown = true;
+                        self.customization_v2.studio.status_message =
+                            format!("Capability receipt status: {status} (locked)");
+                    }
+                    Err(err) => {
+                        self.last_outcome_unknown = true;
+                        self.customization_v2.studio.status_message = format!(
+                            "Capability receipt verification rejected (fail-closed): {err}"
+                        );
+                        return Err(format!(
+                            "capability_receipt_verification_failed:{err}"
+                        ));
+                    }
+                }
             }
             "capability_v2_execute" => {
                 let gen_now = self.customization_v2.confirmation_guard.generation();

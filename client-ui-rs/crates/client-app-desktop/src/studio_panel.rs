@@ -1127,6 +1127,7 @@ pub enum StudioV2Command {
     },
     FetchCapabilityReceipt {
         operation_key: String,
+        extension_id: String,
     },
 }
 
@@ -1632,15 +1633,35 @@ pub fn execute_studio_v2_command(
                 operation_id: Some(retry_op_id),
             })
         }
-        StudioV2Command::FetchCapabilityReceipt { operation_key } => client
-            .get_capability_receipt(operation_key)
-            .map(|payload| StudioV2CommandOutcome {
+        StudioV2Command::FetchCapabilityReceipt {
+            operation_key,
+            extension_id,
+        } => {
+            let ext = extension_id.trim();
+            if ext.is_empty() {
+                return Err("extension_id is required for capability receipt lookup".to_string());
+            }
+            let payload = client
+                .get_capability_receipt(operation_key, ext)
+                .map_err(|e| e.to_string())?;
+            let verified = client_transport::verify_capability_receipt_json(
+                &payload,
+                operation_key,
+                ext,
+            )?;
+            let outcome_json = serde_json::json!({
+                "receipt": payload,
+                "verifiedOutcome": verified,
+                "expectedOperationKey": operation_key.trim(),
+                "expectedExtensionId": ext,
+            });
+            Ok(StudioV2CommandOutcome {
                 operation: "capability.receipt".to_string(),
-                payload,
+                payload: outcome_json,
                 confirmation_generation: None,
-                operation_id: None,
+                operation_id: Some(operation_key.trim().to_string()),
             })
-            .map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -2264,6 +2285,67 @@ impl DesktopStudioV2Controller {
                     .and_then(serde_json::Value::as_str)
             });
             self.apply_server_error_with_context(err_msg, outcome.confirmation_generation, op_id);
+            return;
+        }
+        if outcome.operation == "capability.receipt" {
+            let receipt_val = payload.get("receipt").unwrap_or(payload);
+            let exp_key = payload
+                .get("expectedOperationKey")
+                .and_then(serde_json::Value::as_str)
+                .or(outcome.operation_id.as_deref())
+                .unwrap_or_default();
+            let exp_ext = payload
+                .get("expectedExtensionId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            match client_transport::verify_capability_receipt_json(receipt_val, exp_key, exp_ext) {
+                Ok(client_transport::VerifiedCapabilityReceiptOutcome::CommittedSuccess {
+                    ..
+                }) => {
+                    self.status_message = Some(format!(
+                        "Capability receipt confirmed committed ({exp_ext} / {exp_key})"
+                    ));
+                }
+                Ok(client_transport::VerifiedCapabilityReceiptOutcome::CommittedFailure {
+                    reason,
+                    ..
+                }) => {
+                    self.status_message = Some(format!(
+                        "Capability receipt confirmed failure (locked): {reason}"
+                    ));
+                }
+                Ok(client_transport::VerifiedCapabilityReceiptOutcome::ReconciledNotExecuted {
+                    reason,
+                }) => {
+                    self.status_message = Some(format!(
+                        "Capability receipt confirmed not executed: {reason}"
+                    ));
+                }
+                Ok(client_transport::VerifiedCapabilityReceiptOutcome::InProgress) => {
+                    self.status_message = Some(format!(
+                        "Capability receipt still in progress (locked): {exp_key}"
+                    ));
+                }
+                Ok(client_transport::VerifiedCapabilityReceiptOutcome::OutcomeUnknown {
+                    reason,
+                }) => {
+                    self.status_message = Some(format!(
+                        "Capability receipt outcome unknown (locked): {reason}"
+                    ));
+                }
+                Ok(client_transport::VerifiedCapabilityReceiptOutcome::NotFoundOrExpired {
+                    status,
+                }) => {
+                    self.status_message = Some(format!(
+                        "Capability receipt {status} (locked, absence does not prove not executed)"
+                    ));
+                }
+                Err(err) => {
+                    self.status_message = Some(format!(
+                        "Capability receipt verification rejected (fail-closed): {err}"
+                    ));
+                }
+            }
             return;
         }
         if outcome.operation == "capability.execute" {
@@ -3004,5 +3086,97 @@ impl DesktopStudioV2Controller {
         }
 
         telemetry
+    }
+
+}
+
+#[cfg(test)]
+mod r12_final_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn r12_final_desktop_capability_receipt_verification_and_fail_closed() {
+        let mut ctrl = DesktopStudioV2Controller::default();
+
+        // Valid COMMITTED_SUCCESS receipt
+        let ok_outcome = StudioV2CommandOutcome {
+            operation: "capability.receipt".to_string(),
+            payload: serde_json::json!({
+                "expectedOperationKey": "idem-v2c-desk-1",
+                "expectedExtensionId": "ext.desk",
+                "receipt": {
+                    "status": "COMMITTED",
+                    "outcomeClassification": "COMMITTED_SUCCESS",
+                    "operationName": "ui.v2.capability",
+                    "operationKey": "idem-v2c-desk-1",
+                    "extensionId": "ext.desk",
+                    "httpStatus": 200,
+                    "authoritativeProof": true
+                }
+            }),
+            confirmation_generation: None,
+            operation_id: Some("idem-v2c-desk-1".to_string()),
+        };
+        ctrl.apply_server_outcome(&ok_outcome);
+        assert!(
+            ctrl.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("confirmed committed")
+        );
+
+        // Mismatched extensionId MUST reject fail-closed
+        let bad_ext_outcome = StudioV2CommandOutcome {
+            operation: "capability.receipt".to_string(),
+            payload: serde_json::json!({
+                "expectedOperationKey": "idem-v2c-desk-1",
+                "expectedExtensionId": "ext.desk",
+                "receipt": {
+                    "status": "COMMITTED",
+                    "outcomeClassification": "COMMITTED_SUCCESS",
+                    "operationName": "ui.v2.capability",
+                    "operationKey": "idem-v2c-desk-1",
+                    "extensionId": "ext.wrong",
+                    "httpStatus": 200,
+                    "authoritativeProof": true
+                }
+            }),
+            confirmation_generation: None,
+            operation_id: Some("idem-v2c-desk-1".to_string()),
+        };
+        ctrl.apply_server_outcome(&bad_ext_outcome);
+        assert!(
+            ctrl.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("rejected (fail-closed)")
+        );
+
+        // COMMITTED_FAILURE must NEVER report committed success
+        let fail_outcome = StudioV2CommandOutcome {
+            operation: "capability.receipt".to_string(),
+            payload: serde_json::json!({
+                "expectedOperationKey": "idem-v2c-desk-1",
+                "expectedExtensionId": "ext.desk",
+                "receipt": {
+                    "status": "COMMITTED",
+                    "outcomeClassification": "COMMITTED_FAILURE",
+                    "operationName": "ui.v2.capability",
+                    "operationKey": "idem-v2c-desk-1",
+                    "extensionId": "ext.desk",
+                    "httpStatus": 422,
+                    "authoritativeProof": true
+                }
+            }),
+            confirmation_generation: None,
+            operation_id: Some("idem-v2c-desk-1".to_string()),
+        };
+        ctrl.apply_server_outcome(&fail_outcome);
+        assert!(
+            ctrl.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("confirmed failure")
+        );
     }
 }

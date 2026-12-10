@@ -628,6 +628,9 @@ def build_ui_customization_v2_router(
         except UiCustomizationV2Error as exc:
             raise _to_http_exception(exc) from None
         assert key is not None
+        ext_id = extensionId.strip() if isinstance(extensionId, str) and extensionId.strip() else None
+        if not ext_id:
+            raise HTTPException(400, detail={"error": "EXTENSION_ID_REQUIRED"})
         st = _resolve_store(request)
         disp = _resolve_dispatcher(request, st)
         return await asyncio.to_thread(
@@ -635,7 +638,7 @@ def build_ui_customization_v2_router(
             lambda: disp.get_operation_receipt(
                 s,
                 operation_key=key,
-                extension_id=extensionId.strip() if isinstance(extensionId, str) and extensionId.strip() else None,
+                extension_id=ext_id,
             ),
         )
 

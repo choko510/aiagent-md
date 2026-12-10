@@ -26,6 +26,7 @@ pub enum OperationKind {
     DevelopmentControl,
     BrowserTakeover,
     MultimodalControl,
+    CustomizationV2Capability,
     Custom(String),
 }
 
@@ -65,6 +66,7 @@ impl OperationKind {
             Self::DevelopmentControl => "dvl",
             Self::BrowserTakeover => "brw",
             Self::MultimodalControl => "mml",
+            Self::CustomizationV2Capability => "v2c",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -91,6 +93,7 @@ impl OperationKind {
             | Self::DevelopmentControl
             | Self::BrowserTakeover
             | Self::MultimodalControl
+            | Self::CustomizationV2Capability
             | Self::Custom(_) => UnknownRecoveryPolicy::ReconcileReadOnlyOnly,
         }
     }
@@ -251,6 +254,26 @@ pub struct ApprovalDecisionExpectation {
     pub actor_user_id: String,
 }
 
+/// Expected Customization V2 capability intent captured at dispatch time so server
+/// reconciliation strictly verifies extension, capability, operation, payload/artifact
+/// digests, release digest, and revocation epoch before settling an unresolved operation.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V2CapabilityExpectation {
+    pub extension_id: String,
+    pub capability_id: String,
+    #[serde(default)]
+    pub operation_id: String,
+    #[serde(default)]
+    pub payload_sha256: String,
+    #[serde(default)]
+    pub artifact_sha256: String,
+    #[serde(default)]
+    pub release_sha256: String,
+    #[serde(default)]
+    pub revocation_epoch: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedOperation {
@@ -264,6 +287,8 @@ pub struct TrackedOperation {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_expectation: Option<ApprovalDecisionExpectation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_capability_expectation: Option<V2CapabilityExpectation>,
 }
 
 /// Secret-free snapshot of an unresolved operation for safe reload reconciliation.
@@ -283,6 +308,8 @@ pub struct UnresolvedOperationSnapshot {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_expectation: Option<ApprovalDecisionExpectation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_capability_expectation: Option<V2CapabilityExpectation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -663,6 +690,7 @@ impl IdempotencyTracker {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             approval_expectation: None,
+            v2_capability_expectation: None,
         };
         self.operations.insert(logical_op_id.to_owned(), op);
         self.maybe_sweep_expired_settled(now_ms);
@@ -1198,6 +1226,21 @@ impl IdempotencyTracker {
         }
     }
 
+    /// Attaches a [`V2CapabilityExpectation`] to an existing tracked operation for
+    /// strict server receipt reconciliation.
+    pub fn set_v2_capability_expectation(
+        &mut self,
+        logical_op_id: &str,
+        expectation: V2CapabilityExpectation,
+    ) -> bool {
+        if let Some(op) = self.operations.get_mut(logical_op_id) {
+            op.v2_capability_expectation = Some(expectation);
+            true
+        } else {
+            false
+        }
+    }
+
     #[must_use]
     pub fn get(&self, logical_op_id: &str) -> Option<&TrackedOperation> {
         self.operations.get(logical_op_id)
@@ -1415,6 +1458,7 @@ impl IdempotencyTracker {
                 created_at_ms: op.created_at_ms,
                 updated_at_ms: op.updated_at_ms,
                 approval_expectation: op.approval_expectation.clone(),
+                v2_capability_expectation: op.v2_capability_expectation.clone(),
             })
             .collect()
     }
@@ -1485,6 +1529,7 @@ impl IdempotencyTracker {
                     created_at_ms: snap.created_at_ms,
                     updated_at_ms,
                     approval_expectation: snap.approval_expectation,
+                    v2_capability_expectation: snap.v2_capability_expectation,
                 },
             );
             restored += 1;
@@ -2495,6 +2540,7 @@ mod r11_ttl_tests {
             OperationKind::DevelopmentControl,
             OperationKind::BrowserTakeover,
             OperationKind::MultimodalControl,
+            OperationKind::CustomizationV2Capability,
             OperationKind::Custom("ext".to_owned()),
         ];
 

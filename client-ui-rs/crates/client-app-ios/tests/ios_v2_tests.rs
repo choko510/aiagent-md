@@ -975,6 +975,7 @@ fn r12_ios_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchdog()
     let r_rcpt = session.dispatch_json(
         &serde_json::to_string(&IosAction::FetchCapabilityReceiptV2 {
             operation_key: initial_op_id.clone(),
+            extension_id: "ext.ios-cap".to_owned(),
         })
         .unwrap(),
     );
@@ -983,8 +984,82 @@ fn r12_ios_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchdog()
     let req_rcpt = poll_rcpt.requests.last().expect("queued receipt");
     assert_eq!(req_rcpt.method, "GET");
     assert!(req_rcpt.url.ends_with(&format!(
-        "/v1/idempotency/receipts/{initial_op_id}?operationName=ui.v2.capability"
+        "/v1/idempotency/receipts/{initial_op_id}?operationName=ui.v2.capability&extensionId=ext.ios-cap"
     )));
+    // Mismatched authoritativeProof=false MUST fail closed on delivery.
+    let _ = session.submit_transport_response(client_app_ios::IosTransportResponse {
+        identity: Some(req_rcpt.identity.clone()),
+        generation: req_rcpt.generation,
+        session_epoch: Some(req_rcpt.session_epoch),
+        request_id: req_rcpt.request_id.clone(),
+        status: 200,
+        headers: Default::default(),
+        body: Some(
+            serde_json::json!({
+                "status": "COMMITTED",
+                "outcomeClassification": "COMMITTED_SUCCESS",
+                "operationName": "ui.v2.capability",
+                "operationKey": initial_op_id,
+                "extensionId": "ext.ios-cap",
+                "authoritativeProof": false
+            })
+            .to_string(),
+        ),
+        error: None,
+    });
+    let _ = session.poll_events();
+    assert!(
+        session
+            .customization_v2
+            .studio
+            .status_message
+            .contains("rejected (fail-closed)"),
+        "authoritativeProof=false receipt must be rejected fail-closed, got: {}",
+        session.customization_v2.studio.status_message
+    );
+
+    // Valid receipt with authoritativeProof=true & matching extensionId settles cleanly.
+    let r_rcpt2 = session.dispatch_json(
+        &serde_json::to_string(&IosAction::FetchCapabilityReceiptV2 {
+            operation_key: initial_op_id.clone(),
+            extension_id: "ext.ios-cap".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(r_rcpt2.ok);
+    let poll_rcpt2 = session.poll_transport_requests();
+    let req_rcpt2 = poll_rcpt2.requests.last().expect("queued receipt 2");
+    let _ = session.submit_transport_response(client_app_ios::IosTransportResponse {
+        identity: Some(req_rcpt2.identity.clone()),
+        generation: req_rcpt2.generation,
+        session_epoch: Some(req_rcpt2.session_epoch),
+        request_id: req_rcpt2.request_id.clone(),
+        status: 200,
+        headers: Default::default(),
+        body: Some(
+            serde_json::json!({
+                "status": "COMMITTED",
+                "outcomeClassification": "COMMITTED_SUCCESS",
+                "operationName": "ui.v2.capability",
+                "operationKey": initial_op_id,
+                "extensionId": "ext.ios-cap",
+                "httpStatus": 200,
+                "authoritativeProof": true
+            })
+            .to_string(),
+        ),
+        error: None,
+    });
+    let _ = session.poll_events();
+    assert!(
+        session
+            .customization_v2
+            .studio
+            .status_message
+            .contains("COMMITTED_SUCCESS"),
+        "verified receipt must settle as COMMITTED_SUCCESS, got: {}",
+        session.customization_v2.studio.status_message
+    );
 
     let origin = CString::new("https://spaces.example.com").unwrap();
     let ptr = unsafe { aiagent_ios_create_session(origin.as_ptr()) };
@@ -1071,22 +1146,29 @@ fn r12_ios_receipt_validation_and_logout_purges_capability_state() {
     use client_app_ios::IosAction;
     let mut session = IosSession::new("https://spaces.example.com").unwrap();
 
-    // P2-1: FetchCapabilityReceiptV2 must fail closed on traversal / query-injection keys.
-    for bad_key in [
-        "",
-        "   ",
-        "../other?x=1",
-        "op/../../admin",
-        "op?foo=1",
-        "op#frag",
+    // P2-1 & R12-Final: FetchCapabilityReceiptV2 must fail closed on bad keys OR missing/bad extension_id.
+    for (bad_key, bad_ext) in [
+        ("", "ext.ios-demo"),
+        ("   ", "ext.ios-demo"),
+        ("../other?x=1", "ext.ios-demo"),
+        ("op/../../admin", "ext.ios-demo"),
+        ("op?foo=1", "ext.ios-demo"),
+        ("op#frag", "ext.ios-demo"),
+        ("idem-v2c-ios-1", ""),
+        ("idem-v2c-ios-1", "   "),
+        ("idem-v2c-ios-1", "ext?bad=1"),
     ] {
         let resp = session.dispatch_json(
             &serde_json::to_string(&IosAction::FetchCapabilityReceiptV2 {
                 operation_key: bad_key.to_owned(),
+                extension_id: bad_ext.to_owned(),
             })
             .unwrap(),
         );
-        assert!(!resp.ok, "bad key '{bad_key}' must be rejected");
+        assert!(
+            !resp.ok,
+            "bad receipt pair ('{bad_key}', '{bad_ext}') must be rejected"
+        );
     }
     let poll_bad = session.poll_transport_requests();
     assert!(

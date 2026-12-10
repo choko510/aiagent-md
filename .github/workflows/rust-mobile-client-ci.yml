@@ -11,6 +11,11 @@ on:
       - "backend/tests/test_r11_final_api_contracts.py"
       - "backend/tests/test_r11_product_parity_pg_e2e.py"
       - "backend/tests/test_r11_idempotency_lock_e2e.py"
+      - "backend/tests/test_r12_consent_receipt_and_unresolved_ops.py"
+      - "backend/tests/test_r12_final_unified_safety_e2e.py"
+      - "backend/packages/api/src/aiagent_api/idempotency_receipt_routes.py"
+      - "backend/packages/api/src/aiagent_api/ui_customization_v2_routes.py"
+      - "backend/packages/core/src/aiagent_core/ui_customization_v2.py"
       - "backend/tests/test_r11_legacy_regression_recovery_pg_e2e.py"
       - "backend/tests/r11_required_flows.json"
       - "scripts/verify_pr169_docker_integration.sh"
@@ -31,6 +36,11 @@ on:
       - "backend/tests/test_r11_final_api_contracts.py"
       - "backend/tests/test_r11_product_parity_pg_e2e.py"
       - "backend/tests/test_r11_idempotency_lock_e2e.py"
+      - "backend/tests/test_r12_consent_receipt_and_unresolved_ops.py"
+      - "backend/tests/test_r12_final_unified_safety_e2e.py"
+      - "backend/packages/api/src/aiagent_api/idempotency_receipt_routes.py"
+      - "backend/packages/api/src/aiagent_api/ui_customization_v2_routes.py"
+      - "backend/packages/core/src/aiagent_core/ui_customization_v2.py"
       - "backend/tests/test_r11_legacy_regression_recovery_pg_e2e.py"
       - "backend/tests/r11_required_flows.json"
       - "scripts/verify_pr169_docker_integration.sh"
@@ -143,13 +153,14 @@ jobs:
           uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
           uv run pytest tests/test_rust_web_v2_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-v2-pg-e2e.xml
           uv run pytest tests/test_idempotency_receipt_api.py tests/test_r11_final_api_contracts.py tests/test_r11_idempotency_lock_e2e.py tests/test_r11_product_parity_pg_e2e.py tests/test_r11_legacy_regression_recovery_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
+          uv run pytest tests/test_r12_consent_receipt_and_unresolved_ops.py tests/test_r12_final_unified_safety_e2e.py -v -rs --junitxml=/tmp/r12-final-e2e.xml
           uv run python - << 'PYEOF'
           import json
           import pathlib
           import xml.etree.ElementTree as ET
           from tests.test_rust_web_pg_e2e import REQUIRED_R8_FLOW_IDS
 
-          for xml_path, min_tests in (("/tmp/rust-web-pg-e2e.xml", 1), ("/tmp/rust-web-v2-pg-e2e.xml", 1), ("/tmp/r11-e2e.xml", 20)):
+          for xml_path, min_tests in (("/tmp/rust-web-pg-e2e.xml", 1), ("/tmp/rust-web-v2-pg-e2e.xml", 1), ("/tmp/r11-e2e.xml", 20), ("/tmp/r12-final-e2e.xml", 15)):
               root = ET.parse(xml_path).getroot()
               suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
               total = sum(int(s.attrib.get("tests", 0)) for s in suites)

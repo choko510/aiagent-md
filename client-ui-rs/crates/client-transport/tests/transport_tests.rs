@@ -716,7 +716,8 @@ fn r12_01_and_03_confirmation_preview_serde_and_idempotency_receipt_request() {
     let resp: CapabilityConfirmResponse = serde_json::from_value(resp_json).expect("parse resp");
     assert_eq!(resp.operation_id.as_deref(), Some("op-stable-123"));
 
-    let receipt_req = build_capability_receipt_request("op-stable-123").expect("receipt req");
+    let receipt_req =
+        build_capability_receipt_request("op-stable-123", "ext.context-meter").expect("receipt req");
     assert_eq!(receipt_req.method, "GET");
     assert!(
         receipt_req
@@ -725,6 +726,53 @@ fn r12_01_and_03_confirmation_preview_serde_and_idempotency_receipt_request() {
     );
     assert_eq!(
         receipt_req.path,
-        "/v1/idempotency/receipts/op-stable-123?operationName=ui.v2.capability"
+        "/v1/idempotency/receipts/op-stable-123?operationName=ui.v2.capability&extensionId=ext.context-meter"
     );
+
+    // R12-Final: empty or injection extension_id / operation_key MUST fail closed.
+    assert!(build_capability_receipt_request("op-stable-123", "").is_err());
+    assert!(build_capability_receipt_request("op-stable-123", "   ").is_err());
+    assert!(build_capability_receipt_request("op-stable-123", "ext&admin=1").is_err());
+    assert!(build_capability_receipt_request("op-stable-123", "../etc").is_err());
+    assert!(build_capability_receipt_request("", "ext.context-meter").is_err());
+
+    // R12-Final: verify_capability_receipt_json strict fail-closed checks.
+    use client_transport::{VerifiedCapabilityReceiptOutcome, verify_capability_receipt_json};
+    let ok_receipt = serde_json::json!({
+        "status": "COMMITTED",
+        "outcomeClassification": "COMMITTED_SUCCESS",
+        "operationName": "ui.v2.capability",
+        "operationKey": "op-stable-123",
+        "extensionId": "ext.context-meter",
+        "httpStatus": 200,
+        "resourceId": "res-1",
+        "authoritativeProof": true,
+        "absenceProvesNotExecuted": false
+    });
+    assert_eq!(
+        verify_capability_receipt_json(&ok_receipt, "op-stable-123", "ext.context-meter").unwrap(),
+        VerifiedCapabilityReceiptOutcome::CommittedSuccess {
+            http_status: Some(200),
+            resource_id: Some("res-1".to_string()),
+        }
+    );
+
+    // Mismatched extensionId, operationKey, operationName, or authoritativeProof=false MUST reject.
+    assert!(verify_capability_receipt_json(&ok_receipt, "op-stable-123", "ext.other").is_err());
+    assert!(verify_capability_receipt_json(&ok_receipt, "op-other", "ext.context-meter").is_err());
+    let mut no_proof = ok_receipt.clone();
+    no_proof["authoritativeProof"] = serde_json::json!(false);
+    assert!(verify_capability_receipt_json(&no_proof, "op-stable-123", "ext.context-meter").is_err());
+
+    // COMMITTED_FAILURE must NEVER be classified as CommittedSuccess.
+    let mut fail_receipt = ok_receipt.clone();
+    fail_receipt["outcomeClassification"] = serde_json::json!("COMMITTED_FAILURE");
+    fail_receipt["httpStatus"] = serde_json::json!(422);
+    assert!(matches!(
+        verify_capability_receipt_json(&fail_receipt, "op-stable-123", "ext.context-meter").unwrap(),
+        VerifiedCapabilityReceiptOutcome::CommittedFailure {
+            http_status: Some(422),
+            ..
+        }
+    ));
 }

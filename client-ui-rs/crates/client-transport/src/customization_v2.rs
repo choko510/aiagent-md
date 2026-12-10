@@ -90,11 +90,22 @@ pub fn route_ui_v2_marketplace_install(package_id: &str) -> String {
     format!("/v1/ui/v2/marketplace/packages/{package_id}/install")
 }
 
-#[must_use]
-pub fn route_capability_idempotency_receipt(operation_key: &str) -> String {
-    format!(
-        "{ROUTE_IDEMPOTENCY_RECEIPT_PREFIX}/{operation_key}?operationName={CAPABILITY_RECEIPT_OPERATION_NAME}"
-    )
+/// Builds `GET /v1/idempotency/receipts/{operation_key}?operationName=ui.v2.capability&extensionId={extension_id}`.
+///
+/// Fails closed if `operation_key` or `extension_id` is empty or contains invalid path/query characters.
+pub fn route_capability_idempotency_receipt(
+    operation_key: &str,
+    extension_id: &str,
+) -> Result<String, String> {
+    let key = crate::routes::validate_segment(operation_key)
+        .map_err(|e| format!("invalid operation_key: {e}"))?;
+    let ext = crate::routes::validate_segment(extension_id)
+        .map_err(|e| format!("invalid extension_id: {e}"))?;
+    Ok(crate::routes::idempotency_receipt_with_extension(
+        key,
+        CAPABILITY_RECEIPT_OPERATION_NAME,
+        ext,
+    ))
 }
 
 // ============================================================================
@@ -584,26 +595,177 @@ pub fn build_confirm_capability_request(
     })
 }
 
-/// Builds a `GET /v1/idempotency/receipts/{operation_key}?operationName=ui.v2.capability`
-/// HTTP request descriptor for reconciling an uncertain capability execution outcome (R12-03).
+/// Builds a `GET /v1/idempotency/receipts/{operation_key}?operationName=ui.v2.capability&extensionId={extension_id}`
+/// HTTP request descriptor for reconciling an uncertain capability execution outcome (R12-03 / R12-Final).
+///
+/// Fails closed if either `operation_key` or `extension_id` is empty or contains invalid characters.
 pub fn build_capability_receipt_request(
     operation_key: &str,
+    extension_id: &str,
 ) -> Result<CapabilityConfirmHttpRequest, String> {
-    let key = operation_key.trim();
-    if key.is_empty() {
-        return Err("operation_key is required".to_string());
-    }
-    if key.contains('/') || key.contains('?') || key.contains('#') || key.contains("..") {
-        return Err("operation_key contains invalid path characters".to_string());
-    }
+    let path = route_capability_idempotency_receipt(operation_key, extension_id)?;
     let mut headers = BTreeMap::new();
     headers.insert("Accept".to_string(), "application/json".to_string());
     Ok(CapabilityConfirmHttpRequest {
         method: "GET".to_string(),
-        path: route_capability_idempotency_receipt(key),
+        path,
         headers,
         body_json: String::new(),
     })
+}
+
+/// Verified outcome of a `ui.v2.capability` idempotency receipt response (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedCapabilityReceiptOutcome {
+    CommittedSuccess {
+        http_status: Option<u16>,
+        resource_id: Option<String>,
+    },
+    CommittedFailure {
+        http_status: Option<u16>,
+        reason: String,
+    },
+    ReconciledNotExecuted {
+        reason: String,
+    },
+    InProgress,
+    OutcomeUnknown {
+        reason: String,
+    },
+    NotFoundOrExpired {
+        status: String,
+    },
+}
+
+/// Strictly verifies a `ui.v2.capability` receipt JSON payload against expected `operationKey`
+/// and `extensionId` before any client settles an unresolved capability operation (R12-Final).
+pub fn verify_capability_receipt_json(
+    receipt: &Value,
+    expected_operation_key: &str,
+    expected_extension_id: &str,
+) -> Result<VerifiedCapabilityReceiptOutcome, String> {
+    let exp_key = expected_operation_key.trim();
+    let exp_ext = expected_extension_id.trim();
+    if exp_key.is_empty() || exp_ext.is_empty() {
+        return Err("expected operation_key and extension_id must not be empty".to_string());
+    }
+
+    let op_name = receipt
+        .get("operationName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if op_name != CAPABILITY_RECEIPT_OPERATION_NAME {
+        return Err(format!(
+            "receipt operationName mismatch: expected '{CAPABILITY_RECEIPT_OPERATION_NAME}', got '{op_name}'"
+        ));
+    }
+
+    let op_key = receipt
+        .get("operationKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if op_key != exp_key {
+        return Err(format!(
+            "receipt operationKey mismatch: expected '{exp_key}', got '{op_key}'"
+        ));
+    }
+
+    let status = receipt
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let outcome_classification = receipt
+        .get("outcomeClassification")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let receipt_ext = receipt
+        .get("extensionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let authoritative_proof = receipt
+        .get("authoritativeProof")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let http_status = receipt
+        .get("httpStatus")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok());
+    let resource_id = receipt
+        .get("resourceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(ext) = receipt_ext
+        && ext != exp_ext
+    {
+        return Err(format!(
+            "receipt extensionId mismatch: expected '{exp_ext}', got '{ext}'"
+        ));
+    }
+
+    match status.as_str() {
+        "COMMITTED" => {
+            if !authoritative_proof {
+                return Err("receipt COMMITTED without authoritativeProof=true".to_string());
+            }
+            if receipt_ext != Some(exp_ext) {
+                return Err(format!(
+                    "receipt COMMITTED missing matching extensionId '{exp_ext}'"
+                ));
+            }
+            match outcome_classification.as_deref() {
+                Some("OUTCOME_UNKNOWN") => Ok(VerifiedCapabilityReceiptOutcome::OutcomeUnknown {
+                    reason: "receipt outcomeClassification is OUTCOME_UNKNOWN".to_string(),
+                }),
+                Some("COMMITTED_FAILURE") => {
+                    Ok(VerifiedCapabilityReceiptOutcome::CommittedFailure {
+                        http_status,
+                        reason: "receipt outcomeClassification is COMMITTED_FAILURE".to_string(),
+                    })
+                }
+                Some("IN_PROGRESS") => Ok(VerifiedCapabilityReceiptOutcome::InProgress),
+                Some("COMMITTED_SUCCESS") | None => {
+                    if let Some(code) = http_status {
+                        if code >= 400 {
+                            return Ok(VerifiedCapabilityReceiptOutcome::CommittedFailure {
+                                http_status: Some(code),
+                                reason: format!(
+                                    "receipt reported terminal failure HTTP {code}"
+                                ),
+                            });
+                        }
+                        if !(200..=299).contains(&code) {
+                            return Ok(VerifiedCapabilityReceiptOutcome::OutcomeUnknown {
+                                reason: format!("receipt reported non-2xx HTTP {code}"),
+                            });
+                        }
+                    }
+                    Ok(VerifiedCapabilityReceiptOutcome::CommittedSuccess {
+                        http_status,
+                        resource_id,
+                    })
+                }
+                Some(other) => Err(format!("unrecognized outcomeClassification '{other}'")),
+            }
+        }
+        "RECONCILED_NOT_EXECUTED" => Ok(VerifiedCapabilityReceiptOutcome::ReconciledNotExecuted {
+            reason: "receipt confirmed operation was not executed".to_string(),
+        }),
+        "IN_PROGRESS" => Ok(VerifiedCapabilityReceiptOutcome::InProgress),
+        "OUTCOME_UNKNOWN" => Ok(VerifiedCapabilityReceiptOutcome::OutcomeUnknown {
+            reason: "receipt status is OUTCOME_UNKNOWN".to_string(),
+        }),
+        "NOT_FOUND" | "EXPIRED" => Ok(VerifiedCapabilityReceiptOutcome::NotFoundOrExpired { status }),
+        other => Err(format!("unrecognized receipt status '{other}'")),
+    }
 }
 
 /// Parses an HTTP 409 `USER_CONFIRMATION_REQUIRED` JSON error body into a
@@ -979,8 +1141,12 @@ pub mod native_client {
             )
         }
 
-        pub fn get_capability_receipt(&self, operation_key: &str) -> Result<Value, TransportError> {
-            let req = build_capability_receipt_request(operation_key)
+        pub fn get_capability_receipt(
+            &self,
+            operation_key: &str,
+            extension_id: &str,
+        ) -> Result<Value, TransportError> {
+            let req = build_capability_receipt_request(operation_key, extension_id)
                 .map_err(TransportError::Protocol)?;
             self.request_json::<(), Value>(Method::GET, &req.path, None, None)
         }

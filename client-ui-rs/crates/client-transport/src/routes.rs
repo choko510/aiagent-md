@@ -501,6 +501,22 @@ pub fn idempotency_receipt(operation_key: &str, operation_name: &str) -> String 
     )
 }
 
+/// Builds `GET /v1/idempotency/receipts/{operation_key}?operationName={operation_name}&extensionId={extension_id}`
+/// with RFC 3986 percent-encoded path and query segments.
+#[must_use]
+pub fn idempotency_receipt_with_extension(
+    operation_key: &str,
+    operation_name: &str,
+    extension_id: &str,
+) -> String {
+    format!(
+        "/v1/idempotency/receipts/{}?operationName={}&extensionId={}",
+        percent_encode_component(operation_key),
+        percent_encode_component(operation_name),
+        percent_encode_component(extension_id),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +608,18 @@ mod tests {
         assert_eq!(
             idempotency_receipt("key/with?special=1", "approval decision"),
             "/v1/idempotency/receipts/key%2Fwith%3Fspecial%3D1?operationName=approval%20decision"
+        );
+        assert_eq!(
+            idempotency_receipt_with_extension(
+                "idem-v2c-abc123",
+                "ui.v2.capability",
+                "aiagent.cost-tracker"
+            ),
+            "/v1/idempotency/receipts/idem-v2c-abc123?operationName=ui.v2.capability&extensionId=aiagent.cost-tracker"
+        );
+        assert_eq!(
+            idempotency_receipt_with_extension("k&1", "ui.v2.capability", "ext/a?b=c"),
+            "/v1/idempotency/receipts/k%261?operationName=ui.v2.capability&extensionId=ext%2Fa%3Fb%3Dc"
         );
     }
 }

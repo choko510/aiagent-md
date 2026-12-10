@@ -496,3 +496,115 @@ def test_skill_marketplace_multimodal_and_artifact_receipts(
     assert r_art.json()["httpStatus"] == 409
     assert r_art.json()["jobStatus"] == "failed"
     assert r_art.json()["resourceId"] == art_job_id
+
+
+def test_ui_v2_capability_receipt_requires_extension_id_and_returns_rich_identity_pg15(
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+    api: TestClient,
+) -> None:
+    from aiagent_core.ui_customization_v2 import PostgresUiCustomizationV2Store
+
+    headers = _auth(tenant["token"])
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    store = PostgresUiCustomizationV2Store(dbs["api"])
+    op_key = f"op-rich-{secrets.token_hex(6)}"
+
+    # Missing or blank extensionId MUST fail closed with 400 EXTENSION_ID_REQUIRED
+    r_missing = api.get(f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability", headers=headers)
+    assert r_missing.status_code == 400
+    assert r_missing.json()["detail"]["error"] == "EXTENSION_ID_REQUIRED"
+
+    r_blank = api.get(
+        f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability&extensionId=%20%20",
+        headers=headers,
+    )
+    assert r_blank.status_code == 400
+    assert r_blank.json()["detail"]["error"] == "EXTENSION_ID_REQUIRED"
+
+    # Seed two extensions with the SAME operationKey
+    sha_a = "a" * 64
+    sha_b = "b" * 64
+    art_a = "1" * 64
+    art_b = "2" * 64
+    store.acquire_idempotency(
+        scope,
+        extension_id="ext.alpha",
+        idempotency_key=op_key,
+        capability_id="chat.messages.send",
+        payload_sha256=sha_a,
+        artifact_sha256=art_a,
+    )
+    assert store.complete_idempotency(
+        scope,
+        extension_id="ext.alpha",
+        idempotency_key=op_key,
+        capability_id="chat.messages.send",
+        payload_sha256=sha_a,
+        artifact_sha256=art_a,
+        envelope={"result": {"messageId": "msg-alpha"}},
+    )
+    store.acquire_idempotency(
+        scope,
+        extension_id="ext.beta",
+        idempotency_key=op_key,
+        capability_id="chat.messages.send",
+        payload_sha256=sha_b,
+        artifact_sha256=art_b,
+    )
+    assert store.complete_idempotency(
+        scope,
+        extension_id="ext.beta",
+        idempotency_key=op_key,
+        capability_id="chat.messages.send",
+        payload_sha256=sha_b,
+        artifact_sha256=art_b,
+        envelope={"result": {"messageId": "msg-beta"}},
+    )
+
+    r_alpha = api.get(
+        f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability&extensionId=ext.alpha",
+        headers=headers,
+    )
+    assert r_alpha.status_code == 200, r_alpha.text
+    b_alpha = r_alpha.json()
+    assert b_alpha["status"] == "COMMITTED"
+    assert b_alpha["operationName"] == "ui.v2.capability"
+    assert b_alpha["operationKey"] == op_key
+    assert b_alpha["extensionId"] == "ext.alpha"
+    assert b_alpha["capabilityId"] == "chat.messages.send"
+    assert b_alpha["operationId"] == op_key
+    assert b_alpha["payloadSha256"] == sha_a
+    assert b_alpha["artifactSha256"] == art_a
+    assert b_alpha["scope"] == {
+        "tenantId": tenant["tenantId"],
+        "userId": tenant["userId"],
+        "workspaceId": tenant["workspaceId"],
+    }
+    assert b_alpha["resourceId"] == "msg-alpha"
+    assert b_alpha["authoritativeProof"] is True
+    assert b_alpha["absenceProvesNotExecuted"] is False
+    assert b_alpha["outcomeClassification"] == "COMMITTED_SUCCESS"
+
+    r_beta = api.get(
+        f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability&extensionId=ext.beta",
+        headers=headers,
+    )
+    assert r_beta.status_code == 200, r_beta.text
+    b_beta = r_beta.json()
+    assert b_beta["extensionId"] == "ext.beta"
+    assert b_beta["resourceId"] == "msg-beta"
+    assert b_beta["payloadSha256"] == sha_b
+    assert b_beta["artifactSha256"] == art_b
+
+    # Non-existent extension returns NOT_FOUND with authoritativeProof=False and never COMMITTED_SUCCESS
+    r_none = api.get(
+        f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability&extensionId=ext.unknown",
+        headers=headers,
+    )
+    assert r_none.status_code == 200
+    b_none = r_none.json()
+    assert b_none["status"] == "NOT_FOUND"
+    assert b_none["authoritativeProof"] is False
+    assert b_none["absenceProvesNotExecuted"] is False
+    assert b_none["outcomeClassification"] != "COMMITTED_SUCCESS"

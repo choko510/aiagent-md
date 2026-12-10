@@ -795,7 +795,8 @@ fn r12_android_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchd
         handle,
         &serde_json::json!({
             "type": "fetch_capability_receipt_v2",
-            "operation_key": initial_op_id
+            "operation_key": initial_op_id,
+            "extension_id": "ext.android-cap"
         })
         .to_string(),
     ))
@@ -805,7 +806,7 @@ fn r12_android_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchd
         serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
     assert_eq!(
         rcpt_reqs[0]["path"],
-        format!("/v1/idempotency/receipts/{initial_op_id}?operationName=ui.v2.capability")
+        format!("/v1/idempotency/receipts/{initial_op_id}?operationName=ui.v2.capability&extensionId=ext.android-cap")
     );
 
     for step in 0..8u64 {
@@ -875,29 +876,112 @@ fn r12_android_origin_switch_clears_customization_v2_and_receipt_validates_key()
     let handle = create_session();
     assert!(handle > 0);
 
-    // P2-1: FetchCapabilityReceiptV2 must fail closed on traversal / query-injection keys.
-    for bad_key in [
-        "",
-        "   ",
-        "../other?x=1",
-        "op/../../admin",
-        "op?foo=1",
-        "op#frag",
+    // P2-1 & R12-Final: FetchCapabilityReceiptV2 must fail closed on bad keys OR missing/bad extension_id.
+    for (bad_key, bad_ext) in [
+        ("", "ext.demo"),
+        ("   ", "ext.demo"),
+        ("../other?x=1", "ext.demo"),
+        ("op/../../admin", "ext.demo"),
+        ("op?foo=1", "ext.demo"),
+        ("op#frag", "ext.demo"),
+        ("idem-v2c-valid", ""),
+        ("idem-v2c-valid", "   "),
+        ("idem-v2c-valid", "ext&inject=1"),
     ] {
         let resp: serde_json::Value = serde_json::from_str(&dispatch_json(
             handle,
             &serde_json::json!({
                 "type": "fetch_capability_receipt_v2",
-                "operation_key": bad_key
+                "operation_key": bad_key,
+                "extension_id": bad_ext
             })
             .to_string(),
         ))
         .unwrap();
-        assert_eq!(resp["ok"], false, "bad key '{bad_key}' must be rejected");
+        assert_eq!(
+            resp["ok"], false,
+            "bad receipt pair ('{bad_key}', '{bad_ext}') must be rejected"
+        );
     }
     let queued_after_bad: serde_json::Value =
         serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
     assert_eq!(queued_after_bad.as_array().unwrap().len(), 0);
+
+    // R12-Final: valid FetchCapabilityReceiptV2 enqueues GET with extensionId & verifies receipt strictly.
+    let ok_rcpt_dispatch: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "fetch_capability_receipt_v2",
+            "operation_key": "idem-v2c-android-1",
+            "extension_id": "ext.android-demo"
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(ok_rcpt_dispatch["ok"], true);
+    let queued_rcpt: serde_json::Value =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    let rcpt_req = queued_rcpt.as_array().unwrap().last().unwrap();
+    assert_eq!(rcpt_req["method"], "GET");
+    assert_eq!(
+        rcpt_req["path"],
+        "/v1/idempotency/receipts/idem-v2c-android-1?operationName=ui.v2.capability&extensionId=ext.android-demo"
+    );
+    let rcpt_req_id = rcpt_req["requestId"].as_str().unwrap().to_owned();
+    // Mismatched extensionId in receipt MUST fail closed!
+    let bad_rcpt_deliver: serde_json::Value = serde_json::from_str(&deliver_v2_response_json(
+        handle,
+        &serde_json::json!({
+            "requestId": rcpt_req_id,
+            "status": 200,
+            "bodyJson": serde_json::json!({
+                "status": "COMMITTED",
+                "outcomeClassification": "COMMITTED_SUCCESS",
+                "operationName": "ui.v2.capability",
+                "operationKey": "idem-v2c-android-1",
+                "extensionId": "ext.wrong",
+                "authoritativeProof": true
+            })
+            .to_string()
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(bad_rcpt_deliver["ok"], false);
+
+    // Re-dispatch and deliver valid verified receipt -> succeeds!
+    let _ = dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "fetch_capability_receipt_v2",
+            "operation_key": "idem-v2c-android-1",
+            "extension_id": "ext.android-demo"
+        })
+        .to_string(),
+    );
+    let queued_rcpt2: serde_json::Value =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    let rcpt_req2 = queued_rcpt2.as_array().unwrap().last().unwrap();
+    let ok_rcpt_deliver: serde_json::Value = serde_json::from_str(&deliver_v2_response_json(
+        handle,
+        &serde_json::json!({
+            "requestId": rcpt_req2["requestId"].as_str().unwrap(),
+            "status": 200,
+            "bodyJson": serde_json::json!({
+                "status": "COMMITTED",
+                "outcomeClassification": "COMMITTED_SUCCESS",
+                "operationName": "ui.v2.capability",
+                "operationKey": "idem-v2c-android-1",
+                "extensionId": "ext.android-demo",
+                "httpStatus": 200,
+                "authoritativeProof": true
+            })
+            .to_string()
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(ok_rcpt_deliver["ok"], true);
 
     // P1-3: Origin switch must clear pending confirmation modals and declarative form inputs.
     let _ = login_with_token_json(handle, "https://origin-a.example.com", "tok-a");

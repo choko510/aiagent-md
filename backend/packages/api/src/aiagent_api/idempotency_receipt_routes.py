@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from aiagent_core.commands import Scope
+from aiagent_core.ui_customization_v2 import _build_v2_guard_key, _sanitize_side_effects
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 SUPPORTED_OPERATION_NAMES: frozenset[str] = frozenset(
@@ -518,60 +519,81 @@ def _lookup_ui_v2_capability(
     extension_id: str | None = None,
 ) -> dict[str, Any]:
     ext = extension_id.strip() if isinstance(extension_id, str) and extension_id.strip() else None
-    if ext is not None:
-        guard_key = f"{ext}:{operation_key}"[:256]
-        row = c.execute(
-            "SELECT guard_key, payload_json, updated_at, expires_at, (expires_at <= now()) AS is_expired"
-            " FROM agent.ui_capability_runtime_guard"
-            " WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s"
-            "   AND guard_kind = 'idempotency' AND guard_key = %s"
-            "   AND guard_key NOT LIKE '__confirm_%%'"
-            " LIMIT 1",
-            (s.tenant_id, s.user_id, s.workspace_id, guard_key),
-        ).fetchone()
-    else:
-        row = c.execute(
-            "SELECT guard_key, payload_json, updated_at, expires_at, (expires_at <= now()) AS is_expired"
-            " FROM agent.ui_capability_runtime_guard"
-            " WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s"
-            "   AND guard_kind = 'idempotency'"
-            "   AND guard_key NOT LIKE '__confirm_%%'"
-            "   AND ("
-            "     guard_key = %s"
-            "     OR payload_json->>'operationId' = %s"
-            "     OR substring(guard_key from position(':' in guard_key) + 1) = %s"
-            "   )"
-            " ORDER BY updated_at DESC"
-            " LIMIT 1",
-            (s.tenant_id, s.user_id, s.workspace_id, operation_key, operation_key, operation_key),
-        ).fetchone()
+    if ext is None:
+        raise HTTPException(400, detail={"error": "EXTENSION_ID_REQUIRED"})
+
+    scope_obj = {
+        "tenantId": str(s.tenant_id),
+        "userId": str(s.user_id),
+        "workspaceId": str(s.workspace_id),
+    }
+    guard_key = _build_v2_guard_key(ext, operation_key)
+    row = c.execute(
+        "SELECT guard_key, payload_json, updated_at, expires_at, (expires_at <= now()) AS is_expired"
+        " FROM agent.ui_capability_runtime_guard"
+        " WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s"
+        "   AND guard_kind = 'idempotency' AND guard_key = %s"
+        "   AND NOT starts_with(guard_key, '__confirm_')"
+        " LIMIT 1",
+        (s.tenant_id, s.user_id, s.workspace_id, guard_key),
+    ).fetchone()
 
     if row is None or not isinstance(row.get("payload_json"), dict):
-        return _not_found(operation_name, operation_key)
+        nf = _not_found(operation_name, operation_key)
+        nf.update(
+            {
+                "extensionId": ext,
+                "capabilityId": None,
+                "operationId": operation_key,
+                "payloadSha256": None,
+                "artifactSha256": None,
+                "scope": scope_obj,
+                "outcomeClassification": "OUTCOME_UNKNOWN",
+            }
+        )
+        return nf
 
     rec = dict(row["payload_json"])
     state = str(rec.get("state") or "COMPLETED")
     recon_status = str(rec.get("reconciliationStatus")) if rec.get("reconciliationStatus") is not None else None
     res_id = _safe_ui_v2_resource_id(rec)
+    sanitized_se = _sanitize_side_effects(rec.get("sideEffects"))
+
+    identity_fields: dict[str, Any] = {
+        "extensionId": str(rec["extensionId"]) if rec.get("extensionId") is not None else ext,
+        "capabilityId": str(rec["capabilityId"]) if rec.get("capabilityId") is not None else None,
+        "operationId": str(rec.get("operationId") or operation_key),
+        "payloadSha256": str(rec["payloadSha256"]) if rec.get("payloadSha256") is not None else None,
+        "artifactSha256": str(rec["artifactSha256"]) if rec.get("artifactSha256") is not None else None,
+        "scope": scope_obj,
+    }
+    if sanitized_se is not None:
+        identity_fields["sideEffects"] = sanitized_se
 
     if state == "IN_PROGRESS":
-        return _receipt_payload(
+        payload = _receipt_payload(
             status="IN_PROGRESS",
             operation_name=operation_name,
             operation_key=operation_key,
             resource_id=res_id,
             reconciliation_status=recon_status or "PENDING",
         )
+        payload.update(identity_fields)
+        payload["outcomeClassification"] = "IN_PROGRESS"
+        return payload
     if state == "OUTCOME_UNKNOWN":
-        return _receipt_payload(
+        payload = _receipt_payload(
             status="OUTCOME_UNKNOWN",
             operation_name=operation_name,
             operation_key=operation_key,
             resource_id=res_id,
             reconciliation_status=recon_status or "PENDING",
         )
+        payload.update(identity_fields)
+        payload["outcomeClassification"] = "OUTCOME_UNKNOWN"
+        return payload
     if state == "RECONCILED_NOT_EXECUTED":
-        return _receipt_payload(
+        payload = _receipt_payload(
             status="RECONCILED_NOT_EXECUTED",
             operation_name=operation_name,
             operation_key=operation_key,
@@ -581,8 +603,11 @@ def _lookup_ui_v2_capability(
             expires_at=row["expires_at"],
             reconciliation_status=recon_status or "RECONCILED_NOT_EXECUTED",
         )
+        payload.update(identity_fields)
+        payload["outcomeClassification"] = "COMMITTED_FAILURE"
+        return payload
     if bool(row["is_expired"]):
-        return _receipt_payload(
+        payload = _receipt_payload(
             status="EXPIRED",
             operation_name=operation_name,
             operation_key=operation_key,
@@ -591,7 +616,28 @@ def _lookup_ui_v2_capability(
             expires_at=row["expires_at"],
             reconciliation_status=recon_status or "NONE",
         )
-    return _receipt_payload(
+        payload.update(identity_fields)
+        payload["outcomeClassification"] = "OUTCOME_UNKNOWN"
+        return payload
+    if state == "FAILED" or str(rec.get("outcomeClassification") or "") == "COMMITTED_FAILURE":
+        raw_http = rec.get("httpStatus")
+        fail_http = (
+            int(raw_http) if isinstance(raw_http, int) and not isinstance(raw_http, bool) and raw_http >= 400 else 502
+        )
+        payload = _receipt_payload(
+            status="COMMITTED",
+            operation_name=operation_name,
+            operation_key=operation_key,
+            http_status=fail_http,
+            resource_id=res_id,
+            completed_at=row["updated_at"],
+            expires_at=row["expires_at"],
+            reconciliation_status=recon_status or "RECONCILED_FAILED",
+        )
+        payload.update(identity_fields)
+        payload["outcomeClassification"] = "COMMITTED_FAILURE"
+        return payload
+    payload = _receipt_payload(
         status="COMMITTED",
         operation_name=operation_name,
         operation_key=operation_key,
@@ -601,6 +647,9 @@ def _lookup_ui_v2_capability(
         expires_at=row["expires_at"],
         reconciliation_status=recon_status or "NONE",
     )
+    payload.update(identity_fields)
+    payload["outcomeClassification"] = "COMMITTED_SUCCESS"
+    return payload
 
 
 def build_idempotency_receipt_router(
@@ -624,6 +673,9 @@ def build_idempotency_receipt_router(
         key = operation_key.strip()
         if not key or len(key) > 200:
             raise HTTPException(400, detail={"error": "INVALID_OPERATION_KEY"})
+
+        if op_name == "ui.v2.capability" and (extensionId is None or not extensionId.strip()):
+            raise HTTPException(400, detail={"error": "EXTENSION_ID_REQUIRED"})
 
         def _query() -> dict[str, Any]:
             with get_db().tx(tenant=s.tenant_id) as c:

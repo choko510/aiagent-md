@@ -1727,16 +1727,21 @@ fn r12_03_stable_operation_identity_separated_from_confirmation_token_and_receip
     );
     assert!(confirmed2.validate_distinct().is_ok());
 
-    // Receipt route & request builder use the stable operation_id
-    let receipt_path = route_capability_idempotency_receipt(&confirmed2.operation_id);
+    // Receipt route & request builder use the stable operation_id + required extension_id
+    let receipt_path =
+        route_capability_idempotency_receipt(&confirmed2.operation_id, "ext.context-meter")
+            .expect("receipt path builds");
     assert_eq!(
         receipt_path,
-        "/v1/idempotency/receipts/v2-op-stable-key-001?operationName=ui.v2.capability"
+        "/v1/idempotency/receipts/v2-op-stable-key-001?operationName=ui.v2.capability&extensionId=ext.context-meter"
     );
     let receipt_req =
-        build_capability_receipt_request(&confirmed2.operation_id).expect("receipt request builds");
+        build_capability_receipt_request(&confirmed2.operation_id, "ext.context-meter")
+            .expect("receipt request builds");
     assert_eq!(receipt_req.method, "GET");
     assert_eq!(receipt_req.path, receipt_path);
+    assert!(route_capability_idempotency_receipt(&confirmed2.operation_id, "").is_err());
+    assert!(build_capability_receipt_request(&confirmed2.operation_id, "bad&ext=1").is_err());
 }
 
 #[test]

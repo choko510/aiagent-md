@@ -2533,9 +2533,17 @@ impl WebAppController {
                     flags,
                 ),
             );
+            let unresolved_v2 = self.state.idempotency.unresolved_snapshots();
+            let v2_recovery_html =
+                customization_v2_ui::render_v2_unresolved_capability_recovery_html(&unresolved_v2);
+            let v2_modal_html = self.customization_v2.render_confirm_modal_html();
             regions.insert(
                 DomPatchRegion::V2ConfirmModal,
-                self.customization_v2.render_confirm_modal_html(),
+                if v2_recovery_html.is_empty() {
+                    v2_modal_html
+                } else {
+                    format!("{v2_recovery_html}{v2_modal_html}")
+                },
             );
         }
         regions.insert(
@@ -3344,7 +3352,7 @@ mod wasm_entry {
             return;
         };
         let Some(btn) = target
-            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-confirm-approve], [data-v2-confirm-cancel], [data-v2-watchdog-recover], [data-v2-action], [data-v2-action-id], [data-v2-capability], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
+            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-confirm-approve], [data-v2-confirm-cancel], [data-v2-reconcile-capability-receipt], [data-v2-watchdog-recover], [data-v2-action], [data-v2-action-id], [data-v2-capability], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
             .ok()
             .flatten()
         else {
@@ -4149,6 +4157,26 @@ mod wasm_entry {
                     .cancel_pending_confirmation();
             });
             patch_dom();
+            return;
+        }
+        if btn
+            .get_attribute("data-v2-reconcile-capability-receipt")
+            .is_some()
+        {
+            let logical_op_id = btn
+                .get_attribute("data-logical-op-id")
+                .unwrap_or_default();
+            let operation_key = btn
+                .get_attribute("data-operation-key")
+                .unwrap_or_default();
+            let extension_id = btn.get_attribute("data-extension-id").unwrap_or_default();
+            wasm_net::spawn_v2_capability_receipt_lookup(
+                logical_op_id,
+                operation_key,
+                extension_id,
+                with_controller,
+                patch_dom,
+            );
             return;
         }
         if let Some(recover_ext_id) = btn.get_attribute("data-v2-watchdog-recover") {

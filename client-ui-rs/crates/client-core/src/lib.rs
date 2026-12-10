@@ -59,7 +59,7 @@ pub use idempotency::{
     ApprovalDecisionExpectation, DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError,
     IdempotencyTracker, MAX_COMPLETED_GEN_ENTRIES, MAX_SETTLED_ENTRIES, MAX_UNRESOLVED_OPERATIONS,
     OperationKind, OperationOutcome, ReconciliationResult, SessionScopeKey, TrackedOperation,
-    UnknownRecoveryPolicy, UnresolvedOperationSnapshot,
+    UnknownRecoveryPolicy, UnresolvedOperationSnapshot, V2CapabilityExpectation,
 };
 pub use navigation::{
     ChannelSummary, ComposerPlacement, HISTORY_HOVER_DELAY_MS, HistoryOverlayState,

@@ -2487,6 +2487,80 @@ pub fn record_approval_expectation(
         .set_approval_expectation(logical_op_id, expectation)
 }
 
+/// Returns `true` when `capability_id` is a read-only hydration capability that does not
+/// perform backend side effects and therefore should not acquire a mutation lock.
+#[must_use]
+pub fn is_readonly_v2_capability(capability_id: &str) -> bool {
+    matches!(
+        capability_id.trim(),
+        "context.usage.read" | "usage.summary.read" | "agent.task.read"
+    )
+}
+
+/// Computes the deterministic, wall-clock-independent logical operation ID and payload SHA-256
+/// for a Customization V2 side-effect capability (`ws:v2cap:{extension_id}:{capability_id}:{payload_sha256}`).
+#[must_use]
+pub fn build_v2_capability_logical_id(
+    extension_id: &str,
+    capability_id: &str,
+    payload: &serde_json::Value,
+) -> (String, String) {
+    let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+    let payload_sha256 = sha256_hex(payload_str.as_bytes());
+    let logical_id = format!("ws:v2cap:{extension_id}:{capability_id}:{payload_sha256}");
+    (logical_id, payload_sha256)
+}
+
+/// Begins a tracked Customization V2 side-effect capability operation in the unified
+/// `ctrl.state.idempotency` tracker and attaches its [`client_core::V2CapabilityExpectation`].
+pub fn begin_v2_capability_idempotent_op(
+    ctrl: &mut WebAppController,
+    extension_id: &str,
+    capability_id: &str,
+    release_sha256: &str,
+    revocation_epoch: u64,
+    payload: &serde_json::Value,
+    now_ms: u64,
+) -> Result<(WorkspaceIdempotencyHandle, client_core::V2CapabilityExpectation), client_core::IdempotencyError>
+{
+    let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+    let payload_sha256 = sha256_hex(payload_str.as_bytes());
+    let base_logical_id = format!("ws:v2cap:{extension_id}:{capability_id}:{payload_sha256}");
+    let handle = begin_workspace_idempotent_op(
+        ctrl,
+        &base_logical_id,
+        client_core::OperationKind::CustomizationV2Capability,
+        payload_str.as_bytes(),
+        now_ms,
+    )?;
+    let expectation = client_core::V2CapabilityExpectation {
+        extension_id: extension_id.to_owned(),
+        capability_id: capability_id.to_owned(),
+        operation_id: handle.key.clone(),
+        payload_sha256,
+        artifact_sha256: release_sha256.to_owned(),
+        release_sha256: release_sha256.to_owned(),
+        revocation_epoch,
+    };
+    let _ = ctrl
+        .state
+        .idempotency
+        .set_v2_capability_expectation(&handle.scoped_op, expectation.clone());
+    Ok((handle, expectation))
+}
+
+/// Attaches an explicit [`client_core::V2CapabilityExpectation`] to a tracked Customization V2
+/// capability operation for strict receipt reconciliation.
+pub fn record_v2_capability_expectation(
+    ctrl: &mut WebAppController,
+    logical_op_id: &str,
+    expectation: client_core::V2CapabilityExpectation,
+) -> bool {
+    ctrl.state
+        .idempotency
+        .set_v2_capability_expectation(logical_op_id, expectation)
+}
+
 /// Settles a chat `SendMessage` operation as `Succeeded` and advances `completed_gen` for its
 /// base logical ID (stripping `:attempt=<N>`) ONLY when `mark_succeeded` succeeds.
 pub fn settle_chat_message_succeeded_in_controller(
@@ -2762,6 +2836,14 @@ pub fn sync_unresolved_snapshots_from_storage_json(
     let mut restored = 0usize;
     if ctrl.state.session.is_authenticated() {
         let scope_fp = workspace_logical_scope(ctrl).fingerprint();
+        // Detect whether legacy v2 unresolved snapshots unambiguously belong to a different account
+        // so legacy unscoped `completed_gen` is NEVER leaked across accounts during v2 -> v3 migration.
+        let legacy_owner_is_other_scope = persisted.version < 3
+            && !persisted.unresolved.is_empty()
+            && persisted
+                .unresolved
+                .iter()
+                .all(|snap| snap.scope_fingerprint != scope_fp);
         if !persisted.unresolved.is_empty() {
             restored = ctrl
                 .state
@@ -2791,8 +2873,14 @@ pub fn sync_unresolved_snapshots_from_storage_json(
                     .restore_completed_generations_with_timestamps(entries, now_ms);
             }
         }
-        // Safe v2 -> v3 migration: import legacy unscoped completed_gen monotonically into active scope.
-        if !persisted.completed_gen.is_empty() {
+        // Safe v2 -> v3 migration: import legacy unscoped completed_gen ONLY when payload is
+        // pre-v3, has not already been migrated to scoped_completed_gen, and does not belong
+        // exclusively to another account's unresolved snapshots.
+        if persisted.version < 3
+            && persisted.scoped_completed_gen.is_empty()
+            && !persisted.completed_gen.is_empty()
+            && !legacy_owner_is_other_scope
+        {
             let entries: BTreeMap<String, (u64, u64)> = persisted
                 .completed_gen
                 .into_iter()
@@ -2900,6 +2988,7 @@ pub fn merge_and_encode_unresolved_snapshots_at(
 
     if let Some(raw) = existing_raw {
         let existing = decode_persisted_idempotency_state_json(raw)?;
+        let existing_scoped_empty = existing.scoped_completed_gen.is_empty();
         for (scope_fp, state) in existing.scoped_completed_gen {
             let entry = scoped_gen.entry(scope_fp).or_default();
             merge_generation_floor(
@@ -2912,16 +3001,38 @@ pub fn merge_and_encode_unresolved_snapshots_at(
                 merge_generation_entry(entry, base_id, gen_num, ts);
             }
         }
-        // Safe v2 -> v3 migration: import legacy unscoped completed_gen into active scope only.
-        if !existing.completed_gen.is_empty() {
-            let active_entry = scoped_gen.entry(active_scope_fp.clone()).or_default();
-            for (base_id, gen_num) in existing.completed_gen {
-                let ts = existing
-                    .completed_gen_updated_at_ms
-                    .get(&base_id)
-                    .copied()
-                    .unwrap_or(now_ms);
-                merge_generation_entry(active_entry, base_id, gen_num, ts);
+        // Safe v2 -> v3 migration: migrate legacy unscoped completed_gen ONLY from pre-v3
+        // payloads without existing scoped_completed_gen, attributing to the sole unresolved
+        // owner scope if present (never leaking into an unrelated account on switch).
+        if existing.version < 3
+            && existing_scoped_empty
+            && !existing.completed_gen.is_empty()
+        {
+            let distinct_scopes: std::collections::BTreeSet<&str> = existing
+                .unresolved
+                .iter()
+                .map(|s| s.scope_fingerprint.as_str())
+                .collect();
+            let target_scope = if distinct_scopes.len() == 1 {
+                distinct_scopes.into_iter().next().map(str::to_owned)
+            } else if ctrl.state.session.is_authenticated()
+                && (distinct_scopes.is_empty()
+                    || distinct_scopes.contains(active_scope_fp.as_str()))
+            {
+                Some(active_scope_fp.clone())
+            } else {
+                None
+            };
+            if let Some(target_fp) = target_scope {
+                let target_entry = scoped_gen.entry(target_fp).or_default();
+                for (base_id, gen_num) in existing.completed_gen {
+                    let ts = existing
+                        .completed_gen_updated_at_ms
+                        .get(&base_id)
+                        .copied()
+                        .unwrap_or(now_ms);
+                    merge_generation_entry(target_entry, base_id, gen_num, ts);
+                }
             }
         }
         for snap in existing.unresolved {
@@ -3453,15 +3564,41 @@ pub struct ReceiptApprovalDto {
     pub decided_by: Option<String>,
 }
 
+/// Authenticated tenant/user/workspace scope echoed by Backend idempotency receipt responses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptScopeDto {
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub workspace_id: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptLookupDto {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
+    pub outcome_classification: Option<String>,
+    #[serde(default)]
     pub operation_name: String,
     #[serde(default)]
     pub operation_key: String,
+    #[serde(default)]
+    pub extension_id: Option<String>,
+    #[serde(default)]
+    pub capability_id: Option<String>,
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub payload_sha256: Option<String>,
+    #[serde(default)]
+    pub artifact_sha256: Option<String>,
+    #[serde(default)]
+    pub scope: Option<ReceiptScopeDto>,
     #[serde(default)]
     pub http_status: Option<u16>,
     #[serde(default)]
@@ -3478,28 +3615,28 @@ pub struct ReceiptLookupDto {
     pub approval: Option<ReceiptApprovalDto>,
 }
 
-/// Maps an unresolved operation snapshot to its authoritative Backend receipt `operationName`,
-/// or `None` when the mutation family has no dedicated Backend idempotency receipt table.
-#[must_use]
-pub fn receipt_operation_name_for_snapshot(
-    snap: &client_core::UnresolvedOperationSnapshot,
+fn receipt_operation_name_for_kind_and_id(
+    kind: &client_core::OperationKind,
+    logical_op_id: &str,
 ) -> Option<&'static str> {
     use client_core::OperationKind;
-    let base = snap
-        .logical_op_id
+    let base = logical_op_id
         .rsplit_once(":attempt=")
-        .map_or(snap.logical_op_id.as_str(), |(b, _)| b);
+        .map_or(logical_op_id, |(b, _)| b);
 
-    if snap.kind == OperationKind::SendMessage || base.starts_with("web-msg-") {
+    if *kind == OperationKind::CustomizationV2Capability || base.starts_with("ws:v2cap:") {
+        return Some("ui.v2.capability");
+    }
+    if *kind == OperationKind::SendMessage || base.starts_with("web-msg-") {
         return Some("chat.send_message");
     }
-    if snap.kind == OperationKind::TaskCreate
+    if *kind == OperationKind::TaskCreate
         || base.starts_with("console-task:")
         || base.starts_with("ws:create_task:")
     {
         return Some("task.submit");
     }
-    if snap.kind == OperationKind::ApprovalDecision
+    if *kind == OperationKind::ApprovalDecision
         || base.starts_with("appr-")
         || base.starts_with("approval:")
     {
@@ -3508,26 +3645,23 @@ pub fn receipt_operation_name_for_snapshot(
     if base.starts_with("mmi-upload:")
         || base.starts_with("ws:mm-upload:")
         || base.starts_with("ws:chat-upload:")
-        || snap.kind == OperationKind::UploadInit
+        || *kind == OperationKind::UploadInit
     {
         return Some("multimodal.upload");
     }
-    // MultimodalControl uses `idem-mmi-...` keys whereas `multimodal.job` requires a 64-hex parse_key
-    // or UUID job ID; fail closed (`None`) unless a compatible receipt key is present.
-    if base.starts_with("mcp:")
-        || base.starts_with("mkt:")
-        || base.contains(":mkt_")
-        || snap.kind == OperationKind::McpLifecycle
-    {
+    // Only Marketplace jobs (`mkt:*` / `*:mkt_*`) write to `agent.marketplace_jobs`.
+    // Direct MCP registry ops (`mcp:*` / `OperationKind::McpLifecycle` without `mkt:`/`:mkt_`)
+    // do NOT write to `agent.marketplace_jobs` and must fail closed (`None` -> Unreconcilable).
+    if base.starts_with("mkt:") || base.contains(":mkt_") {
         return Some("marketplace.job");
     }
     if base.starts_with("skill:")
         || base.starts_with("ws:skill-zip:")
-        || snap.kind == OperationKind::SkillLifecycle
+        || *kind == OperationKind::SkillLifecycle
     {
         return Some("skill.lifecycle");
     }
-    if base.starts_with("artifact:") || snap.kind == OperationKind::ArtifactControl {
+    if base.starts_with("artifact:") || *kind == OperationKind::ArtifactControl {
         return Some("artifact.job");
     }
     // Restrict `space.proposal` strictly to space-proposal operations (NOT `ws:studio_generate:*`
@@ -3541,6 +3675,15 @@ pub fn receipt_operation_name_for_snapshot(
     None
 }
 
+/// Maps an unresolved operation snapshot to its authoritative Backend receipt `operationName`,
+/// or `None` when the mutation family has no dedicated Backend idempotency receipt table.
+#[must_use]
+pub fn receipt_operation_name_for_snapshot(
+    snap: &client_core::UnresolvedOperationSnapshot,
+) -> Option<&'static str> {
+    receipt_operation_name_for_kind_and_id(&snap.kind, &snap.logical_op_id)
+}
+
 /// Builds a same-origin `GET /v1/idempotency/receipts/{operation_key}?operationName=...`
 /// request for `snap`, or returns `Ok(None)` when `snap` belongs to an unreconcilable family.
 pub fn build_receipt_lookup_request(
@@ -3550,7 +3693,24 @@ pub fn build_receipt_lookup_request(
     let Some(operation_name) = receipt_operation_name_for_snapshot(snap) else {
         return Ok(None);
     };
-    let lookup_key = if operation_name == "approval.decision" {
+    let path = if operation_name == "ui.v2.capability" {
+        let Some(ext_id) = snap
+            .v2_capability_expectation
+            .as_ref()
+            .map(|e| e.extension_id.trim())
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        if client_transport::routes::validate_segment(ext_id).is_err() {
+            return Ok(None);
+        }
+        client_transport::routes::idempotency_receipt_with_extension(
+            snap.idempotency_key.as_str(),
+            "ui.v2.capability",
+            ext_id,
+        )
+    } else if operation_name == "approval.decision" {
         let Some(approval_id) = snap
             .approval_expectation
             .as_ref()
@@ -3559,22 +3719,96 @@ pub fn build_receipt_lookup_request(
         else {
             return Ok(None);
         };
-        approval_id
+        client_transport::routes::idempotency_receipt(approval_id, operation_name)
     } else {
-        snap.idempotency_key.as_str()
+        client_transport::routes::idempotency_receipt(snap.idempotency_key.as_str(), operation_name)
     };
-    let path = client_transport::routes::idempotency_receipt(lookup_key, operation_name);
     let plan = build_same_origin_fetch_plan(origin, &path, HttpMethod::Get, None)
         .map_err(|e| format!("receipt lookup fetch plan error: {e:?}"))?;
     Ok(Some(WebApiRequest::from_plan(plan, None)))
 }
 
+fn verify_v2_capability_receipt_strict(
+    ctrl: &WebAppController,
+    op: &client_core::TrackedOperation,
+    receipt: &ReceiptLookupDto,
+) -> Result<(), &'static str> {
+    let Some(exp) = op.v2_capability_expectation.as_ref() else {
+        return Err("missing v2_capability_expectation on tracked operation");
+    };
+    if exp.extension_id.trim().is_empty()
+        || exp.capability_id.trim().is_empty()
+        || exp.operation_id.trim().is_empty()
+        || exp.payload_sha256.trim().is_empty()
+        || exp.artifact_sha256.trim().is_empty()
+    {
+        return Err("incomplete v2_capability_expectation on tracked operation");
+    }
+    if receipt.extension_id.as_deref().map(str::trim) != Some(exp.extension_id.trim()) {
+        return Err("receipt extensionId mismatch");
+    }
+    if receipt.capability_id.as_deref().map(str::trim) != Some(exp.capability_id.trim()) {
+        return Err("receipt capabilityId mismatch");
+    }
+    if receipt.operation_id.as_deref().map(str::trim) != Some(exp.operation_id.trim()) {
+        return Err("receipt operationId mismatch");
+    }
+    if receipt.payload_sha256.as_deref().map(str::trim) != Some(exp.payload_sha256.trim()) {
+        return Err("receipt payloadSha256 mismatch");
+    }
+    if receipt.artifact_sha256.as_deref().map(str::trim) != Some(exp.artifact_sha256.trim()) {
+        return Err("receipt artifactSha256 mismatch");
+    }
+    let Some(ref scope) = receipt.scope else {
+        return Err("receipt scope missing");
+    };
+    let session_tenant = ctrl
+        .state
+        .session
+        .scope
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    let session_user = ctrl
+        .state
+        .session
+        .scope
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    let session_workspace = ctrl
+        .state
+        .session
+        .scope
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    if session_tenant.is_empty() || session_user.is_empty() || session_workspace.is_empty() {
+        return Err("authenticated session scope incomplete");
+    }
+    if scope.tenant_id.trim() != session_tenant
+        || scope.user_id.trim() != session_user
+        || scope.workspace_id.trim() != session_workspace
+    {
+        return Err("receipt scope mismatch");
+    }
+    Ok(())
+}
+
 /// Applies an authoritative Backend [`ReceiptLookupDto`] to an unresolved operation in
 /// `ctrl.state.idempotency` and updates `ctrl.state.workspace.safe_start.reconciliation_status`.
 ///
-/// - `COMMITTED`: unlocks safely (delegating `approval.decision` to strict Approval verification).
-/// - `IN_PROGRESS`: keeps locked (`InProgress`); NEVER unlocks or issues a new key.
-/// - `NOT_FOUND` / `EXPIRED`: keeps locked (`Unreconcilable`); NEVER treats absence as not-executed.
+/// Strict fail-closed verification:
+/// - `receipt.operation_key` and `receipt.operation_name` MUST match the tracked operation.
+/// - `COMMITTED` / `COMMITTED_SUCCESS` / `COMMITTED_FAILURE` REQUIRE `authoritative_proof == true`.
+/// - `ui.v2.capability` additionally verifies `extensionId`, `capabilityId`, `operationId`,
+///   `payloadSha256`, `artifactSha256`, and authenticated `scope` (`tenantId`, `userId`, `workspaceId`).
+/// - `COMMITTED_FAILURE`, `RECONCILED_NOT_EXECUTED`, and `httpStatus >= 400` settle as
+///   `ConfirmedFailedDefinitive` (NEVER `ConfirmedSucceeded`, NEVER advancing `completed_gen`).
+/// - `IN_PROGRESS`, `OUTCOME_UNKNOWN`, `NOT_FOUND`, and `EXPIRED` keep the operation locked.
 pub fn apply_receipt_reconciliation(
     ctrl: &mut WebAppController,
     logical_op_id: &str,
@@ -3590,10 +3824,102 @@ pub fn apply_receipt_reconciliation(
         return ReconciliationUiStatus::Idle;
     }
 
+    if op.kind == OperationKind::CustomizationV2Capability {
+        ctrl.customization_v2.last_capability_receipt = serde_json::to_value(receipt).ok();
+    }
+
+    let expected_op_name = receipt_operation_name_for_kind_and_id(&op.kind, &op.logical_op_id);
+    if let Some(exp_name) = expected_op_name
+        && receipt.operation_name.trim() != exp_name
+    {
+        ctrl.state.workspace.safe_start.reconciliation_status =
+            ReconciliationUiStatus::UnknownLocked;
+        ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+            "操作 '{logical_op_id}' のレシート operationName 不一致のためロックを維持します"
+        ));
+        return ReconciliationUiStatus::UnknownLocked;
+    }
+
+    let expected_lookup_key = if expected_op_name == Some("approval.decision") {
+        op.approval_expectation
+            .as_ref()
+            .map(|e| e.approval_id.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(op.idempotency_key.as_str())
+    } else {
+        op.idempotency_key.as_str()
+    };
+    if receipt.operation_key.trim().is_empty()
+        || receipt.operation_key.trim() != expected_lookup_key
+    {
+        ctrl.state.workspace.safe_start.reconciliation_status =
+            ReconciliationUiStatus::UnknownLocked;
+        ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+            "操作 '{logical_op_id}' のレシート operationKey 不一致のためロックを維持します"
+        ));
+        return ReconciliationUiStatus::UnknownLocked;
+    }
+
     let status = receipt.status.trim().to_ascii_uppercase();
+    let outcome_cls = receipt
+        .outcome_classification
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+
+    if status == "OUTCOME_UNKNOWN" || outcome_cls.as_deref() == Some("OUTCOME_UNKNOWN") {
+        ctrl.state.workspace.safe_start.reconciliation_status =
+            ReconciliationUiStatus::UnknownLocked;
+        ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+            "操作 '{logical_op_id}' はサーバー側でも結果不明 (OUTCOME_UNKNOWN) のためロックを維持します"
+        ));
+        return ReconciliationUiStatus::UnknownLocked;
+    }
+
+    let is_v2_cap = receipt.operation_name.trim() == "ui.v2.capability"
+        || op.kind == OperationKind::CustomizationV2Capability;
+
     match status.as_str() {
+        "RECONCILED_NOT_EXECUTED" => {
+            if is_v2_cap
+                && let Some(ref ext) = receipt.extension_id
+                && let Some(ref exp) = op.v2_capability_expectation
+                && ext.trim() != exp.extension_id.trim()
+            {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                    "操作 '{logical_op_id}' のレシート extensionId 不一致のためロックを維持します"
+                ));
+                return ReconciliationUiStatus::UnknownLocked;
+            }
+            let _ = ctrl.state.idempotency.reconcile_outcome(
+                logical_op_id,
+                ReconciliationResult::ConfirmedFailedDefinitive {
+                    http_status: receipt.http_status,
+                    error_code: Some("RECONCILED_NOT_EXECUTED".to_owned()),
+                    reason: "authoritative receipt confirmed operation was not executed".to_owned(),
+                },
+                now_ms,
+            );
+            ctrl.state.workspace.safe_start.reconciliation_status =
+                ReconciliationUiStatus::Unreconcilable;
+            ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                "操作 '{logical_op_id}' はサーバー側で未実行確定 (RECONCILED_NOT_EXECUTED) しました"
+            ));
+            ReconciliationUiStatus::Unreconcilable
+        }
         "COMMITTED" => {
-            if receipt.operation_name == "approval.decision"
+            if !receipt.authoritative_proof {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                    "操作 '{logical_op_id}' のレシートは authoritativeProof=false のためロックを維持します"
+                ));
+                return ReconciliationUiStatus::UnknownLocked;
+            }
+
+            if receipt.operation_name.trim() == "approval.decision"
                 || op.kind == OperationKind::ApprovalDecision
             {
                 let Some(ref ap) = receipt.approval else {
@@ -3654,36 +3980,82 @@ pub fn apply_receipt_reconciliation(
                 return ReconciliationUiStatus::UnknownLocked;
             }
 
-            // Finding #2: Backend returns COMMITTED with httpStatus >= 400 (e.g. 409) for terminal
-            // failed jobs/responses. Never classify httpStatus >= 400 as ConfirmedSucceeded.
-            if let Some(code) = receipt.http_status {
-                if code >= 400 {
-                    let _ = ctrl.state.idempotency.reconcile_outcome(
-                        logical_op_id,
-                        ReconciliationResult::ConfirmedFailedDefinitive {
-                            http_status: Some(code),
-                            error_code: Some(format!("RECEIPT_HTTP_{code}")),
-                            reason: format!(
-                                "authoritative receipt reported terminal failure HTTP {code}"
+            if is_v2_cap
+                && let Err(reason) = verify_v2_capability_receipt_strict(ctrl, &op, receipt)
+            {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                    "V2 機能操作 '{logical_op_id}' の厳格照合に失敗したためロックを維持します ({reason})"
+                ));
+                return ReconciliationUiStatus::UnknownLocked;
+            }
+
+            if outcome_cls.as_deref() == Some("IN_PROGRESS") {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::InProgress;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                    "操作 '{logical_op_id}' はサーバー側で処理中のためロックを維持します"
+                ));
+                return ReconciliationUiStatus::InProgress;
+            }
+
+            // Terminal failure classification: COMMITTED_FAILURE or httpStatus >= 400 MUST settle
+            // as ConfirmedFailedDefinitive and NEVER advance completed_gen as success.
+            let is_committed_failure = outcome_cls.as_deref() == Some("COMMITTED_FAILURE")
+                || receipt.http_status.is_some_and(|code| code >= 400);
+            if is_committed_failure {
+                let code = receipt.http_status;
+                let err_code = code
+                    .map(|c| format!("RECEIPT_HTTP_{c}"))
+                    .unwrap_or_else(|| "COMMITTED_FAILURE".to_owned());
+                let _ = ctrl.state.idempotency.reconcile_outcome(
+                    logical_op_id,
+                    ReconciliationResult::ConfirmedFailedDefinitive {
+                        http_status: code,
+                        error_code: Some(err_code),
+                        reason: match code {
+                            Some(c) => format!(
+                                "authoritative receipt reported terminal failure HTTP {c}"
                             ),
+                            None => "authoritative receipt reported COMMITTED_FAILURE".to_owned(),
                         },
-                        now_ms,
-                    );
-                    ctrl.state.workspace.safe_start.reconciliation_status =
-                        ReconciliationUiStatus::Unreconcilable;
-                    ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
-                        "操作 '{logical_op_id}' はサーバー側で失敗確定 (HTTP {code}) しました"
-                    ));
-                    return ReconciliationUiStatus::Unreconcilable;
-                }
-                if !(200..=299).contains(&code) {
-                    ctrl.state.workspace.safe_start.reconciliation_status =
-                        ReconciliationUiStatus::UnknownLocked;
-                    ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
-                        "操作 '{logical_op_id}' のレシート HTTP {code} は確定成功ではないためロックを維持します"
-                    ));
-                    return ReconciliationUiStatus::UnknownLocked;
-                }
+                    },
+                    now_ms,
+                );
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::Unreconcilable;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(match code {
+                    Some(c) => format!(
+                        "操作 '{logical_op_id}' はサーバー側で失敗確定 (HTTP {c}) しました"
+                    ),
+                    None => format!(
+                        "操作 '{logical_op_id}' はサーバー側で失敗確定 (COMMITTED_FAILURE) しました"
+                    ),
+                });
+                return ReconciliationUiStatus::Unreconcilable;
+            }
+
+            if let Some(code) = receipt.http_status
+                && !(200..=299).contains(&code)
+            {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                    "操作 '{logical_op_id}' のレシート HTTP {code} は確定成功ではないためロックを維持します"
+                ));
+                return ReconciliationUiStatus::UnknownLocked;
+            }
+
+            if let Some(ref cls) = outcome_cls
+                && cls != "COMMITTED_SUCCESS"
+            {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                    "操作 '{logical_op_id}' のレシート分類 '{cls}' は未対応のためロックを維持します"
+                ));
+                return ReconciliationUiStatus::UnknownLocked;
             }
 
             if ctrl
@@ -6708,9 +7080,81 @@ pub mod wasm_net {
         })
     }
 
-    /// Spawns `POST /v1/ui/v2/capabilities/execute` using ONE stable `operation_id` (`Idempotency-Key`)
-    /// separated from `confirmationToken` (R12-03), opening the concurrency-protected human-readable
-    /// Trusted Shell confirmation modal on HTTP 409 (R12-01), and reflecting 2xx results into isolated bindings.
+    /// Acquires a unified `IdempotencyTracker` lock for a Customization V2 side-effect
+    /// capability and persists the unresolved lock to `localStorage` v3 BEFORE HTTP dispatch.
+    fn ws_v2_capability_idem_begin(
+        with_ctrl: ControllerAccessor,
+        extension_id: &str,
+        capability_id: &str,
+        release_sha256: &str,
+        revocation_epoch: u64,
+        payload: &serde_json::Value,
+    ) -> Result<WsIdemHandle, String> {
+        let now = ws_now_ms();
+        let existing_raw = match read_unresolved_storage_json() {
+            Ok(raw) => raw,
+            Err(reason) => {
+                with_ctrl(&mut |c| {
+                    c.state.idempotency.set_storage_fault(reason.clone());
+                });
+                return Err(reason);
+            }
+        };
+        let mut result: Result<WsIdemHandle, String> = Err("controller unavailable".to_owned());
+        let mut updated_storage: Option<Option<String>> = None;
+        with_ctrl(&mut |c| {
+            if let Err(reason) =
+                sync_unresolved_snapshots_from_storage_json(c, existing_raw.as_deref(), now)
+            {
+                result = Err(reason);
+                return;
+            }
+            match begin_v2_capability_idempotent_op(
+                c,
+                extension_id,
+                capability_id,
+                release_sha256,
+                revocation_epoch,
+                payload,
+                now,
+            ) {
+                Ok((handle, _expectation)) => {
+                    match merge_and_encode_unresolved_snapshots_at(
+                        existing_raw.as_deref(),
+                        c,
+                        None,
+                        now,
+                    ) {
+                        Ok(encoded) => {
+                            updated_storage = Some(encoded);
+                            result = Ok(handle);
+                        }
+                        Err(reason) => {
+                            c.state.idempotency.set_storage_fault(reason.clone());
+                            result = Err(reason);
+                        }
+                    }
+                }
+                Err(err) => {
+                    result = Err(err.to_string());
+                }
+            }
+        });
+        if let Some(encoded) = updated_storage
+            && let Err(reason) = write_unresolved_storage_json(encoded.as_deref())
+        {
+            with_ctrl(&mut |c| {
+                c.state.idempotency.set_storage_fault(reason.clone());
+            });
+            return Err(reason);
+        }
+        result
+    }
+
+    /// Spawns `POST /v1/ui/v2/capabilities/execute` unified with `IdempotencyTracker` + persistence v3
+    /// (R12-Final), using ONE stable `operation_id` (`Idempotency-Key`) separated from
+    /// `confirmationToken` (R12-03), opening the concurrency-protected human-readable Trusted Shell
+    /// confirmation modal on HTTP 409 (R12-01), and reflecting 2xx results into isolated bindings.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_v2_capability_execute(
         extension_id: String,
@@ -6735,22 +7179,70 @@ pub mod wasm_net {
             let Ok(origin) = app_origin() else {
                 return;
             };
+            let is_side_effect = !is_readonly_v2_capability(&capability_id);
+            let idem_handle = if is_side_effect {
+                match ws_v2_capability_idem_begin(
+                    with_ctrl,
+                    &extension_id,
+                    &capability_id,
+                    &release_sha256,
+                    revocation_epoch,
+                    &payload,
+                ) {
+                    Ok(handle) => Some(handle),
+                    Err(err) => {
+                        with_ctrl(&mut |c| {
+                            c.customization_v2.fail_pending(&err);
+                        });
+                        patch_ui();
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let effective_identity = if let Some(ref handle) = idem_handle {
+                let mut id = client_core::CapabilityOperationIdentity {
+                    operation_id: handle.key.clone(),
+                    confirmation_token: operation_identity.confirmation_token.clone(),
+                };
+                if let Err(err) = id.validate_distinct() {
+                    ws_idem_settle(
+                        with_ctrl,
+                        handle,
+                        WsIdemSettlement::Cancelled {
+                            reason: err.clone(),
+                        },
+                    );
+                    with_ctrl(&mut |c| {
+                        c.customization_v2.fail_pending(&err);
+                    });
+                    patch_ui();
+                    return;
+                }
+                id.operation_id = handle.key.clone();
+                id
+            } else {
+                operation_identity
+            };
+
             let mut csrf = None;
             let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
-                c.customization_v2.last_operation_identity = Some(operation_identity.clone());
+                c.customization_v2.last_operation_identity = Some(effective_identity.clone());
             });
 
-            let stable_op_id = operation_identity.operation_id.clone();
+            let stable_op_id = effective_identity.operation_id.clone();
 
             let req_dto = client_transport::CapabilityExecuteV2Request {
                 extension_id: extension_id.clone(),
                 release_sha256: release_sha256.clone(),
                 capability_id: capability_id.clone(),
                 payload: payload.clone(),
-                confirmation_token: operation_identity.confirmation_token.clone(),
+                confirmation_token: effective_identity.confirmation_token.clone(),
                 artifact_sha256: Some(release_sha256.clone()),
                 config_revision,
                 revocation_epoch: Some(revocation_epoch as i64),
@@ -6758,6 +7250,15 @@ pub mod wasm_net {
                 approval_binding_sha256: None,
             };
             let Ok(body_json) = serde_json::to_string(&req_dto) else {
+                if let Some(ref handle) = idem_handle {
+                    ws_idem_settle(
+                        with_ctrl,
+                        handle,
+                        WsIdemSettlement::Cancelled {
+                            reason: "request serialization failed".to_owned(),
+                        },
+                    );
+                }
                 with_ctrl(&mut |c| {
                     c.customization_v2
                         .fail_pending("Failed to serialize capability execute request");
@@ -6775,8 +7276,34 @@ pub mod wasm_net {
             ) {
                 Ok(req) => match execute_api_text(&req).await {
                     Ok((status, raw_body)) if (200..300).contains(&status) => {
-                        let val = serde_json::from_str::<serde_json::Value>(&raw_body)
-                            .unwrap_or(serde_json::Value::Null);
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_body) else {
+                            let reason = format!(
+                                "capability-execute returned invalid JSON on HTTP {status}"
+                            );
+                            if let Some(ref handle) = idem_handle {
+                                ws_idem_settle(
+                                    with_ctrl,
+                                    handle,
+                                    WsIdemSettlement::Unknown {
+                                        reason: reason.clone(),
+                                    },
+                                );
+                            }
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.session_epoch == epoch {
+                                    c.state.workspace.safe_start.reconciliation_status =
+                                        client_core::ReconciliationUiStatus::UnknownLocked;
+                                    c.state.workspace.safe_start.reconciliation_detail =
+                                        Some(reason.clone());
+                                    c.customization_v2.fail_pending(&reason);
+                                }
+                            });
+                            patch_ui();
+                            return;
+                        };
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(with_ctrl, handle, WsIdemSettlement::Succeeded);
+                        }
                         let result_val = val
                             .get("result")
                             .or_else(|| val.get("output"))
@@ -6815,6 +7342,18 @@ pub mod wasm_net {
                         if let Some(challenge) =
                             crate::customization_v2_ui::parse_confirmation_challenge(409, &raw)
                         {
+                            // Non-executed confirmation challenge: release as FailedRetryable so
+                            // user confirmation can re-execute the exact same logical op & key.
+                            if let Some(ref handle) = idem_handle {
+                                ws_idem_settle(
+                                    with_ctrl,
+                                    handle,
+                                    WsIdemSettlement::FailedRetryable {
+                                        http_status: Some(409),
+                                        reason: "user confirmation required".to_owned(),
+                                    },
+                                );
+                            }
                             with_ctrl(&mut |c| {
                                 if c.state.session.scope.session_epoch != epoch {
                                     return;
@@ -6834,6 +7373,16 @@ pub mod wasm_net {
                             patch_ui();
                         } else {
                             let msg = format!("capability-execute conflict (HTTP 409): {raw}");
+                            if let Some(ref handle) = idem_handle {
+                                ws_idem_settle(
+                                    with_ctrl,
+                                    handle,
+                                    WsIdemSettlement::FailedDefinitive {
+                                        http_status: Some(409),
+                                        reason: msg.clone(),
+                                    },
+                                );
+                            }
                             with_ctrl(&mut |c| {
                                 if c.state.session.scope.session_epoch == epoch {
                                     c.customization_v2.fail_pending(&msg);
@@ -6845,16 +7394,58 @@ pub mod wasm_net {
                     Ok((status, body_opt)) => {
                         let msg =
                             format!("capability-execute failed (HTTP {status}): {:?}", body_opt);
+                        let is_unknown_status = status == 408 || status == 429 || status >= 500;
+                        if let Some(ref handle) = idem_handle {
+                            if is_unknown_status {
+                                ws_idem_settle(
+                                    with_ctrl,
+                                    handle,
+                                    WsIdemSettlement::Unknown {
+                                        reason: msg.clone(),
+                                    },
+                                );
+                            } else {
+                                ws_idem_settle(
+                                    with_ctrl,
+                                    handle,
+                                    WsIdemSettlement::FailedDefinitive {
+                                        http_status: Some(status),
+                                        reason: msg.clone(),
+                                    },
+                                );
+                            }
+                        }
                         with_ctrl(&mut |c| {
                             if c.state.session.scope.session_epoch == epoch {
+                                if is_unknown_status && is_side_effect {
+                                    c.state.workspace.safe_start.reconciliation_status =
+                                        client_core::ReconciliationUiStatus::UnknownLocked;
+                                    c.state.workspace.safe_start.reconciliation_detail =
+                                        Some(msg.clone());
+                                }
                                 c.customization_v2.fail_pending(&msg);
                             }
                         });
                         patch_ui();
                     }
                     Err(err) => {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::Unknown {
+                                    reason: err.clone(),
+                                },
+                            );
+                        }
                         with_ctrl(&mut |c| {
                             if c.state.session.scope.session_epoch == epoch {
+                                if is_side_effect {
+                                    c.state.workspace.safe_start.reconciliation_status =
+                                        client_core::ReconciliationUiStatus::UnknownLocked;
+                                    c.state.workspace.safe_start.reconciliation_detail =
+                                        Some(err.clone());
+                                }
                                 c.customization_v2.fail_pending(&err);
                             }
                         });
@@ -6862,8 +7453,18 @@ pub mod wasm_net {
                     }
                 },
                 Err(err) => {
+                    let msg = err.to_string();
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::Cancelled {
+                                reason: msg.clone(),
+                            },
+                        );
+                    }
                     with_ctrl(&mut |c| {
-                        c.customization_v2.fail_pending(&err.to_string());
+                        c.customization_v2.fail_pending(&msg);
                     });
                     patch_ui();
                 }
@@ -7030,15 +7631,26 @@ pub mod wasm_net {
         });
     }
 
-    /// Queries `GET /v1/idempotency/receipts/{operation_key}?operationName=ui.v2.capability`
-    /// using `client_transport::build_capability_receipt_request` to reconcile uncertain outcomes (R12-03).
+    /// Queries `GET /v1/idempotency/receipts/{operation_key}?operationName=ui.v2.capability&extensionId={extension_id}`
+    /// using `client_transport::build_capability_receipt_request` and reconciles the tracked operation
+    /// through `apply_receipt_reconciliation(...)` + `localStorage` v3 persistence (R12-Final).
     pub fn spawn_v2_capability_receipt_lookup(
+        logical_op_id: String,
         operation_key: String,
+        extension_id: String,
         with_ctrl: ControllerAccessor,
         patch_ui: fn(),
     ) {
-        let Ok(receipt_req) = client_transport::build_capability_receipt_request(&operation_key)
+        let Ok(receipt_req) =
+            client_transport::build_capability_receipt_request(&operation_key, &extension_id)
         else {
+            with_ctrl(&mut |c| {
+                c.state.workspace.safe_start.reconciliation_status =
+                    client_core::ReconciliationUiStatus::UnknownLocked;
+                c.state.workspace.safe_start.reconciliation_detail =
+                    Some("Invalid capability receipt lookup parameters (fail-closed)".to_owned());
+            });
+            patch_ui();
             return;
         };
         spawn_local(async move {
@@ -7048,21 +7660,46 @@ pub mod wasm_net {
             let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 epoch = c.state.session.scope.session_epoch;
+                c.state.workspace.safe_start.reconciliation_status =
+                    client_core::ReconciliationUiStatus::Reconciling;
             });
+            patch_ui();
             let Ok(req) = build_v2_get_request(&origin, &receipt_req.path) else {
                 return;
             };
+            let mut settled_op: Option<String> = None;
             if let Ok((status, raw_body)) = execute_api_text(&req).await
                 && (200..300).contains(&status)
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_body)
+                && let Ok(dto) = serde_json::from_str::<ReceiptLookupDto>(&raw_body)
             {
+                let now = ws_now_ms();
                 with_ctrl(&mut |c| {
-                    if c.state.session.scope.session_epoch == epoch {
-                        c.customization_v2.last_capability_receipt = Some(val.clone());
+                    if !c.state.session.is_authenticated()
+                        || !c.state.session.scope.matches_session_epoch(epoch)
+                    {
+                        return;
+                    }
+                    let _ = apply_receipt_reconciliation(c, &logical_op_id, &dto, now);
+                    if c.state
+                        .idempotency
+                        .get(&logical_op_id)
+                        .is_none_or(|o| !o.outcome.is_unresolved())
+                    {
+                        settled_op = Some(logical_op_id.clone());
                     }
                 });
-                patch_ui();
+            } else {
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.matches_session_epoch(epoch) {
+                        c.state.workspace.safe_start.reconciliation_status =
+                            client_core::ReconciliationUiStatus::UnknownLocked;
+                    }
+                });
             }
+            if let Some(ref op_id) = settled_op {
+                let _ = persist_unresolved_idempotency_to_storage(with_ctrl, Some(op_id));
+            }
+            patch_ui();
         });
     }
 
@@ -9271,15 +9908,28 @@ pub mod wasm_net {
     pub fn restore_unresolved_idempotency_from_storage(with_ctrl: ControllerAccessor) -> usize {
         let now = ws_now_ms();
         let mut changed = 0usize;
+        let mut needs_v2_migration_flush = false;
         match read_unresolved_storage_json() {
             Ok(raw) => {
+                if let Some(ref text) = raw
+                    && let Ok(decoded) = decode_persisted_idempotency_state_json(text)
+                    && decoded.version < 3
+                    && !decoded.completed_gen.is_empty()
+                {
+                    needs_v2_migration_flush = true;
+                }
+                let mut is_authed = false;
                 with_ctrl(&mut |c| {
+                    is_authed = c.state.session.is_authenticated();
                     if let Ok(n) =
                         sync_unresolved_snapshots_from_storage_json(c, raw.as_deref(), now)
                     {
                         changed = n;
                     }
                 });
+                if needs_v2_migration_flush && is_authed {
+                    let _ = persist_unresolved_idempotency_to_storage(with_ctrl, None);
+                }
             }
             Err(reason) => {
                 with_ctrl(&mut |c| {

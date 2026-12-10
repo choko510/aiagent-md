@@ -3986,7 +3986,7 @@ fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() 
     let t0 = 30_000_000u64;
 
     // 1. Verify every Mutation family maps cleanly (and non-reconcilable families fail closed to None).
-    let family_cases: [(&str, OperationKind, Option<&str>); 13] = [
+    let family_cases: [(&str, OperationKind, Option<&str>); 15] = [
         (
             "web-msg-ch1-abc",
             OperationKind::SendMessage,
@@ -4008,9 +4008,16 @@ fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() 
             Some("skill.lifecycle"),
         ),
         (
-            "mcp:install:m1",
+            "mkt:install:m1",
             OperationKind::McpLifecycle,
             Some("marketplace.job"),
+        ),
+        // R12-Final P2: direct MCP registry ops do NOT write to marketplace_jobs -> fail closed None!
+        ("mcp:install:m1", OperationKind::McpLifecycle, None),
+        (
+            "ws:v2cap:ext.demo:chat.send:abc",
+            OperationKind::CustomizationV2Capability,
+            Some("ui.v2.capability"),
         ),
         ("connector:sync:c1", OperationKind::ConnectorControl, None),
         (
@@ -4058,11 +4065,14 @@ fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() 
             .unwrap();
         assert_eq!(receipt_operation_name_for_snapshot(&snap), expected_op_name);
         let req_opt = build_receipt_lookup_request("https://app.example.com", &snap).unwrap();
-        if expected_op_name == Some("approval.decision") {
-            // Finding #1: approval.decision without approval_expectation.approval_id fails closed to None.
+        if expected_op_name == Some("approval.decision")
+            || expected_op_name == Some("ui.v2.capability")
+        {
+            // approval.decision without approval_expectation.approval_id and ui.v2.capability without
+            // v2_capability_expectation.extension_id MUST fail closed to None.
             assert!(
                 req_opt.is_none(),
-                "approval.decision without approval_expectation must not query with idem-apr key"
+                "{expected_op_name:?} without expectation metadata must fail closed to None"
             );
         } else if let Some(op_name) = expected_op_name {
             let req = req_opt.expect("reconcilable family must build GET receipt request");
@@ -4485,7 +4495,8 @@ fn r11_final_suite4_strict_approval_reconciliation() {
         &ReceiptLookupDto {
             status: "COMMITTED".to_owned(),
             operation_name: "approval.decision".to_owned(),
-            operation_key: "idem-apr-1".to_owned(),
+            operation_key: "ap-rcpt-conflict".to_owned(),
+            authoritative_proof: true,
             approval: Some(ReceiptApprovalDto {
                 id: "ap-rcpt-conflict".to_owned(),
                 decision: "REJECTED".to_owned(),
@@ -4742,4 +4753,315 @@ fn r11_final_round2_approval_lookup_uses_uuid_http409_not_succeeded_and_incomple
                 .is_unresolved()
         );
     }
+}
+
+#[test]
+fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolation() {
+    use client_app_web::browser_executor::{
+        ReceiptLookupDto, ReceiptScopeDto, WorkspaceIdempotencySettlement,
+        apply_receipt_reconciliation, begin_v2_capability_idempotent_op,
+        build_receipt_lookup_request, decode_persisted_idempotency_state_json,
+        is_readonly_v2_capability, merge_and_encode_unresolved_snapshots_at,
+        settle_workspace_idempotent_op, sync_unresolved_snapshots_from_storage_json,
+        workspace_logical_scope,
+    };
+    use client_app_web::customization_v2_ui::render_v2_unresolved_capability_recovery_html;
+    use client_core::{IdempotencyError, OperationKind, OperationOutcome, ReconciliationUiStatus};
+
+    assert!(is_readonly_v2_capability("context.usage.read"));
+    assert!(is_readonly_v2_capability("usage.summary.read"));
+    assert!(is_readonly_v2_capability("agent.task.read"));
+    assert!(!is_readonly_v2_capability("chat.message.translate"));
+
+    let mut ctrl = authed_controller("tenant-r12", "user-r12", "ws-r12");
+    let t0 = 50_000_000u64;
+    let payload = serde_json::json!({"chatId": "c1", "text": "hello"});
+    let release_sha = "f".repeat(64);
+
+    // 1. Begin side-effect capability -> deterministic idem-v2c-* key + V2CapabilityExpectation
+    let (h1, exp1) = begin_v2_capability_idempotent_op(
+        &mut ctrl,
+        "ext.translator",
+        "chat.message.translate",
+        &release_sha,
+        3,
+        &payload,
+        t0,
+    )
+    .expect("begin v2 cap");
+    assert!(h1.key.starts_with("idem-v2c-"));
+    assert!(h1.base_id.starts_with("ws:v2cap:ext.translator:chat.message.translate:"));
+    assert_eq!(exp1.operation_id, h1.key);
+
+    // Blind double-click while Pending MUST fail closed!
+    let dup = begin_v2_capability_idempotent_op(
+        &mut ctrl,
+        "ext.translator",
+        "chat.message.translate",
+        &release_sha,
+        3,
+        &payload,
+        t0 + 1,
+    );
+    assert!(matches!(dup, Err(IdempotencyError::AlreadyInFlight { .. })));
+
+    // 2. 409 confirmation challenge settles as FailedRetryable -> retry preserves EXACT SAME key!
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h1,
+        &WorkspaceIdempotencySettlement::FailedRetryable {
+            http_status: Some(409),
+            reason: "user confirmation required".to_owned(),
+        },
+        t0 + 2,
+    );
+    let (h1_retry, _) = begin_v2_capability_idempotent_op(
+        &mut ctrl,
+        "ext.translator",
+        "chat.message.translate",
+        &release_sha,
+        3,
+        &payload,
+        t0 + 3,
+    )
+    .expect("retry after 409 confirmation");
+    assert_eq!(h1_retry.key, h1.key, "confirmed retry MUST reuse exact same idem-v2c key");
+
+    // 3. Network drop -> Unknown lock persisted to v3 JSON with V2CapabilityExpectation!
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &h1_retry,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "network timeout".to_owned(),
+        },
+        t0 + 4,
+    );
+    // Blind retry on Unknown MUST fail closed (never issue fresh key)!
+    let blocked_unknown = begin_v2_capability_idempotent_op(
+        &mut ctrl,
+        "ext.translator",
+        "chat.message.translate",
+        &release_sha,
+        3,
+        &payload,
+        t0 + 5,
+    );
+    assert!(matches!(blocked_unknown, Err(IdempotencyError::LockedUnknown { .. })));
+
+    let v3_json = merge_and_encode_unresolved_snapshots_at(None, &ctrl, None, t0 + 6)
+        .expect("encode v3")
+        .expect("non-empty");
+
+    // Restore into fresh controller after reload
+    let mut ctrl_reloaded = authed_controller("tenant-r12", "user-r12", "ws-r12");
+    let restored = sync_unresolved_snapshots_from_storage_json(
+        &mut ctrl_reloaded,
+        Some(&v3_json),
+        t0 + 10,
+    )
+    .expect("restore v3");
+    assert_eq!(restored, 1);
+
+    let snap = ctrl_reloaded
+        .state
+        .idempotency
+        .unresolved_snapshots()
+        .into_iter()
+        .find(|s| s.logical_op_id == h1_retry.scoped_op)
+        .expect("restored v2 snapshot");
+    assert_eq!(snap.kind, OperationKind::CustomizationV2Capability);
+    assert_eq!(snap.v2_capability_expectation.as_ref(), Some(&exp1));
+
+    // Product recovery UI renders CUI-T18-safe button with data-v2-reconcile-capability-receipt
+    let recovery_html = render_v2_unresolved_capability_recovery_html(std::slice::from_ref(&snap));
+    assert!(recovery_html.contains(r#"data-v2-reconcile-capability-receipt="true""#));
+    assert!(recovery_html.contains(&format!(r#"data-operation-key="{}""#, h1_retry.key)));
+    assert!(recovery_html.contains(r#"data-extension-id="ext.translator""#));
+    assert!(ctrl_reloaded.cui_t18.audit_dom_fragment(&recovery_html).is_ok());
+
+    // build_receipt_lookup_request emits ?operationName=ui.v2.capability&extensionId=ext.translator
+    let lookup_req = build_receipt_lookup_request("https://app.example.com", &snap)
+        .expect("build lookup")
+        .expect("v2 cap lookup present");
+    assert_eq!(
+        lookup_req.plan.url,
+        format!(
+            "https://app.example.com/v1/idempotency/receipts/{}?operationName=ui.v2.capability&extensionId=ext.translator",
+            h1_retry.key
+        )
+    );
+
+    // 4. Strict fail-closed receipt verification: ANY mismatch or authoritativeProof=false stays UnknownLocked!
+    let base_valid_receipt = ReceiptLookupDto {
+        status: "COMMITTED".to_owned(),
+        outcome_classification: Some("COMMITTED_SUCCESS".to_owned()),
+        operation_name: "ui.v2.capability".to_owned(),
+        operation_key: h1_retry.key.clone(),
+        extension_id: Some("ext.translator".to_owned()),
+        capability_id: Some("chat.message.translate".to_owned()),
+        operation_id: Some(h1_retry.key.clone()),
+        payload_sha256: Some(exp1.payload_sha256.clone()),
+        artifact_sha256: Some(release_sha.clone()),
+        scope: Some(ReceiptScopeDto {
+            tenant_id: "tenant-r12".to_owned(),
+            user_id: "user-r12".to_owned(),
+            workspace_id: "ws-r12".to_owned(),
+        }),
+        http_status: Some(200),
+        resource_id: Some("res-v2-1".to_owned()),
+        authoritative_proof: true,
+        absence_proves_not_executed: false,
+        ..Default::default()
+    };
+
+    let bad_receipts = [
+        ReceiptLookupDto { authoritative_proof: false, ..base_valid_receipt.clone() },
+        ReceiptLookupDto { operation_key: "idem-v2c-wrong".to_owned(), ..base_valid_receipt.clone() },
+        ReceiptLookupDto { operation_name: "skill.lifecycle".to_owned(), ..base_valid_receipt.clone() },
+        ReceiptLookupDto { extension_id: Some("ext.other".to_owned()), ..base_valid_receipt.clone() },
+        ReceiptLookupDto { capability_id: Some("other.cap".to_owned()), ..base_valid_receipt.clone() },
+        ReceiptLookupDto { operation_id: Some("wrong-op".to_owned()), ..base_valid_receipt.clone() },
+        ReceiptLookupDto { payload_sha256: Some("0".repeat(64)), ..base_valid_receipt.clone() },
+        ReceiptLookupDto { artifact_sha256: Some("1".repeat(64)), ..base_valid_receipt.clone() },
+        ReceiptLookupDto {
+            scope: Some(ReceiptScopeDto {
+                tenant_id: "tenant-other".to_owned(),
+                user_id: "user-r12".to_owned(),
+                workspace_id: "ws-r12".to_owned(),
+            }),
+            ..base_valid_receipt.clone()
+        },
+        ReceiptLookupDto { status: "OUTCOME_UNKNOWN".to_owned(), ..base_valid_receipt.clone() },
+        ReceiptLookupDto {
+            outcome_classification: Some("OUTCOME_UNKNOWN".to_owned()),
+            ..base_valid_receipt.clone()
+        },
+    ];
+    for (idx, bad) in bad_receipts.iter().enumerate() {
+        let st = apply_receipt_reconciliation(&mut ctrl_reloaded, &h1_retry.scoped_op, bad, t0 + 20 + idx as u64);
+        assert_eq!(st, ReconciliationUiStatus::UnknownLocked, "bad receipt #{idx} must stay UnknownLocked");
+        assert!(ctrl_reloaded.state.idempotency.is_locked_unknown(&h1_retry.scoped_op));
+    }
+
+    // Valid COMMITTED + COMMITTED_SUCCESS unlocks safely & advances generation
+    let st_ok = apply_receipt_reconciliation(
+        &mut ctrl_reloaded,
+        &h1_retry.scoped_op,
+        &base_valid_receipt,
+        t0 + 50,
+    );
+    assert_eq!(st_ok, ReconciliationUiStatus::ConfirmedCommitted);
+    assert!(!ctrl_reloaded.state.idempotency.is_locked_unknown(&h1_retry.scoped_op));
+    assert!(ctrl_reloaded.customization_v2.last_capability_receipt.is_some());
+    assert_eq!(ctrl_reloaded.state.idempotency.current_generation(&h1_retry.base_id), 1);
+
+    // 5. COMMITTED_FAILURE and RECONCILED_NOT_EXECUTED settle as FailedDefinitive (NEVER Succeeded!)
+    for (i, (status, cls)) in [
+        ("COMMITTED", Some("COMMITTED_FAILURE")),
+        ("RECONCILED_NOT_EXECUTED", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = serde_json::json!({"case": i});
+        let (hf, expf) = begin_v2_capability_idempotent_op(
+            &mut ctrl_reloaded,
+            "ext.translator",
+            "chat.message.translate",
+            &release_sha,
+            3,
+            &p,
+            t0 + 100 + i as u64,
+        )
+        .unwrap();
+        settle_workspace_idempotent_op(
+            &mut ctrl_reloaded,
+            &hf,
+            &WorkspaceIdempotencySettlement::Unknown {
+                reason: "drop".to_owned(),
+            },
+            t0 + 101 + i as u64,
+        );
+        let gen_before = ctrl_reloaded.state.idempotency.current_generation(&hf.base_id);
+        let st = apply_receipt_reconciliation(
+            &mut ctrl_reloaded,
+            &hf.scoped_op,
+            &ReceiptLookupDto {
+                status: status.to_owned(),
+                outcome_classification: cls.map(str::to_owned),
+                operation_key: hf.key.clone(),
+                operation_id: Some(hf.key.clone()),
+                payload_sha256: Some(expf.payload_sha256.clone()),
+                http_status: Some(422),
+                ..base_valid_receipt.clone()
+            },
+            t0 + 102 + i as u64,
+        );
+        assert_eq!(st, ReconciliationUiStatus::Unreconcilable);
+        assert!(matches!(
+            ctrl_reloaded.state.idempotency.get(&hf.scoped_op).unwrap().outcome,
+            OperationOutcome::FailedDefinitive { .. }
+        ));
+        assert_eq!(
+            ctrl_reloaded.state.idempotency.current_generation(&hf.base_id),
+            gen_before
+        );
+    }
+
+    // 6. v2 -> v3 Migration Account Isolation: Account A's legacy v2 state MUST NOT leak into Account B!
+    let mut ctrl_a = authed_controller("tenant-a", "user-a", "ws-a");
+    let scope_a = workspace_logical_scope(&ctrl_a).fingerprint();
+    let ha = begin_v2_capability_idempotent_op(
+        &mut ctrl_a,
+        "ext.a",
+        "cap.a",
+        &release_sha,
+        1,
+        &serde_json::json!({"a": 1}),
+        t0 + 200,
+    )
+    .unwrap()
+    .0;
+    settle_workspace_idempotent_op(
+        &mut ctrl_a,
+        &ha,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "drop".to_owned(),
+        },
+        t0 + 201,
+    );
+    let snap_a = ctrl_a.state.idempotency.unresolved_snapshots();
+    let legacy_v2_a = serde_json::json!({
+        "version": 2,
+        "unresolved": snap_a,
+        "completedGen": { "ws:acct-a:only": 7 },
+        "completedGenUpdatedAtMs": { "ws:acct-a:only": t0 + 150 }
+    })
+    .to_string();
+
+    let mut ctrl_b = authed_controller("tenant-b", "user-b", "ws-b");
+    let scope_b = workspace_logical_scope(&ctrl_b).fingerprint();
+    let _ = sync_unresolved_snapshots_from_storage_json(&mut ctrl_b, Some(&legacy_v2_a), t0 + 210)
+        .expect("sync b");
+    assert_eq!(
+        ctrl_b.state.idempotency.current_generation("ws:acct-a:only"),
+        0,
+        "Account A legacy v2 completedGen MUST NOT leak into Account B!"
+    );
+    let migrated_json =
+        merge_and_encode_unresolved_snapshots_at(Some(&legacy_v2_a), &ctrl_b, None, t0 + 220)
+            .expect("migrate")
+            .expect("non-empty");
+    let decoded_mig = decode_persisted_idempotency_state_json(&migrated_json).expect("decode");
+    assert_eq!(decoded_mig.version, 3);
+    assert!(decoded_mig.completed_gen.is_empty());
+    assert_eq!(
+        decoded_mig
+            .scoped_completed_gen
+            .get(&scope_a)
+            .and_then(|s| s.entries.get("ws:acct-a:only"))
+            .copied(),
+        Some(7)
+    );
+    assert!(!decoded_mig.scoped_completed_gen.contains_key(&scope_b));
 }

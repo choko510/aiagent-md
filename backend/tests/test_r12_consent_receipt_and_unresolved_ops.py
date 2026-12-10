@@ -452,7 +452,7 @@ def test_r12_03_stable_operation_id_reissue_receipt_lookup_and_token_reuse_pg15(
             with dbs["owner"].tx() as c:
                 c.execute(
                     "UPDATE agent.ui_capability_runtime_guard SET expires_at = now() - interval '5 minutes'"
-                    " WHERE tenant_id = %s AND guard_key LIKE '__confirm_token__%%'",
+                    " WHERE tenant_id = %s AND starts_with(guard_key, '__confirm_token__')",
                     (scope.tenant_id,),
                 )
             r_exp = client.post(
@@ -583,7 +583,10 @@ def test_r12_03_stable_operation_id_reissue_receipt_lookup_and_token_reuse_pg15(
             assert r_tok_reuse.json()["detail"]["error"] == "CONFIRMATION_ALREADY_USED"
 
             # 6. Receipt lookup via #168 endpoint GET /v1/idempotency/receipts/{key}?operationName=ui.v2.capability
-            r_rec = client.get(f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability", headers=hdr_a)
+            r_rec = client.get(
+                f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability&extensionId=ext.quick-prompts",
+                headers=hdr_a,
+            )
             assert r_rec.status_code == 200, r_rec.text
             rec_json = r_rec.json()
             assert rec_json["status"] == "COMMITTED"
@@ -597,13 +600,16 @@ def test_r12_03_stable_operation_id_reissue_receipt_lookup_and_token_reuse_pg15(
 
             # Cross-tenant isolation on #168 receipt endpoint
             r_rec_other = client.get(
-                f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability", headers=hdr_other
+                f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability&extensionId=ext.quick-prompts",
+                headers=hdr_other,
             )
             assert r_rec_other.status_code == 200
             assert r_rec_other.json()["status"] == "NOT_FOUND"
 
             # 7. Read-only receipt endpoint GET /v1/ui/v2/capabilities/receipts/{key}
-            r_v2_rec = client.get(f"/v1/ui/v2/capabilities/receipts/{op_key}", headers=hdr_a)
+            r_v2_rec = client.get(
+                f"/v1/ui/v2/capabilities/receipts/{op_key}?extensionId=ext.quick-prompts", headers=hdr_a
+            )
             assert r_v2_rec.status_code == 200
             v2_rec = r_v2_rec.json()
             assert v2_rec["status"] == "COMMITTED"
@@ -881,7 +887,10 @@ def test_r12_04_unresolved_retention_response_validation_reconciliation_gc_and_c
         app.state.ui_v2_capability_services = {"chat_service": conc_chat}
         hdr_a = {"Authorization": f"Bearer {tenant['token']}"}
         with TestClient(app) as client:
-            r_r = client.get(f"/v1/idempotency/receipts/{op_conc}?operationName=ui.v2.capability", headers=hdr_a)
+            r_r = client.get(
+                f"/v1/idempotency/receipts/{op_conc}?operationName=ui.v2.capability&extensionId=ext.quick-prompts",
+                headers=hdr_a,
+            )
             assert r_r.status_code == 200
             assert r_r.json()["status"] == "COMMITTED"
 
@@ -896,7 +905,8 @@ def test_r12_04_unresolved_retention_response_validation_reconciliation_gc_and_c
                 artifact_sha256=qp_sha,
             )
             r_inprog = client.get(
-                f"/v1/idempotency/receipts/{op_http_rec}?operationName=ui.v2.capability", headers=hdr_a
+                f"/v1/idempotency/receipts/{op_http_rec}?operationName=ui.v2.capability&extensionId=ext.quick-prompts",
+                headers=hdr_a,
             )
             assert r_inprog.status_code == 200
             assert r_inprog.json()["status"] == "IN_PROGRESS"
@@ -1386,10 +1396,23 @@ def test_r12_p3_2_in_memory_lookup_operation_receipt_returns_latest_updated_at()
     new_rec["updatedAt"] = "2026-06-01T00:00:00+00:00"
     ws.idempotency_guards["ext.newer:shared-op"] = (new_rec, new_exp)
 
-    receipt = store.lookup_operation_receipt(scope, operation_key="shared-op")
-    assert receipt["status"] == "COMMITTED"
-    assert receipt["extensionId"] == "ext.newer"
-    assert receipt["resourceId"] == "msg-newer"
+    # P1-02: Omitting extension_id is abolished and raises 400 EXTENSION_ID_REQUIRED
+    with pytest.raises(UiCustomizationV2Error) as exc_missing:
+        store.lookup_operation_receipt(scope, operation_key="shared-op")
+    assert exc_missing.value.http_status == 400
+    assert exc_missing.value.code == "EXTENSION_ID_REQUIRED"
+
+    receipt_old = store.lookup_operation_receipt(scope, operation_key="shared-op", extension_id="ext.older")
+    assert receipt_old["status"] == "COMMITTED"
+    assert receipt_old["extensionId"] == "ext.older"
+    assert receipt_old["resourceId"] == "msg-older"
+    assert receipt_old["outcomeClassification"] == "COMMITTED_SUCCESS"
+
+    receipt_new = store.lookup_operation_receipt(scope, operation_key="shared-op", extension_id="ext.newer")
+    assert receipt_new["status"] == "COMMITTED"
+    assert receipt_new["extensionId"] == "ext.newer"
+    assert receipt_new["resourceId"] == "msg-newer"
+    assert receipt_new["outcomeClassification"] == "COMMITTED_SUCCESS"
 
 
 # ---------------------------------------------------------------------------
@@ -2076,5 +2099,534 @@ def test_hf02_multi_side_effect_context_compact_reconciliation_pg15(
         assert rev_se["compact_summary_message"]["status"] == "COMMITTED"
         assert rev_se["compact_summary_message"]["resourceId"] == rev_msg_id
         assert rev_se["compact_task"]["status"] == "ABSENT"
+    finally:
+        api_db.close()
+
+
+# ---------------------------------------------------------------------------
+# R12-Final: P1-01 (SQL _ Wildcard), P1-02 (Strict extensionId + Namespacing),
+# and P1-04 (Compound context.compact.run Classification & No-Dup Recovery)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.pg
+def test_r12_final_p1_01_wildcard_extension_id_cannot_bypass_limits_gc_or_receipts_pg15(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """[P1-01] Extension ID `abconfirmx.example` matches SQL `_` wildcard `__confirm_%`,
+    so `starts_with(guard_key, '__confirm_')` MUST ensure it cannot bypass the 64-unresolved limit,
+    is never evicted by GC while unresolved, and is always returned by receipt & record lookups.
+    """
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    api_db = Database(pg.dsn["api"])
+    try:
+        store = PostgresUiCustomizationV2Store(api_db)
+        wildcard_ext = "abconfirmx.example"
+        p_sha = canonical_sha256({"text": "wildcard"})
+        art_sha = canonical_sha256({"ext": wildcard_ext})
+
+        # Fill all 64 unresolved slots with wildcard_ext
+        op_ids: list[str] = []
+        for idx in range(64):
+            op_id = f"op-wc-{idx:02d}-{secrets.token_hex(3)}"
+            op_ids.append(op_id)
+            store.acquire_idempotency(
+                scope,
+                extension_id=wildcard_ext,
+                idempotency_key=op_id,
+                capability_id="chat.messages.send",
+                payload_sha256=p_sha,
+                artifact_sha256=art_sha,
+            )
+
+        # 65th unresolved op MUST hit 429 UNRESOLVED_OPERATIONS_LIMIT_EXCEEDED
+        with pytest.raises(UiCustomizationV2Error) as exc_lim:
+            store.acquire_idempotency(
+                scope,
+                extension_id=wildcard_ext,
+                idempotency_key=f"op-wc-65-{secrets.token_hex(3)}",
+                capability_id="chat.messages.send",
+                payload_sha256=p_sha,
+                artifact_sha256=art_sha,
+            )
+        assert exc_lim.value.http_status == 429
+        assert exc_lim.value.code == "UNRESOLVED_OPERATIONS_LIMIT"
+
+        # Backdate expires_at on first unresolved op and run GC -> MUST NOT evict unresolved row
+        target_op = op_ids[0]
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "UPDATE agent.ui_capability_runtime_guard SET expires_at = now() - interval '2 days'"
+                " WHERE tenant_id = %s AND guard_key = %s",
+                (scope.tenant_id, f"{wildcard_ext}:{target_op}"),
+            )
+        gc_out = store.gc_idempotency_guards(scope)
+        assert gc_out["deleted"] == 0
+        assert gc_out["retainedUnresolved"] == 64
+
+        # Normal record lookup + store receipt lookup MUST find it
+        rec = store.get_idempotency_record(scope, extension_id=wildcard_ext, idempotency_key=target_op)
+        assert rec is not None
+        assert rec["state"] == "IN_PROGRESS"
+
+        receipt = store.lookup_operation_receipt(scope, operation_key=target_op, extension_id=wildcard_ext)
+        assert receipt["status"] == "IN_PROGRESS"
+        assert receipt["extensionId"] == wildcard_ext
+        assert receipt["outcomeClassification"] == "IN_PROGRESS"
+
+        # Both HTTP receipt endpoints MUST return the wildcard_ext record
+        app = create_app(api_db)
+        app.state.ui_customization_v2_store = store
+        hdr = {"Authorization": f"Bearer {tenant['token']}"}
+        with TestClient(app) as client:
+            r1 = client.get(
+                f"/v1/idempotency/receipts/{target_op}?operationName=ui.v2.capability&extensionId={wildcard_ext}",
+                headers=hdr,
+            )
+            assert r1.status_code == 200, r1.text
+            assert r1.json()["status"] == "IN_PROGRESS"
+            assert r1.json()["extensionId"] == wildcard_ext
+
+            r2 = client.get(
+                f"/v1/ui/v2/capabilities/receipts/{target_op}?extensionId={wildcard_ext}",
+                headers=hdr,
+            )
+            assert r2.status_code == 200, r2.text
+            assert r2.json()["status"] == "IN_PROGRESS"
+            assert r2.json()["extensionId"] == wildcard_ext
+    finally:
+        api_db.close()
+
+
+@pytest.mark.pg
+def test_r12_final_p1_02_strict_extension_isolation_and_long_key_collision_free_pg15(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """[P1-02] Strict extensionId isolation across receipts & downstream chat/compaction side effects,
+    mandatory extensionId on both receipt endpoints, and collision-free guard keys > 256 chars.
+    """
+    from aiagent_core.ui_customization_v2 import ProductionContextService, _build_v2_guard_key
+
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    api_db = Database(pg.dsn["api"])
+    try:
+        store = PostgresUiCustomizationV2Store(api_db)
+        app = create_app(api_db)
+        app.state.ui_customization_v2_store = store
+        hdr = {"Authorization": f"Bearer {tenant['token']}"}
+
+        # 1. Missing/blank extensionId returns 400 EXTENSION_ID_REQUIRED on BOTH receipt endpoints
+        shared_op = f"op-shared-{secrets.token_hex(5)}"
+        with TestClient(app) as client:
+            for url in (
+                f"/v1/idempotency/receipts/{shared_op}?operationName=ui.v2.capability",
+                f"/v1/idempotency/receipts/{shared_op}?operationName=ui.v2.capability&extensionId=",
+                f"/v1/ui/v2/capabilities/receipts/{shared_op}",
+                f"/v1/ui/v2/capabilities/receipts/{shared_op}?extensionId=%20",
+            ):
+                resp = client.get(url, headers=hdr)
+                assert resp.status_code == 400, f"{url} -> {resp.status_code} {resp.text}"
+                assert resp.json()["detail"]["error"] == "EXTENSION_ID_REQUIRED"
+
+        # 2. Isolated downstream chat.messages.send & context.compact.run for ext.alpha vs ext.beta with SAME operationId
+        space_id = uuid7()
+        channel_id = uuid7()
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "INSERT INTO agent.ui_spaces (id, tenant_id, owner_user_id, workspace_id, kind, name)"
+                " VALUES (%s, %s, %s, %s, 'personal', 'P1-02 Space')",
+                (space_id, scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            c.execute(
+                "INSERT INTO agent.ui_channels"
+                " (id, space_id, tenant_id, owner_user_id, workspace_id, kind, name, is_default)"
+                " VALUES (%s, %s, %s, %s, %s, 'main', 'P1-02 Channel', true)",
+                (channel_id, space_id, scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+
+        chat_svc = ProductionChatService(lambda: api_db)
+        out_a = chat_svc.send_message(
+            scope,
+            text="hello from alpha",
+            payload={"channelId": channel_id},
+            idempotency_key=shared_op,
+            extension_id="ext.alpha",
+        )
+        out_b = chat_svc.send_message(
+            scope,
+            text="hello from beta",
+            payload={"channelId": channel_id},
+            idempotency_key=shared_op,
+            extension_id="ext.beta",
+        )
+        assert out_a["messageId"] != out_b["messageId"]
+
+        # Re-sending with same (ext.alpha, shared_op) reuses out_a["messageId"] without creating a 3rd row
+        out_a_replay = chat_svc.send_message(
+            scope,
+            text="hello from alpha",
+            payload={"channelId": channel_id},
+            idempotency_key=shared_op,
+            extension_id="ext.alpha",
+        )
+        assert out_a_replay["messageId"] == out_a["messageId"]
+
+        # Context compaction downstream isolation across ext.alpha vs ext.beta with same operationId
+        dispatched_keys: list[str] = []
+
+        def _fake_task_dispatcher(
+            sc: Scope, goal: str, *, profile: str = "default", idempotency_key: str = ""
+        ) -> dict[str, Any]:
+            del sc, goal, profile
+            dispatched_keys.append(idempotency_key)
+            return {"taskId": f"task-{len(dispatched_keys)}"}
+
+        ctx_svc = ProductionContextService(lambda: api_db, task_dispatcher=_fake_task_dispatcher)
+        compact_op = f"op-compact-{secrets.token_hex(5)}"
+        c_a = ctx_svc.compact(scope, {"channelId": channel_id}, idempotency_key=compact_op, extension_id="ext.alpha")
+        c_b = ctx_svc.compact(scope, {"channelId": channel_id}, idempotency_key=compact_op, extension_id="ext.beta")
+        assert c_a["summaryMessageId"] != c_b["summaryMessageId"]
+        assert c_a["taskId"] != c_b["taskId"]
+        assert len(dispatched_keys) == 2
+        assert dispatched_keys[0] != dispatched_keys[1]
+
+        # 3. Long extensionId + operationId > 256 chars MUST NOT collide (InMemory & PG15)
+        long_ext = "ext." + ("a" * 200)
+        long_op_1 = ("x" * 100) + "-one"
+        long_op_2 = ("x" * 100) + "-two"
+        gk1 = _build_v2_guard_key(long_ext, long_op_1)
+        gk2 = _build_v2_guard_key(long_ext, long_op_2)
+        assert gk1 != gk2
+        assert len(gk1) == 68 and gk1.startswith("v2k:")
+        assert not gk1.startswith("__confirm_")
+
+        sha1 = canonical_sha256({"n": 1})
+        sha2 = canonical_sha256({"n": 2})
+        art_sha = canonical_sha256({"art": 1})
+
+        # InMemory store
+        mem = InMemoryUiCustomizationV2Store()
+        mem.acquire_idempotency(
+            scope,
+            extension_id=long_ext,
+            idempotency_key=long_op_1,
+            capability_id="chat.messages.send",
+            payload_sha256=sha1,
+            artifact_sha256=art_sha,
+        )
+        mem.complete_idempotency(
+            scope,
+            extension_id=long_ext,
+            idempotency_key=long_op_1,
+            capability_id="chat.messages.send",
+            payload_sha256=sha1,
+            artifact_sha256=art_sha,
+            envelope={"result": {"messageId": "mem-1"}},
+        )
+        mem.acquire_idempotency(
+            scope,
+            extension_id=long_ext,
+            idempotency_key=long_op_2,
+            capability_id="chat.messages.send",
+            payload_sha256=sha2,
+            artifact_sha256=art_sha,
+        )
+        mem.complete_idempotency(
+            scope,
+            extension_id=long_ext,
+            idempotency_key=long_op_2,
+            capability_id="chat.messages.send",
+            payload_sha256=sha2,
+            artifact_sha256=art_sha,
+            envelope={"result": {"messageId": "mem-2"}},
+        )
+        assert (
+            mem.lookup_operation_receipt(scope, operation_key=long_op_1, extension_id=long_ext)["resourceId"] == "mem-1"
+        )
+        assert (
+            mem.lookup_operation_receipt(scope, operation_key=long_op_2, extension_id=long_ext)["resourceId"] == "mem-2"
+        )
+
+        # PG15 store
+        store.acquire_idempotency(
+            scope,
+            extension_id=long_ext,
+            idempotency_key=long_op_1,
+            capability_id="chat.messages.send",
+            payload_sha256=sha1,
+            artifact_sha256=art_sha,
+        )
+        store.complete_idempotency(
+            scope,
+            extension_id=long_ext,
+            idempotency_key=long_op_1,
+            capability_id="chat.messages.send",
+            payload_sha256=sha1,
+            artifact_sha256=art_sha,
+            envelope={"result": {"messageId": "pg-1"}},
+        )
+        store.acquire_idempotency(
+            scope,
+            extension_id=long_ext,
+            idempotency_key=long_op_2,
+            capability_id="chat.messages.send",
+            payload_sha256=sha2,
+            artifact_sha256=art_sha,
+        )
+        store.complete_idempotency(
+            scope,
+            extension_id=long_ext,
+            idempotency_key=long_op_2,
+            capability_id="chat.messages.send",
+            payload_sha256=sha2,
+            artifact_sha256=art_sha,
+            envelope={"result": {"messageId": "pg-2"}},
+        )
+        assert (
+            store.lookup_operation_receipt(scope, operation_key=long_op_1, extension_id=long_ext)["resourceId"]
+            == "pg-1"
+        )
+        assert (
+            store.lookup_operation_receipt(scope, operation_key=long_op_2, extension_id=long_ext)["resourceId"]
+            == "pg-2"
+        )
+    finally:
+        api_db.close()
+
+
+@pytest.mark.pg
+def test_r12_final_p1_04_compound_context_compact_classification_and_no_dup_recovery_pg15(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """[P1-04] Compound `context.compact.run` side-effect classification on PG15:
+    - Full success -> COMMITTED_SUCCESS (COMMITTED, 200)
+    - Partial with task HTTP 4xx/5xx -> COMMITTED_FAILURE (never COMMITTED_SUCCESS, preserves sideEffects)
+    - Partial with corrupt/invalid task response_json -> COMMITTED_FAILURE
+    - Partial with task IN_PROGRESS (completed_at IS NULL) -> IN_PROGRESS
+    - Partial with summary committed & task ABSENT -> OUTCOME_UNKNOWN (never COMMITTED_SUCCESS)
+    - ProductionContextService.compact() recovery produces zero duplicate messages or tasks
+    """
+    from aiagent_core.ui_customization_v2 import ProductionContextService, _build_downstream_op_key
+
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    api_db = Database(pg.dsn["api"])
+    try:
+        store = PostgresUiCustomizationV2Store(api_db)
+        rel_ctx = _activate_pg_ext(store, scope, "ext.context-meter")
+        art_sha = rel_ctx["artifactSha256"]
+        ext_id = "ext.context-meter"
+
+        space_id = uuid7()
+        channel_id = uuid7()
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "INSERT INTO agent.ui_spaces (id, tenant_id, owner_user_id, workspace_id, kind, name)"
+                " VALUES (%s, %s, %s, %s, 'personal', 'P1-04 Space')",
+                (space_id, scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            c.execute(
+                "INSERT INTO agent.ui_channels"
+                " (id, space_id, tenant_id, owner_user_id, workspace_id, kind, name, is_default)"
+                " VALUES (%s, %s, %s, %s, %s, 'main', 'P1-04 Channel', true)",
+                (channel_id, space_id, scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+
+        p_sha = canonical_sha256({"channelId": channel_id})
+
+        def _seed_summary(op_id: str) -> str:
+            msg_id = uuid7()
+            sum_key = _build_downstream_op_key("compact_msg", ext_id, op_id)
+            with dbs["owner"].tx() as c:
+                c.execute(
+                    "INSERT INTO agent.ui_messages"
+                    " (id, space_id, channel_id, tenant_id, owner_user_id, workspace_id, role, content, idempotency_key)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, 'system', '[summary]', %s)",
+                    (msg_id, space_id, channel_id, scope.tenant_id, scope.user_id, scope.workspace_id, sum_key),
+                )
+            return msg_id
+
+        def _seed_task_row(
+            op_id: str,
+            *,
+            http_status: int | None,
+            resp_json: Any,
+            completed: bool,
+        ) -> None:
+            task_key = _build_downstream_op_key("compact_task", ext_id, op_id)
+            with dbs["owner"].tx() as c:
+                c.execute(
+                    """
+                    INSERT INTO agent.api_idempotency (
+                        tenant_id, actor_user_id, operation_name, operation_key, request_sha256,
+                        response_http_status, response_json, completed_at, expires_at
+                    )
+                    VALUES (%s, %s, 'task.submit', %s, %s, %s, %s::jsonb, %s, now() + interval '1 day')
+                    """,
+                    (
+                        scope.tenant_id,
+                        scope.user_id,
+                        task_key,
+                        p_sha,
+                        http_status,
+                        json.dumps(resp_json) if resp_json is not None else None,
+                        datetime.now(UTC) if completed else None,
+                    ),
+                )
+
+        # Configure dispatcher with a task_dispatcher-bearing ProductionContextService so compact_task is required
+        dispatch_calls: list[str] = []
+
+        def _task_dispatcher(
+            sc: Scope, goal: str, *, profile: str = "default", idempotency_key: str = ""
+        ) -> dict[str, Any]:
+            del sc, goal, profile
+            dispatch_calls.append(idempotency_key)
+            tid = f"task-rec-{len(dispatch_calls)}"
+            with dbs["owner"].tx() as c:
+                c.execute(
+                    """
+                    INSERT INTO agent.api_idempotency (
+                        tenant_id, actor_user_id, operation_name, operation_key, request_sha256,
+                        response_http_status, response_json, completed_at, expires_at
+                    )
+                    VALUES (%s, %s, 'task.submit', %s, %s, 201, %s::jsonb, now(), now() + interval '1 day')
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (scope.tenant_id, scope.user_id, idempotency_key, p_sha, json.dumps({"taskId": tid})),
+                )
+            return {"taskId": tid}
+
+        ctx_svc = ProductionContextService(lambda: api_db, task_dispatcher=_task_dispatcher)
+        disp = CapabilityDispatcherV2(store=store, context_service=ctx_svc)
+
+        # --- Case A: Full success -> COMMITTED_SUCCESS ---
+        op_ok = f"op-p104-ok-{secrets.token_hex(4)}"
+        store.acquire_idempotency(
+            scope,
+            extension_id=ext_id,
+            idempotency_key=op_ok,
+            capability_id="context.compact.run",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+        )
+        msg_ok = _seed_summary(op_ok)
+        _seed_task_row(op_ok, http_status=201, resp_json={"taskId": "task-ok-1"}, completed=True)
+        rec_ok = disp.reconcile_unresolved_operation(scope, extension_id=ext_id, idempotency_key=op_ok)
+        assert rec_ok["status"] == "COMMITTED"
+        assert rec_ok["httpStatus"] == 200
+        assert rec_ok["outcomeClassification"] == "COMMITTED_SUCCESS"
+        assert rec_ok["resourceId"] == msg_ok
+        se_ok = {se["kind"]: se for se in rec_ok["sideEffects"]}
+        assert se_ok["compact_summary_message"]["outcomeClassification"] == "COMMITTED_SUCCESS"
+        assert se_ok["compact_task"]["outcomeClassification"] == "COMMITTED_SUCCESS"
+        assert se_ok["compact_task"]["resourceId"] == "task-ok-1"
+
+        # --- Case B: Partial success with task HTTP 500 -> COMMITTED_FAILURE ---
+        op_fail_500 = f"op-p104-500-{secrets.token_hex(4)}"
+        store.acquire_idempotency(
+            scope,
+            extension_id=ext_id,
+            idempotency_key=op_fail_500,
+            capability_id="context.compact.run",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+        )
+        msg_500 = _seed_summary(op_fail_500)
+        _seed_task_row(op_fail_500, http_status=500, resp_json={"error": "BOOM"}, completed=True)
+        rec_500 = disp.reconcile_unresolved_operation(scope, extension_id=ext_id, idempotency_key=op_fail_500)
+        assert rec_500["outcomeClassification"] == "COMMITTED_FAILURE"
+        assert rec_500["httpStatus"] == 500
+        assert rec_500["reconciliationStatus"] == "RECONCILED_FAILED"
+        se_500 = {se["kind"]: se for se in rec_500["sideEffects"]}
+        assert se_500["compact_summary_message"]["status"] == "COMMITTED"
+        assert se_500["compact_summary_message"]["resourceId"] == msg_500
+        assert se_500["compact_task"]["status"] == "FAILED"
+        assert se_500["compact_task"]["outcomeClassification"] == "COMMITTED_FAILURE"
+
+        # Verify persisted receipt via lookup_operation_receipt also reports COMMITTED_FAILURE
+        stored_500 = store.lookup_operation_receipt(scope, operation_key=op_fail_500, extension_id=ext_id)
+        assert stored_500["outcomeClassification"] == "COMMITTED_FAILURE"
+        assert stored_500["httpStatus"] == 500
+
+        # --- Case C: Partial success with corrupt/invalid task response_json (missing taskId) -> COMMITTED_FAILURE ---
+        op_corrupt = f"op-p104-corrupt-{secrets.token_hex(4)}"
+        store.acquire_idempotency(
+            scope,
+            extension_id=ext_id,
+            idempotency_key=op_corrupt,
+            capability_id="context.compact.run",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+        )
+        _seed_summary(op_corrupt)
+        _seed_task_row(op_corrupt, http_status=201, resp_json={"unexpected": True}, completed=True)
+        rec_corrupt = disp.reconcile_unresolved_operation(scope, extension_id=ext_id, idempotency_key=op_corrupt)
+        assert rec_corrupt["outcomeClassification"] == "COMMITTED_FAILURE"
+        assert rec_corrupt["httpStatus"] >= 400
+        se_corrupt = {se["kind"]: se for se in rec_corrupt["sideEffects"]}
+        assert se_corrupt["compact_task"]["outcomeClassification"] == "COMMITTED_FAILURE"
+
+        # --- Case D: Partial success with task IN_PROGRESS (completed_at IS NULL) -> IN_PROGRESS ---
+        op_inprog = f"op-p104-inprog-{secrets.token_hex(4)}"
+        store.acquire_idempotency(
+            scope,
+            extension_id=ext_id,
+            idempotency_key=op_inprog,
+            capability_id="context.compact.run",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+        )
+        _seed_summary(op_inprog)
+        _seed_task_row(op_inprog, http_status=None, resp_json=None, completed=False)
+        rec_inprog = disp.reconcile_unresolved_operation(scope, extension_id=ext_id, idempotency_key=op_inprog)
+        assert rec_inprog["status"] == "IN_PROGRESS"
+        assert rec_inprog["outcomeClassification"] == "IN_PROGRESS"
+        se_inprog = {se["kind"]: se for se in rec_inprog["sideEffects"]}
+        assert se_inprog["compact_summary_message"]["outcomeClassification"] == "COMMITTED_SUCCESS"
+        assert se_inprog["compact_task"]["outcomeClassification"] == "IN_PROGRESS"
+
+        # --- Case E: Partial success with summary committed & task ABSENT -> OUTCOME_UNKNOWN ---
+        op_absent = f"op-p104-absent-{secrets.token_hex(4)}"
+        store.acquire_idempotency(
+            scope,
+            extension_id=ext_id,
+            idempotency_key=op_absent,
+            capability_id="context.compact.run",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+        )
+        _seed_summary(op_absent)
+        rec_absent = disp.reconcile_unresolved_operation(
+            scope, extension_id=ext_id, idempotency_key=op_absent, mark_not_executed_if_absent=True
+        )
+        assert rec_absent["outcomeClassification"] == "OUTCOME_UNKNOWN"
+        assert rec_absent["status"] != "COMMITTED"
+        se_absent = {se["kind"]: se for se in rec_absent["sideEffects"]}
+        assert se_absent["compact_summary_message"]["outcomeClassification"] == "COMMITTED_SUCCESS"
+        assert se_absent["compact_task"]["status"] == "ABSENT"
+
+        # --- Case F: ProductionContextService.compact() recovery produces ZERO duplicate messages or tasks ---
+        op_recover = f"op-p104-rec-{secrets.token_hex(4)}"
+        before_calls = len(dispatch_calls)
+        first = ctx_svc.compact(scope, {"channelId": channel_id}, idempotency_key=op_recover, extension_id=ext_id)
+        second = ctx_svc.compact(scope, {"channelId": channel_id}, idempotency_key=op_recover, extension_id=ext_id)
+        assert first["summaryMessageId"] == second["summaryMessageId"]
+        assert first["taskId"] == second["taskId"]
+        # Task dispatcher called ONLY ONCE because second call reused committed api_idempotency row
+        assert len(dispatch_calls) == before_calls + 1
+
+        sum_key_rec = _build_downstream_op_key("compact_msg", ext_id, op_recover)
+        with dbs["owner"].tx() as c:
+            cnt = c.execute(
+                "SELECT count(*) AS cnt FROM agent.ui_messages WHERE tenant_id = %s AND idempotency_key = %s",
+                (scope.tenant_id, sum_key_rec),
+            ).fetchone()["cnt"]
+        assert int(cnt) == 1
     finally:
         api_db.close()
