@@ -10,9 +10,10 @@
 | PR `#168` Schema Version | **65** (`0063`–`0065` のみ追加、既適用 `0001`–`0062` および `0063`–`0065` は無変更、新規 Migration 追加なし) |
 | 固定比較 HEAD (React削除前) | `fc233984087634fbbaafdb8491576db7b00517ec` |
 | R11-Final Last Safety Hotfix 完了 HEAD (今回基準) | `1b2783320352d9fad29364146d01eb6d0722b147` |
+| R11-Final Idempotency & Receipt Closure 検証済み製品コード HEAD | `8c12ad17024ef1c34420b1f7716d5b75a575f4c8` |
 | 並行 PR `#169` (`integration/docker-first-selfhosting`) | `2cf93109a749af98617a3e654f336300b7f21670` (Schema 62、無断変更なし、`app.py` 競合は `GET /v1/system/status` に限定) |
-| 並行 PR `#170` (`integration/device-native-exec-fastsh`) | `e27fe8f11e35bea8a3c5ba05d6169965a8fcd438` (`device_routes.py` 等、今回変更と非重複・無断変更なし) |
-| 並行 PR `#171` (`integration/customization-platform-v2`) | `f2c31d1678ecb37e8cc641ffd11d34e2c4dd5d81` (Migration `0066` 使用、今回新規 Migration ゼロにより番号競合ゼロ、Customization UI/機能無変更) |
+| 並行 PR `#170` (`integration/device-native-exec-fastsh`) | `1583968c0193c567c9a6b584bd5245f4350ca3c7` (`device_routes.py` 等、今回変更と非重複・無断変更なし) |
+| 並行 PR `#171` (`integration/customization-platform-v2`) | `45c63b4a23c9a6f123d7e28e68719fc9cbbb5ad3` (Migration `0066` 使用、今回新規 Migration ゼロにより番号競合ゼロ、Customization UI/機能無変更) |
 
 ## 2. R11-Final Idempotency & Receipt Contract Closure (基準 HEAD `1b278332` 以降の是正)
 
@@ -40,11 +41,13 @@
 ## 3. 最終検証結果サマリ
 
 - **Rust Clippy (`--workspace --all-targets --locked -- -D warnings` & `wasm32-unknown-unknown`)**: PASS (0 warnings)
-- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **290 passed, 0 failed, 0 ignored**
-- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,949,738` B / gzip `703,429` B / SHA-256 `569962c5a7d51cbeb6d3a7f37496819352b4a79c865204015cd691ee3497ebd1`
+- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **291 passed, 0 failed, 0 ignored**
+- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,950,436` B / gzip `709,364` B / SHA-256 `a2845e8fc4351f8702fd689c8db635fc6f369490909f038a087f87c0367ce4a4`
 - **Backend Receipt API PG15 契約テスト (`backend/tests/test_idempotency_receipt_api.py`)**: **7 passed, 0 failed, 0 skipped**
-- **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: CI 実行で確認（全 28 件 = Receipt API 7 件 + R11 E2E/Contract 21 件）
-- **PR `#168` + PR `#169` (`2cf93109a749af98617a3e654f336300b7f21670`) 実 Docker 統合試験**: CI `docker-pr169-integration` で再実行確認
+- **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: **PASS**（CI Run `48458415878` / Job `148852333485`、全 28 件 PASS）
+- **PR `#168` + PR `#169` (`2cf93109a749af98617a3e654f336300b7f21670`) 実 Docker 統合試験**: **PASS**（CI Run `48458415878` / Job `148852333451`）
+- **全必須 PR CI チェック (`8c12ad17024ef1c34420b1f7716d5b75a575f4c8`)**: **21/21 PASS**（全 8 ワークフロー成功、有料 opt-in Windows/iOS 2 ジョブは `skipped` 維持）
+- **独立コードレビュー**: Round 1 (`NEEDS_FIX`: 2 P1 + 2 P2) -> Round 2 (`NEEDS_FIX`: 1 P2) -> Round 3 **PASS (0 P0, 0 P1, 0 P2)** on `8c12ad17024ef1c34420b1f7716d5b75a575f4c8`
 - **Zero-React 監査 (`audit/cross-contract/check_no_react_product.py`)**: PASS
 - **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`（未検証として記録維持、再実行なし）
 - **Guardrails**: `Cargo.toml` / `Cargo.lock` / `backend/migrations/0001..0065` 無変更 / React 不在 / PR `#169`・`#170`・`#171`・`main` 無変更 / 有料 OS ランナー不発火すべて遵守。

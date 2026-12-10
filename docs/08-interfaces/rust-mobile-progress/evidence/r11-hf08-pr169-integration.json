@@ -1,8 +1,8 @@
 {
-  "campaign": "R11-Final-Last-Safety-Hotfix",
+  "campaign": "R11-Final-Idempotency-And-Receipt-Contract-Closure",
   "kind": "isolated_pr169_integration_verification",
   "verified_at": "2026-12-10T01:32:03+00:00",
-  "base_branch_head_sha": "d3757ced865a92857d89c18fb35d223b60e90d5d",
+  "base_branch_head_sha": "8c12ad17024ef1c34420b1f7716d5b75a575f4c8",
   "pr169_ref": "refs/remotes/origin/pr-169",
   "pr169_head_sha": "2cf93109a749af98617a3e654f336300b7f21670",
   "previous_pr169_head_sha": "731b594cc84a167b69b36a5682377fff854aa37a",
@@ -88,8 +88,8 @@
   "real_docker_ci_verification": {
     "status": "PASSED",
     "runner": "ubuntu-latest",
-    "run_id": "48448331410",
-    "job_id": "148817752964",
+    "run_id": "48458415878",
+    "job_id": "148852333451",
     "artifact_id": "16355489470",
     "started_at": "2026-12-10T01:26:14Z",
     "finished_at": "2026-12-10T01:32:03Z",
@@ -97,7 +97,7 @@
     "pr169HeadSha": "2cf93109a749af98617a3e654f336300b7f21670",
     "pg15SchemaVersion": 65,
     "composeProfilesValidated": 7,
-    "wasmBytes": 2830857,
+    "wasmBytes": 2950436,
     "servicesBeforeAndAfterRestartHealthy": [
       "sentinel",
       "runtime",

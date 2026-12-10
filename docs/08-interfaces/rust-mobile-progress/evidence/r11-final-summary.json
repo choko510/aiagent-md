@@ -18,21 +18,22 @@
     "reactPreRemovalFixed": "fc233984087634fbbaafdb8491576db7b00517ec",
     "r11FinalLastSafetyHotfixHead": "1b2783320352d9fad29364146d01eb6d0722b147",
     "pr169Head": "2cf93109a749af98617a3e654f336300b7f21670",
-    "pr170Head": "e27fe8f11e35bea8a3c5ba05d6169965a8fcd438",
-    "pr171Head": "f2c31d1678ecb37e8cc641ffd11d34e2c4dd5d81"
+    "pr170Head": "1583968c0193c567c9a6b584bd5245f4350ca3c7",
+    "pr171Head": "45c63b4a23c9a6f123d7e28e68719fc9cbbb5ad3",
+    "verifiedProductCodeHead": "8c12ad17024ef1c34420b1f7716d5b75a575f4c8"
   },
   "wasmBundle": {
     "path": "client-ui-rs/dist/rust-web/pkg/client_app_web_bg.wasm",
-    "rawBytes": 2949738,
-    "gzipBytes": 703429,
-    "sha256": "569962c5a7d51cbeb6d3a7f37496819352b4a79c865204015cd691ee3497ebd1"
+    "rawBytes": 2950436,
+    "gzipBytes": 709364,
+    "sha256": "a2845e8fc4351f8702fd689c8db635fc6f369490909f038a087f87c0367ce4a4"
   },
   "verification": {
     "cargoClippyWasm": "PASS",
     "cargoClippyWorkspace": "PASS",
     "cargoTestWorkspaceLocked": {
       "status": "PASS",
-      "passed": 290,
+      "passed": 291,
       "failed": 0,
       "ignored": 0
     },
@@ -77,10 +78,38 @@
     "soak": {
       "full60mOnFinalHead": "SKIPPED_BY_USER_REQUEST",
       "skipNote": "Explicitly skipped by user; preserved as unverified without re-running."
+    },
+    "ciVerifiedOnProductHead": {
+      "headSha": "8c12ad17024ef1c34420b1f7716d5b75a575f4c8",
+      "requiredPrChecksPassed": 21,
+      "requiredPrChecksFailed": 0,
+      "optInPaidChecksSkipped": 2,
+      "runs": {
+        "rustMobileClientCiPr": "48458415878",
+        "rustMobileClientCiPush": "48458408097",
+        "backend": "48458415950",
+        "uiSpacesV8": "48458415925",
+        "agentRuntimeConformance": "48458415840",
+        "devFreeAiOffline": "48458415952",
+        "marketplaceMkt1": "48458415852",
+        "specificationAndContractAudits": "48458415953"
+      },
+      "keyJobsInRun48458415878": {
+        "webRustWasmRealPg15ChromiumE2e": "148852333485",
+        "isolatedPr168Pr169RealDockerIntegration": "148852333451",
+        "cleanSelfHostingDockerSmoke": "148852333479",
+        "rustCoreDesktopLinux": "148852333500",
+        "dockerWasmBuilderArtifactCheck": "148852333616",
+        "androidJniGradleDebugApk": "148852333271",
+        "windowsReleaseOptInSkipped": "148852334968",
+        "iosCffiOptInSkipped": "148852395743"
+      }
     }
   },
   "independentReview": {
     "lastSafetyHotfix": "PASS (0 P0, 0 P1, 0 P2)",
-    "idempotencyAndReceiptClosure": "PENDING_CI_AND_INDEPENDENT_REVIEW"
+    "idempotencyAndReceiptClosureRound1": "NEEDS_FIX (2 P1, 2 P2 — all closed in 831814a3)",
+    "idempotencyAndReceiptClosureRound2": "NEEDS_FIX (1 P2 Pending-eviction edge case — closed in 8c12ad17)",
+    "idempotencyAndReceiptClosureRound3": "PASS (0 P0, 0 P1, 0 P2 on 8c12ad17024ef1c34420b1f7716d5b75a575f4c8)"
   }
 }
