@@ -7,6 +7,7 @@ import ipaddress
 import os
 import shutil
 import socket
+import ssl
 import threading
 import urllib.error
 import urllib.parse
@@ -166,12 +167,12 @@ def _is_public_ip(ip_str: str) -> bool:
     )
 
 
-def validate_download_url(
+def _validate_and_resolve_download_url(
     url: str,
     *,
     resolver: Callable[..., list[Any]] | None = None,
-) -> str:
-    """Validate that `url` is HTTPS, on the host allowlist, and resolves only to public IPs."""
+) -> tuple[str, str, str]:
+    """Validate URL (HTTPS, port 443, allowlisted host, public IPs) and return ``(url, host, pinned_ip)``."""
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() != "https":
         raise AsrError(
@@ -185,6 +186,21 @@ def validate_download_url(
             "Credentials embedded in download URL are forbidden",
         )
 
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise AsrError(
+            AsrErrorCode.SSRF_BLOCKED,
+            f"Invalid port in model download URL: {exc}",
+        ) from exc
+
+    if explicit_port is not None and explicit_port != 443:
+        raise AsrError(
+            AsrErrorCode.SSRF_BLOCKED,
+            f"Only HTTPS port 443 is permitted for model downloads, got port {explicit_port}",
+            details={"port": explicit_port},
+        )
+
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not is_allowed_download_host(hostname):
         raise AsrError(
@@ -193,7 +209,7 @@ def validate_download_url(
             details={"host": hostname},
         )
 
-    port = parsed.port or 443
+    port = 443
     dns_resolver = socket.getaddrinfo if resolver is None else resolver
     try:
         infos = dns_resolver(hostname, port, type=socket.SOCK_STREAM)
@@ -212,6 +228,7 @@ def validate_download_url(
             details={"host": hostname},
         )
 
+    validated_ips: list[str] = []
     for info in infos:
         sockaddr = info[4]
         ip_str = str(sockaddr[0])
@@ -228,8 +245,19 @@ def validate_download_url(
                 f"Invalid IP address resolved for '{hostname}'",
                 details={"host": hostname},
             ) from exc
+        validated_ips.append(ip_str)
 
-    return url
+    return url, hostname, validated_ips[0]
+
+
+def validate_download_url(
+    url: str,
+    *,
+    resolver: Callable[..., list[Any]] | None = None,
+) -> str:
+    """Validate that `url` is HTTPS on port 443, on the host allowlist, and resolves only to public IPs."""
+    validated_url, _, _ = _validate_and_resolve_download_url(url, resolver=resolver)
+    return validated_url
 
 
 def _safe_join(base_dir: Path, *parts: str) -> Path:
@@ -273,6 +301,62 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         return None
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that dials a pre-validated IP while preserving TLS SNI and hostname verification."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ip: str,
+        sni_hostname: str,
+        context: ssl.SSLContext | None = None,
+        **kwargs: Any,
+    ) -> None:
+        ssl_ctx = context if context is not None else ssl.create_default_context()
+        super().__init__(host, port=port or 443, context=ssl_ctx, **kwargs)
+        self._pinned_ip = pinned_ip
+        self._sni_hostname = sni_hostname
+        self._ssl_ctx = ssl_ctx
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            getattr(self, "source_address", None),
+        )
+        self.sock = self._ssl_ctx.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler that pins connections to the DNS-validated IP to prevent DNS rebinding TOCTOU."""
+
+    def __init__(self, *, pinned_ip: str, sni_hostname: str, context: ssl.SSLContext | None = None) -> None:
+        ssl_ctx = context if context is not None else ssl.create_default_context()
+        super().__init__(context=ssl_ctx)
+        self._pinned_ip = pinned_ip
+        self._sni_hostname = sni_hostname
+        self._ssl_ctx = ssl_ctx
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        pinned_ip = self._pinned_ip
+        sni_hostname = self._sni_hostname
+        ssl_ctx = self._ssl_ctx
+
+        def _factory(host: str, **kwargs: Any) -> _PinnedHTTPSConnection:
+            kwargs.pop("context", None)
+            return _PinnedHTTPSConnection(
+                host,
+                pinned_ip=pinned_ip,
+                sni_hostname=sni_hostname,
+                context=ssl_ctx,
+                **kwargs,
+            )
+
+        return self.do_open(_factory, req)
 
 
 class AsrModelManager:
@@ -409,12 +493,15 @@ class AsrModelManager:
         *,
         range_start: int = 0,
     ) -> tuple[http.client.HTTPResponse, int]:
-        opener = urllib.request.build_opener(_NoRedirectHandler)
         current_url = url
 
         for _ in range(MAX_REDIRECTS + 1):
-            validate_download_url(current_url, resolver=self._dns_resolver)
-            headers: dict[str, str] = {"User-Agent": "aiagent-multimodal-asr/1.0"}
+            _, hostname, pinned_ip = _validate_and_resolve_download_url(current_url, resolver=self._dns_resolver)
+            opener = urllib.request.build_opener(
+                _NoRedirectHandler,
+                _PinnedHTTPSHandler(pinned_ip=pinned_ip, sni_hostname=hostname),
+            )
+            headers: dict[str, str] = {"User-Agent": "aiagent-multimodal-asr/1.0", "Host": hostname}
             if range_start > 0:
                 headers["Range"] = f"bytes={range_start}-"
             req = urllib.request.Request(current_url, headers=headers, method="GET")  # noqa: S310

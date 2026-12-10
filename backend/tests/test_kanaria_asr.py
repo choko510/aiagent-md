@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import socket
 import subprocess
 import threading
 import time
@@ -190,6 +191,8 @@ class _StubProvider:
 class _StubScope:
     tenant_id: str = "tenant-a"
     user_id: str = "user-1"
+    is_operator: bool = False
+    role: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -966,7 +969,7 @@ class TestRealtimeAgentBridgeAndWorker:
 
 class TestFastApiAsrRoutes:
     def test_asr_http_and_websocket_routes(self, tmp_path: Path) -> None:
-        current_scope = _StubScope(tenant_id="tenant-a", user_id="user-1")
+        current_scope = _StubScope(tenant_id="tenant-a", user_id="user-1", is_operator=True)
 
         def _scope_dep() -> _StubScope:
             return current_scope
@@ -981,7 +984,7 @@ class TestFastApiAsrRoutes:
             enabled=True,
             registry=reg,
             scheduler=scheduler,
-            vad_backend=EnergyVad(energy_threshold=0.02),
+            vad_backend_factory=lambda: EnergyVad(energy_threshold=0.02),
         )
 
         app = FastAPI()
@@ -1050,8 +1053,16 @@ class TestFastApiAsrRoutes:
             assert r_job_denied.status_code == 404
             current_scope.tenant_id = "tenant-a"
 
-            # WS /v1/asr/realtime
-            with client.websocket_connect("/v1/asr/realtime?tenant_id=tenant-a&user_id=user-1&language=ja") as ws:
+            # Mint short-lived WS ticket & connect to WS /v1/asr/realtime
+            r_ticket = client.post("/v1/asr/realtime/ticket")
+            assert r_ticket.status_code == 200
+            ticket_token = r_ticket.json()["ticket"]
+            assert isinstance(ticket_token, str) and len(ticket_token) >= 16
+
+            with client.websocket_connect(
+                "/v1/asr/realtime?language=ja",
+                headers={"x-asr-ticket": ticket_token},
+            ) as ws:
                 started = ws.receive_json()
                 assert started["eventKind"] == "session_started"
 
@@ -1067,6 +1078,386 @@ class TestFastApiAsrRoutes:
                         break
                 assert any(e.get("eventKind") == "utterance_final" for e in collected)
                 ws.send_text(json.dumps({"type": "close"}))
+
+
+# ---------------------------------------------------------------------------
+# 6b. Review C Security & Reliability Regressions (Wave 9)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewCSecurityAndReliabilityRegressions:
+    def _build_api_client(
+        self,
+        tmp_path: Path,
+        *,
+        scope: _StubScope,
+        cfg: AsrConfig | None = None,
+        operator_auth: Any = None,
+    ) -> tuple[FastAPI, AsrRuntimeContainer, _StubProvider]:
+        eff_cfg = cfg or AsrConfig(
+            model_cache_dir=tmp_path,
+            vad_min_speech_ms=96,
+            vad_min_silence_ms=128,
+            vad_speech_pad_ms=32,
+        )
+        provider = _StubProvider(provider_id="kanaria", text="セキュア文字起こし")
+        reg = AsrProviderRegistry()
+        reg.register(provider)
+        scheduler = AsrInferenceScheduler(provider, config=eff_cfg)
+        container = AsrRuntimeContainer(
+            config=eff_cfg,
+            enabled=True,
+            registry=reg,
+            scheduler=scheduler,
+            vad_backend_factory=lambda: EnergyVad(energy_threshold=0.02),
+        )
+        app = FastAPI()
+        app.include_router(build_asr_router(lambda: scope, container=container, operator_auth=operator_auth))
+        return app, container, provider
+
+    def test_ws_rejects_unauthenticated_query_params_cross_origin_and_replay(self, tmp_path: Path) -> None:
+        from starlette.websockets import WebSocketDisconnect
+
+        scope = _StubScope(tenant_id="tenant-a", user_id="user-1", is_operator=False)
+        app, _container, _provider = self._build_api_client(tmp_path, scope=scope)
+
+        with TestClient(app) as client:
+            # 1. Missing ticket rejected before accept
+            with pytest.raises(WebSocketDisconnect) as exc_unauth:
+                with client.websocket_connect("/v1/asr/realtime?language=ja"):
+                    pass
+            assert exc_unauth.value.code == 1008
+
+            # Mint valid ticket
+            r_ticket = client.post("/v1/asr/realtime/ticket")
+            assert r_ticket.status_code == 200
+            ticket = r_ticket.json()["ticket"]
+
+            # 2. Forbidden query params rejected even with valid ticket header
+            for bad_qs in (
+                "tenant_id=tenant-a&language=ja",
+                "user_id=user-1&language=ja",
+                f"ticket={ticket}&language=ja",
+            ):
+                with pytest.raises(WebSocketDisconnect) as exc_qs:
+                    with client.websocket_connect(
+                        f"/v1/asr/realtime?{bad_qs}",
+                        headers={"x-asr-ticket": ticket},
+                    ):
+                        pass
+                assert exc_qs.value.code == 1008
+
+            # 3. Cross-origin Origin header rejected
+            with pytest.raises(WebSocketDisconnect) as exc_origin:
+                with client.websocket_connect(
+                    "/v1/asr/realtime?language=ja",
+                    headers={"x-asr-ticket": ticket, "origin": "https://evil.example"},
+                ):
+                    pass
+            assert exc_origin.value.code == 1008
+
+            # 4. Valid same-origin connection succeeds and consumes ticket
+            with client.websocket_connect(
+                "/v1/asr/realtime?language=ja",
+                headers={"x-asr-ticket": ticket, "origin": "http://testserver"},
+            ) as ws:
+                started = ws.receive_json()
+                assert started["eventKind"] == "session_started"
+                ws.send_text(json.dumps({"type": "close"}))
+
+            # 5. Single-use ticket replay rejected
+            with pytest.raises(WebSocketDisconnect) as exc_replay:
+                with client.websocket_connect(
+                    "/v1/asr/realtime?language=ja",
+                    headers={"x-asr-ticket": ticket},
+                ):
+                    pass
+            assert exc_replay.value.code == 1008
+
+    def test_ws_accepts_subprotocol_ticket_and_rejects_oversized_frame(self, tmp_path: Path) -> None:
+        from starlette.websockets import WebSocketDisconnect
+
+        scope = _StubScope(tenant_id="tenant-a", user_id="user-1", is_operator=False)
+        app, _container, _provider = self._build_api_client(tmp_path, scope=scope)
+
+        with TestClient(app) as client:
+            ticket = client.post("/v1/asr/realtime/ticket").json()["ticket"]
+            with client.websocket_connect(
+                "/v1/asr/realtime?language=ja",
+                subprotocols=[f"asr-ticket.{ticket}"],
+            ) as ws:
+                started = ws.receive_json()
+                assert started["eventKind"] == "session_started"
+                ws.send_bytes(b"\x00" * (262_144 + 64))
+                with pytest.raises(WebSocketDisconnect) as exc_big:
+                    ws.receive_json()
+                assert exc_big.value.code == 1009
+
+    def test_operator_endpoints_fail_closed_403_and_accept_operator_token(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scope = _StubScope(tenant_id="tenant-a", user_id="user-1", is_operator=False)
+        app, _container, _provider = self._build_api_client(tmp_path, scope=scope)
+
+        with TestClient(app) as client:
+            assert client.get("/v1/asr/metrics").status_code == 403
+            assert client.patch("/v1/asr/config", json={"beam_width": 3}).status_code == 403
+            assert client.post("/v1/asr/models/kanaria-v1.0-int8/download").status_code == 403
+            assert client.delete("/v1/asr/models/kanaria-v1.0-int8").status_code == 403
+
+            # Token header matching AIAGENT_ASR_OPERATOR_TOKEN grants access
+            monkeypatch.setenv("AIAGENT_ASR_OPERATOR_TOKEN", "s3cr3t-op-token")
+            assert client.get("/v1/asr/metrics", headers={"X-ASR-Operator-Token": "wrong"}).status_code == 403
+            r_ok = client.get("/v1/asr/metrics", headers={"X-ASR-Operator-Token": "s3cr3t-op-token"})
+            assert r_ok.status_code == 200
+
+            # Role-based operator also succeeds
+            scope.role = "admin"
+            assert client.get("/v1/asr/metrics").status_code == 200
+
+    def test_same_tenant_cross_user_dedup_isolation(self, tmp_path: Path) -> None:
+        cfg = AsrConfig(model_cache_dir=tmp_path, vad_min_speech_ms=96, vad_min_silence_ms=128, vad_speech_pad_ms=32)
+        provider = _StubProvider(provider_id="kanaria", text="ユーザー分離テスト")
+        reg = AsrProviderRegistry()
+        reg.register(provider)
+        scheduler = AsrInferenceScheduler(provider, config=cfg)
+        svc = TranscriptionService(
+            registry=reg,
+            scheduler=scheduler,
+            config=cfg,
+            vad_backend=EnergyVad(energy_threshold=0.02),
+        )
+        wav_path = _write_wav(
+            tmp_path / "shared.wav",
+            np.concatenate([np.zeros(4000, dtype=np.float32), _make_sine_f32(0.5, amp=0.3)]),
+            sample_rate=16000,
+        )
+
+        async def _run() -> None:
+            r1 = await svc.transcribe(
+                TranscriptionRequest(audio_path=wav_path, language="ja"), tenant_id="t1", user_id="u1"
+            )
+            r2 = await svc.transcribe(
+                TranscriptionRequest(audio_path=wav_path, language="ja"), tenant_id="t1", user_id="u2"
+            )
+            r1_again = await svc.transcribe(
+                TranscriptionRequest(audio_path=wav_path, language="ja"), tenant_id="t1", user_id="u1"
+            )
+            assert r1.text == "ユーザー分離テスト"
+            assert r2.text == "ユーザー分離テスト"
+            assert r1_again.text == "ユーザー分離テスト"
+            # User 1 and User 2 must not share dedup cache entries (2 calls, not 1)
+            assert provider.transcribe_calls == 2
+            await scheduler.shutdown()
+
+        asyncio.run(_run())
+
+    def test_atomic_config_patch_rollback_and_realtime_disable_propagation(self, tmp_path: Path) -> None:
+        scope = _StubScope(tenant_id="tenant-a", user_id="user-1", is_operator=True)
+        app, container, _provider = self._build_api_client(tmp_path, scope=scope)
+
+        with TestClient(app) as client:
+            orig_beam = container.config.beam_width
+            # Valid beam_width paired with invalid vad_threshold must roll back atomically
+            r_bad = client.patch("/v1/asr/config", json={"beam_width": 7, "vad_threshold": 2.5})
+            assert r_bad.status_code == 400
+            assert container.config.beam_width == orig_beam
+
+            # Disabling ASR propagates to realtime_manager too
+            r_off = client.patch("/v1/asr/config", json={"enabled": False})
+            assert r_off.status_code == 200
+            assert container.enabled is False
+            assert container.realtime_manager._enabled is False  # noqa: SLF001
+
+    def test_transcription_upload_validation_and_cross_tenant_cancel(self, tmp_path: Path) -> None:
+        scope = _StubScope(tenant_id="tenant-a", user_id="user-1", is_operator=True)
+        cfg = AsrConfig(
+            model_cache_dir=tmp_path,
+            max_input_bytes=1024,
+            vad_min_speech_ms=96,
+            vad_min_silence_ms=128,
+            vad_speech_pad_ms=32,
+        )
+        app, _container, _provider = self._build_api_client(tmp_path, scope=scope, cfg=cfg)
+
+        with TestClient(app) as client:
+            # Empty upload -> 400
+            r_empty = client.post("/v1/asr/transcriptions", files={"file": ("empty.wav", b"", "audio/wav")})
+            assert r_empty.status_code == 400
+
+            # Oversized upload -> 413
+            r_big = client.post("/v1/asr/transcriptions", files={"file": ("big.wav", b"x" * 2048, "audio/wav")})
+            assert r_big.status_code == 413
+
+            # Cross-tenant cancel -> 404
+            r_cancel = client.post("/v1/asr/transcriptions/nonexistent-job/cancel")
+            assert r_cancel.status_code == 404
+
+    def test_audio_bytes_extension_validation_and_duration_cap(self, tmp_path: Path) -> None:
+        cfg = AsrConfig(
+            model_cache_dir=tmp_path,
+            max_audio_duration_seconds=1.0,
+            vad_min_speech_ms=96,
+            vad_min_silence_ms=128,
+            vad_speech_pad_ms=32,
+        )
+        provider = _StubProvider(provider_id="kanaria", text="ok")
+        reg = AsrProviderRegistry()
+        reg.register(provider)
+        scheduler = AsrInferenceScheduler(provider, config=cfg)
+        svc = TranscriptionService(
+            registry=reg,
+            scheduler=scheduler,
+            config=cfg,
+            vad_backend=EnergyVad(energy_threshold=0.02),
+        )
+
+        wav_path = _write_wav(tmp_path / "long.wav", _make_sine_f32(2.0, amp=0.3), sample_rate=16000)
+        wav_bytes = wav_path.read_bytes()
+
+        async def _run() -> None:
+            for bad_ext in ("../evil.wav", ".exe", "wav/bad"):
+                with pytest.raises(AsrError) as exc_ext:
+                    await svc.transcribe(
+                        TranscriptionRequest(
+                            audio_bytes=wav_bytes,
+                            language="ja",
+                            metadata={"extension": bad_ext},
+                        )
+                    )
+                assert exc_ext.value.code is AsrErrorCode.UNSUPPORTED_FORMAT
+
+            with pytest.raises(AsrError) as exc_dur:
+                await svc.transcribe(
+                    TranscriptionRequest(
+                        audio_bytes=wav_bytes,
+                        language="ja",
+                        metadata={"extension": ".wav"},
+                    )
+                )
+            assert exc_dur.value.code is AsrErrorCode.AUDIO_TOO_LONG
+            await scheduler.shutdown()
+
+        asyncio.run(_run())
+
+    def test_agent_bridge_max_chars_enforced_on_segments_and_summary(self) -> None:
+        segs = tuple(
+            TranscriptionSegment(text=f"発話{i:02d} " + ("あ" * 30), start_seconds=float(i), end_seconds=float(i + 1))
+            for i in range(10)
+        )
+        result = TranscriptionResult(
+            text=" ".join(s.text for s in segs),
+            language="ja",
+            provider_id="kanaria",
+            provider_kind=AsrProviderKind.LOCAL,
+            model_id="kanaria-v1.0-int8",
+            duration_seconds=10.0,
+            processing_seconds=0.1,
+            decoding_mode=AsrDecodingMode.GREEDY,
+            segments=segs,
+            untrusted_data=True,
+        )
+        payload = format_transcript_for_agent(result, max_chars=120)
+        assert payload["truncated"] is True
+        assert len(payload["summaryText"]) <= 120
+        assert len(payload["segments"]) < len(segs)
+        reconstructed = "\n".join(f"[{s['citation']}] {s['text']}" for s in payload["segments"])
+        assert len(reconstructed) <= 120
+
+    def test_model_manager_rejects_non_443_port(self) -> None:
+        def _fake_resolver(_host: str, port: int, **_kwargs: Any) -> list[Any]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        assert validate_download_url("https://huggingface.co/model.onnx", resolver=_fake_resolver)
+        assert validate_download_url("https://huggingface.co:443/model.onnx", resolver=_fake_resolver)
+        with pytest.raises(AsrError) as exc_info:
+            validate_download_url("https://huggingface.co:8443/model.onnx", resolver=_fake_resolver)
+        assert exc_info.value.code is AsrErrorCode.SSRF_BLOCKED
+
+    def test_vad_segmenter_nan_rejection_non_512_buffering_and_small_max_utterance(self) -> None:
+        seg = VadSegmenter(
+            EnergyVad(energy_threshold=0.05),
+            min_speech_ms=64,
+            min_silence_ms=96,
+            speech_pad_ms=32,
+            max_utterance_ms=500,
+        )
+        # NaN samples rejected
+        bad = np.zeros(512, dtype=np.float32)
+        bad[10] = float("nan")
+        with pytest.raises(AsrError) as exc_nan:
+            seg.process_chunk(bad)
+        assert exc_nan.value.code is AsrErrorCode.INVALID_AUDIO
+
+        # Non-512-sample chunks buffered cleanly without dropping samples
+        speech = _make_sine_f32(1.2, amp=0.35)
+        emitted = []
+        for idx in range(0, len(speech), 300):
+            emitted.extend(seg.process_chunk(speech[idx : idx + 300]))
+        emitted.extend(seg.flush())
+        assert len(emitted) >= 2
+        # Small max_utterance_ms should not thrash into dozens of tiny fragments
+        assert len(emitted) <= 6
+
+    def test_scheduler_immediate_queued_cancel_and_timeout_not_double_counted(self, tmp_path: Path) -> None:
+        cfg = AsrConfig(model_cache_dir=tmp_path)
+        provider = _StubProvider(provider_id="kanaria", text="slow", delay_seconds=0.35)
+        scheduler = AsrInferenceScheduler(provider, config=cfg)
+
+        async def _run() -> None:
+            try:
+                # 1. Queued job cancelled while worker is busy wakes immediately
+                blocker = asyncio.create_task(
+                    scheduler.submit(
+                        TranscriptionRequest(
+                            audio_samples=_make_sine_f32(0.1),
+                            sample_rate=16000,
+                            priority=AsrJobPriority.BATCH,
+                        ),
+                    )
+                )
+                await asyncio.sleep(0.03)
+                tok = CancellationToken()
+                queued = asyncio.create_task(
+                    scheduler.submit(
+                        TranscriptionRequest(
+                            audio_samples=_make_sine_f32(0.1),
+                            sample_rate=16000,
+                            priority=AsrJobPriority.BATCH,
+                            cancellation_token=tok,
+                        ),
+                    )
+                )
+                await asyncio.sleep(0.02)
+                t0 = time.monotonic()
+                tok.cancel("immediate")
+                with pytest.raises(AsrError) as exc_cancel:
+                    await queued
+                elapsed = time.monotonic() - t0
+                assert exc_cancel.value.code is AsrErrorCode.CANCELLED
+                assert elapsed < 0.25
+                await blocker
+
+                # 2. Timeout must NOT double-count jobs_cancelled
+                before_cancelled = scheduler.metrics.snapshot()["jobs_cancelled"]
+                before_timed_out = scheduler.metrics.snapshot()["jobs_timed_out"]
+                with pytest.raises(AsrError) as exc_timeout:
+                    await scheduler.submit(
+                        TranscriptionRequest(
+                            audio_samples=_make_sine_f32(0.1),
+                            sample_rate=16000,
+                            priority=AsrJobPriority.INTERACTIVE,
+                            timeout_seconds=0.05,
+                        ),
+                    )
+                assert exc_timeout.value.code is AsrErrorCode.TIMEOUT
+                snap = scheduler.metrics.snapshot()
+                assert snap["jobs_timed_out"] == before_timed_out + 1
+                assert snap["jobs_cancelled"] == before_cancelled
+            finally:
+                await scheduler.shutdown()
+
+        asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

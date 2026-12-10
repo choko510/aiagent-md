@@ -36,6 +36,7 @@ from aiagent_multimodal.asr.kanaria import KanariaAsrProvider
 from aiagent_multimodal.asr.model_manager import AsrModelManager
 from aiagent_multimodal.asr.observability import AsrMetrics
 from aiagent_multimodal.asr.preprocessor import (
+    SUPPORTED_MEDIA_EXTENSIONS,
     TARGET_SAMPLE_RATE_HZ,
     MediaProbeInfo,
     probe_media,
@@ -123,7 +124,8 @@ class _MutableJobEntry:
         )
 
 
-_DedupKey = tuple[str, str, str, str, str, str, int | None]
+_ITER_SENTINEL: object = object()
+_DedupKey = tuple[str, str, str, str, str, str, str, str, int | None]
 
 
 class TranscriptionService:
@@ -422,9 +424,20 @@ class TranscriptionService:
                         AsrErrorCode.AUDIO_TOO_LONG,
                         f"Audio payload ({len(request.audio_bytes)} bytes) exceeds max_input_bytes.",
                     )
-                ext = request.metadata.get("extension", ".wav")
-                if not ext.startswith("."):
-                    ext = f".{ext}"
+                raw_ext = str(request.metadata.get("extension", ".wav")).strip().lower()
+                if not raw_ext or "/" in raw_ext or "\\" in raw_ext or "\x00" in raw_ext or ".." in raw_ext:
+                    raise AsrError(
+                        AsrErrorCode.UNSUPPORTED_FORMAT,
+                        f"Unsupported or unsafe audio extension {raw_ext!r}.",
+                        details={"extension": raw_ext},
+                    )
+                ext = raw_ext if raw_ext.startswith(".") else f".{raw_ext}"
+                if ext not in SUPPORTED_MEDIA_EXTENSIONS:
+                    raise AsrError(
+                        AsrErrorCode.UNSUPPORTED_FORMAT,
+                        f"Unsupported audio extension {ext!r}.",
+                        details={"extension": ext},
+                    )
                 with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
                     tf.write(request.audio_bytes)
                     temp_path = Path(tf.name)
@@ -434,6 +447,14 @@ class TranscriptionService:
                     raise AsrError(AsrErrorCode.INVALID_AUDIO, "Audio payload contains no audio streams.")
                 if probe.duration_ms is not None:
                     total_seconds = probe.duration_ms / 1000.0
+                    if total_seconds > self._config.max_audio_duration_seconds:
+                        raise AsrError(
+                            AsrErrorCode.AUDIO_TOO_LONG,
+                            (
+                                f"Audio duration ({total_seconds:.1f}s) exceeds maximum "
+                                f"({self._config.max_audio_duration_seconds:.1f}s)."
+                            ),
+                        )
                 content_sha256 = hashlib.sha256(request.audio_bytes).hexdigest()
             else:
                 raise AsrError(
@@ -443,9 +464,11 @@ class TranscriptionService:
 
             dedup_key: _DedupKey = (
                 eff_tenant,
+                eff_user,
                 content_sha256,
                 provider.provider_id,
                 self._config.model_id,
+                provider.capabilities.model_version,
                 request.language,
                 decoding_mode.value,
                 audio_track_index,
@@ -542,11 +565,30 @@ class TranscriptionService:
                 )
 
             if pcm_arr is not None:
-                chunk_iter: Iterator[NDArray[np.float32]] = _iter_pcm_chunks(
+                for chunk in _iter_pcm_chunks(
                     pcm_arr,
                     sample_rate_hz=request.sample_rate,
                     chunk_samples=VAD_CHUNK_SAMPLES,
-                )
+                ):
+                    token.raise_if_cancelled()
+                    if time.monotonic() > deadline:
+                        raise AsrError(
+                            AsrErrorCode.TIMEOUT,
+                            f"Transcription job '{jid}' timed out after {timeout_seconds}s.",
+                            retryable=True,
+                        )
+                    for utt in segmenter.process_chunk(chunk):
+                        await _transcribe_utterance(utt.pcm_f32, utt.start_ms, utt.end_ms)
+                    if (
+                        segmenter.sample_offset / float(TARGET_SAMPLE_RATE_HZ)
+                    ) > self._config.max_audio_duration_seconds:
+                        raise AsrError(
+                            AsrErrorCode.AUDIO_TOO_LONG,
+                            (
+                                f"Streamed audio duration exceeds maximum "
+                                f"({self._config.max_audio_duration_seconds:.1f}s)."
+                            ),
+                        )
             else:
                 assert resolved_path is not None
                 chunk_iter = stream_pcm_16k_mono(
@@ -556,17 +598,35 @@ class TranscriptionService:
                     cancel_token=token,
                     timeout_seconds=max(1.0, deadline - time.monotonic()),
                 )
-
-            for chunk in chunk_iter:
-                token.raise_if_cancelled()
-                if time.monotonic() > deadline:
-                    raise AsrError(
-                        AsrErrorCode.TIMEOUT,
-                        f"Transcription job '{jid}' timed out after {timeout_seconds}s.",
-                        retryable=True,
-                    )
-                for utt in segmenter.process_chunk(chunk):
-                    await _transcribe_utterance(utt.pcm_f32, utt.start_ms, utt.end_ms)
+                try:
+                    while True:
+                        token.raise_if_cancelled()
+                        if time.monotonic() > deadline:
+                            raise AsrError(
+                                AsrErrorCode.TIMEOUT,
+                                f"Transcription job '{jid}' timed out after {timeout_seconds}s.",
+                                retryable=True,
+                            )
+                        nxt = await asyncio.to_thread(next, chunk_iter, _ITER_SENTINEL)
+                        if nxt is _ITER_SENTINEL:
+                            break
+                        assert isinstance(nxt, np.ndarray)
+                        for utt in segmenter.process_chunk(nxt):
+                            await _transcribe_utterance(utt.pcm_f32, utt.start_ms, utt.end_ms)
+                        if (
+                            segmenter.sample_offset / float(TARGET_SAMPLE_RATE_HZ)
+                        ) > self._config.max_audio_duration_seconds:
+                            raise AsrError(
+                                AsrErrorCode.AUDIO_TOO_LONG,
+                                (
+                                    f"Streamed audio duration exceeds maximum "
+                                    f"({self._config.max_audio_duration_seconds:.1f}s)."
+                                ),
+                            )
+                finally:
+                    close_fn = getattr(chunk_iter, "close", None)
+                    if callable(close_fn):
+                        close_fn()
 
             for utt in segmenter.flush():
                 await _transcribe_utterance(utt.pcm_f32, utt.start_ms, utt.end_ms)

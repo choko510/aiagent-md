@@ -7,7 +7,8 @@ if unavailable.
 Provenance:
     `PredictorCache` and frame-synchronous RNN-T beam search are selectively
     adapted from `Parakeet-Inc/Parapper-ASR`
-    `crates/parapper-models/src/asr/rnnt/frame_search.rs` (MIT License).
+    `crates/parapper-models/src/asr/decoder/rnnt/frame_search.rs`
+    @ `88f91f47b455d60bb4bba8e6362e25aaa4324c65` (MIT License).
 """
 
 from __future__ import annotations
@@ -131,7 +132,8 @@ class PredictorCache:
     """Bounded LRU cache for RNN-T predictor (decoder) outputs keyed by token context.
 
     Selectively adapted from `Parakeet-Inc/Parapper-ASR`
-    `crates/parapper-models/src/asr/rnnt/frame_search.rs` (MIT License).
+    `crates/parapper-models/src/asr/decoder/rnnt/frame_search.rs`
+    @ `88f91f47b455d60bb4bba8e6362e25aaa4324c65` (MIT License).
     """
 
     def __init__(
@@ -387,7 +389,11 @@ class KanariaAsrProvider:
             or decoding_meta.get("decoder_initial_context")
             or rnnt_meta.get("decoder_initial_context")
         )
-        if isinstance(raw_ctx, list) and raw_ctx and all(isinstance(v, int) for v in raw_ctx):
+        if (
+            isinstance(raw_ctx, list)
+            and raw_ctx
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_ctx)
+        ):
             initial_context = tuple(int(v) for v in raw_ctx)
         else:
             initial_context = DEFAULT_DECODER_INITIAL_CONTEXT
@@ -400,7 +406,9 @@ class KanariaAsrProvider:
             else rnnt_meta.get("max_symbols_per_frame")
         )
         max_symbols = (
-            int(raw_max_sym) if isinstance(raw_max_sym, int) and raw_max_sym >= 1 else DEFAULT_MAX_SYMBOLS_PER_FRAME
+            int(raw_max_sym)
+            if isinstance(raw_max_sym, int) and not isinstance(raw_max_sym, bool) and raw_max_sym >= 1
+            else DEFAULT_MAX_SYMBOLS_PER_FRAME
         )
         return initial_context, max_symbols
 
@@ -425,6 +433,20 @@ class KanariaAsrProvider:
 
                 if not isinstance(model_meta, dict):
                     raise AsrError(AsrErrorCode.MODEL_CORRUPT, "model.json root must be a JSON object")
+
+                raw_rnnt_meta = model_meta.get("rnnt")
+                rnnt_sub: dict[str, Any] = raw_rnnt_meta if isinstance(raw_rnnt_meta, dict) else {}
+                raw_dec_meta = model_meta.get("decoding")
+                dec_sub: dict[str, Any] = raw_dec_meta if isinstance(raw_dec_meta, dict) else {}
+                for key, expected in (("vocab_size", EXPECTED_VOCAB_SIZE), ("blank_id", EXPECTED_BLANK_ID)):
+                    for container in (model_meta, rnnt_sub, dec_sub):
+                        if key in container and container[key] is not None:
+                            val = container[key]
+                            if isinstance(val, bool) or not isinstance(val, int) or val != expected:
+                                raise AsrError(
+                                    AsrErrorCode.MODEL_CORRUPT,
+                                    f"model.json {key} mismatch: expected {expected}, got {val!r}",
+                                )
 
                 tokens = self._load_and_validate_tokens(model_dir / "tokens.txt")
                 initial_context, max_symbols = self._parse_decoding_meta(model_meta)
@@ -474,6 +496,23 @@ class KanariaAsrProvider:
                 if len(join_in) != 2 or len(join_out) != 1:
                     raise AsrError(AsrErrorCode.MODEL_CORRUPT, "Joiner ONNX session must have 2 inputs and 1 output")
 
+                def _check_static_dim(shape: Any, axis: int, expected_dim: int, label: str) -> None:
+                    if not isinstance(shape, (list, tuple)) or len(shape) <= axis:
+                        return
+                    dim_val = shape[axis]
+                    if isinstance(dim_val, int) and not isinstance(dim_val, bool) and dim_val != expected_dim:
+                        raise AsrError(
+                            AsrErrorCode.MODEL_CORRUPT,
+                            f"ONNX static dimension mismatch for {label} axis {axis}: "
+                            f"expected {expected_dim}, got {dim_val}",
+                        )
+
+                _check_static_dim(enc_sess.get_inputs()[0].shape, 2, 80, f"{encoder_filename} input[0]")
+                _check_static_dim(dec_sess.get_inputs()[0].shape, 1, len(initial_context), "decoder.onnx input[0]")
+                _check_static_dim(join_sess.get_inputs()[0].shape, 1, 512, "joiner.onnx input[0]")
+                _check_static_dim(join_sess.get_inputs()[1].shape, 1, 512, "joiner.onnx input[1]")
+                _check_static_dim(join_sess.get_outputs()[0].shape, 1, EXPECTED_VOCAB_SIZE, "joiner.onnx output[0]")
+
                 self._encoder_session = enc_sess
                 self._decoder_session = dec_sess
                 self._joiner_session = join_sess
@@ -520,8 +559,12 @@ class KanariaAsrProvider:
             out_lens = np.asarray(outputs[1]).reshape(-1)
             if out_lens.size > 0:
                 valid_len = int(out_lens[0])
-                if 0 <= valid_len <= enc_out.shape[0]:
-                    enc_out = enc_out[:valid_len]
+                if valid_len < 0 or valid_len > enc_out.shape[0]:
+                    raise AsrError(
+                        AsrErrorCode.INFERENCE_FAILED,
+                        f"Encoder returned invalid output length {valid_len} for tensor length {enc_out.shape[0]}",
+                    )
+                enc_out = enc_out[:valid_len]
 
         return enc_out
 
@@ -536,8 +579,18 @@ class KanariaAsrProvider:
             self._joiner_input_names[1]: dec_out,
         }
         outputs = self._joiner_session.run([self._joiner_output_name], feed)
-        logits = np.asarray(outputs[0], dtype=np.float32)
-        return logits.reshape(-1)
+        logits = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
+        if logits.shape[0] != len(self._tokens):
+            raise AsrError(
+                AsrErrorCode.INFERENCE_FAILED,
+                f"Joiner logits length {logits.shape[0]} does not match vocab size {len(self._tokens)}",
+            )
+        if not bool(np.all(np.isfinite(logits))):
+            raise AsrError(
+                AsrErrorCode.INFERENCE_FAILED,
+                "Joiner returned non-finite (NaN/Inf) logits",
+            )
+        return logits
 
     def _decode_greedy(
         self,
@@ -749,6 +802,7 @@ class KanariaAsrProvider:
                 decoding_mode=decoding_mode,
                 segments=(),
                 untrusted_data=True,
+                warnings=("audio_too_short",),
             )
         if num_frames > MAX_FBANK_FRAMES:
             raise AsrError(

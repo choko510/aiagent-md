@@ -6,16 +6,19 @@
 #   docker compose -f compose.yaml -f compose.asr.yaml up -d
 #
 # Sizing profiles (override via environment or .env):
-#   - Minimum  (2-4 GiB host, tight budget):
+#   - Minimum  (1 vCPU / 2 GiB host, tight budget; peak INT8 RSS ~550-650 MiB,
+#               so 512m risks OOM under long utterances while 768m is safe default):
 #       AIAGENT_ASR_PRESET=low_resource, AIAGENT_ASR_ENCODER_THREADS=1,
 #       AIAGENT_ASR_MAX_CONCURRENCY=1, AIAGENT_ASR_IDLE_UNLOAD_SECONDS=60,
-#       AIAGENT_ASR_MEM_LIMIT=512m, AIAGENT_ASR_CPU_LIMIT=0.75
+#       AIAGENT_ASR_MEM_LIMIT=768m, AIAGENT_ASR_CPU_LIMIT=1.0
 #   - Low      (4 GiB host, overlay default):
 #       AIAGENT_ASR_PRESET=low_resource, AIAGENT_ASR_ENCODER_THREADS=1,
 #       AIAGENT_ASR_MAX_CONCURRENCY=1, AIAGENT_ASR_IDLE_UNLOAD_SECONDS=120,
 #       AIAGENT_ASR_MEM_LIMIT=768m, AIAGENT_ASR_CPU_LIMIT=1.0
-#   - Standard (8 GiB+ host, higher throughput):
-#       AIAGENT_ASR_PRESET=standard, AIAGENT_ASR_ENCODER_THREADS=2,
+#   - Balanced (8 GiB+ host, 2 vCPU, higher throughput without CFS oversubscription;
+#               keep ENCODER_THREADS * MAX_CONCURRENCY <= CPU_LIMIT: 1x2 for throughput
+#               or 2x1 for lower single-request latency):
+#       AIAGENT_ASR_PRESET=balanced, AIAGENT_ASR_ENCODER_THREADS=1,
 #       AIAGENT_ASR_MAX_CONCURRENCY=2, AIAGENT_ASR_IDLE_UNLOAD_SECONDS=300,
 #       AIAGENT_ASR_MEM_LIMIT=1536m, AIAGENT_ASR_CPU_LIMIT=2.0
 
@@ -36,9 +39,10 @@ services:
     environment:
       AIAGENT_PROFILE: ${AIAGENT_PROFILE:-production}
       AIAGENT_DEPLOYMENT_MODE: ${AIAGENT_DEPLOYMENT_MODE:-docker}
-      AIAGENT_ASR_HOST: 0.0.0.0
-      AIAGENT_ASR_PORT: "${AIAGENT_ASR_PORT:-9110}"
-      AIAGENT_ASR_MODEL_DIR: /var/lib/aiagent/asr-models
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      AIAGENT_ASR_WORKER_HOST: 0.0.0.0
+      AIAGENT_ASR_WORKER_PORT: "${AIAGENT_ASR_WORKER_PORT:-9110}"
+      AIAGENT_ASR_MODEL_CACHE_DIR: /var/lib/aiagent/asr-models
       AIAGENT_ASR_PRESET: ${AIAGENT_ASR_PRESET:-low_resource}
       AIAGENT_ASR_ENCODER_THREADS: "${AIAGENT_ASR_ENCODER_THREADS:-1}"
       AIAGENT_ASR_MAX_CONCURRENCY: "${AIAGENT_ASR_MAX_CONCURRENCY:-1}"
@@ -48,7 +52,7 @@ services:
     volumes:
       - asr_model_cache:/var/lib/aiagent/asr-models
     healthcheck:
-      test: ["CMD", "python", "-c", "import json,sys,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:9110/readyz', timeout=3); body=r.read().decode('utf-8','ignore'); data=json.loads(body) if body.strip().startswith('{') else {}; st=data.get('status') or data.get('state'); sys.exit(0 if r.status == 200 and (st is None or st in ('ready', 'model_not_downloaded', 'disabled')) else 1)"]
+      test: ["CMD", "python", "-c", "import json,os,sys,urllib.request; port=os.environ.get('AIAGENT_ASR_WORKER_PORT','9110'); r=urllib.request.urlopen(f'http://127.0.0.1:{port}/readyz', timeout=3); body=r.read().decode('utf-8','ignore'); data=json.loads(body) if body.strip().startswith('{') else {}; st=data.get('status') or data.get('state'); sys.exit(0 if r.status == 200 and st in ('ready', 'model_not_downloaded', 'disabled') else 1)"]
       interval: 15s
       timeout: 5s
       retries: 6

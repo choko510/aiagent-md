@@ -166,6 +166,8 @@ class AsrConfig:
             self.decoding_mode = AsrDecodingMode.BEAM_SEARCH
             self.beam_width = 4
 
+        max_enc = max(1, cpu // max(1, self.max_concurrency))
+        self.encoder_threads = min(self.encoder_threads, max_enc)
         return self
 
     @classmethod
@@ -183,6 +185,8 @@ class AsrConfig:
                 cfg.model_id = "kanaria-v1.0-fp32" if cfg.precision is AsrPrecision.FP32 else "kanaria-v1.0-int8"
         if "AIAGENT_ASR_MODEL_CACHE_DIR" in source:
             cfg.model_cache_dir = Path(source["AIAGENT_ASR_MODEL_CACHE_DIR"]).expanduser()
+        elif "AIAGENT_ASR_MODEL_DIR" in source:
+            cfg.model_cache_dir = Path(source["AIAGENT_ASR_MODEL_DIR"]).expanduser()
 
         if "AIAGENT_ASR_ENCODER_THREADS" in source:
             cfg.encoder_threads = int(source["AIAGENT_ASR_ENCODER_THREADS"])
@@ -242,6 +246,10 @@ class AsrConfig:
             cfg.max_audio_duration_seconds = float(source["AIAGENT_ASR_MAX_AUDIO_DURATION_SECONDS"])
         if "AIAGENT_ASR_TIMEOUT_SECONDS" in source:
             cfg.timeout_seconds = float(source["AIAGENT_ASR_TIMEOUT_SECONDS"])
+
+        avail_cpu = max(1, effective_cpu_count())
+        max_enc_threads = max(1, avail_cpu // max(1, cfg.max_concurrency))
+        cfg.encoder_threads = min(cfg.encoder_threads, max_enc_threads)
 
         cfg.validate()
         return cfg

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 import wave
 from collections.abc import Iterator
@@ -379,6 +381,7 @@ def _stream_wav_pcm_16k_mono(
 
         read_frames = max(chunk_samples, round(framerate * 0.25))
         pending = np.empty((0,), dtype=np.float32)
+        yielded_any = False
 
         while True:
             if cancel_token is not None:
@@ -403,6 +406,7 @@ def _stream_wav_pcm_16k_mono(
                     cancel_token.raise_if_cancelled()
                 if time.monotonic() > deadline:
                     raise AsrError(AsrErrorCode.TIMEOUT, "Audio decoding timed out.", retryable=True)
+                yielded_any = True
                 yield np.ascontiguousarray(pending[offset : offset + chunk_samples], dtype=np.float32).copy()
                 offset += chunk_samples
 
@@ -410,7 +414,14 @@ def _stream_wav_pcm_16k_mono(
                 pending = pending[offset:].copy()
 
         if pending.size > 0:
+            yielded_any = True
             yield np.ascontiguousarray(pending, dtype=np.float32).copy()
+
+        if not yielded_any:
+            raise AsrError(
+                AsrErrorCode.INVALID_AUDIO,
+                "No audio samples decoded from WAV file.",
+            )
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -479,10 +490,39 @@ def _stream_ffmpeg_pcm_16k_mono(
     bytes_per_chunk = chunk_samples * 4
     leftover = bytearray()
     yielded_any = False
+    stderr_tail = bytearray()
+    stderr_limit = 4096
+
+    def _drain_stderr(stream: Any) -> None:
+        try:
+            while True:
+                data = stream.read(4096)
+                if not data:
+                    break
+                stderr_tail.extend(data)
+                if len(stderr_tail) > stderr_limit:
+                    del stderr_tail[: len(stderr_tail) - stderr_limit]
+        except Exception:
+            pass
+
+    stderr_thread: threading.Thread | None = None
+    selector: selectors.BaseSelector | None = None
 
     try:
         assert proc.stdout is not None
         assert proc.stderr is not None
+
+        stderr_thread = threading.Thread(
+            target=_drain_stderr,
+            args=(proc.stderr,),
+            name="asr-ffmpeg-stderr-drain",
+            daemon=True,
+        )
+        stderr_thread.start()
+
+        selector = selectors.DefaultSelector()
+        stdout_fd = proc.stdout.fileno()
+        selector.register(stdout_fd, selectors.EVENT_READ)
 
         while True:
             if cancel_token is not None and cancel_token.is_cancelled:
@@ -495,7 +535,11 @@ def _stream_ffmpeg_pcm_16k_mono(
                 proc.wait(timeout=5.0)
                 raise AsrError(AsrErrorCode.TIMEOUT, "FFmpeg audio decoding timed out.", retryable=True)
 
-            raw = proc.stdout.read(bytes_per_chunk)
+            ready = selector.select(timeout=0.1)
+            if not ready:
+                continue
+
+            raw = os.read(stdout_fd, bytes_per_chunk)
             if not raw:
                 break
 
@@ -504,19 +548,29 @@ def _stream_ffmpeg_pcm_16k_mono(
                 chunk_bytes = bytes(leftover[:bytes_per_chunk])
                 del leftover[:bytes_per_chunk]
                 arr = np.frombuffer(chunk_bytes, dtype="<f4").copy()
+                if not bool(np.all(np.isfinite(arr))):
+                    raise AsrError(
+                        AsrErrorCode.INVALID_AUDIO,
+                        "FFmpeg decoded non-finite (NaN/Inf) audio samples.",
+                    )
                 yielded_any = True
                 yield arr
 
         aligned = (len(leftover) // 4) * 4
         if aligned > 0:
             arr = np.frombuffer(bytes(leftover[:aligned]), dtype="<f4").copy()
+            if not bool(np.all(np.isfinite(arr))):
+                raise AsrError(
+                    AsrErrorCode.INVALID_AUDIO,
+                    "FFmpeg decoded non-finite (NaN/Inf) audio samples.",
+                )
             yielded_any = True
             yield arr
 
-        stderr_bytes = proc.stderr.read()
         returncode = proc.wait(timeout=10.0)
+        stderr_thread.join(timeout=2.0)
         if returncode != 0:
-            stderr_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            stderr_msg = bytes(stderr_tail).decode("utf-8", errors="replace").strip()
             raise AsrError(
                 AsrErrorCode.INVALID_AUDIO,
                 f"FFmpeg failed to decode audio track {track_idx}: {stderr_msg or f'exit code {returncode}'}",
@@ -535,6 +589,8 @@ def _stream_ffmpeg_pcm_16k_mono(
                 pass
         raise
     finally:
+        if selector is not None:
+            selector.close()
         if proc.stdout is not None:
             proc.stdout.close()
         if proc.stderr is not None:
@@ -573,17 +629,27 @@ def stream_pcm_16k_mono(
     deadline = time.monotonic() + timeout_seconds
 
     if ext == ".wav":
+        use_pure_wav = True
         try:
-            yield from _stream_wav_pcm_16k_mono(
-                resolved,
-                chunk_samples=chunk_samples,
-                audio_track_index=audio_track_index,
-                cancel_token=cancel_token,
-                deadline=deadline,
-            )
-            return
+            with wave.open(str(resolved), "rb") as wf:
+                wav_rate = wf.getframerate()
+            if wav_rate != TARGET_SAMPLE_RATE_HZ and shutil.which("ffmpeg") is not None:
+                use_pure_wav = False
         except wave.Error:
-            pass
+            use_pure_wav = False
+
+        if use_pure_wav:
+            try:
+                yield from _stream_wav_pcm_16k_mono(
+                    resolved,
+                    chunk_samples=chunk_samples,
+                    audio_track_index=audio_track_index,
+                    cancel_token=cancel_token,
+                    deadline=deadline,
+                )
+                return
+            except wave.Error:
+                pass
 
     yield from _stream_ffmpeg_pcm_16k_mono(
         resolved,

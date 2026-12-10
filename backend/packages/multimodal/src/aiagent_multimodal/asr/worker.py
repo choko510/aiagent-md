@@ -49,15 +49,16 @@ class AsrWorkerRuntime:
         self._enabled = (
             bool(enabled) if enabled is not None else (bool(getattr(self._config, "enabled", True)) and _env_enabled())
         )
-        self._host = (
-            host
-            if host is not None
-            else (os.environ.get("AIAGENT_ASR_WORKER_HOST", DEFAULT_WORKER_HOST).strip() or DEFAULT_WORKER_HOST)
-        )
+        if host is not None:
+            self._host = host
+        else:
+            env_host = os.environ.get("AIAGENT_ASR_WORKER_HOST") or os.environ.get("AIAGENT_ASR_HOST") or ""
+            self._host = env_host.strip() or DEFAULT_WORKER_HOST
+
         if port is not None:
             self._port = int(port)
         else:
-            raw_port = os.environ.get("AIAGENT_ASR_WORKER_PORT", str(DEFAULT_WORKER_PORT)).strip()
+            raw_port = (os.environ.get("AIAGENT_ASR_WORKER_PORT") or os.environ.get("AIAGENT_ASR_PORT") or "").strip()
             self._port = int(raw_port) if raw_port else DEFAULT_WORKER_PORT
 
         self._metrics = AsrMetrics()
@@ -161,8 +162,14 @@ class AsrWorkerRuntime:
         self._server = server
         return server
 
+    def request_server_shutdown(self) -> None:
+        """Signal the HTTP server loop to exit without tearing down the scheduler from a foreign thread."""
+        server = self._server
+        if server is not None:
+            server.shutdown()
+
     def serve_forever(self) -> None:
-        """Start the HTTP server and block until ``stop()`` is called."""
+        """Start the HTTP server and block until shutdown, then run synchronous cleanup."""
         server = self._server if self._server is not None else self.build_server()
         try:
             server.serve_forever(poll_interval=0.5)
@@ -170,7 +177,7 @@ class AsrWorkerRuntime:
             self.stop()
 
     def stop(self) -> None:
-        """Stop HTTP server and shut down the ASR scheduler cleanly."""
+        """Stop HTTP server and shut down the ASR scheduler cleanly on the caller's thread."""
         with self._stop_lock:
             if self._stopped:
                 return
@@ -182,10 +189,13 @@ class AsrWorkerRuntime:
             server.shutdown()
             server.server_close()
 
+        loop = asyncio.new_event_loop()
         try:
-            asyncio.run(self._scheduler.shutdown())
-        except RuntimeError:
-            self._kanaria.unload()
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(self._scheduler.shutdown())
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
 
 
 def main() -> int:
@@ -194,7 +204,11 @@ def main() -> int:
     runtime.build_server()
 
     def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
-        threading.Thread(target=runtime.stop, name="asr-worker-shutdown", daemon=True).start()
+        threading.Thread(
+            target=runtime.request_server_shutdown,
+            name="asr-worker-http-shutdown",
+            daemon=True,
+        ).start()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)

@@ -7,8 +7,10 @@ IMPORTANT:
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import math
+import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -122,6 +124,8 @@ class SileroVadOnnx:
                 opts.intra_op_num_threads = 1
                 opts.inter_op_num_threads = 1
                 opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                opts.enable_cpu_mem_arena = False
+                opts.enable_mem_pattern = False
 
                 try:
                     session = ort.InferenceSession(
@@ -140,22 +144,21 @@ class SileroVadOnnx:
                         f"Failed to initialize Silero VAD ONNX session: {exc}",
                     ) from exc
 
-                inputs = list(session.get_inputs())
-                outputs = list(session.get_outputs())
-                if len(inputs) < 3 or len(outputs) < 2:
+                input_names = [str(i.name) for i in session.get_inputs()]
+                output_names = [str(o.name) for o in session.get_outputs()]
+                required_inputs = {"input", "state", "sr"}
+                required_outputs = {"output", "stateN"}
+                if not required_inputs.issubset(set(input_names)) or not required_outputs.issubset(set(output_names)):
                     raise AsrError(
                         AsrErrorCode.MODEL_CORRUPT,
-                        (
-                            "Silero VAD ONNX tensor count mismatch: "
-                            f"inputs={[str(i.name) for i in inputs]}, outputs={[str(o.name) for o in outputs]}."
-                        ),
+                        (f"Silero VAD v6.3 ONNX tensor name mismatch: inputs={input_names}, outputs={output_names}."),
                     )
 
-                self._in_input = str(inputs[0].name)
-                self._in_state = str(inputs[1].name)
-                self._in_sr = str(inputs[2].name)
-                self._out_prob = str(outputs[0].name)
-                self._out_state = str(outputs[1].name)
+                self._in_input = "input"
+                self._in_state = "state"
+                self._in_sr = "sr"
+                self._out_prob = "output"
+                self._out_state = "stateN"
                 self._session = session
                 self._managed_ref = acquired_ref
                 self.reset_state()
@@ -175,6 +178,11 @@ class SileroVadOnnx:
                 self._managed_ref = False
             self.reset_state()
             gc.collect()
+            if sys.platform.startswith("linux"):
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
 
     def speech_probability(self, chunk_512_f32: NDArray[np.float32]) -> float:
         """Compute speech probability in ``[0.0, 1.0]`` for a 512-sample 16 kHz chunk."""
@@ -183,6 +191,11 @@ class SileroVadOnnx:
             raise AsrError(
                 AsrErrorCode.INVALID_AUDIO,
                 f"Silero VAD expects 1-D float32 audio chunk, got shape {arr.shape}.",
+            )
+        if arr.size > 0 and not bool(np.all(np.isfinite(arr))):
+            raise AsrError(
+                AsrErrorCode.INVALID_AUDIO,
+                "Silero VAD audio chunk contains non-finite (NaN/Inf) values.",
             )
         if arr.shape[0] > VAD_CHUNK_SAMPLES:
             raise AsrError(
@@ -203,7 +216,7 @@ class SileroVadOnnx:
 
             x = np.concatenate((self._context, arr), axis=0).reshape(1, _SILERO_CONTEXT_SAMPLES + VAD_CHUNK_SAMPLES)
             x = np.ascontiguousarray(x, dtype=np.float32)
-            self._context = arr[-_SILERO_CONTEXT_SAMPLES:].copy()
+            next_context = arr[-_SILERO_CONTEXT_SAMPLES:].copy()
 
             try:
                 out_prob, out_state = session.run(
@@ -225,8 +238,21 @@ class SileroVadOnnx:
                     f"Silero VAD inference failed: {exc}",
                 ) from exc
 
-            self._state = np.ascontiguousarray(np.asarray(out_state, dtype=np.float32))
+            out_state_arr = np.ascontiguousarray(np.asarray(out_state, dtype=np.float32))
+            if out_state_arr.shape != (2, 1, 128) or not bool(np.all(np.isfinite(out_state_arr))):
+                raise AsrError(
+                    AsrErrorCode.INFERENCE_FAILED,
+                    f"Silero VAD returned invalid state tensor shape={out_state_arr.shape}.",
+                )
             prob = float(np.asarray(out_prob, dtype=np.float32).reshape(-1)[0])
+            if not math.isfinite(prob):
+                raise AsrError(
+                    AsrErrorCode.INFERENCE_FAILED,
+                    "Silero VAD returned non-finite speech probability.",
+                )
+
+            self._context = next_context
+            self._state = out_state_arr
             return float(max(0.0, min(1.0, prob)))
 
 
@@ -249,6 +275,11 @@ class EnergyVad:
         arr = np.asarray(chunk_512_f32, dtype=np.float32).reshape(-1)
         if arr.size == 0:
             return 0.0
+        if not bool(np.all(np.isfinite(arr))):
+            raise AsrError(
+                AsrErrorCode.INVALID_AUDIO,
+                "Energy VAD audio chunk contains non-finite (NaN/Inf) values.",
+            )
         rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
         if rms < _SILENCE_PEAK_THRESHOLD:
             return 0.0
@@ -331,6 +362,7 @@ class VadSegmenter:
         self._voiced_samples: int = 0
         self._buffered_samples: int = 0
         self._trailing_silence_samples: int = 0
+        self._pending_pcm: NDArray[np.float32] = np.empty((0,), dtype=np.float32)
 
     @property
     def in_speech(self) -> bool:
@@ -353,6 +385,7 @@ class VadSegmenter:
         self._voiced_samples = 0
         self._buffered_samples = 0
         self._trailing_silence_samples = 0
+        self._pending_pcm = np.empty((0,), dtype=np.float32)
 
     def _samples_to_ms(self, samples: int) -> int:
         return round((samples * 1000.0) / float(self._sample_rate_hz))
@@ -424,7 +457,11 @@ class VadSegmenter:
         emit_chunks = chunks[: split_idx + 1]
         utterance = self._build_utterance(emit_chunks, forced_split=True)
 
-        retain_start = max(0, split_idx + 1 - self._overlap_chunks)
+        if n > 1:
+            clamped_overlap = min(self._overlap_chunks, max(0, split_idx))
+            retain_start = max(1, split_idx + 1 - clamped_overlap)
+        else:
+            retain_start = 1
         self._speech_chunks = list(chunks[retain_start:])
         self._speech_chunk_is_voiced = list(voiced_flags[retain_start:])
         self._buffered_samples = sum(int(c.shape[0]) for _, c in self._speech_chunks)
@@ -528,17 +565,33 @@ class VadSegmenter:
             )
         if arr.size == 0:
             return []
-        if arr.shape[0] <= VAD_CHUNK_SAMPLES:
-            return self._process_single_chunk(arr)
+        if not bool(np.all(np.isfinite(arr))):
+            raise AsrError(
+                AsrErrorCode.INVALID_AUDIO,
+                "VadSegmenter audio chunk contains non-finite (NaN/Inf) values.",
+            )
+
+        combined = np.concatenate((self._pending_pcm, arr), axis=0) if self._pending_pcm.size > 0 else arr
+        total = int(combined.shape[0])
+        full_end = (total // VAD_CHUNK_SAMPLES) * VAD_CHUNK_SAMPLES
 
         results: list[VadUtterance] = []
-        for offset in range(0, int(arr.shape[0]), VAD_CHUNK_SAMPLES):
-            results.extend(self._process_single_chunk(arr[offset : offset + VAD_CHUNK_SAMPLES]))
+        for offset in range(0, full_end, VAD_CHUNK_SAMPLES):
+            results.extend(self._process_single_chunk(combined[offset : offset + VAD_CHUNK_SAMPLES]))
+
+        if full_end < total:
+            self._pending_pcm = np.ascontiguousarray(combined[full_end:], dtype=np.float32).copy()
+        else:
+            self._pending_pcm = np.empty((0,), dtype=np.float32)
         return results
 
     def flush(self) -> list[VadUtterance]:
-        """Flush any active buffered speech at end-of-stream and emit final utterance if valid."""
+        """Flush any pending sub-512 tail and active buffered speech at end-of-stream."""
         emitted: list[VadUtterance] = []
+        if self._pending_pcm.size > 0:
+            tail = self._pending_pcm
+            self._pending_pcm = np.empty((0,), dtype=np.float32)
+            emitted.extend(self._process_single_chunk(tail))
         if self._in_speech and self._speech_chunks:
             kept, _ = self._trim_trailing_silence()
             if self._voiced_samples >= self._min_speech_samples:

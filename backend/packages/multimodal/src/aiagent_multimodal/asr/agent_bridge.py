@@ -51,10 +51,10 @@ def format_transcript_for_agent(
 
     for idx, seg in enumerate(result.segments):
         entry = _segment_to_dict(seg, idx, result.language)
-        formatted_segments.append(entry)
         line = f"{entry['citation']} {seg.text}"
         sep = 1 if lines else 0
         if accumulated + sep + len(line) <= limit:
+            formatted_segments.append(entry)
             lines.append(line)
             accumulated += sep + len(line)
         else:
