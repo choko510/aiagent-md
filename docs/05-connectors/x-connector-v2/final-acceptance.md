@@ -4,7 +4,7 @@
 **Draft PR**: https://github.com/choko510/aiagent-md/pull/172  
 **Branch**: `integration/x-connector-v2`  
 **Base HEAD (`main`)**: `9bf0036d8b773752c3c511004e8341acfdc53393`  
-**Final Code HEAD**: `0ea5051c7859aafa4c53c8d1bd66dc2a675ff8e8`  
+**Final Code HEAD**: `b3e4e352a888a8dcc8577d905318f4ee081fdc09`  
 
 ## R0–R10 Completion Matrix
 

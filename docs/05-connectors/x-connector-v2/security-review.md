@@ -1,6 +1,6 @@
 # X Connector 2.0 — Independent Security & Acceptance Review Record
 
-**Final Code HEAD**: `0ea5051c7859aafa4c53c8d1bd66dc2a675ff8e8`  
+**Final Code HEAD**: `b3e4e352a888a8dcc8577d905318f4ee081fdc09`  
 **Final Review Verdict**: **ACCEPTED** (`0 P0`, `0 P1`, `0 P2` open)
 
 ## Round 1 — R1–R4 Independent Security Review & Remediation
