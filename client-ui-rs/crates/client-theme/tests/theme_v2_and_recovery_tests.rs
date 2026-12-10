@@ -789,3 +789,55 @@ fn r10_06_interactive_bisect_and_real_diagnostic_probe_enforce_zero_side_effects
         }
     }
 }
+
+#[test]
+fn begin_boot_with_context_revalidates_digest_semver_and_capabilities_on_boot() {
+    use client_theme::recovery::LkgRestoreValidationContext;
+
+    let mut ss = WholeConfigSafeStart::new();
+    let tombstones = RevocationTombstoneStore::new("https://spaces.example.com", "user-hash-1");
+
+    // Promote LKG[1] (older, fully valid)
+    let lkg_good = make_snapshot(1, 1, "ext.good", "sha256:good-ext");
+    let _ = ss.begin_boot(Some(&lkg_good), &tombstones);
+    assert!(ss.mark_healthy());
+
+    // Promote LKG[0] (newer, will fail digest check under ctx)
+    let lkg_bad_digest = make_snapshot(2, 1, "ext.good", "sha256:TAMPERED");
+    let _ = ss.begin_boot(Some(&lkg_bad_digest), &tombstones);
+    assert!(ss.mark_healthy());
+
+    // Desired snapshot with unapproved capability
+    let desired = make_snapshot(3, 1, "ext.unapproved", "sha256:unapproved-ext");
+
+    let mut ctx = LkgRestoreValidationContext::default();
+    ctx.expected_artifact_digests
+        .insert("ext.good".to_string(), "sha256:good-ext".to_string());
+    ctx.expected_artifact_digests
+        .insert("ext.unapproved".to_string(), "sha256:unapproved-ext".to_string());
+    ctx.extension_required_capabilities
+        .insert("ext.unapproved".to_string(), ["chat.send".to_string()].into_iter().collect());
+    ctx.extension_required_capabilities
+        .insert("ext.good".to_string(), ["ui.read".to_string()].into_iter().collect());
+    ctx.approved_capabilities
+        .insert("ext.good".to_string(), ["ui.read".to_string()].into_iter().collect());
+
+    // Boot with context: desired rejected (UnapprovedCapability), LKG[0] rejected (ArtifactDigestMismatch),
+    // falls through cleanly to LKG[1] (lkg_good).
+    let decision = ss.begin_boot_with_context(Some(&desired), &tombstones, Some(&ctx));
+    assert_eq!(decision.source, BootSource::LkgSecondary);
+    assert_eq!(
+        decision.snapshot.as_ref().map(|s| s.snapshot_sha256.as_str()),
+        Some(lkg_good.snapshot_sha256.as_str())
+    );
+    assert!(
+        decision.warnings.iter().any(|w| w.contains("UnapprovedCapability")),
+        "expected UnapprovedCapability warning: {:?}",
+        decision.warnings
+    );
+    assert!(
+        decision.warnings.iter().any(|w| w.contains("ArtifactDigestMismatch")),
+        "expected ArtifactDigestMismatch warning: {:?}",
+        decision.warnings
+    );
+}

@@ -8,10 +8,10 @@ use jni::objects::{JClass, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong};
 
 use crate::{
-    create_session, destroy_session, dispatch_json, dispatch_webview_json, get_status_json,
-    login_with_token_json, on_lifecycle_background, on_lifecycle_resume, poll_events_json,
-    render_extensions_v2_html, render_patch_json, render_skeleton_html, should_submit_on_enter,
-    upload_attachment_file_json,
+    create_session, deliver_v2_response_json, destroy_session, dispatch_json,
+    dispatch_webview_json, get_status_json, login_with_token_json, on_lifecycle_background,
+    on_lifecycle_resume, poll_events_json, poll_v2_requests_json, render_extensions_v2_html,
+    render_patch_json, render_skeleton_html, should_submit_on_enter, upload_attachment_file_json,
     validate_origin_https_only,
 };
 
@@ -253,6 +253,36 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeValidateOrigin<'
             } else {
                 JNI_FALSE
             })
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativePollV2Requests<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let queued = poll_v2_requests_json(decode_handle(handle));
+            JString::from_str(env, queued)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeDeliverV2Response<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    response_json: JString<'caller>,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let payload: String = response_json.try_to_string(env)?;
+            let result = deliver_v2_response_json(decode_handle(handle), &payload);
+            JString::from_str(env, result)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

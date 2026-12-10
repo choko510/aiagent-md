@@ -332,7 +332,7 @@ fn r10_04_ios_v2_actions_queue_real_urlsession_http_requests_and_reconcile_stric
         (r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#, "POST", "/v1/ui/v2/releases/draft-1/approve", r#"{"draft_id":"draft-1","config_revision":4}"#),
         (r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/releases/rel-2/activate", r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#),
         (r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#, "POST", "/v1/ui/v2/extensions/ext.cost-tracker/disable", r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#),
-        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/releases/ext.custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
+        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/releases/rel-ext-custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
         (r#"{"type":"sync_v2","since_revision":7}"#, "POST", "/v1/ui/v2/devices/sync", r#"{"config_revision":8}"#),
         (r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/lkg/promote", r#"{"release_id":"rel-2","config_revision":9}"#),
         (r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#, "POST", "/v1/ui/v2/capabilities/execute", r#"{"capability":"read_context","config_revision":10}"#),
@@ -386,6 +386,169 @@ fn r10_04_ios_v2_actions_queue_real_urlsession_http_requests_and_reconcile_stric
     // After 200 OK rollback, Safe Mode is now cleared
     let html_after_200 = unsafe { take_c_string(aiagent_ios_render_extensions_html(handle)) };
     assert!(html_after_200.contains("data-safe-mode=\"false\""));
+
+    unsafe { aiagent_ios_destroy_session(handle) };
+}
+
+#[test]
+fn r10_remediation_ios_scheme_csp_and_canonical_v2_wire_contracts() {
+    use client_app_ios::ffi::{
+        aiagent_ios_dispatch_json, aiagent_ios_poll_events_json,
+        aiagent_ios_poll_transport_requests_json, aiagent_ios_submit_transport_response_json,
+    };
+
+    // P2-3: LocalSchemeHandler.swift serves HTTPURLResponse with explicit Content-Security-Policy header
+    let scheme_swift = include_str!("../../../ios/AiAgentSpaces/LocalSchemeHandler.swift");
+    assert!(scheme_swift.contains("HTTPURLResponse("));
+    assert!(scheme_swift.contains("Content-Security-Policy"));
+    assert!(scheme_swift.contains("frame-ancestors 'none'"));
+
+    let base_url = CString::new("https://spaces.example.com").unwrap();
+    let handle = unsafe { aiagent_ios_create_session(base_url.as_ptr()) };
+    assert!(!handle.is_null());
+
+    // P0-3: Canonical nested {"release": {"releaseId", "artifactSha256", "permissions"}} reconciliation
+    let gen_cmd = CString::new(r#"{"type":"studio_v2_generate","prompt":"Compact header"}"#).unwrap();
+    let gen_disp: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_dispatch_json(handle, gen_cmd.as_ptr())) }).unwrap();
+    assert_eq!(gen_disp["ok"], true);
+    let polled: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let req = &polled["requests"][0];
+    let ok_resp = CString::new(
+        serde_json::json!({
+            "request_id": req["request_id"],
+            "generation": req["generation"],
+            "session_epoch": req["session_epoch"],
+            "identity": req["identity"],
+            "status": 200,
+            "headers": {},
+            "body": serde_json::json!({
+                "configRevision": 15,
+                "revocationEpoch": 6,
+                "release": {
+                    "releaseId": "rel-ios-999",
+                    "extensionId": "ext.context-meter",
+                    "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "permissions": ["ui.read", "chat.context"]
+                }
+            }).to_string(),
+            "network_error": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = unsafe { take_c_string(aiagent_ios_submit_transport_response_json(handle, ok_resp.as_ptr())) };
+    let _ = unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) };
+
+    // P1-2: studio_v2_approve accepts release_id alias and forwards reconciled artifactSha256 + permissions
+    let appr_cmd = CString::new(r#"{"type":"studio_v2_approve","release_id":"rel-ios-999"}"#).unwrap();
+    let appr_disp: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_dispatch_json(handle, appr_cmd.as_ptr())) }).unwrap();
+    assert_eq!(appr_disp["ok"], true);
+    let polled: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let req = &polled["requests"][0];
+    assert_eq!(req["url"], "https://spaces.example.com/v1/ui/v2/releases/rel-ios-999/approve");
+    let appr_body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        appr_body["expectedArtifactSha256"],
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
+    assert_eq!(
+        appr_body["approvedCapabilities"],
+        serde_json::json!(["ui.read", "chat.context"])
+    );
+
+    // P1-2: lkg_v2_promote succeeds without release_id
+    let lkg_cmd = CString::new(r#"{"type":"lkg_v2_promote"}"#).unwrap();
+    let lkg_disp: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_dispatch_json(handle, lkg_cmd.as_ptr())) }).unwrap();
+    assert_eq!(lkg_disp["ok"], true);
+    let polled: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let req = &polled["requests"][0];
+    assert_eq!(req["url"], "https://spaces.example.com/v1/ui/v2/lkg/promote");
+    let lkg_body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+    assert_eq!(lkg_body["expectedConfigRevision"], 15);
+
+    // P0-4: Missing active_release_id returns clear error
+    let bad_toggle_cmd = CString::new(
+        r#"{"type":"extension_v2_toggle","extension_id":"ext.unknown","enabled":true}"#,
+    )
+    .unwrap();
+    let bad_toggle: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, bad_toggle_cmd.as_ptr()))
+    })
+    .unwrap();
+    assert_eq!(bad_toggle["ok"], false);
+    assert!(
+        bad_toggle["error"]
+            .as_str()
+            .unwrap()
+            .contains("extension_active_release_id_missing")
+    );
+
+    // Load reference extensions and verify toggle(enabled=true) + P0-2 canonical capability execute
+    let load_payload = CString::new(r#"{"loadReferenceExtensions":true}"#).unwrap();
+    let _ = unsafe {
+        take_c_string(aiagent_ios_apply_customization_v2_json(
+            handle,
+            load_payload.as_ptr(),
+        ))
+    };
+
+    let toggle_on_cmd = CString::new(
+        r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":true}"#,
+    )
+    .unwrap();
+    let toggle_on: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, toggle_on_cmd.as_ptr()))
+    })
+    .unwrap();
+    assert_eq!(toggle_on["ok"], true);
+    let polled: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let req = &polled["requests"][0];
+    assert_eq!(
+        req["url"],
+        "https://spaces.example.com/v1/ui/v2/releases/rel-ext-cost-tracker/activate"
+    );
+    let toggle_body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+    assert!(
+        !toggle_body["expectedArtifactSha256"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    // P0-2: Canonical POST /v1/ui/v2/capabilities/execute schema
+    let cap_cmd = CString::new(
+        r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{\"limit\":3}"}"#,
+    )
+    .unwrap();
+    let cap_disp: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, cap_cmd.as_ptr()))
+    })
+    .unwrap();
+    assert_eq!(cap_disp["ok"], true);
+    let polled: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let req = &polled["requests"][0];
+    assert_eq!(req["url"], "https://spaces.example.com/v1/ui/v2/capabilities/execute");
+    let cap_body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+    assert_eq!(cap_body["extensionId"], "ext.context-meter");
+    assert_eq!(cap_body["capabilityId"], "read_context");
+    assert!(!cap_body["releaseSha256"].as_str().unwrap_or("").is_empty());
+    assert_eq!(cap_body["revocationEpoch"], 6);
+    assert_eq!(cap_body["payload"], serde_json::json!({"limit": 3}));
+    assert_eq!(cap_body["userConfirmed"], true);
+    assert!(
+        cap_body["idempotencyKey"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("ios-cap-")
+    );
 
     unsafe { aiagent_ios_destroy_session(handle) };
 }

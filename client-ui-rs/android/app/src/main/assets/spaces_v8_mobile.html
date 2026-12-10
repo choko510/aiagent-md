@@ -198,6 +198,7 @@
                 prompt: promptEl ? promptEl.value : undefined,
                 base_release_id: v2Target.getAttribute("data-v2-release-id") || undefined,
                 release_id: v2Target.getAttribute("data-v2-release-id") || undefined,
+                draft_id: v2Target.getAttribute("data-v2-draft-id") || v2Target.getAttribute("data-v2-release-id") || undefined,
                 extension_id: v2Target.getAttribute("data-v2-extension-id") || v2Target.getAttribute("data-extension-id") || undefined,
                 capability: v2Target.getAttribute("data-v2-capability") || v2Target.getAttribute("data-capability") || undefined,
                 action_id: v2Target.getAttribute("data-v2-action-id") || v2Target.getAttribute("data-action-id") || undefined

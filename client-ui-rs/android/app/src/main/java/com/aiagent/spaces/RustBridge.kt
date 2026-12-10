@@ -64,4 +64,10 @@ object RustBridge {
 
     @JvmStatic
     external fun nativeValidateOrigin(originUrl: String): Boolean
+
+    @JvmStatic
+    external fun nativePollV2Requests(handle: Long): String
+
+    @JvmStatic
+    external fun nativeDeliverV2Response(handle: Long, responseJson: String): String
 }

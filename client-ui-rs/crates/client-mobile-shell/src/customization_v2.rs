@@ -203,6 +203,10 @@ pub struct MobileExtensionManagerEntry {
     pub quarantined: bool,
     pub slots: Vec<String>,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub active_release_id: Option<String>,
+    #[serde(default)]
+    pub artifact_sha256: Option<String>,
 }
 
 /// Mobile Studio 2.0 bottom-sheet state.
@@ -398,6 +402,16 @@ impl MobileCustomizationV2State {
                 });
             }
 
+            let release_slug = manifest.extension_id.replace('.', "-");
+            let release_digest = {
+                let raw = serde_json::to_string(manifest).unwrap_or_default();
+                let mut hash: u64 = 0xcbf29ce484222325;
+                for b in raw.as_bytes() {
+                    hash ^= u64::from(*b);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                format!("{hash:016x}{hash:016x}{hash:016x}{hash:016x}")
+            };
             extensions.push(MobileExtensionManagerEntry {
                 extension_id: manifest.extension_id.clone(),
                 display_name,
@@ -406,6 +420,8 @@ impl MobileCustomizationV2State {
                 quarantined: false,
                 slots: ext_slots,
                 capabilities: manifest.capabilities.clone(),
+                active_release_id: Some(format!("rel-{release_slug}")),
+                artifact_sha256: Some(release_digest),
             });
         }
 

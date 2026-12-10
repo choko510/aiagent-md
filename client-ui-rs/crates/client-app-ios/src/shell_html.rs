@@ -404,7 +404,7 @@ pub fn render_ios_shell_js() -> String {
           payload.release_id = relId;
           payload.base_release_id = relId;
         }}
-        var draftId = v2Btn.getAttribute('data-v2-draft-id');
+        var draftId = v2Btn.getAttribute('data-v2-draft-id') || relId;
         if (draftId) payload.draft_id = draftId;
         var extId = v2Btn.getAttribute('data-v2-extension-id') || v2Btn.getAttribute('data-extension-id');
         if (extId) payload.extension_id = extId;

@@ -50,7 +50,17 @@ final class LocalSchemeHandler: NSObject, WKURLSchemeHandler, WKNavigationDelega
                 (body, mimeType) = (self.renderHTML(), "text/html")
             }
             let data = Data(body.utf8)
-            let response = URLResponse(
+            let headers: [String: String] = [
+                "Content-Type": "\(mimeType); charset=utf-8",
+                "Content-Length": "\(data.count)",
+                "Content-Security-Policy": "default-src 'none'; style-src aiagent-app:; script-src aiagent-app:; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';",
+            ]
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            ) ?? URLResponse(
                 url: url,
                 mimeType: mimeType,
                 expectedContentLength: data.count,
