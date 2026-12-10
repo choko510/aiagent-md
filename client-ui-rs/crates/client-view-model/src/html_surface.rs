@@ -128,14 +128,14 @@ pub fn render_surface_v2_html(surface: &SurfaceV2, ctx: &HtmlRenderContext) -> S
 
     let _ = write!(
         out,
-        "<section class=\"cui-surface cui-v2\" role=\"region\" data-surface-id=\"{surface_attr}\" data-ext-id=\"{ext_attr}\">"
+        "<section class=\"cui-surface cui-v2\" role=\"region\" data-surface-id=\"{surface_attr}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\">"
     );
 
     // Mandatory host-rendered provenance chrome on notifications.items (T-03)
     if ctx.slot == Some(SlotId::NotificationsItems) {
         let _ = write!(
             out,
-            "<div class=\"cui-provenance-chrome\" role=\"note\" data-ext-id=\"{ext_attr}\">[Extension: {}]</div>",
+            "<div class=\"cui-provenance-chrome\" role=\"note\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\">[Extension: {}]</div>",
             escape_html(&ctx.display_name)
         );
     }
@@ -298,7 +298,8 @@ fn render_node_single_html(
     let action_attr = if action_id.is_empty() {
         String::new()
     } else {
-        format!(" data-action=\"{}\"", escape_html(action_id))
+        let escaped = escape_html(action_id);
+        format!(" data-action=\"{escaped}\" data-v2-ext-action=\"{escaped}\"")
     };
 
     match node.kind {
@@ -476,7 +477,7 @@ fn render_node_single_html(
             };
             let _ = write!(
                 out,
-                "<button type=\"button\" class=\"cui-button cui-button-{variant} cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\"{action_attr}{disabled}>{}</button>",
+                "<button type=\"button\" class=\"cui-button cui-button-{variant} cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}{disabled}>{}</button>",
                 escape_html(label)
             );
         }
@@ -489,7 +490,7 @@ fn render_node_single_html(
             };
             let _ = write!(
                 out,
-                "<label class=\"cui-toggle cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><input type=\"checkbox\" role=\"switch\" data-ext-id=\"{ext_attr}\"{action_attr}{checked} /><span>{}</span></label>",
+                "<label class=\"cui-toggle cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><input type=\"checkbox\" role=\"switch\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}{checked} /><span>{}</span></label>",
                 escape_html(label)
             );
         }
@@ -497,7 +498,7 @@ fn render_node_single_html(
             let label = prop_str(props, "label");
             let _ = write!(
                 out,
-                "<label class=\"cui-select cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><select data-ext-id=\"{ext_attr}\"{action_attr}>",
+                "<label class=\"cui-select cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><select data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>",
                 escape_html(label)
             );
             if let Some(opts) = props.and_then(|p| p.get("options")).and_then(Value::as_array) {
@@ -520,7 +521,7 @@ fn render_node_single_html(
             let val = resolve_text_prop(props, "value", data_model, budget);
             let _ = write!(
                 out,
-                "<label class=\"cui-text-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"text\" value=\"{}\" placeholder=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
+                "<label class=\"cui-text-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"text\" value=\"{}\" placeholder=\"{}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /></label>",
                 escape_html(label),
                 escape_html(&val),
                 escape_html(placeholder)
@@ -531,12 +532,12 @@ fn render_node_single_html(
             let submit_text = if submit.is_empty() { "Submit" } else { submit };
             let _ = write!(
                 out,
-                "<form class=\"cui-form\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\"{action_attr}>"
+                "<form class=\"cui-form\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>"
             );
             render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             let _ = write!(
                 out,
-                "<button type=\"submit\" class=\"cui-button cui-button-primary cui-touch-target v2-touch-44\" data-ext-id=\"{ext_attr}\"{action_attr}>{}</button></form>",
+                "<button type=\"submit\" class=\"cui-button cui-button-primary cui-touch-target v2-touch-44\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>{}</button></form>",
                 escape_html(submit_text)
             );
         }
@@ -548,7 +549,7 @@ fn render_node_single_html(
                     let lbl = tab.get("label").and_then(Value::as_str).unwrap_or(tid);
                     let _ = write!(
                         out,
-                        "<button type=\"button\" role=\"tab\" class=\"cui-tab cui-touch-target v2-touch-44\" data-tab-id=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr}>{}</button>",
+                        "<button type=\"button\" role=\"tab\" class=\"cui-tab cui-touch-target v2-touch-44\" data-tab-id=\"{}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>{}</button>",
                         escape_html(tid),
                         escape_html(lbl)
                     );
@@ -677,7 +678,7 @@ fn render_node_single_html(
             let val = prop_f64(props, "value", min);
             let _ = write!(
                 out,
-                "<label class=\"cui-slider cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"range\" min=\"{min}\" max=\"{max}\" value=\"{val}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
+                "<label class=\"cui-slider cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"range\" min=\"{min}\" max=\"{max}\" value=\"{val}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /></label>",
                 escape_html(label)
             );
         }
@@ -686,7 +687,7 @@ fn render_node_single_html(
             let val = prop_f64(props, "value", 0.0);
             let _ = write!(
                 out,
-                "<label class=\"cui-number-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"number\" value=\"{val}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
+                "<label class=\"cui-number-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"number\" value=\"{val}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /></label>",
                 escape_html(label)
             );
         }
@@ -700,7 +701,7 @@ fn render_node_single_html(
             let val = prop_str(props, "value");
             let _ = write!(
                 out,
-                "<label class=\"cui-datetime-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"{input_type}\" value=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
+                "<label class=\"cui-datetime-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"{input_type}\" value=\"{}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /></label>",
                 escape_html(label),
                 escape_html(val)
             );
@@ -723,7 +724,7 @@ fn render_node_single_html(
                     let l = opt.get("label").and_then(Value::as_str).unwrap_or(v);
                     let _ = write!(
                         out,
-                        "<label class=\"cui-choice cui-touch-target v2-touch-44\"><input type=\"{input_type}\" name=\"{id_attr}\" value=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /><span>{}</span></label>",
+                        "<label class=\"cui-choice cui-touch-target v2-touch-44\"><input type=\"{input_type}\" name=\"{id_attr}\" value=\"{}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /><span>{}</span></label>",
                         escape_html(v),
                         escape_html(l)
                     );

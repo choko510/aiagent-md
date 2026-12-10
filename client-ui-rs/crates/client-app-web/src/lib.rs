@@ -2938,7 +2938,7 @@ mod wasm_entry {
             return;
         };
         let Some(btn) = target
-            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-ext-action], [data-v2-slot-action], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
+            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
             .ok()
             .flatten()
         else {
@@ -3581,9 +3581,20 @@ mod wasm_entry {
                             wasm_net::spawn_v2_extension_disable(eid, cfg_rev, with_controller, patch_dom);
                         } else if let Some(rid) = rel_id_attr.or_else(|| inst_info.and_then(|(_, r)| r)) {
                             let sha = CONTROLLER.with(|c| {
-                                c.borrow().customization_v2.studio.candidate_artifact_sha256.clone().unwrap_or_default()
+                                c.borrow()
+                                    .customization_v2
+                                    .resolve_extension_artifact_sha256(&eid, Some(&rid))
                             });
-                            wasm_net::spawn_v2_release_activate(rid, sha, cfg_rev, with_controller, patch_dom);
+                            if let Some(sha) = sha {
+                                wasm_net::spawn_v2_release_activate(rid, sha, cfg_rev, with_controller, patch_dom);
+                            } else {
+                                CONTROLLER.with(|c| {
+                                    c.borrow_mut().customization_v2.fail_pending(&format!(
+                                        "Cannot re-enable '{eid}': missing verified artifactSha256 for release '{rid}'"
+                                    ));
+                                });
+                                patch_dom();
+                            }
                         }
                     }
                 }
@@ -3608,6 +3619,11 @@ mod wasm_entry {
                             with_controller,
                             patch_dom,
                         );
+                    }
+                }
+                "install-pkg" | "install_pkg" => {
+                    if let Some(pkg_id) = btn.get_attribute("data-pkg-id").filter(|s| !s.is_empty()) {
+                        wasm_net::spawn_v2_marketplace_install(pkg_id, with_controller, patch_dom);
                     }
                 }
                 _ => {}
@@ -3646,35 +3662,53 @@ mod wasm_entry {
         if let Some(cap_action) = btn
             .get_attribute("data-v2-ext-action")
             .or_else(|| btn.get_attribute("data-v2-slot-action"))
+            .or_else(|| {
+                if btn.get_attribute("data-ext-id").is_some()
+                    || btn.get_attribute("data-v2-ext").is_some()
+                {
+                    btn.get_attribute("data-action")
+                } else {
+                    None
+                }
+            })
         {
             let ext_id = btn
                 .get_attribute("data-v2-ext")
+                .or_else(|| btn.get_attribute("data-ext-id"))
                 .unwrap_or_else(|| "extension.unknown".to_owned());
-            let (sha, rev_epoch) = CONTROLLER.with(|c| {
+            let rel_id_opt = btn.get_attribute("data-release-id").filter(|s| !s.is_empty());
+            let (sha_opt, rev_epoch) = CONTROLLER.with(|c| {
                 let ctrl = c.borrow();
-                (
-                    ctrl.customization_v2
-                        .studio
-                        .candidate_artifact_sha256
-                        .clone()
-                        .unwrap_or_default(),
-                    ctrl.customization_v2
-                        .manager
-                        .head
-                        .as_ref()
-                        .map_or(1, |h| h.revocation_epoch),
-                )
+                let sha = ctrl
+                    .customization_v2
+                    .resolve_extension_artifact_sha256(&ext_id, rel_id_opt.as_deref());
+                let epoch = ctrl
+                    .customization_v2
+                    .manager
+                    .head
+                    .as_ref()
+                    .map_or(1, |h| h.revocation_epoch);
+                (sha, epoch)
             });
-            wasm_net::spawn_v2_capability_execute(
-                ext_id,
-                sha,
-                cap_action,
-                rev_epoch,
-                serde_json::json!({}),
-                true,
-                with_controller,
-                patch_dom,
-            );
+            if let Some(sha) = sha_opt {
+                wasm_net::spawn_v2_capability_execute(
+                    ext_id,
+                    sha,
+                    cap_action,
+                    rev_epoch,
+                    serde_json::json!({}),
+                    true,
+                    with_controller,
+                    patch_dom,
+                );
+            } else {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().customization_v2.fail_pending(&format!(
+                        "Blocked capability '{cap_action}' for '{ext_id}': no verified installed release digest"
+                    ));
+                });
+                patch_dom();
+            }
             return;
         }
         if let Some(action) = btn.get_attribute("data-studio-action")

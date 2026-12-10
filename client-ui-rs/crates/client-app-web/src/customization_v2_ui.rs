@@ -461,6 +461,12 @@ pub struct ExtensionManagerWebState {
     pub installations: Vec<ExtensionInstallationDto>,
     pub marketplace_packages: Vec<MarketplacePackageV2Dto>,
     pub applied_snapshot_sha256: Option<String>,
+    /// Authoritative artifact SHA-256 digests keyed by `extension_id` (P1-2 / P1-3).
+    #[serde(default)]
+    pub release_digests_by_extension: BTreeMap<String, String>,
+    /// Authoritative artifact SHA-256 digests keyed by `release_id` (P1-2 / P1-3).
+    #[serde(default)]
+    pub release_digests_by_release_id: BTreeMap<String, String>,
 }
 
 #[must_use]
@@ -642,16 +648,162 @@ impl WebCustomizationV2Runtime {
         render_all_16_slots_html(&self.composition_plan, &self.candidates)
     }
 
-    /// Renders a single stable slot for placement at its real product UI anchor (R10-05).
+    /// Checks whether a host mutation target is protected (always immutable).
+    fn is_protected_host_target(target_id: &str) -> bool {
+        let lower = target_id.to_ascii_lowercase();
+        lower.starts_with("protected.")
+            || lower.starts_with("trusted_shell.")
+            || lower.contains("emergency_stop")
+            || lower.contains("approval")
+    }
+
+    /// Resolves the installed artifact SHA-256 digest for a specific extension/release (P1-2 / P1-3).
+    /// Never falls back to an unrelated Studio draft digest.
+    #[must_use]
+    pub fn resolve_extension_artifact_sha256(
+        &self,
+        extension_id: &str,
+        release_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(rid) = release_id
+            && !rid.is_empty()
+            && let Some(sha) = self.manager.release_digests_by_release_id.get(rid)
+            && !sha.is_empty()
+        {
+            return Some(sha.clone());
+        }
+        if let Some(inst) = self
+            .manager
+            .installations
+            .iter()
+            .find(|i| i.extension_id == extension_id)
+            && let Some(active_rid) = inst.active_release_id.as_deref()
+            && let Some(sha) = self.manager.release_digests_by_release_id.get(active_rid)
+            && !sha.is_empty()
+        {
+            return Some(sha.clone());
+        }
+        if let Some(sha) = self.manager.release_digests_by_extension.get(extension_id)
+            && !sha.is_empty()
+        {
+            return Some(sha.clone());
+        }
+        if let Some(cand) = self.candidates.iter().find(|c| {
+            c.manifest.extension_id == extension_id
+                || release_id.is_some_and(|rid| c.release_id == rid)
+        }) && !cand.artifact_sha256.is_empty()
+        {
+            return Some(cand.artifact_sha256.clone());
+        }
+        None
+    }
+
+    /// Renders a single stable slot for placement at its real product UI anchor (R10-05 + Reviewer B P1-5).
+    /// Applies non-protected `host_mutations` (`append`, `insert`, `move`, `hide`, `replace`) targeting this slot
+    /// while skipping any protected target IDs.
     #[must_use]
     pub fn render_slot_for_anchor(&self, slot: SlotId) -> String {
+        let slot_name = escape_html(slot.as_str());
         if self.safe_mode.safe_mode_active {
-            let slot_name = escape_html(slot.as_str());
             return format!(
                 r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="true" data-safe-mode="true" role="region" aria-label="Slot {slot_name}"></section>"#
             );
         }
-        render_slot_html(slot, &self.composition_plan, &self.candidates)
+
+        let slot_mutations: Vec<&WebHostMutation> = self
+            .host_mutations
+            .iter()
+            .filter(|m| {
+                !Self::is_protected_host_target(&m.target_id)
+                    && (m.target_id == slot.as_str()
+                        || m.target_id.starts_with(&format!("{}.", slot.as_str())))
+            })
+            .collect();
+
+        if let Some(last_mut) = slot_mutations.last() {
+            if last_mut.op == WebHostMutationOp::Hide {
+                return format!(
+                    r#"<section class="v2-slot" data-slot="{slot_name}" data-host-mutated="hide" hidden role="region" aria-label="Slot {slot_name}"></section>"#
+                );
+            }
+            if last_mut.op == WebHostMutationOp::Replace {
+                let ext = escape_html(&last_mut.extension_id);
+                let label = escape_html(
+                    last_mut
+                        .payload_label
+                        .as_deref()
+                        .unwrap_or("Replaced slot content"),
+                );
+                return format!(
+                    r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="false" data-host-mutated="replace" role="region" aria-label="Slot {slot_name}"><div class="v2-host-mutation" data-v2-ext="{ext}" data-host-op="replace"><span class="v2-provenance-badge">[Extension: {ext}]</span><span>{label}</span></div></section>"#
+                );
+            }
+        }
+
+        let mut plan_owned = self.composition_plan.clone();
+        // Apply `Move` mutations by prioritizing the moved extension's contribution first in the slot plan
+        if let Some(slot_plan) = plan_owned.slot_plans.get_mut(&slot) {
+            for m in &slot_mutations {
+                if m.op == WebHostMutationOp::Move
+                    && let Some(pos) = slot_plan
+                        .visible
+                        .iter()
+                        .position(|c| c.extension_id == m.extension_id)
+                {
+                    let moved = slot_plan.visible.remove(pos);
+                    slot_plan.visible.insert(0, moved);
+                }
+            }
+        }
+
+        let base_html = render_slot_html(slot, &plan_owned, &self.candidates);
+        if slot_mutations.is_empty() {
+            return base_html;
+        }
+
+        let mut inserts = String::new();
+        let mut appends = String::new();
+        let mut has_move = false;
+        for m in &slot_mutations {
+            let ext = escape_html(&m.extension_id);
+            let label = escape_html(m.payload_label.as_deref().unwrap_or(&m.target_id));
+            match m.op {
+                WebHostMutationOp::Insert => {
+                    inserts.push_str(&format!(
+                        r#"<div class="v2-host-mutation" data-v2-ext="{ext}" data-host-op="insert"><span class="v2-provenance-badge">[Extension: {ext}]</span><span>{label}</span></div>"#
+                    ));
+                }
+                WebHostMutationOp::Append => {
+                    appends.push_str(&format!(
+                        r#"<div class="v2-host-mutation" data-v2-ext="{ext}" data-host-op="append"><span class="v2-provenance-badge">[Extension: {ext}]</span><span>{label}</span></div>"#
+                    ));
+                }
+                WebHostMutationOp::Move => {
+                    has_move = true;
+                }
+                WebHostMutationOp::Hide | WebHostMutationOp::Replace => {}
+            }
+        }
+
+        let mut out = base_html;
+        if has_move {
+            out = out.replacen(
+                r#"class="v2-slot""#,
+                r#"class="v2-slot" data-host-mutated="move""#,
+                1,
+            );
+        }
+        if !inserts.is_empty()
+            && let Some(open_end) = out.find('>')
+        {
+            out.insert_str(open_end + 1, &inserts);
+        }
+        if !appends.is_empty()
+            && let Some(close_pos) = out.rfind("</section>")
+        {
+            out.insert_str(close_pos, &appends);
+        }
+        out
     }
 
     pub fn set_viewport_width_px(&mut self, width_px: u32) {
@@ -665,12 +817,7 @@ impl WebCustomizationV2Runtime {
 
     /// Applies a non-protected host mutation; strictly rejects `protected.*` and `trusted_shell.*`.
     pub fn apply_host_mutation(&mut self, mutation: WebHostMutation) -> Result<(), String> {
-        let lower = mutation.target_id.to_ascii_lowercase();
-        if lower.starts_with("protected.")
-            || lower.starts_with("trusted_shell.")
-            || lower.contains("emergency_stop")
-            || lower.contains("approval")
-        {
+        if Self::is_protected_host_target(&mutation.target_id) {
             return Err(format!(
                 "Protected host target '{}' cannot be mutated by extensions",
                 mutation.target_id
@@ -717,13 +864,80 @@ impl WebCustomizationV2Runtime {
         {
             self.manager.installations = insts;
         }
-        if let Some(snap_val) = val.get("activeSnapshot")
-            && let Some(sha) = snap_val
+        if let Some(inst_arr) = val.get("installations").and_then(|v| v.as_array()) {
+            for inst_v in inst_arr {
+                let ext_id = inst_v
+                    .get("extensionId")
+                    .or_else(|| inst_v.get("extension_id"))
+                    .and_then(|v| v.as_str());
+                let rel_id = inst_v
+                    .get("activeReleaseId")
+                    .or_else(|| inst_v.get("active_release_id"))
+                    .and_then(|v| v.as_str());
+                let sha = inst_v
+                    .get("artifactSha256")
+                    .or_else(|| inst_v.get("activeArtifactSha256"))
+                    .or_else(|| inst_v.get("artifact_sha256"))
+                    .and_then(|v| v.as_str());
+                if let Some(sha) = sha
+                    && !sha.is_empty()
+                {
+                    if let Some(eid) = ext_id {
+                        self.manager
+                            .release_digests_by_extension
+                            .insert(eid.to_string(), sha.to_string());
+                    }
+                    if let Some(rid) = rel_id {
+                        self.manager
+                            .release_digests_by_release_id
+                            .insert(rid.to_string(), sha.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(snap_val) = val.get("activeSnapshot") {
+            if let Some(sha) = snap_val
                 .get("snapshotSha256")
                 .or_else(|| snap_val.get("snapshot_sha256"))
                 .and_then(|v| v.as_str())
-        {
-            self.manager.applied_snapshot_sha256 = Some(sha.to_string());
+            {
+                self.manager.applied_snapshot_sha256 = Some(sha.to_string());
+            }
+            if let Some(active_rels) = snap_val
+                .get("activeReleases")
+                .or_else(|| snap_val.get("active_releases"))
+                .and_then(|v| v.as_array())
+            {
+                for rel_v in active_rels {
+                    let ext_id = rel_v
+                        .get("extensionId")
+                        .or_else(|| rel_v.get("extension_id"))
+                        .and_then(|v| v.as_str());
+                    let rel_id = rel_v
+                        .get("releaseId")
+                        .or_else(|| rel_v.get("id"))
+                        .or_else(|| rel_v.get("release_id"))
+                        .and_then(|v| v.as_str());
+                    let sha = rel_v
+                        .get("artifactSha256")
+                        .or_else(|| rel_v.get("artifact_sha256"))
+                        .and_then(|v| v.as_str());
+                    if let Some(sha) = sha
+                        && !sha.is_empty()
+                    {
+                        if let Some(eid) = ext_id {
+                            self.manager
+                                .release_digests_by_extension
+                                .insert(eid.to_string(), sha.to_string());
+                        }
+                        if let Some(rid) = rel_id {
+                            self.manager
+                                .release_digests_by_release_id
+                                .insert(rid.to_string(), sha.to_string());
+                        }
+                    }
+                }
+            }
         }
         if let Some(mp_val) = val.get("marketplacePackages")
             && let Ok(pkgs) =
@@ -754,7 +968,21 @@ impl WebCustomizationV2Runtime {
                     let rel_id = inst_opt
                         .and_then(|i| i.active_release_id.clone())
                         .unwrap_or_else(|| format!("rel-{ext_id}"));
-                    let sha = client_transport::sha256_hex(m_val.to_string().as_bytes());
+                    let sha = self
+                        .manager
+                        .release_digests_by_release_id
+                        .get(&rel_id)
+                        .or_else(|| self.manager.release_digests_by_extension.get(&ext_id))
+                        .cloned()
+                        .unwrap_or_else(|| client_transport::sha256_hex(m_val.to_string().as_bytes()));
+                    self.manager
+                        .release_digests_by_extension
+                        .entry(ext_id.clone())
+                        .or_insert_with(|| sha.clone());
+                    self.manager
+                        .release_digests_by_release_id
+                        .entry(rel_id.clone())
+                        .or_insert_with(|| sha.clone());
                     next_candidates.push(ExtensionCandidate::from_manifest(
                         rel_id, sha, manifest, enabled,
                     ));
@@ -822,6 +1050,14 @@ impl WebCustomizationV2Runtime {
         if !sha.is_empty() {
             self.studio.candidate_artifact_sha256 = Some(sha.clone());
             self.studio.expected_base_artifact_sha256 = Some(sha.clone());
+            self.manager
+                .release_digests_by_release_id
+                .insert(rel_id.clone(), sha.clone());
+            if let Some(eid) = &ext_id {
+                self.manager
+                    .release_digests_by_extension
+                    .insert(eid.clone(), sha.clone());
+            }
         }
         if ext_id.is_some() {
             self.studio.candidate_extension_id = ext_id;

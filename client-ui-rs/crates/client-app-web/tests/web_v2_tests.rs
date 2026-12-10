@@ -217,6 +217,7 @@ fn studio_v2_extension_manager_and_safe_mode_bisect_html_pass_strict_csp() {
             published_at: None,
         }],
         applied_snapshot_sha256: Some("d".repeat(64)),
+        ..Default::default()
     };
     let mgr_html = render_extension_manager_html(&mgr_state);
     assert!(policy.audit_strict_csp_html(&mgr_html).is_ok());
@@ -711,4 +712,138 @@ fn r10_02_server_reconciliation_pending_and_fail_closed() {
     assert!(panel_html.contains(r#"data-config-revision="3""#));
     assert!(panel_html.contains(r#"data-v2-studio-action="activate""#));
     assert!(panel_html.contains(r#"data-v2-mgr-action="quarantine""#));
+}
+
+
+#[test]
+fn r10_fix_b_web_p1_2_p1_3_per_extension_digest_and_v2_action_attrs() {
+    use client_app_web::customization_v2_ui::{WebCustomizationV2Runtime, render_surface_v2_html};
+    use client_transport::client_ui_model::SurfaceV2;
+
+    let surf: SurfaceV2 = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 2,
+        "revision": 1,
+        "fallbackText": "Action Panel",
+        "actions": [],
+        "catalog": "aiagent-std-v2",
+        "surfaceId": "act-panel",
+        "title": "Action Panel",
+        "root": "btn1",
+        "nodes": [{
+            "id": "btn1",
+            "kind": "Button",
+            "props": {
+                "label": "Run Tool",
+                "actionId": "workspace.run_tool"
+            }
+        }]
+    }))
+    .unwrap();
+    let html = render_surface_v2_html(&surf, "ext.alpha", "Alpha Tool");
+    assert!(html.contains(r#"data-action="workspace.run_tool""#));
+    assert!(html.contains(r#"data-v2-ext-action="workspace.run_tool""#));
+    assert!(html.contains(r#"data-ext-id="ext.alpha""#));
+    assert!(html.contains(r#"data-v2-ext="ext.alpha""#));
+
+    let mut rt = WebCustomizationV2Runtime::new_empty();
+    // Set an unrelated Studio draft digest to ensure it is NEVER leaked to ext.alpha
+    rt.studio.candidate_artifact_sha256 = Some("draft-unrelated-sha".to_string());
+    let state_json = serde_json::json!({
+        "configRevision": 4,
+        "revocationEpoch": 2,
+        "hostPolicyVersion": "2.0",
+        "installations": [
+            {
+                "extensionId": "ext.alpha",
+                "packageKind": "client-ui",
+                "activeReleaseId": "rel-alpha-1",
+                "enabled": false,
+                "quarantined": false
+            }
+        ],
+        "activeSnapshot": {
+            "snapshotSha256": "snap-4",
+            "activeReleases": [
+                {
+                    "extensionId": "ext.alpha",
+                    "releaseId": "rel-alpha-1",
+                    "artifactSha256": "sha-alpha-verified-123"
+                }
+            ]
+        }
+    });
+    rt.reconcile_v2_state_json(&state_json).unwrap();
+    assert_eq!(
+        rt.resolve_extension_artifact_sha256("ext.alpha", Some("rel-alpha-1")).as_deref(),
+        Some("sha-alpha-verified-123")
+    );
+    assert_eq!(
+        rt.resolve_extension_artifact_sha256("ext.unknown", None),
+        None
+    );
+}
+
+#[test]
+fn r10_fix_b_web_p1_5_host_mutations_applied_during_slot_rendering() {
+    use client_app_web::cui_t18_guard::CuiT18Policy;
+    use client_app_web::customization_v2_ui::{
+        WebCustomizationV2Runtime, WebHostMutation, WebHostMutationOp,
+    };
+    use client_transport::client_ui_model::SlotId;
+
+    let mut rt = WebCustomizationV2Runtime::new_empty();
+    rt.load_reference_extensions(&CuiT18Policy::default()).unwrap();
+
+    rt.apply_host_mutation(WebHostMutation {
+        extension_id: "ext.layout".to_string(),
+        target_id: "chat.header.widgets".to_string(),
+        op: WebHostMutationOp::Hide,
+        payload_label: None,
+    })
+    .unwrap();
+    let hidden_html = rt.render_slot_for_anchor(SlotId::ChatHeaderWidgets);
+    assert!(hidden_html.contains(r#"data-host-mutated="hide""#));
+    assert!(hidden_html.contains(" hidden "));
+
+    rt.restore_standard_host_mutations();
+    rt.apply_host_mutation(WebHostMutation {
+        extension_id: "ext.layout".to_string(),
+        target_id: "chat.header.widgets".to_string(),
+        op: WebHostMutationOp::Replace,
+        payload_label: Some("Custom Header <safe>".to_string()),
+    })
+    .unwrap();
+    let replaced_html = rt.render_slot_for_anchor(SlotId::ChatHeaderWidgets);
+    assert!(replaced_html.contains(r#"data-host-mutated="replace""#));
+    assert!(replaced_html.contains("Custom Header &lt;safe&gt;"));
+
+    rt.restore_standard_host_mutations();
+    rt.apply_host_mutation(WebHostMutation {
+        extension_id: "ext.a".to_string(),
+        target_id: "chat.header.widgets".to_string(),
+        op: WebHostMutationOp::Insert,
+        payload_label: Some("Top Badge".to_string()),
+    })
+    .unwrap();
+    rt.apply_host_mutation(WebHostMutation {
+        extension_id: "ext.b".to_string(),
+        target_id: "chat.header.widgets".to_string(),
+        op: WebHostMutationOp::Append,
+        payload_label: Some("Bottom Badge".to_string()),
+    })
+    .unwrap();
+    let mut_html = rt.render_slot_for_anchor(SlotId::ChatHeaderWidgets);
+    let ins_pos = mut_html.find("Top Badge").expect("insert badge missing");
+    let app_pos = mut_html.find("Bottom Badge").expect("append badge missing");
+    assert!(ins_pos < app_pos);
+
+    assert!(
+        rt.apply_host_mutation(WebHostMutation {
+            extension_id: "ext.evil".to_string(),
+            target_id: "protected.emergency_stop".to_string(),
+            op: WebHostMutationOp::Hide,
+            payload_label: None,
+        })
+        .is_err()
+    );
 }

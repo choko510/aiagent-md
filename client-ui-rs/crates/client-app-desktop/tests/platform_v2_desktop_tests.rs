@@ -346,3 +346,120 @@ fn desktop_r10_05_host_mutations_reject_protected_and_support_responsive_narrow_
         assert!(err.contains("protected_host_mutation_rejected"));
     }
 }
+
+
+#[test]
+fn r10_fix_b_desktop_p1_1_real_diagnostic_bisect_ddmin_and_interactive_session() {
+    use client_app_desktop::studio_panel::DesktopStudioV2Controller;
+    use client_theme::recovery::{BisectSessionStep, BisectUserVerdict};
+    use client_theme::{BisectOutcome, DdminOutcome};
+
+    let mut ctrl = DesktopStudioV2Controller::new_with_reference_extensions();
+    let target_ext = ctrl.candidates[0].manifest.extension_id.clone();
+
+    ctrl.quarantined_extensions.insert(target_ext.clone());
+    let outcome = ctrl.run_diagnostic_bisect();
+    assert!(
+        matches!(outcome, BisectOutcome::Isolated { ref culprit_id, .. } if culprit_id == &target_ext),
+        "expected CulpritFound({target_ext}), got {outcome:?}"
+    );
+
+    let ddmin_out = ctrl.run_diagnostic_ddmin();
+    assert!(
+        matches!(ddmin_out, DdminOutcome::MinimalSubset { ref subset, .. } if !subset.is_empty()),
+        "expected MinimalFailingSet, got {ddmin_out:?}"
+    );
+
+    let step1 = ctrl.start_interactive_bisect();
+    assert!(matches!(step1, BisectSessionStep::PendingProbe { side_effects_disabled: true, .. }));
+    let step2 = ctrl
+        .submit_interactive_bisect_verdict(BisectUserVerdict::Bad)
+        .expect("step2");
+    assert!(matches!(step2, BisectSessionStep::PendingProbe { .. }));
+}
+
+#[test]
+fn r10_fix_b_desktop_p2_2_hydrates_candidates_from_active_snapshot_manifests() {
+    use client_app_desktop::studio_panel::{DesktopStudioV2Controller, StudioV2CommandOutcome};
+
+    let mut ctrl = DesktopStudioV2Controller::new_with_reference_extensions();
+    let mut ref_manifest = ctrl.candidates[0].manifest.clone();
+    ref_manifest.extension_id = "studio.hydrated-widget".to_string();
+    let sample_manifest = serde_json::to_value(&ref_manifest).unwrap();
+    ctrl.candidates.clear();
+    assert!(ctrl.candidates.is_empty());
+
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "state".to_string(),
+        payload: serde_json::json!({
+            "configRevision": 7,
+            "revocationEpoch": 3,
+            "installations": [{
+                "extensionId": "studio.hydrated-widget",
+                "activeReleaseId": "rel-hyd-7",
+                "enabled": true,
+                "quarantined": false
+            }],
+            "activeSnapshot": {
+                "activeReleases": [{
+                    "extensionId": "studio.hydrated-widget",
+                    "releaseId": "rel-hyd-7",
+                    "artifactSha256": "sha-hyd-777"
+                }],
+                "manifests": [sample_manifest]
+            }
+        }),
+    });
+
+    assert_eq!(ctrl.config_revision, 7);
+    assert_eq!(ctrl.revocation_epoch, 3);
+    assert_eq!(ctrl.candidates.len(), 1);
+    assert_eq!(ctrl.candidates[0].manifest.extension_id, "studio.hydrated-widget");
+    assert_eq!(ctrl.candidates[0].release_id, "rel-hyd-7");
+    assert_eq!(ctrl.candidates[0].artifact_sha256, "sha-hyd-777");
+}
+
+#[test]
+fn r10_fix_b_desktop_p1_5_host_mutations_applied_in_render_desktop_slot() {
+    use client_app_desktop::shell::{
+        DesktopHostMutation, DesktopHostMutationOp, DesktopPlatformV2ShellState,
+        render_desktop_slot,
+    };
+    use client_ui_model::SlotId;
+
+    let mut shell = DesktopPlatformV2ShellState::with_reference_extensions(client_theme::EffectiveColorScheme::Dark);
+    let ctx = egui::Context::default();
+
+    shell
+        .apply_host_mutation(DesktopHostMutation {
+            extension_id: "ext.mut".to_string(),
+            target_anchor: "chat.header.widgets".to_string(),
+            op: DesktopHostMutationOp::Hide,
+            label: None,
+        })
+        .unwrap();
+    let mut hidden_nodes = 99;
+    let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        hidden_nodes = render_desktop_slot(ui, &mut shell, SlotId::ChatHeaderWidgets).rendered_nodes;
+    });
+    out1.textures_delta.clear();
+    assert_eq!(hidden_nodes, 0);
+
+    shell.restore_standard_host_mutations();
+    shell
+        .apply_host_mutation(DesktopHostMutation {
+            extension_id: "ext.mut".to_string(),
+            target_anchor: "chat.header.widgets".to_string(),
+            op: DesktopHostMutationOp::Replace,
+            label: Some("Replaced desktop widget".to_string()),
+        })
+        .unwrap();
+    let mut replaced_res = None;
+    let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        replaced_res = Some(render_desktop_slot(ui, &mut shell, SlotId::ChatHeaderWidgets));
+    });
+    out2.textures_delta.clear();
+    let replaced_res = replaced_res.unwrap();
+    assert_eq!(replaced_res.rendered_nodes, 1);
+    assert_eq!(replaced_res.rendered_extension_ids, vec!["ext.mut".to_string()]);
+}

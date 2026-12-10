@@ -1002,11 +1002,15 @@ use client_core::{
 use client_render_egui::{
     SurfaceV2RenderState, render_protected_shell_v2_chrome, render_surface_v2,
 };
+use client_theme::recovery::{
+    BisectSessionStep, BisectUserVerdict, DiagnosticProbeSignals, InteractiveBisectSession,
+    evaluate_diagnostic_probe,
+};
 use client_theme::{
-    BisectOutcome, ConfigSnapshotLkg, EffectiveColorScheme, ExtensionBisect,
-    ExtensionCandidate as RecoveryBisectCandidate, ProbeResult, ResolvedThemeV2,
-    RevocationTombstoneStore, SemanticTokensV2, ThemeLayerPatchV2, WholeConfigSafeStart,
-    resolve_theme_v2,
+    BisectOutcome, ConfigElement, ConfigSnapshotLkg, DdminOutcome, DeltaDebugger,
+    EffectiveColorScheme, ExtensionBisect, ExtensionCandidate as RecoveryBisectCandidate,
+    ProbeResult, ResolvedThemeV2, RevocationTombstoneStore, SemanticTokensV2, ThemeLayerPatchV2,
+    WholeConfigSafeStart, resolve_theme_v2,
 };
 use client_ui_model::{ManifestV2, validate_manifest_v2_str};
 use std::collections::BTreeMap;
@@ -1099,6 +1103,15 @@ pub enum StudioV2Command {
         package_id: String,
         idempotency_key: String,
     },
+    ExecuteCapability {
+        extension_id: String,
+        release_sha256: String,
+        capability_id: String,
+        revocation_epoch: u64,
+        payload: serde_json::Value,
+        user_initiated: bool,
+        idempotency_key: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1113,8 +1126,9 @@ pub fn execute_studio_v2_command(
     cmd: &StudioV2Command,
 ) -> Result<StudioV2CommandOutcome, String> {
     use client_transport::customization_v2::{
-        ActivateV2Request, DeviceSyncV2Request, PromoteLkgV2Request, ReleaseApproveV2Request,
-        ReleaseReasonV2Request, RollbackV2Request, StudioV2GenerateRequest, StudioV2PatchRequest,
+        ActivateV2Request, CapabilityExecuteV2Request, DeviceSyncV2Request, PromoteLkgV2Request,
+        ReleaseApproveV2Request, ReleaseReasonV2Request, RollbackV2Request,
+        StudioV2GenerateRequest, StudioV2PatchRequest,
     };
 
     match cmd {
@@ -1328,6 +1342,34 @@ pub fn execute_studio_v2_command(
                 payload,
             })
             .map_err(|e| e.to_string()),
+        StudioV2Command::ExecuteCapability {
+            extension_id,
+            release_sha256,
+            capability_id,
+            revocation_epoch,
+            payload,
+            user_initiated,
+            idempotency_key,
+        } => {
+            let req = CapabilityExecuteV2Request {
+                extension_id: extension_id.clone(),
+                release_sha256: release_sha256.clone(),
+                capability_id: capability_id.clone(),
+                revocation_epoch: *revocation_epoch,
+                payload: payload.clone(),
+                user_confirmed: *user_initiated,
+                idempotency_key: Some(idempotency_key.clone()),
+                approval_binding_sha256: None,
+            };
+            client
+                .execute_capability(&req, Some(idempotency_key.as_str()))
+                .map_err(|e| e.to_string())
+                .and_then(|resp| serde_json::to_value(resp).map_err(|e| e.to_string()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "capability.execute".to_string(),
+                    payload,
+                })
+        }
     }
 }
 
@@ -1365,6 +1407,9 @@ pub struct DesktopStudioV2Controller {
     pub quarantined_extensions: std::collections::BTreeSet<String>,
     pub marketplace_package_id_input: String,
     pub next_cmd_seq: u64,
+    pub interactive_bisect: Option<InteractiveBisectSession>,
+    pub interactive_bisect_step: Option<BisectSessionStep>,
+    pub last_ddmin_outcome: Option<DdminOutcome>,
 }
 
 impl Default for DesktopStudioV2Controller {
@@ -1410,6 +1455,9 @@ impl DesktopStudioV2Controller {
             quarantined_extensions: std::collections::BTreeSet::new(),
             marketplace_package_id_input: String::new(),
             next_cmd_seq: 1,
+            interactive_bisect: None,
+            interactive_bisect_step: None,
+            last_ddmin_outcome: None,
         };
         ctrl.recompose();
         ctrl.record_healthy_lkg();
@@ -1682,7 +1730,162 @@ impl DesktopStudioV2Controller {
         outcome
     }
 
-    fn next_idempotency_key(&mut self, op: &str) -> String {
+    /// Evaluates a candidate subset against the real composition & theme/quarantine diagnostic pipeline
+    /// (zero side effects, zero fixed `ProbeResult::Pass`).
+    #[must_use]
+    pub fn evaluate_subset_probe(&self, subset_ids: &[String], include_theme: bool) -> ProbeResult {
+        let subset_cands: Vec<ExtensionCandidate> = self
+            .candidates
+            .iter()
+            .filter(|c| subset_ids.iter().any(|id| id == &c.manifest.extension_id))
+            .cloned()
+            .map(|mut c| {
+                c.enabled = true;
+                c
+            })
+            .collect();
+        let (fg, bg) = if include_theme {
+            (
+                self.theme_v2.tokens.foreground.clone(),
+                self.theme_v2.tokens.background.clone(),
+            )
+        } else {
+            let builtin = SemanticTokensV2::builtin_dark();
+            (builtin.foreground, builtin.background)
+        };
+        let ctx = CompositionContext {
+            platform: "desktop".to_string(),
+            viewport_width_px: 1280,
+            theme_fg_hex: fg,
+            theme_bg_hex: bg,
+            config_revision: self.config_revision,
+            ..CompositionContext::default()
+        };
+        let plan = CompatibilityEngine::compose(&subset_cands, &ctx);
+        let wcag_failed = plan.diagnostics.iter().any(|d| {
+            d.code.contains("CONTRAST") || d.code.contains("WCAG")
+        });
+        let watchdog_violated = subset_ids
+            .iter()
+            .any(|id| self.quarantined_extensions.contains(id));
+        let signals = DiagnosticProbeSignals {
+            composition_blocked: plan.has_blocked,
+            wcag_contrast_failed: wcag_failed,
+            render_error: false,
+            watchdog_violated,
+            probe_indeterminate: false,
+        };
+        evaluate_diagnostic_probe(&signals)
+    }
+
+    /// Runs automated diagnostic bisect using `evaluate_diagnostic_probe` (Reviewer C P1-1).
+    pub fn run_diagnostic_bisect(&mut self) -> BisectOutcome {
+        let snapshot_cands = self.candidates.clone();
+        let snapshot_quarantined = self.quarantined_extensions.clone();
+        let fg = self.theme_v2.tokens.foreground.clone();
+        let bg = self.theme_v2.tokens.background.clone();
+        let cfg_rev = self.config_revision;
+        self.run_bisect(move |subset_ids| {
+            let subset_cands: Vec<ExtensionCandidate> = snapshot_cands
+                .iter()
+                .filter(|c| subset_ids.iter().any(|id| id == &c.manifest.extension_id))
+                .cloned()
+                .map(|mut c| {
+                    c.enabled = true;
+                    c
+                })
+                .collect();
+            let ctx = CompositionContext {
+                platform: "desktop".to_string(),
+                viewport_width_px: 1280,
+                theme_fg_hex: fg.clone(),
+                theme_bg_hex: bg.clone(),
+                config_revision: cfg_rev,
+                ..CompositionContext::default()
+            };
+            let plan = CompatibilityEngine::compose(&subset_cands, &ctx);
+            let wcag_failed = plan
+                .diagnostics
+                .iter()
+                .any(|d| d.code.contains("CONTRAST") || d.code.contains("WCAG"));
+            let watchdog_violated = subset_ids
+                .iter()
+                .any(|id| snapshot_quarantined.contains(id));
+            evaluate_diagnostic_probe(&DiagnosticProbeSignals {
+                composition_blocked: plan.has_blocked,
+                wcag_contrast_failed: wcag_failed,
+                render_error: false,
+                watchdog_violated,
+                probe_indeterminate: false,
+            })
+        })
+    }
+
+    /// Runs Zeller's `ddmin` delta debugger over enabled extensions + active theme (side-effect-free).
+    pub fn run_diagnostic_ddmin(&mut self) -> DdminOutcome {
+        let mut elements: Vec<ConfigElement> = self
+            .candidates
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| ConfigElement::Extension(c.manifest.extension_id.clone()))
+            .collect();
+        elements.push(ConfigElement::Theme("active-theme-v2".to_string()));
+        let ddmin = DeltaDebugger::default();
+        let outcome = ddmin.minimize(&elements, |subset| {
+            let ext_ids: Vec<String> = subset
+                .iter()
+                .filter_map(|e| match e {
+                    ConfigElement::Extension(id) => Some(id.clone()),
+                    ConfigElement::Theme(_) => None,
+                })
+                .collect();
+            let include_theme = subset
+                .iter()
+                .any(|e| matches!(e, ConfigElement::Theme(_)));
+            self.evaluate_subset_probe(&ext_ids, include_theme)
+        });
+        self.last_ddmin_outcome = Some(outcome.clone());
+        outcome
+    }
+
+    /// Starts an interactive, side-effect-free `InteractiveBisectSession` over enabled extensions.
+    pub fn start_interactive_bisect(&mut self) -> BisectSessionStep {
+        let enabled_candidates: Vec<&ExtensionCandidate> =
+            self.candidates.iter().filter(|c| c.enabled).collect();
+        let enabled_len = enabled_candidates.len();
+        let bisect_candidates: Vec<RecoveryBisectCandidate> = enabled_candidates
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| RecoveryBisectCandidate {
+                id: c.manifest.extension_id.clone(),
+                recently_changed: idx == enabled_len.saturating_sub(1),
+                changed_at_epoch: self.config_revision,
+            })
+            .collect();
+        let (session, step) = InteractiveBisectSession::start(&bisect_candidates, 16, true);
+        if let BisectSessionStep::Finished { ref outcome } = step {
+            self.last_bisect_outcome = Some(outcome.clone());
+        }
+        self.interactive_bisect = Some(session);
+        self.interactive_bisect_step = Some(step.clone());
+        step
+    }
+
+    /// Submits an explicit user `Good` / `Bad` / `Indeterminate` verdict to the active interactive bisect session.
+    pub fn submit_interactive_bisect_verdict(
+        &mut self,
+        verdict: BisectUserVerdict,
+    ) -> Option<BisectSessionStep> {
+        let session = self.interactive_bisect.as_mut()?;
+        let step = session.submit_verdict(verdict);
+        if let BisectSessionStep::Finished { ref outcome } = step {
+            self.last_bisect_outcome = Some(outcome.clone());
+        }
+        self.interactive_bisect_step = Some(step.clone());
+        Some(step)
+    }
+
+    pub fn next_idempotency_key(&mut self, op: &str) -> String {
         let seq = self.next_cmd_seq;
         self.next_cmd_seq = self.next_cmd_seq.saturating_add(1);
         format!("desktop-v2-{op}-rev{}-{seq}", self.config_revision)
@@ -1717,6 +1920,8 @@ impl DesktopStudioV2Controller {
             self.tombstones.min_revocation_epoch = self.tombstones.min_revocation_epoch.max(epoch);
         }
 
+        let mut inst_meta: BTreeMap<String, (bool, bool, Option<String>, Option<String>)> =
+            BTreeMap::new();
         if let Some(installations) = payload.get("installations").and_then(serde_json::Value::as_array) {
             for inst in installations {
                 let Some(ext_id) = inst.get("extensionId").and_then(serde_json::Value::as_str) else {
@@ -1730,14 +1935,99 @@ impl DesktopStudioV2Controller {
                     .get("quarantined")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
+                let active_rel_id = inst
+                    .get("activeReleaseId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let art_sha = inst
+                    .get("artifactSha256")
+                    .or_else(|| inst.get("activeArtifactSha256"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
                 if quarantined {
                     self.quarantined_extensions.insert(ext_id.to_string());
                 } else {
                     self.quarantined_extensions.remove(ext_id);
                 }
-                for c in &mut self.candidates {
-                    if c.manifest.extension_id == ext_id {
-                        c.enabled = enabled && !quarantined;
+                inst_meta.insert(
+                    ext_id.to_string(),
+                    (enabled, quarantined, active_rel_id, art_sha),
+                );
+            }
+        }
+
+        // Hydrate candidates from authoritative `activeSnapshot.manifests` (Reviewer B P2-2)
+        let mut release_sha_by_ext: BTreeMap<String, (String, String)> = BTreeMap::new();
+        if let Some(active_rels) = payload
+            .get("activeSnapshot")
+            .and_then(|s| s.get("activeReleases").or_else(|| s.get("active_releases")))
+            .and_then(serde_json::Value::as_array)
+        {
+            for rel_v in active_rels {
+                if let Some(eid) = rel_v.get("extensionId").and_then(serde_json::Value::as_str) {
+                    let rid = rel_v
+                        .get("releaseId")
+                        .or_else(|| rel_v.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let sha = rel_v
+                        .get("artifactSha256")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    release_sha_by_ext.insert(eid.to_string(), (rid, sha));
+                }
+            }
+        }
+        if let Some(manifests) = payload
+            .get("activeSnapshot")
+            .and_then(|s| s.get("manifests"))
+            .and_then(serde_json::Value::as_array)
+        {
+            let mut hydrated: Vec<ExtensionCandidate> = Vec::new();
+            for m_val in manifests {
+                if let Ok(manifest) = serde_json::from_value::<ManifestV2>(m_val.clone()) {
+                    let ext_id = manifest.extension_id.clone();
+                    let meta = inst_meta.get(&ext_id);
+                    let enabled = meta.is_none_or(|(en, q, _, _)| *en && !*q);
+                    let rel_id = meta
+                        .and_then(|(_, _, rid, _)| rid.clone())
+                        .or_else(|| {
+                            release_sha_by_ext
+                                .get(&ext_id)
+                                .map(|(rid, _)| rid.clone())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_else(|| format!("rel-{ext_id}"));
+                    let sha = meta
+                        .and_then(|(_, _, _, sha)| sha.clone())
+                        .or_else(|| {
+                            release_sha_by_ext
+                                .get(&ext_id)
+                                .map(|(_, sha)| sha.clone())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_else(|| client_transport::sha256_hex(m_val.to_string().as_bytes()));
+                    hydrated.push(ExtensionCandidate::from_manifest(
+                        rel_id, sha, manifest, enabled,
+                    ));
+                }
+            }
+            if !hydrated.is_empty() {
+                self.candidates = hydrated;
+            }
+        } else {
+            for c in &mut self.candidates {
+                if let Some((enabled, quarantined, active_rel_id, art_sha)) =
+                    inst_meta.get(&c.manifest.extension_id)
+                {
+                    c.enabled = *enabled && !*quarantined;
+                    if let Some(rid) = active_rel_id {
+                        c.release_id = rid.clone();
+                    }
+                    if let Some(sha) = art_sha {
+                        c.artifact_sha256 = sha.clone();
                     }
                 }
             }
@@ -1828,8 +2118,17 @@ impl DesktopStudioV2Controller {
             self.safe_start.in_safe_mode,
             self.safe_mode_reason.as_deref(),
         );
-        if protected_events.rollback_lkg_clicked {
-            telemetry.rollback_performed = self.rollback_to_lkg();
+        let busy_mgr = self.pending_operation.is_some();
+        if protected_events.rollback_lkg_clicked && !busy_mgr {
+            let idem = self.next_idempotency_key("rollback");
+            self.pending_operation = Some("rollback".to_string());
+            telemetry.dispatched_commands.push(StudioV2Command::Rollback {
+                confirm_reauth: true,
+                target_revision: None,
+                expected_config_revision: self.config_revision,
+                idempotency_key: idem,
+            });
+            telemetry.rollback_performed = true;
         }
         if protected_events.exit_safe_mode_clicked {
             self.safe_start.in_safe_mode = false;
@@ -1837,7 +2136,7 @@ impl DesktopStudioV2Controller {
             telemetry.safe_mode_active = false;
         }
         if protected_events.run_bisect_clicked {
-            let outcome = self.run_bisect(|_| ProbeResult::Pass);
+            let outcome = self.run_diagnostic_bisect();
             telemetry.last_bisect_summary = Some(format!("{outcome:?}"));
         }
 
@@ -1846,32 +2145,169 @@ impl DesktopStudioV2Controller {
             ui.label(RichText::new(msg).strong());
         }
 
-        // Extension Manager section
+        // Extension Manager section (Reviewer B P1-4: all mutations dispatch server StudioV2Command)
         ui.group(|ui| {
             ui.label(RichText::new("Extension Manager (Platform 2.0)").strong());
-            let mut toggles: Vec<(String, bool)> = Vec::new();
+            let mut toggles: Vec<(String, String, String, bool)> = Vec::new();
+            let mut quarantines: Vec<String> = Vec::new();
+            let mut revokes: Vec<String> = Vec::new();
             for cand in &self.candidates {
                 let mut enabled = cand.enabled;
                 let label = format!(
                     "{} v{} (Tier {})",
                     cand.manifest.extension_id, cand.manifest.version, cand.manifest.tier
                 );
-                if ui.checkbox(&mut enabled, label).changed() {
-                    toggles.push((cand.manifest.extension_id.clone(), enabled));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy_mgr, egui::Checkbox::new(&mut enabled, label))
+                        .changed()
+                    {
+                        toggles.push((
+                            cand.manifest.extension_id.clone(),
+                            cand.release_id.clone(),
+                            cand.artifact_sha256.clone(),
+                            enabled,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(!busy_mgr, egui::Button::new("Quarantine"))
+                        .clicked()
+                    {
+                        quarantines.push(cand.manifest.extension_id.clone());
+                    }
+                    if ui
+                        .add_enabled(!busy_mgr, egui::Button::new("Revoke"))
+                        .clicked()
+                    {
+                        revokes.push(cand.release_id.clone());
+                    }
+                });
+            }
+            for (ext_id, release_id, artifact_sha256, enable) in toggles {
+                if enable {
+                    let idem = self.next_idempotency_key("activate");
+                    self.pending_operation = Some("release.activate".to_string());
+                    telemetry.dispatched_commands.push(StudioV2Command::Activate {
+                        release_id,
+                        expected_artifact_sha256: artifact_sha256,
+                        expected_config_revision: self.config_revision,
+                        idempotency_key: idem,
+                    });
+                } else {
+                    let idem = self.next_idempotency_key("disable");
+                    self.pending_operation = Some("extension.disable".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::DisableExtension {
+                            extension_id: ext_id,
+                            expected_config_revision: self.config_revision,
+                            idempotency_key: idem,
+                        });
                 }
             }
-            for (ext_id, enabled) in toggles {
-                self.set_extension_enabled(&ext_id, enabled);
+            for ext_id in quarantines {
+                let idem = self.next_idempotency_key("quarantine");
+                self.pending_operation = Some("extension.quarantine".to_string());
+                telemetry
+                    .dispatched_commands
+                    .push(StudioV2Command::QuarantineExtension {
+                        extension_id: ext_id,
+                        reason: "Operator quarantine from Desktop Extension Manager".to_string(),
+                        expected_config_revision: self.config_revision,
+                        idempotency_key: idem,
+                    });
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Rollback to LKG").clicked() {
-                    telemetry.rollback_performed = self.rollback_to_lkg();
-                }
-                if ui.button("Run Extension Bisect").clicked() {
-                    let outcome = self.run_bisect(|_| ProbeResult::Pass);
-                    telemetry.last_bisect_summary = Some(format!("{outcome:?}"));
+            for release_id in revokes {
+                let idem = self.next_idempotency_key("revoke");
+                self.pending_operation = Some("release.revoke".to_string());
+                telemetry
+                    .dispatched_commands
+                    .push(StudioV2Command::RevokeRelease {
+                        release_id,
+                        reason: "Operator revoke from Desktop Extension Manager".to_string(),
+                        expected_config_revision: self.config_revision,
+                        idempotency_key: idem,
+                    });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Marketplace Package ID:");
+                ui.text_edit_singleline(&mut self.marketplace_package_id_input);
+                if ui
+                    .add_enabled(
+                        !busy_mgr && !self.marketplace_package_id_input.trim().is_empty(),
+                        egui::Button::new("Install Package"),
+                    )
+                    .clicked()
+                {
+                    let idem = self.next_idempotency_key("marketplace_install");
+                    self.pending_operation = Some("marketplace.install".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::InstallMarketplace {
+                            package_id: self.marketplace_package_id_input.trim().to_string(),
+                            idempotency_key: idem,
+                        });
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!busy_mgr, egui::Button::new("Rollback to LKG"))
+                    .clicked()
+                {
+                    let idem = self.next_idempotency_key("rollback");
+                    self.pending_operation = Some("rollback".to_string());
+                    telemetry.dispatched_commands.push(StudioV2Command::Rollback {
+                        confirm_reauth: true,
+                        target_revision: None,
+                        expected_config_revision: self.config_revision,
+                        idempotency_key: idem,
+                    });
+                    telemetry.rollback_performed = true;
+                }
+                if ui.button("Run Diagnostic Bisect").clicked() {
+                    let outcome = self.run_diagnostic_bisect();
+                    telemetry.last_bisect_summary = Some(format!("{outcome:?}"));
+                }
+                if ui.button("Run ddmin Minimization").clicked() {
+                    let ddmin_out = self.run_diagnostic_ddmin();
+                    telemetry.last_bisect_summary = Some(format!("{ddmin_out:?}"));
+                }
+                if ui.button("Start Interactive Bisect").clicked() {
+                    let step = self.start_interactive_bisect();
+                    telemetry.last_bisect_summary = Some(format!("{step:?}"));
+                }
+            });
+            if let Some(BisectSessionStep::PendingProbe {
+                candidate_ids,
+                step_number,
+                ..
+            }) = self.interactive_bisect_step.clone()
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "Interactive Bisect Step {step_number} (read-only): [{}]",
+                        candidate_ids.join(", ")
+                    ));
+                    if ui.button("Mark Good").clicked()
+                        && let Some(next_step) =
+                            self.submit_interactive_bisect_verdict(BisectUserVerdict::Good)
+                    {
+                        telemetry.last_bisect_summary = Some(format!("{next_step:?}"));
+                    }
+                    if ui.button("Mark Bad").clicked()
+                        && let Some(next_step) =
+                            self.submit_interactive_bisect_verdict(BisectUserVerdict::Bad)
+                    {
+                        telemetry.last_bisect_summary = Some(format!("{next_step:?}"));
+                    }
+                    if ui.button("Mark Indeterminate").clicked()
+                        && let Some(next_step) =
+                            self.submit_interactive_bisect_verdict(BisectUserVerdict::Indeterminate)
+                    {
+                        telemetry.last_bisect_summary = Some(format!("{next_step:?}"));
+                    }
+                });
+            }
         });
 
         if let Some(pending) = &self.pending_operation {

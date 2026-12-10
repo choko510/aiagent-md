@@ -456,6 +456,12 @@ impl DesktopAppState {
                     self.core.navigation.open_home();
                 }
 
+                // Hydrate authoritative Platform 2.0 state on connect/login (Reviewer B P1-4)
+                self.bridge.send(BridgeCommand::ExecuteStudioV2 {
+                    session_epoch: self.core.session.scope.session_epoch,
+                    command: crate::studio_panel::StudioV2Command::FetchState,
+                });
+
                 self.sse_queue
                     .set_revocation_epoch(self.studio.revocation_epoch);
                 if self.sse_queue.take_revocation_invalidation() {
@@ -1254,17 +1260,27 @@ impl DesktopAppState {
                 self.platform_v2_shell.sync_from_controller(&self.studio_v2);
                 let avail_w = ui.available_width().max(320.0) as u32;
                 self.platform_v2_shell.set_viewport_width_px(avail_w);
-                let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::NotificationsItems);
-                let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::CommandPalette);
-                let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::NavigationItems);
+                let mut v2_triggered_actions: Vec<(String, String)> = Vec::new();
+                v2_triggered_actions.extend(
+                    render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::NotificationsItems)
+                        .triggered_actions,
+                );
+                v2_triggered_actions.extend(
+                    render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::CommandPalette)
+                        .triggered_actions,
+                );
+                v2_triggered_actions.extend(
+                    render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::NavigationItems)
+                        .triggered_actions,
+                );
 
                 match self.center_view {
                     CenterView::Messages => {
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::HomeLayout);
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::HomeWidgets);
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatHeaderWidgets);
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatHeaderActions);
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::AppRoutes);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::HomeLayout).triggered_actions);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::HomeWidgets).triggered_actions);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatHeaderWidgets).triggered_actions);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatHeaderActions).triggered_actions);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::AppRoutes).triggered_actions);
                         let (chat_tel, intents) = render_chat_center_panel(
                             ui,
                             &mut self.core,
@@ -1286,12 +1302,12 @@ impl DesktopAppState {
                         telemetry.visible_message_count = chat_tel.visible_message_count;
                         telemetry.rendered_surface_outputs = chat_tel.rendered_surface_outputs;
                         pending_chat_intents = intents;
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatMessageActions);
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatMessageFooter);
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ComposerActions);
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ComposerShortcuts);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatMessageActions).triggered_actions);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatMessageFooter).triggered_actions);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ComposerActions).triggered_actions);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ComposerShortcuts).triggered_actions);
                         if self.platform_v2_shell.is_narrow_viewport() {
-                            let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::MobileBottomNavigation);
+                            v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::MobileBottomNavigation).triggered_actions);
                         }
                     }
                     CenterView::Activity => {
@@ -1427,12 +1443,13 @@ impl DesktopAppState {
                         let _art_tel = render_artifact_panel(ui, &self.artifact_panel, &self.invariants);
                     }
                     CenterView::Studio => {
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::SettingsSections);
-                        let _v2_shell_tel = render_desktop_platform_v2_shell(
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::SettingsSections).triggered_actions);
+                        let v2_shell_tel = render_desktop_platform_v2_shell(
                             &ctx,
                             ui,
                             &mut self.platform_v2_shell,
                         );
+                        v2_triggered_actions.extend(v2_shell_tel.triggered_actions);
                         ui.separator();
                         let v2_studio_tel = self.studio_v2.render(ui);
                         self.platform_v2_shell.sync_from_controller(&self.studio_v2);
@@ -1463,8 +1480,8 @@ impl DesktopAppState {
                         }
                     }
                     CenterView::WorkspaceLinks => {
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::WorkspaceDashboard);
-                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::WorkspacePanels);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::WorkspaceDashboard).triggered_actions);
+                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::WorkspacePanels).triggered_actions);
                         let wl_tel = render_workspace_links_panel(ui, &self.workspace_links, &self.invariants);
                         for act in wl_tel.actions {
                             match act {
@@ -1499,6 +1516,40 @@ impl DesktopAppState {
                             }
                             telemetry.preview_surface_output = Some(out);
                         });
+                    }
+                }
+
+                // Route all triggered Platform 2.0 extension slot actions to capability execution (Reviewer B P2-3)
+                for (ext_id, capability_id) in v2_triggered_actions {
+                    let release_sha256 = self
+                        .studio_v2
+                        .candidates
+                        .iter()
+                        .find(|c| c.manifest.extension_id == ext_id)
+                        .map(|c| c.artifact_sha256.clone())
+                        .unwrap_or_default();
+                    if release_sha256.is_empty() {
+                        self.studio_v2.apply_server_error(&format!(
+                            "Blocked capability '{capability_id}' for '{ext_id}': missing verified release digest"
+                        ));
+                    } else if self.is_live_mode {
+                        let idem = self.studio_v2.next_idempotency_key("capability");
+                        self.bridge.send(BridgeCommand::ExecuteStudioV2 {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            command: crate::studio_panel::StudioV2Command::ExecuteCapability {
+                                extension_id: ext_id,
+                                release_sha256,
+                                capability_id,
+                                revocation_epoch: self.studio_v2.revocation_epoch,
+                                payload: serde_json::json!({}),
+                                user_initiated: true,
+                                idempotency_key: idem,
+                            },
+                        });
+                    } else {
+                        self.studio_v2.apply_server_error(
+                            "Extension capability execution requires a live backend connection (--server).",
+                        );
                     }
                 }
             });

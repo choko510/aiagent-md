@@ -4982,16 +4982,48 @@ pub mod wasm_net {
         with_ctrl: ControllerAccessor,
         patch_ui: fn(),
     ) {
-        if let Ok(req) = build_v2_get_request(origin, client_transport::customization_v2::ROUTE_UI_V2_STATE)
-            && let Ok((200, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
-        {
-            with_ctrl(&mut |c| {
-                if c.state.session.scope.session_epoch != expected_epoch {
-                    return;
+        match build_v2_get_request(origin, client_transport::customization_v2::ROUTE_UI_V2_STATE) {
+            Ok(req) => match execute_api_json::<serde_json::Value>(&req).await {
+                Ok((200, Some(val))) => {
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch != expected_epoch {
+                            return;
+                        }
+                        let _ = c.customization_v2.reconcile_v2_state_json(&val);
+                    });
+                    patch_ui();
                 }
-                let _ = c.customization_v2.reconcile_v2_state_json(&val);
-            });
-            patch_ui();
+                Ok((status, body)) => {
+                    let msg = format!(
+                        "Failed to fetch Platform 2.0 state (HTTP {status}): {}",
+                        body.map(|v| v.to_string()).unwrap_or_default()
+                    );
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch == expected_epoch {
+                            c.customization_v2.fail_pending(&msg);
+                        }
+                    });
+                    patch_ui();
+                }
+                Err(err) => {
+                    let msg = format!("Platform 2.0 state fetch error: {err}");
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch == expected_epoch {
+                            c.customization_v2.fail_pending(&msg);
+                        }
+                    });
+                    patch_ui();
+                }
+            },
+            Err(err) => {
+                let msg = format!("Failed to build Platform 2.0 state request: {err}");
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == expected_epoch {
+                        c.customization_v2.fail_pending(&msg);
+                    }
+                });
+                patch_ui();
+            }
         }
     }
 
@@ -5393,6 +5425,17 @@ pub mod wasm_net {
             "safeModeActive": safe_mode_active,
         });
         spawn_v2_mutation_and_refresh("sync", path, body, with_ctrl, patch_ui);
+    }
+
+    /// Spawns `POST /v1/ui/v2/marketplace/packages/{package_id}/install` (Reviewer B P1-1).
+    pub fn spawn_v2_marketplace_install(
+        package_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let path = client_transport::customization_v2::route_ui_v2_marketplace_install(&package_id);
+        let body = serde_json::json!({});
+        spawn_v2_mutation_and_refresh("install-pkg", path, body, with_ctrl, patch_ui);
     }
 
     /// Spawns `POST /v1/ui/v2/capabilities/execute`.

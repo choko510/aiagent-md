@@ -397,8 +397,18 @@ impl DesktopPlatformV2ShellState {
     }
 }
 
+fn is_protected_desktop_anchor(anchor: &str) -> bool {
+    let lower = anchor.to_ascii_lowercase();
+    lower.starts_with("protected.")
+        || lower.starts_with("trusted_shell.")
+        || lower.contains("approval")
+        || lower.contains("emergency")
+}
+
 /// Renders a single Platform 2.0 `SlotId` directly inside its real product UI anchor.
-/// Returns empty telemetry when Safe Mode is active or no extension targets `slot`.
+/// Applies non-protected `host_mutations` (`append`, `insert`, `move`, `hide`, `replace`)
+/// while keeping protected chrome immutable. Returns empty telemetry when Safe Mode is active
+/// or the anchor is hidden.
 pub fn render_desktop_slot(
     ui: &mut egui::Ui,
     state: &mut DesktopPlatformV2ShellState,
@@ -407,66 +417,151 @@ pub fn render_desktop_slot(
     if state.safe_start.in_safe_mode {
         return DesktopSlotRenderResult::default();
     }
-    let Some(plan) = state.composition_plan.slot_plans.get(&slot).cloned() else {
-        return DesktopSlotRenderResult::default();
-    };
-    if plan.visible.is_empty() {
+    let anchor = slot.as_str();
+    if is_protected_desktop_anchor(anchor) || state.is_anchor_hidden(anchor) {
         return DesktopSlotRenderResult::default();
     }
 
-    let mut surface_lookup: HashMap<(&str, &str), &client_ui_model::SurfaceV2> = HashMap::new();
-    for cand in &state.candidates {
-        if !cand.enabled {
-            continue;
-        }
-        for surf in &cand.manifest.surfaces {
-            surface_lookup.insert(
-                (cand.manifest.extension_id.as_str(), surf.surface_id.as_str()),
-                surf,
-            );
-        }
-    }
+    let slot_mutations: Vec<DesktopHostMutation> = state
+        .host_mutations
+        .iter()
+        .filter(|m| {
+            !is_protected_desktop_anchor(&m.target_anchor)
+                && (m.target_anchor == anchor
+                    || m.target_anchor.starts_with(&format!("{anchor}.")))
+        })
+        .cloned()
+        .collect();
 
-    let mut strip_items: Vec<SlotStripItem<'_>> = Vec::new();
-    for contrib in &plan.visible {
-        let Some(sid) = contrib.surface_id.as_deref() else {
-            continue;
-        };
-        if let Some(surface) = surface_lookup.get(&(contrib.extension_id.as_str(), sid)) {
-            strip_items.push(SlotStripItem {
-                extension_id: contrib.extension_id.as_str(),
-                display_name: contrib.provenance_display_name.as_str(),
-                surface,
+    if let Some(last_mut) = slot_mutations.last() {
+        if last_mut.op == DesktopHostMutationOp::Hide {
+            return DesktopSlotRenderResult::default();
+        }
+        if last_mut.op == DesktopHostMutationOp::Replace {
+            let label = last_mut
+                .label
+                .as_deref()
+                .unwrap_or("Replaced slot content");
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new(format!("[Extension: {}] {label}", last_mut.extension_id))
+                        .small(),
+                );
             });
+            return DesktopSlotRenderResult {
+                slot: Some(slot),
+                rendered_nodes: 1,
+                rendered_extension_ids: vec![last_mut.extension_id.clone()],
+                triggered_actions: Vec::new(),
+            };
         }
-    }
-    if strip_items.is_empty() {
-        return DesktopSlotRenderResult::default();
     }
 
     let mut result = DesktopSlotRenderResult {
         slot: Some(slot),
         ..Default::default()
     };
-    let strip_out = render_extension_slot_strip(
-        ui,
-        slot,
-        &strip_items,
-        &state.theme_v2,
-        &mut state.surface_state,
-    );
-    result.rendered_nodes = strip_out.total_rendered_nodes;
-    result.triggered_actions = strip_out.triggered_actions;
-    for item in &strip_items {
-        if !result
-            .rendered_extension_ids
-            .iter()
-            .any(|id| id == item.extension_id)
-        {
-            result
+
+    // Apply `Insert` host mutations before composed slot items
+    for m in &slot_mutations {
+        if m.op == DesktopHostMutationOp::Insert {
+            let label = m.label.as_deref().unwrap_or(&m.target_anchor);
+            ui.label(RichText::new(format!("[Extension: {}] {label}", m.extension_id)).small());
+            result.rendered_nodes += 1;
+            if !result
                 .rendered_extension_ids
-                .push(item.extension_id.to_string());
+                .iter()
+                .any(|id| id == &m.extension_id)
+            {
+                result.rendered_extension_ids.push(m.extension_id.clone());
+            }
         }
+    }
+
+    if let Some(plan) = state.composition_plan.slot_plans.get(&slot).cloned()
+        && !plan.visible.is_empty()
+    {
+        let mut surface_lookup: HashMap<(&str, &str), &client_ui_model::SurfaceV2> = HashMap::new();
+        for cand in &state.candidates {
+            if !cand.enabled {
+                continue;
+            }
+            for surf in &cand.manifest.surfaces {
+                surface_lookup.insert(
+                    (cand.manifest.extension_id.as_str(), surf.surface_id.as_str()),
+                    surf,
+                );
+            }
+        }
+
+        let mut strip_items: Vec<SlotStripItem<'_>> = Vec::new();
+        for contrib in &plan.visible {
+            let Some(sid) = contrib.surface_id.as_deref() else {
+                continue;
+            };
+            if let Some(surface) = surface_lookup.get(&(contrib.extension_id.as_str(), sid)) {
+                strip_items.push(SlotStripItem {
+                    extension_id: contrib.extension_id.as_str(),
+                    display_name: contrib.provenance_display_name.as_str(),
+                    surface,
+                });
+            }
+        }
+
+        // Apply `Move` mutations by moving the target extension's contribution to the front
+        for m in &slot_mutations {
+            if m.op == DesktopHostMutationOp::Move
+                && let Some(pos) = strip_items
+                    .iter()
+                    .position(|item| item.extension_id == m.extension_id)
+            {
+                let moved = strip_items.remove(pos);
+                strip_items.insert(0, moved);
+            }
+        }
+
+        if !strip_items.is_empty() {
+            let strip_out = render_extension_slot_strip(
+                ui,
+                slot,
+                &strip_items,
+                &state.theme_v2,
+                &mut state.surface_state,
+            );
+            result.rendered_nodes += strip_out.total_rendered_nodes;
+            result.triggered_actions.extend(strip_out.triggered_actions);
+            for item in &strip_items {
+                if !result
+                    .rendered_extension_ids
+                    .iter()
+                    .any(|id| id == item.extension_id)
+                {
+                    result
+                        .rendered_extension_ids
+                        .push(item.extension_id.to_string());
+                }
+            }
+        }
+    }
+
+    // Apply `Append` host mutations after composed slot items
+    for m in &slot_mutations {
+        if m.op == DesktopHostMutationOp::Append {
+            let label = m.label.as_deref().unwrap_or(&m.target_anchor);
+            ui.label(RichText::new(format!("[Extension: {}] {label}", m.extension_id)).small());
+            result.rendered_nodes += 1;
+            if !result
+                .rendered_extension_ids
+                .iter()
+                .any(|id| id == &m.extension_id)
+            {
+                result.rendered_extension_ids.push(m.extension_id.clone());
+            }
+        }
+    }
+
+    if result.rendered_nodes == 0 && result.rendered_extension_ids.is_empty() {
+        return DesktopSlotRenderResult::default();
     }
     result
 }
