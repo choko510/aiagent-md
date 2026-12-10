@@ -1,10 +1,11 @@
-# Internal Integration Gates & External Verification Gates
+# Internal Integration Gates & External Verification Gates (R16)
 
-## Internal Integration Gates
-1. **PR #168 (`client-ui-rs/`) Unmerged on `main`**: Backend `GET /v1/connectors/x/ui-ir/settings` (`canonicalSurface`) is ready and schema-aligned, but Rust desktop/mobile screen rendering integration awaits PR #168 merge.
-2. **Wave E 3-Perspective Independent Reviewer Sign-off**: Automated tests (112/112, including real PostgreSQL 15.20) and static checks (`ruff`, `mypy`) pass on the final R11–R15 code, but independent 3-reviewer sign-off on the final commit should be completed before moving PR #172 out of Draft.
+## Internal Integration Gate (1 Remaining)
+1. **PR #168 (`client-ui-rs/`) Unmerged on `main`**: Backend `GET /v1/connectors/x/ui-ir/settings` (`canonicalSurface`) is live-validated against PR #168 `client-ui-model` (`cargo test -p client-ui-model`: 10/10 PASS), but native Rust desktop/mobile screen wiring inside `client-ui-rs/` awaits PR #168 merge so PR #172 does not modify PR #168.
 
-## External Verification Gates (Not Executed in CI)
+*(Closed in R16: Wave E 3-Perspective Independent Review is now **PASS — 0 P0 / 0 P1** across Architecture & Product Reachability, Security & Trust Boundaries, and Durability & Fault Tolerance; GitHub Actions CI is **11/11 PASS** on Final Code HEAD `9855dfb8`.)*
+
+## External Verification Gates (Intentionally Not Executed in Offline CI)
 1. Formal written authorization from X Corp for unofficial providers (`twifork`, `twscrape`).
 2. Live X Human Browser Handoff & cookie refresh against `x.com`.
 3. Live Sentinel Forward Proxy egress soak test against `api.x.com` / `x.com`.

@@ -1,4 +1,5 @@
 {
+  "final_code_head": "9855dfb8fccb0bdeb803d553f3daad2006d02b6d",
   "gates": {
     "G01_composition_root": "PASS",
     "G02_agent_tools": "PASS",
@@ -9,13 +10,13 @@
     "G07_credential_broker_pg": "PASS",
     "G08_autonomous_monitoring_pg": "PASS",
     "G09_approval_effect_ledger_pg": "PASS",
-    "G10_rust_ui_ir_backend": "PASS",
+    "G10_rust_ui_ir_backend_and_model_validation": "PASS",
     "G11_rust_client_screen_integration": "BLOCKED_INTERNAL_INTEGRATION_PR168_UNMERGED",
     "G12_product_e2e_suite": "PASS",
     "G13_postgresql_15_durability": "PASS",
     "G14_cold_warm_benchmark": "PASS_OFFLINE_FIXTURE",
-    "G15_static_analysis_ruff_mypy": "PASS",
-    "G16_independent_3_reviewer_signoff": "PENDING_WAVE_E_EXECUTION",
+    "G15_static_analysis_ruff_mypy_ci": "PASS",
+    "G16_independent_3_reviewer_signoff": "PASS",
     "G17_live_x_written_permission": "EXTERNAL_GATE",
     "G18_live_x_browser_handoff": "EXTERNAL_GATE",
     "G19_live_x_sentinel_egress": "EXTERNAL_GATE",

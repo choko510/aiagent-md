@@ -1,26 +1,14 @@
 {
+  "final_code_head": "9855dfb8fccb0bdeb803d553f3daad2006d02b6d",
   "test_file": "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
-  "e2e_scenarios_covered": [
-    "E2E-01",
-    "E2E-02",
-    "E2E-03",
-    "E2E-04",
-    "E2E-05",
-    "E2E-06",
-    "E2E-07",
-    "E2E-08",
-    "E2E-09",
-    "E2E-10",
-    "E2E-11",
-    "E2E-12",
-    "E2E-13",
-    "E2E-14"
-  ],
-  "passed": 5,
-  "failed": 0,
-  "total_x_v2_suite_passed": 112,
+  "pg_durability_test_file": "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py",
+  "product_e2e_passed": 10,
+  "pg_durability_passed": 8,
+  "total_x_v2_suite_passed": 106,
   "total_x_v2_suite_failed": 0,
-  "mypy_files_checked": 22,
+  "ci_regression_tests_passed": 3,
+  "rust_ui_model_integration_passed": 10,
   "mypy_errors": 0,
-  "ruff_errors": 0
+  "ruff_errors": 0,
+  "github_actions_required_checks_passed": "11/11"
 }

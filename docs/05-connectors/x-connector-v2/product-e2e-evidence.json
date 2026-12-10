@@ -1,4 +1,5 @@
 {
+  "final_code_head": "9855dfb8fccb0bdeb803d553f3daad2006d02b6d",
   "test_file": "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
   "e2e_scenarios_covered": [
     "E2E-01",
@@ -14,13 +15,20 @@
     "E2E-11",
     "E2E-12",
     "E2E-13",
-    "E2E-14"
+    "E2E-14",
+    "R16-Official-API-Broker-Permit",
+    "R16-Credential-Lease-Retention-Revocation",
+    "R16-Real-Product-Startup-App-And-Tool-Gateway",
+    "R16-Midflight-Revoke-And-Real-Sentinel-Permit-Issuer",
+    "R16-TwiFork-Execute-Write-Lease-Enforcement"
   ],
-  "passed": 5,
+  "passed": 10,
   "failed": 0,
-  "total_x_v2_suite_passed": 112,
+  "total_x_v2_suite_passed": 106,
   "total_x_v2_suite_failed": 0,
-  "mypy_files_checked": 22,
+  "ci_regression_tests_passed": 3,
+  "rust_ui_model_integration_passed": 10,
   "mypy_errors": 0,
-  "ruff_errors": 0
+  "ruff_errors": 0,
+  "github_actions_required_checks_passed": "11/11"
 }

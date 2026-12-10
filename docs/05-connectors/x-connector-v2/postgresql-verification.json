@@ -1,20 +1,26 @@
 {
-  "engine": "PostgreSQL 15.20",
+  "final_code_head": "9855dfb8fccb0bdeb803d553f3daad2006d02b6d",
+  "engine": "PostgreSQL 15.20 (local & GitHub Actions CI py3.12/py3.13 core)",
   "app_schema_version": 62,
-  "migrations_applied": "0001..0062 (0 collisions with PR #168 0063-0065 or PR #171 0066)",
+  "migrations_applied": "0001..0062 via aiagent_core.migrate.up() (0 collisions with PR #168 0063-0065 or PR #171 0066)",
   "test_file": "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py",
   "results": {
-    "passed": 5,
+    "passed": 8,
     "failed": 0,
     "cases": [
       "test_r12_pg_permission_authority_admin_rls_and_restart",
       "test_r12_pg_credential_broker_restart_cas_rotation_rls_and_revocation",
       "test_r12_pg_browser_handoff_bridge_takeover_and_storage_wipe",
       "test_r13_pg_monitor_store_lease_contention_restart_cursor_and_single_tx_dispatch",
-      "test_r13_pg_approval_effect_ledger_race_unknown_and_reconciliation"
+      "test_r13_pg_approval_effect_ledger_race_unknown_and_reconciliation",
+      "test_r16_pg_browser_handoff_restart_multiprocess_replay_expiry_and_official_api_broker",
+      "test_r16_pg_browser_handoff_expiry_abort_for_update_race_and_lifecycle_restart",
+      "test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit"
     ]
   },
   "real_pg_defects_caught_and_fixed": [
-    "x_v2_pg_store.py:599 hashed event.dedup_key via sha256_hex() to satisfy agent.event_dispatch_receipts_idempotency_key_check (64-char hex)."
+    "x_v2_pg_store.py:599 hashed event.dedup_key via sha256_hex() to satisfy agent.event_dispatch_receipts_idempotency_key_check (64-char hex).",
+    "browser_handoff_bridge.py: deferred_error commit-before-raise so expiry status='revoked' and browser_session_takeover_abort persist atomically.",
+    "test_x_v2_r13_pg_durability.py: auto-migrated disposable CI database fixture so all 8 real PG tests execute in GitHub Actions integration (py3.12/py3.13, core)."
   ]
 }
