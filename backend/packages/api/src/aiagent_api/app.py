@@ -61,6 +61,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import ValidationError
 
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
+from aiagent_api.asr_routes import build_asr_router
 from aiagent_api.extraction_routes import build_extraction_router
 from aiagent_api.intelligence_routes import build_intelligence_router
 from aiagent_api.model_routes import build_model_router, fetch_model_catalog, query_task_usage, validate_requested_model
@@ -715,6 +716,7 @@ def create_app(
     app.include_router(build_device_router(get_db, scope))
     app.include_router(build_completion_router(get_db, scope))
     app.include_router(build_idempotency_receipt_router(get_db, scope))
+    app.include_router(build_asr_router(scope))
 
     app.include_router(
         build_router(
