@@ -1299,6 +1299,47 @@ class Sentinel:
                     "   AND cr.secret_version=%s LIMIT 1",
                     (tenant_id, owner_user_id, workspace_id, cref, cref, cv),
                 ).fetchone()
+            elif pk == "user_session_verify":
+                # R18-03: Allow verifying an isolated pending_verify credential (not yet bound to connector_connections)
+                # OR an active connection's existing verified credential; handoff binding check in step 3 binds cref.
+                cred_row = c.execute(
+                    "SELECT cr.secret_version, cr.granted_scopes AS cred_scopes,"
+                    "       cr.granted_scopes AS conn_scopes"
+                    " FROM agent.connector_credential_refs cr"
+                    " WHERE cr.tenant_id=%s AND cr.owner_user_id=%s AND cr.workspace_id=%s"
+                    "   AND cr.credential_ref=%s"
+                    "   AND cr.provider_id IN (%s, 'x_unofficial_shared')"
+                    "   AND cr.credential_type='session_ref'"
+                    "   AND cr.bound_origin='https://x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
+                    "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
+                    "   AND cr.secret_version=%s LIMIT 1",
+                    (tenant_id, owner_user_id, workspace_id, cref, provider_id, cv),
+                ).fetchone()
+                if cred_row is not None and "pending_verify" not in set(cred_row.get("cred_scopes") or ()):
+                    # Existing verified credential: still require active connector_connections row.
+                    conn_ok = c.execute(
+                        "SELECT granted_scopes AS conn_scopes FROM agent.connector_connections"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        "   AND provider_id=%s AND credential_ref=%s"
+                        "   AND status='active' AND enabled=TRUE AND revoked_at IS NULL"
+                        "   AND credential_type='session_ref' AND bound_origin='https://x.com' LIMIT 1",
+                        (tenant_id, owner_user_id, workspace_id, provider_id, cref),
+                    ).fetchone()
+                    if conn_ok is None and provider_id == "twscrape":
+                        conn_ok = c.execute(
+                            "SELECT cc.granted_scopes AS conn_scopes FROM agent.connector_connections cc"
+                            " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
+                            "   AND cc.provider_id='twifork' AND cc.credential_ref=%s"
+                            "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
+                            "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
+                            "   AND NOT EXISTS ("
+                            "     SELECT 1 FROM agent.connector_connections cc_self"
+                            "     WHERE cc_self.tenant_id=%s AND cc_self.owner_user_id=%s"
+                            "       AND cc_self.workspace_id=%s AND cc_self.provider_id='twscrape'"
+                            "   ) LIMIT 1",
+                            (tenant_id, owner_user_id, workspace_id, cref, tenant_id, owner_user_id, workspace_id),
+                        ).fetchone()
+                    cred_row = None if conn_ok is None else {**cred_row, "conn_scopes": conn_ok.get("conn_scopes")}
             elif provider_id == "twscrape":
                 cred_row = c.execute(
                     "SELECT cr.secret_version, cr.granted_scopes AS cred_scopes, cc.granted_scopes AS conn_scopes"
@@ -1307,20 +1348,24 @@ class Sentinel:
                     "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
                     "  AND cr.owner_user_id = cc.owner_user_id AND cr.workspace_id = cc.workspace_id"
                     " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
-                    "   AND cc.provider_id IN ('twscrape', 'twifork')"
                     "   AND cc.credential_ref=%s AND cr.credential_ref=%s"
                     "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
                     "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
-                    "   AND cr.provider_id IN ('twscrape', 'twifork', 'x_unofficial_shared')"
                     "   AND cr.credential_type='session_ref'"
                     "   AND cr.bound_origin='https://x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
                     "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
                     "   AND cr.secret_version=%s"
-                    "   AND NOT EXISTS ("
-                    "     SELECT 1 FROM agent.connector_connections cc_self"
-                    "     WHERE cc_self.tenant_id=%s AND cc_self.owner_user_id=%s"
-                    "       AND cc_self.workspace_id=%s AND cc_self.provider_id='twscrape'"
-                    "       AND (cc_self.status <> 'active' OR NOT cc_self.enabled OR cc_self.revoked_at IS NOT NULL)"
+                    "   AND ("
+                    "     (cc.provider_id = 'twscrape' AND cr.provider_id IN ('twscrape', 'x_unofficial_shared'))"
+                    "     OR ("
+                    "       cc.provider_id = 'twifork'"
+                    "       AND cr.provider_id IN ('twifork', 'x_unofficial_shared')"
+                    "       AND NOT EXISTS ("
+                    "         SELECT 1 FROM agent.connector_connections cc_self"
+                    "         WHERE cc_self.tenant_id=%s AND cc_self.owner_user_id=%s"
+                    "           AND cc_self.workspace_id=%s AND cc_self.provider_id='twscrape'"
+                    "       )"
+                    "     )"
                     "   )"
                     " LIMIT 1",
                     (tenant_id, owner_user_id, workspace_id, cref, cref, cv, tenant_id, owner_user_id, workspace_id),
@@ -1337,7 +1382,7 @@ class Sentinel:
                     "   AND cc.credential_ref=%s AND cr.credential_ref=%s"
                     "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
                     "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
-                    "   AND cr.provider_id IN ('twifork', 'twscrape', 'x_unofficial_shared')"
+                    "   AND cr.provider_id IN ('twifork', 'x_unofficial_shared')"
                     "   AND cr.credential_type='session_ref'"
                     "   AND cr.bound_origin='https://x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
                     "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
@@ -1414,6 +1459,7 @@ class Sentinel:
                     raise auth_err
 
             # 3. Verify principal authority (distinguishing user_run vs monitor_subscription vs session_verify).
+            verified_goal_revision: int | None = None
             if pk == "user_run":
                 run_id = binding.get("ref")
                 task_id = binding.get("tid")
@@ -1455,6 +1501,7 @@ class Sentinel:
                     or (gr is not None and int(rrow["goal_revision"]) != int(gr))
                 ):
                     raise auth_err
+                verified_goal_revision = int(rrow["goal_revision"])
             elif pk == "monitor_subscription":
                 sub_id = binding.get("ref")
                 sgen = binding.get("sgen")
@@ -1476,20 +1523,28 @@ class Sentinel:
                 if srow is None or int(srow["generation"]) != sgen:
                     raise auth_err
                 rules = srow.get("filter_rules_json")
-                if isinstance(rules, dict):
+                if isinstance(rules, str):
+                    try:
+                        rules = json.loads(rules)
+                    except ValueError:
+                        raise auth_err from None
+                if isinstance(rules, dict) and ("x_monitor_v2" in rules or "target_provider" in rules):
                     sub_meta = rules.get("x_monitor_v2")
                     target_prov = (
                         sub_meta.get("provider_id") if isinstance(sub_meta, dict) else rules.get("target_provider")
                     )
-                    if isinstance(target_prov, str) and target_prov and target_prov != provider_id:
+                    if (
+                        not isinstance(target_prov, str)
+                        or target_prov not in _X_CONNECTOR_PROVIDERS
+                        or target_prov != provider_id
+                    ):
                         raise auth_err
                 sub_purpose = srow.get("purpose")
                 if (
                     isinstance(sub_purpose, str)
                     and sub_purpose
                     and sub_purpose != "*"
-                    and isinstance(req_purpose, str)
-                    and req_purpose != sub_purpose
+                    and (not isinstance(req_purpose, str) or req_purpose != sub_purpose)
                 ):
                     raise auth_err
             elif pk == "user_session_verify":
@@ -1527,6 +1582,8 @@ class Sentinel:
                     raise auth_err
                 if kv.get("phase") != "verifying":
                     raise auth_err
+                if "pending_verify" in cred_scopes and kv.get("credential_ref") not in (None, cref):
+                    raise auth_err
                 exp_raw = kv.get("expires_at")
                 if not exp_raw:
                     raise auth_err
@@ -1559,13 +1616,15 @@ class Sentinel:
                     or not w_task_id
                 ):
                     raise auth_err
+                if verified_goal_revision is None:
+                    raise auth_err
                 arow = c.execute(
                     "SELECT request_sha256 FROM agent.approval_records"
                     " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
-                    "   AND task_id=%s AND run_id=%s"
+                    "   AND task_id=%s AND run_id=%s AND goal_revision=%s"
                     "   AND decision_code='APPROVED'"
                     "   AND (expires_at IS NULL OR expires_at > clock_timestamp())",
-                    (tenant_id, aid, owner_user_id, w_task_id, w_run_id),
+                    (tenant_id, aid, owner_user_id, w_task_id, w_run_id, verified_goal_revision),
                 ).fetchone()
                 if arow is None:
                     raise auth_err

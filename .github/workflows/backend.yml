@@ -82,7 +82,7 @@ jobs:
         if: matrix.suite == 'core'
         env:
           AIAGENT_REQUIRE_CHROMIUM: "1"
-        run: uv run --python ${{ matrix.python }} pytest -q -rs -p no:cacheprovider packages/context/tests packages/memory/tests packages/development/tests packages/automation/tests packages/browser/tests packages/sandbox/tests packages/skills/tests packages/web_extraction/tests packages/artifact_generation/tests packages/connectors/tests packages/intelligence/tests packages/event_ingestion/tests
+        run: uv run --python ${{ matrix.python }} pytest -q -rs -p no:cacheprovider packages/context/tests packages/memory/tests packages/development/tests packages/automation/tests packages/browser/tests packages/sandbox/tests packages/skills/tests packages/web_extraction/tests packages/artifact_generation/tests packages/connectors/tests packages/intelligence/tests packages/event_ingestion/tests packages/api/tests/test_x_v2_r17_product_e2e.py packages/api/tests/test_x_v2_r18_auth_lifecycle_e2e.py
       - name: Run integration partitions (separate pytest processes and databases)
         env:
           AIAGENT_REQUIRE_CHROMIUM: "1"

@@ -122,6 +122,7 @@ class _FakeBrowserDB:
     def __init__(self) -> None:
         self.sessions: dict[str, dict[str, Any]] = {}
         self.calls: list[str] = []
+        self.handoff_rows: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
     def add_session(self, *, session_id: str, tenant_id: str, owner_id: str, task_id: str) -> None:
         self.sessions[session_id] = {
@@ -200,6 +201,91 @@ class _FakeBrowserDB:
             row["storage_state_key_id"] = None
             row["storage_state_sha256"] = None
             return _FakeCursor({"ok": True})
+        if "INSERT INTO agent.connector_connections" in sql:
+            tid, _rid, uid, ws, prov, scopes = params
+            self.handoff_rows[(str(tid), str(uid), str(ws), str(prov))] = {
+                "granted_scopes": list(scopes),
+                "status": "active",
+                "enabled": True,
+                "revoked_at": None,
+            }
+            return _FakeCursor({"ok": True})
+        if "FROM agent.connector_connections" in sql and "SELECT status, enabled, revoked_at, granted_scopes" in sql:
+            tid, uid, ws, prov = params
+            hrow = self.handoff_rows.get((str(tid), str(uid), str(ws), str(prov)))
+            return _FakeCursor(dict(hrow) if hrow is not None else None)
+        if "FROM agent.connector_connections" in sql and "WHERE tenant_id=%s AND provider_id=%s" in sql:
+            tid, prov = params
+            for (rtid, ruid, rws, rprov), hrow in self.handoff_rows.items():
+                if rtid == str(tid) and rprov == str(prov):
+                    return _FakeCursor(
+                        {
+                            "id": "cc_fake_1",
+                            "tenant_id": rtid,
+                            "owner_user_id": ruid,
+                            "workspace_id": rws,
+                            "granted_scopes": list(hrow["granted_scopes"]),
+                            "status": hrow["status"],
+                        }
+                    )
+            return _FakeCursor(None)
+        if "UPDATE agent.connector_connections" in sql:
+            if "status='revoked'" in sql:
+                # finalize or abort
+                if len(params) == 5:
+                    scopes, tid, uid, ws, prov = params
+                    key = (str(tid), str(uid), str(ws), str(prov))
+                    hrow = self.handoff_rows.get(key)
+                    if (
+                        hrow is None
+                        or hrow["status"] != "active"
+                        or hrow["enabled"] is not True
+                        or hrow["revoked_at"] is not None
+                    ):
+                        return _FakeCursor(None)
+                    hrow["granted_scopes"] = list(scopes)
+                    hrow["status"] = "revoked"
+                    hrow["enabled"] = False
+                    hrow["revoked_at"] = "now"
+                    return _FakeCursor({"granted_scopes": list(hrow["granted_scopes"])})
+                elif len(params) == 4:
+                    tid, uid, ws, prov = params
+                    hrow = self.handoff_rows.get((str(tid), str(uid), str(ws), str(prov)))
+                    if hrow is not None:
+                        hrow["status"] = "revoked"
+                        hrow["enabled"] = False
+                        hrow["revoked_at"] = "now"
+                    return _FakeCursor({"ok": True})
+            elif "SET status=%s, enabled=false" in sql and len(params) == 4:
+                new_status, scopes, tid, _row_id = params
+                for (rtid, _ruid, _rws, _rprov), hrow in self.handoff_rows.items():
+                    if rtid == str(tid):
+                        hrow["status"] = str(new_status)
+                        hrow["enabled"] = False
+                        hrow["granted_scopes"] = list(scopes)
+                        if new_status == "revoked":
+                            hrow["revoked_at"] = "now"
+                        return _FakeCursor({"granted_scopes": list(hrow["granted_scopes"])})
+                return _FakeCursor(None)
+            elif len(params) == 3:
+                scopes, tid, _row_id = params
+                for (rtid, _ruid, _rws, _rprov), hrow in self.handoff_rows.items():
+                    if rtid == str(tid):
+                        hrow["granted_scopes"] = list(scopes)
+                        return _FakeCursor({"granted_scopes": list(hrow["granted_scopes"])})
+                return _FakeCursor(None)
+            elif len(params) == 5:
+                scopes, tid, uid, ws, prov = params
+                hrow = self.handoff_rows.get((str(tid), str(uid), str(ws), str(prov)))
+                if (
+                    hrow is None
+                    or hrow["status"] != "active"
+                    or hrow["enabled"] is not True
+                    or hrow["revoked_at"] is not None
+                ):
+                    return _FakeCursor(None)
+                hrow["granted_scopes"] = list(scopes)
+                return _FakeCursor({"granted_scopes": list(hrow["granted_scopes"])})
         raise AssertionError(f"Unexpected SQL: {sql}")
 
 

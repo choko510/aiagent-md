@@ -29,6 +29,8 @@ from aiagent_connectors.x_v2.contracts import XErrorCode, XProviderError, XProvi
 
 X_CREDENTIAL_ORIGIN = "https://x.com"
 X_OFFICIAL_API_ORIGIN = "https://api.x.com"
+UNOFFICIAL_X_PROVIDERS: frozenset[str] = frozenset({"twifork", "twscrape"})
+SHARED_SESSION_PROVIDER_SCOPE = "x_unofficial_shared"
 SHARED_SESSION_PROVIDERS: frozenset[str] = frozenset({"twifork", "twscrape", "x_unofficial_shared"})
 OFFICIAL_API_PROVIDERS: frozenset[str] = frozenset({"official_x_api"})
 
@@ -81,6 +83,78 @@ class PostgresXCredentialBrokerAdapter:
 
     def _scope(self, tenant_id: str, owner_id: str, workspace_id: str) -> ConnectorScope:
         return ConnectorScope(tenant_id=tenant_id, owner_user_id=owner_id, workspace_id=workspace_id)
+
+    def store_pending_session_credential(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_id: XProviderId,
+        material: SecretMaterial,
+        provider_scope: str | None = None,
+        credential_ref: str | None = None,
+        expires_at: str | None = None,
+    ) -> CredentialRefMetadata:
+        """Seal an unverified ('pending_verify') credential in Vault/PG without mutating live connector_connections."""
+        if material.credential_type != "session_ref":
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                f"Expected session_ref SecretMaterial, got {material.credential_type!r}",
+                provider_id=provider_id,
+            )
+        if provider_id not in UNOFFICIAL_X_PROVIDERS:
+            raise XProviderError(
+                XErrorCode.UNSUPPORTED_CAPABILITY,
+                f"Session cookies are only supported for unofficial providers, not {provider_id!r}",
+                provider_id=provider_id,
+            )
+        scope = self._scope(tenant_id, owner_id, workspace_id)
+        eff_provider_scope = provider_scope or provider_id
+        if eff_provider_scope not in {provider_id, SHARED_SESSION_PROVIDER_SCOPE} and not (
+            provider_id in UNOFFICIAL_X_PROVIDERS and eff_provider_scope in UNOFFICIAL_X_PROVIDERS
+        ):
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                f"Credential provider_scope {eff_provider_scope!r} is not permitted for {provider_id!r}",
+                provider_id=provider_id,
+            )
+        ref = credential_ref or f"xcred_{uuid7()}"
+        now_iso = utc_now_iso()
+        secret_version = 1
+        aad = self._crypto.aad_for_credential(
+            scope,
+            ref,
+            eff_provider_scope,
+            X_CREDENTIAL_ORIGIN,
+            self._crypto.active_key_id,
+            secret_version,
+        )
+        sealed_kv, nonce, ciphertext = self._crypto.seal(
+            material.to_sealed_json(),
+            aad,
+        )
+        meta = CredentialRefMetadata(
+            credential_ref=ref,
+            tenant_id=tenant_id,
+            owner_user_id=owner_id,
+            workspace_id=workspace_id,
+            provider_id=eff_provider_scope,
+            credential_type="session_ref",
+            bound_origin=X_CREDENTIAL_ORIGIN,
+            granted_scopes=("pending_verify",),
+            secret_version=secret_version,
+            key_version=sealed_kv,
+            state="ACTIVE",
+            expires_at=expires_at,
+            created_at=now_iso,
+            updated_at=now_iso,
+            revoked_at=None,
+        )
+        stored_meta = self._store.put_sealed_credential(scope, meta, nonce, ciphertext)
+        with self._lock:
+            self._ref_owners[stored_meta.credential_ref] = (tenant_id, owner_id, workspace_id)
+        return stored_meta
 
     def store_session_credential(
         self,
@@ -239,6 +313,12 @@ class PostgresXCredentialBrokerAdapter:
         granted_scopes: tuple[str, ...] = ("read",),
     ) -> tuple[CredentialRefMetadata, ConnectionRecord]:
         """Atomically promote an unverified ('pending_verify') credential to active verified scopes (R18-03)."""
+        if "pending_verify" in granted_scopes or set(granted_scopes) not in ({"read"}, {"read", "write"}):
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                f"Invalid promoted scopes {granted_scopes!r} for verified X credential",
+                provider_id=provider_id,
+            )
         meta, mat = self.load_session_credential(
             tenant_id=tenant_id,
             owner_id=owner_id,
@@ -247,6 +327,12 @@ class PostgresXCredentialBrokerAdapter:
             credential_ref=credential_ref,
             required_scope="verify",
         )
+        if "pending_verify" not in meta.granted_scopes:
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                f"Credential {credential_ref!r} is not in pending_verify state",
+                provider_id=provider_id,
+            )
         return self.store_session_credential(
             tenant_id=tenant_id,
             owner_id=owner_id,
@@ -385,8 +471,21 @@ class PostgresXCredentialBrokerAdapter:
                 provider_id=provider_id,
             )
         conn_rec = self._store.get_connection(scope, provider_id)
-        if conn_rec is not None and (
-            conn_rec.status != "active" or not conn_rec.enabled or conn_rec.revoked_at is not None
+        is_pending_verify = "pending_verify" in meta.granted_scopes and required_scope == "verify"
+        if (
+            not is_pending_verify
+            and conn_rec is not None
+            and ("pending_verify" in conn_rec.granted_scopes and required_scope != "verify")
+        ):
+            raise XProviderError(
+                XErrorCode.LOGIN_REQUIRED,
+                "Unverified X session connection cannot be used for normal read/write operations",
+                provider_id=provider_id,
+            )
+        if (
+            not is_pending_verify
+            and conn_rec is not None
+            and (conn_rec.status != "active" or not conn_rec.enabled or conn_rec.revoked_at is not None)
         ):
             raise XProviderError(
                 XErrorCode.AUTH_EXPIRED,

@@ -768,51 +768,114 @@ class TwiForkProvider:
             pre_send_validator: Callable[[httpx.Request], Any] | None,
             permit_ctx: SentinelPermitContext,
         ) -> XConnectionStatus:
-            client = self._build_client(ctx, cookies, pre_send_validator=pre_send_validator, permit_ctx=permit_ctx)
-            try:
-                user = await client.user()
-                ctx.check_run_fence()
-                write_enabled = bool(self._enable_write_capabilities and ctx.write_scope_granted)
-                state = XConnectionState.CONNECTED_READ_WRITE if write_enabled else XConnectionState.CONNECTED_READ_ONLY
-                account_id = str(_safe_attr(user, "id") or "") or None
-                username = str(_safe_attr(user, "screen_name") or "") or None
+            from twikit.client.client import TOKEN as _TWIFORK_BEARER_TOKEN
+
+            inner = (
+                self._inner_transport_factory()
+                if self._inner_transport_factory is not None
+                else httpx.AsyncHTTPTransport()
+            )
+            transport = SentinelHttpxTransport(
+                inner,
+                self._egress_policy,
+                provider_id="twifork",
+                tenant_id=ctx.tenant_id,
+                pre_send_validator=pre_send_validator,
+                permit_ctx=permit_ctx,
+            )
+            headers = {
+                "Accept": "application/json",
+                "authorization": f"Bearer {_TWIFORK_BEARER_TOKEN}",
+                "x-csrf-token": cookies.get("ct0", ""),
+                "x-twitter-auth-type": "OAuth2Session",
+                "x-twitter-active-user": "yes",
+            }
+            async with httpx.AsyncClient(transport=transport, cookies=cookies, timeout=15.0) as client:
+                try:
+                    resp = await client.get(
+                        "https://x.com/i/api/1.1/account/verify_credentials.json",
+                        headers=headers,
+                    )
+                except BaseException as exc:
+                    mapped = classify_twifork_error(exc, capability=XCapability.SESSION_VERIFY, cookies=cookies)
+                    if mapped.code in {
+                        XErrorCode.SENTINEL_DENIED,
+                        XErrorCode.STALE_RUN_FENCE,
+                        XErrorCode.CANCELLED,
+                    }:
+                        raise mapped from exc
+                    if mapped.code in {
+                        XErrorCode.AUTH_EXPIRED,
+                        XErrorCode.NEEDS_REAUTH,
+                        XErrorCode.ACCOUNT_LOCKED,
+                        XErrorCode.LOGIN_REQUIRED,
+                    }:
+                        return XConnectionStatus(
+                            provider_id="twifork",
+                            state=XConnectionState.NEEDS_REAUTH,
+                            reason_code=mapped.code.value,
+                        )
+                    if mapped.code in {XErrorCode.ACCOUNT_SUSPENDED, XErrorCode.FORBIDDEN}:
+                        return XConnectionStatus(
+                            provider_id="twifork",
+                            state=XConnectionState.BLOCKED_POLICY,
+                            reason_code=mapped.code.value,
+                        )
+                    raise mapped from exc
+            ctx.check_run_fence()
+            if resp.status_code == 401:
                 return XConnectionStatus(
                     provider_id="twifork",
-                    state=state,
-                    connected_account_id=account_id,
-                    connected_username=username,
-                    read_enabled=True,
-                    write_enabled=write_enabled,
-                    last_validated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    state=XConnectionState.NEEDS_REAUTH,
+                    reason_code=XErrorCode.AUTH_EXPIRED.value,
                 )
-            except BaseException as exc:
-                mapped = classify_twifork_error(exc, capability=XCapability.SESSION_VERIFY, cookies=cookies)
-                if mapped.code in {
-                    XErrorCode.SENTINEL_DENIED,
-                    XErrorCode.STALE_RUN_FENCE,
-                    XErrorCode.CANCELLED,
-                }:
-                    raise mapped from exc
-                if mapped.code in {
-                    XErrorCode.AUTH_EXPIRED,
-                    XErrorCode.NEEDS_REAUTH,
-                    XErrorCode.ACCOUNT_LOCKED,
-                    XErrorCode.LOGIN_REQUIRED,
-                }:
-                    return XConnectionStatus(
-                        provider_id="twifork",
-                        state=XConnectionState.NEEDS_REAUTH,
-                        reason_code=mapped.code.value,
-                    )
-                if mapped.code in {XErrorCode.ACCOUNT_SUSPENDED, XErrorCode.FORBIDDEN}:
-                    return XConnectionStatus(
-                        provider_id="twifork",
-                        state=XConnectionState.BLOCKED_POLICY,
-                        reason_code=mapped.code.value,
-                    )
-                raise mapped from exc
-            finally:
-                await client.http.aclose()
+            if resp.status_code == 403:
+                return XConnectionStatus(
+                    provider_id="twifork",
+                    state=XConnectionState.BLOCKED_POLICY,
+                    reason_code=XErrorCode.FORBIDDEN.value,
+                )
+            if resp.status_code != 200:
+                return XConnectionStatus(
+                    provider_id="twifork",
+                    state=XConnectionState.NEEDS_REAUTH,
+                    reason_code=f"http_{resp.status_code}",
+                )
+            try:
+                payload = resp.json()
+            except Exception:
+                return XConnectionStatus(
+                    provider_id="twifork",
+                    state=XConnectionState.NEEDS_REAUTH,
+                    reason_code="invalid_verify_payload",
+                )
+            if not isinstance(payload, dict):
+                return XConnectionStatus(
+                    provider_id="twifork",
+                    state=XConnectionState.NEEDS_REAUTH,
+                    reason_code="invalid_verify_payload",
+                )
+            raw_id = payload.get("id_str") or payload.get("id")
+            account_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else None
+            raw_uname = payload.get("screen_name") or payload.get("username")
+            username = str(raw_uname).strip() if raw_uname is not None and str(raw_uname).strip() else None
+            if not account_id or not is_valid_x_snowflake_id(account_id):
+                return XConnectionStatus(
+                    provider_id="twifork",
+                    state=XConnectionState.NEEDS_REAUTH,
+                    reason_code="missing_connected_account_id",
+                )
+            write_enabled = bool(self._enable_write_capabilities and ctx.write_scope_granted)
+            state = XConnectionState.CONNECTED_READ_WRITE if write_enabled else XConnectionState.CONNECTED_READ_ONLY
+            return XConnectionStatus(
+                provider_id="twifork",
+                state=state,
+                connected_account_id=account_id,
+                connected_username=username,
+                read_enabled=True,
+                write_enabled=write_enabled,
+                last_validated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            )
 
         # R18-02: Hold formal XCredentialLease across verify_session and bind SentinelPermitContext.
         if self._lease_acquirer is not None:
@@ -879,9 +942,20 @@ class TwiForkProvider:
             raise
 
         p_ctx = self._make_permit_ctx(ctx, credential_version=1, credential_ref=ctx.credential_ref, is_write=False)
+
+        def _fallback_pre_send(_req: httpx.Request) -> None:
+            ctx.check_run_fence()
+            if ctx.is_cancelled():
+                raise XProviderError(
+                    XErrorCode.CANCELLED,
+                    "Session verification cancelled before outbound HTTP send",
+                    provider_id="twifork",
+                    capability=XCapability.SESSION_VERIFY,
+                )
+
         return await _run_verify(
             cookies,
-            pre_send_validator=lambda _req: ctx.check_run_fence(),
+            pre_send_validator=_fallback_pre_send,
             permit_ctx=p_ctx,
         )
 

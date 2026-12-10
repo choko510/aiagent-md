@@ -235,12 +235,8 @@ async def test_verify_session_valid_expired_and_missing_cookies(monkeypatch: pyt
 
     # 2. Valid session via real twikit.Client + SentinelHttpxTransport + httpx.MockTransport
     def valid_handler(request: httpx.Request) -> httpx.Response:
-        if "settings.json" in request.url.path:
-            return httpx.Response(200, json={"screen_name": "alice_dev"})
-        if "UserByScreenName" in request.url.path:
-            return httpx.Response(200, json={"data": {"user": {"result": _make_user_data()}}})
-        if "UserByRestId" in request.url.path:
-            return httpx.Response(200, json={"data": {"user": {"result": _make_user_data()}}})
+        if request.url.path.endswith("/account/verify_credentials.json"):
+            return httpx.Response(200, json={"id_str": "9007199254740993", "screen_name": "alice_dev"})
         return httpx.Response(404, json={"errors": [{"message": "unexpected path"}]})
 
     policy_ok = _make_policy()
@@ -255,7 +251,7 @@ async def test_verify_session_valid_expired_and_missing_cookies(monkeypatch: pyt
     assert status_ok.connected_username == "alice_dev"
     assert status_ok.read_enabled is True
     assert status_ok.write_enabled is False
-    assert len(policy_ok.audit_log) >= 2
+    assert len(policy_ok.audit_log) >= 1
     assert all(rec.allowed for rec in policy_ok.audit_log)
 
     # 3. Expired session (401 Unauthorized) -> NEEDS_REAUTH
@@ -804,10 +800,9 @@ async def test_p1_5_p1_6_p2_5_twifork_cancelled_generic_errors_write_attestation
             if fence_calls >= 2:
                 raise XProviderError(XErrorCode.STALE_RUN_FENCE, "lease superseded mid-verify")
 
-    async def fake_user(self: Any) -> Any:
-        return SimpleNamespace(id="9007199254740993", screen_name="alice_dev")
-
-    monkeypatch.setattr(twikit.Client, "user", fake_user)
+    provider_rw._inner_transport_factory = lambda: httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"id_str": "9007199254740993", "screen_name": "alice_dev"})
+    )
     post_stale_ctx = _PostStaleCtx(
         tenant_id="tenant-r2",
         owner_id="owner-1",

@@ -8,7 +8,7 @@ on:
       - "backend/packages/event_ingestion/tests/test_x_v2_r6_monitoring.py"
       - "backend/packages/intelligence/src/aiagent_intelligence/x_research.py"
       - "backend/packages/api/src/aiagent_api/x_connector_routes.py"
-      - "backend/packages/api/tests/test_x_v2_r8_ui_api.py packages/api/tests/test_x_v2_r15_product_e2e.py"
+      - "backend/packages/api/tests/test_x_v2_*.py"
       - "backend/uv.lock"
       - ".github/workflows/x-connector-v2-compat.yml"
   schedule:
@@ -49,7 +49,7 @@ jobs:
             packages/event_ingestion/tests/test_x_v2_r6_monitoring.py \
             packages/intelligence/src/aiagent_intelligence/x_research.py \
             packages/api/src/aiagent_api/x_connector_routes.py \
-            packages/api/tests/test_x_v2_r8_ui_api.py packages/api/tests/test_x_v2_r15_product_e2e.py
+            packages/api/tests/test_x_v2_*.py
       - name: Mypy strict check
         working-directory: backend
         run: |
@@ -64,7 +64,7 @@ jobs:
           uv run pytest -v \
             packages/connectors/tests/test_x_v2_*.py \
             packages/event_ingestion/tests/test_x_v2_r6_monitoring.py \
-            packages/api/tests/test_x_v2_r8_ui_api.py packages/api/tests/test_x_v2_r15_product_e2e.py
+            packages/api/tests/test_x_v2_*.py
 
   gated-live-canary:
     name: Gated Live X Canary (Opt-In Only)

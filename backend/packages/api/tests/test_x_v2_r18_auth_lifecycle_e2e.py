@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import secrets
+from contextlib import contextmanager
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -48,6 +49,7 @@ from aiagent_core.db import Database, connect
 from aiagent_domain import uuid7
 from aiagent_domain.rpcwire import RpcError
 from aiagent_sentinel.authority import DestinationPolicy, EgressConfig, Sentinel
+from aiagent_sentinel.netpolicy import EgressDenied
 
 _TEST_DSN = os.environ.get("AIAGENT_TEST_PG_URL") or os.environ.get("DATABASE_URL")
 
@@ -84,6 +86,26 @@ def _migrated_pg_dsn() -> Any:
                 pass
 
 
+class _RoleScopedDatabase:
+    """Wraps a real PG Database to enforce least-privilege role GRANTs & RLS via SET LOCAL ROLE."""
+
+    def __init__(self, base: Database, role: str) -> None:
+        self._base = base
+        self._role = role
+
+    @contextmanager
+    def tx(self, tenant: str | None = None) -> Any:
+        with self._base.tx(tenant=tenant) as conn:
+            conn.execute(f"SET LOCAL ROLE {self._role}")
+            yield conn
+
+    @contextmanager
+    def conn(self) -> Any:
+        with self._base.tx() as conn:
+            conn.execute(f"SET LOCAL ROLE {self._role}")
+            yield conn
+
+
 @pytest.fixture
 def pg_db(_migrated_pg_dsn: str) -> Any:
     db = Database(_migrated_pg_dsn)
@@ -91,6 +113,16 @@ def pg_db(_migrated_pg_dsn: str) -> Any:
         yield db
     finally:
         db.close()
+
+
+@pytest.fixture
+def sentinel_db(pg_db: Database) -> Any:
+    return _RoleScopedDatabase(pg_db, "aiagent_sentinel")
+
+
+@pytest.fixture
+def api_db(pg_db: Database) -> Any:
+    return _RoleScopedDatabase(pg_db, "aiagent_api")
 
 
 def _seed_env(db: Database) -> dict[str, str]:
@@ -378,15 +410,18 @@ def _twikit_search_timeline_json(post_id: str, text: str, author_id: str, screen
 
 
 def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
-    pg_db: Database, monkeypatch: pytest.MonkeyPatch
+    pg_db: Database,
+    sentinel_db: Database,
+    api_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """R18-02/03/04/06: Real PG15 + Real LocalSentinel (least-privilege) E2E from unconnected -> handoff -> verify -> search -> twscrape -> restart -> disconnect."""
     _patch_client_transaction(monkeypatch)
-    """R18-02/03/04/06: Real PG15 + Real LocalSentinel E2E from unconnected -> handoff -> verify -> search -> twscrape -> restart -> disconnect."""
     env = _seed_env(pg_db)
     t1, u1, ws1, admin1 = env["t1"], env["member1"], env["ws1"], env["admin1"]
     task1, run1 = env["task1"], env["run1"]
 
-    sentinel = _make_real_sentinel(pg_db)
+    sentinel = _make_real_sentinel(sentinel_db)
     vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
     storage_keyring = {"v1": secrets.token_bytes(32)}
     recorded_permits: list[tuple[str, str, str]] = []
@@ -398,18 +433,25 @@ def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
     def _x_handler(req: httpx.Request) -> httpx.Response:
         path = req.url.path
         # During the very first verify_session call, assert R18-03 isolation invariants in real PostgreSQL!
-        if path.endswith("/account/settings.json") and not isolation_checks.get("checked"):
+        if path.endswith("/account/verify_credentials.json") and not isolation_checks.get("checked"):
             isolation_checks["checked"] = True
-            # 1. Handoff row in PG must be status='active' with phase=verifying
+            # 1. Handoff row in PG must be status='active' with phase=verifying & credential_ref=...
             with pg_db.tx(tenant=t1) as c:
                 hrow = c.execute(
                     "SELECT status, granted_scopes FROM agent.connector_connections"
                     " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id LIKE 'x-handoff-%%'",
                     (t1, u1, ws1),
                 ).fetchone()
+                live_tf = c.execute(
+                    "SELECT status FROM agent.connector_connections"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id='twifork'",
+                    (t1, u1, ws1),
+                ).fetchone()
             assert hrow is not None
             assert hrow["status"] == "active"
             assert "phase=verifying" in (hrow["granted_scopes"] or [])
+            assert any(s.startswith("credential_ref=") for s in (hrow["granted_scopes"] or []))
+            assert live_tf is None
 
             # 2. Pending credential must have granted_scopes=('pending_verify',) and be rejected for user_run!
             with pg_db.tx(tenant=t1) as c:
@@ -481,11 +523,11 @@ def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
 
     bundle = build_x_connector_bundle(
         profile="test",
-        db=pg_db,
+        db=api_db,
         crypto=vault,
         egress_policy=policy,
         egress_proxy_url="http://127.0.0.1:18080",
-        browser_handoff_bridge=PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=storage_keyring),
+        browser_handoff_bridge=PostgresBrowserHandoffBridge(db=api_db, storage_keyring=storage_keyring),
     )
     assert bundle.permission_authority is not None
     assert bundle.browser_handoff_bridge is not None
@@ -565,7 +607,7 @@ def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
     assert status.connected_account_id == "987654321"
     assert status.connected_username == "alice_x"
     assert isolation_checks.get("unverified_user_run_rejected") is True
-    assert len(recorded_permits) >= 2  # settings.json + UserByScreenName through real Sentinel!
+    assert len(recorded_permits) >= 1  # verify_credentials.json through real Sentinel!
 
     # 5. Replay of completed handoff MUST fail closed
     with pytest.raises(XProviderError) as replay_exc:
@@ -625,11 +667,11 @@ def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
     # 8. API restart recovery: rebuild brand-new bundle against same PG15 DB
     bundle_restarted = build_x_connector_bundle(
         profile="test",
-        db=pg_db,
+        db=api_db,
         crypto=vault,
         egress_policy=policy,
         egress_proxy_url="http://127.0.0.1:18080",
-        browser_handoff_bridge=PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=storage_keyring),
+        browser_handoff_bridge=PostgresBrowserHandoffBridge(db=api_db, storage_keyring=storage_keyring),
     )
     assert bundle_restarted.registry.is_enabled(t1, "twscrape") is True
     assert (
@@ -660,12 +702,15 @@ def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
 
 
 def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_verify(
-    pg_db: Database, monkeypatch: pytest.MonkeyPatch
+    pg_db: Database,
+    sentinel_db: Database,
+    api_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R18-03/04: Auth failure, missing account ID, account mismatch, and expired handoff revoke credentials & fail closed."""
+    """R18-03/04: Auth failure, missing account ID, and account mismatch revoke credentials & fail closed."""
     env = _seed_env(pg_db)
     t1, u1, ws1, admin1 = env["t1"], env["member1"], env["ws1"], env["admin1"]
-    sentinel = _make_real_sentinel(pg_db)
+    sentinel = _make_real_sentinel(sentinel_db)
     vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
     storage_keyring = {"v1": secrets.token_bytes(32)}
     recorded_permits: list[tuple[str, str, str]] = []
@@ -691,11 +736,11 @@ def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_ve
     )
     bundle = build_x_connector_bundle(
         profile="test",
-        db=pg_db,
+        db=api_db,
         crypto=vault,
         egress_policy=policy,
         egress_proxy_url="http://127.0.0.1:18080",
-        browser_handoff_bridge=PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=storage_keyring),
+        browser_handoff_bridge=PostgresBrowserHandoffBridge(db=api_db, storage_keyring=storage_keyring),
     )
     assert bundle.permission_authority is not None
     assert bundle.browser_handoff_bridge is not None
@@ -799,6 +844,19 @@ def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_ve
             )
         )
     assert exc_noid.value.code == XErrorCode.NEEDS_REAUTH
+    with pg_db.tx(tenant=t1) as c:
+        c2_creds = c.execute(
+            "SELECT COUNT(*) AS n FROM agent.connector_credential_refs"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND state='ACTIVE'",
+            (t1, u1, ws1),
+        ).fetchone()
+        c2_hrow = c.execute(
+            "SELECT status, enabled FROM agent.connector_connections"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (t1, u1, ws1, PostgresBrowserHandoffBridge._binding_provider_key(h2.handoff_id)),
+        ).fetchone()
+    assert c2_creds is not None and int(c2_creds["n"]) == 0
+    assert c2_hrow is not None and c2_hrow["status"] == "revoked" and c2_hrow["enabled"] is False
 
     # Case 3: Re-login account mismatch -> rejected & credential revoked!
     mode["response"] = "wrong_account"
@@ -838,6 +896,19 @@ def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_ve
             )
         )
     assert exc_mismatch.value.code == XErrorCode.NEEDS_REAUTH
+    with pg_db.tx(tenant=t1) as c:
+        c3_creds = c.execute(
+            "SELECT COUNT(*) AS n FROM agent.connector_credential_refs"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND state='ACTIVE'",
+            (t1, u1, ws1),
+        ).fetchone()
+        c3_hrow = c.execute(
+            "SELECT status, enabled FROM agent.connector_connections"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (t1, u1, ws1, PostgresBrowserHandoffBridge._binding_provider_key(h3.handoff_id)),
+        ).fetchone()
+    assert c3_creds is not None and int(c3_creds["n"]) == 0
+    assert c3_hrow is not None and c3_hrow["status"] == "revoked" and c3_hrow["enabled"] is False
 
     # Case 4: Valid direct twscrape login succeeds with real connected_account_id
     mode["response"] = "ok"
@@ -880,15 +951,19 @@ def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_ve
     assert ok_ts.connected_username == "bob_x"
 
 
-def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Database) -> None:
-    """R18-05: Exact credential_ref match, POST/write-path ignores is_write=False, purpose match, subscription generation & target provider."""
+def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(
+    pg_db: Database,
+    sentinel_db: Database,
+    api_db: Database,
+) -> None:
+    """R18-05: Exact credential_ref match, POST/write-path ignores is_write=False, purpose match, subscription generation & target provider, and nonce replay rejection."""
     env = _seed_env(pg_db)
     t1, u1, ws1, admin1 = env["t1"], env["member1"], env["ws1"], env["admin1"]
     task1, run1 = env["task1"], env["run1"]
 
-    sentinel = _make_real_sentinel(pg_db)
+    sentinel = _make_real_sentinel(sentinel_db)
     vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
-    broker = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(pg_db), crypto=vault)
+    broker = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(api_db), crypto=vault)
 
     # Store cred_A (v1) then cred_B (v1) — connection points to cred_B, cred_A is another v1 credential!
     cred_a, _ = broker.store_session_credential(
@@ -911,8 +986,8 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
     assert cred_a.credential_ref != cred_b.credential_ref
 
     perm_auth = XPermissionAuthority(
-        store=PostgresXPermissionStore(pg_db),
-        admin_verifier=lambda t, u: verify_tenant_admin(pg_db, t, u),
+        store=PostgresXPermissionStore(api_db),
+        admin_verifier=lambda t, u: verify_tenant_admin(api_db, t, u),
     )
     perm_rec = perm_auth.issue_permission(
         tenant_id=t1,
@@ -1056,6 +1131,10 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
         x_runtime_binding=sneaky_read_binding,
     )
     assert ok_permit.startswith("cc.")
+    # Consumption burns nonce; second verify_connector_control with same permit MUST fail closed (replay)!
+    sentinel.verify_connector_control(ok_permit, "https", "x.com", 443, "GET", "/i/api/graphql/SearchTimeline")
+    with pytest.raises(EgressDenied):
+        sentinel.verify_connector_control(ok_permit, "https", "x.com", 443, "GET", "/i/api/graphql/SearchTimeline")
 
     # 4. Monitor subscription: stale generation and wrong target provider MUST be rejected!
     sub_id = uuid7()
@@ -1172,3 +1251,251 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
         x_runtime_binding=ok_sub_binding,
     )
     assert mon_ok.startswith("cc.")
+
+
+def test_r18_03_expired_handoff_relogin_preservation_and_cancellation(
+    pg_db: Database,
+    sentinel_db: Database,
+    api_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R18-03: Expired handoff fails closed; failed/mismatched re-login preserves healthy connection; CancelledError revokes pending credential."""
+    env = _seed_env(pg_db)
+    t1, u1, ws1, admin1 = env["t1"], env["member1"], env["ws1"], env["admin1"]
+
+    sentinel = _make_real_sentinel(sentinel_db)
+    vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
+    storage_keyring = {"v1": secrets.token_bytes(32)}
+    recorded_permits: list[tuple[str, str, str]] = []
+    mode = {"response": "alice"}
+
+    def _x_handler(req: httpx.Request) -> httpx.Response:
+        if mode["response"] == "alice":
+            return httpx.Response(200, json={"id_str": "987654321", "screen_name": "alice_x"})
+        if mode["response"] == "wrong_account":
+            return httpx.Response(200, json={"id_str": "999999999", "screen_name": "mallory_x"})
+        return httpx.Response(500, json={"error": "unexpected"})
+
+    _install_sentinel_forward_proxy_fixture(
+        monkeypatch, sentinel, handler=_x_handler, recorded_permits=recorded_permits
+    )
+    policy = SentinelEgressPolicy(
+        require_permit=True,
+        require_forward_proxy=True,
+        egress_proxy_url="http://127.0.0.1:18080",
+        permit_issuer=adapt_sentinel_permit_issuer(sentinel),
+    )
+    bundle = build_x_connector_bundle(
+        profile="test",
+        db=api_db,
+        crypto=vault,
+        egress_policy=policy,
+        egress_proxy_url="http://127.0.0.1:18080",
+        browser_handoff_bridge=PostgresBrowserHandoffBridge(db=api_db, storage_keyring=storage_keyring),
+    )
+    assert bundle.permission_authority is not None
+    assert bundle.browser_handoff_bridge is not None
+    bundle.permission_authority.issue_permission(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        purpose="chat",
+        read_allowed=True,
+        write_allowed=False,
+        evidence_ref="r18-03-edge",
+        reviewed_by=admin1,
+        expires_at="2099-01-01T00:00:00Z",
+    )
+    tf_provider = bundle.registry.get("twifork")
+
+    # 1. Expired handoff MUST fail with AUTH_EXPIRED and mark binding revoked/disabled
+    s_exp = bundle.browser_handoff_bridge.provision_handoff_browser_session(
+        tenant_id=t1, owner_id=u1, workspace_id=ws1, provider_id="twifork", purpose="chat"
+    )
+    h_exp = bundle.lifecycle.begin_handoff(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        browser_session_id=s_exp,
+        written_permission_attested=True,
+        user_consent_attested=True,
+        purpose="chat",
+    )
+    _store_encrypted_browser_storage_state(
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s_exp,
+        auth_token="1" * 40,
+        ct0="2" * 32,
+    )
+    with pg_db.tx(tenant=t1) as c:
+        row_exp = c.execute(
+            "SELECT granted_scopes FROM agent.connector_connections"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (t1, u1, ws1, PostgresBrowserHandoffBridge._binding_provider_key(h_exp.handoff_id)),
+        ).fetchone()
+        assert row_exp is not None
+        new_scopes = [
+            "expires_at=2020-01-01T00:00:00Z" if s.startswith("expires_at=") else s
+            for s in (row_exp["granted_scopes"] or [])
+        ]
+        c.execute(
+            "UPDATE agent.connector_connections SET granted_scopes=%s"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (new_scopes, t1, u1, ws1, PostgresBrowserHandoffBridge._binding_provider_key(h_exp.handoff_id)),
+        )
+    with pytest.raises(XProviderError) as exc_exp:
+        asyncio.run(
+            bundle.lifecycle.complete_handoff_and_validate(
+                handoff_id=h_exp.handoff_id,
+                tenant_id=t1,
+                owner_id=u1,
+                workspace_id=ws1,
+                provider=tf_provider,
+                purpose="chat",
+            )
+        )
+    assert exc_exp.value.code == XErrorCode.AUTH_EXPIRED
+    with pg_db.tx(tenant=t1) as c:
+        exp_row = c.execute(
+            "SELECT status, enabled FROM agent.connector_connections"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (t1, u1, ws1, PostgresBrowserHandoffBridge._binding_provider_key(h_exp.handoff_id)),
+        ).fetchone()
+    assert exp_row is not None and exp_row["status"] == "revoked" and exp_row["enabled"] is False
+
+    # 2. Establish healthy connection for alice_x (987654321)
+    s_ok = bundle.browser_handoff_bridge.provision_handoff_browser_session(
+        tenant_id=t1, owner_id=u1, workspace_id=ws1, provider_id="twifork", purpose="chat"
+    )
+    h_ok = bundle.lifecycle.begin_handoff(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        browser_session_id=s_ok,
+        written_permission_attested=True,
+        user_consent_attested=True,
+        purpose="chat",
+    )
+    _store_encrypted_browser_storage_state(
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s_ok,
+        auth_token="3" * 40,
+        ct0="4" * 32,
+    )
+    ok_status = asyncio.run(
+        bundle.lifecycle.complete_handoff_and_validate(
+            handoff_id=h_ok.handoff_id,
+            tenant_id=t1,
+            owner_id=u1,
+            workspace_id=ws1,
+            provider=tf_provider,
+            purpose="chat",
+        )
+    )
+    assert ok_status.state == XConnectionState.CONNECTED_READ_ONLY
+    assert ok_status.connected_account_id == "987654321"
+
+    # 3. Re-login with mismatched account MUST fail AND preserve healthy connection (987654321)!
+    mode["response"] = "wrong_account"
+    s_re = bundle.browser_handoff_bridge.provision_handoff_browser_session(
+        tenant_id=t1, owner_id=u1, workspace_id=ws1, provider_id="twifork", purpose="chat"
+    )
+    h_re = bundle.lifecycle.begin_handoff(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        browser_session_id=s_re,
+        written_permission_attested=True,
+        user_consent_attested=True,
+        expected_account_id="987654321",
+        purpose="chat",
+    )
+    _store_encrypted_browser_storage_state(
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s_re,
+        auth_token="5" * 40,
+        ct0="6" * 32,
+    )
+    with pytest.raises(XProviderError) as exc_re:
+        asyncio.run(
+            bundle.lifecycle.complete_handoff_and_validate(
+                handoff_id=h_re.handoff_id,
+                tenant_id=t1,
+                owner_id=u1,
+                workspace_id=ws1,
+                provider=tf_provider,
+                expected_account_id="987654321",
+                purpose="chat",
+            )
+        )
+    assert exc_re.value.code == XErrorCode.NEEDS_REAUTH
+    preserved = bundle.lifecycle.get_ui_status(t1, u1, "twifork", workspace_id=ws1)
+    assert preserved.state == XConnectionState.CONNECTED_READ_ONLY
+    assert preserved.connected_account_id == "987654321"
+
+    # 4. CancelledError during verify_session revokes pending credential & handoff
+    s_can = bundle.browser_handoff_bridge.provision_handoff_browser_session(
+        tenant_id=t1, owner_id=u1, workspace_id=ws1, provider_id="twifork", purpose="chat"
+    )
+    h_can = bundle.lifecycle.begin_handoff(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        browser_session_id=s_can,
+        written_permission_attested=True,
+        user_consent_attested=True,
+        purpose="chat",
+    )
+    _store_encrypted_browser_storage_state(
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s_can,
+        auth_token="7" * 40,
+        ct0="8" * 32,
+    )
+
+    async def _cancel_verify(_ctx: Any) -> Any:
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(tf_provider, "verify_session", _cancel_verify)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            bundle.lifecycle.complete_handoff_and_validate(
+                handoff_id=h_can.handoff_id,
+                tenant_id=t1,
+                owner_id=u1,
+                workspace_id=ws1,
+                provider=tf_provider,
+                purpose="chat",
+            )
+        )
+    with pg_db.tx(tenant=t1) as c:
+        can_row = c.execute(
+            "SELECT status, enabled FROM agent.connector_connections"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (t1, u1, ws1, PostgresBrowserHandoffBridge._binding_provider_key(h_can.handoff_id)),
+        ).fetchone()
+        pending_active = c.execute(
+            "SELECT COUNT(*) AS n FROM agent.connector_credential_refs"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+            " AND state='ACTIVE' AND 'pending_verify' = ANY(granted_scopes)",
+            (t1, u1, ws1),
+        ).fetchone()
+    assert can_row is not None and can_row["status"] == "revoked" and can_row["enabled"] is False
+    assert pending_active is not None and int(pending_active["n"]) == 0

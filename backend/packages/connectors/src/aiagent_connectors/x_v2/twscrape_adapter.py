@@ -133,6 +133,8 @@ class _XClIdClientContext:
     inner_transport_factory: Callable[[], httpx.AsyncBaseTransport] | None
     sentinel_forward_proxy_url: str | None
     timeout_s: float | None
+    pre_send_validator: Callable[[httpx.Request], Any] | None = None
+    permit_ctx: SentinelPermitContext | None = None
 
 
 _XCLID_CLIENT_CTX: contextvars.ContextVar[_XClIdClientContext | None] = contextvars.ContextVar(
@@ -182,6 +184,8 @@ def _sentinel_xclid_make_client(
         inner_transport=inner,
         sentinel_forward_proxy_url=ctx.sentinel_forward_proxy_url,
         timeout_s=ctx.timeout_s,
+        pre_send_validator=ctx.pre_send_validator,
+        permit_ctx=ctx.permit_ctx,
     )
 
 
@@ -559,6 +563,8 @@ async def _scoped_xclid_client(
     inner_transport_factory: Callable[[], httpx.AsyncBaseTransport] | None,
     sentinel_forward_proxy_url: str | None,
     timeout_s: float | None,
+    pre_send_validator: Callable[[httpx.Request], Any] | None = None,
+    permit_ctx: SentinelPermitContext | None = None,
 ) -> AsyncIterator[None]:
     """Bind a ContextVar Sentinel egress context so concurrent XClIdGen.create() calls route through Sentinel."""
     harden_twscrape_runtime()
@@ -569,6 +575,8 @@ async def _scoped_xclid_client(
             inner_transport_factory=inner_transport_factory,
             sentinel_forward_proxy_url=sentinel_forward_proxy_url,
             timeout_s=timeout_s,
+            pre_send_validator=pre_send_validator,
+            permit_ctx=permit_ctx,
         )
     )
     try:
@@ -1243,6 +1251,7 @@ class TwscrapeProvider:
             )
             headers = {
                 "Accept": "application/json",
+                "authorization": _TWS_BEARER_TOKEN,
                 "x-csrf-token": cookies.get("ct0", ""),
                 "x-twitter-auth-type": "OAuth2Session",
                 "x-twitter-active-user": "yes",
@@ -1313,7 +1322,7 @@ class TwscrapeProvider:
             account_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else None
             raw_uname = payload.get("screen_name") or payload.get("username")
             username = str(raw_uname).strip() if raw_uname is not None and str(raw_uname).strip() else None
-            if not account_id:
+            if not account_id or not is_valid_x_snowflake_id(account_id):
                 return XConnectionStatus(
                     provider_id=TWSCRAPE_PROVIDER_ID,
                     state=XConnectionState.NEEDS_REAUTH,
@@ -1429,9 +1438,20 @@ class TwscrapeProvider:
             purpose=ctx.purpose,
             is_write=False,
         )
+
+        def _fallback_pre_send(_req: httpx.Request) -> None:
+            ctx.check_run_fence()
+            if ctx.is_cancelled():
+                raise XProviderError(
+                    XErrorCode.CANCELLED,
+                    "twscrape session verification cancelled before outbound HTTP send",
+                    provider_id=TWSCRAPE_PROVIDER_ID,
+                    capability=XCapability.SESSION_VERIFY,
+                )
+
         return await _verify_via_sentinel(
             dict(resolved_creds.cookies),
-            pre_send_validator=lambda _req: ctx.check_run_fence(),
+            pre_send_validator=_fallback_pre_send,
             permit_ctx=p_ctx,
         )
 
@@ -1724,10 +1744,15 @@ class TwscrapeProvider:
                     provider_id=TWSCRAPE_PROVIDER_ID,
                     capability=query.capability,
                 )
+            is_ok = status.state in {
+                XConnectionState.CONNECTED_READ_ONLY,
+                XConnectionState.CONNECTED_READ_WRITE,
+            }
             return XQueryResult(
                 coverage=XCoverageReport(
-                    complete=True,
-                    partial=False,
+                    complete=is_ok,
+                    partial=not is_ok,
+                    truncated_reason=None if is_ok else status.reason_code,
                     returned_count=0,
                     pages_read=0,
                     provider_id=TWSCRAPE_PROVIDER_ID,
@@ -1864,6 +1889,8 @@ class TwscrapeProvider:
                 inner_transport_factory=self._inner_transport_factory,
                 sentinel_forward_proxy_url=self._sentinel_forward_proxy_url,
                 timeout_s=query.budget.timeout_s,
+                pre_send_validator=pre_send_validator,
+                permit_ctx=permit_ctx,
             ):
                 cap = query.capability
 

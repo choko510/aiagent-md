@@ -148,6 +148,11 @@ def decrypt_browser_storage_state(
     return parsed
 
 
+def _is_non_pg_double_error(exc: Exception) -> bool:
+    sqlstate = getattr(exc, "sqlstate", None)
+    return sqlstate == "42P01" or isinstance(exc, (AttributeError, NotImplementedError, TypeError))
+
+
 @dataclass
 class HandoffBinding:
     """Single-use binding between an X handoff ticket and a PostgreSQL `agent.browser_sessions` row."""
@@ -163,6 +168,13 @@ class HandoffBinding:
     expires_at: str
     consumed: bool = False
     verifying: bool = False
+    requested_scope: str = "read"
+    session_mode: str = "shared_serialized"
+    expected_account_id: str | None = None
+    written_permission_attested: bool = False
+    user_consent_attested: bool = True
+    created_at: str | None = None
+    pending_credential_ref: str | None = None
 
 
 class PostgresBrowserHandoffBridge:
@@ -190,7 +202,7 @@ class PostgresBrowserHandoffBridge:
     @staticmethod
     def _encode_binding_scopes(binding: HandoffBinding, *, phase: str | None = None) -> list[str]:
         eff_phase = phase or ("verifying" if binding.verifying else "pending")
-        return [
+        scopes = [
             f"handoff_id={binding.handoff_id}",
             f"browser_session_id={binding.browser_session_id}",
             f"provider_id={binding.provider_id}",
@@ -198,7 +210,18 @@ class PostgresBrowserHandoffBridge:
             f"task_id={binding.task_id}",
             f"expires_at={binding.expires_at}",
             f"phase={eff_phase}",
+            f"requested_scope={binding.requested_scope}",
+            f"session_mode={binding.session_mode}",
+            f"written_permission_attested={'1' if binding.written_permission_attested else '0'}",
+            f"user_consent_attested={'1' if binding.user_consent_attested else '0'}",
         ]
+        if binding.created_at:
+            scopes.append(f"created_at={binding.created_at}")
+        if binding.expected_account_id:
+            scopes.append(f"expected_account_id={binding.expected_account_id}")
+        if binding.pending_credential_ref:
+            scopes.append(f"credential_ref={binding.pending_credential_ref}")
+        return scopes
 
     @staticmethod
     def _decode_binding_row(row: Mapping[str, Any]) -> HandoffBinding | None:
@@ -228,6 +251,13 @@ class PostgresBrowserHandoffBridge:
             expires_at=kv["expires_at"],
             consumed=str(row.get("status", "")) != "active",
             verifying=(kv.get("phase") == "verifying"),
+            requested_scope=kv.get("requested_scope", "read"),
+            session_mode=kv.get("session_mode", "shared_serialized"),
+            expected_account_id=kv.get("expected_account_id") or None,
+            written_permission_attested=(kv.get("written_permission_attested", "0") == "1"),
+            user_consent_attested=(kv.get("user_consent_attested", "1") == "1"),
+            created_at=kv.get("created_at") or None,
+            pending_credential_ref=kv.get("credential_ref") or None,
         )
 
     def _persist_binding_in_tx(self, c: Any, binding: HandoffBinding) -> None:
@@ -324,7 +354,15 @@ class PostgresBrowserHandoffBridge:
             )
         exp_dt = parse_utc_iso(binding.expires_at)
         if exp_dt is None or self._clock() >= exp_dt:
-            binding.consumed = True
+            try:
+                self.abort_handoff(
+                    handoff_id=handoff_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                )
+            except Exception:
+                binding.consumed = True
             raise XProviderError(
                 XErrorCode.AUTH_EXPIRED,
                 f"Browser handoff {handoff_id!r} has expired",
@@ -371,6 +409,12 @@ class PostgresBrowserHandoffBridge:
         purpose: str = "x_research",
         reason: str = "X_BROWSER_HANDOFF",
         expires_at: str | None = None,
+        requested_scope: str = "read",
+        session_mode: str = "shared_serialized",
+        expected_account_id: str | None = None,
+        written_permission_attested: bool = False,
+        user_consent_attested: bool = True,
+        created_at: str | None = None,
     ) -> HandoffBinding:
         """Start human takeover on `agent.browser_sessions` and bind it 1-to-1 to `handoff_id`."""
         with self._db.tx(tenant=tenant_id) as c:
@@ -416,12 +460,18 @@ class PostgresBrowserHandoffBridge:
                 task_id=task_id,
                 expires_at=resolved_exp,
                 consumed=False,
+                requested_scope=requested_scope,
+                session_mode=session_mode,
+                expected_account_id=expected_account_id,
+                written_permission_attested=written_permission_attested,
+                user_consent_attested=user_consent_attested,
+                created_at=created_at or _iso_utc(self._clock()),
             )
             try:
                 self._persist_binding_in_tx(c, binding)
-            except Exception:
-                # Non-PG unit test doubles may not implement connector_connections; keep local mirror.
-                pass
+            except Exception as exc:
+                if not _is_non_pg_double_error(exc):
+                    raise
 
         self._bindings[handoff_id] = binding
         return binding
@@ -481,7 +531,9 @@ class PostgresBrowserHandoffBridge:
         try:
             with self._db.tx(tenant=tenant_id) as c:
                 binding, _ = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=False)
-        except Exception:
+        except Exception as exc:
+            if not _is_non_pg_double_error(exc):
+                raise
             binding = self._bindings.get(handoff_id)
         if binding is None:
             return None
@@ -497,6 +549,10 @@ class PostgresBrowserHandoffBridge:
                 f"Browser handoff {handoff_id!r} has already been consumed or is being verified",
                 provider_id=binding.provider_id,
             )
+        req_scope = "read_write" if binding.requested_scope == "read_write" else "read"
+        sess_mode = (
+            "separated_per_provider" if binding.session_mode == "separated_per_provider" else "shared_serialized"
+        )
         return XHandoffSession(
             handoff_id=binding.handoff_id,
             tenant_id=binding.tenant_id,
@@ -505,14 +561,14 @@ class PostgresBrowserHandoffBridge:
             provider_id=binding.provider_id,
             login_url=X_LOGIN_URL,
             state=XConnectionState.WAITING_USER_LOGIN,
-            requested_scope="read",
-            session_mode="shared_serialized",
-            expected_account_id=None,
+            requested_scope=req_scope,  # type: ignore[arg-type]
+            session_mode=sess_mode,  # type: ignore[arg-type]
+            expected_account_id=binding.expected_account_id,
             browser_session_id=binding.browser_session_id,
-            created_at=binding.expires_at,
+            created_at=binding.created_at or binding.expires_at,
             expires_at=binding.expires_at,
-            written_permission_attested=False,
-            user_consent_attested=True,
+            written_permission_attested=binding.written_permission_attested,
+            user_consent_attested=binding.user_consent_attested,
         )
 
     def _fetch_and_complete_sync(
@@ -539,7 +595,9 @@ class PostgresBrowserHandoffBridge:
             pg_row_id: str | None = None
             try:
                 pg_binding, pg_row_id = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=True)
-            except Exception:
+            except Exception as exc:
+                if not _is_non_pg_double_error(exc):
+                    raise
                 pg_binding, pg_row_id = None, None
 
             if pg_binding is not None:
@@ -571,10 +629,13 @@ class PostgresBrowserHandoffBridge:
                 exp_dt = parse_utc_iso(binding.expires_at)
                 if exp_dt is None or self._clock() >= exp_dt:
                     # Persist revocation AND abort expired browser session cleanly before raising (R16-DUR-02)
+                    exp_scopes = self._encode_binding_scopes(binding, phase="expired")
                     c.execute(
-                        "UPDATE agent.connector_connections SET status='revoked', updated_at=now(), version=version+1"
+                        "UPDATE agent.connector_connections"
+                        " SET status='revoked', enabled=false, revoked_at=now(), granted_scopes=%s,"
+                        "     updated_at=now(), version=version+1"
                         " WHERE tenant_id=%s AND id=%s",
-                        (tenant_id, pg_row_id),
+                        (exp_scopes, tenant_id, pg_row_id),
                     )
                     c.execute(
                         "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
@@ -619,10 +680,13 @@ class PostgresBrowserHandoffBridge:
                 if row is None or row.get("storage_state_ciphertext") is None:
                     # Commit revocation + abort cleanly before raising (R16-DUR-02 / R18-03)
                     if pg_row_id is not None:
+                        fail_scopes = self._encode_binding_scopes(binding, phase="failed")
                         c.execute(
-                            "UPDATE agent.connector_connections SET status='revoked', updated_at=now(), version=version+1"
+                            "UPDATE agent.connector_connections"
+                            " SET status='revoked', enabled=false, revoked_at=now(), granted_scopes=%s,"
+                            "     updated_at=now(), version=version+1"
                             " WHERE tenant_id=%s AND id=%s",
-                            (tenant_id, pg_row_id),
+                            (fail_scopes, tenant_id, pg_row_id),
                         )
                     c.execute(
                         "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
@@ -670,17 +734,27 @@ class PostgresBrowserHandoffBridge:
             raise deferred_error
         assert binding is not None
 
-        return decrypt_browser_storage_state(
-            nonce=nonce,
-            ciphertext=ciphertext,
-            key_id=key_id,
-            expected_sha256=sha_hex,
-            storage_keyring=self._storage_keyring,
-            tenant_id=binding.tenant_id,
-            owner_id=binding.owner_id,
-            task_id=task_id,
-            browser_session_id=binding.browser_session_id,
-        )
+        try:
+            return decrypt_browser_storage_state(
+                nonce=nonce,
+                ciphertext=ciphertext,
+                key_id=key_id,
+                expected_sha256=sha_hex,
+                storage_keyring=self._storage_keyring,
+                tenant_id=binding.tenant_id,
+                owner_id=binding.owner_id,
+                task_id=task_id,
+                browser_session_id=binding.browser_session_id,
+            )
+        except Exception:
+            self.finalize_handoff(
+                handoff_id=handoff_id,
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                succeeded=False,
+            )
+            raise
 
     async def storage_state_fetcher(
         self,
@@ -701,6 +775,59 @@ class PostgresBrowserHandoffBridge:
             workspace_id=workspace_id,
         )
 
+    def bind_pending_credential(
+        self,
+        *,
+        handoff_id: str,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str | None = None,
+        credential_ref: str,
+    ) -> None:
+        """Bind a pending_verify credential_ref to an active phase=verifying handoff row (R18-03)."""
+        with self._db.tx(tenant=tenant_id) as c:
+            binding = self._bindings.get(handoff_id)
+            pg_row_id: str | None = None
+            try:
+                pg_binding, pg_row_id = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=True)
+                if pg_binding is not None:
+                    binding = pg_binding
+            except Exception as exc:
+                if not _is_non_pg_double_error(exc):
+                    raise
+                pg_row_id = None
+            if binding is None:
+                return
+            if (
+                binding.tenant_id != tenant_id
+                or binding.owner_id != owner_id
+                or (workspace_id is not None and binding.workspace_id != workspace_id)
+            ):
+                raise XProviderError(
+                    XErrorCode.TENANT_ISOLATION_VIOLATION,
+                    "Cannot bind credential to handoff belonging to another tenant, owner, or workspace",
+                    provider_id=binding.provider_id,
+                )
+            if binding.consumed:
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    f"Browser handoff {handoff_id!r} has already been consumed or aborted",
+                    provider_id=binding.provider_id,
+                )
+            binding.pending_credential_ref = credential_ref
+            binding.verifying = True
+            if handoff_id in self._bindings:
+                self._bindings[handoff_id].pending_credential_ref = credential_ref
+                self._bindings[handoff_id].verifying = True
+            if pg_row_id is not None:
+                scopes = self._encode_binding_scopes(binding, phase="verifying")
+                c.execute(
+                    "UPDATE agent.connector_connections"
+                    " SET granted_scopes=%s, updated_at=now(), version=version+1"
+                    " WHERE tenant_id=%s AND id=%s AND status='active'",
+                    (scopes, tenant_id, pg_row_id),
+                )
+
     def finalize_handoff(
         self,
         *,
@@ -720,7 +847,9 @@ class PostgresBrowserHandoffBridge:
                 pg_binding, pg_row_id = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=True)
                 if pg_binding is not None:
                     binding = pg_binding
-            except Exception:
+            except Exception as exc:
+                if not _is_non_pg_double_error(exc):
+                    raise
                 pg_row_id = None
             if binding is None:
                 return False
@@ -734,6 +863,14 @@ class PostgresBrowserHandoffBridge:
                     "Cannot finalize browser handoff belonging to another tenant, owner, or workspace",
                     provider_id=binding.provider_id,
                 )
+            if succeeded:
+                exp_dt = parse_utc_iso(binding.expires_at)
+                if binding.consumed or not binding.verifying or exp_dt is None or self._clock() >= exp_dt:
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Browser handoff {handoff_id!r} cannot be finalized after abort, expiry, or non-verifying state",
+                        provider_id=binding.provider_id,
+                    )
             binding.consumed = True
             binding.verifying = False
             if handoff_id in self._bindings:
@@ -741,12 +878,27 @@ class PostgresBrowserHandoffBridge:
                 self._bindings[handoff_id].verifying = False
             if pg_row_id is not None:
                 final_scopes = self._encode_binding_scopes(binding, phase=target_phase)
-                c.execute(
-                    "UPDATE agent.connector_connections"
-                    " SET status=%s, granted_scopes=%s, updated_at=now(), version=version+1"
-                    " WHERE tenant_id=%s AND id=%s",
-                    (target_status, final_scopes, tenant_id, pg_row_id),
-                )
+                if succeeded:
+                    cur = c.execute(
+                        "UPDATE agent.connector_connections"
+                        " SET status=%s, enabled=false, granted_scopes=%s, updated_at=now(), version=version+1"
+                        " WHERE tenant_id=%s AND id=%s AND status='active'",
+                        (target_status, final_scopes, tenant_id, pg_row_id),
+                    )
+                    if getattr(cur, "rowcount", 1) == 0:
+                        raise XProviderError(
+                            XErrorCode.AUTH_EXPIRED,
+                            f"Browser handoff {handoff_id!r} was aborted before completion",
+                            provider_id=binding.provider_id,
+                        )
+                else:
+                    c.execute(
+                        "UPDATE agent.connector_connections"
+                        " SET status=%s, enabled=false, revoked_at=COALESCE(revoked_at, now()),"
+                        "     granted_scopes=%s, updated_at=now(), version=version+1"
+                        " WHERE tenant_id=%s AND id=%s",
+                        (target_status, final_scopes, tenant_id, pg_row_id),
+                    )
         return True
 
     def abort_handoff(
@@ -765,7 +917,9 @@ class PostgresBrowserHandoffBridge:
                 pg_binding, pg_row_id = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=True)
                 if pg_binding is not None:
                     binding = pg_binding
-            except Exception:
+            except Exception as exc:
+                if not _is_non_pg_double_error(exc):
+                    raise
                 pg_row_id = None
             if binding is None:
                 return False
@@ -780,13 +934,18 @@ class PostgresBrowserHandoffBridge:
                     provider_id=binding.provider_id,
                 )
             binding.consumed = True
+            binding.verifying = False
             if handoff_id in self._bindings:
                 self._bindings[handoff_id].consumed = True
+                self._bindings[handoff_id].verifying = False
             if pg_row_id is not None:
+                abort_scopes = self._encode_binding_scopes(binding, phase="aborted")
                 c.execute(
-                    "UPDATE agent.connector_connections SET status='revoked', updated_at=now(), version=version+1"
+                    "UPDATE agent.connector_connections"
+                    " SET status='revoked', enabled=false, revoked_at=COALESCE(revoked_at, now()),"
+                    "     granted_scopes=%s, updated_at=now(), version=version+1"
                     " WHERE tenant_id=%s AND id=%s",
-                    (tenant_id, pg_row_id),
+                    (abort_scopes, tenant_id, pg_row_id),
                 )
             row = c.execute(
                 "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",

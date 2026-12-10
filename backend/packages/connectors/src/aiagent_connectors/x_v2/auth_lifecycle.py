@@ -746,9 +746,18 @@ class XAccountLifecycleManager:
             read_ok = False
             write_ok = False
         elif conn.status == "active" and conn.enabled and conn.credential_ref:
-            write_ok = "write" in conn.granted_scopes
-            read_ok = True
-            state = XConnectionState.CONNECTED_READ_WRITE if write_ok else XConnectionState.CONNECTED_READ_ONLY
+            if "pending_verify" in conn.granted_scopes:
+                state = XConnectionState.VALIDATING
+                read_ok = False
+                write_ok = False
+            elif "read" in conn.granted_scopes or "read_write" in conn.granted_scopes:
+                write_ok = "write" in conn.granted_scopes or "read_write" in conn.granted_scopes
+                read_ok = True
+                state = XConnectionState.CONNECTED_READ_WRITE if write_ok else XConnectionState.CONNECTED_READ_ONLY
+            else:
+                state = XConnectionState.DISCONNECTED
+                read_ok = False
+                write_ok = False
         else:
             state = XConnectionState.DISCONNECTED
             read_ok = False
@@ -948,8 +957,13 @@ class XAccountLifecycleManager:
         expected_policy_revision: int | None = None,
     ) -> XHandoffSession:
         """Start lifecycle `POLICY_CHECK -> LOGIN_REQUIRED -> WAITING_USER_LOGIN` (fails closed)."""
+        key = self._record_key(tenant_id, owner_id, workspace_id, provider_id)
+        if key not in self._records and self._credential_broker is not None:
+            self._hydrate_record_from_broker(tenant_id, owner_id, workspace_id, provider_id)
         record = self._get_or_create_record(tenant_id, owner_id, workspace_id, provider_id)
-        self._transition(record, XConnectionState.POLICY_CHECK, reason_code="policy_check_in_progress")
+        was_healthy = record.state in {XConnectionState.CONNECTED_READ_ONLY, XConnectionState.CONNECTED_READ_WRITE}
+        if not was_healthy:
+            self._transition(record, XConnectionState.POLICY_CHECK, reason_code="policy_check_in_progress")
 
         effective_mode = session_mode
         if record.ct0_conflict_detected:
@@ -1031,13 +1045,20 @@ class XAccountLifecycleManager:
                         provider_id=provider_id,
                         purpose=purpose,
                         expires_at=session.expires_at,
+                        requested_scope=session.requested_scope,
+                        session_mode=session.session_mode,
+                        expected_account_id=session.expected_account_id,
+                        written_permission_attested=session.written_permission_attested,
+                        user_consent_attested=session.user_consent_attested,
+                        created_at=session.created_at,
                     )
                 except XProviderError:
                     self.handoff_service.consume_handoff(session.handoff_id)
                     raise
 
-        self._transition(record, XConnectionState.LOGIN_REQUIRED, reason_code="awaiting_handoff_launch")
-        self._transition(record, XConnectionState.WAITING_USER_LOGIN, reason_code="waiting_user_login")
+        if not was_healthy:
+            self._transition(record, XConnectionState.LOGIN_REQUIRED, reason_code="awaiting_handoff_launch")
+            self._transition(record, XConnectionState.WAITING_USER_LOGIN, reason_code="waiting_user_login")
         record.session_mode = session.session_mode
         record.purpose = purpose
         return session
@@ -1091,9 +1112,62 @@ class XAccountLifecycleManager:
                     rehydrated_rec.state = XConnectionState.WAITING_USER_LOGIN
             else:
                 raise
+        rec_key = self._record_key(tenant_id, owner_id, workspace_id, peek_session.provider_id)
+        if rec_key not in self._records and self._credential_broker is not None:
+            self._hydrate_record_from_broker(tenant_id, owner_id, workspace_id, peek_session.provider_id)
         record = self._get_or_create_record(tenant_id, owner_id, workspace_id, peek_session.provider_id)
         eff_purpose = purpose or record.purpose
         grant_write = bool(write_scope_granted and peek_session.requested_scope == "read_write")
+
+        # Snapshot pre-handoff healthy state so failed/mismatched re-login never destroys an existing connection (P0-1).
+        prev_state = record.state
+        prev_read_enabled = record.read_enabled
+        prev_write_enabled = record.write_enabled
+        prev_credential_ref = record.credential_ref
+        prev_credential_version = record.credential_version
+        prev_session_mode = record.session_mode
+        prev_purpose = record.purpose
+        prev_reason_code = record.reason_code
+        had_healthy_conn = prev_state in {
+            XConnectionState.CONNECTED_READ_ONLY,
+            XConnectionState.CONNECTED_READ_WRITE,
+        } and bool(prev_credential_ref)
+        if self._credential_broker is not None and prev_credential_ref is None:
+            existing_pg_conn = self._credential_broker.get_connection_record(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id=peek_session.provider_id,
+            )
+            if existing_pg_conn is not None and existing_pg_conn.credential_ref:
+                prev_credential_ref = existing_pg_conn.credential_ref
+                if (
+                    existing_pg_conn.status == "active"
+                    and existing_pg_conn.enabled
+                    and "pending_verify" not in existing_pg_conn.granted_scopes
+                ):
+                    had_healthy_conn = True
+
+        def _finalize_bridge(succeeded: bool) -> None:
+            if self._browser_handoff_bridge is not None and hasattr(self._browser_handoff_bridge, "finalize_handoff"):
+                self._browser_handoff_bridge.finalize_handoff(
+                    handoff_id=handoff_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    succeeded=succeeded,
+                )
+
+        def _abort_bridge() -> None:
+            if self._browser_handoff_bridge is not None and hasattr(self._browser_handoff_bridge, "abort_handoff"):
+                self._browser_handoff_bridge.abort_handoff(
+                    handoff_id=handoff_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                )
+            else:
+                _finalize_bridge(False)
 
         perm_revision: int | None = expected_policy_revision
         if self._permission_authority is not None and peek_session.provider_id in UNOFFICIAL_X_PROVIDERS:
@@ -1109,18 +1183,9 @@ class XAccountLifecycleManager:
                 )
                 perm_revision = perm_rec.policy_revision
             except XProviderError as exc:
-                if self._browser_handoff_bridge is not None and hasattr(
-                    self._browser_handoff_bridge, "finalize_handoff"
-                ):
-                    self._browser_handoff_bridge.finalize_handoff(
-                        handoff_id=handoff_id,
-                        tenant_id=tenant_id,
-                        owner_id=owner_id,
-                        workspace_id=workspace_id,
-                        succeeded=False,
-                    )
+                _abort_bridge()
                 self.handoff_service.consume_handoff(handoff_id)
-                if exc.code == XErrorCode.BLOCKED_POLICY:
+                if not had_healthy_conn and exc.code == XErrorCode.BLOCKED_POLICY:
                     record.read_enabled = False
                     record.write_enabled = False
                     self._transition(record, XConnectionState.BLOCKED_POLICY, reason_code="policy_gate_blocked")
@@ -1128,176 +1193,196 @@ class XAccountLifecycleManager:
 
         resolved_storage_state = storage_state
         if resolved_storage_state is None and self._browser_handoff_bridge is not None:
-            resolved_storage_state = await self._browser_handoff_bridge.storage_state_fetcher(
+            try:
+                resolved_storage_state = await self._browser_handoff_bridge.storage_state_fetcher(
+                    handoff_id,
+                    tenant_id,
+                    owner_id,
+                    peek_session.browser_session_id,
+                    workspace_id=workspace_id,
+                )
+            except BaseException:
+                self.handoff_service.consume_handoff(handoff_id)
+                if not had_healthy_conn:
+                    record.read_enabled = False
+                    record.write_enabled = False
+                    if record.state == XConnectionState.WAITING_USER_LOGIN:
+                        self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code="handoff_fetch_failed")
+                raise
+
+        active_credential_ref: str | None = None
+        cleaned_up = False
+
+        def _restore_or_fail_record(fail_state: XConnectionState, reason: str) -> None:
+            if had_healthy_conn:
+                record.credential_ref = prev_credential_ref
+                record.credential_version = prev_credential_version
+                record.session_mode = prev_session_mode
+                record.purpose = prev_purpose
+                record.read_enabled = prev_read_enabled
+                record.write_enabled = prev_write_enabled
+                record.state = prev_state
+                record.reason_code = prev_reason_code
+            else:
+                record.credential_ref = None
+                record.credential_version = prev_credential_version
+                record.read_enabled = False
+                record.write_enabled = False
+                self._transition(record, fail_state, reason_code=reason)
+
+        def _cleanup_failed_cred(
+            fail_state: XConnectionState = XConnectionState.NEEDS_REAUTH, reason: str = "validation_failed"
+        ) -> None:
+            nonlocal cleaned_up
+            if cleaned_up:
+                return
+            cleaned_up = True
+            if active_credential_ref is not None:
+                if self._credential_broker is not None:
+                    self._credential_broker.store.revoke_credential_ref(
+                        ConnectorScope(tenant_id=tenant_id, owner_user_id=owner_id, workspace_id=workspace_id),
+                        active_credential_ref,
+                    )
+                else:
+                    self._wipe_vault_entry(active_credential_ref)
+            _finalize_bridge(False)
+            self.handoff_service.consume_handoff(handoff_id)
+            _restore_or_fail_record(fail_state, reason)
+
+        try:
+            session, material = await self.handoff_service.extract_cookies_for_handoff(
                 handoff_id,
-                tenant_id,
-                owner_id,
-                peek_session.browser_session_id,
-                workspace_id=workspace_id,
-            )
-
-        session, material = await self.handoff_service.extract_cookies_for_handoff(
-            handoff_id,
-            tenant_id=tenant_id,
-            owner_id=owner_id,
-            workspace_id=workspace_id,
-            storage_state=resolved_storage_state,
-            require_ct0=require_ct0,
-        )
-        self._transition(record, XConnectionState.VALIDATING, reason_code="validating_session")
-
-        provider_scope = (
-            SHARED_SESSION_PROVIDER_SCOPE
-            if (session.session_mode == "shared_serialized" and session.provider_id in UNOFFICIAL_X_PROVIDERS)
-            else session.provider_id
-        )
-        target_granted_scopes: tuple[str, ...] = ("read", "write") if grant_write else ("read",)
-        prev_credential_ref = record.credential_ref
-        prev_credential_version = record.credential_version
-        # R18-03: Isolate unverified credential under ('pending_verify',) until verify_session succeeds.
-        if self._credential_broker is not None:
-            stored_meta, _ = self._credential_broker.store_session_credential(
                 tenant_id=tenant_id,
                 owner_id=owner_id,
                 workspace_id=workspace_id,
-                provider_id=session.provider_id,
-                material=material,
-                provider_scope=provider_scope,
-                granted_scopes=("pending_verify",),
+                storage_state=resolved_storage_state,
+                require_ct0=require_ct0,
             )
-            active_credential_ref = stored_meta.credential_ref
-            active_secret_version = stored_meta.secret_version
-        else:
-            next_version = record.credential_version + 1
-            vault_entry = self._seal_to_vault(
-                tenant_id=tenant_id,
-                owner_id=owner_id,
-                workspace_id=workspace_id,
-                provider_scope=provider_scope,
-                material=material,
-                secret_version=next_version,
+            if not had_healthy_conn:
+                self._transition(record, XConnectionState.VALIDATING, reason_code="validating_session")
+
+            provider_scope = (
+                SHARED_SESSION_PROVIDER_SCOPE
+                if (session.session_mode == "shared_serialized" and session.provider_id in UNOFFICIAL_X_PROVIDERS)
+                else session.provider_id
             )
-            active_credential_ref = vault_entry.credential_ref
-            active_secret_version = vault_entry.secret_version
+            target_granted_scopes: tuple[str, ...] = ("read", "write") if grant_write else ("read",)
+            # R18-03: Seal unverified credential under ('pending_verify',) WITHOUT touching live connector_connections.
+            if self._credential_broker is not None:
+                stored_meta = self._credential_broker.store_pending_session_credential(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=session.provider_id,
+                    material=material,
+                    provider_scope=provider_scope,
+                )
+                active_credential_ref = stored_meta.credential_ref
+                active_secret_version = stored_meta.secret_version
+            else:
+                next_version = record.credential_version + 1
+                vault_entry = self._seal_to_vault(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_scope=provider_scope,
+                    material=material,
+                    secret_version=next_version,
+                )
+                active_credential_ref = vault_entry.credential_ref
+                active_secret_version = vault_entry.secret_version
 
-        # Bind pending credential ref on VALIDATING record so acquire_provider_lease(scope='verify') can lease it.
-        record.credential_ref = active_credential_ref
-        record.credential_version = active_secret_version
-        record.session_mode = session.session_mode
-        record.purpose = eff_purpose
-
-        def _finalize_bridge(succeeded: bool) -> None:
-            if self._browser_handoff_bridge is not None and hasattr(self._browser_handoff_bridge, "finalize_handoff"):
-                self._browser_handoff_bridge.finalize_handoff(
+            if self._browser_handoff_bridge is not None and hasattr(
+                self._browser_handoff_bridge, "bind_pending_credential"
+            ):
+                self._browser_handoff_bridge.bind_pending_credential(
                     handoff_id=handoff_id,
                     tenant_id=tenant_id,
                     owner_id=owner_id,
                     workspace_id=workspace_id,
-                    succeeded=succeeded,
+                    credential_ref=active_credential_ref,
                 )
 
-        def _cleanup_failed_cred() -> None:
-            record.credential_ref = None
-            record.credential_version = prev_credential_version
+            # Bind pending credential ref on record so acquire_provider_lease(scope='verify') can lease it.
+            record.credential_ref = active_credential_ref
+            record.credential_version = active_secret_version
+            record.session_mode = session.session_mode
+            record.purpose = eff_purpose
+
+            verify_ctx = XExecutionContext(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                principal_kind="user_session_verify",
+                handoff_id=session.handoff_id,
+                permission_revision=perm_revision,
+                purpose=eff_purpose,
+                written_permission_attested=session.written_permission_attested,
+                user_consent_attested=session.user_consent_attested,
+                read_scope_granted=True,
+                write_scope_granted=write_scope_granted and session.requested_scope == "read_write",
+                credential_ref=active_credential_ref,
+            )
+
+            verified_status = await provider.verify_session(verify_ctx)
+
+            if verified_status.state not in {
+                XConnectionState.CONNECTED_READ_ONLY,
+                XConnectionState.CONNECTED_READ_WRITE,
+            }:
+                _cleanup_failed_cred(
+                    XConnectionState.NEEDS_REAUTH,
+                    verified_status.reason_code or "session_verification_failed",
+                )
+                raise XProviderError(
+                    XErrorCode.NEEDS_REAUTH,
+                    f"Provider session verification returned {verified_status.state.value}",
+                    provider_id=session.provider_id,
+                )
+
+            verified_account_id = verified_status.connected_account_id
+            if not verified_account_id:
+                _cleanup_failed_cred(XConnectionState.NEEDS_REAUTH, "missing_connected_account_id")
+                raise XProviderError(
+                    XErrorCode.NEEDS_REAUTH,
+                    "Provider verify_session did not return a connected_account_id",
+                    provider_id=session.provider_id,
+                )
+
+            required_account_id = expected_account_id or session.expected_account_id
+            if required_account_id is not None and verified_account_id != required_account_id:
+                _cleanup_failed_cred(XConnectionState.NEEDS_REAUTH, "account_mismatch")
+                raise XProviderError(
+                    XErrorCode.NEEDS_REAUTH,
+                    f"Re-login account mismatch: expected {required_account_id}, got {verified_account_id}",
+                    provider_id=session.provider_id,
+                )
+
+            # Finalize handoff BEFORE promoting live connection so aborted/expired handoffs fail closed (P1-3).
+            _finalize_bridge(True)
+
+            # R18-03: Atomically promote unverified credential to verified scopes only after verify_session succeeds.
             if self._credential_broker is not None:
-                self._credential_broker.revoke_session_credential(
+                promoted_meta, _ = self._credential_broker.promote_verified_credential(
                     tenant_id=tenant_id,
                     owner_id=owner_id,
                     workspace_id=workspace_id,
                     provider_id=session.provider_id,
                     credential_ref=active_credential_ref,
-                    reason="validation_failed",
+                    granted_scopes=target_granted_scopes,
                 )
-            else:
-                self._wipe_vault_entry(active_credential_ref)
-            _finalize_bridge(False)
-
-        verify_ctx = XExecutionContext(
-            tenant_id=tenant_id,
-            owner_id=owner_id,
-            workspace_id=workspace_id,
-            principal_kind="user_session_verify",
-            handoff_id=session.handoff_id,
-            permission_revision=perm_revision,
-            purpose=eff_purpose,
-            written_permission_attested=session.written_permission_attested,
-            user_consent_attested=session.user_consent_attested,
-            read_scope_granted=True,
-            write_scope_granted=write_scope_granted and session.requested_scope == "read_write",
-            credential_ref=active_credential_ref,
-        )
-
-        try:
-            verified_status = await provider.verify_session(verify_ctx)
+                active_secret_version = promoted_meta.secret_version
         except XProviderError as exc:
-            _cleanup_failed_cred()
-            self.handoff_service.consume_handoff(handoff_id)
-            record.read_enabled = False
-            record.write_enabled = False
             fail_state = (
                 XConnectionState.BLOCKED_POLICY
                 if exc.code == XErrorCode.BLOCKED_POLICY
                 else XConnectionState.NEEDS_REAUTH
             )
-            self._transition(record, fail_state, reason_code=exc.code.value.lower())
+            _cleanup_failed_cred(fail_state, exc.code.value.lower())
             raise
-
-        if verified_status.state not in {
-            XConnectionState.CONNECTED_READ_ONLY,
-            XConnectionState.CONNECTED_READ_WRITE,
-        }:
-            _cleanup_failed_cred()
-            self.handoff_service.consume_handoff(handoff_id)
-            record.read_enabled = False
-            record.write_enabled = False
-            self._transition(
-                record,
-                XConnectionState.NEEDS_REAUTH,
-                reason_code=verified_status.reason_code or "session_verification_failed",
-            )
-            raise XProviderError(
-                XErrorCode.NEEDS_REAUTH,
-                f"Provider session verification returned {verified_status.state.value}",
-                provider_id=session.provider_id,
-            )
-
-        verified_account_id = verified_status.connected_account_id
-        if not verified_account_id:
-            _cleanup_failed_cred()
-            self.handoff_service.consume_handoff(handoff_id)
-            record.read_enabled = False
-            record.write_enabled = False
-            self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code="missing_connected_account_id")
-            raise XProviderError(
-                XErrorCode.NEEDS_REAUTH,
-                "Provider verify_session did not return a connected_account_id",
-                provider_id=session.provider_id,
-            )
-
-        required_account_id = expected_account_id or session.expected_account_id
-        if required_account_id is not None and verified_account_id != required_account_id:
-            _cleanup_failed_cred()
-            self.handoff_service.consume_handoff(handoff_id)
-            record.read_enabled = False
-            record.write_enabled = False
-            self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code="account_mismatch")
-            raise XProviderError(
-                XErrorCode.NEEDS_REAUTH,
-                f"Re-login account mismatch: expected {required_account_id}, got {verified_account_id}",
-                provider_id=session.provider_id,
-            )
-
-        # R18-03: Atomically promote unverified credential to verified scopes only after verify_session succeeds.
-        if self._credential_broker is not None:
-            promoted_meta, _ = self._credential_broker.promote_verified_credential(
-                tenant_id=tenant_id,
-                owner_id=owner_id,
-                workspace_id=workspace_id,
-                provider_id=session.provider_id,
-                credential_ref=active_credential_ref,
-                granted_scopes=target_granted_scopes,
-            )
-            active_secret_version = promoted_meta.secret_version
+        except BaseException:
+            _cleanup_failed_cred(XConnectionState.NEEDS_REAUTH, "verification_aborted")
+            raise
 
         target_state = XConnectionState.CONNECTED_READ_WRITE if grant_write else XConnectionState.CONNECTED_READ_ONLY
         validated_at = verified_status.last_validated_at or _iso_utc(self._clock())
@@ -1364,7 +1449,6 @@ class XAccountLifecycleManager:
                         granted_scopes=("read", "write") if peer_write_enabled else ("read",),
                     )
 
-        _finalize_bridge(True)
         self.handoff_service.consume_handoff(handoff_id)
         return self.get_ui_status(tenant_id, owner_id, session.provider_id, workspace_id=workspace_id)
 
