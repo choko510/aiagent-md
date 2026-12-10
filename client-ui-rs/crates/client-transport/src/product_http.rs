@@ -32,6 +32,17 @@ use crate::dto::{
     WatchDto,
 };
 use crate::error::{TransportError, redact_secret_text};
+use crate::remote_devices::{
+    DeviceCapabilitiesDto, DeviceConsentEnvelopeDto, DeviceConsentUpdateRequestDto,
+    DeviceDetailResponseDto, DeviceDispatchesResponseDto, DeviceEnvelopeDto,
+    DevicePairApproveRequestDto, DevicePairApproveResponseDto, DevicePairAttachRequestDto,
+    DevicePairAttachResponseDto, DevicePairStartRequestDto, DevicePairStartResponseDto,
+    DevicesListResponseDto, RemoteDeviceTaskSubmitRequestDto, RemoteDeviceTaskSubmitResponseDto,
+};
+use crate::routes::{
+    ROUTE_DEVICES, ROUTE_DEVICES_CAPABILITIES, ROUTE_DEVICES_PAIR_APPROVE,
+    ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, ROUTE_TASKS,
+};
 use crate::secret_store::{
     SECRET_KEY_BEARER_TOKEN, SECRET_KEY_CSRF_TOKEN, SECRET_KEY_SESSION_COOKIE, SecretStore,
 };
@@ -1009,6 +1020,184 @@ impl ProductClient {
         req: &StudioRollbackRequest,
     ) -> Result<StudioReleaseActionResponse, TransportError> {
         self.post_json("/v1/ui/studio/rollback", req, None, "studio.rollback", true)
+    }
+
+
+    // -----------------------------------------------------------------------
+    // Server-Mediated Remote Windows Device Management (`/v1/devices/*`)
+    // -----------------------------------------------------------------------
+
+    /// `GET /v1/devices/capabilities`
+    pub fn get_device_capabilities(&self) -> Result<DeviceCapabilitiesDto, TransportError> {
+        self.get_json(ROUTE_DEVICES_CAPABILITIES)
+    }
+
+    /// `GET /v1/devices`
+    pub fn list_devices(&self) -> Result<DevicesListResponseDto, TransportError> {
+        self.get_json(ROUTE_DEVICES)
+    }
+
+    /// `GET /v1/devices/{device_id}`
+    pub fn get_device_detail(
+        &self,
+        device_id: &str,
+    ) -> Result<DeviceDetailResponseDto, TransportError> {
+        validate_path_id(device_id, "device_id")?;
+        self.get_json(&format!("{ROUTE_DEVICES}/{device_id}"))
+    }
+
+    /// `POST /v1/devices/pair/start`
+    pub fn start_device_pairing(
+        &self,
+        req: &DevicePairStartRequestDto,
+        idempotency_key: Option<&str>,
+    ) -> Result<DevicePairStartResponseDto, TransportError> {
+        self.post_json(
+            ROUTE_DEVICES_PAIR_START,
+            req,
+            idempotency_key,
+            "device.pair.start",
+            true,
+        )
+    }
+
+    /// `POST /v1/devices/pair/attach`
+    pub fn attach_device_pairing(
+        &self,
+        req: &DevicePairAttachRequestDto,
+    ) -> Result<DevicePairAttachResponseDto, TransportError> {
+        self.post_json(
+            ROUTE_DEVICES_PAIR_ATTACH,
+            req,
+            None,
+            "device.pair.attach",
+            true,
+        )
+    }
+
+    /// `POST /v1/devices/pair/approve`
+    pub fn approve_device_pairing(
+        &self,
+        req: &DevicePairApproveRequestDto,
+        idempotency_key: Option<&str>,
+    ) -> Result<DevicePairApproveResponseDto, TransportError> {
+        self.post_json(
+            ROUTE_DEVICES_PAIR_APPROVE,
+            req,
+            idempotency_key,
+            "device.pair.approve",
+            true,
+        )
+    }
+
+    /// `POST /v1/devices/{device_id}/consents`
+    pub fn update_device_consent(
+        &self,
+        device_id: &str,
+        req: &DeviceConsentUpdateRequestDto,
+        idempotency_key: Option<&str>,
+    ) -> Result<DeviceConsentEnvelopeDto, TransportError> {
+        validate_path_id(device_id, "device_id")?;
+        self.post_json(
+            &format!("{ROUTE_DEVICES}/{device_id}/consents"),
+            req,
+            idempotency_key,
+            "device.consent.update",
+            true,
+        )
+    }
+
+    /// `POST /v1/devices/{device_id}/pause`
+    pub fn pause_device(
+        &self,
+        device_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<DeviceEnvelopeDto, TransportError> {
+        validate_path_id(device_id, "device_id")?;
+        self.request_json::<(), DeviceEnvelopeDto>(
+            Method::POST,
+            &format!("{ROUTE_DEVICES}/{device_id}/pause"),
+            None,
+            idempotency_key,
+            "device.pause",
+            true,
+        )
+    }
+
+    /// `POST /v1/devices/{device_id}/resume`
+    pub fn resume_device(
+        &self,
+        device_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<DeviceEnvelopeDto, TransportError> {
+        validate_path_id(device_id, "device_id")?;
+        self.request_json::<(), DeviceEnvelopeDto>(
+            Method::POST,
+            &format!("{ROUTE_DEVICES}/{device_id}/resume"),
+            None,
+            idempotency_key,
+            "device.resume",
+            true,
+        )
+    }
+
+    /// `POST /v1/devices/{device_id}/emergency-stop`
+    pub fn emergency_stop_device(
+        &self,
+        device_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<DeviceEnvelopeDto, TransportError> {
+        validate_path_id(device_id, "device_id")?;
+        self.request_json::<(), DeviceEnvelopeDto>(
+            Method::POST,
+            &format!("{ROUTE_DEVICES}/{device_id}/emergency-stop"),
+            None,
+            idempotency_key,
+            "device.emergency_stop",
+            true,
+        )
+    }
+
+    /// `POST /v1/devices/{device_id}/revoke`
+    pub fn revoke_device(
+        &self,
+        device_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<DeviceEnvelopeDto, TransportError> {
+        validate_path_id(device_id, "device_id")?;
+        self.request_json::<(), DeviceEnvelopeDto>(
+            Method::POST,
+            &format!("{ROUTE_DEVICES}/{device_id}/revoke"),
+            None,
+            idempotency_key,
+            "device.revoke",
+            true,
+        )
+    }
+
+    /// `GET /v1/devices/{device_id}/dispatches`
+    pub fn list_device_dispatches(
+        &self,
+        device_id: &str,
+    ) -> Result<DeviceDispatchesResponseDto, TransportError> {
+        validate_path_id(device_id, "device_id")?;
+        self.get_json(&format!("{ROUTE_DEVICES}/{device_id}/dispatches"))
+    }
+
+    /// `POST /v1/tasks` — submits a server-orchestrated remote device task governed
+    /// by Sentinel and server-side Approval (never direct device-to-device IPC).
+    pub fn submit_remote_device_task(
+        &self,
+        req: &RemoteDeviceTaskSubmitRequestDto,
+        idempotency_key: &str,
+    ) -> Result<RemoteDeviceTaskSubmitResponseDto, TransportError> {
+        self.post_json(
+            ROUTE_TASKS,
+            req,
+            Some(idempotency_key),
+            "device.task.submit",
+            true,
+        )
     }
 
     // -----------------------------------------------------------------------

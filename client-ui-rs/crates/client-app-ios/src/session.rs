@@ -1798,6 +1798,15 @@ impl IosSession {
                         });
                     }
                 }
+                Effect::FetchRemoteDevices { .. }
+                | Effect::FetchRemoteDeviceDetail { .. }
+                | Effect::StartRemoteDevicePairing { .. }
+                | Effect::ApproveRemoteDevicePairing { .. }
+                | Effect::ControlRemoteDevice { .. }
+                | Effect::UpdateRemoteDeviceConsent { .. }
+                | Effect::SubmitRemoteDeviceTask { .. } => {
+                    // Server-mediated /v1/devices/* REST management (no direct local IPC).
+                }
                 Effect::EmitNotice { message } => {
                     if self.notices.len() >= 64 {
                         self.notices.remove(0);

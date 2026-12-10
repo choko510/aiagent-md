@@ -3,11 +3,15 @@ use client_core::{
     Action, ActivityBadgeCounts as CoreActivityBadgeCounts, ActivityItem, ActivityItemKind,
     AuthMode, Capabilities, ChannelSummary, ChatMessage, DeliveryStatus, KeysetPageInfo,
     MessageRole, NoteSummary, PersonalChatSummary, SpaceSummary, SseEventKind, SseIncomingEvent,
-    StudioPackageKind, StudioReleaseRecord, StudioReleaseStatus, ThreadSummary,
+    RemoteDeviceCapabilities, RemoteDeviceConsent, RemoteDeviceDetail, RemoteDeviceDispatch,
+    RemoteDevicePairingSession, RemoteDeviceSummary, StudioPackageKind, StudioReleaseRecord,
+    StudioReleaseStatus, ThreadSummary,
 };
 use client_transport::{
     ActivityItemDto, ActivityResponseDto, ChannelDto, ChatSseEvent, MessageDto, MessagePageInfoDto,
-    NoteDto, PersonalChatDto, SpaceDto, StudioReleaseDto, ThreadDto,
+    DeviceCapabilitiesDto, DeviceConsentDto, DeviceDetailResponseDto, DeviceDispatchDto,
+    DevicePairStartResponseDto, DeviceSummaryDto, NoteDto, PersonalChatDto, SpaceDto,
+    StudioReleaseDto, ThreadDto,
 };
 use client_ui_model::validate_surface_value;
 
@@ -289,5 +293,101 @@ pub fn make_login_action(payload: &LiveSyncPayload, _bearer: Option<String>) -> 
         },
         csrf_token: None,
         expires_at_ms: None,
+    }
+}
+
+#[must_use]
+pub fn dto_to_core_device_capabilities(dto: &DeviceCapabilitiesDto) -> RemoteDeviceCapabilities {
+    RemoteDeviceCapabilities {
+        state: dto.state.clone(),
+        enabled: dto.enabled,
+        reason: dto.reason.clone(),
+        real_drivers_flag_enabled: dto.real_drivers_flag_enabled,
+        management_available: dto.management_available,
+        profile: dto.profile.clone(),
+        real_drivers_default_off: dto.real_drivers_default_off,
+        real_drivers_wired: dto.real_drivers_wired,
+        mode: dto.mode.clone(),
+        production_ready: dto.production_ready,
+    }
+}
+
+#[must_use]
+pub fn dto_to_core_device_summary(dto: &DeviceSummaryDto) -> RemoteDeviceSummary {
+    RemoteDeviceSummary {
+        device_id: dto.device_id.clone(),
+        identity_id: dto.identity_id.clone(),
+        display_name: dto.display_name.clone(),
+        origin: dto.origin.clone(),
+        device_claim_epoch: dto.device_claim_epoch,
+        connection_generation: dto.connection_generation,
+        revocation_generation: dto.revocation_generation,
+        online: dto.online,
+        paused: dto.paused,
+        emergency_stopped: dto.emergency_stopped,
+        revoked: dto.revoked,
+        last_seen_at: dto.last_seen_at.clone(),
+        updated_at: dto.updated_at.clone(),
+    }
+}
+
+#[must_use]
+pub fn dto_to_core_device_consent(dto: &DeviceConsentDto) -> RemoteDeviceConsent {
+    RemoteDeviceConsent {
+        capability_kind: dto.capability_kind.clone(),
+        granted: dto.granted,
+        target_scope_json: serde_json::to_string(&dto.target_scope).unwrap_or_else(|_| "{}".to_owned()),
+        consent_version: dto.consent_version,
+        expires_at: dto.expires_at.clone(),
+        revoked_at: dto.revoked_at.clone(),
+        updated_at: dto.updated_at.clone(),
+    }
+}
+
+#[must_use]
+pub fn dto_to_core_device_dispatch(dto: &DeviceDispatchDto) -> RemoteDeviceDispatch {
+    RemoteDeviceDispatch {
+        dispatch_id: dto.dispatch_id.clone(),
+        tool_intent_id: dto.tool_intent_id.clone(),
+        operation: dto.operation.clone(),
+        status: dto.status.clone(),
+        window_identity: dto.window_identity.clone(),
+        window_generation: dto.window_generation,
+        receipt_ref: dto.receipt_ref.clone(),
+        expires_at: dto.expires_at.clone(),
+        created_at: dto.created_at.clone(),
+        updated_at: dto.updated_at.clone(),
+    }
+}
+
+#[must_use]
+pub fn dto_to_core_device_detail(dto: &DeviceDetailResponseDto) -> RemoteDeviceDetail {
+    RemoteDeviceDetail {
+        device: dto_to_core_device_summary(&dto.device),
+        consents: dto.consents.iter().map(dto_to_core_device_consent).collect(),
+        dispatches: dto
+            .dispatches
+            .iter()
+            .map(dto_to_core_device_dispatch)
+            .collect(),
+        unknown_count: dto.unknown_count,
+    }
+}
+
+#[must_use]
+pub fn dto_to_core_pairing_session(
+    dto: &DevicePairStartResponseDto,
+    display_name: String,
+    origin: String,
+) -> RemoteDevicePairingSession {
+    RemoteDevicePairingSession {
+        pairing_id: dto.pairing_id.clone(),
+        identity_id: dto.identity_id.clone(),
+        device_id: dto.device_id.clone(),
+        display_name,
+        origin,
+        pairing_token_hex: dto.pairing_token_hex.clone(),
+        expires_at: dto.expires_at.clone(),
+        state: "WAITING_DEVICE".to_owned(),
     }
 }

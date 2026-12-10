@@ -7,6 +7,12 @@ use crate::idempotency::{IdempotencyError, IdempotencyTracker, OperationKind, Se
 use crate::navigation::{ComposerPlacement, NavigationState, PrimarySection, RightPanel};
 use crate::ports::SecretString;
 use crate::product_workspace::ProductWorkspaceState;
+use crate::remote_devices::{
+    RemoteDeviceActionRequest, RemoteDeviceCapabilities, RemoteDeviceConsent,
+    RemoteDeviceControlAction, RemoteDeviceDetail, RemoteDeviceOperationReceipt,
+    RemoteDevicePairingSession, RemoteDeviceReceiptStatus, RemoteDeviceSummary, RemoteDevicesState,
+    is_allowed_remote_device_capability,
+};
 use crate::session::{AuthMode, AuthStatus, AuthenticatedSessionInput, Capabilities, SessionState};
 use crate::sse::{
     SseEventKind, SseIncomingEvent, SseIngestOutcome, SseIngestionQueue, SseRecoveryAction,
@@ -39,6 +45,7 @@ pub struct AppState {
     pub sse: SseIngestionQueue,
     pub active_theme: ThemeSnapshot,
     pub workspace: ProductWorkspaceState,
+    pub remote_devices: RemoteDevicesState,
 }
 
 impl Default for AppState {
@@ -54,6 +61,7 @@ impl Default for AppState {
             sse: SseIngestionQueue::default(),
             active_theme: builtin_dark(),
             workspace: ProductWorkspaceState::default(),
+            remote_devices: RemoteDevicesState::default(),
         }
     }
 }
@@ -255,6 +263,101 @@ pub enum Action {
         confirm_reauth: bool,
     },
 
+    // --- Remote Windows Device Management (Server-Mediated `/v1/devices/*`) ---
+    RemoteDevicesRefreshRequested,
+    RemoteDevicesLoaded {
+        session_epoch: u64,
+        capabilities: Option<RemoteDeviceCapabilities>,
+        devices: Vec<RemoteDeviceSummary>,
+        now_ms: u64,
+    },
+    RemoteDeviceDetailRequested {
+        device_id: String,
+    },
+    RemoteDeviceDetailLoaded {
+        session_epoch: u64,
+        detail: RemoteDeviceDetail,
+        now_ms: u64,
+    },
+    RemoteDeviceStartPairingRequested {
+        display_name: String,
+        origin: String,
+        device_id: Option<String>,
+        logical_op_id: String,
+        now_ms: u64,
+    },
+    RemoteDevicePairingStarted {
+        session_epoch: u64,
+        logical_op_id: String,
+        pairing: RemoteDevicePairingSession,
+        now_ms: u64,
+    },
+    RemoteDeviceApprovePairingRequested {
+        pairing_id: String,
+        verification_code: String,
+        logical_op_id: String,
+        now_ms: u64,
+    },
+    RemoteDevicePairingApproved {
+        session_epoch: u64,
+        logical_op_id: String,
+        pairing_id: String,
+        device: RemoteDeviceSummary,
+        now_ms: u64,
+    },
+    RemoteDeviceControlRequested {
+        device_id: String,
+        control: RemoteDeviceControlAction,
+        logical_op_id: String,
+        now_ms: u64,
+    },
+    RemoteDeviceControlSettled {
+        session_epoch: u64,
+        logical_op_id: String,
+        device: RemoteDeviceSummary,
+        now_ms: u64,
+    },
+    RemoteDeviceConsentUpdateRequested {
+        device_id: String,
+        capability_kind: String,
+        granted: bool,
+        target_scope_json: String,
+        ttl_seconds: Option<u64>,
+        logical_op_id: String,
+        now_ms: u64,
+    },
+    RemoteDeviceConsentUpdated {
+        session_epoch: u64,
+        logical_op_id: String,
+        device_id: String,
+        consent: RemoteDeviceConsent,
+        now_ms: u64,
+    },
+    RemoteDeviceTaskSubmitted {
+        request: RemoteDeviceActionRequest,
+        now_ms: u64,
+    },
+    RemoteDeviceTaskAccepted {
+        session_epoch: u64,
+        logical_op_id: String,
+        device_id: String,
+        task_id: String,
+        run_id: Option<String>,
+        now_ms: u64,
+    },
+    RemoteDeviceOperationOutcomeUnknown {
+        session_epoch: u64,
+        logical_op_id: String,
+        reason: String,
+        now_ms: u64,
+    },
+    RemoteDeviceRequestFailed {
+        session_epoch: u64,
+        logical_op_id: Option<String>,
+        error: String,
+        now_ms: u64,
+    },
+
     // --- Idempotency Reconciliation ---
     ReconcileOperation {
         logical_op_id: String,
@@ -333,6 +436,51 @@ pub enum Effect {
         session_epoch: u64,
         release_id: Option<String>,
     },
+    // --- Remote Windows Device Management (Server-Mediated `/v1/devices/*`) ---
+    FetchRemoteDevices {
+        session_epoch: u64,
+    },
+    FetchRemoteDeviceDetail {
+        session_epoch: u64,
+        device_id: String,
+    },
+    StartRemoteDevicePairing {
+        session_epoch: u64,
+        display_name: String,
+        origin: String,
+        device_id: Option<String>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    ApproveRemoteDevicePairing {
+        session_epoch: u64,
+        pairing_id: String,
+        verification_code: String,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    ControlRemoteDevice {
+        session_epoch: u64,
+        device_id: String,
+        control: RemoteDeviceControlAction,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    UpdateRemoteDeviceConsent {
+        session_epoch: u64,
+        device_id: String,
+        capability_kind: String,
+        granted: bool,
+        target_scope_json: String,
+        ttl_seconds: Option<u64>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    SubmitRemoteDeviceTask {
+        session_epoch: u64,
+        request: RemoteDeviceActionRequest,
+        idempotency_key: String,
+    },
     EmitNotice {
         message: String,
     },
@@ -353,6 +501,7 @@ pub fn logout_and_purge(state: &mut AppState, reason: Option<String>) -> Vec<Eff
     state.browser_observe.purge();
     state.studio.purge();
     state.workspace.purge();
+    state.remote_devices.purge();
     state.idempotency.purge();
     state.sse.purge();
     state.active_theme = builtin_dark();
@@ -395,6 +544,7 @@ pub fn switch_account_or_workspace(
     state.browser_observe.purge();
     state.studio.purge();
     state.workspace.purge();
+    state.remote_devices.purge();
     state.idempotency.purge();
     state.sse.purge();
     state.active_theme = builtin_dark();
@@ -413,6 +563,17 @@ pub fn switch_account_or_workspace(
         effects.push(Effect::RevokeObjectUrls { urls: object_urls });
     }
     effects
+}
+
+fn remote_device_idem_scope(state: &AppState) -> SessionScopeKey {
+    let sc = &state.session.scope;
+    SessionScopeKey {
+        tenant_id: sc.tenant_id.clone().unwrap_or_default(),
+        account_id: sc.account_id.clone().unwrap_or_default(),
+        workspace_id: sc.workspace_id.clone().unwrap_or_default(),
+        session_epoch: 0,
+        revocation_epoch: sc.revocation_epoch,
+    }
 }
 
 /// Pure, deterministic state transition function.
@@ -1262,6 +1423,583 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                     message: err.to_string(),
                 }],
             }
+        }
+
+        Action::RemoteDevicesRefreshRequested => {
+            if state.session.status != AuthStatus::Authenticated {
+                let message = "authentication required to refresh remote devices".to_owned();
+                state.remote_devices.loading = false;
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            state.remote_devices.loading = true;
+            state.remote_devices.error = None;
+            vec![Effect::FetchRemoteDevices {
+                session_epoch: state.session.scope.session_epoch,
+            }]
+        }
+
+        Action::RemoteDevicesLoaded {
+            session_epoch,
+            capabilities,
+            devices,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = None;
+            state.remote_devices.capabilities = capabilities;
+            state.remote_devices.devices = devices;
+            state.remote_devices.last_refreshed_at_ms = Some(now_ms);
+            if let Some(selected_id) = state.remote_devices.selected_device_id.clone()
+                && !state
+                    .remote_devices
+                    .devices
+                    .iter()
+                    .any(|d| d.device_id == selected_id)
+            {
+                state.remote_devices.selected_device_id = None;
+                state.remote_devices.selected_detail = None;
+            }
+            Vec::new()
+        }
+
+        Action::RemoteDeviceDetailRequested { device_id } => {
+            if state.session.status != AuthStatus::Authenticated {
+                let message = "authentication required to inspect remote device".to_owned();
+                state.remote_devices.loading = false;
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if device_id.trim().is_empty() {
+                let message = "remote device_id must not be empty".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            state.remote_devices.loading = true;
+            state.remote_devices.error = None;
+            state.remote_devices.selected_device_id = Some(device_id.clone());
+            vec![Effect::FetchRemoteDeviceDetail {
+                session_epoch: state.session.scope.session_epoch,
+                device_id,
+            }]
+        }
+
+        Action::RemoteDeviceDetailLoaded {
+            session_epoch,
+            detail,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = None;
+            state.remote_devices.selected_device_id = Some(detail.device.device_id.clone());
+            state.remote_devices.upsert_device(detail.device.clone());
+            state.remote_devices.selected_detail = Some(detail);
+            state.remote_devices.last_refreshed_at_ms = Some(now_ms);
+            Vec::new()
+        }
+
+        Action::RemoteDeviceStartPairingRequested {
+            display_name,
+            origin,
+            device_id,
+            logical_op_id,
+            now_ms,
+        } => {
+            if state.session.status != AuthStatus::Authenticated {
+                let message = "authentication required to start remote device pairing".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if display_name.trim().is_empty() || origin.trim().is_empty() {
+                let message = "display_name and origin are required for remote device pairing".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if state
+                .remote_devices
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| !c.management_available)
+            {
+                let message = "remote device management is disabled on this server profile".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            let scope = remote_device_idem_scope(state);
+            let payload = format!(
+                "pair.start:{}:{}:{}",
+                display_name,
+                origin,
+                device_id.as_deref().unwrap_or("")
+            );
+            let idempotency_key = match state.idempotency.begin_scoped(
+                &logical_op_id,
+                OperationKind::DeviceControl,
+                payload.as_bytes(),
+                &scope,
+                now_ms,
+            ) {
+                Ok(key) => key,
+                Err(err) => {
+                    let message = err.to_string();
+                    state.remote_devices.error = Some(message.clone());
+                    return vec![Effect::EmitNotice { message }];
+                }
+            };
+            state.remote_devices.loading = true;
+            state.remote_devices.error = None;
+            state.remote_devices.receipts.insert(
+                logical_op_id.clone(),
+                RemoteDeviceOperationReceipt {
+                    logical_op_id: logical_op_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    device_id: device_id.clone(),
+                    operation: "device.pair.start".to_owned(),
+                    status: RemoteDeviceReceiptStatus::Pending,
+                    updated_at_ms: now_ms,
+                },
+            );
+            vec![Effect::StartRemoteDevicePairing {
+                session_epoch: state.session.scope.session_epoch,
+                display_name,
+                origin,
+                device_id,
+                idempotency_key,
+                logical_op_id,
+            }]
+        }
+
+        Action::RemoteDevicePairingStarted {
+            session_epoch,
+            logical_op_id,
+            pairing,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = None;
+            let _ = state.idempotency.mark_succeeded(&logical_op_id, now_ms);
+            if let Some(receipt) = state.remote_devices.receipts.get_mut(&logical_op_id) {
+                receipt.device_id = Some(pairing.device_id.clone());
+                receipt.status = RemoteDeviceReceiptStatus::Confirmed {
+                    receipt_ref: Some(pairing.pairing_id.clone()),
+                };
+                receipt.updated_at_ms = now_ms;
+            }
+            state.remote_devices.active_pairing = Some(pairing);
+            Vec::new()
+        }
+
+        Action::RemoteDeviceApprovePairingRequested {
+            pairing_id,
+            verification_code,
+            logical_op_id,
+            now_ms,
+        } => {
+            if state.session.status != AuthStatus::Authenticated {
+                let message = "authentication required to approve remote device pairing".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if pairing_id.trim().is_empty() || verification_code.trim().len() < 6 {
+                let message = "pairing_id and a 6+ char verification_code are required".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            let scope = remote_device_idem_scope(state);
+            let payload = format!("pair.approve:{pairing_id}");
+            let idempotency_key = match state.idempotency.begin_scoped(
+                &logical_op_id,
+                OperationKind::DeviceControl,
+                payload.as_bytes(),
+                &scope,
+                now_ms,
+            ) {
+                Ok(key) => key,
+                Err(err) => {
+                    let message = err.to_string();
+                    state.remote_devices.error = Some(message.clone());
+                    return vec![Effect::EmitNotice { message }];
+                }
+            };
+            state.remote_devices.loading = true;
+            state.remote_devices.error = None;
+            state.remote_devices.receipts.insert(
+                logical_op_id.clone(),
+                RemoteDeviceOperationReceipt {
+                    logical_op_id: logical_op_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    device_id: None,
+                    operation: "device.pair.approve".to_owned(),
+                    status: RemoteDeviceReceiptStatus::Pending,
+                    updated_at_ms: now_ms,
+                },
+            );
+            vec![Effect::ApproveRemoteDevicePairing {
+                session_epoch: state.session.scope.session_epoch,
+                pairing_id,
+                verification_code,
+                idempotency_key,
+                logical_op_id,
+            }]
+        }
+
+        Action::RemoteDevicePairingApproved {
+            session_epoch,
+            logical_op_id,
+            pairing_id,
+            device,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = None;
+            let _ = state.idempotency.mark_succeeded(&logical_op_id, now_ms);
+            if let Some(receipt) = state.remote_devices.receipts.get_mut(&logical_op_id) {
+                receipt.device_id = Some(device.device_id.clone());
+                receipt.status = RemoteDeviceReceiptStatus::Confirmed {
+                    receipt_ref: Some(pairing_id.clone()),
+                };
+                receipt.updated_at_ms = now_ms;
+            }
+            if state
+                .remote_devices
+                .active_pairing
+                .as_ref()
+                .is_some_and(|p| p.pairing_id == pairing_id)
+            {
+                state.remote_devices.active_pairing = None;
+            }
+            state.remote_devices.upsert_device(device);
+            Vec::new()
+        }
+
+        Action::RemoteDeviceControlRequested {
+            device_id,
+            control,
+            logical_op_id,
+            now_ms,
+        } => {
+            if state.session.status != AuthStatus::Authenticated {
+                let message = "authentication required to control remote device".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if device_id.trim().is_empty() {
+                let message = "remote device_id must not be empty".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if control == RemoteDeviceControlAction::Resume
+                && let Some(dev) = state.remote_devices.find_device(&device_id)
+                && (dev.revoked || dev.emergency_stopped)
+            {
+                let message =
+                    "cannot resume a revoked or emergency-stopped remote device; re-pair instead"
+                        .to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            let scope = remote_device_idem_scope(state);
+            let payload = format!("{}:{device_id}", control.operation_name());
+            let idempotency_key = match state.idempotency.begin_scoped(
+                &logical_op_id,
+                OperationKind::DeviceControl,
+                payload.as_bytes(),
+                &scope,
+                now_ms,
+            ) {
+                Ok(key) => key,
+                Err(err) => {
+                    let message = err.to_string();
+                    state.remote_devices.error = Some(message.clone());
+                    return vec![Effect::EmitNotice { message }];
+                }
+            };
+            state.remote_devices.loading = true;
+            state.remote_devices.error = None;
+            state.remote_devices.receipts.insert(
+                logical_op_id.clone(),
+                RemoteDeviceOperationReceipt {
+                    logical_op_id: logical_op_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    device_id: Some(device_id.clone()),
+                    operation: control.operation_name().to_owned(),
+                    status: RemoteDeviceReceiptStatus::Pending,
+                    updated_at_ms: now_ms,
+                },
+            );
+            vec![Effect::ControlRemoteDevice {
+                session_epoch: state.session.scope.session_epoch,
+                device_id,
+                control,
+                idempotency_key,
+                logical_op_id,
+            }]
+        }
+
+        Action::RemoteDeviceControlSettled {
+            session_epoch,
+            logical_op_id,
+            device,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = None;
+            let _ = state.idempotency.mark_succeeded(&logical_op_id, now_ms);
+            if let Some(receipt) = state.remote_devices.receipts.get_mut(&logical_op_id) {
+                receipt.device_id = Some(device.device_id.clone());
+                receipt.status = RemoteDeviceReceiptStatus::Confirmed {
+                    receipt_ref: Some(format!("epoch:{}", device.device_claim_epoch)),
+                };
+                receipt.updated_at_ms = now_ms;
+            }
+            state.remote_devices.upsert_device(device);
+            Vec::new()
+        }
+
+        Action::RemoteDeviceConsentUpdateRequested {
+            device_id,
+            capability_kind,
+            granted,
+            target_scope_json,
+            ttl_seconds,
+            logical_op_id,
+            now_ms,
+        } => {
+            if state.session.status != AuthStatus::Authenticated {
+                let message = "authentication required to update remote device consent".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if !is_allowed_remote_device_capability(&capability_kind) {
+                let message = format!("unsupported remote device capability '{capability_kind}'");
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if target_scope_json.len() > 16_384 {
+                let message = "consent targetScope exceeds 16384 byte server limit".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            let scope = remote_device_idem_scope(state);
+            let payload = format!(
+                "consent:{device_id}:{capability_kind}:{granted}:{target_scope_json}"
+            );
+            let idempotency_key = match state.idempotency.begin_scoped(
+                &logical_op_id,
+                OperationKind::DeviceControl,
+                payload.as_bytes(),
+                &scope,
+                now_ms,
+            ) {
+                Ok(key) => key,
+                Err(err) => {
+                    let message = err.to_string();
+                    state.remote_devices.error = Some(message.clone());
+                    return vec![Effect::EmitNotice { message }];
+                }
+            };
+            state.remote_devices.loading = true;
+            state.remote_devices.error = None;
+            state.remote_devices.receipts.insert(
+                logical_op_id.clone(),
+                RemoteDeviceOperationReceipt {
+                    logical_op_id: logical_op_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    device_id: Some(device_id.clone()),
+                    operation: format!("device.consent.{capability_kind}"),
+                    status: RemoteDeviceReceiptStatus::Pending,
+                    updated_at_ms: now_ms,
+                },
+            );
+            vec![Effect::UpdateRemoteDeviceConsent {
+                session_epoch: state.session.scope.session_epoch,
+                device_id,
+                capability_kind,
+                granted,
+                target_scope_json,
+                ttl_seconds,
+                idempotency_key,
+                logical_op_id,
+            }]
+        }
+
+        Action::RemoteDeviceConsentUpdated {
+            session_epoch,
+            logical_op_id,
+            device_id,
+            consent,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = None;
+            let _ = state.idempotency.mark_succeeded(&logical_op_id, now_ms);
+            if let Some(receipt) = state.remote_devices.receipts.get_mut(&logical_op_id) {
+                receipt.status = RemoteDeviceReceiptStatus::Confirmed {
+                    receipt_ref: Some(format!("consent_v{}", consent.consent_version)),
+                };
+                receipt.updated_at_ms = now_ms;
+            }
+            state.remote_devices.upsert_consent(&device_id, consent);
+            Vec::new()
+        }
+
+        Action::RemoteDeviceTaskSubmitted { request, now_ms } => {
+            if state.session.status != AuthStatus::Authenticated {
+                let message =
+                    "authentication required to submit server-approved remote device task"
+                        .to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if let Err(message) = request.validate() {
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if state
+                .remote_devices
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| !c.management_available)
+            {
+                let message =
+                    "remote device management is disabled on this server profile".to_owned();
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            if let Some(dev) = state.remote_devices.find_device(&request.device_id)
+                && !dev.can_accept_remote_task()
+            {
+                let message = format!(
+                    "remote device '{}' is {} and cannot accept tasks",
+                    dev.display_name,
+                    dev.status().as_label()
+                );
+                state.remote_devices.error = Some(message.clone());
+                return vec![Effect::EmitNotice { message }];
+            }
+            let scope = remote_device_idem_scope(state);
+            let payload = format!(
+                "task:{}:{}:{}",
+                request.device_id, request.capability_kind, request.goal
+            );
+            let idempotency_key = match state.idempotency.begin_scoped(
+                &request.logical_op_id,
+                OperationKind::DeviceControl,
+                payload.as_bytes(),
+                &scope,
+                now_ms,
+            ) {
+                Ok(key) => key,
+                Err(err) => {
+                    let message = err.to_string();
+                    state.remote_devices.error = Some(message.clone());
+                    return vec![Effect::EmitNotice { message }];
+                }
+            };
+            state.remote_devices.loading = true;
+            state.remote_devices.error = None;
+            state.remote_devices.receipts.insert(
+                request.logical_op_id.clone(),
+                RemoteDeviceOperationReceipt {
+                    logical_op_id: request.logical_op_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    device_id: Some(request.device_id.clone()),
+                    operation: format!("device.task.{}", request.capability_kind),
+                    status: RemoteDeviceReceiptStatus::Pending,
+                    updated_at_ms: now_ms,
+                },
+            );
+            vec![Effect::SubmitRemoteDeviceTask {
+                session_epoch: state.session.scope.session_epoch,
+                request,
+                idempotency_key,
+            }]
+        }
+
+        Action::RemoteDeviceTaskAccepted {
+            session_epoch,
+            logical_op_id,
+            device_id,
+            task_id,
+            run_id: _,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = None;
+            let _ = state.idempotency.mark_succeeded(&logical_op_id, now_ms);
+            if let Some(receipt) = state.remote_devices.receipts.get_mut(&logical_op_id) {
+                receipt.device_id = Some(device_id);
+                receipt.status = RemoteDeviceReceiptStatus::Confirmed {
+                    receipt_ref: Some(task_id),
+                };
+                receipt.updated_at_ms = now_ms;
+            }
+            Vec::new()
+        }
+
+        Action::RemoteDeviceOperationOutcomeUnknown {
+            session_epoch,
+            logical_op_id,
+            reason,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = Some(reason.clone());
+            let _ = state
+                .idempotency
+                .mark_unknown(&logical_op_id, reason.clone(), now_ms);
+            if let Some(receipt) = state.remote_devices.receipts.get_mut(&logical_op_id) {
+                receipt.status = RemoteDeviceReceiptStatus::OutcomeUnknown { reason };
+                receipt.updated_at_ms = now_ms;
+            }
+            Vec::new()
+        }
+
+        Action::RemoteDeviceRequestFailed {
+            session_epoch,
+            logical_op_id,
+            error,
+            now_ms,
+        } => {
+            if state.session.scope.is_stale_response(session_epoch, None) {
+                return Vec::new();
+            }
+            state.remote_devices.loading = false;
+            state.remote_devices.error = Some(error.clone());
+            if let Some(op_id) = logical_op_id {
+                let _ = state
+                    .idempotency
+                    .mark_failed_retryable(&op_id, error.clone(), now_ms);
+                if let Some(receipt) = state.remote_devices.receipts.get_mut(&op_id) {
+                    receipt.status = RemoteDeviceReceiptStatus::Failed { reason: error };
+                    receipt.updated_at_ms = now_ms;
+                }
+            }
+            Vec::new()
         }
 
         Action::ReconcileOperation {

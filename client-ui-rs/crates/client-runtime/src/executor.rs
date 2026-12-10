@@ -3,7 +3,9 @@ use crate::artifact::{
 };
 use crate::mapping::{
     chat_sse_to_incoming_event, dto_to_core_activity, dto_to_core_message, dto_to_core_page_info,
-    dto_to_core_studio_release, make_login_action,
+    dto_to_core_device_capabilities, dto_to_core_device_consent, dto_to_core_device_detail,
+    dto_to_core_device_summary, dto_to_core_pairing_session, dto_to_core_studio_release,
+    make_login_action,
 };
 #[cfg(feature = "allow-loopback-http")]
 use crate::observe::stream_loopback_observe_ws;
@@ -17,7 +19,10 @@ use crate::studio::{StudioRuntimeCommand, StudioRuntimeOutcome, execute_studio_r
 use crate::sync::{
     LiveSyncPayload, ModelCatalogDto, SyncFailure, fetch_model_catalog, perform_full_sync,
 };
-use client_core::{Action, ApprovalSettleResult, Effect, ObserveFreshness, SseIncomingEvent};
+use client_core::{
+    Action, ApprovalSettleResult, Effect, ObserveFreshness, RemoteDeviceActionRequest,
+    RemoteDeviceControlAction, SseIncomingEvent,
+};
 use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse, AuthSessionDto,
     ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
@@ -25,7 +30,9 @@ use client_transport::{
     DurableSseState, LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto,
     ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseDisconnectReason,
     SseReconnectPolicy, TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest,
-    UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto, redact_secret_text,
+    DeviceConsentUpdateRequestDto, DevicePairApproveRequestDto, DevicePairStartRequestDto,
+    RemoteDeviceTaskSubmitRequestDto, UpdateNoteRequest, UpdatePersonalChatRequest,
+    UpdateSpaceRequest, WatchDto, redact_secret_text,
 };
 use std::fmt;
 use std::sync::{
@@ -256,6 +263,50 @@ pub enum RuntimeCommand {
     CloseObserveStream,
     SetObserveVisible {
         visible: bool,
+    },
+    RefreshRemoteDevices {
+        envelope: RuntimeScopeEnvelope,
+    },
+    FetchRemoteDeviceDetail {
+        envelope: RuntimeScopeEnvelope,
+        device_id: String,
+    },
+    StartRemoteDevicePairing {
+        envelope: RuntimeScopeEnvelope,
+        display_name: String,
+        origin: String,
+        device_id: Option<String>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    ApproveRemoteDevicePairing {
+        envelope: RuntimeScopeEnvelope,
+        pairing_id: String,
+        verification_code: String,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    ControlRemoteDevice {
+        envelope: RuntimeScopeEnvelope,
+        device_id: String,
+        control: RemoteDeviceControlAction,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    UpdateRemoteDeviceConsent {
+        envelope: RuntimeScopeEnvelope,
+        device_id: String,
+        capability_kind: String,
+        granted: bool,
+        target_scope_json: String,
+        ttl_seconds: Option<u64>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    SubmitRemoteDeviceTask {
+        envelope: RuntimeScopeEnvelope,
+        request: RemoteDeviceActionRequest,
+        idempotency_key: String,
     },
     ExecuteEffect {
         effect: Effect,
@@ -1419,6 +1470,641 @@ impl RuntimeExecutor {
                     },
                 }
             }
+                 Effect::FetchRemoteDevices { session_epoch } => {
+                if is_stale_epoch(self.active_envelope.session_epoch, session_epoch) {
+                    return EffectExecutionReport::StaleDiscarded {
+                        active_envelope: self.active_envelope.clone(),
+                        effect_session_epoch: session_epoch,
+                        effect_name: "FetchRemoteDevices",
+                    };
+                }
+                let env = self.active_envelope.clone();
+                let client = match self.require_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "fetch_remote_devices".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: None,
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                let capabilities = match client.get_device_capabilities() {
+                    Ok(dto) => Some(dto_to_core_device_capabilities(&dto)),
+                    Err(TransportError::HttpStatus { status: 404, .. }) => None,
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "fetch_remote_devices_capabilities".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: None,
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                match client.list_devices() {
+                    Ok(list) => {
+                        let devices = list
+                            .devices
+                            .iter()
+                            .map(dto_to_core_device_summary)
+                            .collect();
+                        EffectExecutionReport::Executed {
+                            envelope: env,
+                            actions: vec![Action::RemoteDevicesLoaded {
+                                session_epoch,
+                                capabilities,
+                                devices,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        }
+                    }
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "fetch_remote_devices".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: None,
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        }
+                    }
+                }
+            }
+            Effect::FetchRemoteDeviceDetail {
+                session_epoch,
+                device_id,
+            } => {
+                if is_stale_epoch(self.active_envelope.session_epoch, session_epoch) {
+                    return EffectExecutionReport::StaleDiscarded {
+                        active_envelope: self.active_envelope.clone(),
+                        effect_session_epoch: session_epoch,
+                        effect_name: "FetchRemoteDeviceDetail",
+                    };
+                }
+                let env = self.active_envelope.clone();
+                let client = match self.require_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "fetch_remote_device_detail".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: None,
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                match client.get_device_detail(&device_id) {
+                    Ok(dto) => EffectExecutionReport::Executed {
+                        envelope: env,
+                        actions: vec![Action::RemoteDeviceDetailLoaded {
+                            session_epoch,
+                            detail: dto_to_core_device_detail(&dto),
+                            now_ms: 0,
+                        }],
+                        events: Vec::new(),
+                    },
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "fetch_remote_device_detail".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: None,
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        }
+                    }
+                }
+            }
+            Effect::StartRemoteDevicePairing {
+                session_epoch,
+                display_name,
+                origin,
+                device_id,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if is_stale_epoch(self.active_envelope.session_epoch, session_epoch) {
+                    return EffectExecutionReport::StaleDiscarded {
+                        active_envelope: self.active_envelope.clone(),
+                        effect_session_epoch: session_epoch,
+                        effect_name: "StartRemoteDevicePairing",
+                    };
+                }
+                let env = self.active_envelope.clone();
+                let client = match self.require_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "start_remote_device_pairing".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                let req = DevicePairStartRequestDto {
+                    device_id,
+                    display_name: display_name.clone(),
+                    origin: origin.clone(),
+                };
+                match client.start_device_pairing(&req, Some(&idempotency_key)) {
+                    Ok(resp) => EffectExecutionReport::Executed {
+                        envelope: env,
+                        actions: vec![Action::RemoteDevicePairingStarted {
+                            session_epoch,
+                            logical_op_id,
+                            pairing: dto_to_core_pairing_session(&resp, display_name, origin),
+                            now_ms: 0,
+                        }],
+                        events: Vec::new(),
+                    },
+                    Err(TransportError::OutcomeUnknown {
+                        operation,
+                        idempotency_key: key,
+                        message,
+                    }) => {
+                        let reason = redact_secret_text(&message);
+                        EffectExecutionReport::Executed {
+                            envelope: env.clone(),
+                            actions: vec![Action::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id: logical_op_id.clone(),
+                                reason: reason.clone(),
+                                now_ms: 0,
+                            }],
+                            events: vec![RuntimeEvent::OperationOutcomeUnknown {
+                                envelope: env,
+                                operation,
+                                logical_op_id: Some(logical_op_id),
+                                idempotency_key: key.or(Some(idempotency_key)),
+                                reason,
+                            }],
+                        }
+                    }
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "start_remote_device_pairing".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        }
+                    }
+                }
+            }
+            Effect::ApproveRemoteDevicePairing {
+                session_epoch,
+                pairing_id,
+                verification_code,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if is_stale_epoch(self.active_envelope.session_epoch, session_epoch) {
+                    return EffectExecutionReport::StaleDiscarded {
+                        active_envelope: self.active_envelope.clone(),
+                        effect_session_epoch: session_epoch,
+                        effect_name: "ApproveRemoteDevicePairing",
+                    };
+                }
+                let env = self.active_envelope.clone();
+                let client = match self.require_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "approve_remote_device_pairing".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                let req = DevicePairApproveRequestDto {
+                    pairing_id: pairing_id.clone(),
+                    verification_code,
+                };
+                match client.approve_device_pairing(&req, Some(&idempotency_key)) {
+                    Ok(resp) => EffectExecutionReport::Executed {
+                        envelope: env,
+                        actions: vec![Action::RemoteDevicePairingApproved {
+                            session_epoch,
+                            logical_op_id,
+                            pairing_id: resp.pairing_id,
+                            device: dto_to_core_device_summary(&resp.device),
+                            now_ms: 0,
+                        }],
+                        events: Vec::new(),
+                    },
+                    Err(TransportError::OutcomeUnknown {
+                        operation,
+                        idempotency_key: key,
+                        message,
+                    }) => {
+                        let reason = redact_secret_text(&message);
+                        EffectExecutionReport::Executed {
+                            envelope: env.clone(),
+                            actions: vec![Action::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id: logical_op_id.clone(),
+                                reason: reason.clone(),
+                                now_ms: 0,
+                            }],
+                            events: vec![RuntimeEvent::OperationOutcomeUnknown {
+                                envelope: env,
+                                operation,
+                                logical_op_id: Some(logical_op_id),
+                                idempotency_key: key.or(Some(idempotency_key)),
+                                reason,
+                            }],
+                        }
+                    }
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "approve_remote_device_pairing".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        }
+                    }
+                }
+            }
+            Effect::ControlRemoteDevice {
+                session_epoch,
+                device_id,
+                control,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if is_stale_epoch(self.active_envelope.session_epoch, session_epoch) {
+                    return EffectExecutionReport::StaleDiscarded {
+                        active_envelope: self.active_envelope.clone(),
+                        effect_session_epoch: session_epoch,
+                        effect_name: "ControlRemoteDevice",
+                    };
+                }
+                let env = self.active_envelope.clone();
+                let client = match self.require_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: control.operation_name().to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                let res = match control {
+                    RemoteDeviceControlAction::Pause => {
+                        client.pause_device(&device_id, Some(&idempotency_key))
+                    }
+                    RemoteDeviceControlAction::Resume => {
+                        client.resume_device(&device_id, Some(&idempotency_key))
+                    }
+                    RemoteDeviceControlAction::EmergencyStop => {
+                        client.emergency_stop_device(&device_id, Some(&idempotency_key))
+                    }
+                    RemoteDeviceControlAction::Revoke => {
+                        client.revoke_device(&device_id, Some(&idempotency_key))
+                    }
+                };
+                match res {
+                    Ok(resp) => EffectExecutionReport::Executed {
+                        envelope: env,
+                        actions: vec![Action::RemoteDeviceControlSettled {
+                            session_epoch,
+                            logical_op_id,
+                            device: dto_to_core_device_summary(&resp.device),
+                            now_ms: 0,
+                        }],
+                        events: Vec::new(),
+                    },
+                    Err(TransportError::OutcomeUnknown {
+                        operation,
+                        idempotency_key: key,
+                        message,
+                    }) => {
+                        let reason = redact_secret_text(&message);
+                        EffectExecutionReport::Executed {
+                            envelope: env.clone(),
+                            actions: vec![Action::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id: logical_op_id.clone(),
+                                reason: reason.clone(),
+                                now_ms: 0,
+                            }],
+                            events: vec![RuntimeEvent::OperationOutcomeUnknown {
+                                envelope: env,
+                                operation,
+                                logical_op_id: Some(logical_op_id),
+                                idempotency_key: key.or(Some(idempotency_key)),
+                                reason,
+                            }],
+                        }
+                    }
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: control.operation_name().to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        }
+                    }
+                }
+            }
+            Effect::UpdateRemoteDeviceConsent {
+                session_epoch,
+                device_id,
+                capability_kind,
+                granted,
+                target_scope_json,
+                ttl_seconds,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if is_stale_epoch(self.active_envelope.session_epoch, session_epoch) {
+                    return EffectExecutionReport::StaleDiscarded {
+                        active_envelope: self.active_envelope.clone(),
+                        effect_session_epoch: session_epoch,
+                        effect_name: "UpdateRemoteDeviceConsent",
+                    };
+                }
+                let env = self.active_envelope.clone();
+                let target_scope = match serde_json::from_str::<serde_json::Value>(&target_scope_json) {
+                    Ok(v) if v.is_object() => v,
+                    _ => {
+                        let msg = "consent target_scope_json must be a valid JSON object".to_string();
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "update_remote_device_consent".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                let client = match self.require_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "update_remote_device_consent".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                let req = DeviceConsentUpdateRequestDto {
+                    capability_kind,
+                    granted,
+                    target_scope,
+                    ttl_seconds,
+                };
+                match client.update_device_consent(&device_id, &req, Some(&idempotency_key)) {
+                    Ok(resp) => EffectExecutionReport::Executed {
+                        envelope: env,
+                        actions: vec![Action::RemoteDeviceConsentUpdated {
+                            session_epoch,
+                            logical_op_id,
+                            device_id,
+                            consent: dto_to_core_device_consent(&resp.consent),
+                            now_ms: 0,
+                        }],
+                        events: Vec::new(),
+                    },
+                    Err(TransportError::OutcomeUnknown {
+                        operation,
+                        idempotency_key: key,
+                        message,
+                    }) => {
+                        let reason = redact_secret_text(&message);
+                        EffectExecutionReport::Executed {
+                            envelope: env.clone(),
+                            actions: vec![Action::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id: logical_op_id.clone(),
+                                reason: reason.clone(),
+                                now_ms: 0,
+                            }],
+                            events: vec![RuntimeEvent::OperationOutcomeUnknown {
+                                envelope: env,
+                                operation,
+                                logical_op_id: Some(logical_op_id),
+                                idempotency_key: key.or(Some(idempotency_key)),
+                                reason,
+                            }],
+                        }
+                    }
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "update_remote_device_consent".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        }
+                    }
+                }
+            }
+            Effect::SubmitRemoteDeviceTask {
+                session_epoch,
+                request,
+                idempotency_key,
+            } => {
+                if is_stale_epoch(self.active_envelope.session_epoch, session_epoch) {
+                    return EffectExecutionReport::StaleDiscarded {
+                        active_envelope: self.active_envelope.clone(),
+                        effect_session_epoch: session_epoch,
+                        effect_name: "SubmitRemoteDeviceTask",
+                    };
+                }
+                let env = self.active_envelope.clone();
+                if let Err(msg) = request.validate() {
+                    return EffectExecutionReport::Failed {
+                        envelope: env,
+                        context: "submit_remote_device_task".to_string(),
+                        message: msg.clone(),
+                        actions: vec![Action::RemoteDeviceRequestFailed {
+                            session_epoch,
+                            logical_op_id: Some(request.logical_op_id),
+                            error: msg,
+                            now_ms: 0,
+                        }],
+                        events: Vec::new(),
+                    };
+                }
+                let client = match self.require_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        return EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "submit_remote_device_task".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(request.logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        };
+                    }
+                };
+                let task_req = RemoteDeviceTaskSubmitRequestDto {
+                    schema_version: "v1".to_string(),
+                    goal: format!(
+                        "[remote-device:{} capability:{}] {}",
+                        request.device_id, request.capability_kind, request.goal
+                    ),
+                    profile: request.profile.clone(),
+                    model: request.model.clone(),
+                    deadline_at: None,
+                };
+                match client.submit_remote_device_task(&task_req, &idempotency_key) {
+                    Ok(resp) => EffectExecutionReport::Executed {
+                        envelope: env,
+                        actions: vec![Action::RemoteDeviceTaskAccepted {
+                            session_epoch,
+                            logical_op_id: request.logical_op_id,
+                            device_id: request.device_id,
+                            task_id: resp.task_id,
+                            run_id: resp.run_id,
+                            now_ms: 0,
+                        }],
+                        events: Vec::new(),
+                    },
+                    Err(TransportError::OutcomeUnknown {
+                        operation,
+                        idempotency_key: key,
+                        message,
+                    }) => {
+                        let reason = redact_secret_text(&message);
+                        EffectExecutionReport::Executed {
+                            envelope: env.clone(),
+                            actions: vec![Action::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id: request.logical_op_id.clone(),
+                                reason: reason.clone(),
+                                now_ms: 0,
+                            }],
+                            events: vec![RuntimeEvent::OperationOutcomeUnknown {
+                                envelope: env,
+                                operation,
+                                logical_op_id: Some(request.logical_op_id),
+                                idempotency_key: key.or(Some(idempotency_key)),
+                                reason,
+                            }],
+                        }
+                    }
+                    Err(e) => {
+                        let msg = redact_secret_text(&e.to_string());
+                        EffectExecutionReport::Failed {
+                            envelope: env,
+                            context: "submit_remote_device_task".to_string(),
+                            message: msg.clone(),
+                            actions: vec![Action::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(request.logical_op_id),
+                                error: msg,
+                                now_ms: 0,
+                            }],
+                            events: Vec::new(),
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1522,6 +2208,155 @@ impl RuntimeExecutor {
                     envelope: self.active_envelope.clone(),
                     action: Box::new(Action::AppVisibilityChanged { visible }),
                 });
+            }
+            RuntimeCommand::RefreshRemoteDevices { envelope } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "refresh_remote_devices".to_string(),
+                    });
+                    return;
+                }
+                let report = self.execute_effect(Effect::FetchRemoteDevices {
+                    session_epoch: envelope.session_epoch,
+                });
+                self.emit_report(report, emit);
+            }
+            RuntimeCommand::FetchRemoteDeviceDetail {
+                envelope,
+                device_id,
+            } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "fetch_remote_device_detail".to_string(),
+                    });
+                    return;
+                }
+                let report = self.execute_effect(Effect::FetchRemoteDeviceDetail {
+                    session_epoch: envelope.session_epoch,
+                    device_id,
+                });
+                self.emit_report(report, emit);
+            }
+            RuntimeCommand::StartRemoteDevicePairing {
+                envelope,
+                display_name,
+                origin,
+                device_id,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "start_remote_device_pairing".to_string(),
+                    });
+                    return;
+                }
+                let report = self.execute_effect(Effect::StartRemoteDevicePairing {
+                    session_epoch: envelope.session_epoch,
+                    display_name,
+                    origin,
+                    device_id,
+                    idempotency_key,
+                    logical_op_id,
+                });
+                self.emit_report(report, emit);
+            }
+            RuntimeCommand::ApproveRemoteDevicePairing {
+                envelope,
+                pairing_id,
+                verification_code,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "approve_remote_device_pairing".to_string(),
+                    });
+                    return;
+                }
+                let report = self.execute_effect(Effect::ApproveRemoteDevicePairing {
+                    session_epoch: envelope.session_epoch,
+                    pairing_id,
+                    verification_code,
+                    idempotency_key,
+                    logical_op_id,
+                });
+                self.emit_report(report, emit);
+            }
+            RuntimeCommand::ControlRemoteDevice {
+                envelope,
+                device_id,
+                control,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: control.operation_name().to_string(),
+                    });
+                    return;
+                }
+                let report = self.execute_effect(Effect::ControlRemoteDevice {
+                    session_epoch: envelope.session_epoch,
+                    device_id,
+                    control,
+                    idempotency_key,
+                    logical_op_id,
+                });
+                self.emit_report(report, emit);
+            }
+            RuntimeCommand::UpdateRemoteDeviceConsent {
+                envelope,
+                device_id,
+                capability_kind,
+                granted,
+                target_scope_json,
+                ttl_seconds,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "update_remote_device_consent".to_string(),
+                    });
+                    return;
+                }
+                let report = self.execute_effect(Effect::UpdateRemoteDeviceConsent {
+                    session_epoch: envelope.session_epoch,
+                    device_id,
+                    capability_kind,
+                    granted,
+                    target_scope_json,
+                    ttl_seconds,
+                    idempotency_key,
+                    logical_op_id,
+                });
+                self.emit_report(report, emit);
+            }
+            RuntimeCommand::SubmitRemoteDeviceTask {
+                envelope,
+                request,
+                idempotency_key,
+            } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "submit_remote_device_task".to_string(),
+                    });
+                    return;
+                }
+                let report = self.execute_effect(Effect::SubmitRemoteDeviceTask {
+                    session_epoch: envelope.session_epoch,
+                    request,
+                    idempotency_key,
+                });
+                self.emit_report(report, emit);
             }
             RuntimeCommand::ExecuteEffect { effect } => match self.execute_effect(effect) {
                 EffectExecutionReport::Executed {

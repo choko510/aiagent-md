@@ -4,6 +4,7 @@
 pub mod host_projection;
 pub mod html_surface;
 pub mod markdown;
+pub mod remote_devices;
 pub mod shell;
 pub mod surface;
 pub mod tokens;
@@ -54,4 +55,12 @@ pub use trusted_shell::{
     GENERATED_SURFACE_MAX_Z_INDEX, ReservedEdge, ReservedRegionContract, SafeStartBannerViewModel,
     TRUSTED_SHELL_MIN_HEIGHT_PX, TRUSTED_SHELL_Z_INDEX, TrustedApprovalBanner, TrustedAuthStatus,
     TrustedShellViewModel, TrustedShellViolation,
+};
+
+pub use remote_devices::{
+    RemoteDeviceBadgeTone, RemoteDeviceCapabilitiesInput, RemoteDeviceConsentInput,
+    RemoteDeviceConsentViewModel, RemoteDeviceDispatchInput, RemoteDeviceDispatchViewModel,
+    RemoteDeviceItemViewModel, RemoteDevicePairingInput, RemoteDevicePairingViewModel,
+    RemoteDeviceProjectionInput, RemoteDeviceStatusView, RemoteDevicesProjectionInput,
+    RemoteDevicesViewModel, RemoteManagementMode, project_remote_devices,
 };
