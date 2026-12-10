@@ -1,8 +1,8 @@
 {
   "campaign": "X Connector 2.0 R11-R16 Production Integration, Durability & Final Regression Closure",
-  "base_main": "9bf0036d8b773752c3c511004e8341acfdc53393",
+  "base_main": "a0250f59",
   "r16_start_head": "766437e3b88dbbf071c21ce11d9886c20c0b2c2f",
-  "final_code_head": "52cc8b1db2c568c0106ce082c4b685cb7db2039c",
+  "final_code_head": "34a20a587da021a246bdd5809fba9582cd5a64dd",
   "independent_review_summary": {
     "rounds": 3,
     "architecture_and_reachability": {
@@ -266,6 +266,27 @@
           "R17-C-01: SECURITY DEFINER agent.browser_session_provision_handoff RPC enabling least-privilege aiagent_api role without granting direct UPDATE on agent.browser_sessions"
         ]
       }
+    }
+  },
+  "r18_independent_review_summary": {
+    "rounds": 2,
+    "handoff_lifecycle_reviewer": {
+      "verdict": "PASS",
+      "open_p0": 0,
+      "open_p1": 0,
+      "open_p2": 0
+    },
+    "sentinel_and_auth_reviewer": {
+      "verdict": "PASS",
+      "open_p0": 0,
+      "open_p1": 0,
+      "open_p2": 0
+    },
+    "migration_and_e2e_reviewer": {
+      "verdict": "PASS",
+      "open_p0": 0,
+      "open_p1": 0,
+      "open_p2": 0
     }
   }
 }

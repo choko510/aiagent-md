@@ -1,5 +1,5 @@
 {
-  "final_code_head": "52cc8b1db2c568c0106ce082c4b685cb7db2039c",
+  "final_code_head": "34a20a587da021a246bdd5809fba9582cd5a64dd",
   "test_files": [
     "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
     "backend/packages/api/tests/test_x_v2_r17_product_e2e.py",
@@ -25,5 +25,7 @@
   "mypy_errors": 0,
   "ruff_errors": 0,
   "github_actions_required_checks_passed": "11/11",
-  "github_actions_run_url": "https://github.com/choko510/aiagent-md/actions/runs/48571572685"
+  "github_actions_run_url": "https://github.com/choko510/aiagent-md/actions/runs/48571572685",
+  "r18_e2e_module": "backend/packages/api/tests/test_x_v2_r18_auth_lifecycle_e2e.py",
+  "r18_e2e_status": "PASS"
 }

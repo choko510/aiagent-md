@@ -1,7 +1,7 @@
 {
-  "final_code_head": "52cc8b1db2c568c0106ce082c4b685cb7db2039c",
+  "final_code_head": "34a20a587da021a246bdd5809fba9582cd5a64dd",
   "engine": "PostgreSQL 15.20 (local & GitHub Actions CI py3.12/py3.13 core/e2e)",
-  "app_schema_version": 63,
+  "app_schema_version": 67,
   "migrations_applied": "0001..0063 via aiagent_core.migrate.up() (0063_r17_x_connector_sentinel_authority adds x_connector_runtime nonce op, column-limited aiagent_sentinel grants, and SECURITY DEFINER browser_session_provision_handoff)",
   "test_files": [
     "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py",
@@ -33,5 +33,11 @@
     "0063_r17_x_connector_sentinel_authority.up.sql: added column-limited event_subscriptions GRANT for aiagent_sentinel (excluding secret_ciphertext) and SECURITY DEFINER agent.browser_session_provision_handoff for least-privilege aiagent_api.",
     "authority.py + sentinel_transport.py: aligned user_session_verify with hashed x-handoff-<sha256[:24]> key, handoff_id propagation, and clock_timestamp() expires_at check.",
     "migrate.py + sentinel/main.py: bumped APP_SCHEMA_VERSION to 63 and preserved 12-arg stub compatibility when xRuntimeBinding is omitted."
+  ],
+  "r18_migration": "0067_r17_x_connector_sentinel_authority",
+  "r18_pg15_suite_passed": 163,
+  "r18_least_privilege_roles_verified": [
+    "aiagent_sentinel",
+    "aiagent_api"
   ]
 }

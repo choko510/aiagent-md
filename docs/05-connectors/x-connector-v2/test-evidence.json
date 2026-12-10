@@ -1,5 +1,5 @@
 {
-  "final_code_head": "52cc8b1db2c568c0106ce082c4b685cb7db2039c",
+  "final_code_head": "34a20a587da021a246bdd5809fba9582cd5a64dd",
   "app_schema_version": 63,
   "product_e2e_r15_passed": 10,
   "product_e2e_r17_passed": 1,
@@ -17,5 +17,7 @@
     "x_connector_offline": "https://github.com/choko510/aiagent-md/actions/runs/48571572843",
     "conformance": "https://github.com/choko510/aiagent-md/actions/runs/48571572553",
     "static_contracts": "https://github.com/choko510/aiagent-md/actions/runs/48571572922"
-  }
+  },
+  "r18_local_pg15_passed": 163,
+  "r18_rust_ui_tests_passed": 29
 }
