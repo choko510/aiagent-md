@@ -1020,12 +1020,39 @@ class XAccountLifecycleManager:
         expected_policy_revision: int | None = None,
     ) -> XConnectionStatus:
         """Extract cookies, encrypt in Vault, run `provider.verify_session`, and enforce account match."""
-        peek_session = self.handoff_service.get_handoff(
-            handoff_id,
-            tenant_id=tenant_id,
-            owner_id=owner_id,
-            workspace_id=workspace_id,
-        )
+        try:
+            peek_session = self.handoff_service.get_handoff(
+                handoff_id,
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+            )
+        except XProviderError as exc:
+            if (
+                exc.code == XErrorCode.LOGIN_REQUIRED
+                and self._browser_handoff_bridge is not None
+                and hasattr(self._browser_handoff_bridge, "rehydrate_handoff_session")
+            ):
+                rehydrated = self._browser_handoff_bridge.rehydrate_handoff_session(
+                    handoff_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                )
+                if rehydrated is None:
+                    raise
+                self.handoff_service._sessions[handoff_id] = rehydrated
+                peek_session = self.handoff_service.get_handoff(
+                    handoff_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                )
+                rehydrated_rec = self._get_or_create_record(tenant_id, owner_id, workspace_id, peek_session.provider_id)
+                if rehydrated_rec.state == XConnectionState.DISCONNECTED:
+                    rehydrated_rec.state = XConnectionState.WAITING_USER_LOGIN
+            else:
+                raise
         record = self._get_or_create_record(tenant_id, owner_id, workspace_id, peek_session.provider_id)
         eff_purpose = purpose or record.purpose
         grant_write = bool(write_scope_granted and peek_session.requested_scope == "read_write")
@@ -1269,13 +1296,13 @@ class XAccountLifecycleManager:
                     "Execution cancelled before outbound HTTP send",
                     provider_id=lease.provider_id,
                 )
-        if lease.is_released or lease.is_expired:
+        if lease.is_released or lease.is_revoked or lease.is_expired:
             raise XProviderError(
                 XErrorCode.LOGIN_REQUIRED,
-                f"Credential lease {lease.lease_id} is released or expired (fail-closed)",
+                f"Credential lease {lease.lease_id} is released, revoked, or expired (fail-closed)",
                 provider_id=lease.provider_id,
             )
-        # Re-verify permission authority before outbound send
+        # Re-verify permission authority before outbound send (including write scope if write lease)
         if self._permission_authority is not None and lease.provider_id in UNOFFICIAL_X_PROVIDERS:
             self._permission_authority.assert_permitted(
                 tenant_id=lease.tenant_id,
@@ -1283,9 +1310,24 @@ class XAccountLifecycleManager:
                 workspace_id=getattr(lease, "workspace_id", "default"),
                 provider_id=lease.provider_id,
                 purpose=purpose or "chat",
+                require_write=(lease.scope in ("write", "read_write")),
             )
         # Re-verify credential version & non-revocation in durable broker or session store
         if self._credential_broker is not None:
+            if hasattr(self._credential_broker, "get_connection_record"):
+                conn_rec = self._credential_broker.get_connection_record(
+                    tenant_id=lease.tenant_id,
+                    owner_id=lease.owner_id,
+                    workspace_id=getattr(lease, "workspace_id", "default"),
+                    provider_id=lease.provider_id,
+                )
+                if conn_rec is not None and getattr(conn_rec, "status", "active") != "active":
+                    lease.release()
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Connector connection status is {getattr(conn_rec, 'status', 'unknown')} (fail-closed)",
+                        provider_id=lease.provider_id,
+                    )
             meta, _ = self._credential_broker.load_session_credential(
                 tenant_id=lease.tenant_id,
                 owner_id=lease.owner_id,
@@ -1308,7 +1350,10 @@ class XAccountLifecycleManager:
                     lease.tenant_id, lease.owner_id, getattr(lease, "workspace_id", "default"), lease.provider_id
                 )
             )
-            if rec is None or rec.state in (XConnectionState.DISCONNECTED, XConnectionState.REVOKED):
+            if rec is None or rec.state not in (
+                XConnectionState.CONNECTED_READ_ONLY,
+                XConnectionState.CONNECTED_READ_WRITE,
+            ):
                 lease.release()
                 raise XProviderError(
                     XErrorCode.AUTH_EXPIRED,

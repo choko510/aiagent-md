@@ -136,28 +136,31 @@ class ConnectorToolExecutor:
             return False
         if bool(getattr(self.x_tool_dispatcher, "_official_api_configured", False)):
             return True
+        from aiagent_connectors.x_v2.contracts import XConnectionState
+
+        active_states = {XConnectionState.CONNECTED_READ_ONLY, XConnectionState.CONNECTED_READ_WRITE}
         lifecycle = getattr(self.x_bundle, "lifecycle", None) if self.x_bundle is not None else None
         if lifecycle is not None:
             for pid in ("twifork", "twscrape", "official_x_api"):
-                try:
-                    snap = lifecycle.connection_snapshot(scope.tenant_id, scope.owner_user_id, pid)
-                    if getattr(snap, "state", None) in ("CONNECTED", "DEGRADED"):
-                        return True
-                except Exception:
-                    pass
+                snap = lifecycle.get_ui_status(
+                    scope.tenant_id,
+                    scope.owner_user_id,
+                    pid,
+                    workspace_id=scope.workspace_id,
+                )
+                if getattr(snap, "state", None) in active_states:
+                    return True
         cred_broker = getattr(self.x_bundle, "credential_broker", None) if self.x_bundle is not None else None
         if cred_broker is not None:
             for pid in ("twifork", "twscrape", "official_x_api"):
-                try:
-                    if cred_broker.get_active_credential_ref(
-                        scope.tenant_id,
-                        scope.owner_user_id,
-                        scope.workspace_id,
-                        pid,
-                    ):
-                        return True
-                except Exception:
-                    pass
+                conn_rec = cred_broker.get_connection_record(
+                    tenant_id=scope.tenant_id,
+                    owner_id=scope.owner_user_id,
+                    workspace_id=scope.workspace_id,
+                    provider_id=pid,
+                )
+                if conn_rec is not None and getattr(conn_rec, "status", None) == "active":
+                    return True
         return False
 
     def list_run_connectors(self, claim: Claim) -> list[dict[str, Any]]:

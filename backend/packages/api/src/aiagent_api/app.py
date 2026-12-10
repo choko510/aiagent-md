@@ -3127,9 +3127,7 @@ def create_app(
             return getattr(get_db(), name)
 
     _x_v2_db_ref: Any = db if db is not None else _LazyDbProxy()
-    _x_v2_permit_issuer: Any = None
-    if eff_connector_permit_issuer is not None and hasattr(eff_connector_permit_issuer, "issue"):
-        _x_v2_permit_issuer = eff_connector_permit_issuer.issue
+    _x_v2_permit_issuer: Any = eff_connector_permit_issuer
 
     _x_v2_bundle: Any = None
     _x_v2_init_error: str | None = None

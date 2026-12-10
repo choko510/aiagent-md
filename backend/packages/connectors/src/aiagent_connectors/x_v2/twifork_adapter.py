@@ -1043,7 +1043,11 @@ class TwiForkProvider:
                         )
                     if self._lease_validator is not None:
                         self._lease_validator(active_lease, query.purpose, ctx)
-                    elif getattr(active_lease, "released", False) or getattr(active_lease, "is_expired", False):
+                    elif (
+                        getattr(active_lease, "is_released", False)
+                        or getattr(active_lease, "is_revoked", False)
+                        or getattr(active_lease, "is_expired", False)
+                    ) or getattr(active_lease, "is_expired", False):
                         raise XProviderError(
                             XErrorCode.LOGIN_REQUIRED,
                             "Credential lease released or expired before outbound HTTP send",
@@ -1664,8 +1668,40 @@ class TwiForkProvider:
                 capability=capability,
             )
 
+        if self._lease_acquirer is not None:
+            async with self._lease_acquirer(ctx, "write") as active_lease:
+                cookies = dict(active_lease.cookies)
+                for v in cookies.values():
+                    register_secret(v)
+
+                def _pre_send(_req: httpx.Request) -> None:
+                    if self._lease_validator is not None:
+                        self._lease_validator(active_lease, "write", ctx)
+                    elif (
+                        getattr(active_lease, "is_released", False)
+                        or getattr(active_lease, "is_revoked", False)
+                        or getattr(active_lease, "is_expired", False)
+                    ):
+                        raise XProviderError(
+                            XErrorCode.LOGIN_REQUIRED,
+                            "Credential lease released, revoked, or expired before write HTTP send",
+                            provider_id="twifork",
+                            capability=capability,
+                        )
+
+                client = self._build_client(ctx, cookies, pre_send_validator=_pre_send)
+                return await self._execute_write_with_client(client, capability, payload, cookies)
         cookies = await self._load_cookies(ctx, capability=capability)
         client = self._build_client(ctx, cookies)
+        return await self._execute_write_with_client(client, capability, payload, cookies)
+
+    async def _execute_write_with_client(
+        self,
+        client: Any,
+        capability: XCapability,
+        payload: dict[str, Any],
+        cookies: dict[str, str],
+    ) -> dict[str, Any]:
         try:
             if capability == XCapability.WRITE_CREATE_POST:
                 tweet = await client.create_tweet(

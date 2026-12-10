@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import json
 import os
 import secrets
@@ -38,7 +39,12 @@ from aiagent_event_ingestion.x_v2_monitor import (
 )
 from aiagent_event_ingestion.x_v2_pg_store import PostgresXMonitorStore
 
-_TEST_DSN = os.environ.get("AIAGENT_TEST_DATABASE_URL") or os.environ.get("DATABASE_URL") or ""
+_TEST_DSN = (
+    os.environ.get("AIAGENT_TEST_PG_URL")
+    or os.environ.get("AIAGENT_TEST_DATABASE_URL")
+    or os.environ.get("DATABASE_URL")
+    or ""
+)
 pytestmark = pytest.mark.skipif(not _TEST_DSN, reason="PostgreSQL DATABASE_URL not configured")
 
 
@@ -677,17 +683,42 @@ def test_r16_pg_browser_handoff_restart_multiprocess_replay_expiry_and_official_
     cred_ref = stored_meta.credential_ref
     seen: list[dict[str, object]] = []
 
+    from aiagent_connectors.dispatcher import HttpTransportResponse
+
     class _CaptureTransport:
-        async def send(self, **kw: object) -> object:
-            seen.append(dict(kw))
-
-            class _R:
-                status_code = 200
-                body = json.dumps(
+        async def send(
+            self,
+            *,
+            method: str,
+            target_url: str,
+            host_header: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout_s: float,
+            max_response_bytes: int,
+            permit: str,
+            expected_origin: str,
+            allow_insecure_for_tests: bool = False,
+        ) -> HttpTransportResponse:
+            assert expected_origin == "https://api.x.com"
+            assert max_response_bytes > 0
+            seen.append(
+                {
+                    "method": method,
+                    "target_url": target_url,
+                    "headers": headers,
+                    "permit": permit,
+                    "expected_origin": expected_origin,
+                    "max_response_bytes": max_response_bytes,
+                }
+            )
+            return HttpTransportResponse(
+                status=200,
+                headers=(("content-type", "application/json"),),
+                body=json.dumps(
                     {"data": [{"id": "1900000000000009999", "text": "PG broker verified", "author_id": "99"}]}
-                ).encode()
-
-            return _R()
+                ).encode(),
+            )
 
     bundle = build_x_connector_bundle(
         profile="test",
@@ -717,3 +748,196 @@ def test_r16_pg_browser_handoff_restart_multiprocess_replay_expiry_and_official_
     assert isinstance(headers_sent, dict)
     assert headers_sent["Authorization"] == "Bearer pg_sealed_oauth2_secret_999"
     assert headers_sent["Authorization"] != f"Bearer {cred_ref}"
+
+
+def test_r16_pg_browser_handoff_expiry_abort_for_update_race_and_lifecycle_restart(
+    pg_db: Database,
+) -> None:
+    """R16-DUR-01/02/03: Expiry commits status='revoked', cross-process abort blocks reuse, FOR UPDATE allows exactly 1 winner, and lifecycle_proc2 rehydrates handoff across restart."""
+    from aiagent_connectors.x_v2.auth_lifecycle import XAccountLifecycleManager
+    from aiagent_connectors.x_v2.contracts import XConnectionState, XConnectionStatus, XExecutionContext
+    from aiagent_connectors.x_v2.permission_authority import PostgresXPermissionStore, XPermissionAuthority
+
+    env = _seed_tenant_and_users(pg_db)
+    t1, u1, ws1 = env["t1"], env["member1"], env["ws1"]
+    task_id, run_id = env["task1"], env["run1"]
+    ring = {"k1": secrets.token_bytes(32)}
+
+    def _new_bs() -> str:
+        bs_id = uuid7()
+        with pg_db.tx(tenant=t1) as c:
+            c.execute(
+                "INSERT INTO agent.browser_sessions(tenant_id, id, task_id, run_id, owner_user_id, goal_revision, lease_epoch, state)"
+                " VALUES (%s, %s, %s, %s, %s, 1, 1, 'ACTIVE')",
+                (t1, bs_id, task_id, run_id, u1),
+            )
+        return bs_id
+
+    # 1. Expiry commits status='revoked' in PostgreSQL (NOT rolled back by Database.tx())
+    bs_exp = _new_bs()
+    ho_exp = f"ho-exp-{uuid7()}"
+    now_t = datetime.now(UTC)
+    b_exp1 = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring, clock=lambda: now_t)
+    b_exp1.start_takeover_handoff(
+        handoff_id=ho_exp,
+        browser_session_id=bs_exp,
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+    )
+    b_exp2 = PostgresBrowserHandoffBridge(
+        db=pg_db,
+        storage_keyring=ring,
+        clock=lambda: now_t + timedelta(seconds=900),
+    )
+    with pytest.raises(XProviderError) as exc_exp:
+        asyncio.run(b_exp2.storage_state_fetcher(ho_exp, t1, u1, browser_session_id=bs_exp, workspace_id=ws1))
+    assert exc_exp.value.code == XErrorCode.AUTH_EXPIRED
+    with pg_db.tx(tenant=t1) as c:
+        row_exp = c.execute(
+            "SELECT status FROM agent.connector_connections WHERE tenant_id=%s AND provider_id=%s",
+            (t1, f"x-handoff-{hashlib.sha256(ho_exp.encode()).hexdigest()[:24]}"),
+        ).fetchone()
+    assert row_exp is not None and row_exp["status"] == "revoked"
+
+    # 2. Cross-process abort_handoff persists status='revoked' and blocks subsequent fetch
+    bs_ab = _new_bs()
+    ho_ab = f"ho-ab-{uuid7()}"
+    b_ab1 = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+    b_ab1.start_takeover_handoff(
+        handoff_id=ho_ab,
+        browser_session_id=bs_ab,
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+    )
+    b_ab2 = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+    b_ab2.abort_handoff(handoff_id=ho_ab, tenant_id=t1, owner_id=u1)
+    with pytest.raises(XProviderError) as exc_ab:
+        asyncio.run(b_ab2.storage_state_fetcher(ho_ab, t1, u1, browser_session_id=bs_ab, workspace_id=ws1))
+    assert exc_ab.value.code == XErrorCode.AUTH_EXPIRED
+
+    # 3. Concurrent FOR UPDATE race: exactly 1 winner out of 4 threads
+    bs_race = _new_bs()
+    ho_race = f"ho-race-{uuid7()}"
+    b_race = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+    b_race.start_takeover_handoff(
+        handoff_id=ho_race,
+        browser_session_id=bs_race,
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+    )
+    b_race.store_takeover_storage_state(
+        handoff_id=ho_race,
+        tenant_id=t1,
+        owner_id=u1,
+        storage_state={
+            "cookies": [
+                {"name": "auth_token", "value": "race_tok_1", "domain": ".x.com"},
+                {"name": "ct0", "value": "race_ct0_1", "domain": ".x.com"},
+            ]
+        },
+        current_url="https://x.com/home",
+    )
+
+    def _race_fetch(_idx: int) -> str:
+        br = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+        try:
+            st = asyncio.run(br.storage_state_fetcher(ho_race, t1, u1, browser_session_id=bs_race, workspace_id=ws1))
+            return "OK" if st.get("cookies") else "EMPTY"
+        except XProviderError as exc:
+            return exc.code.value
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_race_fetch, range(4)))
+    assert results.count("OK") == 1
+    assert results.count(XErrorCode.AUTH_EXPIRED.value) == 3
+
+    # 4. Full XAccountLifecycleManager restart survival: proc1 begins handoff -> proc2 completes handoff!
+    bs_lc = _new_bs()
+    vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
+    perm_auth = XPermissionAuthority(store=PostgresXPermissionStore(pg_db), admin_verifier=lambda _t, _u: True)
+    perm_auth.issue_permission(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        purpose="chat",
+        read_allowed=True,
+        write_allowed=False,
+        evidence_ref="r16-dur-01",
+        reviewed_by=env["admin1"],
+        expires_at="2099-01-01T00:00:00Z",
+    )
+    broker = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(pg_db), crypto=vault)
+    br_p1 = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+    lc_p1 = XAccountLifecycleManager(
+        crypto=vault,
+        permission_authority=perm_auth,
+        credential_broker=broker,
+        browser_handoff_bridge=br_p1,
+    )
+    sess = lc_p1.begin_handoff(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        user_consent_attested=True,
+        purpose="chat",
+        browser_session_id=bs_lc,
+    )
+    br_p1.start_takeover_handoff(
+        handoff_id=sess.handoff_id,
+        browser_session_id=bs_lc,
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+    )
+    br_p1.store_takeover_storage_state(
+        handoff_id=sess.handoff_id,
+        tenant_id=t1,
+        owner_id=u1,
+        storage_state={
+            "cookies": [
+                {"name": "auth_token", "value": "lc_restart_tok_1234567890", "domain": ".x.com"},
+                {"name": "ct0", "value": "lc_restart_ct0_1234567890", "domain": ".x.com"},
+            ]
+        },
+        current_url="https://x.com/home",
+    )
+
+    class _StubVerifyProv:
+        async def verify_session(self, ctx: XExecutionContext) -> XConnectionStatus:
+            return XConnectionStatus(
+                provider_id="twifork",
+                state=XConnectionState.CONNECTED_READ_ONLY,
+                connected_account_id="acct_restart_99",
+                connected_account_handle="@restarted",
+                read_verified=True,
+                write_verified=False,
+            )
+
+    br_p2 = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+    lc_p2 = XAccountLifecycleManager(
+        crypto=vault,
+        permission_authority=perm_auth,
+        credential_broker=broker,
+        browser_handoff_bridge=br_p2,
+    )
+    assert sess.handoff_id not in lc_p2.handoff_service._sessions
+    status_done = asyncio.run(
+        lc_p2.complete_handoff_and_validate(
+            handoff_id=sess.handoff_id,
+            tenant_id=t1,
+            owner_id=u1,
+            workspace_id=ws1,
+            provider=_StubVerifyProv(),  # type: ignore[arg-type]
+            purpose="chat",
+        )
+    )
+    assert status_done.state == XConnectionState.CONNECTED_READ_ONLY

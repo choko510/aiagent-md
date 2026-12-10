@@ -435,6 +435,55 @@ class PostgresBrowserHandoffBridge:
                 provider_id=binding.provider_id,
             )
 
+    def rehydrate_handoff_session(
+        self,
+        handoff_id: str,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str = "default",
+    ) -> Any | None:
+        """Rehydrate an XHandoffSession from durable PostgreSQL binding across API restarts/workers (R16-DUR-01)."""
+        from aiagent_connectors.x_v2.auth_lifecycle import X_LOGIN_URL, XHandoffSession
+        from aiagent_connectors.x_v2.contracts import XConnectionState
+
+        try:
+            with self._db.tx(tenant=tenant_id) as c:
+                binding, _ = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=False)
+        except Exception:
+            binding = self._bindings.get(handoff_id)
+        if binding is None:
+            return None
+        if binding.tenant_id != tenant_id or binding.owner_id != owner_id or binding.workspace_id != workspace_id:
+            raise XProviderError(
+                XErrorCode.TENANT_ISOLATION_VIOLATION,
+                "Browser handoff session belongs to a different tenant/owner/workspace",
+                provider_id=binding.provider_id,
+            )
+        if binding.consumed:
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                f"Browser handoff {handoff_id!r} has already been consumed",
+                provider_id=binding.provider_id,
+            )
+        return XHandoffSession(
+            handoff_id=binding.handoff_id,
+            tenant_id=binding.tenant_id,
+            owner_id=binding.owner_id,
+            workspace_id=binding.workspace_id,
+            provider_id=binding.provider_id,
+            login_url=X_LOGIN_URL,
+            state=XConnectionState.WAITING_USER_LOGIN,
+            requested_scope="read",
+            session_mode="shared_serialized",
+            expected_account_id=None,
+            browser_session_id=binding.browser_session_id,
+            created_at=binding.expires_at,
+            expires_at=binding.expires_at,
+            written_permission_attested=False,
+            user_consent_attested=True,
+        )
+
     def _fetch_and_complete_sync(
         self,
         handoff_id: str,
@@ -444,6 +493,15 @@ class PostgresBrowserHandoffBridge:
         browser_session_id: str | None = None,
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
+        deferred_error: XProviderError | None = None
+        mark_consumed_local = False
+        nonce = b""
+        ciphertext = b""
+        key_id = ""
+        sha_hex = ""
+        task_id = ""
+        binding: HandoffBinding | None = None
+
         with self._db.tx(tenant=tenant_id) as c:
             pg_binding: HandoffBinding | None = None
             pg_row_id: str | None = None
@@ -480,25 +538,30 @@ class PostgresBrowserHandoffBridge:
                     )
                 exp_dt = parse_utc_iso(binding.expires_at)
                 if exp_dt is None or self._clock() >= exp_dt:
+                    # Persist revocation AND abort expired browser session cleanly before raising (R16-DUR-02)
                     c.execute(
                         "UPDATE agent.connector_connections SET status='revoked', updated_at=now(), version=version+1"
                         " WHERE tenant_id=%s AND id=%s",
                         (tenant_id, pg_row_id),
                     )
-                    raise XProviderError(
+                    c.execute(
+                        "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
+                        (binding.tenant_id, binding.browser_session_id, binding.owner_id),
+                    ).fetchone()
+                    mark_consumed_local = True
+                    deferred_error = XProviderError(
                         XErrorCode.AUTH_EXPIRED,
                         f"Browser handoff {handoff_id!r} has expired",
                         provider_id=binding.provider_id,
                     )
-                # Atomic single-use consumption in PostgreSQL
-                c.execute(
-                    "UPDATE agent.connector_connections SET status='disconnected', updated_at=now(), version=version+1"
-                    " WHERE tenant_id=%s AND id=%s",
-                    (tenant_id, pg_row_id),
-                )
-                binding.consumed = True
-                if handoff_id in self._bindings:
-                    self._bindings[handoff_id].consumed = True
+                else:
+                    # Atomic single-use consumption in PostgreSQL
+                    c.execute(
+                        "UPDATE agent.connector_connections SET status='disconnected', updated_at=now(), version=version+1"
+                        " WHERE tenant_id=%s AND id=%s",
+                        (tenant_id, pg_row_id),
+                    )
+                    mark_consumed_local = True
             else:
                 binding = self._get_verified_binding(
                     handoff_id,
@@ -507,41 +570,55 @@ class PostgresBrowserHandoffBridge:
                     browser_session_id=browser_session_id,
                     workspace_id=workspace_id,
                 )
+                mark_consumed_local = True
+
+            if deferred_error is None:
+                assert binding is not None
+                row = c.execute(
+                    "SELECT task_id, storage_state_nonce, storage_state_ciphertext,"
+                    " storage_state_key_id, storage_state_sha256"
+                    " FROM agent.browser_sessions"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s AND closed_at IS NULL",
+                    (binding.tenant_id, binding.owner_id, binding.browser_session_id),
+                ).fetchone()
+                if row is None or row.get("storage_state_ciphertext") is None:
+                    # Commit disconnect + abort cleanly before raising (R16-DUR-02)
+                    c.execute(
+                        "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
+                        (binding.tenant_id, binding.browser_session_id, binding.owner_id),
+                    ).fetchone()
+                    deferred_error = XProviderError(
+                        XErrorCode.LOGIN_REQUIRED,
+                        "No encrypted browser storage_state found for handoff session",
+                        provider_id=binding.provider_id,
+                    )
+                else:
+                    nonce = bytes(row["storage_state_nonce"])
+                    ciphertext = bytes(row["storage_state_ciphertext"])
+                    key_id = str(row["storage_state_key_id"])
+                    sha_hex = str(row["storage_state_sha256"])
+                    task_id = str(row["task_id"])
+
+                    # Complete takeover transition, then immediately wipe storage & close session so cookies do not linger.
+                    c.execute(
+                        "SELECT generation, goal_revision, lease_epoch, state, mode"
+                        " FROM agent.browser_session_takeover_complete(%s,%s,%s)",
+                        (binding.tenant_id, binding.browser_session_id, binding.owner_id),
+                    ).fetchone()
+                    c.execute(
+                        "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
+                        (binding.tenant_id, binding.browser_session_id, binding.owner_id),
+                    ).fetchone()
+
+        # Transaction committed cleanly! Update local cache and raise any deferred error.
+        if mark_consumed_local:
+            if binding is not None:
                 binding.consumed = True
-            row = c.execute(
-                "SELECT task_id, storage_state_nonce, storage_state_ciphertext,"
-                " storage_state_key_id, storage_state_sha256"
-                " FROM agent.browser_sessions"
-                " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s AND closed_at IS NULL",
-                (binding.tenant_id, binding.owner_id, binding.browser_session_id),
-            ).fetchone()
-            if row is None or row.get("storage_state_ciphertext") is None:
-                c.execute(
-                    "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
-                    (binding.tenant_id, binding.browser_session_id, binding.owner_id),
-                )
-                raise XProviderError(
-                    XErrorCode.LOGIN_REQUIRED,
-                    "No encrypted browser storage_state found for handoff session",
-                    provider_id=binding.provider_id,
-                )
-
-            nonce = bytes(row["storage_state_nonce"])
-            ciphertext = bytes(row["storage_state_ciphertext"])
-            key_id = str(row["storage_state_key_id"])
-            sha_hex = str(row["storage_state_sha256"])
-            task_id = str(row["task_id"])
-
-            # Complete takeover transition, then immediately wipe storage & close session so cookies do not linger.
-            c.execute(
-                "SELECT generation, goal_revision, lease_epoch, state, mode"
-                " FROM agent.browser_session_takeover_complete(%s,%s,%s)",
-                (binding.tenant_id, binding.browser_session_id, binding.owner_id),
-            ).fetchone()
-            c.execute(
-                "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
-                (binding.tenant_id, binding.browser_session_id, binding.owner_id),
-            ).fetchone()
+            if handoff_id in self._bindings:
+                self._bindings[handoff_id].consumed = True
+        if deferred_error is not None:
+            raise deferred_error
+        assert binding is not None
 
         return decrypt_browser_storage_state(
             nonce=nonce,

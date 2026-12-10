@@ -360,6 +360,8 @@ def build_x_settings_declarative_ir(status_payload: dict[str, Any]) -> dict[str,
     )
 
     for mon in status_payload.get("monitors", []):
+        if len(root_children) >= 64 or len(canonical_actions) >= 64:
+            break
         sid = str(mon.get("subscription_id", "")).replace("-", "_")
         if not sid:
             continue
@@ -378,9 +380,7 @@ def build_x_settings_declarative_ir(status_payload: dict[str, Any]) -> dict[str,
             {
                 "id": mtext_id,
                 "kind": "Text",
-                "props": {
-                    "text": f"status={mon.get('status', 'unknown')} mode={mon.get('delivery_mode', 'polling')}"
-                },
+                "props": {"text": f"status={mon.get('status', 'unknown')} mode={mon.get('delivery_mode', 'polling')}"},
             }
         )
         canonical_actions.append(

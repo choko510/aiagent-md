@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 import httpx
 from aiagent_core import config
+from aiagent_core.logging import register_secret
 
 from aiagent_connectors.credentials import CredentialVaultCrypto
 from aiagent_connectors.dispatcher import ForwardProxyConnectorTransport
@@ -40,7 +41,11 @@ from aiagent_connectors.x_v2.port import (
     XProviderRegistry,
     XProviderRouter,
 )
-from aiagent_connectors.x_v2.sentinel_transport import PermitVerifier, SentinelEgressPolicy
+from aiagent_connectors.x_v2.sentinel_transport import (
+    PermitVerifier,
+    SentinelEgressPolicy,
+    adapt_sentinel_permit_issuer,
+)
 from aiagent_connectors.x_v2.twifork_adapter import TwiForkProvider
 from aiagent_connectors.x_v2.twscrape_adapter import TwscrapeCredentials, TwscrapeProvider
 from aiagent_connectors.x_v2.write_controller import XControlledWriteController
@@ -215,6 +220,7 @@ def _build_official_api_transport_fetch(
                 capability=query.capability,
             )
         bearer_token = await _resolve_bearer_token(ctx, query.capability)
+        register_secret(bearer_token)
 
         params: dict[str, Any] = {
             "query": query.query or "",
@@ -255,11 +261,12 @@ def _build_official_api_transport_fetch(
             host_header="api.x.com",
             headers=headers,
             body=None,
-            permit=issued_permit,
+            permit=issued_permit or "",
             timeout_s=query.budget.timeout_s,
-            max_bytes=query.budget.max_response_bytes,
+            max_response_bytes=query.budget.max_response_bytes,
+            expected_origin="https://api.x.com",
         )
-        status = int(getattr(resp, "status_code", 500))
+        status = int(getattr(resp, "status", getattr(resp, "status_code", 500)))
         raw_body = getattr(resp, "body", b"")
         if status == 401:
             raise XProviderError(
@@ -463,11 +470,12 @@ def build_x_connector_bundle(
     if egress_policy is not None:
         eff_policy = egress_policy
     else:
+        adapted_permit_issuer = adapt_sentinel_permit_issuer(permit_issuer)
         eff_policy = SentinelEgressPolicy(
             require_permit=True,
             permit_verifier=permit_verifier,
             egress_proxy_url=eff_proxy,
-            permit_issuer=permit_issuer,
+            permit_issuer=adapted_permit_issuer,
             require_forward_proxy=(eff_profile == "production"),
         )
 

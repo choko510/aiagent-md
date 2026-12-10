@@ -63,10 +63,16 @@ class _StubOfficialTransport:
         host_header: str,
         headers: dict[str, str],
         body: bytes | None,
-        permit: Any,
+        permit: str,
         timeout_s: float,
-        max_bytes: int,
+        max_response_bytes: int,
+        expected_origin: str,
+        allow_insecure_for_tests: bool = False,
     ) -> Any:
+        from aiagent_connectors.dispatcher import HttpTransportResponse
+
+        assert expected_origin == "https://api.x.com"
+        assert max_response_bytes > 0
         self._calls.append(
             {
                 "method": method,
@@ -74,12 +80,14 @@ class _StubOfficialTransport:
                 "host": host_header,
                 "permit": permit,
                 "auth": headers.get("Authorization"),
+                "expected_origin": expected_origin,
+                "max_response_bytes": max_response_bytes,
             }
         )
-
-        class _Resp:
-            status_code = 200
-            body = json.dumps(
+        return HttpTransportResponse(
+            status=200,
+            headers=(("content-type", "application/json"),),
+            body=json.dumps(
                 {
                     "data": [
                         {
@@ -97,9 +105,8 @@ class _StubOfficialTransport:
                     ],
                     "meta": {"result_count": 1},
                 }
-            ).encode("utf-8")
-
-        return _Resp()
+            ).encode("utf-8"),
+        )
 
 
 def test_e2e_01_composition_root_registers_all_three_real_providers_and_production_vault_guard(
@@ -658,3 +665,156 @@ def test_r16_real_product_startup_app_and_tool_gateway_composition_root(
         assert conn_exec.x_bundle.credential_broker is not None
     finally:
         db.close()
+
+
+def test_r16_lease_revoke_midflight_blocks_hop_and_real_sentinel_permit_issuer_and_discovery() -> None:
+    """R16-A2/A3/B-P0-1: Mid-flight lease.revoke() blocks outbound HTTP, real SentinelConnectorPermitIssuer adapts cleanly, and _has_active_x_v2_connection detects live lifecycle sessions."""
+    from aiagent_connectors.contracts import ConnectorScope
+    from aiagent_connectors.x_v2.contracts import XCapability, XConnectionState, XConnectionStatus, XResearchQuery
+    from aiagent_connectors.x_v2.sentinel_transport import (
+        SentinelEgressPolicy,
+        SentinelHttpxTransport,
+        adapt_sentinel_permit_issuer,
+    )
+    from aiagent_gateways.connector_executor import ConnectorToolExecutor
+    from aiagent_gateways.sentinel_port import SentinelConnectorPermitIssuer
+
+    seen_control_calls: list[tuple[Any, ...]] = []
+
+    class _FakeSentinelAuthority:
+        def authorize_connector_control(
+            self,
+            tenant_id: str,
+            owner_user_id: str,
+            workspace_id: str,
+            provider_id: str,
+            operation: str,
+            dest: Any,
+        ) -> str:
+            seen_control_calls.append((tenant_id, provider_id, operation, dest.host, dest.target_path))
+            return "cc.real_permit_token_123"
+
+    real_issuer = SentinelConnectorPermitIssuer(_FakeSentinelAuthority())
+    adapted = adapt_sentinel_permit_issuer(real_issuer)
+    assert adapted is not None
+    calls: list[dict[str, Any]] = []
+    bundle_official = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=real_issuer,
+        connector_transport=_StubOfficialTransport(calls),
+        official_token_resolver=lambda _c: "oauth2_bearer_from_broker",
+    )
+    ctx_off = XExecutionContext(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        user_consent_attested=True,
+        read_scope_granted=True,
+        credential_ref="ref_1",
+    )
+    res_off = asyncio.run(
+        bundle_official.router.execute(
+            XResearchQuery(capability=XCapability.SEARCH_POSTS, query="aiagent", preferred_provider="official_x_api"),
+            ctx_off,
+        )
+    )
+    assert len(res_off.posts) == 1
+    assert len(seen_control_calls) == 1
+    assert calls[0]["permit"] == "cc.real_permit_token_123"
+    assert calls[0]["expected_origin"] == "https://api.x.com"
+
+    perm_auth = XPermissionAuthority(
+        store=InMemoryXPermissionStore(),
+        admin_verifier=lambda t, u: t == "t1" and u == "admin1",
+    )
+    perm_auth.issue_permission(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        provider_id="twifork",
+        purpose="chat",
+        read_allowed=True,
+        write_allowed=False,
+        evidence_ref="ticket-revoke-1",
+        reviewed_by="admin1",
+        expires_at="2099-01-01T00:00:00Z",
+    )
+    bundle_tf = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=real_issuer,
+        permission_authority=perm_auth,
+    )
+    exec_stub = ConnectorToolExecutor.__new__(ConnectorToolExecutor)
+    exec_stub.x_bundle = bundle_tf
+    exec_stub.x_tool_dispatcher = bundle_tf.tool_dispatcher
+    scope = ConnectorScope(tenant_id="t1", owner_user_id="u1", workspace_id="ws1")
+    assert exec_stub._has_active_x_v2_connection(scope) is False
+
+    ho = bundle_tf.lifecycle.begin_handoff(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        provider_id="twifork",
+        user_consent_attested=True,
+        purpose="chat",
+    )
+
+    class _StubVerify:
+        async def verify_session(self, ctx: XExecutionContext) -> XConnectionStatus:
+            return XConnectionStatus(
+                provider_id="twifork",
+                state=XConnectionState.CONNECTED_READ_ONLY,
+                connected_account_id="acct_rev_1",
+                connected_account_handle="@revtester",
+                read_verified=True,
+                write_verified=False,
+            )
+
+    asyncio.run(
+        bundle_tf.lifecycle.complete_handoff_and_validate(
+            handoff_id=ho.handoff_id,
+            tenant_id="t1",
+            owner_id="u1",
+            workspace_id="ws1",
+            provider=_StubVerify(),  # type: ignore[arg-type]
+            storage_state={
+                "cookies": [
+                    {"name": "auth_token", "value": "a" * 40, "domain": ".x.com"},
+                    {"name": "ct0", "value": "b" * 32, "domain": ".x.com"},
+                ]
+            },
+        )
+    )
+    assert exec_stub._has_active_x_v2_connection(scope) is True
+
+    async def _check_revoke() -> None:
+        async with bundle_tf.lifecycle.acquire_provider_lease(
+            "t1", "u1", "twifork", scope="read", workspace_id="ws1"
+        ) as lease:
+            bundle_tf.lifecycle.validate_active_lease(lease, purpose="chat")
+            lease.revoke()
+            assert lease.is_revoked is True
+            sent = 0
+
+            def _mock_send(req: httpx.Request) -> httpx.Response:
+                nonlocal sent
+                sent += 1
+                return httpx.Response(200)
+
+            transport = SentinelHttpxTransport(
+                inner=httpx.MockTransport(_mock_send),
+                policy=SentinelEgressPolicy(require_permit=False, require_forward_proxy=False),
+                provider_id="twifork",
+                tenant_id="t1",
+                pre_send_validator=lambda _r: bundle_tf.lifecycle.validate_active_lease(lease, purpose="chat"),
+            )
+            with pytest.raises(XProviderError) as exc:
+                await transport.handle_async_request(httpx.Request("GET", "https://x.com/i/api/graphql/SearchTimeline"))
+            assert exc.value.code == XErrorCode.LOGIN_REQUIRED
+            assert sent == 0
+
+    asyncio.run(_check_revoke())

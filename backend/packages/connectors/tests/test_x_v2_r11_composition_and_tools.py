@@ -56,7 +56,9 @@ class _MockOfficialXTransport:
         body: bytes | None,
         permit: str | None,
         timeout_s: float,
-        max_bytes: int,
+        max_response_bytes: int,
+        expected_origin: str,
+        allow_insecure_for_tests: bool = False,
     ) -> _MockTransportResponse:
         self.calls.append(
             {

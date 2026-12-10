@@ -1545,7 +1545,11 @@ class TwscrapeProvider:
                         )
                     if self._lease_validator is not None:
                         self._lease_validator(active_lease, query.purpose, ctx)
-                    elif getattr(active_lease, "released", False) or getattr(active_lease, "is_expired", False):
+                    elif (
+                        getattr(active_lease, "is_released", False)
+                        or getattr(active_lease, "is_revoked", False)
+                        or getattr(active_lease, "is_expired", False)
+                    ) or getattr(active_lease, "is_expired", False):
                         raise XProviderError(
                             XErrorCode.LOGIN_REQUIRED,
                             "Credential lease released or expired before outbound HTTP send",

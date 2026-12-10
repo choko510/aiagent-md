@@ -56,6 +56,100 @@ PermitVerifier = Callable[[str, str, str, str], Awaitable[bool] | bool]
 PermitIssuer = Callable[[str, str, str, str], Awaitable[str] | str]
 
 
+def adapt_sentinel_permit_issuer(
+    sentinel_or_issuer: Any,
+    *,
+    default_owner_id: str = "system",
+    default_workspace_id: str = "default",
+    provider_id: str = "x_v2",
+) -> Callable[[str, str, str, str], Any] | None:
+    """Adapt SentinelConnectorPermitIssuer or Sentinel/LocalSentinel/SentinelRpcClient to PermitIssuerFn(tenant_id, method, host, path)."""
+    if sentinel_or_issuer is None:
+        return None
+    # Already a 4-arg callable (not a SentinelConnectorPermitIssuer or Sentinel object)
+    if (
+        callable(sentinel_or_issuer)
+        and not hasattr(sentinel_or_issuer, "issue")
+        and not hasattr(sentinel_or_issuer, "authorize_connector_control")
+    ):
+        fn: Callable[[str, str, str, str], Any] = sentinel_or_issuer
+        return fn
+
+    import asyncio as _asyncio
+    from dataclasses import dataclass as _dataclass
+
+    @_dataclass(frozen=True)
+    class _Scope:
+        tenant_id: str
+        owner_user_id: str
+        workspace_id: str
+
+    @_dataclass(frozen=True)
+    class _Dest:
+        scheme: str
+        host: str
+        port: int
+        method: str
+        target_path: str
+        body_sha256: str | None = None
+
+    # Case A: SentinelConnectorPermitIssuer (has async .issue(scope=, provider_id=, operation=, dest=))
+    if hasattr(sentinel_or_issuer, "issue") and callable(sentinel_or_issuer.issue):
+
+        async def _via_issuer(tenant_id: str, method: str, host: str, path: str) -> str:
+            scope = _Scope(
+                tenant_id=tenant_id,
+                owner_user_id=default_owner_id,
+                workspace_id=default_workspace_id,
+            )
+            dest = _Dest(
+                scheme="https",
+                host=host,
+                port=443,
+                method=method.upper(),
+                target_path=path or "/",
+            )
+            return str(
+                await sentinel_or_issuer.issue(
+                    scope=scope,
+                    provider_id=provider_id,
+                    operation=method.lower(),
+                    dest=dest,
+                )
+            )
+
+        return _via_issuer
+
+    # Case B: Raw Sentinel / LocalSentinel / SentinelRpcClient (has .authorize_connector_control)
+    if hasattr(sentinel_or_issuer, "authorize_connector_control") and callable(
+        sentinel_or_issuer.authorize_connector_control
+    ):
+
+        async def _via_sentinel(tenant_id: str, method: str, host: str, path: str) -> str:
+            dest = _Dest(
+                scheme="https",
+                host=host,
+                port=443,
+                method=method.upper(),
+                target_path=path or "/",
+            )
+            return str(
+                await _asyncio.to_thread(
+                    sentinel_or_issuer.authorize_connector_control,
+                    tenant_id,
+                    default_owner_id,
+                    default_workspace_id,
+                    provider_id,
+                    method.lower(),
+                    dest,
+                )
+            )
+
+        return _via_sentinel
+
+    return None
+
+
 @dataclass
 class SentinelEgressPolicy:
     """Strict egress enforcement policy for X SDK HTTP traffic."""
