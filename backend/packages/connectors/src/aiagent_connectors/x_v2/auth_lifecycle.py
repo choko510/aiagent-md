@@ -616,6 +616,7 @@ class _EncryptedVaultRecord:
     nonce: bytes
     ciphertext: bytes
     revoked: bool = False
+    pending_verify: bool = False
 
     def wipe(self) -> None:
         self.nonce = b""
@@ -826,6 +827,7 @@ class XAccountLifecycleManager:
         material: SecretMaterial,
         credential_ref: str | None = None,
         secret_version: int = 1,
+        pending_verify: bool = False,
     ) -> _EncryptedVaultRecord:
         ref = credential_ref or f"xcred_{uuid7()}"
         scope = ConnectorScope(
@@ -859,6 +861,7 @@ class XAccountLifecycleManager:
             nonce=nonce,
             ciphertext=ciphertext,
             revoked=False,
+            pending_verify=pending_verify,
         )
         self._vault[ref] = entry
         return entry
@@ -871,6 +874,7 @@ class XAccountLifecycleManager:
         workspace_id: str,
         credential_ref: str,
         provider_id: XProviderId,
+        required_scope: str = "read",
     ) -> tuple[_EncryptedVaultRecord, SecretMaterial]:
         entry = self._vault.get(credential_ref)
         if entry is None:
@@ -889,6 +893,12 @@ class XAccountLifecycleManager:
             raise XProviderError(
                 XErrorCode.AUTH_EXPIRED,
                 "X credential has been revoked and wiped",
+                provider_id=provider_id,
+            )
+        if entry.pending_verify and required_scope != "verify":
+            raise XProviderError(
+                XErrorCode.LOGIN_REQUIRED,
+                "Pending X credential has not been verified yet",
                 provider_id=provider_id,
             )
         scope = ConnectorScope(
@@ -1107,6 +1117,9 @@ class XAccountLifecycleManager:
                     owner_id=owner_id,
                     workspace_id=workspace_id,
                 )
+                rec_key_pre = self._record_key(tenant_id, owner_id, workspace_id, peek_session.provider_id)
+                if rec_key_pre not in self._records and self._credential_broker is not None:
+                    self._hydrate_record_from_broker(tenant_id, owner_id, workspace_id, peek_session.provider_id)
                 rehydrated_rec = self._get_or_create_record(tenant_id, owner_id, workspace_id, peek_session.provider_id)
                 if rehydrated_rec.state == XConnectionState.DISCONNECTED:
                     rehydrated_rec.state = XConnectionState.WAITING_USER_LOGIN
@@ -1202,6 +1215,7 @@ class XAccountLifecycleManager:
                     workspace_id=workspace_id,
                 )
             except BaseException:
+                _finalize_bridge(False)
                 self.handoff_service.consume_handoff(handoff_id)
                 if not had_healthy_conn:
                     record.read_enabled = False
@@ -1288,6 +1302,7 @@ class XAccountLifecycleManager:
                     provider_scope=provider_scope,
                     material=material,
                     secret_version=next_version,
+                    pending_verify=True,
                 )
                 active_credential_ref = vault_entry.credential_ref
                 active_secret_version = vault_entry.secret_version
@@ -1303,11 +1318,13 @@ class XAccountLifecycleManager:
                     credential_ref=active_credential_ref,
                 )
 
-            # Bind pending credential ref on record so acquire_provider_lease(scope='verify') can lease it.
-            record.credential_ref = active_credential_ref
-            record.credential_version = active_secret_version
-            record.session_mode = session.session_mode
-            record.purpose = eff_purpose
+            # Bind pending credential ref only if no healthy connection is currently active;
+            # on re-login, verify_ctx carries active_credential_ref without disturbing live healthy reads.
+            if not had_healthy_conn:
+                record.credential_ref = active_credential_ref
+                record.credential_version = active_secret_version
+                record.session_mode = session.session_mode
+                record.purpose = eff_purpose
 
             verify_ctx = XExecutionContext(
                 tenant_id=tenant_id,
@@ -1398,6 +1415,8 @@ class XAccountLifecycleManager:
             else:
                 self._wipe_vault_entry(old_ref)
 
+        if active_credential_ref in self._vault:
+            self._vault[active_credential_ref].pending_verify = False
         record.connected_account_id = verified_account_id
         record.connected_username = verified_status.connected_username
         record.credential_ref = active_credential_ref
@@ -1656,7 +1675,7 @@ class XAccountLifecycleManager:
                             "Missing credential_ref for active X connection",
                             provider_id=provider_id,
                         )
-                    if credential_ref is not None and record.credential_ref != credential_ref:
+                    if credential_ref is not None and scope != "verify" and record.credential_ref != credential_ref:
                         raise XProviderError(
                             XErrorCode.TENANT_ISOLATION_VIOLATION,
                             "Requested credential_ref does not match connection binding",
@@ -1692,6 +1711,7 @@ class XAccountLifecycleManager:
                             workspace_id=workspace_id,
                             credential_ref=active_ref,
                             provider_id=provider_id,
+                            required_scope=("verify" if scope == "verify" else "read"),
                         )
                         if (
                             expected_credential_version is not None

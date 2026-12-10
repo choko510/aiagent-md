@@ -321,7 +321,9 @@ class PostgresBrowserHandoffBridge:
                     pg_binding, _ = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=False)
                 if pg_binding is not None:
                     binding = pg_binding
-            except Exception:
+            except Exception as exc:
+                if not _is_non_pg_double_error(exc):
+                    raise
                 binding = None
         if binding is None:
             raise XProviderError(
@@ -361,7 +363,9 @@ class PostgresBrowserHandoffBridge:
                     owner_id=owner_id,
                     workspace_id=workspace_id,
                 )
-            except Exception:
+            except Exception as exc:
+                if not _is_non_pg_double_error(exc):
+                    raise
                 binding.consumed = True
             raise XProviderError(
                 XErrorCode.AUTH_EXPIRED,

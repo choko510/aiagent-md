@@ -1446,6 +1446,55 @@ def test_r18_03_expired_handoff_relogin_preservation_and_cancellation(
     assert preserved.state == XConnectionState.CONNECTED_READ_ONLY
     assert preserved.connected_account_id == "987654321"
 
+    # 3b. Same mismatched re-login completed on a freshly restarted worker MUST also preserve healthy connection!
+    s_re2 = bundle.browser_handoff_bridge.provision_handoff_browser_session(
+        tenant_id=t1, owner_id=u1, workspace_id=ws1, provider_id="twifork", purpose="chat"
+    )
+    h_re2 = bundle.lifecycle.begin_handoff(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        browser_session_id=s_re2,
+        written_permission_attested=True,
+        user_consent_attested=True,
+        expected_account_id="987654321",
+        purpose="chat",
+    )
+    _store_encrypted_browser_storage_state(
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s_re2,
+        auth_token="6" * 40,
+        ct0="7" * 32,
+    )
+    bundle_worker2 = build_x_connector_bundle(
+        profile="test",
+        db=api_db,
+        crypto=vault,
+        egress_policy=policy,
+        egress_proxy_url="http://127.0.0.1:18080",
+        browser_handoff_bridge=PostgresBrowserHandoffBridge(db=api_db, storage_keyring=storage_keyring),
+    )
+    with pytest.raises(XProviderError) as exc_re2:
+        asyncio.run(
+            bundle_worker2.lifecycle.complete_handoff_and_validate(
+                handoff_id=h_re2.handoff_id,
+                tenant_id=t1,
+                owner_id=u1,
+                workspace_id=ws1,
+                provider=bundle_worker2.registry.get("twifork"),
+                expected_account_id="987654321",
+                purpose="chat",
+            )
+        )
+    assert exc_re2.value.code == XErrorCode.NEEDS_REAUTH
+    preserved_w2 = bundle_worker2.lifecycle.get_ui_status(t1, u1, "twifork", workspace_id=ws1)
+    assert preserved_w2.state == XConnectionState.CONNECTED_READ_ONLY
+    assert preserved_w2.read_enabled is True
+
     # 4. CancelledError during verify_session revokes pending credential & handoff
     s_can = bundle.browser_handoff_bridge.provision_handoff_browser_session(
         tenant_id=t1, owner_id=u1, workspace_id=ws1, provider_id="twifork", purpose="chat"
