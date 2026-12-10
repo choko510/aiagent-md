@@ -1690,6 +1690,27 @@ impl DeviceService {
         Ok(())
     }
 
+    pub fn active_wss_epoch(&self) -> u64 {
+        self.supervisor.active_wss_epoch()
+    }
+
+    /// Stops all background execution, cancels active WSS/dispatch handles, clears pending
+    /// pairing & workspace caches, and disconnects/pauses local state when the UI logs out.
+    pub fn on_ui_logout(&self) -> Result<DeviceSnapshot, ServiceError> {
+        self.supervisor.shutdown_all();
+        if let Ok(mut pending) = self.pending_pairing.lock() {
+            *pending = None;
+        }
+        self.with_core(|c| {
+            c.driver_ctx.workspace_cache.invalidate_all();
+            c.disconnect_local()?;
+            c.audit
+                .push("UI_LOGOUT: stopped old account background execution".to_owned());
+            let _ = c.persist_control();
+            Ok::<_, ServiceError>(c.snapshot())
+        })?
+    }
+
     pub fn disconnect_local(&self) -> Result<DeviceSnapshot, ServiceError> {
         if let Some(ctrl) = self.supervisor.live_control_handle() {
             ctrl.trigger_disconnect();

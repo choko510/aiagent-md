@@ -11,7 +11,7 @@ use aiagent_device_core::identity::{DeviceIdentity, IdentityBinding, IdentitySto
 use aiagent_device_core::pairing_session::{PairingBootstrap, PairingSession};
 use aiagent_device_core::session::{DeviceSession, InboundSessionMessage};
 use aiagent_device_exec::CancelToken;
-use aiagent_device_transport::ServerVerifiedSocket;
+use aiagent_device_transport::{parse_ca_pin_sha256, validate_explicit_wss_endpoint, ServerVerifiedSocket};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,6 +55,7 @@ fn now_ms() -> u64 {
 pub struct WssEndpointConfig {
     pub connect_url: String,
     pub pair_url: Option<String>,
+    pub ca_pin_sha256: Option<String>,
     pub heartbeat_interval: Duration,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
@@ -64,16 +65,12 @@ pub struct WssEndpointConfig {
 
 impl WssEndpointConfig {
     pub fn production(connect_url: String) -> Result<Self, &'static str> {
-        let trimmed = connect_url.trim().to_string();
-        if !trimmed.starts_with("wss://")
-            || trimmed.len() <= "wss://".len()
-            || trimmed.chars().any(char::is_whitespace)
-        {
-            return Err("INVALID_WSS_ENDPOINT");
-        }
+        let trimmed = validate_explicit_wss_endpoint(connect_url.trim())
+            .map_err(|_| "INVALID_WSS_ENDPOINT")?;
         Ok(Self {
             connect_url: trimmed,
             pair_url: None,
+            ca_pin_sha256: None,
             heartbeat_interval: Duration::from_secs(5),
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(30),
@@ -83,14 +80,23 @@ impl WssEndpointConfig {
     }
 
     pub fn with_pair_url(mut self, pair_url: String) -> Result<Self, &'static str> {
-        let trimmed = pair_url.trim().to_string();
-        if !trimmed.starts_with("wss://")
-            || trimmed.len() <= "wss://".len()
-            || trimmed.chars().any(char::is_whitespace)
-        {
-            return Err("INVALID_WSS_PAIR_ENDPOINT");
-        }
+        let trimmed = validate_explicit_wss_endpoint(pair_url.trim())
+            .map_err(|_| "INVALID_WSS_PAIR_ENDPOINT")?;
         self.pair_url = Some(trimmed);
+        Ok(self)
+    }
+
+    pub fn with_ca_pin_sha256(mut self, pin: Option<String>) -> Result<Self, &'static str> {
+        match pin {
+            Some(raw) if !raw.trim().is_empty() => {
+                let normalized = raw.trim().to_ascii_lowercase();
+                parse_ca_pin_sha256(&normalized).map_err(|_| "INVALID_CA_PIN_SHA256")?;
+                self.ca_pin_sha256 = Some(normalized);
+            }
+            _ => {
+                self.ca_pin_sha256 = None;
+            }
+        }
         Ok(self)
     }
 
@@ -106,11 +112,15 @@ impl WssEndpointConfig {
             roots
                 .add(rustls::pki_types::CertificateDer::from(der.clone()))
                 .map_err(|_| "INVALID_TEST_CA_DER".to_string())?;
-            return ServerVerifiedSocket::connect_with_test_ca(url, roots)
-                .await
-                .map_err(|e| format!("WSS_CONNECT_FAILED:{e:?}"));
+            return ServerVerifiedSocket::connect_with_test_ca_and_pin(
+                url,
+                roots,
+                self.ca_pin_sha256.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("WSS_CONNECT_FAILED:{e:?}"));
         }
-        ServerVerifiedSocket::connect(url)
+        ServerVerifiedSocket::connect_with_pin(url, self.ca_pin_sha256.as_deref())
             .await
             .map_err(|e| format!("WSS_CONNECT_FAILED:{e:?}"))
     }

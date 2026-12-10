@@ -195,10 +195,17 @@ pub fn validate_wss_endpoint(endpoint: &str) -> Result<String, ServiceError> {
     let parsed = Url::parse(&ep).map_err(|_| {
         ServiceError::recoverable("INVALID_WSS_ENDPOINT", "endpoint failed URL parsing")
     })?;
-    if parsed.scheme() != "wss" || parsed.host_str().is_none() {
+    if ep.len() > 2048
+        || parsed.scheme() != "wss"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return Err(ServiceError::recoverable(
             "INVALID_WSS_ENDPOINT",
-            "endpoint must use wss:// with a valid host",
+            "endpoint must be an explicit wss:// URL with a valid host and no credentials, query, or fragment",
         ));
     }
     Ok(ep)

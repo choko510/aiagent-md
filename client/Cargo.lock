@@ -240,6 +240,8 @@ version = "0.1.0"
 dependencies = [
  "aiagent-device-core",
  "aiagent-device-drivers",
+ "aiagent-device-ipc",
+ "client-device-bridge",
  "getrandom 0.2.17",
  "libc",
  "serde",
@@ -259,6 +261,7 @@ dependencies = [
  "futures-util",
  "rcgen",
  "rustls",
+ "sha2",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
