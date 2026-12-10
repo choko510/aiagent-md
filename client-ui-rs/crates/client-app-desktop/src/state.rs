@@ -21,7 +21,7 @@ use crate::product_bridge::{
     load_persisted_ui_state, make_login_action, save_persisted_ui_state,
 };
 use crate::sample_data::{build_offline_dataset, sample_preview_surface};
-use crate::shell::{DesktopPlatformV2ShellState, DesktopShellRenderTelemetry, render_desktop_platform_v2_shell, render_trusted_desktop_shell_bar};
+use crate::shell::{DesktopPlatformV2ShellState, DesktopShellRenderTelemetry, render_desktop_platform_v2_shell, render_desktop_slot, render_trusted_desktop_shell_bar};
 use crate::studio_panel::{DesktopStudioV2Controller, StudioPanelState};
 use crate::virtualizer::MessageVirtualizer;
 use crate::workspace_links::{
@@ -489,6 +489,10 @@ impl DesktopAppState {
                 context,
                 message,
             } => {
+                if context == "studio_v2" {
+                    self.studio_v2.apply_server_error(&message);
+                    self.platform_v2_shell.sync_from_controller(&self.studio_v2);
+                }
                 if matches!(context.as_str(), "sync" | "connect" | "login_sync") {
                     self.live_sync_pending = false;
                     self.clear_live_projection_on_failure();
@@ -787,6 +791,16 @@ impl DesktopAppState {
                 self.sse_queue.set_revocation_epoch(rev_epoch);
                 if let Some(banner) = &self.studio_panel.status_banner {
                     self.status_notice = banner.clone();
+                }
+            }
+            BridgeEvent::StudioV2Outcome { outcome, .. } => {
+                self.studio_v2.apply_server_outcome(&outcome);
+                self.platform_v2_shell.sync_from_controller(&self.studio_v2);
+                let rev_epoch = self.studio_v2.revocation_epoch;
+                self.observe_panel.on_revocation_epoch(rev_epoch);
+                self.sse_queue.set_revocation_epoch(rev_epoch);
+                if let Some(msg) = &self.studio_v2.status_message {
+                    self.status_notice = msg.clone();
                 }
             }
             BridgeEvent::ModelsLoaded { catalog, .. } => {
@@ -1237,8 +1251,20 @@ impl DesktopAppState {
                 });
                 ui.add_space(6.0);
 
+                self.platform_v2_shell.sync_from_controller(&self.studio_v2);
+                let avail_w = ui.available_width().max(320.0) as u32;
+                self.platform_v2_shell.set_viewport_width_px(avail_w);
+                let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::NotificationsItems);
+                let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::CommandPalette);
+                let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::NavigationItems);
+
                 match self.center_view {
                     CenterView::Messages => {
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::HomeLayout);
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::HomeWidgets);
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatHeaderWidgets);
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatHeaderActions);
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::AppRoutes);
                         let (chat_tel, intents) = render_chat_center_panel(
                             ui,
                             &mut self.core,
@@ -1260,6 +1286,13 @@ impl DesktopAppState {
                         telemetry.visible_message_count = chat_tel.visible_message_count;
                         telemetry.rendered_surface_outputs = chat_tel.rendered_surface_outputs;
                         pending_chat_intents = intents;
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatMessageActions);
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatMessageFooter);
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ComposerActions);
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ComposerShortcuts);
+                        if self.platform_v2_shell.is_narrow_viewport() {
+                            let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::MobileBottomNavigation);
+                        }
                     }
                     CenterView::Activity => {
                         let act_tel = render_activity_panel(ui, &self.activity_panel, &self.invariants);
@@ -1394,13 +1427,27 @@ impl DesktopAppState {
                         let _art_tel = render_artifact_panel(ui, &self.artifact_panel, &self.invariants);
                     }
                     CenterView::Studio => {
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::SettingsSections);
                         let _v2_shell_tel = render_desktop_platform_v2_shell(
                             &ctx,
                             ui,
                             &mut self.platform_v2_shell,
                         );
                         ui.separator();
-                        let _v2_studio_tel = self.studio_v2.render(ui);
+                        let v2_studio_tel = self.studio_v2.render(ui);
+                        self.platform_v2_shell.sync_from_controller(&self.studio_v2);
+                        for v2_cmd in v2_studio_tel.dispatched_commands {
+                            if self.is_live_mode {
+                                self.bridge.send(BridgeCommand::ExecuteStudioV2 {
+                                    session_epoch: self.core.session.scope.session_epoch,
+                                    command: v2_cmd,
+                                });
+                            } else {
+                                self.studio_v2.apply_server_error(
+                                    "Platform 2.0 server commands require a live backend connection (--server).",
+                                );
+                            }
+                        }
                         ui.separator();
                         let studio_tel = self.studio_panel.render(ui, &self.theme, &self.invariants);
                         for cmd in studio_tel.emitted_commands {
@@ -1416,6 +1463,8 @@ impl DesktopAppState {
                         }
                     }
                     CenterView::WorkspaceLinks => {
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::WorkspaceDashboard);
+                        let _ = render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::WorkspacePanels);
                         let wl_tel = render_workspace_links_panel(ui, &self.workspace_links, &self.invariants);
                         for act in wl_tel.actions {
                             match act {

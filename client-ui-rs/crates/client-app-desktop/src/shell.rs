@@ -115,6 +115,8 @@ pub struct DesktopPlatformV2ShellState {
     pub safe_mode_reason: Option<String>,
     pub surface_state: SurfaceV2RenderState,
     pub active_slot_order: Vec<SlotId>,
+    pub viewport_width_px: u32,
+    pub host_mutations: Vec<DesktopHostMutation>,
 }
 
 impl Default for DesktopPlatformV2ShellState {
@@ -144,15 +146,9 @@ impl DesktopPlatformV2ShellState {
             safe_start: WholeConfigSafeStart::default(),
             safe_mode_reason: None,
             surface_state: SurfaceV2RenderState::default(),
-            active_slot_order: vec![
-                SlotId::ChatHeaderWidgets,
-                SlotId::ChatHeaderActions,
-                SlotId::ChatMessageActions,
-                SlotId::ComposerActions,
-                SlotId::WorkspacePanels,
-                SlotId::HomeLayout,
-                SlotId::NotificationsItems,
-            ],
+            active_slot_order: SlotId::ALL.to_vec(),
+            viewport_width_px: 1280,
+            host_mutations: Vec::new(),
         }
     }
 
@@ -185,7 +181,7 @@ impl DesktopPlatformV2ShellState {
     pub fn recompose(&mut self) {
         let ctx = CompositionContext {
             platform: "desktop".to_string(),
-            viewport_width_px: 1280,
+            viewport_width_px: self.viewport_width_px,
             theme_fg_hex: self.theme_v2.tokens.foreground.clone(),
             theme_bg_hex: self.theme_v2.tokens.background.clone(),
             ..CompositionContext::default()
@@ -316,4 +312,161 @@ pub fn render_desktop_platform_v2_shell(
     }
 
     telemetry
+}
+
+/// Non-protected host UI mutation operation (`append`, `insert`, `move`, `hide`, `replace`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopHostMutationOp {
+    Append,
+    Insert,
+    Move,
+    Hide,
+    Replace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopHostMutation {
+    pub extension_id: String,
+    pub target_anchor: String,
+    pub op: DesktopHostMutationOp,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DesktopSlotRenderResult {
+    pub slot: Option<SlotId>,
+    pub rendered_nodes: usize,
+    pub rendered_extension_ids: Vec<String>,
+    pub triggered_actions: Vec<(String, String)>,
+}
+
+impl DesktopPlatformV2ShellState {
+    /// Synchronizes this shell view from the single authoritative `DesktopStudioV2Controller`
+    /// so Extension Host slots and Studio 2.0 never drift out of sync.
+    pub fn sync_from_controller(&mut self, ctrl: &crate::studio_panel::DesktopStudioV2Controller) {
+        self.theme_v2 = ctrl.theme_v2.clone();
+        self.candidates = ctrl.candidates.clone();
+        self.composition_plan = ctrl.composition_plan.clone();
+        self.safe_start = ctrl.safe_start.clone();
+        self.safe_mode_reason = ctrl.safe_mode_reason.clone();
+    }
+
+    /// Updates viewport width for responsive narrow/wide adaptation (`< 768px` enables narrow mode).
+    pub fn set_viewport_width_px(&mut self, width_px: u32) {
+        if self.viewport_width_px != width_px {
+            self.viewport_width_px = width_px;
+            self.recompose();
+        }
+    }
+
+    #[must_use]
+    pub const fn is_narrow_viewport(&self) -> bool {
+        self.viewport_width_px < 768
+    }
+
+    /// Applies a non-protected host UI mutation (`append`, `insert`, `move`, `hide`, `replace`).
+    /// Strictly rejects any mutation targeting `protected.*` or `trusted_shell.*`.
+    pub fn apply_host_mutation(&mut self, mutation: DesktopHostMutation) -> Result<(), String> {
+        let lower = mutation.target_anchor.to_ascii_lowercase();
+        if lower.starts_with("protected.")
+            || lower.starts_with("trusted_shell.")
+            || lower.contains("approval")
+            || lower.contains("emergency")
+        {
+            return Err(format!(
+                "protected_host_mutation_rejected: target '{}' is immutable",
+                mutation.target_anchor
+            ));
+        }
+        self.host_mutations.push(mutation);
+        Ok(())
+    }
+
+    /// Restores all non-protected host mutations back to standard desktop UI.
+    pub fn restore_standard_host_mutations(&mut self) {
+        self.host_mutations.clear();
+    }
+
+    #[must_use]
+    pub fn is_anchor_hidden(&self, anchor: &str) -> bool {
+        self.host_mutations
+            .iter()
+            .rev()
+            .find(|m| m.target_anchor == anchor)
+            .is_some_and(|m| m.op == DesktopHostMutationOp::Hide)
+    }
+}
+
+/// Renders a single Platform 2.0 `SlotId` directly inside its real product UI anchor.
+/// Returns empty telemetry when Safe Mode is active or no extension targets `slot`.
+pub fn render_desktop_slot(
+    ui: &mut egui::Ui,
+    state: &mut DesktopPlatformV2ShellState,
+    slot: SlotId,
+) -> DesktopSlotRenderResult {
+    if state.safe_start.in_safe_mode {
+        return DesktopSlotRenderResult::default();
+    }
+    let Some(plan) = state.composition_plan.slot_plans.get(&slot).cloned() else {
+        return DesktopSlotRenderResult::default();
+    };
+    if plan.visible.is_empty() {
+        return DesktopSlotRenderResult::default();
+    }
+
+    let mut surface_lookup: HashMap<(&str, &str), &client_ui_model::SurfaceV2> = HashMap::new();
+    for cand in &state.candidates {
+        if !cand.enabled {
+            continue;
+        }
+        for surf in &cand.manifest.surfaces {
+            surface_lookup.insert(
+                (cand.manifest.extension_id.as_str(), surf.surface_id.as_str()),
+                surf,
+            );
+        }
+    }
+
+    let mut strip_items: Vec<SlotStripItem<'_>> = Vec::new();
+    for contrib in &plan.visible {
+        let Some(sid) = contrib.surface_id.as_deref() else {
+            continue;
+        };
+        if let Some(surface) = surface_lookup.get(&(contrib.extension_id.as_str(), sid)) {
+            strip_items.push(SlotStripItem {
+                extension_id: contrib.extension_id.as_str(),
+                display_name: contrib.provenance_display_name.as_str(),
+                surface,
+            });
+        }
+    }
+    if strip_items.is_empty() {
+        return DesktopSlotRenderResult::default();
+    }
+
+    let mut result = DesktopSlotRenderResult {
+        slot: Some(slot),
+        ..Default::default()
+    };
+    let strip_out = render_extension_slot_strip(
+        ui,
+        slot,
+        &strip_items,
+        &state.theme_v2,
+        &mut state.surface_state,
+    );
+    result.rendered_nodes = strip_out.total_rendered_nodes;
+    result.triggered_actions = strip_out.triggered_actions;
+    for item in &strip_items {
+        if !result
+            .rendered_extension_ids
+            .iter()
+            .any(|id| id == item.extension_id)
+        {
+            result
+                .rendered_extension_ids
+                .push(item.extension_id.to_string());
+        }
+    }
+    result
 }

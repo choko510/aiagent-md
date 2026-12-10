@@ -119,7 +119,9 @@ pub struct ExtensionInstallationDto {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_version: Option<String>,
+    #[serde(default)]
     pub auto_update_policy: String,
+    #[serde(default)]
     pub install_source: String,
     #[serde(default)]
     pub quarantined: bool,
@@ -127,6 +129,7 @@ pub struct ExtensionInstallationDto {
     pub quarantine_reason: Option<String>,
     #[serde(default)]
     pub crash_count: u32,
+    #[serde(default)]
     pub revision: u64,
 }
 
@@ -408,3 +411,285 @@ pub struct CapabilityExecuteV2Response {
     #[serde(default)]
     pub retry_allowed: bool,
 }
+
+// ============================================================================
+// Native HTTP Transport Client for `/v1/ui/v2/*` (Non-WASM, Desktop/Native)
+// ============================================================================
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
+pub mod native_client {
+    use super::*;
+    use crate::auth::{AuthCredentials, ProductClientConfig};
+    use crate::error::{TransportError, redact_secret_text};
+    use crate::product_http::validate_product_endpoint_path;
+    use reqwest::Method;
+    use reqwest::blocking::Client;
+    use reqwest::header::{
+        ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue,
+    };
+    use serde::de::DeserializeOwned;
+    use std::sync::RwLock;
+
+    /// Real HTTP client for AI Customization Platform 2.0 `/v1/ui/v2/*` endpoints.
+    ///
+    /// Designed to be driven from a background worker thread (e.g. Desktop `ProductBridge`)
+    /// so egui UI frames never block on network I/O. Enforces origin validation, strict
+    /// endpoint path validation, CSRF headers on mutations, Idempotency-Key propagation,
+    /// and fail-closed redirect blocking.
+    pub struct CustomizationV2HttpClient {
+        config: ProductClientConfig,
+        http: Client,
+        credentials: RwLock<AuthCredentials>,
+    }
+
+    impl std::fmt::Debug for CustomizationV2HttpClient {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CustomizationV2HttpClient")
+                .field("config", &self.config)
+                .finish()
+        }
+    }
+
+    impl CustomizationV2HttpClient {
+        pub fn new(
+            config: ProductClientConfig,
+            credentials: AuthCredentials,
+        ) -> Result<Self, TransportError> {
+            let http = Client::builder()
+                .timeout(config.overall_timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .use_rustls_tls()
+                .build()
+                .map_err(|e| TransportError::Protocol(redact_secret_text(&e.to_string())))?;
+            Ok(Self {
+                config,
+                http,
+                credentials: RwLock::new(credentials),
+            })
+        }
+
+        pub fn set_credentials(&self, credentials: AuthCredentials) {
+            if let Ok(mut guard) = self.credentials.write() {
+                *guard = credentials;
+            }
+        }
+
+        fn build_headers(
+            &self,
+            method: &Method,
+            idempotency_key: Option<&str>,
+        ) -> Result<HeaderMap, TransportError> {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+            let creds = self
+                .credentials
+                .read()
+                .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
+            let is_mutating = matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
+            match &*creds {
+                AuthCredentials::None => {}
+                AuthCredentials::Bearer(bearer) => {
+                    let val = HeaderValue::from_str(&format!("Bearer {}", bearer.expose()))
+                        .map_err(|_| TransportError::Protocol("invalid bearer header".to_string()))?;
+                    headers.insert(AUTHORIZATION, val);
+                }
+                AuthCredentials::SessionCookie { cookie, csrf_token } => {
+                    let val = HeaderValue::from_str(cookie.expose())
+                        .map_err(|_| TransportError::Protocol("invalid cookie header".to_string()))?;
+                    headers.insert(COOKIE, val);
+                    if is_mutating && let Some(csrf) = csrf_token {
+                        let val = HeaderValue::from_str(csrf.expose())
+                            .map_err(|_| TransportError::Protocol("invalid csrf header".to_string()))?;
+                        headers.insert(HeaderName::from_static("x-csrf-token"), val);
+                    }
+                }
+            }
+            if is_mutating && let Some(idem) = idempotency_key {
+                let val = HeaderValue::from_str(idem).map_err(|_| {
+                    TransportError::Protocol("invalid idempotency-key header".to_string())
+                })?;
+                headers.insert(HeaderName::from_static("idempotency-key"), val);
+            }
+            Ok(headers)
+        }
+
+        fn request_json<B: Serialize, T: DeserializeOwned>(
+            &self,
+            method: Method,
+            endpoint: &str,
+            body: Option<&B>,
+            idempotency_key: Option<&str>,
+        ) -> Result<T, TransportError> {
+            validate_product_endpoint_path(endpoint)?;
+            let url = self.config.origin.url_for(endpoint);
+            let headers = self.build_headers(&method, idempotency_key)?;
+            let mut req = self.http.request(method, &url).headers(headers);
+            if let Some(payload) = body {
+                let bytes = serde_json::to_vec(payload)
+                    .map_err(|e| TransportError::Protocol(redact_secret_text(&e.to_string())))?;
+                req = req.header(CONTENT_TYPE, "application/json").body(bytes);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| TransportError::Io(redact_secret_text(&e.to_string())))?;
+            let status = resp.status().as_u16();
+            let resp_bytes = resp
+                .bytes()
+                .map_err(|e| TransportError::Io(redact_secret_text(&e.to_string())))?;
+            if !(200..300).contains(&status) {
+                let message = redact_secret_text(&String::from_utf8_lossy(&resp_bytes));
+                return Err(TransportError::HttpStatus {
+                    status,
+                    code: None,
+                    message,
+                });
+            }
+            serde_json::from_slice::<T>(&resp_bytes)
+                .map_err(|e| TransportError::Parse(redact_secret_text(&e.to_string())))
+        }
+
+        pub fn get_state(&self) -> Result<Value, TransportError> {
+            self.request_json::<(), Value>(Method::GET, ROUTE_UI_V2_STATE, None, None)
+        }
+
+        pub fn studio_generate(
+            &self,
+            req: &StudioV2GenerateRequest,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            self.request_json(
+                Method::POST,
+                ROUTE_UI_V2_STUDIO_GENERATE,
+                Some(req),
+                idempotency_key,
+            )
+        }
+
+        pub fn studio_patch(
+            &self,
+            req: &StudioV2PatchRequest,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            self.request_json(
+                Method::POST,
+                ROUTE_UI_V2_STUDIO_PATCH,
+                Some(req),
+                idempotency_key,
+            )
+        }
+
+        pub fn compose_preview(&self, req: &ComposeV2Request) -> Result<Value, TransportError> {
+            self.request_json(Method::POST, ROUTE_UI_V2_COMPOSE_PREVIEW, Some(req), None)
+        }
+
+        pub fn approve_release(
+            &self,
+            release_id: &str,
+            req: &ReleaseApproveV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            let path = route_ui_v2_release_approve(release_id);
+            self.request_json(Method::POST, &path, Some(req), idempotency_key)
+        }
+
+        pub fn activate_release(
+            &self,
+            release_id: &str,
+            req: &ActivateV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            let path = route_ui_v2_release_activate(release_id);
+            self.request_json(Method::POST, &path, Some(req), idempotency_key)
+        }
+
+        pub fn disable_extension(
+            &self,
+            extension_id: &str,
+            req: &ReleaseReasonV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            let path = route_ui_v2_extension_disable(extension_id);
+            self.request_json(Method::POST, &path, Some(req), idempotency_key)
+        }
+
+        pub fn quarantine_extension(
+            &self,
+            extension_id: &str,
+            req: &ReleaseReasonV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            let path = route_ui_v2_extension_quarantine(extension_id);
+            self.request_json(Method::POST, &path, Some(req), idempotency_key)
+        }
+
+        pub fn revoke_release(
+            &self,
+            release_id: &str,
+            req: &ReleaseReasonV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            let path = route_ui_v2_release_revoke(release_id);
+            self.request_json(Method::POST, &path, Some(req), idempotency_key)
+        }
+
+        pub fn promote_lkg(
+            &self,
+            req: &PromoteLkgV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            self.request_json(
+                Method::POST,
+                ROUTE_UI_V2_PROMOTE_LKG,
+                Some(req),
+                idempotency_key,
+            )
+        }
+
+        pub fn rollback(
+            &self,
+            req: &RollbackV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            self.request_json(
+                Method::POST,
+                ROUTE_UI_V2_ROLLBACK,
+                Some(req),
+                idempotency_key,
+            )
+        }
+
+        pub fn sync_device(&self, req: &DeviceSyncV2Request) -> Result<Value, TransportError> {
+            self.request_json(Method::POST, ROUTE_UI_V2_DEVICES_SYNC, Some(req), None)
+        }
+
+        pub fn list_marketplace(&self) -> Result<Value, TransportError> {
+            self.request_json::<(), Value>(Method::GET, ROUTE_UI_V2_MARKETPLACE_PACKAGES, None, None)
+        }
+
+        pub fn install_marketplace(
+            &self,
+            package_id: &str,
+            idempotency_key: Option<&str>,
+        ) -> Result<Value, TransportError> {
+            let path = route_ui_v2_marketplace_install(package_id);
+            let empty = serde_json::json!({});
+            self.request_json(Method::POST, &path, Some(&empty), idempotency_key)
+        }
+
+        pub fn execute_capability(
+            &self,
+            req: &CapabilityExecuteV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<CapabilityExecuteV2Response, TransportError> {
+            self.request_json(
+                Method::POST,
+                ROUTE_UI_V2_CAPABILITIES_EXECUTE,
+                Some(req),
+                idempotency_key,
+            )
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
+pub use native_client::CustomizationV2HttpClient;

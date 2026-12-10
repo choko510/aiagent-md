@@ -171,6 +171,7 @@ fn studio_v2_extension_manager_and_safe_mode_bisect_html_pass_strict_csp() {
             suggested_resolution: None,
         }],
         preview_html: WebCustomizationV2Runtime::new_empty().render_slots_html(),
+        ..Default::default()
     };
     let studio_html = render_studio_v2_html(&studio_state);
     assert!(policy.audit_strict_csp_html(&studio_html).is_ok());
@@ -280,7 +281,7 @@ fn live_web_app_controller_mounts_v2_slots_panel_and_dispatches_actions() {
         .expect("reference extensions pass CUI-T18");
 
     let shell_html = ctrl.render_app_shell_html();
-    assert!(shell_html.contains(r#"id="v8-customization-v2-slots""#));
+    assert!(shell_html.contains(r#"data-product-anchor="chat.header.widgets""#));
     assert!(shell_html.contains("ext.context-meter"));
 
     let studio_html = ctrl.render_studio_body_html();
@@ -576,4 +577,138 @@ fn rendered_html_v2_action_attributes_match_runtime_dispatchers_100_percent() {
         let res = ctrl.handle_v2_bisect_action(act);
         assert!(res.is_ok(), "data-v2-bisect-action={act} failed: {res:?}");
     }
+}
+
+#[test]
+fn r10_05_all_16_slots_mounted_at_real_product_anchors_and_ime_safe() {
+    use client_app_web::WebAppController;
+    use client_app_web::customization_v2_ui::{WebHostMutation, WebHostMutationOp};
+    use client_transport::client_ui_model::SlotId;
+
+    let mut ctrl = WebAppController::new();
+    let skeleton = ctrl.render_initial_skeleton_html();
+    let shell = ctrl.render_app_shell_html();
+
+    for slot in SlotId::ALL {
+        let anchor = format!(r#"data-product-anchor="{}""#, slot.as_str());
+        assert!(
+            skeleton.contains(&anchor),
+            "skeleton missing product anchor for slot {}",
+            slot.as_str()
+        );
+        assert!(
+            shell.contains(&anchor),
+            "render_app_shell_html missing product anchor for slot {}",
+            slot.as_str()
+        );
+    }
+
+    // Protected host mutations are strictly rejected; non-protected mutations succeed and restore
+    assert!(
+        ctrl.customization_v2
+            .apply_host_mutation(WebHostMutation {
+                extension_id: "ext.bad".to_string(),
+                target_id: "protected.emergency_stop".to_string(),
+                op: WebHostMutationOp::Hide,
+                payload_label: None,
+            })
+            .is_err()
+    );
+    assert!(
+        ctrl.customization_v2
+            .apply_host_mutation(WebHostMutation {
+                extension_id: "ext.bad".to_string(),
+                target_id: "trusted_shell.approval_badge".to_string(),
+                op: WebHostMutationOp::Replace,
+                payload_label: None,
+            })
+            .is_err()
+    );
+    for op in [
+        WebHostMutationOp::Append,
+        WebHostMutationOp::Insert,
+        WebHostMutationOp::Move,
+        WebHostMutationOp::Hide,
+        WebHostMutationOp::Replace,
+    ] {
+        assert!(
+            ctrl.customization_v2
+                .apply_host_mutation(WebHostMutation {
+                    extension_id: "ext.custom".to_string(),
+                    target_id: "chat.header.widgets".to_string(),
+                    op,
+                    payload_label: Some("Widget".to_string()),
+                })
+                .is_ok()
+        );
+    }
+    assert_eq!(ctrl.customization_v2.host_mutations.len(), 5);
+    ctrl.customization_v2.restore_standard_host_mutations();
+    assert!(ctrl.customization_v2.host_mutations.is_empty());
+
+    // Responsive narrow/wide adaptation
+    ctrl.set_viewport(412, 915);
+    assert!(ctrl.customization_v2.is_narrow_viewport());
+    ctrl.set_viewport(1440, 900);
+    assert!(!ctrl.customization_v2.is_narrow_viewport());
+}
+
+#[test]
+fn r10_02_server_reconciliation_pending_and_fail_closed() {
+    use client_app_web::customization_v2_ui::{WebCustomizationV2Runtime, render_studio_v2_html};
+
+    let mut rt = WebCustomizationV2Runtime::new_empty();
+    rt.begin_pending("Generating Studio 2.0 draft");
+    let pending_html = render_studio_v2_html(&rt.studio);
+    assert!(pending_html.contains(r#"data-pending="true""#));
+    assert!(pending_html.contains("Pending: Generating Studio 2.0 draft"));
+
+    // Fail-closed: error clears pending without fabricating a release
+    rt.fail_pending("HTTP 500 backend unavailable");
+    assert!(rt.studio.pending_operation.is_none());
+    assert!(rt.studio.candidate_release_id.is_none());
+    let err_html = render_studio_v2_html(&rt.studio);
+    assert!(err_html.contains("HTTP 500 backend unavailable"));
+
+    // Reconcile authoritative server responses
+    let gen_json = serde_json::json!({
+        "release": {
+            "id": "rel-pg-001",
+            "extensionId": "ext.context-meter",
+            "artifactSha256": "a".repeat(64)
+        }
+    });
+    let rel_id = rt.reconcile_v2_generate_json(&gen_json, false).unwrap();
+    assert_eq!(rel_id, "rel-pg-001");
+    assert_eq!(rt.studio.candidate_release_id.as_deref(), Some("rel-pg-001"));
+
+    let approve_json = serde_json::json!({
+        "release": { "id": "rel-pg-001", "status": "approved" }
+    });
+    assert!(rt.reconcile_v2_approve_json(&approve_json).is_ok());
+    assert_eq!(rt.studio.approved_release_id.as_deref(), Some("rel-pg-001"));
+
+    let state_json = serde_json::json!({
+        "head": {
+            "configRevision": 3,
+            "revocationEpoch": 1,
+            "hostPolicyVersion": "2.0"
+        },
+        "installations": [
+            {
+                "extensionId": "ext.context-meter",
+                "packageKind": "ui_extension",
+                "enabled": true,
+                "quarantined": false,
+                "activeReleaseId": "rel-pg-001"
+            }
+        ]
+    });
+    assert!(rt.reconcile_v2_state_json(&state_json).is_ok());
+    assert_eq!(rt.manager.head.as_ref().unwrap().config_revision, 3);
+    assert_eq!(rt.manager.installations.len(), 1);
+    let panel_html = rt.render_full_panel_html();
+    assert!(panel_html.contains(r#"data-config-revision="3""#));
+    assert!(panel_html.contains(r#"data-v2-studio-action="activate""#));
+    assert!(panel_html.contains(r#"data-v2-mgr-action="quarantine""#));
 }

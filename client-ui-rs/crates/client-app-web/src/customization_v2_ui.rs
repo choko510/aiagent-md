@@ -205,6 +205,54 @@ pub fn render_all_16_slots_html(
     out
 }
 
+/// Renders a single stable slot for placement at its real product UI anchor (R10-05).
+#[must_use]
+pub fn render_slot_html(
+    slot: SlotId,
+    plan: &CompositionPlan,
+    candidates: &[ExtensionCandidate],
+) -> String {
+    let mut surfaces_by_key: HashMap<(&str, &str), &SurfaceV2> = HashMap::new();
+    for cand in candidates {
+        for surf in &cand.manifest.surfaces {
+            surfaces_by_key.insert(
+                (cand.manifest.extension_id.as_str(), surf.surface_id.as_str()),
+                surf,
+            );
+        }
+    }
+    let mut out = String::new();
+    if let Some(slot_plan) = plan.slot_plans.get(&slot) {
+        render_single_slot_html(slot_plan, &surfaces_by_key, &mut out);
+    } else {
+        let slot_name = escape_html(slot.as_str());
+        out.push_str(&format!(
+            r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="true" role="region" aria-label="Slot {slot_name}"></section>"#
+        ));
+    }
+    out
+}
+
+/// Supported non-protected host mutation operations for Web slots (R10-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebHostMutationOp {
+    Append,
+    Insert,
+    Move,
+    Hide,
+    Replace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebHostMutation {
+    pub extension_id: String,
+    pub target_id: String,
+    pub op: WebHostMutationOp,
+    pub payload_label: Option<String>,
+}
+
 fn render_single_slot_html(
     slot_plan: &SlotRenderPlan,
     surfaces_by_key: &HashMap<(&str, &str), &SurfaceV2>,
@@ -268,8 +316,13 @@ pub struct StudioV2WebState {
     pub prompt: String,
     pub base_release_id: Option<String>,
     pub expected_base_artifact_sha256: Option<String>,
+    pub candidate_release_id: Option<String>,
     pub candidate_extension_id: Option<String>,
     pub candidate_artifact_sha256: Option<String>,
+    pub approved_release_id: Option<String>,
+    pub pending_operation: Option<String>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
     pub diff_lines: Vec<String>,
     pub diagnostics: Vec<CompatibilityDiagnostic>,
     pub preview_html: String,
@@ -288,9 +341,20 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
             .as_deref()
             .unwrap_or("unverified"),
     );
+    let rel_id = escape_html(state.candidate_release_id.as_deref().unwrap_or(""));
+    let pending_attr = if state.pending_operation.is_some() {
+        "true"
+    } else {
+        "false"
+    };
+    let busy_disabled = if state.pending_operation.is_some() {
+        " disabled"
+    } else {
+        ""
+    };
 
     let mut html = format!(
-        r#"<section class="v2-studio" role="region" aria-label="Customization Studio 2.0"><h3>Customization Studio 2.0</h3><div class="v2-studio-prompt" data-prompt="{prompt}"><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="generate">Generate Draft</button>"#
+        r#"<section class="v2-studio" role="region" aria-label="Customization Studio 2.0" data-pending="{pending_attr}" data-candidate-release-id="{rel_id}" data-candidate-sha="{sha}"><h3>Customization Studio 2.0</h3><div class="v2-studio-prompt" data-prompt="{prompt}"><input id="v2-studio-prompt-input" type="text" class="v2-studio-input" value="{prompt}" placeholder="Describe your UI extension or theme..." aria-label="Studio 2.0 prompt" /><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="generate"{busy_disabled}>Generate Draft</button>"#
     );
     if let Some(base_id) = &state.base_release_id {
         let safe_base = escape_html(base_id);
@@ -301,10 +365,28 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
                 .unwrap_or(""),
         );
         html.push_str(&format!(
-            r#"<button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="patch" data-base-release="{safe_base}" data-base-sha="{safe_base_sha}">CAS Patch</button>"#
+            r#"<button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="patch" data-base-release="{safe_base}" data-base-sha="{safe_base_sha}"{busy_disabled}>CAS Patch</button>"#
         ));
     }
     html.push_str("</div>");
+
+    if let Some(pending) = &state.pending_operation {
+        html.push_str(&format!(
+            r#"<div class="v2-studio-status v2-pending" data-v2-pending="true" role="status" aria-live="polite">Pending: {}...</div>"#,
+            escape_html(pending)
+        ));
+    } else if let Some(status) = &state.last_status {
+        html.push_str(&format!(
+            r#"<div class="v2-studio-status" data-v2-pending="false" role="status" aria-live="polite">{}</div>"#,
+            escape_html(status)
+        ));
+    }
+    if let Some(err) = &state.last_error {
+        html.push_str(&format!(
+            r#"<div class="v2-studio-error" role="alert">{}</div>"#,
+            escape_html(err)
+        ));
+    }
 
     if !state.diff_lines.is_empty() {
         html.push_str(r#"<div class="v2-studio-diff" role="region" aria-label="Manifest Diff"><ul>"#);
@@ -345,9 +427,21 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
         }
     }
 
-    let disabled_attr = if has_blocked { " disabled" } else { "" };
+    let disabled_attr = if has_blocked || state.pending_operation.is_some() {
+        " disabled"
+    } else {
+        ""
+    };
+    let activate_disabled = if has_blocked
+        || state.pending_operation.is_some()
+        || state.candidate_release_id.is_none()
+    {
+        " disabled"
+    } else {
+        ""
+    };
     html.push_str(&format!(
-        r#"<div class="v2-studio-actions"><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="approve" data-v2-approve-sha="{sha}"{disabled_attr}>Approve Digest</button></div></section>"#
+        r#"<div class="v2-studio-actions"><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="approve" data-release-id="{rel_id}" data-v2-approve-sha="{sha}"{disabled_attr}>Approve Digest</button><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="activate" data-release-id="{rel_id}" data-v2-approve-sha="{sha}"{activate_disabled}>Activate Release</button></div></section>"#
     ));
     html
 }
@@ -382,8 +476,9 @@ pub fn render_extension_manager_html(state: &ExtensionManagerWebState) -> String
         } else {
             "disabled"
         };
+        let rel_attr = escape_html(inst.active_release_id.as_deref().unwrap_or(""));
         html.push_str(&format!(
-            r#"<li class="v2-installed-item" data-v2-ext="{ext}" data-status="{status}"><span>{ext} ({kind})</span><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="toggle" data-v2-ext="{ext}">Toggle</button><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="revoke" data-v2-ext="{ext}">Revoke</button></li>"#
+            r#"<li class="v2-installed-item" data-v2-ext="{ext}" data-release-id="{rel_attr}" data-status="{status}"><span>{ext} ({kind})</span><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="toggle" data-v2-ext="{ext}" data-release-id="{rel_attr}">Toggle</button><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="quarantine" data-v2-ext="{ext}" data-release-id="{rel_attr}">Quarantine</button><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="revoke" data-v2-ext="{ext}" data-release-id="{rel_attr}">Revoke</button></li>"#
         ));
     }
     html.push_str("</ul>");
@@ -461,6 +556,9 @@ pub struct WebCustomizationV2Runtime {
     pub studio: StudioV2WebState,
     pub manager: ExtensionManagerWebState,
     pub safe_mode: SafeModeBisectWebState,
+    pub host_mutations: Vec<WebHostMutation>,
+    pub viewport_width_px: u32,
+    pub device_id: String,
 }
 
 impl Default for WebCustomizationV2Runtime {
@@ -488,6 +586,9 @@ impl WebCustomizationV2Runtime {
             studio: StudioV2WebState::default(),
             manager: ExtensionManagerWebState::default(),
             safe_mode: SafeModeBisectWebState::default(),
+            host_mutations: Vec::new(),
+            viewport_width_px: 1280,
+            device_id: "web-browser-default".to_string(),
         }
     }
 
@@ -531,6 +632,250 @@ impl WebCustomizationV2Runtime {
     #[must_use]
     pub fn render_slots_html(&self) -> String {
         render_all_16_slots_html(&self.composition_plan, &self.candidates)
+    }
+
+    /// Renders a single stable slot for placement at its real product UI anchor (R10-05).
+    #[must_use]
+    pub fn render_slot_for_anchor(&self, slot: SlotId) -> String {
+        if self.safe_mode.safe_mode_active {
+            let slot_name = escape_html(slot.as_str());
+            return format!(
+                r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="true" data-safe-mode="true" role="region" aria-label="Slot {slot_name}"></section>"#
+            );
+        }
+        render_slot_html(slot, &self.composition_plan, &self.candidates)
+    }
+
+    pub fn set_viewport_width_px(&mut self, width_px: u32) {
+        self.viewport_width_px = width_px.max(320);
+    }
+
+    #[must_use]
+    pub fn is_narrow_viewport(&self) -> bool {
+        self.viewport_width_px < 900
+    }
+
+    /// Applies a non-protected host mutation; strictly rejects `protected.*` and `trusted_shell.*`.
+    pub fn apply_host_mutation(&mut self, mutation: WebHostMutation) -> Result<(), String> {
+        let lower = mutation.target_id.to_ascii_lowercase();
+        if lower.starts_with("protected.")
+            || lower.starts_with("trusted_shell.")
+            || lower.contains("emergency_stop")
+            || lower.contains("approval")
+        {
+            return Err(format!(
+                "Protected host target '{}' cannot be mutated by extensions",
+                mutation.target_id
+            ));
+        }
+        self.host_mutations.push(mutation);
+        Ok(())
+    }
+
+    /// Restores standard host UI by clearing all applied host mutations.
+    pub fn restore_standard_host_mutations(&mut self) {
+        self.host_mutations.clear();
+    }
+
+    /// Marks an authoritative server request as in-flight (never claims success before 2xx).
+    pub fn begin_pending(&mut self, op_label: &str) {
+        self.studio.pending_operation = Some(op_label.to_string());
+        self.studio.last_error = None;
+    }
+
+    /// Records a server failure and clears the pending flag without mutating authoritative state.
+    pub fn fail_pending(&mut self, err: &str) {
+        self.studio.pending_operation = None;
+        self.studio.last_error = Some(err.to_string());
+    }
+
+    /// Reconciles `GET /v1/ui/v2/state` JSON payload into authoritative local state.
+    pub fn reconcile_v2_state_json(&mut self, val: &serde_json::Value) -> Result<(), String> {
+        self.studio.pending_operation = None;
+        self.studio.last_error = None;
+        if let Some(head_val) = val.get("head")
+            && !head_val.is_null()
+            && let Ok(head) = serde_json::from_value::<WorkspaceConfigHeadDto>(head_val.clone())
+        {
+            self.manager.head = Some(head);
+        } else if val.get("configRevision").is_some()
+            && let Ok(head) = serde_json::from_value::<WorkspaceConfigHeadDto>(val.clone())
+        {
+            self.manager.head = Some(head);
+        }
+        if let Some(inst_val) = val.get("installations")
+            && let Ok(insts) =
+                serde_json::from_value::<Vec<ExtensionInstallationDto>>(inst_val.clone())
+        {
+            self.manager.installations = insts;
+        }
+        if let Some(snap_val) = val.get("activeSnapshot")
+            && let Some(sha) = snap_val
+                .get("snapshotSha256")
+                .or_else(|| snap_val.get("snapshot_sha256"))
+                .and_then(|v| v.as_str())
+        {
+            self.manager.applied_snapshot_sha256 = Some(sha.to_string());
+        }
+        if let Some(mp_val) = val.get("marketplacePackages")
+            && let Ok(pkgs) =
+                serde_json::from_value::<Vec<MarketplacePackageV2Dto>>(mp_val.clone())
+        {
+            self.manager.marketplace_packages = pkgs;
+        }
+
+        // Reconstruct active declarative candidates from activeSnapshot or installation manifests if present
+        let mut next_candidates: Vec<ExtensionCandidate> = Vec::new();
+        if let Some(manifests) = val
+            .get("activeSnapshot")
+            .and_then(|s| s.get("manifests"))
+            .and_then(|m| m.as_array())
+        {
+            for m_val in manifests {
+                if let Ok(manifest) = serde_json::from_value::<
+                    client_transport::client_ui_model::ManifestV2,
+                >(m_val.clone())
+                {
+                    let ext_id = manifest.extension_id.clone();
+                    let inst_opt = self
+                        .manager
+                        .installations
+                        .iter()
+                        .find(|i| i.extension_id == ext_id);
+                    let enabled = inst_opt.is_none_or(|i| i.enabled && !i.quarantined);
+                    let rel_id = inst_opt
+                        .and_then(|i| i.active_release_id.clone())
+                        .unwrap_or_else(|| format!("rel-{ext_id}"));
+                    let sha = client_transport::sha256_hex(m_val.to_string().as_bytes());
+                    next_candidates.push(ExtensionCandidate::from_manifest(
+                        rel_id, sha, manifest, enabled,
+                    ));
+                }
+            }
+        }
+        if !next_candidates.is_empty() {
+            self.candidates = next_candidates;
+        } else {
+            // Sync enabled/quarantined flags onto existing candidates
+            for cand in &mut self.candidates {
+                if let Some(inst) = self
+                    .manager
+                    .installations
+                    .iter()
+                    .find(|i| i.extension_id == cand.manifest.extension_id)
+                {
+                    cand.enabled = inst.enabled && !inst.quarantined;
+                }
+            }
+        }
+        let ctx = CompositionContext {
+            platform: "web".to_string(),
+            ..Default::default()
+        };
+        self.composition_plan = CompatibilityEngine::compose(&self.candidates, &ctx);
+        let rev = self.manager.head.as_ref().map_or(0, |h| h.config_revision);
+        let epoch = self.manager.head.as_ref().map_or(0, |h| h.revocation_epoch);
+        self.studio.last_status = Some(format!(
+            "Synced server state (rev={rev}, epoch={epoch}, installations={})",
+            self.manager.installations.len()
+        ));
+        Ok(())
+    }
+
+    /// Reconciles `POST /v1/ui/v2/studio/generate` or `studio/patch` response into Studio state.
+    pub fn reconcile_v2_generate_json(
+        &mut self,
+        val: &serde_json::Value,
+        is_patch: bool,
+    ) -> Result<String, String> {
+        self.studio.pending_operation = None;
+        self.studio.last_error = None;
+        let rel = val.get("release").unwrap_or(val);
+        let rel_id = rel
+            .get("releaseId")
+            .or_else(|| rel.get("id"))
+            .or_else(|| rel.get("release_id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "server response missing releaseId".to_string())?
+            .to_string();
+        let sha = rel
+            .get("artifactSha256")
+            .or_else(|| rel.get("artifact_sha256"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ext_id = rel
+            .get("extensionId")
+            .or_else(|| rel.get("extension_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        self.studio.candidate_release_id = Some(rel_id.clone());
+        self.studio.base_release_id = Some(rel_id.clone());
+        if !sha.is_empty() {
+            self.studio.candidate_artifact_sha256 = Some(sha.clone());
+            self.studio.expected_base_artifact_sha256 = Some(sha.clone());
+        }
+        if ext_id.is_some() {
+            self.studio.candidate_extension_id = ext_id;
+        }
+        self.studio.approved_release_id = None;
+        let verb = if is_patch { "Patched" } else { "Generated" };
+        self.studio.diff_lines.push(format!(
+            "{} release {rel_id} (sha256: {})",
+            if is_patch { "~" } else { "+" },
+            &sha[..sha.len().min(12)]
+        ));
+        self.studio.last_status = Some(format!("{verb} draft release {rel_id}"));
+        Ok(rel_id)
+    }
+
+    /// Reconciles `POST /v1/ui/v2/releases/{id}/approve` response into Studio state.
+    pub fn reconcile_v2_approve_json(&mut self, val: &serde_json::Value) -> Result<String, String> {
+        self.studio.pending_operation = None;
+        self.studio.last_error = None;
+        let rel = val.get("release").unwrap_or(val);
+        let rel_id = rel
+            .get("releaseId")
+            .or_else(|| rel.get("id"))
+            .or_else(|| rel.get("release_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| self.studio.candidate_release_id.clone())
+            .unwrap_or_default();
+        self.studio.approved_release_id = Some(rel_id.clone());
+        self.studio.last_status = Some(format!("Approved release {rel_id}"));
+        Ok(rel_id)
+    }
+
+    /// Reconciles mutation responses (`activate`, `disable`, `quarantine`, `revoke`, `promote-lkg`, `rollback`, `sync`).
+    pub fn reconcile_v2_mutation_json(
+        &mut self,
+        op: &str,
+        val: &serde_json::Value,
+    ) -> Result<String, String> {
+        self.studio.pending_operation = None;
+        self.studio.last_error = None;
+        if let Some(head_val) = val.get("head")
+            && let Ok(head) = serde_json::from_value::<WorkspaceConfigHeadDto>(head_val.clone())
+        {
+            self.manager.head = Some(head);
+        } else if let Some(rev) = val
+            .get("configRevision")
+            .or_else(|| val.get("config_revision"))
+            .and_then(|v| v.as_u64())
+            && let Some(head) = self.manager.head.as_mut()
+        {
+            head.config_revision = rev;
+        }
+        if let Some(snap_sha) = val
+            .get("snapshotSha256")
+            .or_else(|| val.get("snapshot_sha256"))
+            .and_then(|v| v.as_str())
+        {
+            self.manager.applied_snapshot_sha256 = Some(snap_sha.to_string());
+        }
+        self.studio.last_status = Some(format!("Completed {op}"));
+        Ok(format!("{op}:ok"))
     }
 
     /// Renders the complete Platform 2.0 control panel (Studio 2.0, Extension Manager,
@@ -604,6 +949,21 @@ impl WebCustomizationV2Runtime {
                 }
                 Ok(format!("approved:{expected}"))
             }
+            "activate" => {
+                let has_blocked = self
+                    .studio
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == DiagnosticSeverity::Blocked);
+                if has_blocked {
+                    return Err("cannot activate draft with Blocked compatibility diagnostics".to_string());
+                }
+                let expected = approve_sha
+                    .map(str::to_string)
+                    .or_else(|| self.studio.candidate_artifact_sha256.clone())
+                    .ok_or_else(|| "candidate artifact digest missing".to_string())?;
+                Ok(format!("activated:{expected}"))
+            }
             other => Err(format!("unsupported studio v2 action: {other}")),
         }
     }
@@ -615,7 +975,7 @@ impl WebCustomizationV2Runtime {
         ext_id: Option<&str>,
     ) -> Result<String, String> {
         match action {
-            "enable" | "disable" | "toggle" | "revoke" => {
+            "enable" | "disable" | "toggle" | "quarantine" | "revoke" => {
                 let id = ext_id.ok_or_else(|| "extension_id required".to_string())?;
                 let mut found = false;
                 let mut next_enabled = action == "enable";
@@ -632,7 +992,7 @@ impl WebCustomizationV2Runtime {
                         next_enabled = !inst.enabled;
                         found = true;
                     }
-                } else if action == "revoke" {
+                } else if action == "revoke" || action == "quarantine" {
                     next_enabled = false;
                 }
                 for c in &mut self.candidates {
@@ -644,7 +1004,7 @@ impl WebCustomizationV2Runtime {
                 for inst in &mut self.manager.installations {
                     if inst.extension_id == id {
                         inst.enabled = next_enabled;
-                        if action == "revoke" {
+                        if action == "revoke" || action == "quarantine" {
                             inst.quarantined = true;
                         }
                         found = true;
