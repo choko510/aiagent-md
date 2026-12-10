@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -1130,6 +1131,8 @@ class XAccountLifecycleManager:
         require_ct0: bool = False,
         purpose: str | None = None,
         expected_policy_revision: int | None = None,
+        browser_session_id: str | None = None,
+        provider_id: XProviderId | None = None,
     ) -> XConnectionStatus:
         """Extract cookies, encrypt in Vault, run `provider.verify_session`, and enforce account match."""
         try:
@@ -1257,6 +1260,32 @@ class XAccountLifecycleManager:
                     self._transition(record, XConnectionState.BLOCKED_POLICY, reason_code="policy_gate_blocked")
                 raise
 
+        if provider_id is not None and peek_session.provider_id != provider_id:
+            raise XProviderError(
+                XErrorCode.TENANT_ISOLATION_VIOLATION,
+                f"Handoff {handoff_id!r} is bound to provider {peek_session.provider_id!r}, not {provider_id!r}",
+                provider_id=peek_session.provider_id,
+            )
+        if (
+            browser_session_id is not None
+            and peek_session.browser_session_id is not None
+            and browser_session_id != peek_session.browser_session_id
+        ):
+            raise XProviderError(
+                XErrorCode.TENANT_ISOLATION_VIOLATION,
+                f"Handoff {handoff_id!r} browser_session_id mismatch",
+                provider_id=peek_session.provider_id,
+            )
+        if storage_state is not None and (
+            self._browser_handoff_bridge is not None
+            or os.environ.get("AIAGENT_PROFILE", "").strip().lower() != "test"
+        ):
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                "Direct storage_state injection is forbidden in production; use managed Browser Handoff",
+                provider_id=peek_session.provider_id,
+            )
+        eff_browser_session_id = browser_session_id or peek_session.browser_session_id
         resolved_storage_state = storage_state
         if resolved_storage_state is None and self._browser_handoff_bridge is not None:
             try:
@@ -1268,7 +1297,7 @@ class XAccountLifecycleManager:
                         handoff_id,
                         tenant_id,
                         owner_id,
-                        peek_session.browser_session_id,
+                        eff_browser_session_id,
                         workspace_id=workspace_id,
                     )
                 else:
@@ -1276,7 +1305,7 @@ class XAccountLifecycleManager:
                         handoff_id,
                         tenant_id,
                         owner_id,
-                        peek_session.browser_session_id,
+                        eff_browser_session_id,
                         workspace_id=workspace_id,
                     )
             except BaseException as exc:
@@ -1407,6 +1436,8 @@ class XAccountLifecycleManager:
                 workspace_id=workspace_id,
                 principal_kind="user_session_verify",
                 handoff_id=session.handoff_id,
+                handoff_claim_token=handoff_claim.claim_token if handoff_claim is not None else None,
+                handoff_claim_generation=handoff_claim.claim_generation if handoff_claim is not None else None,
                 permission_revision=perm_revision,
                 purpose=eff_purpose,
                 written_permission_attested=session.written_permission_attested,
@@ -2121,6 +2152,50 @@ class XAccountLifecycleManager:
             )
 
         return self.get_ui_status(tenant_id, owner_id, provider_id, workspace_id=workspace_id)
+
+    def abort_handoff(
+        self,
+        *,
+        handoff_id: str,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str = "default",
+        provider_id: XProviderId | None = None,
+        browser_session_id: str | None = None,
+    ) -> None:
+        """Abort an in-progress Browser Handoff and release WAITING_USER_LOGIN without harming healthy connections (R19-F03)."""
+        target_provider: XProviderId | None = provider_id
+        in_mem = self.handoff_service._sessions.get(handoff_id)
+        if in_mem is not None and target_provider is None:
+            target_provider = in_mem.provider_id
+
+        if self._browser_handoff_bridge is not None and hasattr(self._browser_handoff_bridge, "abort_handoff"):
+            self._browser_handoff_bridge.abort_handoff(
+                handoff_id=handoff_id,
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                browser_session_id=browser_session_id,
+            )
+        self.handoff_service.consume_handoff(handoff_id)
+
+        # Release WAITING_USER_LOGIN back to NEEDS_REAUTH so user can start a fresh handoff,
+        # while NEVER mutating an existing healthy CONNECTED_* record.
+        candidates: list[_AccountConnectionRecord] = []
+        if target_provider is not None:
+            rec = self._records.get((tenant_id, owner_id, workspace_id, target_provider))
+            if rec is not None:
+                candidates.append(rec)
+        else:
+            for (t_id, o_id, w_id, _pid), rec in list(self._records.items()):
+                if t_id == tenant_id and o_id == owner_id and w_id == workspace_id:
+                    candidates.append(rec)
+
+        for rec in candidates:
+            if rec.state == XConnectionState.WAITING_USER_LOGIN:
+                rec.read_enabled = False
+                rec.write_enabled = False
+                self._transition(rec, XConnectionState.NEEDS_REAUTH, reason_code="handoff_aborted")
 
     async def disconnect_and_revoke(
         self,

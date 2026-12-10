@@ -154,6 +154,22 @@ class InMemoryXPermissionStore:
             return revoked
 
 
+
+
+def acquire_permission_xact_lock(
+    cursor: Any,
+    tenant_id: str,
+    owner_id: str,
+    workspace_id: str,
+    provider_id: str,
+) -> None:
+    """Serialize permission mutations and atomic auth commits per (tenant, owner, workspace, provider) (R19-F04)."""
+    if "psycopg" not in type(cursor).__module__ and not hasattr(cursor, "pgconn"):
+        return
+    lock_key = f"x_perm:{tenant_id}:{owner_id}:{workspace_id}:{provider_id}"
+    cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+
+
 class PostgresXPermissionStore:
     """PostgreSQL-backed `XPermissionStore` using `agent.connector_manifests`."""
 
@@ -167,6 +183,7 @@ class PostgresXPermissionStore:
         digest = sha256_hex(manifest_json)
         stage = "revoked" if record.revoked_at is not None else "published"
         with self._db.tx(tenant=record.tenant_id) as c:
+            acquire_permission_xact_lock(c, record.tenant_id, record.owner_id, record.workspace_id, record.provider_id)
             c.execute(
                 "INSERT INTO agent.connector_manifests("
                 " tenant_id, id, owner_user_id, workspace_id, provider_id, version,"
@@ -251,6 +268,7 @@ class PostgresXPermissionStore:
         }
         digest = sha256_hex(manifest_json)
         with self._db.tx(tenant=tenant_id) as c:
+            acquire_permission_xact_lock(c, tenant_id, owner_id, workspace_id, provider_id)
             c.execute(
                 "UPDATE agent.connector_manifests"
                 " SET stage='revoked', revocation_epoch=revocation_epoch+1,"

@@ -77,6 +77,8 @@ class SentinelPermitContext:
     subscription_id: str | None = None
     subscription_generation: int | None = None
     handoff_id: str | None = None
+    handoff_claim_token: str | None = None
+    handoff_claim_generation: int | None = None
     credential_ref: str | None = None
     credential_version: int = 1
     permission_revision: int | None = None
@@ -119,6 +121,10 @@ def encode_x_runtime_binding(ctx: SentinelPermitContext) -> str:
         payload["aid"] = ctx.approval_id
     if ctx.approved_payload_sha256 is not None:
         payload["p_sha"] = ctx.approved_payload_sha256
+    if ctx.handoff_claim_token is not None:
+        payload["ct"] = ctx.handoff_claim_token
+    if ctx.handoff_claim_generation is not None:
+        payload["cg"] = int(ctx.handoff_claim_generation)
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 

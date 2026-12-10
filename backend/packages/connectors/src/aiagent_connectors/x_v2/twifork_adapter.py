@@ -725,6 +725,8 @@ class TwiForkProvider:
             subscription_id=ctx.subscription_id,
             subscription_generation=ctx.subscription_generation,
             handoff_id=ctx.handoff_id,
+            handoff_claim_token=ctx.handoff_claim_token,
+            handoff_claim_generation=ctx.handoff_claim_generation,
             credential_ref=credential_ref or ctx.credential_ref,
             credential_version=credential_version,
             permission_revision=ctx.permission_revision,

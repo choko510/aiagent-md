@@ -595,10 +595,20 @@ fn render_x_connector_section(ws: &ProductWorkspaceState) -> String {
                 (None, Some(id)) => format!("Account {id}"),
                 _ => "未接続".to_owned(),
             };
-            let connect_label = match xp.connection_state.as_str() {
-                "needs_reauth" | "revoked" => "再認証 (Handoff)",
-                "connected_read_only" | "connected_read_write" => "再認証",
-                _ => "アカウント接続 (Handoff)",
+            let is_official = xp.provider_id == "official_x_api";
+            let connect_action = if is_official {
+                "connector_oauth_start"
+            } else {
+                "x_handoff_start"
+            };
+            let connect_label = if is_official {
+                "OAuth 接続 (公式 X API)"
+            } else {
+                match xp.connection_state.as_str() {
+                    "needs_reauth" | "revoked" => "再認証 (Browser Takeover)",
+                    "connected_read_only" | "connected_read_write" => "再認証 (Browser Takeover)",
+                    _ => "アカウント接続 (Browser Takeover)",
+                }
             };
             let perm_scopes = format!(
                 "read:{} / write:{}",
@@ -633,7 +643,7 @@ fn render_x_connector_section(ws: &ProductWorkspaceState) -> String {
                 "unavailable"
             };
             provider_rows.push_str(&format!(
-                "<li data-x-provider-id=\"{pid}\">                   <div>                     <strong>{pid}</strong> [{st}] ({avail} / {enabled_label}){reason_badge}                   </div>                   <div class=\"v8-muted\">                     アカウント: {acct} / Cred v{cver} / Mode: {smode}                   </div>                   <div class=\"v8-muted\">                     Permission: {pstat} ({pscopes}, {prev}, hosts: {phosts})                   </div>                   <div class=\"v8-actions\">                     <button type=\"button\" class=\"v8-btn\" data-ws-action=\"{toggle_action}\" data-target-id=\"{pid}\">{toggle_label}</button>                     <button type=\"button\" class=\"v8-btn\" data-ws-action=\"x_handoff_start\" data-target-id=\"{pid}\">{connect_label}</button>                     <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"x_disconnect\" data-target-id=\"{pid}\">切断</button>                   </div>                 </li>",
+                "<li data-x-provider-id=\"{pid}\">                   <div>                     <strong>{pid}</strong> [{st}] ({avail} / {enabled_label}){reason_badge}                   </div>                   <div class=\"v8-muted\">                     アカウント: {acct} / Cred v{cver} / Mode: {smode}                   </div>                   <div class=\"v8-muted\">                     Permission: {pstat} ({pscopes}, {prev}, hosts: {phosts})                   </div>                   <div class=\"v8-actions\">                     <button type=\"button\" class=\"v8-btn\" data-ws-action=\"{toggle_action}\" data-target-id=\"{pid}\">{toggle_label}</button>                     <button type=\"button\" class=\"v8-btn\" data-ws-action=\"{connect_action}\" data-target-id=\"{pid}\">{connect_label}</button>                     <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"x_disconnect\" data-target-id=\"{pid}\">切断</button>                   </div>                 </li>",
                 pid = escape_html(&xp.provider_id),
                 st = escape_html(&xp.connection_state),
                 avail = escape_html(avail_text),
@@ -648,27 +658,38 @@ fn render_x_connector_section(ws: &ProductWorkspaceState) -> String {
                 phosts = escape_html(&perm_hosts),
                 toggle_action = toggle_action,
                 toggle_label = toggle_label,
+                connect_action = connect_action,
                 connect_label = connect_label,
             ));
         }
     }
 
     let handoff_card = if let Some(ref h) = ws.x_active_handoff {
-        let login_link = if h.login_url.starts_with("https://") {
-            format!(
-                "<a href=\"{url}\" target=\"_blank\" rel=\"noopener noreferrer\">{url}</a>",
-                url = escape_html(&h.login_url),
-            )
-        } else {
-            escape_html(&h.login_url)
+        let bsid_display = h
+            .browser_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("-");
+        let takeover_btn = match h
+            .browser_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(bsid) => format!(
+                "<button type=\"button\" class=\"v8-btn\" data-ws-action=\"x_handoff_open_takeover\" data-target-id=\"{bsid}\">管理ブラウザで Takeover 開始</button>",
+                bsid = escape_html(bsid),
+            ),
+            None => "<span class=\"v8-muted\">管理ブラウザセッション未割当</span>".to_owned(),
         };
         format!(
-            "<div class=\"v8-card\" id=\"v8-x-handoff-active\" data-handoff-id=\"{hid}\" data-provider-id=\"{pid}\">               <h5>Human Browser Handoff 進行中 ({pid})</h5>               <p>状態: <strong>{st}</strong> / ID: <code>{hid}</code> / 期限: {exp}</p>               <p>ログイン先: {login_link} (Cookie/パスワードの手動入力は不要・禁止)</p>               <button type=\"button\" class=\"v8-btn\" data-ws-action=\"x_handoff_complete\" data-target-id=\"{hid}\">ログイン完了・本人確認</button>               <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"x_handoff_abort\" data-target-id=\"{hid}\">中断</button>             </div>",
+            "<div class=\"v8-card\" id=\"v8-x-handoff-active\" data-handoff-id=\"{hid}\" data-provider-id=\"{pid}\" data-browser-session-id=\"{bsid}\">               <h5>Human Browser Takeover Handoff 進行中 ({pid})</h5>               <p>状態: <strong>{st}</strong> / Handoff ID: <code>{hid}</code> / Browser Session: <code>{bsid}</code> / 期限: {exp}</p>               <p class=\"v8-muted\">管理対象ブラウザセッション上でログインしてください（生Cookie・パスワードの手動入力は禁止）。</p>               <div class=\"v8-actions\">                 {takeover_btn}                 <button type=\"button\" class=\"v8-btn\" data-ws-action=\"x_handoff_complete\" data-target-id=\"{hid}\">ログイン完了・本人確認</button>                 <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"x_handoff_abort\" data-target-id=\"{hid}\">中断</button>               </div>             </div>",
             hid = escape_html(&h.handoff_id),
             pid = escape_html(&h.provider_id),
+            bsid = escape_html(bsid_display),
             st = escape_html(&h.state),
             exp = escape_html(&h.expires_at),
-            login_link = login_link,
+            takeover_btn = takeover_btn,
         )
     } else {
         String::new()
@@ -792,7 +813,7 @@ fn render_artifacts_subtab(ws: &ProductWorkspaceState) -> String {
     )
 }
 
-fn render_connectors_subtab(ws: &ProductWorkspaceState) -> String {
+pub fn render_connectors_subtab(ws: &ProductWorkspaceState) -> String {
     let mut rows = String::new();
     if ws.connectors.is_empty() {
         rows.push_str("<li class=\"v8-muted\">コネクタプロバイダはありません。</li>");
@@ -2066,7 +2087,10 @@ mod x_connector_ui_tests {
         assert!(html.contains("data-ws-action=\"x_monitor_pause\""));
         assert!(html.contains("data-ws-action=\"x_monitor_resume\""));
         assert!(html.contains("data-ws-action=\"x_monitor_stop\""));
-        assert!(html.contains("https://x.com/i/flow/login"));
+        assert!(!html.contains("target=\"_blank\""));
+        assert!(html.contains("data-ws-action=\"x_handoff_open_takeover\" data-target-id=\"bs_live_1\""));
+        assert!(html.contains("data-ws-action=\"connector_oauth_start\" data-target-id=\"official_x_api\""));
+        assert!(!html.contains("data-ws-action=\"x_handoff_start\" data-target-id=\"official_x_api\""));
         // Zero raw cookie input field
         assert!(!html.contains("auth_token"));
         assert!(!html.contains("ct0"));

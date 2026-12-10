@@ -424,6 +424,8 @@ class XExecutionContext(BaseModel):
     subscription_id: str | None = None
     subscription_generation: int | None = None
     handoff_id: str | None = None
+    handoff_claim_token: str | None = None
+    handoff_claim_generation: int | None = None
     approval_id: str | None = None
     approved_payload_sha256: str | None = None
     permission_revision: int | None = None

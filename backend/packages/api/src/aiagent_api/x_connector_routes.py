@@ -60,6 +60,18 @@ class XHandoffCompleteRequest(BaseModel):
     write_scope_granted: bool = False
 
 
+class XHandoffAbortRequest(BaseModel):
+    """Backward-compatible JSON body for POST /v1/connectors/x/handoff/abort (R19-F02)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str | None = None
+    owner_id: str | None = None
+    handoff_id: str | None = None
+    browser_session_id: str | None = None
+    provider_id: XProviderId | None = None
+
+
 class XDisconnectRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -479,27 +491,40 @@ def create_x_connector_router(
                 detail={"code": "ADMIN_REQUIRED", "message": "Tenant admin role is required to manage X permissions"},
             )
 
-    def _list_monitors(tenant_id: str, owner_id: str) -> list[dict[str, Any]]:
+    def _list_monitors(tenant_id: str, owner_id: str, workspace_id: str) -> list[dict[str, Any]]:
         if callable(monitor_list_fn):
-            return [_serialize_monitor(m) for m in monitor_list_fn(tenant_id, owner_id)]
+            try:
+                raw_mons = monitor_list_fn(tenant_id, owner_id, workspace_id=workspace_id)
+            except TypeError:
+                raw_mons = monitor_list_fn(tenant_id, owner_id)
+            return [
+                _serialize_monitor(m)
+                for m in raw_mons
+                if (m.get("workspace_id") if isinstance(m, dict) else getattr(m, "workspace_id", workspace_id))
+                == workspace_id
+            ]
         if monitor_service is not None and hasattr(monitor_service, "list_subscriptions"):
-            subs = monitor_service.list_subscriptions(tenant_id=tenant_id, owner_id=owner_id)
+            subs = monitor_service.list_subscriptions(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+            )
             return [_serialize_monitor(s) for s in subs]
         return []
 
-    def _assert_monitor_owner(subscription_id: str, tenant_id: str, owner_id: str) -> Any:
+    def _assert_monitor_owner(subscription_id: str, tenant_id: str, owner_id: str, workspace_id: str) -> Any:
         if monitor_service is None or not hasattr(monitor_service, "get_subscription"):
             raise HTTPException(status_code=503, detail="monitor_service_not_configured")
         try:
             sub = monitor_service.get_subscription(subscription_id)
         except Exception as exc:
             raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": str(exc)}) from exc
-        if sub.tenant_id != tenant_id or sub.owner_id != owner_id:
+        if sub.tenant_id != tenant_id or sub.owner_id != owner_id or sub.workspace_id != workspace_id:
             raise HTTPException(
                 status_code=403,
                 detail={
                     "code": XErrorCode.TENANT_ISOLATION_VIOLATION.value,
-                    "message": "Monitor subscription belongs to a different tenant or owner",
+                    "message": "Monitor subscription belongs to a different tenant, owner, or workspace",
                 },
             )
         return sub
@@ -557,7 +582,7 @@ def create_x_connector_router(
                     "usage": registry.rate_budget.usage_snapshot(auth_tenant, typed_pid),
                 }
             )
-        monitors = _list_monitors(auth_tenant, auth_owner)
+        monitors = _list_monitors(auth_tenant, auth_owner, workspace_id or "default")
         return {
             "tenant_id": auth_tenant,
             "owner_id": auth_owner,
@@ -701,6 +726,14 @@ def create_x_connector_router(
             requested_tenant_id=body.tenant_id,
             requested_owner_id=body.owner_id,
         )
+        if body.provider_id == "official_x_api":
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": XErrorCode.BLOCKED_POLICY.value,
+                    "message": "Official X API uses standard OAuth (/v1/connectors/oauth/start), not unofficial Browser Handoff",
+                },
+            )
         if eff_perm_auth is None:
             raise HTTPException(
                 status_code=403,
@@ -736,11 +769,18 @@ def create_x_connector_router(
                 status_code=status_code,
                 detail={"code": exc.code.value, "message": exc.message, "state": XConnectionState.BLOCKED_POLICY.value},
             ) from exc
+        takeover_route = (
+            f"/v1/browser/sessions/{handoff.browser_session_id}/takeover/start"
+            if handoff.browser_session_id
+            else None
+        )
         return {
             "provider_id": body.provider_id,
             "state": handoff.state.value,
             "handoff_id": handoff.handoff_id,
             "browser_session_id": handoff.browser_session_id,
+            "expires_at": handoff.expires_at,
+            "takeover_start_route": takeover_route,
             "login_url": "https://x.com/i/flow/login",
             "manual_cookie_paste_allowed": False,
         }
@@ -765,6 +805,8 @@ def create_x_connector_router(
                 tenant_id=auth_tenant,
                 owner_id=auth_owner,
                 workspace_id=str(caller_scope.workspace_id),
+                browser_session_id=body.browser_session_id,
+                provider_id=body.provider_id,
                 provider=provider,
                 storage_state=None,
                 write_scope_granted=body.write_scope_granted,
@@ -779,28 +821,50 @@ def create_x_connector_router(
 
     @router.post("/handoff/abort")
     async def abort_browser_handoff(
-        handoff_id: str,
+        handoff_id: str | None = None,
+        body: XHandoffAbortRequest | None = None,
         caller_scope: Scope = scope_dependency,
     ) -> dict[str, Any]:
-        """Cancel/abort an in-progress Browser Handoff across processes (R17-05)."""
-        auth_tenant, auth_owner = _resolve_authorized_scope(caller_scope)
-        bridge = getattr(lifecycle, "_browser_handoff_bridge", None)
-        if bridge is not None and hasattr(bridge, "abort_handoff"):
-            try:
-                bridge.abort_handoff(
-                    handoff_id=handoff_id,
-                    tenant_id=auth_tenant,
-                    owner_id=auth_owner,
-                    workspace_id=str(caller_scope.workspace_id),
-                )
-            except XProviderError as exc:
-                status_code = 403 if exc.code == XErrorCode.TENANT_ISOLATION_VIOLATION else 404
-                raise HTTPException(
-                    status_code=status_code,
-                    detail={"code": exc.code.value, "message": exc.message},
-                ) from exc
-        lifecycle.handoff_service.consume_handoff(handoff_id)
-        return {"handoff_id": handoff_id, "aborted": True}
+        """Cancel/abort an in-progress Browser Handoff across processes (R17-05 / R19-F02 backward-compatible query or JSON body)."""
+        auth_tenant, auth_owner = _resolve_authorized_scope(
+            caller_scope,
+            requested_tenant_id=body.tenant_id if body is not None else None,
+            requested_owner_id=body.owner_id if body is not None else None,
+        )
+        body_hid = body.handoff_id.strip() if (body is not None and body.handoff_id) else None
+        query_hid = handoff_id.strip() if handoff_id else None
+        if body_hid and query_hid and body_hid != query_hid:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": XErrorCode.BLOCKED_POLICY.value,
+                    "message": "Conflicting handoff_id between query parameter and JSON body",
+                },
+            )
+        eff_handoff_id = body_hid or query_hid
+        if not eff_handoff_id:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "MISSING_HANDOFF_ID", "message": "handoff_id is required in query or JSON body"},
+            )
+        req_bsid = body.browser_session_id if body is not None else None
+        req_pid = body.provider_id if body is not None else None
+        try:
+            lifecycle.abort_handoff(
+                handoff_id=eff_handoff_id,
+                tenant_id=auth_tenant,
+                owner_id=auth_owner,
+                workspace_id=str(caller_scope.workspace_id),
+                provider_id=req_pid,
+                browser_session_id=req_bsid,
+            )
+        except XProviderError as exc:
+            status_code = 403 if exc.code == XErrorCode.TENANT_ISOLATION_VIOLATION else 404
+            raise HTTPException(
+                status_code=status_code,
+                detail={"code": exc.code.value, "message": exc.message},
+            ) from exc
+        return {"handoff_id": eff_handoff_id, "aborted": True}
 
     @router.post("/disconnect")
     async def disconnect_x_account(
@@ -836,7 +900,7 @@ def create_x_connector_router(
             requested_tenant_id=tenant_id,
             requested_owner_id=owner_id,
         )
-        return {"monitors": _list_monitors(auth_tenant, auth_owner)}
+        return {"monitors": _list_monitors(auth_tenant, auth_owner, str(caller_scope.workspace_id))}
 
     @router.post("/monitors")
     async def create_x_monitor(
@@ -901,7 +965,7 @@ def create_x_connector_router(
             requested_tenant_id=tenant_id,
             requested_owner_id=owner_id,
         )
-        _assert_monitor_owner(subscription_id, auth_tenant, auth_owner)
+        _assert_monitor_owner(subscription_id, auth_tenant, auth_owner, str(caller_scope.workspace_id))
         sub = monitor_service.pause_subscription(subscription_id)
         return _serialize_monitor(sub)
 
@@ -917,7 +981,7 @@ def create_x_connector_router(
             requested_tenant_id=tenant_id,
             requested_owner_id=owner_id,
         )
-        _assert_monitor_owner(subscription_id, auth_tenant, auth_owner)
+        _assert_monitor_owner(subscription_id, auth_tenant, auth_owner, str(caller_scope.workspace_id))
         sub = monitor_service.resume_subscription(subscription_id)
         return _serialize_monitor(sub)
 
@@ -936,7 +1000,7 @@ def create_x_connector_router(
         if callable(monitor_stop_fn):
             stopped = monitor_stop_fn(auth_tenant, auth_owner, subscription_id)
             return {"subscription_id": subscription_id, "stopped": bool(stopped)}
-        _assert_monitor_owner(subscription_id, auth_tenant, auth_owner)
+        _assert_monitor_owner(subscription_id, auth_tenant, auth_owner, str(caller_scope.workspace_id))
         sub = monitor_service.stop_subscription(subscription_id, reason="user_stopped")
         return {
             "subscription_id": sub.subscription_id,

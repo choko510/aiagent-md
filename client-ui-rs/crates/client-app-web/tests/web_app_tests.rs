@@ -5511,3 +5511,199 @@ fn r12_hotfix_v2_capability_409_classification_2xx_validation_and_session_fencin
         assert!(matches!(op.outcome, OperationOutcome::Pending));
     }
 }
+
+
+#[test]
+fn x_connector_v2_rust_client_http_roundtrip_contracts() {
+    use client_app_web::workspace::console::{apply_console_subtab_payload, render_connectors_subtab};
+    use client_app_web::workspace_contracts::{
+        build_x_disconnect_request, build_x_handoff_abort_request, build_x_handoff_complete_request,
+        build_x_handoff_start_request, build_x_monitor_create_request,
+        build_x_provider_toggle_request, parse_x_handoff_start_response,
+    };
+    use client_core::product_workspace::{ConsoleSubTab, ProductWorkspaceState};
+    use client_transport::routes::{
+        route_browser_takeover, route_x_monitor_action, route_x_provider_toggle,
+        ROUTE_X_CONNECTOR_DISCONNECT, ROUTE_X_CONNECTOR_HANDOFF_ABORT,
+        ROUTE_X_CONNECTOR_HANDOFF_COMPLETE, ROUTE_X_CONNECTOR_HANDOFF_START,
+        ROUTE_X_CONNECTOR_MONITORS, ROUTE_X_CONNECTOR_STATUS,
+    };
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // Helper: send a real HTTP/1.1 request over TCP and return (status_code, response_body).
+    fn send_http(addr: &str, method: &str, path: &str, body: Option<&str>, auth: Option<&str>) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect to HTTP server");
+        let payload = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
+        );
+        if let Some(tok) = auth {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(payload);
+        stream.write_all(req.as_bytes()).expect("write HTTP request");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read HTTP response");
+        let (head, resp_body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let code: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, resp_body.to_owned())
+    }
+
+    // If X_LIVE_API_ADDR is set (by real PG15 FastAPI E2E harness), exercise the real product API!
+    // Otherwise spawn an in-process contract HTTP server verifying exact method, path, and JSON schema.
+    let live_addr = std::env::var("X_LIVE_API_ADDR").ok().filter(|s| !s.trim().is_empty());
+    let live_token = std::env::var("X_LIVE_API_TOKEN").ok();
+
+    let (addr, server_handle) = if let Some(a) = live_addr {
+        (a, None)
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let bound = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..9 {
+                let Ok((mut sock, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let req_body = raw.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+
+                let (status, json_body) = match (method, path) {
+                    ("GET", p) if p == ROUTE_X_CONNECTOR_STATUS => (
+                        "200 OK",
+                        r#"{"ui_contract_version":"x-connector-ui-v2","providers":[{"provider_id":"twifork","registered":true,"available":true,"enabled":true,"connection":{"state":"disconnected","credential_version":0,"session_mode":"shared_serialized"},"permission":{"status":"active","read_allowed":true,"write_allowed":false,"policy_revision":1,"allowed_hosts":["x.com","api.x.com"]}},{"provider_id":"official_x_api","registered":true,"available":true,"enabled":true,"connection":{"state":"disconnected"},"permission":{"status":"not_required","read_allowed":true,"write_allowed":false}}],"monitors":[]}"#.to_owned(),
+                    ),
+                    ("POST", p) if p == route_x_provider_toggle("twifork") => {
+                        let v: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                        assert!(v.get("enabled").and_then(|b| b.as_bool()).is_some());
+                        ("200 OK", r#"{"provider_id":"twifork","enabled":true,"version":2}"#.to_owned())
+                    }
+                    ("POST", p) if p == ROUTE_X_CONNECTOR_HANDOFF_START => {
+                        let v: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                        assert_eq!(v["provider_id"], "twifork");
+                        assert_eq!(v["user_consent_attested"], true);
+                        ("200 OK", r#"{"handoff_id":"xh_rust_1","provider_id":"twifork","browser_session_id":"bs_rust_1","state":"waiting_user_login","expires_at":"2026-12-11T00:00:00Z","takeover_start_route":"/v1/browser/sessions/bs_rust_1/takeover/start","login_url":"https://x.com/i/flow/login","manual_cookie_paste_allowed":false}"#.to_owned())
+                    }
+                    ("POST", p) if p == route_browser_takeover("bs_rust_1", "start") => {
+                        ("200 OK", r#"{"session_id":"bs_rust_1","takeover_active":true}"#.to_owned())
+                    }
+                    ("POST", p) if p == ROUTE_X_CONNECTOR_HANDOFF_ABORT => {
+                        let v: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                        assert_eq!(v["handoff_id"], "xh_rust_1");
+                        assert_eq!(v["browser_session_id"], "bs_rust_1");
+                        ("200 OK", r#"{"handoff_id":"xh_rust_1","aborted":true}"#.to_owned())
+                    }
+                    ("POST", p) if p == ROUTE_X_CONNECTOR_HANDOFF_COMPLETE => {
+                        let v: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                        assert_eq!(v["handoff_id"], "xh_rust_1");
+                        assert_eq!(v["browser_session_id"], "bs_rust_1");
+                        ("200 OK", r#"{"provider_id":"twifork","state":"connected_read_only","connected_account_id":"90019999","connected_username":"rust_e2e_user"}"#.to_owned())
+                    }
+                    ("POST", p) if p == ROUTE_X_CONNECTOR_MONITORS => {
+                        let v: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                        assert_eq!(v["transport"], "x_twifork_poll");
+                        assert_eq!(v["user_consent_attested"], true);
+                        ("200 OK", r#"{"subscription_id":"sub_rust_1","transport":"x_twifork_poll","monitor_kind":"keyword_watch","query":"rust-e2e","status":"active","interval_s":60.0}"#.to_owned())
+                    }
+                    ("POST", p) if p == route_x_monitor_action("sub_rust_1", "stop") => {
+                        ("200 OK", r#"{"subscription_id":"sub_rust_1","stopped":true}"#.to_owned())
+                    }
+                    ("POST", p) if p == ROUTE_X_CONNECTOR_DISCONNECT => {
+                        ("200 OK", r#"{"provider_id":"twifork","state":"revoked"}"#.to_owned())
+                    }
+                    _ => ("404 Not Found", r#"{"detail":"unexpected route"}"#.to_owned()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                    json_body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes());
+            }
+        });
+        (bound, Some(handle))
+    };
+
+    let auth_ref = live_token.as_deref();
+    let (code, status_raw) = send_http(&addr, "GET", ROUTE_X_CONNECTOR_STATUS, None, auth_ref);
+    assert_eq!(code, 200, "GET /status failed: {status_raw}");
+    let mut ws = ProductWorkspaceState::default();
+    apply_console_subtab_payload(&mut ws, ConsoleSubTab::Connectors, &status_raw);
+    assert!(!ws.x_providers.is_empty());
+
+    let toggle_body = build_x_provider_toggle_request(true).to_string();
+    let (code, t_raw) = send_http(&addr, "POST", &route_x_provider_toggle("twifork"), Some(&toggle_body), auth_ref);
+    assert_eq!(code, 200, "POST /toggle failed: {t_raw}");
+
+    let start_body = build_x_handoff_start_request("twifork", true, "chat", true, false)
+        .unwrap()
+        .to_string();
+    let (code, start_raw) = send_http(&addr, "POST", ROUTE_X_CONNECTOR_HANDOFF_START, Some(&start_body), auth_ref);
+    assert_eq!(code, 200, "POST /handoff/start failed: {start_raw}");
+    let h = parse_x_handoff_start_response(&start_raw).expect("parse handoff start");
+    let bsid = h.browser_session_id.clone().expect("managed browser_session_id required");
+    ws.x_active_handoff = Some(h.clone());
+    ws.selected_browser_session_id = Some(bsid.clone());
+
+    let rendered = render_connectors_subtab(&ws);
+    assert!(rendered.contains("data-ws-action=\"x_handoff_open_takeover\""));
+    assert!(!rendered.contains("target=\"_blank\""));
+
+    if server_handle.is_some() {
+        let (code, tk_raw) = send_http(&addr, "POST", &route_browser_takeover(&bsid, "start"), Some("{}"), auth_ref);
+        assert_eq!(code, 200, "POST takeover/start failed: {tk_raw}");
+
+        let abort_body = build_x_handoff_abort_request(&h.handoff_id, "twifork", Some(&bsid))
+            .unwrap()
+            .to_string();
+        let (code, ab_raw) = send_http(&addr, "POST", ROUTE_X_CONNECTOR_HANDOFF_ABORT, Some(&abort_body), auth_ref);
+        assert_eq!(code, 200, "POST /handoff/abort failed: {ab_raw}");
+
+        let complete_body = build_x_handoff_complete_request(&h.handoff_id, Some(&bsid), "twifork", false)
+            .unwrap()
+            .to_string();
+        let (code, cm_raw) = send_http(&addr, "POST", ROUTE_X_CONNECTOR_HANDOFF_COMPLETE, Some(&complete_body), auth_ref);
+        assert_eq!(code, 200, "POST /handoff/complete failed: {cm_raw}");
+    } else {
+        // Live FastAPI mode: test abort with JSON body on the first handoff!
+        let abort_body = build_x_handoff_abort_request(&h.handoff_id, "twifork", Some(&bsid))
+            .unwrap()
+            .to_string();
+        let (code, ab_raw) = send_http(&addr, "POST", ROUTE_X_CONNECTOR_HANDOFF_ABORT, Some(&abort_body), auth_ref);
+        assert_eq!(code, 200, "Live POST /handoff/abort failed: {ab_raw}");
+    }
+
+    let mon_body = build_x_monitor_create_request("x_twifork_poll", "keyword_watch", "rust-e2e", 60.0, true)
+        .unwrap()
+        .to_string();
+    let (code, m_raw) = send_http(&addr, "POST", ROUTE_X_CONNECTOR_MONITORS, Some(&mon_body), auth_ref);
+    assert_eq!(code, 200, "POST /monitors failed: {m_raw}");
+    let m_json: serde_json::Value = serde_json::from_str(&m_raw).unwrap();
+    let sub_id = m_json["subscription_id"].as_str().expect("subscription_id");
+
+    let (code, s_raw) = send_http(&addr, "POST", &route_x_monitor_action(sub_id, "stop"), Some("{}"), auth_ref);
+    assert_eq!(code, 200, "POST /monitors/stop failed: {s_raw}");
+
+    let dis_body = build_x_disconnect_request(Some("twifork")).unwrap().to_string();
+    let (code, d_raw) = send_http(&addr, "POST", ROUTE_X_CONNECTOR_DISCONNECT, Some(&dis_body), auth_ref);
+    assert_eq!(code, 200, "POST /disconnect failed: {d_raw}");
+
+    if let Some(handle) = server_handle {
+        let _ = handle.join();
+    }
+}

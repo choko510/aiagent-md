@@ -134,6 +134,12 @@ def _decode_x_runtime_binding(binding_b64: str | None) -> dict[str, Any] | None:
     sgen = obj.get("sgen")
     if sgen is not None and (not isinstance(sgen, int) or isinstance(sgen, bool) or sgen < 1):
         return None
+    ct = obj.get("ct")
+    if ct is not None and (not isinstance(ct, str) or not ct or len(ct) > 160):
+        return None
+    cg = obj.get("cg")
+    if cg is not None and (not isinstance(cg, int) or isinstance(cg, bool) or cg < 1):
+        return None
     return obj
 
 
@@ -1610,11 +1616,30 @@ class Sentinel:
                         kv[k] = v
                 if kv.get("handoff_id") != handoff_id:
                     raise auth_err
-                if "provider_id" in kv and kv.get("provider_id") != provider_id:
+                if kv.get("provider_id") != provider_id:
                     raise auth_err
                 if kv.get("phase") != "verifying":
                     raise auth_err
-                if "pending_verify" in cred_scopes and kv.get("credential_ref") not in (None, cref):
+                if "pending_verify" in cred_scopes and kv.get("credential_ref") != cref:
+                    raise auth_err
+                stored_ct = kv.get("claim_token")
+                req_ct = binding.get("ct")
+                if (
+                    not stored_ct
+                    or not isinstance(req_ct, str)
+                    or not req_ct
+                    or not hmac.compare_digest(req_ct, stored_ct)
+                ):
+                    raise auth_err
+                stored_cg_raw = kv.get("claim_generation", "")
+                req_cg = binding.get("cg")
+                if (
+                    not stored_cg_raw.isdigit()
+                    or not isinstance(req_cg, int)
+                    or isinstance(req_cg, bool)
+                    or int(stored_cg_raw) < 1
+                    or int(stored_cg_raw) != req_cg
+                ):
                     raise auth_err
                 exp_raw = kv.get("expires_at")
                 if not exp_raw:
@@ -1630,16 +1655,17 @@ class Sentinel:
                 if exp_dt <= now_utc:
                     raise auth_err
                 claim_exp_raw = kv.get("claim_expires_at")
-                if claim_exp_raw:
-                    try:
-                        claim_exp_dt = datetime.fromisoformat(claim_exp_raw.replace("Z", "+00:00"))
-                        if claim_exp_dt.tzinfo is None:
-                            claim_exp_dt = claim_exp_dt.replace(tzinfo=UTC)
-                        claim_exp_dt = claim_exp_dt.astimezone(UTC)
-                    except ValueError:
-                        raise auth_err from None
-                    if claim_exp_dt <= now_utc:
-                        raise auth_err
+                if not claim_exp_raw:
+                    raise auth_err
+                try:
+                    claim_exp_dt = datetime.fromisoformat(claim_exp_raw.replace("Z", "+00:00"))
+                    if claim_exp_dt.tzinfo is None:
+                        claim_exp_dt = claim_exp_dt.replace(tzinfo=UTC)
+                    claim_exp_dt = claim_exp_dt.astimezone(UTC)
+                except ValueError:
+                    raise auth_err from None
+                if claim_exp_dt <= now_utc:
+                    raise auth_err
             else:
                 raise auth_err
 

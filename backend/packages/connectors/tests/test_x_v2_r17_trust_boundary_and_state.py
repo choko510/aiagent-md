@@ -1340,6 +1340,9 @@ def test_r17_round2_audit_remediation_on_real_postgres(pg_db: Database) -> None:
         purpose="chat",
     )
     # R18-03: Handoff starts in phase=pending (must be rejected until verifying phase is entered)
+    active_binding.claim_token = "r17-r2-claim-tok"  # noqa: S105
+    active_binding.claim_generation = 1
+    active_binding.claim_expires_at = (datetime.now(UTC) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
     usv_binding_active = encode_x_runtime_binding(
         SentinelPermitContext(
             tenant_id=t1,
@@ -1348,6 +1351,8 @@ def test_r17_round2_audit_remediation_on_real_postgres(pg_db: Database) -> None:
             provider_id="twifork",
             principal_kind="user_session_verify",
             handoff_id=active_binding.handoff_id,
+            handoff_claim_token=active_binding.claim_token,
+            handoff_claim_generation=active_binding.claim_generation,
             credential_ref=shared_meta.credential_ref,
             credential_version=shared_meta.secret_version,
             permission_revision=perm_tf.policy_revision,

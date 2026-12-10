@@ -2094,6 +2094,14 @@ pub fn build_x_handoff_start_request(
     write_scope: bool,
 ) -> Result<Value, ContractError> {
     let pid = validate_x_provider_id("x_handoff_start", provider_id)?;
+    if pid == "official_x_api" {
+        return Err(ContractError::InvalidContractValue {
+            operation: "x_handoff_start",
+            field: "provider_id",
+            reason: "official_x_api must use standard OAuth flow, not unofficial Browser Handoff"
+                .to_owned(),
+        });
+    }
     let purp = require_non_empty("x_handoff_start", "purpose", purpose)?;
     Ok(json!({
         "provider_id": pid,
@@ -2127,13 +2135,17 @@ pub fn build_x_handoff_complete_request(
 pub fn build_x_handoff_abort_request(
     handoff_id: &str,
     provider_id: &str,
+    browser_session_id: Option<&str>,
 ) -> Result<Value, ContractError> {
     let hid = require_non_empty("x_handoff_abort", "handoff_id", handoff_id)?;
     let pid = validate_x_provider_id("x_handoff_abort", provider_id)?;
-    Ok(json!({
-        "handoff_id": hid,
-        "provider_id": pid,
-    }))
+    let mut obj = serde_json::Map::new();
+    obj.insert("handoff_id".to_owned(), json!(hid));
+    obj.insert("provider_id".to_owned(), json!(pid));
+    if let Some(bsid) = browser_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("browser_session_id".to_owned(), json!(bsid));
+    }
+    Ok(Value::Object(obj))
 }
 
 /// Builds `POST /v1/connectors/x/disconnect` payload.
@@ -2802,7 +2814,7 @@ mod tests {
         assert!(complete.get("cookies").is_none());
         assert!(build_x_handoff_complete_request("", None, "twifork", false).is_err());
 
-        let abort = build_x_handoff_abort_request("xhnd_1", "twifork").expect("valid abort");
+        let abort = build_x_handoff_abort_request("xhnd_1", "twifork", Some("bs_1")).expect("valid abort");
         assert_eq!(abort["handoff_id"], "xhnd_1");
 
         let disc = build_x_disconnect_request(Some("official_x_api")).expect("valid disconnect");

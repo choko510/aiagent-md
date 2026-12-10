@@ -8,6 +8,7 @@ are missing (never minting silent ephemeral keys in production).
 
 from __future__ import annotations
 
+import hmac
 import threading
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -1047,6 +1048,23 @@ class PostgresXCredentialBrokerAdapter:
         now_iso = utc_now_iso()
         grant_write = "write" in granted_scopes or "read_write" in granted_scopes
 
+        if not tenant_id or not owner_id or not workspace_id or not credential_ref or expected_secret_version < 1:
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                "Missing required tenant, owner, workspace, credential_ref, or credential_version for atomic commit",
+                provider_id=provider_id,
+            )
+        if (
+            require_permission_check
+            and provider_id in ("twifork", "twscrape")
+            and (expected_policy_revision is None or int(expected_policy_revision) < 1)
+        ):
+                raise XProviderError(
+                    XErrorCode.BLOCKED_POLICY,
+                    f"Missing required permission_revision for {provider_id!r} atomic commit",
+                    provider_id=provider_id,
+                )
+
         with db.tx(tenant=tenant_id) as c:
             # Step 1: Lock & re-verify Handoff ownership claim, expiry, and non-revoked status.
             handoff_row_id: str | None = None
@@ -1090,47 +1108,57 @@ class PostgresXCredentialBrokerAdapter:
                         f"Handoff {handoff_id!r} is not in active verifying phase",
                         provider_id=provider_id,
                     )
-                if hkv.get("credential_ref") not in (None, credential_ref):
+                if hkv.get("provider_id") != provider_id:
                     raise XProviderError(
                         XErrorCode.AUTH_EXPIRED,
-                        f"Handoff {handoff_id!r} credential_ref mismatch before commit",
+                        f"Handoff {handoff_id!r} provider_id mismatch before commit",
+                        provider_id=provider_id,
+                    )
+                if hkv.get("credential_ref") != credential_ref:
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff {handoff_id!r} missing or mismatched credential_ref before commit",
                         provider_id=provider_id,
                     )
                 stored_tok = hkv.get("claim_token")
-                if stored_tok is not None:
-                    if not claim_token or claim_token != stored_tok:
-                        raise XProviderError(
-                            XErrorCode.AUTH_EXPIRED,
-                            f"Handoff {handoff_id!r} claim token mismatch before commit",
-                            provider_id=provider_id,
-                        )
-                    stored_gen = int(hkv["claim_generation"]) if hkv.get("claim_generation", "").isdigit() else 0
-                    if claim_generation is not None and stored_gen != claim_generation:
-                        raise XProviderError(
-                            XErrorCode.AUTH_EXPIRED,
-                            f"Handoff {handoff_id!r} claim generation mismatch before commit",
-                            provider_id=provider_id,
-                        )
+                if not stored_tok or not claim_token or not hmac.compare_digest(claim_token, stored_tok):
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff {handoff_id!r} missing or mismatched claim_token before commit",
+                        provider_id=provider_id,
+                    )
+                stored_gen = int(hkv["claim_generation"]) if hkv.get("claim_generation", "").isdigit() else 0
+                if claim_generation is None or stored_gen < 1 or stored_gen != claim_generation:
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff {handoff_id!r} missing or mismatched claim_generation before commit",
+                        provider_id=provider_id,
+                    )
                 now_ts = hrow["now_ts"]
                 now_utc = now_ts.astimezone(UTC) if now_ts.tzinfo is not None else now_ts.replace(tzinfo=UTC)
                 for ts_key in ("expires_at", "claim_expires_at"):
                     ts_val = hkv.get(ts_key)
-                    if ts_val:
-                        try:
-                            dt = datetime.fromisoformat(ts_val.replace("Z", "+00:00"))
-                            dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-                        except ValueError:
-                            raise XProviderError(
-                                XErrorCode.AUTH_EXPIRED,
-                                f"Handoff {handoff_id!r} has malformed {ts_key}",
-                                provider_id=provider_id,
-                            ) from None
-                        if dt <= now_utc:
-                            raise XProviderError(
-                                XErrorCode.AUTH_EXPIRED,
-                                f"Handoff {handoff_id!r} {ts_key} expired before commit",
-                                provider_id=provider_id,
-                            )
+                    if not ts_val:
+                        raise XProviderError(
+                            XErrorCode.AUTH_EXPIRED,
+                            f"Handoff {handoff_id!r} missing required {ts_key} before commit",
+                            provider_id=provider_id,
+                        )
+                    try:
+                        dt = datetime.fromisoformat(ts_val.replace("Z", "+00:00"))
+                        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+                    except ValueError:
+                        raise XProviderError(
+                            XErrorCode.AUTH_EXPIRED,
+                            f"Handoff {handoff_id!r} has malformed {ts_key}",
+                            provider_id=provider_id,
+                        ) from None
+                    if dt <= now_utc:
+                        raise XProviderError(
+                            XErrorCode.AUTH_EXPIRED,
+                            f"Handoff {handoff_id!r} {ts_key} expired before commit",
+                            provider_id=provider_id,
+                        )
                 handoff_row_id = str(hrow["id"])
                 handoff_final_scopes = [
                     "phase=completed" if (isinstance(s, str) and s.startswith("phase=")) else s for s in raw_hscopes
@@ -1139,14 +1167,18 @@ class PostgresXCredentialBrokerAdapter:
             if _fail_after_step == "handoff_verified":
                 raise RuntimeError("simulated_crash_after_handoff_verified")
 
-            # Step 2: Re-verify Permission Record revision & status in the same transaction.
+            # Step 2: Lock permission scope & re-verify Permission Record revision & status in the same transaction (R19-F04).
             if require_permission_check and provider_id in ("twifork", "twscrape"):
+                from aiagent_connectors.x_v2.permission_authority import acquire_permission_xact_lock
+
+                acquire_permission_xact_lock(c, tenant_id, owner_id, workspace_id, provider_id)
                 prow = c.execute(
                     "SELECT stage, tos_approved, (compliance_expires_at > clock_timestamp()) AS compliance_fresh,"
                     "       activation_revision, manifest_json"
                     " FROM agent.connector_manifests"
                     " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s"
-                    " ORDER BY activation_revision DESC, created_at DESC LIMIT 1",
+                    " ORDER BY activation_revision DESC, created_at DESC LIMIT 1"
+                    " FOR UPDATE",
                     (tenant_id, owner_id, workspace_id, f"x_perm_{provider_id}"),
                 ).fetchone()
                 if (

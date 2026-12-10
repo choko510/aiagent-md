@@ -1022,12 +1022,15 @@ class XAutonomousMonitorService:
         *,
         tenant_id: str | None = None,
         owner_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> list[XMonitorSubscription]:
         subs = self._store.list_subscriptions()
         if tenant_id is not None:
             subs = [sub for sub in subs if sub.tenant_id == tenant_id]
         if owner_id is not None:
             subs = [sub for sub in subs if sub.owner_id == owner_id]
+        if workspace_id is not None:
+            subs = [sub for sub in subs if sub.workspace_id == workspace_id]
         return subs
 
     def pause_subscription(self, subscription_id: str, *, reason: str = "user_paused") -> XMonitorSubscription:
