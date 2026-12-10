@@ -64,4 +64,33 @@ object RustBridge {
 
     @JvmStatic
     external fun nativeValidateOrigin(originUrl: String): Boolean
+
+    @JvmStatic
+    external fun nativePollV2Requests(handle: Long): String
+
+    @JvmStatic
+    external fun nativeDeliverV2Response(handle: Long, responseJson: String): String
+
+    @JvmStatic
+    external fun nativeRecordRenderTelemetry(
+        handle: Long,
+        extId: String,
+        renderMs: Double,
+        nowMs: Long,
+        isBackground: Boolean,
+        isLowPower: Boolean
+    ): String
+
+    @JvmStatic
+    external fun nativeRecordRenderPhaseTelemetry(
+        handle: Long,
+        extId: String,
+        irOrHtmlMs: Double,
+        domApplyMs: Double,
+        frameMs: Double,
+        nowMs: Long,
+        isBackground: Boolean,
+        isLowPower: Boolean,
+        isOsStall: Boolean
+    ): String
 }

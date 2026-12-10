@@ -1,6 +1,7 @@
 #ifndef CLIENT_APP_IOS_H
 #define CLIENT_APP_IOS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -117,6 +118,18 @@ char *aiagent_ios_submit_sse_event_json(
 char *aiagent_ios_render_shell_html(AiAgentIosSession *session);
 
 /**
+ * Renders the static local-scheme stylesheet for aiagent-app://shell/app.css (hardened CSP).
+ * Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_render_shell_css(AiAgentIosSession *session);
+
+/**
+ * Renders the static local-scheme script for aiagent-app://shell/app.js (hardened CSP).
+ * Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_render_shell_js(void);
+
+/**
  * Computes and returns a minimal incremental MobileDomPatch JSON payload for
  * window.aiagentApplyDomPatch(...) in iOS WKWebView without full WebView reload.
  * Never patches #v8-composer or #v8-input, preserving IME composition, focus, caret, and selection.
@@ -166,6 +179,87 @@ char *aiagent_ios_on_resume(AiAgentIosSession *session);
  * sensitive in-memory state. Safe to call with NULL or repeatedly (idempotent).
  * Destroyed handles are never reused.
  */
+/**
+ * Applies a Customization Platform 2.0 JSON payload (Theme v2 patch, active Tier 1 extensions,
+ * Studio 2.0 sheet state, or Safe Mode flags) to the live iOS session.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param payload_json NUL-terminated UTF-8 JSON payload.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_apply_customization_v2_json(
+    AiAgentIosSession *session,
+    const char *payload_json
+);
+
+/**
+ * Renders the current iOS Customization Platform 2.0 adaptive HTML fragment (16 slots,
+ * active Tier 1 extensions, Studio 2.0 sheet, Extension Manager, and Safe Mode bar).
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @return Heap-allocated NUL-terminated UTF-8 HTML string. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_render_extensions_html(AiAgentIosSession *session);
+
+/**
+ * Immediately activates Safe Mode on the live iOS session, independent of the Extension Host.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param reason Optional NUL-terminated UTF-8 reason string (or NULL).
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_enter_safe_mode(AiAgentIosSession *session, const char *reason);
+
+/**
+ * Records coarse per-extension render telemetry into ExtensionWatchdog.
+ * Background, low-power, and OS-stall frames are excluded from blaming extensions.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param extension_id NUL-terminated UTF-8 extension identifier.
+ * @param render_ms Render duration in milliseconds.
+ * @param is_background True if the app is backgrounded.
+ * @param is_low_power True if the device is in Low Power Mode.
+ * @param is_os_stall True if an OS-level stall was detected.
+ * @param now_ms Monotonic timestamp in milliseconds.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_record_render_telemetry(
+    AiAgentIosSession *session,
+    const char *extension_id,
+    float render_ms,
+    bool is_background,
+    bool is_low_power,
+    bool is_os_stall,
+    uint64_t now_ms
+);
+
+/**
+ * Records per-extension phase-accurate render telemetry (ir_or_html_ms, dom_apply_ms, frame_ms)
+ * into ExtensionWatchdog without equal-split cross-blame (R12-05).
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param extension_id NUL-terminated UTF-8 extension identifier.
+ * @param ir_or_html_ms Extension IR/HTML build phase duration in milliseconds.
+ * @param dom_apply_ms Extension DOM apply phase duration in milliseconds.
+ * @param frame_ms Overall frame duration in milliseconds.
+ * @param is_background True if the app is backgrounded.
+ * @param is_low_power True if the device is in Low Power Mode.
+ * @param is_os_stall True if an OS-level stall was detected.
+ * @param now_ms Monotonic timestamp in milliseconds.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_record_render_phase_telemetry(
+    AiAgentIosSession *session,
+    const char *extension_id,
+    float ir_or_html_ms,
+    float dom_apply_ms,
+    float frame_ms,
+    bool is_background,
+    bool is_low_power,
+    bool is_os_stall,
+    uint64_t now_ms
+);
+
 void aiagent_ios_destroy_session(AiAgentIosSession *session);
 
 /**

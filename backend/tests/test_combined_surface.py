@@ -37,8 +37,8 @@ def test_migrations_sequential_0001_to_latest() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 65
-    expected = list(range(1, 66))
+    assert migrate.APP_SCHEMA_VERSION == 66
+    expected = list(range(1, 67))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -73,6 +73,7 @@ def test_migrations_sequential_0001_to_latest() -> None:
     assert ups[63] == "ui_spaces_v8"
     assert ups[64] == "ui_customization_releases"
     assert ups[65] == "ui_chat_runtime_and_cursor"
+    assert ups[66] == "ui_customization_platform_v2"
 
 
 def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

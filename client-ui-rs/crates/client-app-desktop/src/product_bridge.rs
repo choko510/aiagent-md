@@ -1,4 +1,7 @@
-use crate::studio_panel::{StudioCommand, StudioCommandOutcome, execute_studio_command};
+use crate::studio_panel::{
+    StudioCommand, StudioCommandOutcome, StudioV2Command, StudioV2CommandOutcome,
+    execute_studio_command, execute_studio_v2_command,
+};
 use client_core::SseIncomingEvent;
 pub use client_runtime::{
     LiveSyncPayload, chat_sse_to_incoming_event, core_to_dto_message, dto_to_core_activity,
@@ -11,6 +14,8 @@ pub use client_runtime::{
     TransportInstanceId,
 };
 use client_runtime::{SyncFailure, build_runtime_client, fetch_model_catalog, perform_full_sync};
+use client_transport::ProductClientConfig;
+use client_transport::customization_v2::CustomizationV2HttpClient;
 use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse,
     AuthCredentials, ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest,
@@ -55,6 +60,7 @@ pub fn save_persisted_ui_state(dir: &Path, state: &PersistedDesktopUiState) {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum BridgeCommand {
     ConnectAndSync {
         session_epoch: u64,
@@ -253,6 +259,10 @@ pub enum BridgeCommand {
     Logout {
         session_epoch: u64,
     },
+    ExecuteStudioV2 {
+        session_epoch: u64,
+        command: StudioV2Command,
+    },
     Shutdown,
 }
 
@@ -402,6 +412,10 @@ pub enum BridgeEvent {
         session_epoch: u64,
         outcome: StudioCommandOutcome,
     },
+    StudioV2Outcome {
+        session_epoch: u64,
+        outcome: StudioV2CommandOutcome,
+    },
     ModelsLoaded {
         session_epoch: u64,
         catalog: ModelCatalogDto,
@@ -460,6 +474,7 @@ impl BridgeEvent {
             | Self::ActivityRefreshed { session_epoch, .. }
             | Self::ApprovalOutcomeUnknown { session_epoch, .. }
             | Self::StudioOutcome { session_epoch, .. }
+            | Self::StudioV2Outcome { session_epoch, .. }
             | Self::ModelsLoaded { session_epoch, .. }
             | Self::NoteUpdated { session_epoch, .. }
             | Self::NoteDeleted { session_epoch, .. }
@@ -602,6 +617,7 @@ fn run_worker_loop(
     active_identity: Arc<Mutex<TransportIdentityEnvelope>>,
 ) {
     let mut client: Option<Arc<ProductClient>> = None;
+    let mut v2_client: Option<Arc<CustomizationV2HttpClient>> = None;
     let mut active_sse_cancel: Option<Arc<AtomicBool>> = None;
 
     while let Ok(cmd) = cmd_rx.recv() {
@@ -624,8 +640,32 @@ fn run_worker_loop(
                 cookie,
                 csrf_token,
             } => {
+                let v2_creds = if let Some(b) =
+                    bearer_token.as_ref().filter(|s| !s.trim().is_empty())
+                {
+                    AuthCredentials::bearer(b.clone()).unwrap_or(AuthCredentials::None)
+                } else if let Some(ck) = cookie.as_ref().filter(|s| !s.trim().is_empty()) {
+                    match client_transport::SecretString::new(ck.clone()) {
+                        Ok(cookie_sec) => AuthCredentials::SessionCookie {
+                            cookie: cookie_sec,
+                            csrf_token: csrf_token
+                                .as_ref()
+                                .filter(|s| !s.trim().is_empty())
+                                .and_then(|s| client_transport::SecretString::new(s.clone()).ok()),
+                        },
+                        Err(_) => AuthCredentials::None,
+                    }
+                } else {
+                    AuthCredentials::None
+                };
                 match build_runtime_client(&server_url, bearer_token, cookie, csrf_token) {
                     Ok(c) => {
+                        v2_client = CustomizationV2HttpClient::new(
+                            ProductClientConfig::new(c.origin().clone(), v2_creds.clone()),
+                            v2_creds,
+                        )
+                        .ok()
+                        .map(Arc::new);
                         if let Some(cancel) = active_sse_cancel.take() {
                             cancel.store(true, Ordering::SeqCst);
                         }
@@ -679,10 +719,22 @@ fn run_worker_loop(
                         }
                         rotate_bridge_identity(&active_identity, c.origin().origin().to_owned());
                         let c = Arc::new(c);
+                        let login_bearer = token.clone();
                         let req = LoginRequestDto { token, ttl_seconds };
                         match c.create_session(&req) {
                             Ok(_) => match perform_full_sync(&c) {
                                 Ok(payload) => {
+                                    let v2_creds = AuthCredentials::bearer(login_bearer.clone())
+                                        .unwrap_or(AuthCredentials::None);
+                                    v2_client = CustomizationV2HttpClient::new(
+                                        ProductClientConfig::new(
+                                            c.origin().clone(),
+                                            v2_creds.clone(),
+                                        ),
+                                        v2_creds,
+                                    )
+                                    .ok()
+                                    .map(Arc::new);
                                     client = Some(c);
                                     let _ = event_tx.send(BridgeEvent::LiveSyncCompleted {
                                         session_epoch,
@@ -1396,6 +1448,35 @@ fn run_worker_loop(
                     }
                     ctx.request_repaint();
                 }
+            }
+            BridgeCommand::ExecuteStudioV2 {
+                session_epoch,
+                command,
+            } => {
+                if let Some(v2c) = &v2_client {
+                    match execute_studio_v2_command(v2c.as_ref(), &command) {
+                        Ok(outcome) => {
+                            let _ = event_tx.send(BridgeEvent::StudioV2Outcome {
+                                session_epoch,
+                                outcome,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::Error {
+                                session_epoch,
+                                context: "studio_v2".to_string(),
+                                message: e,
+                            });
+                        }
+                    }
+                } else {
+                    let _ = event_tx.send(BridgeEvent::Error {
+                        session_epoch,
+                        context: "studio_v2".to_string(),
+                        message: "not connected to backend server".to_string(),
+                    });
+                }
+                ctx.request_repaint();
             }
             BridgeCommand::FetchModels { session_epoch } => {
                 if let Some(c) = &client {

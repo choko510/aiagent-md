@@ -28,6 +28,13 @@ pub fn render_theme_css(theme: &ThemeSnapshot) -> String {
     tokens.to_css_root_block()
 }
 
+use client_mobile_shell::MobilePlatform;
+pub use client_mobile_shell::customization_v2::{
+    ALL_16_STABLE_SLOTS, MobileCustomizationV2State, MobileV2ApplySummary,
+    render_mobile_customization_v2_html, render_mobile_slot_anchor_html,
+    render_mobile_slot_anchor_html_timed, theme_v2_cssom_json, theme_v2_cssom_properties,
+    theme_v2_root_css_vars,
+};
 pub use client_mobile_shell::dom_patch::{
     MobileDomAttributes, MobileDomPatch, MobileDomPatchItem, MobileDomPatchRegion,
     MobileDomPatchTracker, MobileDomShellSnapshot,
@@ -119,6 +126,10 @@ pub fn render_skeleton_html(session: &AndroidAppSession) -> String {
     let _ = writeln!(
         html,
         "      <section id=\"v8-activity-panel\" class=\"activity-panel\" aria-live=\"polite\"></section>"
+    );
+    let _ = writeln!(
+        html,
+        "      <div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>"
     );
     let _ = writeln!(
         html,
@@ -376,9 +387,30 @@ fn render_message_list_inner(session: &AndroidAppSession) -> String {
                 msg.artifact_ids.len()
             )
         };
+        let active_chat_id = session
+            .state
+            .chat
+            .channel_id
+            .as_deref()
+            .unwrap_or("default-chat");
+        let role_str = match msg.role {
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+            MessageRole::System => "system",
+        };
+        let msg_slots = client_mobile_shell::render_mobile_message_slots_html(
+            &session.customization_v2,
+            &client_mobile_shell::MobileMessageSlotContext {
+                session_epoch: session.state.session.scope.session_epoch,
+                chat_id: active_chat_id,
+                message_id: &msg.id,
+                message_role: role_str,
+                message_text: &msg.content,
+            },
+        );
         let _ = writeln!(
             html,
-            "<article class=\"message {role_class}\" data-message-id=\"{}\"><div class=\"message-body\">{rendered_body}</div>{attach_badge}</article>",
+            "<article class=\"message {role_class}\" data-message-id=\"{}\"><div class=\"message-body\">{rendered_body}</div>{attach_badge}{msg_slots}</article>",
             escape_html(&msg.id)
         );
     }
@@ -545,4 +577,194 @@ fn render_inlines(inlines: &[MarkdownInline], out: &mut String) {
             }
         }
     }
+}
+
+/// Builds an Android Platform 2.0 state pre-loaded with all 6 reference extensions.
+#[must_use]
+pub fn android_reference_extensions_state() -> MobileCustomizationV2State {
+    MobileCustomizationV2State::with_reference_extensions(MobilePlatform::Android)
+}
+
+/// Emits CSP-safe Theme v2 CSSOM properties JSON for Android WebView `style.setProperty`.
+#[must_use]
+pub fn render_android_theme_v2_cssom_json(v2_state: &MobileCustomizationV2State) -> String {
+    theme_v2_cssom_json(&v2_state.theme, &v2_state.env)
+}
+
+/// Emits `:root { --aiagent-*: ...; }` Theme v2 custom properties for Android WebView.
+#[must_use]
+pub fn render_android_theme_v2_css(v2_state: &MobileCustomizationV2State) -> String {
+    theme_v2_root_css_vars(&v2_state.theme, &v2_state.env)
+}
+
+/// Renders the Android Customization Platform 2.0 adaptive HTML (16 slots, 6 reference extensions,
+/// Studio 2.0 mobile sheet, Extension Manager, and always-reachable Safe Mode / Recovery bar).
+#[must_use]
+pub fn render_android_customization_v2_html(v2_state: &MobileCustomizationV2State) -> String {
+    render_mobile_customization_v2_html(v2_state)
+}
+
+/// Renders the full Android skeleton DOM with Platform 2.0 Theme v2 CSSOM properties
+/// (carried via `data-theme-v2-cssom` for strict-CSP `style.setProperty` — zero inline `<style>` tag)
+/// and active extensions, Studio 2.0, and Safe Mode bar mounted inside `#v8-customization-v2-host`.
+#[must_use]
+pub fn render_skeleton_with_customization_v2(
+    session: &AndroidAppSession,
+    v2_state: &MobileCustomizationV2State,
+) -> String {
+    let html = render_skeleton_html(session);
+    let cssom_json_escaped = escape_html(&render_android_theme_v2_cssom_json(v2_state));
+    let v2_html = render_android_customization_v2_html(v2_state);
+
+    // Mount all 16 stable mobile slots at their real product UI anchors
+    // (Protected `.trusted-shell-bar` and `#v8-composer`/`#v8-input` remain untouched).
+    let header_strip_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"chat-header\">{}{}{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "chat.header.widgets"),
+        render_mobile_slot_anchor_html(v2_state, "chat.header.actions"),
+        render_mobile_slot_anchor_html(v2_state, "notifications.items"),
+        render_mobile_slot_anchor_html(v2_state, "command.palette"),
+    );
+    let drawer_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"navigation-drawer\">{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "navigation.items"),
+        render_mobile_slot_anchor_html(v2_state, "settings.sections"),
+    );
+    let workspace_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"workspace-main\">{}{}{}{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "workspace.panels"),
+        render_mobile_slot_anchor_html(v2_state, "workspace.dashboard"),
+        render_mobile_slot_anchor_html(v2_state, "home.layout"),
+        render_mobile_slot_anchor_html(v2_state, "home.widgets"),
+        render_mobile_slot_anchor_html(v2_state, "app.routes"),
+    );
+    let feed_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"message-feed\">{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "chat.message.actions"),
+        render_mobile_slot_anchor_html(v2_state, "chat.message.footer"),
+    );
+    let composer_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"composer-bar\">{}{}</div>",
+        render_mobile_slot_anchor_html(v2_state, "composer.actions"),
+        render_mobile_slot_anchor_html(v2_state, "composer.shortcuts"),
+    );
+    let bottom_nav_slot = format!(
+        "<nav class=\"v8-slot-anchor-group v8-mobile-bottom-nav\" data-anchor=\"bottom-navigation\" aria-label=\"Mobile Bottom Navigation\">{}</nav>",
+        render_mobile_slot_anchor_html(v2_state, "mobile.bottom_navigation"),
+    );
+
+    html.replace(
+        "  </header>\n",
+        &format!("  </header>\n  {header_strip_slots}\n"),
+    )
+    .replace(
+        "      <ul id=\"v8-channel-list\" class=\"channel-list\" role=\"list\"></ul>\n",
+        &format!(
+            "      <ul id=\"v8-channel-list\" class=\"channel-list\" role=\"list\"></ul>\n      {drawer_slots}\n"
+        ),
+    )
+    .replace(
+        "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>",
+        &format!(
+            "{workspace_slots}<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\" data-theme-v2-cssom=\"{cssom_json_escaped}\">{v2_html}</div>"
+        ),
+    )
+    .replace(
+        "      <section id=\"v8-feed\" class=\"timeline\" aria-label=\"Messages\" role=\"log\"><div id=\"v8-message-list\" class=\"v8-message-list\"></div></section>\n",
+        &format!(
+            "      <section id=\"v8-feed\" class=\"timeline\" aria-label=\"Messages\" role=\"log\"><div id=\"v8-message-list\" class=\"v8-message-list\"></div></section>\n      {feed_slots}\n"
+        ),
+    )
+    .replace(
+        "      <form id=\"v8-composer\" class=\"composer-bar\" data-composer=\"true\" autocomplete=\"off\">\n",
+        &format!(
+            "      {composer_slots}\n      <form id=\"v8-composer\" class=\"composer-bar\" data-composer=\"true\" autocomplete=\"off\">\n"
+        ),
+    )
+    .replace(
+        "  </div>\n</div>\n",
+        &format!("  </div>\n  {bottom_nav_slot}\n</div>\n"),
+    )
+}
+
+/// Renders the full Android skeleton DOM with Platform 2.0 slots while measuring real
+/// per-extension HTML render time (`ir_or_html_ms`) individually into `ExtensionWatchdog` (R12-05).
+#[must_use]
+pub fn render_skeleton_with_customization_v2_timed(
+    session: &AndroidAppSession,
+    v2_state: &mut MobileCustomizationV2State,
+    now_ms: u64,
+    flags: client_theme::TelemetryContextFlags,
+) -> String {
+    let html = render_skeleton_html(session);
+    let cssom_json_escaped = escape_html(&render_android_theme_v2_cssom_json(v2_state));
+    let v2_html = render_android_customization_v2_html(v2_state);
+
+    let header_strip_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"chat-header\">{}{}{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "chat.header.widgets", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "chat.header.actions", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "notifications.items", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "command.palette", now_ms, flags),
+    );
+    let drawer_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"navigation-drawer\">{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "navigation.items", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "settings.sections", now_ms, flags),
+    );
+    let workspace_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"workspace-main\">{}{}{}{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "workspace.panels", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "workspace.dashboard", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "home.layout", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "home.widgets", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "app.routes", now_ms, flags),
+    );
+    let feed_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"message-feed\">{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "chat.message.actions", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "chat.message.footer", now_ms, flags),
+    );
+    let composer_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"composer-bar\">{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "composer.actions", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "composer.shortcuts", now_ms, flags),
+    );
+    let bottom_nav_slot = format!(
+        "<nav class=\"v8-slot-anchor-group v8-mobile-bottom-nav\" data-anchor=\"bottom-navigation\" aria-label=\"Mobile Bottom Navigation\">{}</nav>",
+        render_mobile_slot_anchor_html_timed(v2_state, "mobile.bottom_navigation", now_ms, flags),
+    );
+
+    html.replace(
+        "  </header>\n",
+        &format!("  </header>\n  {header_strip_slots}\n"),
+    )
+    .replace(
+        "      <ul id=\"v8-channel-list\" class=\"channel-list\" role=\"list\"></ul>\n",
+        &format!(
+            "      <ul id=\"v8-channel-list\" class=\"channel-list\" role=\"list\"></ul>\n      {drawer_slots}\n"
+        ),
+    )
+    .replace(
+        "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>",
+        &format!(
+            "{workspace_slots}<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\" data-theme-v2-cssom=\"{cssom_json_escaped}\">{v2_html}</div>"
+        ),
+    )
+    .replace(
+        "      <section id=\"v8-feed\" class=\"timeline\" aria-label=\"Messages\" role=\"log\"><div id=\"v8-message-list\" class=\"v8-message-list\"></div></section>\n",
+        &format!(
+            "      <section id=\"v8-feed\" class=\"timeline\" aria-label=\"Messages\" role=\"log\"><div id=\"v8-message-list\" class=\"v8-message-list\"></div></section>\n      {feed_slots}\n"
+        ),
+    )
+    .replace(
+        "      <form id=\"v8-composer\" class=\"composer-bar\" data-composer=\"true\" autocomplete=\"off\">\n",
+        &format!(
+            "      {composer_slots}\n      <form id=\"v8-composer\" class=\"composer-bar\" data-composer=\"true\" autocomplete=\"off\">\n"
+        ),
+    )
+    .replace(
+        "  </div>\n</div>\n",
+        &format!("  </div>\n  {bottom_nav_slot}\n</div>\n"),
+    )
 }

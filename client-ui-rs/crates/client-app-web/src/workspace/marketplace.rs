@@ -455,7 +455,10 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
                         escape_html(&truncate_digest(&v.content_digest)),
                     )
                 };
-                let rollback_btn = if !is_active && !v.release_id.is_empty() && v.release_id != installed_release_id {
+                let rollback_btn = if !is_active
+                    && !v.release_id.is_empty()
+                    && v.release_id != installed_release_id
+                {
                     format!(
                         "<button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_rollback\" data-target-id=\"{}\" data-extra=\"{}\" data-confirm-title=\"ロールバック確認\" data-confirm-detail=\"バージョン {} へロールバックしますか？\">ロールバック</button>",
                         escape_html(sid),
@@ -572,7 +575,12 @@ fn render_mcp_discovery_card(ws: &ProductWorkspaceState) -> String {
             .mcp_discovered_schema_digest
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|d| format!(" | Schema: <code>{}</code>", escape_html(&truncate_digest(d))))
+            .map(|d| {
+                format!(
+                    " | Schema: <code>{}</code>",
+                    escape_html(&truncate_digest(d))
+                )
+            })
             .unwrap_or_default();
         let tools_html = ws
             .mcp_discovered_tools
@@ -903,7 +911,10 @@ pub fn parse_marketplace_detail_json(raw: &str) -> Option<MarketplaceDetailSnaps
 }
 
 #[must_use]
-pub fn parse_skill_ingest_job_json(raw: &str, default_source: &str) -> Option<SkillIngestJobSnapshot> {
+pub fn parse_skill_ingest_job_json(
+    raw: &str,
+    default_source: &str,
+) -> Option<SkillIngestJobSnapshot> {
     crate::workspace_contracts::parse_skill_ingest_response(raw, default_source).ok()
 }
 
@@ -1021,8 +1032,12 @@ mod tests {
         let html = render_marketplace_tab_html(&ws);
         assert!(html.contains("data-ws-action=\"skill_open_update_picker\""));
         assert!(html.contains("id=\"v8-skill-update-picker\""));
-        assert!(html.contains("data-ws-confirm-kind=\"skill_update\" data-target-id=\"inst-1\" data-extra=\"rel-110\""));
-        assert!(html.contains("data-ws-confirm-kind=\"skill_update\" data-target-id=\"inst-1\" data-extra=\"rel-120\""));
+        assert!(html.contains(
+            "data-ws-confirm-kind=\"skill_update\" data-target-id=\"inst-1\" data-extra=\"rel-110\""
+        ));
+        assert!(html.contains(
+            "data-ws-confirm-kind=\"skill_update\" data-target-id=\"inst-1\" data-extra=\"rel-120\""
+        ));
         assert!(html.contains("community (blocking)"));
         assert!(html.contains("fs.read, net.http"));
         assert!(html.contains("data-ws-action=\"skill_close_update_picker\""));

@@ -22,9 +22,10 @@ pub use ffi::{
     aiagent_ios_destroy_session, aiagent_ios_dispatch_json, aiagent_ios_free_string,
     aiagent_ios_on_background, aiagent_ios_on_resume, aiagent_ios_poll_dom_patch_json,
     aiagent_ios_poll_events_json, aiagent_ios_poll_transport_requests_json,
-    aiagent_ios_render_shell_html, aiagent_ios_reset_dom_patch_tracker,
-    aiagent_ios_submit_sse_event_json, aiagent_ios_submit_transport_response_json,
-    aiagent_ios_verify_session,
+    aiagent_ios_record_render_phase_telemetry, aiagent_ios_record_render_telemetry,
+    aiagent_ios_render_shell_css, aiagent_ios_render_shell_html, aiagent_ios_render_shell_js,
+    aiagent_ios_reset_dom_patch_tracker, aiagent_ios_submit_sse_event_json,
+    aiagent_ios_submit_transport_response_json, aiagent_ios_verify_session,
 };
 pub use parity::{
     IOS_WEBVIEW_PARITY_ALLOWED_ACTIONS, IosParityAction, IosParityController,

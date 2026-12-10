@@ -236,7 +236,11 @@ fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
             0x00..=0x1F => return None,
             _ => {
                 let start = *pos - 1;
-                while *pos < bytes.len() && bytes[*pos] != b'"' && bytes[*pos] != b'\\' && bytes[*pos] >= 0x20 {
+                while *pos < bytes.len()
+                    && bytes[*pos] != b'"'
+                    && bytes[*pos] != b'\\'
+                    && bytes[*pos] >= 0x20
+                {
                     *pos += 1;
                 }
                 out.push_str(std::str::from_utf8(&bytes[start..*pos]).ok()?);
@@ -363,7 +367,12 @@ fn parse_iso8601_utc_us(raw: &str) -> Option<i64> {
     if b.len() < 19 {
         return None;
     }
-    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let year = i64::from(parse_ascii_u32(&b[0..4])?);
@@ -1082,7 +1091,9 @@ impl ChatTimelineState {
                     (Some(cur), Some(inc)) => cur > inc,
                     (Some(_), None) => true,
                     (None, Some(_)) => false,
-                    (None, None) => existing.accumulated_text.len() > snap.provisional_content.len(),
+                    (None, None) => {
+                        existing.accumulated_text.len() > snap.provisional_content.len()
+                    }
                 };
                 if existing.task_id.is_none() {
                     existing.task_id = snap.task_id;
@@ -1205,7 +1216,8 @@ impl ChatTimelineState {
         }
         let search_query = self.management.search_query.trim().to_lowercase();
         if let Some(idx) = self.resolve_index_by_id(&msg.id) {
-            let old_finalized_run = finalized_run_id_for_message(&self.messages[idx]).map(str::to_owned);
+            let old_finalized_run =
+                finalized_run_id_for_message(&self.messages[idx]).map(str::to_owned);
             let new_finalized_run = finalized_run_id_for_message(&msg).map(str::to_owned);
             let order_unchanged = self.messages[idx].created_at == msg.created_at;
             let was_matching = !search_query.is_empty()
@@ -1279,7 +1291,10 @@ impl ChatTimelineState {
                     .finalized_run_order
                     .iter_mut()
                     .find(|e| e.run_id == run_id)
-                && entry.last_cursor.as_ref().is_none_or(|prev| new_cur > *prev)
+                && entry
+                    .last_cursor
+                    .as_ref()
+                    .is_none_or(|prev| new_cur > *prev)
             {
                 entry.last_cursor = Some(new_cur);
             }
@@ -1724,7 +1739,12 @@ mod r11_chat_tests {
         format!("2026-12-09T{hours:02}:{mins:02}:{secs:02}.000000+00:00")
     }
 
-    fn make_assistant_msg(id: &str, run_id: Option<&str>, created_at: &str, content: &str) -> ChatMessage {
+    fn make_assistant_msg(
+        id: &str,
+        run_id: Option<&str>,
+        created_at: &str,
+        content: &str,
+    ) -> ChatMessage {
         ChatMessage {
             id: id.to_owned(),
             channel_id: "ch-1".to_owned(),
@@ -1744,10 +1764,26 @@ mod r11_chat_tests {
 
     #[test]
     fn stream_cursor_decodes_backend_base64url_and_matches_postgres_ordering() {
-        let c1 = make_cursor("2026-12-09T10:00:00.123456+00:00", "01900000-0000-7000-8000-000000000001", 1);
-        let c2 = make_cursor("2026-12-09T10:00:00.123456Z", "01900000-0000-7000-8000-000000000001", 2);
-        let c3 = make_cursor("2026-12-09T19:00:00.123456+09:00", "01900000-0000-7000-8000-000000000002", 1);
-        let c4 = make_cursor("2026-12-09T10:00:01+00:00", "01900000-0000-7000-8000-000000000000", 1);
+        let c1 = make_cursor(
+            "2026-12-09T10:00:00.123456+00:00",
+            "01900000-0000-7000-8000-000000000001",
+            1,
+        );
+        let c2 = make_cursor(
+            "2026-12-09T10:00:00.123456Z",
+            "01900000-0000-7000-8000-000000000001",
+            2,
+        );
+        let c3 = make_cursor(
+            "2026-12-09T19:00:00.123456+09:00",
+            "01900000-0000-7000-8000-000000000002",
+            1,
+        );
+        let c4 = make_cursor(
+            "2026-12-09T10:00:01+00:00",
+            "01900000-0000-7000-8000-000000000000",
+            1,
+        );
 
         let d1 = StreamCursor::decode_base64url(&c1).expect("decode c1");
         let d2 = StreamCursor::decode_base64url(&c2).expect("decode c2");
@@ -1764,9 +1800,19 @@ mod r11_chat_tests {
         assert!(StreamCursor::decode_base64url("").is_none());
         assert!(StreamCursor::decode_base64url("not-valid-base64!!!").is_none());
         assert!(StreamCursor::decode_base64url(&encode_b64url(b"[1,2,3]")).is_none());
-        assert!(StreamCursor::decode_base64url(&encode_b64url(b"[\"bad-ts\",\"att\",1]")).is_none());
-        assert!(StreamCursor::decode_base64url(&encode_b64url(b"[\"2026-12-09T10:00:00Z\",\"\",1]")).is_none());
-        assert!(StreamCursor::decode_base64url(&encode_b64url(b"[\"2026-12-09T10:00:00Z\",\"att\",-1]")).is_none());
+        assert!(
+            StreamCursor::decode_base64url(&encode_b64url(b"[\"bad-ts\",\"att\",1]")).is_none()
+        );
+        assert!(
+            StreamCursor::decode_base64url(&encode_b64url(b"[\"2026-12-09T10:00:00Z\",\"\",1]"))
+                .is_none()
+        );
+        assert!(
+            StreamCursor::decode_base64url(&encode_b64url(
+                b"[\"2026-12-09T10:00:00Z\",\"att\",-1]"
+            ))
+            .is_none()
+        );
     }
 
     #[test]
@@ -1792,7 +1838,8 @@ mod r11_chat_tests {
     }
 
     #[test]
-    fn hf01_over_256_and_1000_finalized_with_cursor_floor_rejects_late_deltas_and_preserves_active() {
+    fn hf01_over_256_and_1000_finalized_with_cursor_floor_rejects_late_deltas_and_preserves_active()
+    {
         let mut tl = ChatTimelineState::default();
         // Long-running active run started at tick 0
         tl.apply_stream_delta(StreamDeltaInput {
@@ -1889,7 +1936,9 @@ mod r11_chat_tests {
             cursor: Some(make_cursor(&ts_for_tick(301), "att-a-0001", 1)),
         });
         assert_eq!(
-            tl.active_streams.get("run-a-0001").map(|b| b.accumulated_text.as_str()),
+            tl.active_streams
+                .get("run-a-0001")
+                .map(|b| b.accumulated_text.as_str()),
             Some("legitimate response")
         );
 
@@ -1904,7 +1953,9 @@ mod r11_chat_tests {
             cursor: None,
         });
         assert_eq!(
-            tl.active_streams.get("run-a-0002").map(|b| b.accumulated_text.as_str()),
+            tl.active_streams
+                .get("run-a-0002")
+                .map(|b| b.accumulated_text.as_str()),
             Some("no cursor legitimate")
         );
     }
@@ -1938,7 +1989,9 @@ mod r11_chat_tests {
             cursor: Some(make_cursor(&ts_for_tick(305), "att-0001", 1)),
         });
         assert_eq!(
-            tl.active_streams.get(&run_a).map(|b| b.accumulated_text.as_str()),
+            tl.active_streams
+                .get(&run_a)
+                .map(|b| b.accumulated_text.as_str()),
             Some("delayed first token")
         );
     }
@@ -1964,7 +2017,9 @@ mod r11_chat_tests {
             tl.apply_run_state(format!("run-fill-{i:03}"), None, "SUCCEEDED".to_owned());
         }
         assert_eq!(
-            tl.evicted_finalized_cursor_floor.as_ref().map(|c| (c.attempt_id.as_str(), c.seq)),
+            tl.evicted_finalized_cursor_floor
+                .as_ref()
+                .map(|c| (c.attempt_id.as_str(), c.seq)),
             Some(("att-m", 5))
         );
 
@@ -1991,7 +2046,9 @@ mod r11_chat_tests {
             cursor: Some(make_cursor(same_ts, "att-z", 1)),
         });
         assert_eq!(
-            tl.active_streams.get("run-fresh-same-ts").map(|b| b.accumulated_text.as_str()),
+            tl.active_streams
+                .get("run-fresh-same-ts")
+                .map(|b| b.accumulated_text.as_str()),
             Some("fresh")
         );
     }
@@ -2009,7 +2066,11 @@ mod r11_chat_tests {
             cursor: Some(make_cursor(&ts_for_tick(1), "att-1", 1)),
         });
         // Terminal run.state arrives before message.final
-        tl.apply_run_state("run-1".to_owned(), Some("task-1".to_owned()), "SUCCEEDED".to_owned());
+        tl.apply_run_state(
+            "run-1".to_owned(),
+            Some("task-1".to_owned()),
+            "SUCCEEDED".to_owned(),
+        );
         assert!(tl.active_streams.contains_key("run-1")); // keeps partial text visible until message.final
 
         // Late delta after terminal run.state MUST be rejected
@@ -2025,7 +2086,11 @@ mod r11_chat_tests {
         assert_eq!(tl.active_streams["run-1"].accumulated_text, "partial");
 
         // Late non-terminal run.state MUST be rejected
-        tl.apply_run_state("run-1".to_owned(), Some("task-1".to_owned()), "RUNNING".to_owned());
+        tl.apply_run_state(
+            "run-1".to_owned(),
+            Some("task-1".to_owned()),
+            "RUNNING".to_owned(),
+        );
         assert_eq!(tl.active_streams["run-1"].state, "SUCCEEDED");
 
         // Valid message.final MUST still succeed, clear active_streams, and populate Layer 1
@@ -2084,7 +2149,11 @@ mod r11_chat_tests {
                 chunk_id: format!("att-1:{seq}"),
                 seq,
                 delta: format!("a1-{seq} "),
-                cursor: Some(make_cursor(&ts_for_tick(seq as usize), "01900000-0000-7000-8000-000000000001", seq)),
+                cursor: Some(make_cursor(
+                    &ts_for_tick(seq as usize),
+                    "01900000-0000-7000-8000-000000000001",
+                    seq,
+                )),
             });
         }
         assert_eq!(tl.active_streams[&run_id].last_seq, 3);
@@ -2097,7 +2166,11 @@ mod r11_chat_tests {
             chunk_id: "att-2:1".to_owned(),
             seq: 1,
             delta: "a2-1 ".to_owned(),
-            cursor: Some(make_cursor(&ts_for_tick(10), "01900000-0000-7000-8000-000000000002", 1)),
+            cursor: Some(make_cursor(
+                &ts_for_tick(10),
+                "01900000-0000-7000-8000-000000000002",
+                1,
+            )),
         });
         tl.apply_stream_delta(StreamDeltaInput {
             run_id: run_id.clone(),
@@ -2106,9 +2179,16 @@ mod r11_chat_tests {
             chunk_id: "att-2:2".to_owned(),
             seq: 2,
             delta: "a2-2".to_owned(),
-            cursor: Some(make_cursor(&ts_for_tick(11), "01900000-0000-7000-8000-000000000002", 2)),
+            cursor: Some(make_cursor(
+                &ts_for_tick(11),
+                "01900000-0000-7000-8000-000000000002",
+                2,
+            )),
         });
-        assert_eq!(tl.active_streams[&run_id].accumulated_text, "a1-1 a1-2 a1-3 a2-1 a2-2");
+        assert_eq!(
+            tl.active_streams[&run_id].accumulated_text,
+            "a1-1 a1-2 a1-3 a2-1 a2-2"
+        );
         assert_eq!(tl.active_streams[&run_id].last_seq, 2);
 
         // Stale replay from Attempt 1 seq 4 (older timestamp) MUST be rejected by cursor
@@ -2119,9 +2199,16 @@ mod r11_chat_tests {
             chunk_id: "att-1:4".to_owned(),
             seq: 4,
             delta: "stale".to_owned(),
-            cursor: Some(make_cursor(&ts_for_tick(4), "01900000-0000-7000-8000-000000000001", 4)),
+            cursor: Some(make_cursor(
+                &ts_for_tick(4),
+                "01900000-0000-7000-8000-000000000001",
+                4,
+            )),
         });
-        assert_eq!(tl.active_streams[&run_id].accumulated_text, "a1-1 a1-2 a1-3 a2-1 a2-2");
+        assert_eq!(
+            tl.active_streams[&run_id].accumulated_text,
+            "a1-1 a1-2 a1-3 a2-1 a2-2"
+        );
     }
 
     #[test]
@@ -2196,7 +2283,12 @@ mod r11_chat_tests {
     fn hf01_begin_full_snapshot_resync_and_hydrate_page_active_runs_reconciliation() {
         let mut tl = ChatTimelineState::default();
         // Insert a persisted message and a `stream-*` placeholder
-        tl.upsert_message(make_assistant_msg("m-persisted", Some("run-old"), &ts_for_tick(1), "old"));
+        tl.upsert_message(make_assistant_msg(
+            "m-persisted",
+            Some("run-old"),
+            &ts_for_tick(1),
+            "old",
+        ));
         tl.upsert_message(ChatMessage {
             id: "stream-run-zombie".to_owned(),
             channel_id: "ch-1".to_owned(),
@@ -2344,7 +2436,8 @@ mod r11_chat_tests {
     }
 
     #[test]
-    fn r11_evicted_finished_run_cannot_resurrect_via_cursorless_run_state_with_or_without_cursor_floor() {
+    fn r11_evicted_finished_run_cannot_resurrect_via_cursorless_run_state_with_or_without_cursor_floor()
+     {
         // Case A: 260 cursor-less runs finalized -> run-00000 evicted even with floor == None.
         let mut tl_no_floor = ChatTimelineState::default();
         for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 4) {
@@ -2383,7 +2476,11 @@ mod r11_chat_tests {
         assert!(tl_with_floor.evicted_finalized_cursor_floor.is_some());
 
         // Delayed cursor-less run.state MUST NOT resurrect evicted run.
-        tl_with_floor.apply_run_state("run-cb-0000".to_owned(), Some("t-0".to_owned()), "RUNNING".to_owned());
+        tl_with_floor.apply_run_state(
+            "run-cb-0000".to_owned(),
+            Some("t-0".to_owned()),
+            "RUNNING".to_owned(),
+        );
         assert!(!tl_with_floor.active_streams.contains_key("run-cb-0000"));
 
         // Delayed cursor-bearing run.state <= floor MUST also be rejected.
@@ -2426,7 +2523,11 @@ mod r11_chat_tests {
             cursor: Some(make_cursor(&ts_for_tick(500), "att-new-1", 1)),
         });
         assert!(tl.active_streams.contains_key("run-new-delta"));
-        tl.apply_run_state("run-new-delta".to_owned(), Some("t-new-1".to_owned()), "RUNNING".to_owned());
+        tl.apply_run_state(
+            "run-new-delta".to_owned(),
+            Some("t-new-1".to_owned()),
+            "RUNNING".to_owned(),
+        );
         assert_eq!(tl.active_streams["run-new-delta"].state, "RUNNING");
 
         // 2. Legitimate new run admitted via authoritative backend snapshot (`hydrate_page` active_runs),
@@ -2446,7 +2547,11 @@ mod r11_chat_tests {
             true,
         );
         assert_eq!(tl.active_streams["run-new-snap"].state, "QUEUED");
-        tl.apply_run_state("run-new-snap".to_owned(), Some("t-new-2".to_owned()), "RUNNING".to_owned());
+        tl.apply_run_state(
+            "run-new-snap".to_owned(),
+            Some("t-new-2".to_owned()),
+            "RUNNING".to_owned(),
+        );
         assert_eq!(tl.active_streams["run-new-snap"].state, "RUNNING");
 
         // 3. Legitimate new run admitted via cursor-bearing run.state > floor.
@@ -2466,12 +2571,22 @@ mod r11_chat_tests {
         assert!(!tl.has_evicted_finalized_runs);
 
         // Pre-resync delayed cursor-less run.state is fenced by stream_epoch.
-        tl.apply_run_state_with_epoch(pre_epoch, "run-old-0000".to_owned(), None, "RUNNING".to_owned());
+        tl.apply_run_state_with_epoch(
+            pre_epoch,
+            "run-old-0000".to_owned(),
+            None,
+            "RUNNING".to_owned(),
+        );
         assert!(!tl.active_streams.contains_key("run-old-0000"));
 
         // New-epoch legitimate cursor-less run.state is accepted cleanly.
         let post_epoch = tl.stream_epoch;
-        tl.apply_run_state_with_epoch(post_epoch, "run-post-resync".to_owned(), None, "RUNNING".to_owned());
+        tl.apply_run_state_with_epoch(
+            post_epoch,
+            "run-post-resync".to_owned(),
+            None,
+            "RUNNING".to_owned(),
+        );
         assert_eq!(tl.active_streams["run-post-resync"].state, "RUNNING");
     }
 

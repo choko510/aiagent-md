@@ -92,6 +92,7 @@ pub struct ChatRenderTelemetry {
     pub rendered_surface_outputs: Vec<RenderOutput>,
     pub scroll_viewport_h: f32,
     pub scroll_content_w: f32,
+    pub triggered_v2_actions: Vec<crate::shell::DesktopTriggeredSlotAction>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -108,6 +109,7 @@ pub fn render_chat_center_panel(
     is_live_mode: bool,
     now_ms: u64,
     status_notice: &mut String,
+    platform_v2_shell: &mut crate::shell::DesktopPlatformV2ShellState,
 ) -> (ChatRenderTelemetry, Vec<ChatUiIntent>) {
     let mut telemetry = ChatRenderTelemetry::default();
     let mut intents = Vec::new();
@@ -328,6 +330,28 @@ pub fn render_chat_center_panel(
                             }
                             telemetry.rendered_surface_outputs.push(out);
                         }
+
+                        // R11-03: Per-message contextual slots (`chat.message.actions` & `chat.message.footer`)
+                        let active_chat_id = core
+                            .chat
+                            .channel_id
+                            .as_deref()
+                            .unwrap_or(msg.channel_id.as_str());
+                        let msg_ctx = crate::shell::DesktopMessageSlotContext {
+                            session_epoch: core.session.scope.session_epoch,
+                            chat_id: active_chat_id,
+                            channel_id: msg.channel_id.as_str(),
+                            message_id: msg.id.as_str(),
+                            message_role: msg.role.as_str(),
+                            message_text: msg.content.as_str(),
+                        };
+                        let msg_v2_actions = crate::shell::render_desktop_message_slots(
+                            ui,
+                            platform_v2_shell,
+                            &msg_ctx,
+                            now_ms,
+                        );
+                        telemetry.triggered_v2_actions.extend(msg_v2_actions);
                     });
                 let h = card_resp.response.rect.height();
                 measured_updates.push((idx, h));

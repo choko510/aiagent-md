@@ -2140,7 +2140,6 @@ fn f2_04_web_watch_management_crud_pause_resume_delete_and_activity_linkage() {
     );
 }
 
-
 // ============================================================================
 // R11-Final Objective 1 (P1): Prevent Idempotency Lock Bypass Regression Tests
 // ============================================================================
@@ -2482,9 +2481,9 @@ fn r11_idem_allows_legitimate_new_operations_different_payload_and_post_settled_
     assert_ne!(h_t1.key, h_t2.key);
 }
 
-
 #[test]
-fn p1_01_reload_preserves_completed_gen_and_blocks_attempt_1_lock_without_falling_back_to_attempt_0() {
+fn p1_01_reload_preserves_completed_gen_and_blocks_attempt_1_lock_without_falling_back_to_attempt_0()
+ {
     use client_app_web::browser_executor::{
         WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
         build_workspace_action_logical_id, merge_and_encode_unresolved_snapshots,
@@ -2533,8 +2532,9 @@ fn p1_01_reload_preserves_completed_gen_and_blocks_attempt_1_lock_without_fallin
 
     // Simulate page reload into a fresh WebAppController
     let mut reloaded = authed_controller("tenant-a", "user-1", "ws-1");
-    let restored = sync_unresolved_snapshots_from_storage_json(&mut reloaded, Some(&persisted), 2_000)
-        .expect("sync must succeed");
+    let restored =
+        sync_unresolved_snapshots_from_storage_json(&mut reloaded, Some(&persisted), 2_000)
+            .expect("sync must succeed");
     assert_eq!(restored, 1);
     assert!(reloaded.state.idempotency.current_generation(&base_id) >= 1);
 
@@ -2591,8 +2591,9 @@ fn p1_01_reload_with_no_unresolved_ops_still_restores_completed_gen_to_attempt_1
         .expect("must persist completed_gen even with zero unresolved ops");
 
     let mut reloaded = authed_controller("tenant-a", "user-1", "ws-1");
-    let restored = sync_unresolved_snapshots_from_storage_json(&mut reloaded, Some(&persisted), 2_000)
-        .expect("sync must succeed");
+    let restored =
+        sync_unresolved_snapshots_from_storage_json(&mut reloaded, Some(&persisted), 2_000)
+            .expect("sync must succeed");
     assert_eq!(restored, 0);
     assert_eq!(reloaded.state.idempotency.current_generation(&base_id), 1);
 
@@ -2702,7 +2703,8 @@ fn p1_02_corrupt_json_and_storage_fault_block_new_mutations_until_cleared() {
 }
 
 #[test]
-fn p1_02_missing_storage_record_never_unlocks_in_memory_unresolved_lock_and_explicit_settlement_clears_it() {
+fn p1_02_missing_storage_record_never_unlocks_in_memory_unresolved_lock_and_explicit_settlement_clears_it()
+ {
     use client_app_web::browser_executor::{
         WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
         settle_workspace_idempotent_op, sync_unresolved_snapshots_from_storage_json,
@@ -2754,7 +2756,10 @@ fn p1_02_missing_storage_record_never_unlocks_in_memory_unresolved_lock_and_expl
         .idempotency
         .reconcile(&h.scoped_op, true, 1_500)
         .expect("explicit server receipt reconciliation must settle Unknown lock");
-    let _ = ctrl.state.idempotency.allocate_generation(&h.base_id, 1_500);
+    let _ = ctrl
+        .state
+        .idempotency
+        .allocate_generation(&h.base_id, 1_500);
     let h_next = begin_workspace_idempotent_op(
         &mut ctrl,
         "ws:op:persist-lock",
@@ -2781,7 +2786,8 @@ fn r3_chat_submit_draft_repeated_message_generation_and_fail_closed_lock() {
     ctrl.state.chat.channel_id = Some("ch-repeat".to_owned());
 
     // 1. First send of "ok" succeeds with :attempt=0
-    let (submitted1, effects1) = ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_000);
+    let (submitted1, effects1) =
+        ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_000);
     assert!(submitted1, "first send must succeed");
     let op_id_0 = match effects1.as_slice() {
         [Effect::PostMessage { logical_op_id, .. }] => logical_op_id.clone(),
@@ -2796,7 +2802,10 @@ fn r3_chat_submit_draft_repeated_message_generation_and_fail_closed_lock() {
     // 2. While :attempt=0 is still Pending, a 2nd send of "ok" is blocked fail-closed with a visible notice
     let (submitted_pending, effects_pending) =
         ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_050);
-    assert!(!submitted_pending, "second send while Pending must be blocked");
+    assert!(
+        !submitted_pending,
+        "second send while Pending must be blocked"
+    );
     assert!(
         matches!(effects_pending.as_slice(), [Effect::EmitNotice { .. }]),
         "expected EmitNotice when blocked while Pending, got {effects_pending:?}"
@@ -2816,7 +2825,8 @@ fn r3_chat_submit_draft_repeated_message_generation_and_fail_closed_lock() {
         .expect("completed_gen must be persisted");
 
     // 4. Sending "ok" again now uses :attempt=1 and succeeds cleanly!
-    let (submitted2, effects2) = ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_200);
+    let (submitted2, effects2) =
+        ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_200);
     assert!(submitted2, "second send after first succeeded must succeed");
     let op_id_1 = match effects2.as_slice() {
         [Effect::PostMessage { logical_op_id, .. }] => logical_op_id.clone(),
@@ -2880,23 +2890,28 @@ fn r3_chat_submit_draft_repeated_message_generation_and_fail_closed_lock() {
         .transition_home_to_chat("chat-repeat".to_owned(), "ch-repeat".to_owned());
     faulted.state.chat.channel_id = Some("ch-repeat".to_owned());
     faulted.state.chat.draft_text = "keep-me".to_owned();
-    assert!(sync_unresolved_snapshots_from_storage_json(&mut faulted, Some("{corrupt"), 1_600).is_err());
+    assert!(
+        sync_unresolved_snapshots_from_storage_json(&mut faulted, Some("{corrupt"), 1_600).is_err()
+    );
     let (submitted_fault, effects_fault) =
         faulted.handle_composer_enter_with_effects("new-msg", false, 13, false, 1_650);
     assert!(!submitted_fault);
-    assert!(matches!(effects_fault.as_slice(), [Effect::EmitNotice { .. }]));
+    assert!(matches!(
+        effects_fault.as_slice(),
+        [Effect::EmitNotice { .. }]
+    ));
     assert_eq!(faulted.state.chat.draft_text, "keep-me");
     assert!(faulted.state.chat.messages.is_empty());
 }
 
 #[test]
 fn r3_web_sse_needs_authoritative_snapshot_and_settle_not_found_no_gen_bump() {
-    use client_transport::sse_client::ChatSseEvent;
     use client_app_web::browser_executor::{
         WorkspaceIdempotencyHandle, WorkspaceIdempotencySettlement,
         apply_chat_sse_event_with_stream_epoch, settle_workspace_idempotent_op,
     };
     use client_transport::SseFrame;
+    use client_transport::sse_client::ChatSseEvent;
 
     // 1. apply_chat_sse_event_with_stream_epoch propagates NeedsAuthoritativeSnapshot after >256 evictions
     let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
@@ -2907,9 +2922,7 @@ fn r3_web_sse_needs_authoritative_snapshot_and_settle_not_found_no_gen_bump() {
     for i in 1..=270u64 {
         let mins = (i / 60) % 60;
         let secs = i % 60;
-        let cur = format!(
-            "2026-12-09T00:{mins:02}:{secs:02}.000000+00:00|att-{i:04}|{i}"
-        );
+        let cur = format!("2026-12-09T00:{mins:02}:{secs:02}.000000+00:00|att-{i:04}|{i}");
         let frame = SseFrame {
             event: Some("run.state".to_owned()),
             id: Some(cur),
@@ -2953,7 +2966,10 @@ fn r3_web_sse_needs_authoritative_snapshot_and_settle_not_found_no_gen_bump() {
         scoped_op: "ws:phantom:op:attempt=0".to_owned(),
         key: "idem-phantom-00000000000000000000000000000000".to_owned(),
     };
-    assert_eq!(ctrl.state.idempotency.current_generation("ws:phantom:op"), 0);
+    assert_eq!(
+        ctrl.state.idempotency.current_generation("ws:phantom:op"),
+        0
+    );
     settle_workspace_idempotent_op(
         &mut ctrl,
         &phantom,
@@ -2967,9 +2983,9 @@ fn r3_web_sse_needs_authoritative_snapshot_and_settle_not_found_no_gen_bump() {
     );
 }
 
-
 #[test]
-fn hotfix1_emergency_stop_independent_under_storage_fault_and_256_cap_and_confirms_only_on_backend() {
+fn hotfix1_emergency_stop_independent_under_storage_fault_and_256_cap_and_confirms_only_on_backend()
+{
     use client_app_web::browser_executor::{
         DeviceEmergencyStopOutcome, apply_device_emergency_stop_results,
         begin_workspace_idempotent_op, build_device_emergency_stop_request,
@@ -2987,7 +3003,9 @@ fn hotfix1_emergency_stop_independent_under_storage_fault_and_256_cap_and_confir
 
     // 1. Corrupt-JSON storage_fault blocks normal mutations, but emergency stop succeeds independently!
     let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
-    assert!(sync_unresolved_snapshots_from_storage_json(&mut ctrl, Some("{corrupt"), 1_000).is_err());
+    assert!(
+        sync_unresolved_snapshots_from_storage_json(&mut ctrl, Some("{corrupt"), 1_000).is_err()
+    );
     assert!(ctrl.state.idempotency.storage_fault().is_some());
     assert!(matches!(
         begin_workspace_idempotent_op(
@@ -3017,17 +3035,25 @@ fn hotfix1_emergency_stop_independent_under_storage_fault_and_256_cap_and_confir
     assert!(html_req.contains("要求中"));
 
     // Request builder: POST /v1/devices/{id}/emergency-stop, CSRF present, NO Idempotency-Key, body "{}"
-    let req = build_device_emergency_stop_request("https://app.example.com", "dev-1", csrf.as_deref())
-        .expect("build estop request");
-    assert_eq!(req.plan.url, "https://app.example.com/v1/devices/dev-1/emergency-stop");
+    let req =
+        build_device_emergency_stop_request("https://app.example.com", "dev-1", csrf.as_deref())
+            .expect("build estop request");
+    assert_eq!(
+        req.plan.url,
+        "https://app.example.com/v1/devices/dev-1/emergency-stop"
+    );
     assert_eq!(req.body_json.as_deref(), Some("{}"));
     assert!(
-        !req.plan.headers
+        !req.plan
+            .headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("idempotency-key")),
         "emergency stop must NOT send Idempotency-Key"
     );
-    assert!(build_device_emergency_stop_request("https://app.example.com", "../bad", csrf.as_deref()).is_err());
+    assert!(
+        build_device_emergency_stop_request("https://app.example.com", "../bad", csrf.as_deref())
+            .is_err()
+    );
 
     // Response parser: ONLY device.emergencyStopped == true counts as confirmed
     assert!(parse_device_emergency_stop_confirmed(
@@ -3155,10 +3181,10 @@ fn hotfix2_completed_gen_bounded_persistence_expiry_multitab_and_unresolved_prot
         merge_and_encode_unresolved_snapshots_at, settle_workspace_idempotent_op,
         sync_unresolved_snapshots_from_storage_json, workspace_operation_kind,
     };
+    use client_core::IdempotencyError;
     use client_core::idempotency::{
         CHAT_MESSAGE_SUCCEEDED_RETENTION_MS, DEFAULT_SUCCEEDED_RETENTION_MS,
     };
-    use client_core::IdempotencyError;
 
     let t0 = 10_000_000u64;
     let mut tab_a = authed_controller("tenant-a", "user-1", "ws-1");
@@ -3179,7 +3205,10 @@ fn hotfix2_completed_gen_bounded_persistence_expiry_multitab_and_unresolved_prot
         t0,
     );
 
-    let _ = tab_a.state.idempotency.allocate_generation("web-msg-ch1-hello", t0);
+    let _ = tab_a
+        .state
+        .idempotency
+        .allocate_generation("web-msg-ch1-hello", t0);
 
     // Unresolved op at attempt=1 whose completed_gen timestamp is t0 (very old!)
     let h_unres0 = begin_workspace_idempotent_op(
@@ -3220,12 +3249,9 @@ fn hotfix2_completed_gen_bounded_persistence_expiry_multitab_and_unresolved_prot
     // 2. Reload at t0 + 25h: non-chat (24h) is pruned, chat (30d) is retained, unresolved op & its completed_gen are NEVER pruned!
     let t_25h = t0 + DEFAULT_SUCCEEDED_RETENTION_MS + 3_600_000;
     let mut reloaded_25h = authed_controller("tenant-a", "user-1", "ws-1");
-    let restored = sync_unresolved_snapshots_from_storage_json(
-        &mut reloaded_25h,
-        Some(&persisted_t0),
-        t_25h,
-    )
-    .expect("sync at 25h");
+    let restored =
+        sync_unresolved_snapshots_from_storage_json(&mut reloaded_25h, Some(&persisted_t0), t_25h)
+            .expect("sync at 25h");
     assert_eq!(restored, 1);
     assert_eq!(
         reloaded_25h
@@ -3263,25 +3289,18 @@ fn hotfix2_completed_gen_bounded_persistence_expiry_multitab_and_unresolved_prot
     ));
 
     // Persist again at 25h -> original timestamp of web-msg-ch1-hello must NOT be reset!
-    let persisted_25h = merge_and_encode_unresolved_snapshots_at(
-        Some(&persisted_t0),
-        &reloaded_25h,
-        None,
-        t_25h,
-    )
-    .expect("encode 25h")
-    .expect("non-empty");
+    let persisted_25h =
+        merge_and_encode_unresolved_snapshots_at(Some(&persisted_t0), &reloaded_25h, None, t_25h)
+            .expect("encode 25h")
+            .expect("non-empty");
 
     // 3. Reload at t0 + 30d + 1ms: chat is now pruned (expiry clock was not reset by 25h reload!),
     //    while unresolved op's completedGen is STILL preserved.
     let t_30d = t0 + CHAT_MESSAGE_SUCCEEDED_RETENTION_MS + 1;
     let mut reloaded_30d = authed_controller("tenant-a", "user-1", "ws-1");
-    let _ = sync_unresolved_snapshots_from_storage_json(
-        &mut reloaded_30d,
-        Some(&persisted_25h),
-        t_30d,
-    )
-    .expect("sync at 30d");
+    let _ =
+        sync_unresolved_snapshots_from_storage_json(&mut reloaded_30d, Some(&persisted_25h), t_30d)
+            .expect("sync at 30d");
     assert_eq!(
         reloaded_30d
             .state
@@ -3347,14 +3366,13 @@ fn hotfix2_completed_gen_bounded_persistence_expiry_multitab_and_unresolved_prot
 fn hotfix3_authoritative_reconciliation_and_logout_relogin_account_isolation() {
     use client_app_web::browser_executor::{
         TaskApprovalDto, TaskDetailDto, WorkspaceIdempotencySettlement,
-        apply_messages_page_response, apply_task_approvals_response,
-        begin_workspace_idempotent_op, merge_and_encode_unresolved_snapshots_at,
-        reconcile_unresolved_from_messages_page, reconcile_unresolved_from_task_approvals,
-        settle_workspace_idempotent_op, sync_unresolved_snapshots_from_storage_json,
+        apply_messages_page_response, apply_task_approvals_response, begin_workspace_idempotent_op,
+        merge_and_encode_unresolved_snapshots_at, reconcile_unresolved_from_messages_page,
+        reconcile_unresolved_from_task_approvals, settle_workspace_idempotent_op,
+        sync_unresolved_snapshots_from_storage_json,
     };
     use client_core::{
-        Action, ApprovalItem, ApprovalStatus, Effect, OperationKind,
-        OperationOutcome,
+        Action, ApprovalItem, ApprovalStatus, Effect, OperationKind, OperationOutcome,
     };
     use client_transport::MessagePageDto;
 
@@ -3580,15 +3598,28 @@ fn hotfix3_authoritative_reconciliation_and_logout_relogin_account_isolation() {
     assert!(!settled_apprs.contains(&"appr-ap-still-pending".to_owned()));
 
     assert!(matches!(
-        appr_ctrl.state.idempotency.get("appr-ap-approved").unwrap().outcome,
+        appr_ctrl
+            .state
+            .idempotency
+            .get("appr-ap-approved")
+            .unwrap()
+            .outcome,
         OperationOutcome::Succeeded { .. }
     ));
     assert!(matches!(
-        appr_ctrl.state.idempotency.get("appr-ap-expired").unwrap().outcome,
+        appr_ctrl
+            .state
+            .idempotency
+            .get("appr-ap-expired")
+            .unwrap()
+            .outcome,
         OperationOutcome::FailedDefinitive { .. }
     ));
     assert!(
-        appr_ctrl.state.idempotency.is_locked_unknown("appr-ap-still-pending"),
+        appr_ctrl
+            .state
+            .idempotency
+            .is_locked_unknown("appr-ap-still-pending"),
         "PENDING approval MUST remain locked"
     );
     assert_eq!(
@@ -3607,20 +3638,19 @@ fn hotfix3_authoritative_reconciliation_and_logout_relogin_account_isolation() {
     let _ = epoch;
 }
 
-
 // ============================================================================
 // R11-Final Regression Test Suites (Pillars 1–4)
 // ============================================================================
 
 #[test]
 fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
-    use client_core::OperationKind;
     use client_app_web::browser_executor::{
         WorkspaceIdempotencySettlement, begin_workspace_idempotent_op,
         decode_persisted_idempotency_state_json, merge_and_encode_unresolved_snapshots_at,
         settle_workspace_idempotent_op, sync_unresolved_snapshots_from_storage_json,
         workspace_logical_scope,
     };
+    use client_core::OperationKind;
 
     let t0 = 5_000_000u64;
     let base_id = "ws:action:skill_enable:sk-shared:deadbeef";
@@ -3645,9 +3675,18 @@ fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
         },
         t0 + 10,
     );
-    let _ = ctrl_a.state.idempotency.allocate_generation("ws:shared:gen", t0 + 15);
-    let _ = ctrl_a.state.idempotency.allocate_generation("ws:shared:gen", t0 + 16);
-    assert_eq!(ctrl_a.state.idempotency.current_generation("ws:shared:gen"), 2);
+    let _ = ctrl_a
+        .state
+        .idempotency
+        .allocate_generation("ws:shared:gen", t0 + 15);
+    let _ = ctrl_a
+        .state
+        .idempotency
+        .allocate_generation("ws:shared:gen", t0 + 16);
+    assert_eq!(
+        ctrl_a.state.idempotency.current_generation("ws:shared:gen"),
+        2
+    );
 
     let storage_1 = merge_and_encode_unresolved_snapshots_at(None, &ctrl_a, None, t0 + 20)
         .expect("persist a")
@@ -3658,9 +3697,13 @@ fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
     let scope_b_fp = workspace_logical_scope(&ctrl_b).fingerprint();
     assert_ne!(scope_a_fp, scope_b_fp);
 
-    let restored_b = sync_unresolved_snapshots_from_storage_json(&mut ctrl_b, Some(&storage_1), t0 + 30)
-        .expect("sync b");
-    assert_eq!(restored_b, 0, "user-b must NEVER restore user-a unresolved locks");
+    let restored_b =
+        sync_unresolved_snapshots_from_storage_json(&mut ctrl_b, Some(&storage_1), t0 + 30)
+            .expect("sync b");
+    assert_eq!(
+        restored_b, 0,
+        "user-b must NEVER restore user-a unresolved locks"
+    );
     assert_eq!(
         ctrl_b.state.idempotency.current_generation("ws:shared:gen"),
         0,
@@ -3675,8 +3718,14 @@ fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
         t0 + 40,
     )
     .expect("user-b begin same logical_op_id");
-    assert_eq!(ha.scoped_op, hb.scoped_op, "identical logical_op_id across accounts");
-    assert_ne!(ha.key, hb.key, "idempotency keys must differ by scope_fingerprint");
+    assert_eq!(
+        ha.scoped_op, hb.scoped_op,
+        "identical logical_op_id across accounts"
+    );
+    assert_ne!(
+        ha.key, hb.key,
+        "idempotency keys must differ by scope_fingerprint"
+    );
     settle_workspace_idempotent_op(
         &mut ctrl_b,
         &hb,
@@ -3685,12 +3734,16 @@ fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
         },
         t0 + 50,
     );
-    let _ = ctrl_b.state.idempotency.allocate_generation("ws:shared:gen", t0 + 55);
+    let _ = ctrl_b
+        .state
+        .idempotency
+        .allocate_generation("ws:shared:gen", t0 + 55);
 
     // Multi-tab / alternating persist: BOTH (scope_a, op) and (scope_b, op) MUST coexist!
-    let storage_2 = merge_and_encode_unresolved_snapshots_at(Some(&storage_1), &ctrl_b, None, t0 + 60)
-        .expect("persist b")
-        .expect("non-empty");
+    let storage_2 =
+        merge_and_encode_unresolved_snapshots_at(Some(&storage_1), &ctrl_b, None, t0 + 60)
+            .expect("persist b")
+            .expect("non-empty");
     let decoded_2 = decode_persisted_idempotency_state_json(&storage_2).expect("decode v3");
     assert_eq!(decoded_2.version, 3);
     assert_eq!(
@@ -3699,11 +3752,17 @@ fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
         "composite key (scope_fingerprint, logical_op_id) must keep both accounts' locks"
     );
     assert_eq!(
-        decoded_2.scoped_completed_gen[&scope_a_fp].entries.get("ws:shared:gen").copied(),
+        decoded_2.scoped_completed_gen[&scope_a_fp]
+            .entries
+            .get("ws:shared:gen")
+            .copied(),
         Some(2)
     );
     assert_eq!(
-        decoded_2.scoped_completed_gen[&scope_b_fp].entries.get("ws:shared:gen").copied(),
+        decoded_2.scoped_completed_gen[&scope_b_fp]
+            .entries
+            .get("ws:shared:gen")
+            .copied(),
         Some(1)
     );
 
@@ -3713,7 +3772,12 @@ fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
         sync_unresolved_snapshots_from_storage_json(&mut ctrl_a_relogin, Some(&storage_2), t0 + 70)
             .expect("sync a relogin");
     assert_eq!(restored_a, 1);
-    assert!(ctrl_a_relogin.state.idempotency.is_locked_unknown(&ha.scoped_op));
+    assert!(
+        ctrl_a_relogin
+            .state
+            .idempotency
+            .is_locked_unknown(&ha.scoped_op)
+    );
     ctrl_a_relogin
         .state
         .idempotency
@@ -3733,24 +3797,40 @@ fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
     )
     .expect("persist settled a")
     .expect("non-empty");
-    let decoded_3 = decode_persisted_idempotency_state_json(&storage_3).expect("decode after settle a");
+    let decoded_3 =
+        decode_persisted_idempotency_state_json(&storage_3).expect("decode after settle a");
     assert_eq!(decoded_3.unresolved.len(), 1);
     assert_eq!(decoded_3.unresolved[0].scope_fingerprint, scope_b_fp);
     assert_eq!(decoded_3.unresolved[0].logical_op_id, hb.scoped_op);
     assert_eq!(
-        decoded_3.scoped_completed_gen[&scope_b_fp].entries.get("ws:shared:gen").copied(),
+        decoded_3.scoped_completed_gen[&scope_b_fp]
+            .entries
+            .get("ws:shared:gen")
+            .copied(),
         Some(1)
     );
 
     // Account B reloads and still sees its own unresolved lock intact.
     let mut ctrl_b_relogin = authed_controller("tenant-1", "user-b", "ws-1");
-    let restored_b2 =
-        sync_unresolved_snapshots_from_storage_json(&mut ctrl_b_relogin, Some(&storage_3), t0 + 100)
-            .expect("sync b relogin");
+    let restored_b2 = sync_unresolved_snapshots_from_storage_json(
+        &mut ctrl_b_relogin,
+        Some(&storage_3),
+        t0 + 100,
+    )
+    .expect("sync b relogin");
     assert_eq!(restored_b2, 1);
-    assert!(ctrl_b_relogin.state.idempotency.is_locked_unknown(&hb.scoped_op));
+    assert!(
+        ctrl_b_relogin
+            .state
+            .idempotency
+            .is_locked_unknown(&hb.scoped_op)
+    );
     assert_eq!(
-        ctrl_b_relogin.state.workspace.safe_start.reconciliation_status,
+        ctrl_b_relogin
+            .state
+            .workspace
+            .safe_start
+            .reconciliation_status,
         client_core::ReconciliationUiStatus::UnknownLocked
     );
 
@@ -3765,29 +3845,40 @@ fn r11_final_suite1_account_isolated_persistence_and_v2_to_v3_migration() {
     let mut ctrl_mig = authed_controller("tenant-1", "user-mig", "ws-1");
     let _ = sync_unresolved_snapshots_from_storage_json(&mut ctrl_mig, Some(&legacy_v2), t0 + 110)
         .expect("migrate v2");
-    assert_eq!(ctrl_mig.state.idempotency.current_generation("ws:legacy:op"), 4);
-    let encoded_v3 = merge_and_encode_unresolved_snapshots_at(Some(&legacy_v2), &ctrl_mig, None, t0 + 120)
-        .expect("encode v3")
-        .expect("non-empty");
-    let decoded_v3 = decode_persisted_idempotency_state_json(&encoded_v3).expect("decode migrated v3");
+    assert_eq!(
+        ctrl_mig
+            .state
+            .idempotency
+            .current_generation("ws:legacy:op"),
+        4
+    );
+    let encoded_v3 =
+        merge_and_encode_unresolved_snapshots_at(Some(&legacy_v2), &ctrl_mig, None, t0 + 120)
+            .expect("encode v3")
+            .expect("non-empty");
+    let decoded_v3 =
+        decode_persisted_idempotency_state_json(&encoded_v3).expect("decode migrated v3");
     assert_eq!(decoded_v3.version, 3);
     assert!(decoded_v3.completed_gen.is_empty());
     let mig_fp = workspace_logical_scope(&ctrl_mig).fingerprint();
     assert_eq!(
-        decoded_v3.scoped_completed_gen[&mig_fp].entries.get("ws:legacy:op").copied(),
+        decoded_v3.scoped_completed_gen[&mig_fp]
+            .entries
+            .get("ws:legacy:op")
+            .copied(),
         Some(4)
     );
 }
 
 #[test]
 fn r11_final_suite2_beyond_512_and_2048_zero_rollback_across_reload_and_multitab() {
-    use client_core::OperationKind;
     use client_app_web::browser_executor::{
         MAX_PERSISTED_COMPLETED_GEN_ENTRIES, WorkspaceIdempotencySettlement,
         begin_workspace_idempotent_op, decode_persisted_idempotency_state_json,
         merge_and_encode_unresolved_snapshots_at, settle_workspace_idempotent_op,
         sync_unresolved_snapshots_from_storage_json, workspace_logical_scope,
     };
+    use client_core::OperationKind;
     use std::collections::BTreeSet;
 
     let t0 = 20_000_000u64;
@@ -3807,7 +3898,12 @@ fn r11_final_suite2_beyond_512_and_2048_zero_rollback_across_reload_and_multitab
         )
         .expect("begin tab_a");
         assert!(all_keys.insert(h.key.clone()), "key collision at i={i}");
-        settle_workspace_idempotent_op(&mut tab_a, &h, &WorkspaceIdempotencySettlement::Succeeded, t0 + i);
+        settle_workspace_idempotent_op(
+            &mut tab_a,
+            &h,
+            &WorkspaceIdempotencySettlement::Succeeded,
+            t0 + i,
+        );
     }
 
     let persisted_a = merge_and_encode_unresolved_snapshots_at(None, &tab_a, None, t0 + 700)
@@ -3822,7 +3918,10 @@ fn r11_final_suite2_beyond_512_and_2048_zero_rollback_across_reload_and_multitab
     let mut tab_b = authed_controller("tenant-1", "user-heavy", "ws-1");
     let _ = sync_unresolved_snapshots_from_storage_json(&mut tab_b, Some(&persisted_a), t0 + 750)
         .expect("sync tab_b");
-    assert_eq!(tab_b.state.idempotency.generation_floor().0, scoped_a.generation_floor);
+    assert_eq!(
+        tab_b.state.idempotency.generation_floor().0,
+        scoped_a.generation_floor
+    );
 
     for i in 600..2_100u64 {
         let base = format!("ws:heavy:{i:04}");
@@ -3856,7 +3955,9 @@ fn r11_final_suite2_beyond_512_and_2048_zero_rollback_across_reload_and_multitab
     let mut tab_c = authed_controller("tenant-1", "user-heavy", "ws-1");
     let _ = sync_unresolved_snapshots_from_storage_json(&mut tab_c, Some(&persisted_b), t0 + 6_000)
         .expect("sync tab_c");
-    assert!(tab_c.state.idempotency.current_generation("ws:heavy:0000") >= scoped_b.generation_floor);
+    assert!(
+        tab_c.state.idempotency.current_generation("ws:heavy:0000") >= scoped_b.generation_floor
+    );
     let h_again = begin_workspace_idempotent_op(
         &mut tab_c,
         "ws:heavy:0000",
@@ -3875,9 +3976,8 @@ fn r11_final_suite2_beyond_512_and_2048_zero_rollback_across_reload_and_multitab
 fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() {
     use client_app_web::browser_executor::{
         ReceiptLookupDto, WorkspaceIdempotencySettlement, apply_receipt_reconciliation,
-        begin_workspace_idempotent_op, build_receipt_lookup_request,
-        prepare_device_emergency_stop, receipt_operation_name_for_snapshot,
-        settle_workspace_idempotent_op,
+        begin_workspace_idempotent_op, build_receipt_lookup_request, prepare_device_emergency_stop,
+        receipt_operation_name_for_snapshot, settle_workspace_idempotent_op,
     };
     use client_app_web::workspace::console::render_console_tab_html;
     use client_core::{OperationKind, ReconciliationUiStatus};
@@ -3887,23 +3987,60 @@ fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() 
 
     // 1. Verify every Mutation family maps cleanly (and non-reconcilable families fail closed to None).
     let family_cases: [(&str, OperationKind, Option<&str>); 13] = [
-        ("web-msg-ch1-abc", OperationKind::SendMessage, Some("chat.send_message")),
-        ("console-task:1", OperationKind::TaskCreate, Some("task.submit")),
-        ("appr-42", OperationKind::ApprovalDecision, Some("approval.decision")),
-        ("skill:enable:s1", OperationKind::SkillLifecycle, Some("skill.lifecycle")),
-        ("mcp:install:m1", OperationKind::McpLifecycle, Some("marketplace.job")),
+        (
+            "web-msg-ch1-abc",
+            OperationKind::SendMessage,
+            Some("chat.send_message"),
+        ),
+        (
+            "console-task:1",
+            OperationKind::TaskCreate,
+            Some("task.submit"),
+        ),
+        (
+            "appr-42",
+            OperationKind::ApprovalDecision,
+            Some("approval.decision"),
+        ),
+        (
+            "skill:enable:s1",
+            OperationKind::SkillLifecycle,
+            Some("skill.lifecycle"),
+        ),
+        (
+            "mcp:install:m1",
+            OperationKind::McpLifecycle,
+            Some("marketplace.job"),
+        ),
         ("connector:sync:c1", OperationKind::ConnectorControl, None),
-        ("mmi-upload:u1", OperationKind::UploadInit, Some("multimodal.upload")),
+        (
+            "mmi-upload:u1",
+            OperationKind::UploadInit,
+            Some("multimodal.upload"),
+        ),
         ("mmi:job:j1", OperationKind::MultimodalControl, None),
-        ("artifact:gen:a1", OperationKind::ArtifactControl, Some("artifact.job")),
-        ("space-proposal:sp1", OperationKind::StudioLifecycle, Some("space.proposal")),
-        ("ws:studio_generate:g1", OperationKind::StudioLifecycle, None),
+        (
+            "artifact:gen:a1",
+            OperationKind::ArtifactControl,
+            Some("artifact.job"),
+        ),
+        (
+            "space-proposal:sp1",
+            OperationKind::StudioLifecycle,
+            Some("space.proposal"),
+        ),
+        (
+            "ws:studio_generate:g1",
+            OperationKind::StudioLifecycle,
+            None,
+        ),
         ("ws:studio_release:r1", OperationKind::StudioLifecycle, None),
         ("notify:send:n1", OperationKind::NotificationControl, None),
     ];
 
     for (idx, (base, kind, expected_op_name)) in family_cases.into_iter().enumerate() {
-        let h = begin_workspace_idempotent_op(&mut ctrl, base, kind, b"p", t0 + idx as u64).unwrap();
+        let h =
+            begin_workspace_idempotent_op(&mut ctrl, base, kind, b"p", t0 + idx as u64).unwrap();
         settle_workspace_idempotent_op(
             &mut ctrl,
             &h,
@@ -3967,8 +4104,18 @@ fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() 
         t0 + 110,
     );
     assert_eq!(st_commit, ReconciliationUiStatus::ConfirmedCommitted);
-    assert!(!ctrl.state.idempotency.is_locked_unknown(&h_commit.scoped_op));
-    assert_eq!(ctrl.state.idempotency.current_generation("skill:commit-test"), 1);
+    assert!(
+        !ctrl
+            .state
+            .idempotency
+            .is_locked_unknown(&h_commit.scoped_op)
+    );
+    assert_eq!(
+        ctrl.state
+            .idempotency
+            .current_generation("skill:commit-test"),
+        1
+    );
 
     // 3. IN_PROGRESS keeps locked (NEVER unlocks, NEVER advances generation)
     let h_prog = begin_workspace_idempotent_op(
@@ -4000,10 +4147,18 @@ fn r11_final_suite3_receipt_reconciliation_families_ui_and_estop_independence() 
     );
     assert_eq!(st_prog, ReconciliationUiStatus::InProgress);
     assert!(ctrl.state.idempotency.is_locked_unknown(&h_prog.scoped_op));
-    assert_eq!(ctrl.state.idempotency.current_generation("artifact:in-prog"), 0);
+    assert_eq!(
+        ctrl.state
+            .idempotency
+            .current_generation("artifact:in-prog"),
+        0
+    );
 
     // 4. NOT_FOUND and EXPIRED keep locked as Unreconcilable (NEVER treated as not-executed!)
-    for (label, status) in [("artifact:not-found", "NOT_FOUND"), ("artifact:expired", "EXPIRED")] {
+    for (label, status) in [
+        ("artifact:not-found", "NOT_FOUND"),
+        ("artifact:expired", "EXPIRED"),
+    ] {
         let h = begin_workspace_idempotent_op(
             &mut ctrl,
             label,
@@ -4059,7 +4214,9 @@ fn r11_final_suite4_strict_approval_reconciliation() {
         reconcile_unresolved_from_task_approvals, record_approval_expectation,
         settle_workspace_idempotent_op,
     };
-    use client_core::{ApprovalDecisionExpectation, OperationKind, OperationOutcome, ReconciliationUiStatus};
+    use client_core::{
+        ApprovalDecisionExpectation, OperationKind, OperationOutcome, ReconciliationUiStatus,
+    };
 
     let t0 = 40_000_000u64;
     let sha_ok = "a".repeat(64);
@@ -4342,7 +4499,13 @@ fn r11_final_suite4_strict_approval_reconciliation() {
         t0 + 310,
     );
     assert_eq!(st_conflict, ReconciliationUiStatus::Unreconcilable);
-    match &ctrl.state.idempotency.get(&op_rcpt_conflict).unwrap().outcome {
+    match &ctrl
+        .state
+        .idempotency
+        .get(&op_rcpt_conflict)
+        .unwrap()
+        .outcome
+    {
         OperationOutcome::FailedDefinitive { error_code, .. } => {
             assert_eq!(error_code.as_deref(), Some("APPROVAL_DECISION_CONFLICT"));
         }
@@ -4350,9 +4513,9 @@ fn r11_final_suite4_strict_approval_reconciliation() {
     }
 }
 
-
 #[test]
-fn r11_final_round2_approval_lookup_uses_uuid_http409_not_succeeded_and_incomplete_expectation_locked() {
+fn r11_final_round2_approval_lookup_uses_uuid_http409_not_succeeded_and_incomplete_expectation_locked()
+ {
     use client_app_web::browser_executor::{
         ReceiptApprovalDto, ReceiptLookupDto, WorkspaceIdempotencySettlement,
         apply_receipt_reconciliation, begin_workspace_idempotent_op, build_receipt_lookup_request,
@@ -4405,9 +4568,9 @@ fn r11_final_round2_approval_lookup_uses_uuid_http409_not_succeeded_and_incomple
         .unwrap()
         .expect("approval.decision with approval_expectation must build receipt request");
     assert!(
-        req.plan
-            .url
-            .contains(&format!("/v1/idempotency/receipts/{approval_uuid}?operationName=approval.decision")),
+        req.plan.url.contains(&format!(
+            "/v1/idempotency/receipts/{approval_uuid}?operationName=approval.decision"
+        )),
         "approval lookup must use approval UUID, got: {}",
         req.plan.url
     );
@@ -4477,7 +4640,11 @@ fn r11_final_round2_approval_lookup_uses_uuid_http409_not_succeeded_and_incomple
     assert_eq!(st_409, ReconciliationUiStatus::Unreconcilable);
     assert!(
         matches!(
-            ctrl.state.idempotency.get(&h_fail.scoped_op).unwrap().outcome,
+            ctrl.state
+                .idempotency
+                .get(&h_fail.scoped_op)
+                .unwrap()
+                .outcome,
             OperationOutcome::FailedDefinitive {
                 http_status: Some(409),
                 ..

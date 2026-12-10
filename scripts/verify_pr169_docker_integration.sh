@@ -6,7 +6,7 @@
 #   and NEVER merges PR #169 into PR #168.
 # - Fetches pinned PR #169 commit read-only into an ephemeral git worktree under /tmp,
 #   merges current HEAD (PR #168) + pinned PR #169 commit with minimal documented reconciliation,
-#   runs real Docker Compose + PG15 (Migrations 0001..0065) + Ed25519 Runtime Attestation &
+#   runs real Docker Compose + PG15 (Migrations 0001..APP_SCHEMA_VERSION) + Ed25519 Runtime Attestation &
 #   Admission Control (fail-closed + live revocation/recovery) + Worker + Gateways + SSE +
 #   Rust/WASM `/` delivery with strict CSP + Container Restart Persistence, and emits a
 #   structured JSON evidence report.
@@ -249,20 +249,29 @@ resolve_if_conflicted("backend/packages/runtime/src/aiagent_runtime/worker.py", 
     ),
 ])
 
-# 5. Minimal schema-version test reconciliation (0062 -> 0065) for merged repo (older PR #169 SHAs)
+# 5. Minimal schema-version test reconciliation for merged repo (older PR #169 SHAs)
+import re
+migrate_py = Path("backend/packages/core/src/aiagent_core/migrate.py")
+m_ver = re.search(r"^APP_SCHEMA_VERSION\s*=\s*(\d+)", migrate_py.read_text(encoding="utf-8"), re.M)
+if not m_ver:
+    raise RuntimeError("Could not parse APP_SCHEMA_VERSION from migrate.py")
+expected_schema_ver = int(m_ver.group(1))
 opt_test = Path("backend/tests/test_docker_first_optimization.py")
 if opt_test.is_file():
     txt = opt_test.read_text(encoding="utf-8")
-    old_snip = (
-        "    assert prod_e2e.discover_expected_schema_version(REPO_ROOT) == 62\n"
-        "    assert inst_e2e.discover_expected_schema_version(REPO_ROOT) == 62"
-    )
     new_snip = (
-        "    assert prod_e2e.discover_expected_schema_version(REPO_ROOT) == 65\n"
-        "    assert inst_e2e.discover_expected_schema_version(REPO_ROOT) == 65"
+        f"    assert prod_e2e.discover_expected_schema_version(REPO_ROOT) == {expected_schema_ver}\n"
+        f"    assert inst_e2e.discover_expected_schema_version(REPO_ROOT) == {expected_schema_ver}"
     )
-    if old_snip in txt:
-        opt_test.write_text(txt.replace(old_snip, new_snip, 1), encoding="utf-8")
+    updated_txt, n_sub = re.subn(
+        r"    assert prod_e2e\.discover_expected_schema_version\(REPO_ROOT\) == \d+\n"
+        r"    assert inst_e2e\.discover_expected_schema_version\(REPO_ROOT\) == \d+",
+        new_snip,
+        txt,
+        count=1,
+    )
+    if n_sub and updated_txt != txt:
+        opt_test.write_text(updated_txt, encoding="utf-8")
         subprocess.run(["git", "add", str(opt_test)], check=True)
 
 unmerged = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], text=True).strip()
@@ -282,14 +291,22 @@ PYEOF
   sh -n deploy/scripts/install.sh
   sh -n deploy/docker/build.sh
 
-  # Verify patched/reconciled schema-version test and dynamic schema discovery (expected == 65)
+  # Verify patched/reconciled schema-version test and dynamic schema discovery
   python3 -m py_compile backend/tests/test_docker_first_optimization.py
   python3 - << 'PYEOF'
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
 root = Path(".").resolve()
+m_ver = re.search(
+    r"^APP_SCHEMA_VERSION\s*=\s*(\d+)",
+    (root / "backend/packages/core/src/aiagent_core/migrate.py").read_text(encoding="utf-8"),
+    re.M,
+)
+assert m_ver is not None, "Could not parse APP_SCHEMA_VERSION from migrate.py"
+expected_ver = int(m_ver.group(1))
 for name, rel in (
     ("docker_prod_e2e", "backend/tools/docker_prod_e2e.py"),
     ("docker_installer_e2e", "backend/tools/docker_installer_e2e.py"),
@@ -300,10 +317,13 @@ for name, rel in (
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     ver = mod.discover_expected_schema_version(root)
-    assert ver == 65, f"{rel} discover_expected_schema_version returned {ver}, expected 65"
-print("SCHEMA_VERSION_DISCOVERY_OK expected=65")
+    assert ver == expected_ver, f"{rel} discover_expected_schema_version returned {ver}, expected {expected_ver}"
+print(f"SCHEMA_VERSION_DISCOVERY_OK expected={expected_ver}")
 PYEOF
 )
+
+EXPECTED_SCHEMA_VER="$(python3 -c 'import re, pathlib, sys; m = re.search(r"^APP_SCHEMA_VERSION\s*=\s*(\d+)", pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))' "${WORKTREE_DIR}/backend/packages/core/src/aiagent_core/migrate.py")"
+export EXPECTED_SCHEMA_VER
 
 PYTEST_BIN=""
 if [ -x "${WORKTREE_DIR}/backend/.venv/bin/pytest" ]; then
@@ -322,10 +342,10 @@ fi
 
 if [ "$SKIP_DOCKER" = "1" ]; then
   echo "SKIP_DOCKER=1 set; emitting merge-only JSON report to ${OUT_JSON}"
-  python3 - "$OUT_JSON" "$PR168_SHA" "$PR169_SHA" "$START_TS" "$SCHEMA_PYTEST_EXECUTED" << 'PYEOF'
+  python3 - "$OUT_JSON" "$PR168_SHA" "$PR169_SHA" "$START_TS" "$SCHEMA_PYTEST_EXECUTED" "$EXPECTED_SCHEMA_VER" << 'PYEOF'
 import json, sys
 from datetime import datetime, timezone
-out, s168, s169, start_ts, pytest_ran = sys.argv[1:6]
+out, s168, s169, start_ts, pytest_ran, expected_schema_ver = sys.argv[1:7]
 report = {
     "schemaVersion": "1.0",
     "mode": "merge_and_static_only",
@@ -338,7 +358,7 @@ report = {
     "zeroReactGuardPass": True,
     "schemaVersionTestVerified": {
         "pyCompile": True,
-        "discoverExpectedSchemaVersion": 65,
+        "discoverExpectedSchemaVersion": int(expected_schema_ver),
         "pytestSchemaVersionExecuted": pytest_ran == "true",
     },
     "dockerExecuted": False,
@@ -444,7 +464,7 @@ echo "=== [4/7] Build Rust/WASM production bundle & PR #169 backend service imag
   docker run --rm --network none --entrypoint python "${IMAGE_PREFIX}/cell:${IMAGE_TAG}" -c "import aiagent_sandbox.supervisor"
 )
 
-echo "=== [5/7] Real PG15 Migrations (0001..0065) & Production Fail-Closed Attestation ==="
+echo "=== [5/7] Real PG15 Migrations (0001..${EXPECTED_SCHEMA_VER}) & Production Fail-Closed Attestation ==="
 OVERRIDE_FILE="${COMPOSE_DIR}/compose.pr169-integ.override.yaml"
 cat > "$OVERRIDE_FILE" << EOF
 services:
@@ -500,7 +520,7 @@ if dc run --rm --no-deps --entrypoint python api -c "from aiagent_core import co
 fi
 echo "FAIL_CLOSED_EMPTY_ATTESTATION_PASS"
 
-# 5b. Start real PG15 & run migrate one-shot (0001..0065)
+# 5b. Start real PG15 & run migrate one-shot (0001..${EXPECTED_SCHEMA_VER})
 dc up -d postgres
 for i in $(seq 1 30); do
   if dc exec -T postgres pg_isready -U postgres -d aiagent >/dev/null 2>&1; then
@@ -514,8 +534,8 @@ dc run --rm migrate
 SCHEMA_VER="$(dc exec -T postgres psql -U postgres -d aiagent -tAc 'SELECT MAX(version) FROM aiagent_meta.schema_migrations;')"
 SCHEMA_CNT="$(dc exec -T postgres psql -U postgres -d aiagent -tAc 'SELECT COUNT(*) FROM aiagent_meta.schema_migrations;')"
 echo "PG15_SCHEMA_VERSION=${SCHEMA_VER} PG15_SCHEMA_COUNT=${SCHEMA_CNT}"
-test "$SCHEMA_VER" = "65"
-test "$SCHEMA_CNT" = "65"
+test "$SCHEMA_VER" = "$EXPECTED_SCHEMA_VER"
+test "$SCHEMA_CNT" = "$EXPECTED_SCHEMA_VER"
 
 # 5c. Create all production containers, inspect real container posture, sign Ed25519 attestation
 dc create sentinel model-gateway tool-gateway relay runtime api edge cell
@@ -924,12 +944,12 @@ report = {
     "pr169HeadSha": os.environ["PR169_SHA"],
     "pr169Modified": False,
     "migrations0001To0062Untouched": True,
-    "pg15SchemaVersion": 65,
+    "pg15SchemaVersion": int(os.environ["EXPECTED_SCHEMA_VER"]),
     "composeProfilesValidated": 7,
     "zeroReactGuardPass": True,
     "schemaVersionTestVerified": {
         "pyCompile": True,
-        "discoverExpectedSchemaVersion": 65,
+        "discoverExpectedSchemaVersion": int(os.environ["EXPECTED_SCHEMA_VER"]),
         "pytestSchemaVersionExecuted": os.environ.get("SCHEMA_PYTEST_EXECUTED") == "true",
     },
     "servicesBeforeRestart": services_before,

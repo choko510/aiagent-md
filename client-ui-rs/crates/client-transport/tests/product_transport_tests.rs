@@ -461,3 +461,91 @@ fn sse_410_and_last_event_id_and_observe_ws_frame_decoder_work() {
     assert_eq!(frame.meta.session_generation, 3);
     assert_eq!(frame.image_bytes, jpeg);
 }
+
+#[test]
+fn r11_01_capability_execute_request_omits_user_confirmed_and_builds_confirm_request() {
+    use client_transport::{
+        CapabilityConfirmChallenge, CapabilityConfirmRequest, CapabilityConfirmResponse,
+        CapabilityExecuteV2Request, ROUTE_UI_V2_CAPABILITIES_CONFIRM,
+        build_confirm_capability_request, parse_confirmation_challenge_from_error,
+    };
+
+    let req = CapabilityExecuteV2Request {
+        extension_id: "ext.context-meter".to_string(),
+        release_sha256: "a".repeat(64),
+        capability_id: "context.compact.run".to_string(),
+        payload: serde_json::json!({"chatId": "chat-1", "strategy": "auto"}),
+        confirmation_token: None,
+        artifact_sha256: Some("a".repeat(64)),
+        config_revision: Some(4),
+        revocation_epoch: Some(2),
+        idempotency_key: Some("idem-1".to_string()),
+        approval_binding_sha256: None,
+    };
+    let json = serde_json::to_string(&req).expect("serialize");
+    assert!(
+        !json.contains("userConfirmed"),
+        "must never emit userConfirmed bypass"
+    );
+    assert!(
+        !json.contains("confirmationToken"),
+        "None token must be omitted"
+    );
+
+    let err_409 = serde_json::json!({
+        "detail": {
+            "code": "USER_CONFIRMATION_REQUIRED",
+            "confirmationChallenge": {
+                "challengeId": "ch-99",
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "releaseId": "rel-1",
+                "artifactSha256": "a".repeat(64),
+                "payloadSha256": "b".repeat(64),
+                "configRevision": 4,
+                "revocationEpoch": 2,
+                "expiresAt": "2026-12-10T14:00:00Z",
+                "summary": "Compact context for chat-1"
+            }
+        }
+    })
+    .to_string();
+
+    let challenge: CapabilityConfirmChallenge =
+        parse_confirmation_challenge_from_error(409, &err_409).expect("parse 409 challenge");
+    assert_eq!(challenge.challenge_id, "ch-99");
+    assert_eq!(challenge.extension_id, "ext.context-meter");
+    assert_eq!(challenge.summary, "Compact context for chat-1");
+    assert!(parse_confirmation_challenge_from_error(403, &err_409).is_none());
+
+    let confirm_req = CapabilityConfirmRequest::from(&challenge);
+    let http_req = build_confirm_capability_request(
+        &confirm_req,
+        Some("csrf-secret-123"),
+        Some("idem-confirm-1"),
+    )
+    .expect("build confirm http req");
+    assert_eq!(http_req.method, "POST");
+    assert_eq!(http_req.path, ROUTE_UI_V2_CAPABILITIES_CONFIRM);
+    assert_eq!(
+        http_req.headers.get("X-CSRF-Token").map(String::as_str),
+        Some("csrf-secret-123")
+    );
+    assert_eq!(
+        http_req.headers.get("Idempotency-Key").map(String::as_str),
+        Some("idem-confirm-1")
+    );
+    assert!(http_req.body_json.contains(r#""challengeId":"ch-99""#));
+
+    let confirm_resp: CapabilityConfirmResponse = serde_json::from_str(
+        r#"{"confirmationToken":"tok-single-use-1","challengeId":"ch-99","expiresAt":"2026-12-10T14:01:00Z"}"#,
+    )
+    .expect("parse confirm response");
+    assert_eq!(confirm_resp.confirmation_token, "tok-single-use-1");
+
+    let mut retry_req = req;
+    retry_req.confirmation_token = Some(confirm_resp.confirmation_token);
+    let retry_json = serde_json::to_string(&retry_req).expect("serialize retry");
+    assert!(retry_json.contains(r#""confirmationToken":"tok-single-use-1""#));
+    assert!(!retry_json.contains("userConfirmed"));
+}

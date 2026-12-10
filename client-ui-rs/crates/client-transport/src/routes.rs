@@ -386,7 +386,6 @@ pub fn route_studio_release_export(release_id: &str) -> String {
     format!("/v1/ui/studio/releases/{release_id}/export")
 }
 
-
 // --- R11 Strict Path-Segment Validator & Additional Parity Routes ---
 
 /// Validates a dynamic URL path segment to prevent path traversal, query injection,
@@ -402,9 +401,10 @@ pub fn validate_segment(seg: &str) -> Result<&str, &'static str> {
     if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
         return Err("path segment must not contain path traversal");
     }
-    if !trimmed.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'+')
-    }) {
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'+'))
+    {
         return Err("path segment contains forbidden characters");
     }
     Ok(trimmed)
@@ -427,11 +427,17 @@ pub const ROUTE_EVENT_DELIVERIES: &str = "/v1/events/deliveries";
 pub const ROUTE_MEMORY_ITEMS: &str = "/v1/memory/items";
 
 pub fn route_marketplace_item_detail(item_id: &str) -> Result<String, &'static str> {
-    Ok(format!("{ROUTE_MARKETPLACE_CATALOG}/{}", validate_segment(item_id)?))
+    Ok(format!(
+        "{ROUTE_MARKETPLACE_CATALOG}/{}",
+        validate_segment(item_id)?
+    ))
 }
 
 pub fn route_skill_ingest_job(job_id: &str) -> Result<String, &'static str> {
-    Ok(format!("{ROUTE_SKILLS_INGEST_JOBS}/{}", validate_segment(job_id)?))
+    Ok(format!(
+        "{ROUTE_SKILLS_INGEST_JOBS}/{}",
+        validate_segment(job_id)?
+    ))
 }
 
 pub fn route_skill_ingest_job_action(job_id: &str, action: &str) -> Result<String, &'static str> {
@@ -443,7 +449,10 @@ pub fn route_skill_ingest_job_action(job_id: &str, action: &str) -> Result<Strin
 }
 
 pub fn route_memory_item(item_id: &str) -> Result<String, &'static str> {
-    Ok(format!("{ROUTE_MEMORY_ITEMS}/{}", validate_segment(item_id)?))
+    Ok(format!(
+        "{ROUTE_MEMORY_ITEMS}/{}",
+        validate_segment(item_id)?
+    ))
 }
 
 pub fn route_memory_item_action(item_id: &str, action: &str) -> Result<String, &'static str> {
@@ -455,7 +464,10 @@ pub fn route_memory_item_action(item_id: &str, action: &str) -> Result<String, &
 }
 
 pub fn route_artifact_item(artifact_id: &str) -> Result<String, &'static str> {
-    Ok(format!("{ROUTE_ARTIFACTS_GENERATED}/{}", validate_segment(artifact_id)?))
+    Ok(format!(
+        "{ROUTE_ARTIFACTS_GENERATED}/{}",
+        validate_segment(artifact_id)?
+    ))
 }
 
 pub fn route_artifact_action(artifact_id: &str, action: &str) -> Result<String, &'static str> {
@@ -557,7 +569,10 @@ mod tests {
 
     #[test]
     fn validate_segment_accepts_safe_ids_and_rejects_traversal() {
-        assert_eq!(validate_segment("skill_123-v1.0").unwrap(), "skill_123-v1.0");
+        assert_eq!(
+            validate_segment("skill_123-v1.0").unwrap(),
+            "skill_123-v1.0"
+        );
         assert!(validate_segment("").is_err());
         assert!(validate_segment("..").is_err());
         assert!(validate_segment("a/../b").is_err());

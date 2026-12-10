@@ -25,15 +25,15 @@ pub enum StudioPackageKind {
 impl StudioPackageKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ClientTheme => "client_theme",
+            Self::ClientTheme => "client-theme",
             Self::UiWidget => "ui_widget",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ClientTheme => "Client Theme (Tier 1)",
-            Self::UiWidget => "UI Widget (Tier 2)",
+            Self::ClientTheme => "Client Theme (Tier 0)",
+            Self::UiWidget => "UI Widget (Tier 1)",
         }
     }
 }
@@ -610,7 +610,9 @@ impl StudioPanelState {
             if let Some(gen_resp) = &mut self.last_generate {
                 gen_resp.release = Some(rel.clone());
             }
-            if rel.status.eq_ignore_ascii_case("active") && rel.package_kind == "client_theme" {
+            if rel.status.eq_ignore_ascii_case("active")
+                && (rel.package_kind == "client-theme" || rel.package_kind == "client_theme")
+            {
                 self.studio_state.active_theme_release = Some(rel);
             }
         }
@@ -989,4 +991,2018 @@ fn extract_proposal_names(proposal: &Value, key: &str) -> Vec<String> {
                 })
         })
         .collect()
+}
+
+// =========================================================================
+// Platform 2.0: Studio 2.0, Extension Manager & Safe Mode / Bisect Controls
+// =========================================================================
+
+use client_core::{
+    CompatibilityDiagnostic, CompatibilityEngine, CompositionContext, CompositionPlan,
+    DiagnosticSeverity, ExtensionCandidate, all_reference_extension_candidates,
+};
+use client_render_egui::{
+    SurfaceV2RenderState, render_protected_shell_v2_chrome, render_surface_v2,
+};
+use client_theme::recovery::{
+    BisectSessionStep, BisectUserVerdict, DiagnosticProbeSignals, InteractiveBisectSession,
+    evaluate_diagnostic_probe,
+};
+use client_theme::{
+    BisectOutcome, ConfigElement, ConfigSnapshotLkg, DdminOutcome, DeltaDebugger,
+    EffectiveColorScheme, ExtensionBisect, ExtensionCandidate as RecoveryBisectCandidate,
+    ProbeResult, ResolvedThemeV2, RevocationTombstoneStore, SemanticTokensV2, ThemeLayerPatchV2,
+    WholeConfigSafeStart, resolve_theme_v2,
+};
+use client_ui_model::{ManifestV2, validate_manifest_v2_str};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StudioV2Phase {
+    Idle,
+    DraftGenerated,
+    Patched,
+    Previewing,
+    Approved,
+    ValidationFailed,
+}
+
+#[derive(Debug, Clone)]
+pub struct StudioV2Draft {
+    pub prompt: String,
+    pub raw_manifest_json: String,
+    pub artifact_sha256: String,
+    pub validated_manifest: Option<ManifestV2>,
+    pub validation_errors: Vec<String>,
+    pub phase: StudioV2Phase,
+    pub approved_digest: Option<String>,
+}
+
+/// Non-blocking Platform 2.0 backend command dispatched from the Desktop egui UI thread
+/// onto the background `ProductBridge` worker thread (`mpsc` channel).
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum StudioV2Command {
+    FetchState,
+    Generate {
+        package_kind: String,
+        prompt: String,
+        target_slot: Option<String>,
+        idempotency_key: String,
+    },
+    PatchCas {
+        base_release_id: String,
+        expected_base_artifact_sha256: String,
+        prompt: String,
+        idempotency_key: String,
+    },
+    Approve {
+        release_id: String,
+        expected_artifact_sha256: String,
+        approved_capabilities: Vec<String>,
+        idempotency_key: String,
+    },
+    Activate {
+        release_id: String,
+        expected_artifact_sha256: String,
+        expected_config_revision: u64,
+        idempotency_key: String,
+    },
+    DisableExtension {
+        extension_id: String,
+        expected_config_revision: u64,
+        idempotency_key: String,
+    },
+    QuarantineExtension {
+        extension_id: String,
+        reason: String,
+        expected_config_revision: u64,
+        idempotency_key: String,
+    },
+    RevokeRelease {
+        release_id: String,
+        reason: String,
+        expected_config_revision: u64,
+        idempotency_key: String,
+    },
+    PromoteLkg {
+        expected_config_revision: u64,
+        idempotency_key: String,
+    },
+    Rollback {
+        confirm_reauth: bool,
+        target_revision: Option<i64>,
+        expected_config_revision: u64,
+        idempotency_key: String,
+    },
+    SyncDevice {
+        device_id: String,
+        applied_config_revision: u64,
+        applied_revocation_epoch: u64,
+        safe_mode_active: bool,
+    },
+    InstallMarketplace {
+        package_id: String,
+        idempotency_key: String,
+    },
+    ExecuteCapability {
+        extension_id: String,
+        release_sha256: String,
+        capability_id: String,
+        config_revision: Option<i64>,
+        revocation_epoch: Option<i64>,
+        payload: serde_json::Value,
+        confirmation_token: Option<String>,
+        idempotency_key: String,
+        message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
+    },
+    ConfirmCapability {
+        challenge: client_transport::customization_v2::CapabilityConfirmChallenge,
+        original_payload: serde_json::Value,
+        original_idempotency_key: String,
+        confirm_idempotency_key: String,
+        message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
+        confirmation_generation: Option<u64>,
+        operation_id: Option<String>,
+    },
+    FetchCapabilityReceipt {
+        operation_key: String,
+    },
+}
+
+/// Pending capability confirmation awaiting explicit user approval in Desktop Trusted Shell (R11-01 + R12-01/03).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesktopPendingCapabilityConfirmation {
+    pub challenge: client_transport::customization_v2::CapabilityConfirmChallenge,
+    pub original_payload: serde_json::Value,
+    pub original_idempotency_key: String,
+    pub message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
+    pub operation_id: String,
+    pub confirmation_generation: u64,
+    pub in_flight: bool,
+}
+
+impl DesktopPendingCapabilityConfirmation {
+    /// Returns the human-readable confirmation preview from the server challenge, or builds a
+    /// safe pure-Rust fallback preview so the user never sees a bare SHA-256 digest alone (R12-01).
+    #[must_use]
+    pub fn resolved_preview(&self) -> client_core::ConfirmationPreview {
+        if let Some(p) = &self.challenge.confirmation_preview {
+            let mut preview = client_core::ConfirmationPreview {
+                action_title: p.action_title.clone(),
+                summary: p.summary.clone(),
+                target: p.target.clone(),
+                destination: p.destination.clone(),
+                side_effects: p.side_effects.clone(),
+                risk_level: p.risk_level.clone(),
+                structured_fields: p
+                    .structured_fields
+                    .iter()
+                    .map(|f| client_core::ConfirmationPreviewField {
+                        label: f.label.clone(),
+                        value: f.value.clone(),
+                    })
+                    .collect(),
+                capability_id: if p.capability_id.trim().is_empty() {
+                    self.challenge.capability_id.clone()
+                } else {
+                    p.capability_id.clone()
+                },
+                extension_id: if p.extension_id.trim().is_empty() {
+                    self.challenge.extension_id.clone()
+                } else {
+                    p.extension_id.clone()
+                },
+                payload_sha256: if p.payload_sha256.trim().is_empty() {
+                    self.challenge.payload_sha256.clone()
+                } else {
+                    p.payload_sha256.clone()
+                },
+            };
+            if preview.action_title.trim().is_empty() || preview.summary.trim().is_empty() {
+                let fallback = client_core::build_fallback_confirmation_preview(
+                    &self.challenge.capability_id,
+                    &self.challenge.extension_id,
+                    &self.original_payload,
+                    &self.challenge.payload_sha256,
+                );
+                if preview.action_title.trim().is_empty() {
+                    preview.action_title = fallback.action_title;
+                }
+                if preview.summary.trim().is_empty() {
+                    preview.summary = fallback.summary;
+                }
+                if preview.side_effects.is_empty() {
+                    preview.side_effects = fallback.side_effects;
+                }
+            }
+            return preview;
+        }
+        client_core::build_fallback_confirmation_preview(
+            &self.challenge.capability_id,
+            &self.challenge.extension_id,
+            &self.original_payload,
+            &self.challenge.payload_sha256,
+        )
+    }
+
+    /// Returns the stable logical operation ID (`Idempotency-Key`) for this capability operation (R12-03).
+    #[must_use]
+    pub fn stable_operation_id(&self) -> &str {
+        if !self.operation_id.trim().is_empty() {
+            &self.operation_id
+        } else if let Some(op) = self
+            .challenge
+            .operation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            op
+        } else {
+            &self.original_idempotency_key
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StudioV2CommandOutcome {
+    pub operation: String,
+    pub payload: serde_json::Value,
+    pub confirmation_generation: Option<u64>,
+    pub operation_id: Option<String>,
+}
+
+/// Executes a Platform 2.0 command on the background worker thread using `CustomizationV2HttpClient`.
+pub fn execute_studio_v2_command(
+    client: &client_transport::customization_v2::CustomizationV2HttpClient,
+    cmd: &StudioV2Command,
+) -> Result<StudioV2CommandOutcome, String> {
+    use client_transport::customization_v2::{
+        ActivateV2Request, CapabilityConfirmRequest, CapabilityExecuteOutcome,
+        CapabilityExecuteV2Request, DeviceSyncV2Request, PromoteLkgV2Request,
+        ReleaseApproveV2Request, ReleaseReasonV2Request, RollbackV2Request,
+        StudioV2GenerateRequest, StudioV2PatchRequest,
+    };
+
+    match cmd {
+        StudioV2Command::FetchState => client
+            .get_state()
+            .map(|payload| StudioV2CommandOutcome {
+                operation: "state".to_string(),
+                payload,
+                confirmation_generation: None,
+                operation_id: None,
+            })
+            .map_err(|e| e.to_string()),
+        StudioV2Command::Generate {
+            package_kind,
+            prompt,
+            target_slot,
+            idempotency_key,
+        } => {
+            let req = StudioV2GenerateRequest {
+                package_kind: package_kind.clone(),
+                prompt: prompt.clone(),
+                extension_id: None,
+                version: None,
+                title: None,
+                target_slot: target_slot.clone(),
+                requested_capabilities: None,
+            };
+            client
+                .studio_generate(&req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "studio.generate".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::PatchCas {
+            base_release_id,
+            expected_base_artifact_sha256,
+            prompt,
+            idempotency_key,
+        } => {
+            let req = StudioV2PatchRequest {
+                base_release_id: base_release_id.clone(),
+                expected_base_artifact_sha256: expected_base_artifact_sha256.clone(),
+                prompt: prompt.clone(),
+                version: None,
+                title: None,
+                add_capabilities: None,
+            };
+            client
+                .studio_patch(&req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "studio.patch".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::Approve {
+            release_id,
+            expected_artifact_sha256,
+            approved_capabilities,
+            idempotency_key,
+        } => {
+            let req = ReleaseApproveV2Request {
+                expected_artifact_sha256: expected_artifact_sha256.clone(),
+                approved_capabilities: approved_capabilities.clone(),
+            };
+            client
+                .approve_release(release_id, &req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "release.approve".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::Activate {
+            release_id,
+            expected_artifact_sha256,
+            expected_config_revision,
+            idempotency_key,
+        } => {
+            let req = ActivateV2Request {
+                expected_artifact_sha256: expected_artifact_sha256.clone(),
+                expected_config_revision: Some(*expected_config_revision),
+                exclusive_owners: BTreeMap::new(),
+                platform: Some("desktop_egui".to_string()),
+            };
+            client
+                .activate_release(release_id, &req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "release.activate".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::DisableExtension {
+            extension_id,
+            expected_config_revision,
+            idempotency_key,
+        } => {
+            let req = ReleaseReasonV2Request {
+                expected_config_revision: Some(*expected_config_revision),
+                reason: "disabled_by_desktop_user".to_string(),
+            };
+            client
+                .disable_extension(extension_id, &req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "extension.disable".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::QuarantineExtension {
+            extension_id,
+            reason,
+            expected_config_revision,
+            idempotency_key,
+        } => {
+            let req = ReleaseReasonV2Request {
+                expected_config_revision: Some(*expected_config_revision),
+                reason: reason.clone(),
+            };
+            client
+                .quarantine_extension(extension_id, &req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "extension.quarantine".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::RevokeRelease {
+            release_id,
+            reason,
+            expected_config_revision,
+            idempotency_key,
+        } => {
+            let req = ReleaseReasonV2Request {
+                expected_config_revision: Some(*expected_config_revision),
+                reason: reason.clone(),
+            };
+            client
+                .revoke_release(release_id, &req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "release.revoke".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::PromoteLkg {
+            expected_config_revision,
+            idempotency_key,
+        } => {
+            let req = PromoteLkgV2Request {
+                expected_config_revision: Some(*expected_config_revision),
+            };
+            client
+                .promote_lkg(&req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "lkg.promote".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::Rollback {
+            confirm_reauth,
+            target_revision,
+            expected_config_revision,
+            idempotency_key,
+        } => {
+            let req = RollbackV2Request {
+                confirm_reauth: *confirm_reauth,
+                target_revision: *target_revision,
+                expected_config_revision: Some(*expected_config_revision),
+            };
+            client
+                .rollback(&req, Some(idempotency_key.as_str()))
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "rollback".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::SyncDevice {
+            device_id,
+            applied_config_revision,
+            applied_revocation_epoch,
+            safe_mode_active,
+        } => {
+            let req = DeviceSyncV2Request {
+                device_id: device_id.clone(),
+                platform: "desktop_egui".to_string(),
+                applied_config_revision: *applied_config_revision,
+                applied_revocation_epoch: *applied_revocation_epoch,
+                applied_snapshot_id: None,
+                safe_mode_active: *safe_mode_active,
+                device_overrides: BTreeMap::new(),
+            };
+            client
+                .sync_device(&req)
+                .map(|payload| StudioV2CommandOutcome {
+                    operation: "devices.sync".to_string(),
+                    payload,
+                    confirmation_generation: None,
+                    operation_id: None,
+                })
+                .map_err(|e| e.to_string())
+        }
+        StudioV2Command::InstallMarketplace {
+            package_id,
+            idempotency_key,
+        } => client
+            .install_marketplace(package_id, Some(idempotency_key.as_str()))
+            .map(|payload| StudioV2CommandOutcome {
+                operation: "marketplace.install".to_string(),
+                payload,
+                confirmation_generation: None,
+                operation_id: None,
+            })
+            .map_err(|e| e.to_string()),
+        StudioV2Command::ExecuteCapability {
+            extension_id,
+            release_sha256,
+            capability_id,
+            config_revision,
+            revocation_epoch,
+            payload,
+            confirmation_token,
+            idempotency_key,
+            message_scope_key,
+        } => {
+            let req = CapabilityExecuteV2Request {
+                extension_id: extension_id.clone(),
+                release_sha256: release_sha256.clone(),
+                capability_id: capability_id.clone(),
+                payload: payload.clone(),
+                confirmation_token: confirmation_token.clone(),
+                artifact_sha256: Some(release_sha256.clone()),
+                config_revision: *config_revision,
+                revocation_epoch: *revocation_epoch,
+                idempotency_key: Some(idempotency_key.clone()),
+                approval_binding_sha256: None,
+            };
+            match client
+                .execute_capability_checked(&req, Some(idempotency_key.as_str()))
+                .map_err(|e| e.to_string())?
+            {
+                CapabilityExecuteOutcome::Executed(resp) => Ok(StudioV2CommandOutcome {
+                    operation: "capability.execute".to_string(),
+                    payload: serde_json::json!({
+                        "status": resp.status,
+                        "extensionId": extension_id,
+                        "capabilityId": capability_id,
+                        "operationId": idempotency_key,
+                        "output": resp.output,
+                        "error": resp.error,
+                        "retryAllowed": resp.retry_allowed,
+                        "messageScopeKey": message_scope_key,
+                    }),
+                    confirmation_generation: None,
+                    operation_id: Some(idempotency_key.clone()),
+                }),
+                CapabilityExecuteOutcome::ConfirmationRequired(challenge) => {
+                    let op_id = challenge
+                        .operation_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(idempotency_key.as_str())
+                        .to_string();
+                    Ok(StudioV2CommandOutcome {
+                        operation: "capability.confirmation_required".to_string(),
+                        payload: serde_json::json!({
+                            "status": "confirmation_required",
+                            "challenge": challenge,
+                            "originalPayload": payload,
+                            "originalIdempotencyKey": idempotency_key,
+                            "messageScopeKey": message_scope_key,
+                        }),
+                        confirmation_generation: None,
+                        operation_id: Some(op_id),
+                    })
+                }
+            }
+        }
+        StudioV2Command::ConfirmCapability {
+            challenge,
+            original_payload,
+            original_idempotency_key,
+            confirm_idempotency_key,
+            message_scope_key,
+            confirmation_generation,
+            operation_id,
+        } => {
+            let stable_op_id = operation_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    challenge
+                        .operation_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or(original_idempotency_key.as_str())
+                .to_string();
+            let mut confirm_req = CapabilityConfirmRequest::from(challenge);
+            if confirm_req.operation_id.is_none() && !stable_op_id.is_empty() {
+                confirm_req.operation_id = Some(stable_op_id.clone());
+            }
+            let confirm_resp = match client
+                .confirm_capability(&confirm_req, Some(confirm_idempotency_key.as_str()))
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    return Ok(StudioV2CommandOutcome {
+                        operation: "capability.confirm_error".to_string(),
+                        payload: serde_json::json!({
+                            "error": e.to_string(),
+                            "operationId": stable_op_id,
+                        }),
+                        confirmation_generation: *confirmation_generation,
+                        operation_id: Some(stable_op_id),
+                    });
+                }
+            };
+            let retry_op_id = confirm_resp
+                .operation_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(stable_op_id.as_str())
+                .to_string();
+            let retry_req = CapabilityExecuteV2Request {
+                extension_id: challenge.extension_id.clone(),
+                release_sha256: challenge.artifact_sha256.clone(),
+                capability_id: challenge.capability_id.clone(),
+                payload: original_payload.clone(),
+                confirmation_token: Some(confirm_resp.confirmation_token),
+                artifact_sha256: Some(challenge.artifact_sha256.clone()),
+                config_revision: challenge.config_revision,
+                revocation_epoch: challenge.revocation_epoch,
+                idempotency_key: Some(retry_op_id.clone()),
+                approval_binding_sha256: None,
+            };
+            let exec_resp = match client.execute_capability(&retry_req, Some(retry_op_id.as_str()))
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    return Ok(StudioV2CommandOutcome {
+                        operation: "capability.confirm_error".to_string(),
+                        payload: serde_json::json!({
+                            "error": e.to_string(),
+                            "operationId": retry_op_id,
+                        }),
+                        confirmation_generation: *confirmation_generation,
+                        operation_id: Some(retry_op_id),
+                    });
+                }
+            };
+            Ok(StudioV2CommandOutcome {
+                operation: "capability.execute".to_string(),
+                payload: serde_json::json!({
+                    "status": exec_resp.status,
+                    "extensionId": challenge.extension_id,
+                    "capabilityId": challenge.capability_id,
+                    "operationId": retry_op_id,
+                    "output": exec_resp.output,
+                    "error": exec_resp.error,
+                    "retryAllowed": exec_resp.retry_allowed,
+                    "messageScopeKey": message_scope_key,
+                }),
+                confirmation_generation: *confirmation_generation,
+                operation_id: Some(retry_op_id),
+            })
+        }
+        StudioV2Command::FetchCapabilityReceipt { operation_key } => client
+            .get_capability_receipt(operation_key)
+            .map(|payload| StudioV2CommandOutcome {
+                operation: "capability.receipt".to_string(),
+                payload,
+                confirmation_generation: None,
+                operation_id: None,
+            })
+            .map_err(|e| e.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StudioV2PanelTelemetry {
+    pub active_extension_count: usize,
+    pub diagnostics_count: usize,
+    pub blocked_count: usize,
+    pub preview_rendered_nodes: usize,
+    pub safe_mode_active: bool,
+    pub last_bisect_summary: Option<String>,
+    pub rollback_performed: bool,
+    pub dispatched_commands: Vec<StudioV2Command>,
+}
+
+/// Self-contained Platform 2.0 Desktop Studio + Extension Manager + Safe Mode / Bisect controller.
+#[derive(Debug, Clone)]
+pub struct DesktopStudioV2Controller {
+    pub theme_v2: ResolvedThemeV2,
+    pub candidates: Vec<ExtensionCandidate>,
+    pub composition_plan: CompositionPlan,
+    pub draft: Option<StudioV2Draft>,
+    pub safe_start: WholeConfigSafeStart,
+    pub tombstones: RevocationTombstoneStore,
+    pub safe_mode_reason: Option<String>,
+    pub last_bisect_outcome: Option<BisectOutcome>,
+    pub surface_preview_state: SurfaceV2RenderState,
+    pub status_message: Option<String>,
+    pub config_revision: u64,
+    pub prompt_input: String,
+    pub expected_base_artifact_sha256: String,
+    pub revocation_epoch: u64,
+    pub pending_operation: Option<String>,
+    pub active_draft_release_id: Option<String>,
+    pub quarantined_extensions: std::collections::BTreeSet<String>,
+    pub marketplace_package_id_input: String,
+    pub next_cmd_seq: u64,
+    pub interactive_bisect: Option<InteractiveBisectSession>,
+    pub interactive_bisect_step: Option<BisectSessionStep>,
+    pub last_ddmin_outcome: Option<DdminOutcome>,
+    pub pending_capability_confirmation: Option<DesktopPendingCapabilityConfirmation>,
+    pub confirmation_guard:
+        client_core::PendingConfirmationState<DesktopPendingCapabilityConfirmation>,
+    pub extension_data_models: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    pub message_scoped_bindings: BTreeMap<
+        String,
+        BTreeMap<client_ui_model::MessageExtensionScopeKey, BTreeMap<String, serde_json::Value>>,
+    >,
+}
+
+impl Default for DesktopStudioV2Controller {
+    fn default() -> Self {
+        Self::new_with_reference_extensions()
+    }
+}
+
+impl DesktopStudioV2Controller {
+    pub fn new_with_reference_extensions() -> Self {
+        let (theme_v2, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let candidates = all_reference_extension_candidates();
+        let mut ctrl = Self {
+            theme_v2,
+            candidates,
+            composition_plan: CompositionPlan {
+                config_revision: 1,
+                revocation_epoch: 1,
+                host_policy_version: "2.0".to_string(),
+                active_extension_ids: Vec::new(),
+                skipped_extension_ids: Vec::new(),
+                slot_plans: Default::default(),
+                diagnostics: Vec::new(),
+                has_blocked: false,
+                has_user_decision: false,
+                can_auto_activate: true,
+                total_expanded_nodes: 0,
+                snapshot_sha256: String::new(),
+            },
+            draft: None,
+            safe_start: WholeConfigSafeStart::default(),
+            tombstones: RevocationTombstoneStore::new("https://localhost", "desktop-local"),
+            safe_mode_reason: None,
+            last_bisect_outcome: None,
+            surface_preview_state: SurfaceV2RenderState::default(),
+            status_message: None,
+            config_revision: 1,
+            prompt_input: String::new(),
+            expected_base_artifact_sha256: String::new(),
+            revocation_epoch: 1,
+            pending_operation: None,
+            active_draft_release_id: None,
+            quarantined_extensions: std::collections::BTreeSet::new(),
+            marketplace_package_id_input: String::new(),
+            next_cmd_seq: 1,
+            interactive_bisect: None,
+            interactive_bisect_step: None,
+            last_ddmin_outcome: None,
+            pending_capability_confirmation: None,
+            confirmation_guard: client_core::PendingConfirmationState::default(),
+            extension_data_models: BTreeMap::new(),
+            message_scoped_bindings: BTreeMap::new(),
+        };
+        ctrl.recompose();
+        ctrl.record_healthy_lkg();
+        ctrl
+    }
+
+    pub fn recompose(&mut self) {
+        let ctx = CompositionContext {
+            platform: "desktop".to_string(),
+            viewport_width_px: 1280,
+            theme_fg_hex: self.theme_v2.tokens.foreground.clone(),
+            theme_bg_hex: self.theme_v2.tokens.background.clone(),
+            config_revision: self.config_revision,
+            ..CompositionContext::default()
+        };
+        self.composition_plan = CompatibilityEngine::compose(&self.candidates, &ctx);
+    }
+
+    pub fn build_current_snapshot(&self) -> ConfigSnapshotLkg {
+        let mut active_map = BTreeMap::new();
+        for c in &self.candidates {
+            if c.enabled {
+                active_map.insert(c.manifest.extension_id.clone(), c.artifact_sha256.clone());
+            }
+        }
+        let payload = serde_json::to_string(&active_map).unwrap_or_else(|_| "{}".to_string());
+        ConfigSnapshotLkg::new(
+            self.config_revision,
+            self.tombstones.min_revocation_epoch,
+            "theme-v2-desktop",
+            sha256_hex(self.theme_v2.tokens.background.as_bytes()),
+            active_map,
+            payload,
+        )
+    }
+
+    pub fn record_healthy_lkg(&mut self) {
+        let snap = self.build_current_snapshot();
+        let _ = self.safe_start.begin_boot(Some(&snap), &self.tombstones);
+        let _ = self.safe_start.mark_healthy();
+    }
+
+    /// Studio 2.0 Step 1: Generate / load a candidate Manifest v2 draft from prompt + JSON.
+    pub fn generate_draft(
+        &mut self,
+        prompt: impl Into<String>,
+        raw_manifest_json: impl Into<String>,
+    ) -> bool {
+        let raw = raw_manifest_json.into();
+        let digest = sha256_hex(raw.as_bytes());
+        let res = validate_manifest_v2_str(&raw);
+        if res.valid
+            && let Some(manifest) = res.value
+        {
+            self.draft = Some(StudioV2Draft {
+                prompt: prompt.into(),
+                raw_manifest_json: raw,
+                artifact_sha256: digest,
+                validated_manifest: Some(manifest),
+                validation_errors: Vec::new(),
+                phase: StudioV2Phase::DraftGenerated,
+                approved_digest: None,
+            });
+            self.status_message =
+                Some("Studio 2.0 draft validated and ready for preview".to_string());
+            true
+        } else {
+            let err_msgs: Vec<String> = vec![format!(
+                "{:?}: {}",
+                res.reject_code,
+                res.message
+                    .unwrap_or_else(|| "invalid manifest".to_string())
+            )];
+            self.draft = Some(StudioV2Draft {
+                prompt: prompt.into(),
+                raw_manifest_json: raw,
+                artifact_sha256: digest,
+                validated_manifest: None,
+                validation_errors: err_msgs,
+                phase: StudioV2Phase::ValidationFailed,
+                approved_digest: None,
+            });
+            self.status_message = Some("Studio 2.0 draft failed validation".to_string());
+            false
+        }
+    }
+
+    /// Studio 2.0 Step 2: Patch the active draft with updated JSON and re-validate.
+    pub fn patch_draft(&mut self, patched_manifest_json: impl Into<String>) -> bool {
+        let Some(existing) = &self.draft else {
+            return false;
+        };
+        let prompt = existing.prompt.clone();
+        let ok = self.generate_draft(prompt, patched_manifest_json);
+        if ok && let Some(d) = &mut self.draft {
+            d.phase = StudioV2Phase::Patched;
+            self.status_message = Some("Studio 2.0 draft patched and validated".to_string());
+        }
+        ok
+    }
+
+    /// Studio 2.0 CAS Patch: verifies `expected_base_artifact_sha256` matches the active draft
+    /// before applying the patched manifest JSON (fail-closed on stale base digest).
+    pub fn patch_draft_cas(
+        &mut self,
+        expected_base_artifact_sha256: &str,
+        patched_manifest_json: impl Into<String>,
+    ) -> Result<(), String> {
+        let Some(existing) = &self.draft else {
+            return Err("no active draft to patch".to_string());
+        };
+        if existing.artifact_sha256 != expected_base_artifact_sha256 {
+            return Err(format!(
+                "CAS base digest mismatch: expected {}, actual {}",
+                expected_base_artifact_sha256, existing.artifact_sha256
+            ));
+        }
+        if self.patch_draft(patched_manifest_json) {
+            Ok(())
+        } else {
+            Err("patched manifest failed validation".to_string())
+        }
+    }
+
+    /// Enters Safe Mode and resets `theme_v2` to built-in defaults.
+    pub fn enter_safe_mode(&mut self, reason: impl Into<String>) {
+        self.safe_start.in_safe_mode = true;
+        self.safe_mode_reason = Some(reason.into());
+        let (builtin, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        self.theme_v2 = builtin;
+    }
+
+    /// Studio 2.0 Step 3: Enter read-only preview mode and run full-config compatibility diagnostics.
+    pub fn preview_draft_diagnostics(&mut self) -> Vec<CompatibilityDiagnostic> {
+        let Some(draft) = &mut self.draft else {
+            return Vec::new();
+        };
+        let Some(manifest) = draft.validated_manifest.clone() else {
+            return Vec::new();
+        };
+        draft.phase = StudioV2Phase::Previewing;
+
+        let mut preview_candidates = self.candidates.clone();
+        preview_candidates.retain(|c| c.manifest.extension_id != manifest.extension_id);
+        preview_candidates.push(ExtensionCandidate::from_manifest(
+            format!("preview-{}", manifest.extension_id),
+            draft.artifact_sha256.clone(),
+            manifest,
+            true,
+        ));
+        let ctx = CompositionContext {
+            platform: "desktop".to_string(),
+            viewport_width_px: 1280,
+            theme_fg_hex: self.theme_v2.tokens.foreground.clone(),
+            theme_bg_hex: self.theme_v2.tokens.background.clone(),
+            config_revision: self.config_revision + 1,
+            ..CompositionContext::default()
+        };
+        CompatibilityEngine::compose(&preview_candidates, &ctx).diagnostics
+    }
+
+    /// Studio 2.0 Step 4: Approve the current draft (requires matching digest and zero BLOCKED diagnostics).
+    pub fn approve_draft(&mut self, expected_digest: &str) -> Result<String, String> {
+        let diags = self.preview_draft_diagnostics();
+        if diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Blocked)
+        {
+            return Err("cannot approve draft with BLOCKED compatibility diagnostics".to_string());
+        }
+        let Some(draft) = &mut self.draft else {
+            return Err("no active draft".to_string());
+        };
+        if draft.artifact_sha256 != expected_digest {
+            return Err("artifact digest mismatch".to_string());
+        }
+        let Some(manifest) = draft.validated_manifest.clone() else {
+            return Err("draft is not validated".to_string());
+        };
+        let ext_id = manifest.extension_id.clone();
+        draft.approved_digest = Some(draft.artifact_sha256.clone());
+        draft.phase = StudioV2Phase::Approved;
+
+        self.candidates
+            .retain(|c| c.manifest.extension_id != ext_id);
+        self.candidates.push(ExtensionCandidate::from_manifest(
+            format!("rel-{}", ext_id),
+            draft.artifact_sha256.clone(),
+            manifest,
+            true,
+        ));
+        self.config_revision += 1;
+        self.recompose();
+        self.record_healthy_lkg();
+        self.status_message = Some(format!("Approved & activated extension '{ext_id}'"));
+        Ok(ext_id)
+    }
+
+    /// Extension Manager: Enable or disable an extension and recompose.
+    pub fn set_extension_enabled(&mut self, extension_id: &str, enabled: bool) -> bool {
+        let mut updated = false;
+        for c in &mut self.candidates {
+            if c.manifest.extension_id == extension_id {
+                c.enabled = enabled;
+                updated = true;
+            }
+        }
+        if updated {
+            self.config_revision += 1;
+            self.recompose();
+            self.status_message = Some(format!(
+                "Extension '{}' {}",
+                extension_id,
+                if enabled { "enabled" } else { "disabled" }
+            ));
+        }
+        updated
+    }
+
+    /// Extension Manager / Recovery: Roll back active extensions to the latest verified LKG snapshot.
+    pub fn rollback_to_lkg(&mut self) -> bool {
+        let Some(lkg) = self.safe_start.lkg_ring.first().cloned() else {
+            return false;
+        };
+        if !lkg.verify_integrity() {
+            return false;
+        }
+        if self.tombstones.is_snapshot_revoked(&lkg) {
+            self.status_message =
+                Some("Rollback blocked: LKG snapshot is revoked by tombstone ledger".to_string());
+            return false;
+        }
+        if lkg
+            .active_extensions
+            .keys()
+            .any(|ext_id| self.quarantined_extensions.contains(ext_id))
+        {
+            self.status_message =
+                Some("Rollback blocked: LKG snapshot contains a quarantined extension".to_string());
+            return false;
+        }
+        for c in &mut self.candidates {
+            c.enabled = lkg.active_extensions.contains_key(&c.manifest.extension_id);
+        }
+        self.safe_start.in_safe_mode = false;
+        self.safe_mode_reason = None;
+        self.config_revision = lkg.config_revision;
+        self.recompose();
+        self.status_message = Some(format!(
+            "Rolled back to LKG snapshot rev={}",
+            lkg.config_revision
+        ));
+        true
+    }
+
+    pub fn apply_theme_override(
+        &mut self,
+        patch: &ThemeLayerPatchV2,
+        system_scheme: EffectiveColorScheme,
+    ) {
+        let prefers_dark = system_scheme == EffectiveColorScheme::Dark;
+        let (resolved, _) = resolve_theme_v2(
+            &SemanticTokensV2::builtin_dark(),
+            Some(patch),
+            None,
+            None,
+            prefers_dark,
+        );
+        self.theme_v2 = resolved;
+        self.recompose();
+    }
+
+    /// Runs automated binary-search bisect over currently enabled extensions using the supplied fault oracle.
+    pub fn run_bisect<F>(&mut self, oracle: F) -> BisectOutcome
+    where
+        F: FnMut(&[String]) -> ProbeResult,
+    {
+        let enabled_candidates: Vec<&ExtensionCandidate> =
+            self.candidates.iter().filter(|c| c.enabled).collect();
+        let enabled_len = enabled_candidates.len();
+        let bisect_candidates: Vec<RecoveryBisectCandidate> = enabled_candidates
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| RecoveryBisectCandidate {
+                id: c.manifest.extension_id.clone(),
+                recently_changed: idx == enabled_len.saturating_sub(1),
+                changed_at_epoch: self.config_revision,
+            })
+            .collect();
+        let outcome = ExtensionBisect::default().run(&bisect_candidates, oracle);
+        self.last_bisect_outcome = Some(outcome.clone());
+        outcome
+    }
+
+    /// Evaluates a candidate subset against the real composition & theme/quarantine diagnostic pipeline
+    /// (zero side effects, zero fixed `ProbeResult::Pass`).
+    #[must_use]
+    pub fn evaluate_subset_probe(&self, subset_ids: &[String], include_theme: bool) -> ProbeResult {
+        let subset_cands: Vec<ExtensionCandidate> = self
+            .candidates
+            .iter()
+            .filter(|c| subset_ids.iter().any(|id| id == &c.manifest.extension_id))
+            .cloned()
+            .map(|mut c| {
+                c.enabled = true;
+                c
+            })
+            .collect();
+        let (fg, bg) = if include_theme {
+            (
+                self.theme_v2.tokens.foreground.clone(),
+                self.theme_v2.tokens.background.clone(),
+            )
+        } else {
+            let builtin = SemanticTokensV2::builtin_dark();
+            (builtin.foreground, builtin.background)
+        };
+        let ctx = CompositionContext {
+            platform: "desktop".to_string(),
+            viewport_width_px: 1280,
+            theme_fg_hex: fg,
+            theme_bg_hex: bg,
+            config_revision: self.config_revision,
+            ..CompositionContext::default()
+        };
+        let plan = CompatibilityEngine::compose(&subset_cands, &ctx);
+        let wcag_failed = plan
+            .diagnostics
+            .iter()
+            .any(|d| d.code.contains("CONTRAST") || d.code.contains("WCAG"));
+        let watchdog_violated = subset_ids
+            .iter()
+            .any(|id| self.quarantined_extensions.contains(id));
+        let signals = DiagnosticProbeSignals {
+            composition_blocked: plan.has_blocked,
+            wcag_contrast_failed: wcag_failed,
+            render_error: false,
+            watchdog_violated,
+            probe_indeterminate: false,
+        };
+        evaluate_diagnostic_probe(&signals)
+    }
+
+    /// Runs automated diagnostic bisect using `evaluate_diagnostic_probe` (Reviewer C P1-1).
+    pub fn run_diagnostic_bisect(&mut self) -> BisectOutcome {
+        let snapshot_cands = self.candidates.clone();
+        let snapshot_quarantined = self.quarantined_extensions.clone();
+        let fg = self.theme_v2.tokens.foreground.clone();
+        let bg = self.theme_v2.tokens.background.clone();
+        let cfg_rev = self.config_revision;
+        self.run_bisect(move |subset_ids| {
+            let subset_cands: Vec<ExtensionCandidate> = snapshot_cands
+                .iter()
+                .filter(|c| subset_ids.iter().any(|id| id == &c.manifest.extension_id))
+                .cloned()
+                .map(|mut c| {
+                    c.enabled = true;
+                    c
+                })
+                .collect();
+            let ctx = CompositionContext {
+                platform: "desktop".to_string(),
+                viewport_width_px: 1280,
+                theme_fg_hex: fg.clone(),
+                theme_bg_hex: bg.clone(),
+                config_revision: cfg_rev,
+                ..CompositionContext::default()
+            };
+            let plan = CompatibilityEngine::compose(&subset_cands, &ctx);
+            let wcag_failed = plan
+                .diagnostics
+                .iter()
+                .any(|d| d.code.contains("CONTRAST") || d.code.contains("WCAG"));
+            let watchdog_violated = subset_ids
+                .iter()
+                .any(|id| snapshot_quarantined.contains(id));
+            evaluate_diagnostic_probe(&DiagnosticProbeSignals {
+                composition_blocked: plan.has_blocked,
+                wcag_contrast_failed: wcag_failed,
+                render_error: false,
+                watchdog_violated,
+                probe_indeterminate: false,
+            })
+        })
+    }
+
+    /// Runs Zeller's `ddmin` delta debugger over enabled extensions + active theme (side-effect-free).
+    pub fn run_diagnostic_ddmin(&mut self) -> DdminOutcome {
+        let mut elements: Vec<ConfigElement> = self
+            .candidates
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| ConfigElement::Extension(c.manifest.extension_id.clone()))
+            .collect();
+        elements.push(ConfigElement::Theme("active-theme-v2".to_string()));
+        let ddmin = DeltaDebugger::default();
+        let outcome = ddmin.minimize(&elements, |subset| {
+            let ext_ids: Vec<String> = subset
+                .iter()
+                .filter_map(|e| match e {
+                    ConfigElement::Extension(id) => Some(id.clone()),
+                    ConfigElement::Theme(_) => None,
+                })
+                .collect();
+            let include_theme = subset.iter().any(|e| matches!(e, ConfigElement::Theme(_)));
+            self.evaluate_subset_probe(&ext_ids, include_theme)
+        });
+        self.last_ddmin_outcome = Some(outcome.clone());
+        outcome
+    }
+
+    /// Starts an interactive, side-effect-free `InteractiveBisectSession` over enabled extensions.
+    pub fn start_interactive_bisect(&mut self) -> BisectSessionStep {
+        let enabled_candidates: Vec<&ExtensionCandidate> =
+            self.candidates.iter().filter(|c| c.enabled).collect();
+        let enabled_len = enabled_candidates.len();
+        let bisect_candidates: Vec<RecoveryBisectCandidate> = enabled_candidates
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| RecoveryBisectCandidate {
+                id: c.manifest.extension_id.clone(),
+                recently_changed: idx == enabled_len.saturating_sub(1),
+                changed_at_epoch: self.config_revision,
+            })
+            .collect();
+        let (session, step) = InteractiveBisectSession::start(&bisect_candidates, 16, true);
+        if let BisectSessionStep::Finished { ref outcome } = step {
+            self.last_bisect_outcome = Some(outcome.clone());
+        }
+        self.interactive_bisect = Some(session);
+        self.interactive_bisect_step = Some(step.clone());
+        step
+    }
+
+    /// Submits an explicit user `Good` / `Bad` / `Indeterminate` verdict to the active interactive bisect session.
+    pub fn submit_interactive_bisect_verdict(
+        &mut self,
+        verdict: BisectUserVerdict,
+    ) -> Option<BisectSessionStep> {
+        let session = self.interactive_bisect.as_mut()?;
+        let step = session.submit_verdict(verdict);
+        if let BisectSessionStep::Finished { ref outcome } = step {
+            self.last_bisect_outcome = Some(outcome.clone());
+        }
+        self.interactive_bisect_step = Some(step.clone());
+        Some(step)
+    }
+
+    pub fn next_idempotency_key(&mut self, op: &str) -> String {
+        let seq = self.next_cmd_seq;
+        self.next_cmd_seq = self.next_cmd_seq.saturating_add(1);
+        format!("desktop-v2-{op}-rev{}-{seq}", self.config_revision)
+    }
+
+    /// Reconciles an authoritative 2xx backend response into `DesktopStudioV2Controller`.
+    /// Never marks success prior to receiving this server-confirmed payload.
+    pub fn apply_server_outcome(&mut self, outcome: &StudioV2CommandOutcome) {
+        self.pending_operation = None;
+        let payload = &outcome.payload;
+        if outcome.operation == "capability.confirmation_required" {
+            if let Some(ch_val) = payload.get("challenge")
+                && let Ok(challenge) = serde_json::from_value::<
+                    client_transport::customization_v2::CapabilityConfirmChallenge,
+                >(ch_val.clone())
+            {
+                let original_payload = payload
+                    .get("originalPayload")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let original_idempotency_key = payload
+                    .get("originalIdempotencyKey")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let operation_id = challenge
+                    .operation_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(original_idempotency_key.as_str())
+                    .to_string();
+                let message_scope_key = payload.get("messageScopeKey").and_then(|v| {
+                    serde_json::from_value::<client_ui_model::MessageExtensionScopeKey>(v.clone())
+                        .ok()
+                });
+                let pending = DesktopPendingCapabilityConfirmation {
+                    challenge: challenge.clone(),
+                    original_payload,
+                    original_idempotency_key,
+                    message_scope_key,
+                    operation_id,
+                    confirmation_generation: 0,
+                    in_flight: false,
+                };
+                match self.open_pending_confirmation(pending) {
+                    Ok(_) => {
+                        self.status_message = Some(format!(
+                            "Confirmation required for {} ({})",
+                            challenge.capability_id, challenge.extension_id
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!(
+                            "Ignored concurrent confirmation for {} ({}): {err}",
+                            challenge.capability_id, challenge.extension_id
+                        ));
+                    }
+                }
+            }
+            return;
+        }
+        if outcome.operation == "capability.confirm_error" {
+            let err_msg = payload
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("capability confirmation failed");
+            let op_id = outcome.operation_id.as_deref().or_else(|| {
+                payload
+                    .get("operationId")
+                    .and_then(serde_json::Value::as_str)
+            });
+            self.apply_server_error_with_context(err_msg, outcome.confirmation_generation, op_id);
+            return;
+        }
+        if outcome.operation == "capability.execute" {
+            if let Some(outcome_gen) = outcome.confirmation_generation {
+                let outcome_op_id = outcome
+                    .operation_id
+                    .as_deref()
+                    .or_else(|| {
+                        payload
+                            .get("operationId")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let matches_active =
+                    self.pending_capability_confirmation
+                        .as_ref()
+                        .is_some_and(|active| {
+                            active.confirmation_generation == outcome_gen
+                                && self.confirmation_guard.generation() == outcome_gen
+                                && outcome_op_id
+                                    .is_some_and(|oid| oid == active.stable_operation_id())
+                        });
+                if !matches_active {
+                    return;
+                }
+                let _ = self.confirmation_guard.complete(outcome_gen);
+                self.pending_capability_confirmation = None;
+            }
+            let ext_id = payload
+                .get("extensionId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let cap_id = payload
+                .get("capabilityId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let scope_key = payload.get("messageScopeKey").and_then(|v| {
+                serde_json::from_value::<client_ui_model::MessageExtensionScopeKey>(v.clone()).ok()
+            });
+            if !ext_id.is_empty()
+                && !cap_id.is_empty()
+                && let Some(output) = payload.get("output")
+                && output.is_object()
+            {
+                let ext_model = self
+                    .extension_data_models
+                    .entry(ext_id.to_string())
+                    .or_default();
+                let msg_map = self
+                    .message_scoped_bindings
+                    .entry(ext_id.to_string())
+                    .or_default();
+                let _ = client_core::apply_capability_result_to_bindings(
+                    ext_id,
+                    cap_id,
+                    output,
+                    ext_model,
+                    msg_map,
+                    scope_key.as_ref(),
+                );
+            }
+            self.status_message = Some(format!("Capability '{cap_id}' completed for '{ext_id}'."));
+            return;
+        }
+        if let Some(head) = payload.get("head") {
+            if let Some(rev) = head
+                .get("configRevision")
+                .and_then(serde_json::Value::as_u64)
+            {
+                self.config_revision = rev;
+            }
+            if let Some(epoch) = head
+                .get("revocationEpoch")
+                .and_then(serde_json::Value::as_u64)
+            {
+                self.revocation_epoch = epoch;
+                self.tombstones.min_revocation_epoch =
+                    self.tombstones.min_revocation_epoch.max(epoch);
+            }
+        }
+        if let Some(rev) = payload
+            .get("configRevision")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.config_revision = rev;
+        }
+        if let Some(epoch) = payload
+            .get("revocationEpoch")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.revocation_epoch = epoch;
+            self.tombstones.min_revocation_epoch = self.tombstones.min_revocation_epoch.max(epoch);
+        }
+
+        let mut inst_meta: BTreeMap<String, (bool, bool, Option<String>, Option<String>)> =
+            BTreeMap::new();
+        if let Some(installations) = payload
+            .get("installations")
+            .and_then(serde_json::Value::as_array)
+        {
+            for inst in installations {
+                let Some(ext_id) = inst.get("extensionId").and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let enabled = inst
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let quarantined = inst
+                    .get("quarantined")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let active_rel_id = inst
+                    .get("activeReleaseId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let art_sha = inst
+                    .get("artifactSha256")
+                    .or_else(|| inst.get("activeArtifactSha256"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                if quarantined {
+                    self.quarantined_extensions.insert(ext_id.to_string());
+                } else {
+                    self.quarantined_extensions.remove(ext_id);
+                }
+                inst_meta.insert(
+                    ext_id.to_string(),
+                    (enabled, quarantined, active_rel_id, art_sha),
+                );
+            }
+        }
+
+        // Hydrate candidates from authoritative `activeSnapshot.manifests` (Reviewer B P2-2)
+        let mut release_sha_by_ext: BTreeMap<String, (String, String)> = BTreeMap::new();
+        if let Some(active_rels) = payload
+            .get("activeSnapshot")
+            .and_then(|s| s.get("activeReleases").or_else(|| s.get("active_releases")))
+            .and_then(serde_json::Value::as_array)
+        {
+            for rel_v in active_rels {
+                if let Some(eid) = rel_v.get("extensionId").and_then(serde_json::Value::as_str) {
+                    let rid = rel_v
+                        .get("releaseId")
+                        .or_else(|| rel_v.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let sha = rel_v
+                        .get("artifactSha256")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    release_sha_by_ext.insert(eid.to_string(), (rid, sha));
+                }
+            }
+        }
+        if let Some(manifests) = payload
+            .get("activeSnapshot")
+            .and_then(|s| s.get("manifests"))
+            .and_then(serde_json::Value::as_array)
+        {
+            let mut hydrated: Vec<ExtensionCandidate> = Vec::new();
+            for m_val in manifests {
+                if let Ok(manifest) = serde_json::from_value::<ManifestV2>(m_val.clone()) {
+                    let ext_id = manifest.extension_id.clone();
+                    let meta = inst_meta.get(&ext_id);
+                    let enabled = meta.is_none_or(|(en, q, _, _)| *en && !*q);
+                    let rel_id = meta
+                        .and_then(|(_, _, rid, _)| rid.clone())
+                        .or_else(|| {
+                            release_sha_by_ext
+                                .get(&ext_id)
+                                .map(|(rid, _)| rid.clone())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_else(|| format!("rel-{ext_id}"));
+                    let sha = meta
+                        .and_then(|(_, _, _, sha)| sha.clone())
+                        .or_else(|| {
+                            release_sha_by_ext
+                                .get(&ext_id)
+                                .map(|(_, sha)| sha.clone())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_else(|| {
+                            client_transport::sha256_hex(m_val.to_string().as_bytes())
+                        });
+                    hydrated.push(ExtensionCandidate::from_manifest(
+                        rel_id, sha, manifest, enabled,
+                    ));
+                }
+            }
+            if !hydrated.is_empty() {
+                self.candidates = hydrated;
+            }
+        } else {
+            for c in &mut self.candidates {
+                if let Some((enabled, quarantined, active_rel_id, art_sha)) =
+                    inst_meta.get(&c.manifest.extension_id)
+                {
+                    c.enabled = *enabled && !*quarantined;
+                    if let Some(rid) = active_rel_id {
+                        c.release_id = rid.clone();
+                    }
+                    if let Some(sha) = art_sha {
+                        c.artifact_sha256 = sha.clone();
+                    }
+                }
+            }
+        }
+
+        let release_obj = payload.get("release").unwrap_or(payload);
+        if (outcome.operation == "studio.generate" || outcome.operation == "studio.patch")
+            && let Some(manifest_val) = release_obj
+                .get("manifest")
+                .or_else(|| payload.get("manifest"))
+        {
+            let raw_json = manifest_val.to_string();
+            let prompt = self.prompt_input.clone();
+            let _ = self.generate_draft(prompt, raw_json);
+            if let Some(rid) = release_obj
+                .get("id")
+                .or_else(|| release_obj.get("releaseId"))
+                .and_then(serde_json::Value::as_str)
+            {
+                self.active_draft_release_id = Some(rid.to_string());
+            }
+            if let Some(sha) = release_obj
+                .get("artifactSha256")
+                .and_then(serde_json::Value::as_str)
+            {
+                if let Some(d) = &mut self.draft {
+                    d.artifact_sha256 = sha.to_string();
+                }
+                self.expected_base_artifact_sha256 = sha.to_string();
+            }
+        } else if outcome.operation == "release.approve" {
+            if let Some(d) = &mut self.draft {
+                d.approved_digest = Some(d.artifact_sha256.clone());
+                d.phase = StudioV2Phase::Approved;
+            }
+        } else if outcome.operation == "release.activate" {
+            if let Some(d) = &self.draft
+                && let Some(manifest) = d.validated_manifest.clone()
+            {
+                let ext_id = manifest.extension_id.clone();
+                self.candidates
+                    .retain(|c| c.manifest.extension_id != ext_id);
+                self.candidates.push(ExtensionCandidate::from_manifest(
+                    self.active_draft_release_id
+                        .clone()
+                        .unwrap_or_else(|| format!("rel-{ext_id}")),
+                    d.artifact_sha256.clone(),
+                    manifest,
+                    true,
+                ));
+            }
+            self.record_healthy_lkg();
+        } else if outcome.operation == "lkg.promote" {
+            self.record_healthy_lkg();
+        } else if outcome.operation == "rollback" {
+            self.safe_start.in_safe_mode = false;
+            self.safe_mode_reason = None;
+        }
+
+        self.recompose();
+        self.status_message = Some(format!(
+            "Server confirmed {} (rev={}, epoch={})",
+            outcome.operation, self.config_revision, self.revocation_epoch
+        ));
+    }
+
+    /// Opens a new pending capability confirmation under the monotonic generation guard (R12-01).
+    /// Rejects overwriting an already active confirmation dialog.
+    pub fn open_pending_confirmation(
+        &mut self,
+        mut pending: DesktopPendingCapabilityConfirmation,
+    ) -> Result<u64, client_core::ConfirmationGuardError> {
+        let next_gen = self.confirmation_guard.generation().saturating_add(1);
+        pending.confirmation_generation = next_gen;
+        pending.in_flight = false;
+        let generation = self.confirmation_guard.open(pending.clone())?;
+        self.pending_capability_confirmation = Some(pending);
+        Ok(generation)
+    }
+
+    /// Marks the active confirmation as in-flight, preventing double-confirm clicks (R12-01).
+    pub fn begin_confirm_pending_capability(
+        &mut self,
+        expected_generation: u64,
+    ) -> Result<DesktopPendingCapabilityConfirmation, client_core::ConfirmationGuardError> {
+        let mut confirmed = self
+            .confirmation_guard
+            .begin_confirm(expected_generation)?
+            .clone();
+        confirmed.in_flight = true;
+        if let Some(active) = self.pending_capability_confirmation.as_mut() {
+            active.in_flight = true;
+        }
+        Ok(confirmed)
+    }
+
+    /// Cancels and clears the active confirmation dialog cleanly (R12-01).
+    pub fn cancel_pending_confirmation(&mut self) -> Option<DesktopPendingCapabilityConfirmation> {
+        self.pending_capability_confirmation = None;
+        self.confirmation_guard.cancel()
+    }
+
+    /// Purges all session-scoped confirmation state and extension bindings on logout / session invalidation (R12-01).
+    pub fn purge_on_logout(&mut self) {
+        self.confirmation_guard.purge_on_logout();
+        self.pending_capability_confirmation = None;
+        self.pending_operation = None;
+        self.extension_data_models.clear();
+        self.message_scoped_bindings.clear();
+    }
+
+    pub fn apply_server_error(&mut self, error_message: &str) {
+        self.apply_server_error_with_context(error_message, None, None);
+    }
+
+    /// Fails an in-flight confirmation only when BOTH `confirmation_generation` and `operation_id`
+    /// match the currently active pending confirmation (R12-01).
+    pub fn apply_server_error_with_context(
+        &mut self,
+        error_message: &str,
+        confirmation_generation: Option<u64>,
+        operation_id: Option<&str>,
+    ) {
+        self.pending_operation = None;
+        if let (Some(expected_gen), Some(op_id)) = (
+            confirmation_generation,
+            operation_id.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let matches_active =
+                self.pending_capability_confirmation
+                    .as_ref()
+                    .is_some_and(|active| {
+                        active.confirmation_generation == expected_gen
+                            && self.confirmation_guard.generation() == expected_gen
+                            && active.stable_operation_id() == op_id
+                    });
+            if matches_active && self.confirmation_guard.is_in_flight() {
+                let _ = self.confirmation_guard.fail_in_flight(expected_gen);
+                if let Some(active) = self.pending_capability_confirmation.as_mut() {
+                    active.in_flight = false;
+                }
+            }
+        }
+        self.status_message = Some(format!("Platform 2.0 request failed: {error_message}"));
+    }
+
+    /// Renders Studio 2.0, Extension Manager, and Safe Mode / Bisect controls into an `egui::Ui`.
+    pub fn render(&mut self, ui: &mut egui::Ui) -> StudioV2PanelTelemetry {
+        let mut telemetry = StudioV2PanelTelemetry {
+            active_extension_count: self.composition_plan.active_extension_ids.len(),
+            diagnostics_count: self.composition_plan.diagnostics.len(),
+            blocked_count: self
+                .composition_plan
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == DiagnosticSeverity::Blocked)
+                .count(),
+            safe_mode_active: self.safe_start.in_safe_mode,
+            last_bisect_summary: self.last_bisect_outcome.as_ref().map(|o| format!("{o:?}")),
+            ..Default::default()
+        };
+
+        let protected_events = render_protected_shell_v2_chrome(
+            ui,
+            &self.theme_v2.protected_shell,
+            self.safe_start.in_safe_mode,
+            self.safe_mode_reason.as_deref(),
+        );
+        let busy_mgr = self.pending_operation.is_some();
+        if protected_events.rollback_lkg_clicked && !busy_mgr {
+            let idem = self.next_idempotency_key("rollback");
+            self.pending_operation = Some("rollback".to_string());
+            telemetry
+                .dispatched_commands
+                .push(StudioV2Command::Rollback {
+                    confirm_reauth: true,
+                    target_revision: None,
+                    expected_config_revision: self.config_revision,
+                    idempotency_key: idem,
+                });
+            telemetry.rollback_performed = true;
+        }
+        if protected_events.exit_safe_mode_clicked {
+            self.safe_start.in_safe_mode = false;
+            self.safe_mode_reason = None;
+            telemetry.safe_mode_active = false;
+        }
+        if protected_events.run_bisect_clicked {
+            let outcome = self.run_diagnostic_bisect();
+            telemetry.last_bisect_summary = Some(format!("{outcome:?}"));
+        }
+
+        ui.heading("Studio 2.0 & Extension Manager");
+        if let Some(msg) = &self.status_message {
+            ui.label(RichText::new(msg).strong());
+        }
+
+        // Extension Manager section (Reviewer B P1-4: all mutations dispatch server StudioV2Command)
+        ui.group(|ui| {
+            ui.label(RichText::new("Extension Manager (Platform 2.0)").strong());
+            let mut toggles: Vec<(String, String, String, bool)> = Vec::new();
+            let mut quarantines: Vec<String> = Vec::new();
+            let mut revokes: Vec<String> = Vec::new();
+            for cand in &self.candidates {
+                let mut enabled = cand.enabled;
+                let label = format!(
+                    "{} v{} (Tier {})",
+                    cand.manifest.extension_id, cand.manifest.version, cand.manifest.tier
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy_mgr, egui::Checkbox::new(&mut enabled, label))
+                        .changed()
+                    {
+                        toggles.push((
+                            cand.manifest.extension_id.clone(),
+                            cand.release_id.clone(),
+                            cand.artifact_sha256.clone(),
+                            enabled,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(!busy_mgr, egui::Button::new("Quarantine"))
+                        .clicked()
+                    {
+                        quarantines.push(cand.manifest.extension_id.clone());
+                    }
+                    if ui
+                        .add_enabled(!busy_mgr, egui::Button::new("Revoke"))
+                        .clicked()
+                    {
+                        revokes.push(cand.release_id.clone());
+                    }
+                });
+            }
+            for (ext_id, release_id, artifact_sha256, enable) in toggles {
+                if enable {
+                    let idem = self.next_idempotency_key("activate");
+                    self.pending_operation = Some("release.activate".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::Activate {
+                            release_id,
+                            expected_artifact_sha256: artifact_sha256,
+                            expected_config_revision: self.config_revision,
+                            idempotency_key: idem,
+                        });
+                } else {
+                    let idem = self.next_idempotency_key("disable");
+                    self.pending_operation = Some("extension.disable".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::DisableExtension {
+                            extension_id: ext_id,
+                            expected_config_revision: self.config_revision,
+                            idempotency_key: idem,
+                        });
+                }
+            }
+            for ext_id in quarantines {
+                let idem = self.next_idempotency_key("quarantine");
+                self.pending_operation = Some("extension.quarantine".to_string());
+                telemetry
+                    .dispatched_commands
+                    .push(StudioV2Command::QuarantineExtension {
+                        extension_id: ext_id,
+                        reason: "Operator quarantine from Desktop Extension Manager".to_string(),
+                        expected_config_revision: self.config_revision,
+                        idempotency_key: idem,
+                    });
+            }
+            for release_id in revokes {
+                let idem = self.next_idempotency_key("revoke");
+                self.pending_operation = Some("release.revoke".to_string());
+                telemetry
+                    .dispatched_commands
+                    .push(StudioV2Command::RevokeRelease {
+                        release_id,
+                        reason: "Operator revoke from Desktop Extension Manager".to_string(),
+                        expected_config_revision: self.config_revision,
+                        idempotency_key: idem,
+                    });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Marketplace Package ID:");
+                ui.text_edit_singleline(&mut self.marketplace_package_id_input);
+                if ui
+                    .add_enabled(
+                        !busy_mgr && !self.marketplace_package_id_input.trim().is_empty(),
+                        egui::Button::new("Install Package"),
+                    )
+                    .clicked()
+                {
+                    let idem = self.next_idempotency_key("marketplace_install");
+                    self.pending_operation = Some("marketplace.install".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::InstallMarketplace {
+                            package_id: self.marketplace_package_id_input.trim().to_string(),
+                            idempotency_key: idem,
+                        });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!busy_mgr, egui::Button::new("Rollback to LKG"))
+                    .clicked()
+                {
+                    let idem = self.next_idempotency_key("rollback");
+                    self.pending_operation = Some("rollback".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::Rollback {
+                            confirm_reauth: true,
+                            target_revision: None,
+                            expected_config_revision: self.config_revision,
+                            idempotency_key: idem,
+                        });
+                    telemetry.rollback_performed = true;
+                }
+                if ui.button("Run Diagnostic Bisect").clicked() {
+                    let outcome = self.run_diagnostic_bisect();
+                    telemetry.last_bisect_summary = Some(format!("{outcome:?}"));
+                }
+                if ui.button("Run ddmin Minimization").clicked() {
+                    let ddmin_out = self.run_diagnostic_ddmin();
+                    telemetry.last_bisect_summary = Some(format!("{ddmin_out:?}"));
+                }
+                if ui.button("Start Interactive Bisect").clicked() {
+                    let step = self.start_interactive_bisect();
+                    telemetry.last_bisect_summary = Some(format!("{step:?}"));
+                }
+            });
+            if let Some(BisectSessionStep::PendingProbe {
+                candidate_ids,
+                step_number,
+                ..
+            }) = self.interactive_bisect_step.clone()
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "Interactive Bisect Step {step_number} (read-only): [{}]",
+                        candidate_ids.join(", ")
+                    ));
+                    if ui.button("Mark Good").clicked()
+                        && let Some(next_step) =
+                            self.submit_interactive_bisect_verdict(BisectUserVerdict::Good)
+                    {
+                        telemetry.last_bisect_summary = Some(format!("{next_step:?}"));
+                    }
+                    if ui.button("Mark Bad").clicked()
+                        && let Some(next_step) =
+                            self.submit_interactive_bisect_verdict(BisectUserVerdict::Bad)
+                    {
+                        telemetry.last_bisect_summary = Some(format!("{next_step:?}"));
+                    }
+                    if ui.button("Mark Indeterminate").clicked()
+                        && let Some(next_step) =
+                            self.submit_interactive_bisect_verdict(BisectUserVerdict::Indeterminate)
+                    {
+                        telemetry.last_bisect_summary = Some(format!("{next_step:?}"));
+                    }
+                });
+            }
+        });
+
+        if let Some(pending) = &self.pending_operation {
+            ui.label(RichText::new(format!("Pending server operation: {pending}…")).italics());
+        }
+
+        // Studio 2.0 Authoring Controls (Async backend transport; zero hardcoded fallback payloads)
+        ui.group(|ui| {
+            ui.label(RichText::new("Studio 2.0 Authoring (Tier 0 / Tier 1 Declarative)").strong());
+            ui.horizontal(|ui| {
+                ui.label("Prompt:");
+                ui.text_edit_singleline(&mut self.prompt_input);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Base SHA-256 (CAS):");
+                ui.text_edit_singleline(&mut self.expected_base_artifact_sha256);
+            });
+            ui.horizontal_wrapped(|ui| {
+                let busy = self.pending_operation.is_some();
+                if ui
+                    .add_enabled(
+                        !busy && !self.prompt_input.trim().is_empty(),
+                        egui::Button::new("Generate Draft"),
+                    )
+                    .clicked()
+                {
+                    let idem = self.next_idempotency_key("generate");
+                    self.pending_operation = Some("studio.generate".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::Generate {
+                            package_kind: "client-ui".to_string(),
+                            prompt: self.prompt_input.trim().to_string(),
+                            target_slot: Some("workspace.panels".to_string()),
+                            idempotency_key: idem,
+                        });
+                }
+                if ui
+                    .add_enabled(
+                        !busy
+                            && self.active_draft_release_id.is_some()
+                            && !self.expected_base_artifact_sha256.trim().is_empty()
+                            && !self.prompt_input.trim().is_empty(),
+                        egui::Button::new("CAS Patch Draft"),
+                    )
+                    .clicked()
+                    && let Some(base_release_id) = self.active_draft_release_id.clone()
+                {
+                    let idem = self.next_idempotency_key("patch");
+                    self.pending_operation = Some("studio.patch".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::PatchCas {
+                            base_release_id,
+                            expected_base_artifact_sha256: self
+                                .expected_base_artifact_sha256
+                                .trim()
+                                .to_string(),
+                            prompt: self.prompt_input.trim().to_string(),
+                            idempotency_key: idem,
+                        });
+                }
+                let approve_info = self
+                    .draft
+                    .as_ref()
+                    .zip(self.active_draft_release_id.as_ref())
+                    .map(|(d, rid)| {
+                        let caps = d
+                            .validated_manifest
+                            .as_ref()
+                            .map(|m| m.capabilities.clone())
+                            .unwrap_or_default();
+                        (rid.clone(), d.artifact_sha256.clone(), caps)
+                    });
+                if let Some((release_id, digest, caps)) = approve_info {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Approve Draft"))
+                        .clicked()
+                    {
+                        let idem = self.next_idempotency_key("approve");
+                        self.pending_operation = Some("release.approve".to_string());
+                        telemetry
+                            .dispatched_commands
+                            .push(StudioV2Command::Approve {
+                                release_id: release_id.clone(),
+                                expected_artifact_sha256: digest.clone(),
+                                approved_capabilities: caps,
+                                idempotency_key: idem,
+                            });
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Activate Draft"))
+                        .clicked()
+                    {
+                        let idem = self.next_idempotency_key("activate");
+                        self.pending_operation = Some("release.activate".to_string());
+                        telemetry
+                            .dispatched_commands
+                            .push(StudioV2Command::Activate {
+                                release_id,
+                                expected_artifact_sha256: digest,
+                                expected_config_revision: self.config_revision,
+                                idempotency_key: idem,
+                            });
+                    }
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Sync State"))
+                    .clicked()
+                {
+                    self.pending_operation = Some("devices.sync".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::SyncDevice {
+                            device_id: "desktop-egui".to_string(),
+                            applied_config_revision: self.config_revision,
+                            applied_revocation_epoch: self.revocation_epoch,
+                            safe_mode_active: self.safe_start.in_safe_mode,
+                        });
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Promote LKG"))
+                    .clicked()
+                {
+                    let idem = self.next_idempotency_key("promote_lkg");
+                    self.pending_operation = Some("lkg.promote".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::PromoteLkg {
+                            expected_config_revision: self.config_revision,
+                            idempotency_key: idem,
+                        });
+                }
+            });
+        });
+
+        // Studio 2.0 Draft Preview section
+        if let Some(draft) = &self.draft {
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Studio 2.0 Draft ({:?}) sha256={}",
+                        draft.phase,
+                        &draft.artifact_sha256[..draft.artifact_sha256.len().min(12)]
+                    ))
+                    .strong(),
+                );
+                if let Some(manifest) = &draft.validated_manifest {
+                    for surf in &manifest.surfaces {
+                        let out = render_surface_v2(
+                            ui,
+                            surf,
+                            &self.theme_v2,
+                            &mut self.surface_preview_state,
+                        );
+                        telemetry.preview_rendered_nodes += out.rendered_nodes;
+                    }
+                }
+                for err in &draft.validation_errors {
+                    ui.label(
+                        RichText::new(format!("Validation error: {err}")).color(egui::Color32::RED),
+                    );
+                }
+            });
+        }
+
+        telemetry
+    }
 }

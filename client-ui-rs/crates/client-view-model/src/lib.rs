@@ -1,12 +1,24 @@
 //! Pure-Rust, renderer-agnostic ViewModel & projection layer shared across
 //! Windows (`egui`), Web (Rust/WASM DOM), Android, and iOS targets.
 
+pub mod host_projection;
+pub mod html_surface;
 pub mod markdown;
 pub mod shell;
 pub mod surface;
 pub mod tokens;
 pub mod trusted_shell;
 
+pub use host_projection::{
+    COMPACT_MOBILE_BREAKPOINT_PX, HostCompositionInput, HostSlotEntry, InteractionAdaptation,
+    MAX_MOBILE_VISIBLE_EXTENSIONS, MIN_DESKTOP_TARGET_PX, MIN_MOBILE_TOUCH_TARGET_PX,
+    MOBILE_BREAKPOINT_PX, ProjectedHostView, ProjectedSlot, ProjectedSlotItem,
+    SafeModeBannerProjection, SlotPresentationMode, TABLET_BREAKPOINT_PX, TargetPlatform,
+    ViewportClass, project_host_view,
+};
+pub use html_surface::{
+    HtmlRenderContext, render_surface_v2_html, render_unsupported_component_badge,
+};
 pub use markdown::{
     MarkdownBlock, MarkdownInline, TableAlignment, escape_html, inlines_to_plain_text,
     parse_inlines, parse_markdown, sanitize_markdown_url,

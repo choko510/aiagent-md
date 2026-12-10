@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
 /// Strict Content-Security-Policy header for locally bundled mobile shell responses.
-pub const MOBILE_SHELL_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'self'; script-src 'none';";
+pub const MOBILE_SHELL_CSP: &str =
+    "default-src 'none'; style-src 'self'; img-src data:; font-src 'self'; script-src 'none';";
 
 /// Validated Warm Light theme manifest (WCAG >= 4.5 contrast, protected shell invariants preserved),
 /// matching the V8 Warm Light palette shared with Web.

@@ -31,7 +31,10 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -248,7 +251,9 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             isFocusableInTouchMode = true
 
-            addJavascriptInterface(WebAppBridge(), "AiAgentBridge")
+            val webBridge = WebAppBridge()
+            addJavascriptInterface(webBridge, "AiAgentBridge")
+            addJavascriptInterface(webBridge, "AndroidBridge")
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -1009,6 +1014,96 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun drainV2RequestsAsync(handle: Long) {
+        if (handle == 0L) return
+        workerExecutor.execute {
+            while (sessionHandle == handle) {
+                val queuedRaw = runCatching { RustBridge.nativePollV2Requests(handle) }.getOrNull()
+                    ?: break
+                val queued = runCatching { JSONArray(queuedRaw) }.getOrNull() ?: break
+                if (queued.length() == 0) break
+
+                val creds = runCatching { secretStore.loadVerifiedSession() }.getOrNull()
+                for (i in 0 until queued.length()) {
+                    if (sessionHandle != handle) return@execute
+                    val req = queued.optJSONObject(i) ?: continue
+                    val requestId = req.optString("requestId", "")
+                    if (requestId.isBlank()) continue
+                    val idempotencyKey = if (req.isNull("idempotencyKey")) {
+                        requestId
+                    } else {
+                        req.optString("idempotencyKey", "").ifBlank { requestId }
+                    }
+                    val method = req.optString("method", "POST").uppercase()
+                    val path = req.optString("path", "")
+                    val rawUrl = req.optString("url", "")
+                    val bodyJson = if (req.isNull("bodyJson")) null else req.optString("bodyJson", "")
+                    val targetUrl = when {
+                        rawUrl.startsWith("https://") || rawUrl.startsWith("http://") -> rawUrl
+                        creds != null && creds.origin.isNotBlank() ->
+                            creds.origin.trimEnd('/') + path
+                        else -> ""
+                    }
+
+                    var statusCode = 0
+                    var responseBody = ""
+                    if (targetUrl.isBlank()) {
+                        statusCode = 401
+                        responseBody = JSONObject().put("error", "missing_verified_session_origin").toString()
+                    } else {
+                        var conn: HttpURLConnection? = null
+                        try {
+                            conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+                                requestMethod = method
+                                connectTimeout = 15_000
+                                readTimeout = 20_000
+                                instanceFollowRedirects = false
+                                setRequestProperty("Accept", "application/json")
+                                setRequestProperty("Content-Type", "application/json")
+                                if (method != "GET") {
+                                    setRequestProperty("Idempotency-Key", idempotencyKey)
+                                }
+                                creds?.sessionCookie?.takeIf { it.isNotBlank() }?.let {
+                                    setRequestProperty("Cookie", it)
+                                }
+                                creds?.bearerToken?.takeIf { it.isNotBlank() }?.let {
+                                    setRequestProperty("Authorization", "Bearer $it")
+                                }
+                                creds?.csrfToken?.takeIf { it.isNotBlank() }?.let {
+                                    setRequestProperty("X-CSRF-Token", it)
+                                }
+                                if (method != "GET" && bodyJson != null) {
+                                    doOutput = true
+                                    outputStream.use { os ->
+                                        os.write(bodyJson.toByteArray(Charsets.UTF_8))
+                                    }
+                                }
+                            }
+                            statusCode = conn.responseCode
+                            val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+                            responseBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                        } catch (ex: Exception) {
+                            statusCode = 599
+                            responseBody = JSONObject()
+                                .put("error", sanitizeErrorMessage(ex.message ?: "network_error"))
+                                .toString()
+                        } finally {
+                            conn?.disconnect()
+                        }
+                    }
+
+                    val deliveryPayload = JSONObject()
+                        .put("requestId", requestId)
+                        .put("status", statusCode)
+                        .put("bodyJson", responseBody)
+                        .toString()
+                    runCatching { RustBridge.nativeDeliverV2Response(handle, deliveryPayload) }
+                    applyRustDomPatch()
+                }
+            }
+        }
+    }
+
     private fun pushErrorBannerToWebView(
         message: String?,
         requiresReauth: Boolean,
@@ -1071,6 +1166,46 @@ class MainActivity : AppCompatActivity() {
                 return """{"ok":false,"error":"privileged_or_unknown_action_denied_from_webview","requires_reauth":false,"outcome_unknown":false}"""
             }
             return RustBridge.nativeDispatchWebViewJson(handle, actionJson)
+        }
+
+        @JavascriptInterface
+        fun postCommand(commandJson: String): String {
+            val handle = sessionHandle
+            if (handle == 0L) {
+                return """{"ok":false,"error":"session_not_ready","requires_reauth":false,"outcome_unknown":false}"""
+            }
+            if (commandJson.toByteArray(Charsets.UTF_8).size > MAX_WEB_BRIDGE_PAYLOAD_BYTES) {
+                return """{"ok":false,"error":"bridge_payload_too_large","requires_reauth":false,"outcome_unknown":false}"""
+            }
+            val parsedType = try {
+                JSONObject(commandJson).optString("type", "")
+            } catch (_: Exception) {
+                return """{"ok":false,"error":"invalid_json","requires_reauth":false,"outcome_unknown":false}"""
+            }
+            val allowedV2Commands = setOf(
+                "studio_v2_generate",
+                "studio_v2_patch",
+                "studio_v2_approve",
+                "studio_v2_activate",
+                "studio_v2_rollback",
+                "extension_v2_toggle",
+                "extension_v2_revoke",
+                "sync_v2",
+                "lkg_v2_promote",
+                "capability_v2_execute",
+                "confirm_capability_v2",
+                "cancel_capability_confirm_v2",
+                "set_declarative_form_input_v2",
+                "fetch_capability_receipt_v2",
+                "enter_safe_mode_v2",
+                "exit_safe_mode_v2",
+            )
+            if (!allowedV2Commands.contains(parsedType)) {
+                return """{"ok":false,"error":"v2_command_denied","requires_reauth":false,"outcome_unknown":false}"""
+            }
+            val dispatchResult = RustBridge.nativeDispatchJson(handle, commandJson)
+            drainV2RequestsAsync(handle)
+            return dispatchResult
         }
 
         @JavascriptInterface

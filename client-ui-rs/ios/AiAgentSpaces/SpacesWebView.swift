@@ -29,10 +29,18 @@ struct SpacesWebView: UIViewRepresentable {
         contentController.add(context.coordinator, name: Coordinator.bridgeHandlerName)
         config.userContentController = contentController
 
-        let schemeHandler = LocalSchemeHandler { [weak bridge] in
-            bridge?.renderShellHTML()
-                ?? "<!DOCTYPE html><html><body><p>Session unavailable.</p></body></html>"
-        }
+        let schemeHandler = LocalSchemeHandler(
+            renderHTML: { [weak bridge] in
+                bridge?.renderShellHTML()
+                    ?? "<!DOCTYPE html><html><body><p>Session unavailable.</p></body></html>"
+            },
+            renderCSS: { [weak bridge] in
+                bridge?.renderShellCSS() ?? ""
+            },
+            renderJS: { [weak bridge] in
+                bridge?.renderShellJS() ?? ""
+            }
+        )
         context.coordinator.schemeHandler = schemeHandler
         config.setURLSchemeHandler(schemeHandler, forURLScheme: LocalSchemeHandler.scheme)
 
@@ -165,6 +173,24 @@ struct SpacesWebView: UIViewRepresentable {
             "studio_rollback",
             "studio_enter_safe_start",
             "studio_recover_lkg",
+            // R10-04: Customization Platform 2.0 real /v1/ui/v2/* product actions
+            "enter_safe_mode_v2",
+            "exit_safe_mode_v2",
+            "studio_v2_generate",
+            "studio_v2_patch",
+            "studio_v2_approve",
+            "studio_v2_activate",
+            "studio_v2_rollback",
+            "extension_v2_toggle",
+            "extension_v2_revoke",
+            "sync_v2",
+            "lkg_v2_promote",
+            "capability_v2_execute",
+            // R12: Confirmation, declarative form inputs, and idempotency receipts
+            "confirm_capability_v2",
+            "cancel_capability_confirm_v2",
+            "set_declarative_form_input_v2",
+            "fetch_capability_receipt_v2",
         ]
 
         weak var bridge: RustSessionBridge?

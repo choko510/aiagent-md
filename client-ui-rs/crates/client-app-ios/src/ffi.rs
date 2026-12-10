@@ -14,6 +14,7 @@
 //! - All returned heap strings MUST be freed with [`aiagent_ios_free_string`].
 
 use crate::session::{IosSecurityEffectsAck, IosSession};
+use crate::shell_html::{render_ios_extensions_html, render_ios_theme_v2_cssom_json};
 use crate::worker::{IosSseChunk, IosTransportResponse};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char};
@@ -482,6 +483,39 @@ pub unsafe extern "C" fn aiagent_ios_render_shell_html(
     result.unwrap_or(ptr::null_mut())
 }
 
+/// Renders the static local-scheme stylesheet (`aiagent-app://shell/app.css`) for hardened CSP.
+///
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_render_shell_css(
+    session: *mut AiAgentIosSession,
+) -> *mut c_char {
+    if session.is_null() {
+        return ptr::null_mut();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        match with_live_session(session, |inner, _| inner.render_shell_css()) {
+            Ok(css) => to_c_string_ptr(css),
+            Err(_) => ptr::null_mut(),
+        }
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Renders the static local-scheme script (`aiagent-app://shell/app.js`) for hardened CSP.
+///
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+#[unsafe(no_mangle)]
+pub extern "C" fn aiagent_ios_render_shell_js() -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        to_c_string_ptr(IosSession::render_shell_js())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
 /// Computes and returns a minimal incremental [`crate::dom_patch::MobileDomPatch`] JSON payload
 /// for `window.aiagentApplyDomPatch(...)` in iOS WKWebView without full WebView reload.
 ///
@@ -663,4 +697,233 @@ pub unsafe extern "C" fn aiagent_ios_free_string(ptr: *mut c_char) {
             let _ = CString::from_raw(ptr);
         }
     }));
+}
+
+/// Applies a Customization Platform 2.0 JSON payload (Theme v2 patch, active Tier 1 extensions,
+/// Studio 2.0 sheet state, or Safe Mode flags) to the live iOS session.
+///
+/// Returns a JSON envelope containing `summary` and CSP-safe `cssom` properties for WKWebView.
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`]; `payload_json` must be a valid
+/// NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_apply_customization_v2_json(
+    session: *mut AiAgentIosSession,
+    payload_json: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `payload_json` is validated by `read_bounded_c_str`.
+        let raw = match unsafe { read_bounded_c_str(payload_json, MAX_FFI_INPUT_BYTES) } {
+            Ok(s) => s,
+            Err(err) => return json_error_ptr(err),
+        };
+        let outcome = match with_live_session(session, |inner, _| {
+            let v2 = &mut inner.customization_v2;
+            let summary = v2.apply_json_payload(&raw)?;
+            let cssom_json = render_ios_theme_v2_cssom_json(v2);
+            let cssom_val: serde_json::Value =
+                serde_json::from_str(&cssom_json).unwrap_or(serde_json::Value::Null);
+            Ok::<_, String>((summary, cssom_val))
+        }) {
+            Ok(res) => res,
+            Err(err) => return json_error_ptr(err),
+        };
+        match outcome {
+            Ok((summary, cssom)) => {
+                let envelope = serde_json::json!({
+                    "ok": true,
+                    "summary": summary,
+                    "cssom": cssom,
+                });
+                to_c_string_ptr(envelope.to_string())
+            }
+            Err(err) => json_error_ptr(&err),
+        }
+    }));
+    result.unwrap_or_else(|_| {
+        json_error_ptr("internal panic in aiagent_ios_apply_customization_v2_json")
+    })
+}
+
+/// Renders the current iOS Customization Platform 2.0 adaptive HTML fragment (16 slots,
+/// active Tier 1 extensions with `[Extension: <displayName>]` provenance chrome, Studio 2.0 sheet,
+/// Extension Manager, and always-reachable Safe Mode / Recovery bar).
+///
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_render_extensions_html(
+    session: *mut AiAgentIosSession,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        match with_live_session(session, |inner, _| {
+            render_ios_extensions_html(&inner.customization_v2)
+        }) {
+            Ok(html) => to_c_string_ptr(html),
+            Err(err) => json_error_ptr(err),
+        }
+    }));
+    result
+        .unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_render_extensions_html"))
+}
+
+/// Immediately activates Safe Mode on the live iOS session, independent of the Extension Host,
+/// pausing all extension slots while keeping the Protected Recovery bar and Extension Manager reachable.
+///
+/// `reason` may be `NULL` (defaults to a user-requested recovery message).
+/// The returned JSON string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`]; `reason` must be `NULL` or a valid
+/// NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_enter_safe_mode(
+    session: *mut AiAgentIosSession,
+    reason: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let reason_str = if reason.is_null() {
+            "User-requested Safe Mode recovery".to_string()
+        } else {
+            // SAFETY: `reason` is non-null and bounded by `read_bounded_c_str`.
+            match unsafe { read_bounded_c_str(reason, MAX_FFI_INPUT_BYTES) } {
+                Ok(s) => s,
+                Err(err) => return json_error_ptr(err),
+            }
+        };
+        match with_live_session(session, |inner, _| {
+            let v2 = &mut inner.customization_v2;
+            v2.enter_safe_mode(reason_str);
+            let html = render_ios_extensions_html(v2);
+            let active_reason = v2.safe_mode.reason.clone().unwrap_or_default();
+            (active_reason, html)
+        }) {
+            Ok((active_reason, html)) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "safeMode": true,
+                    "reason": active_reason,
+                    "html": html,
+                });
+                to_c_string_ptr(payload.to_string())
+            }
+            Err(err) => json_error_ptr(err),
+        }
+    }));
+    result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_enter_safe_mode"))
+}
+
+/// Records throttled live render telemetry for an extension on iOS (R11-04).
+///
+/// Background, low-power, and OS-stall frames are explicitly excluded from blaming extensions.
+/// Single-extension overload quarantines only the offending extension without triggering global Safe Mode.
+/// The returned JSON string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`]; `extension_id` must be a valid
+/// NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_record_render_telemetry(
+    session: *mut AiAgentIosSession,
+    extension_id: *const c_char,
+    render_ms: f32,
+    is_background: bool,
+    is_low_power: bool,
+    is_os_stall: bool,
+    now_ms: u64,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    if extension_id.is_null() {
+        return json_error_ptr("extension_id pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees valid NUL-terminated C string.
+        let ext_id = match unsafe { read_bounded_c_str(extension_id, MAX_FFI_INPUT_BYTES) } {
+            Ok(s) => s,
+            Err(err) => return json_error_ptr(err),
+        };
+        match with_live_session(session, |inner, _| {
+            inner.record_render_telemetry(
+                &ext_id,
+                render_ms,
+                is_background,
+                is_low_power,
+                is_os_stall,
+                now_ms,
+            )
+        }) {
+            Ok(payload) => to_c_string_ptr(payload.to_string()),
+            Err(err) => json_error_ptr(err),
+        }
+    }));
+    result
+        .unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_record_render_telemetry"))
+}
+
+/// Records per-extension phase-accurate render telemetry (`ir_or_html_ms`, `dom_apply_ms`,
+/// `frame_ms`) into `ExtensionWatchdog` without equal-split cross-blame (R12-05).
+/// The returned JSON string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`]; `extension_id` must be a valid
+/// NUL-terminated UTF-8 C string.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_record_render_phase_telemetry(
+    session: *mut AiAgentIosSession,
+    extension_id: *const c_char,
+    ir_or_html_ms: f32,
+    dom_apply_ms: f32,
+    frame_ms: f32,
+    is_background: bool,
+    is_low_power: bool,
+    is_os_stall: bool,
+    now_ms: u64,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    if extension_id.is_null() {
+        return json_error_ptr("extension_id pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees valid NUL-terminated C string.
+        let ext_id = match unsafe { read_bounded_c_str(extension_id, MAX_FFI_INPUT_BYTES) } {
+            Ok(s) => s,
+            Err(err) => return json_error_ptr(err),
+        };
+        match with_live_session(session, |inner, _| {
+            inner.record_render_phase_telemetry(
+                &ext_id,
+                ir_or_html_ms,
+                dom_apply_ms,
+                frame_ms,
+                is_background,
+                is_low_power,
+                is_os_stall,
+                now_ms,
+            )
+        }) {
+            Ok(payload) => to_c_string_ptr(payload.to_string()),
+            Err(err) => json_error_ptr(err),
+        }
+    }));
+    result.unwrap_or_else(|_| {
+        json_error_ptr("internal panic in aiagent_ios_record_render_phase_telemetry")
+    })
 }

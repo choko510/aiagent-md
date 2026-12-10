@@ -4,12 +4,12 @@
 //! Events & Webhooks, and Development / ntlint.
 
 use client_core::product_workspace::{
-    BrowserSessionItem, CampaignItem, ConnectorItem, ConsoleSubTab,
-    ConsoleTaskSummary, DevCycleItem, DevProjectItem, DeviceSessionItem, EmergencyStopStatus,
-    EventDeliveryItem,
+    BrowserSessionItem, CampaignItem, ConnectorItem, ConsoleSubTab, ConsoleTaskSummary,
+    DevCycleItem, DevProjectItem, DeviceSessionItem, EmergencyStopStatus, EventDeliveryItem,
     EventSubscriptionItem, ExtractionRecordItem, GeneratedArtifactItem, IntelligenceReportItem,
     MemoryConsentItem, MemoryItem, NotificationBindingItem, NotificationOutboxItem,
-    ProductWorkspaceState, RadarItem, ReconciliationUiStatus, TaskApprovalSummary, TaskDetailSnapshot,
+    ProductWorkspaceState, RadarItem, ReconciliationUiStatus, TaskApprovalSummary,
+    TaskDetailSnapshot,
 };
 use client_transport::routes;
 use client_view_model::escape_html;
@@ -866,7 +866,11 @@ fn render_development_subtab(ws: &ProductWorkspaceState) -> String {
         let mut cand_cards = String::new();
         let rev_attr = ws.dev_design_revision.unwrap_or(1);
         for cand in &ws.dev_design_candidates {
-            let sel_badge = if cand.selected { " <span>[選択中]</span>" } else { "" };
+            let sel_badge = if cand.selected {
+                " <span>[選択中]</span>"
+            } else {
+                ""
+            };
             let sel_attr = if cand.selected { "true" } else { "false" };
             cand_cards.push_str(&format!(
                 "<li data-design-candidate-id=\"{cid_attr}\" data-candidate-id=\"{cid_attr}\" data-selected=\"{sel_attr}\" data-testid=\"design-candidate-{cid_attr}\">                   <strong>{lbl}</strong>{sel_badge} — {sum}                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"dev_select_design\" data-target-id=\"{cid_attr}\" data-extra=\"{rev_attr}\">この候補を選択</button>                 </li>",
@@ -970,9 +974,10 @@ pub fn parse_console_tasks_json(raw: &str) -> Vec<ConsoleTaskSummary> {
 }
 
 fn parse_i64_or_str(obj: &serde_json::Value, camel: &str, snake: &str) -> Option<i64> {
-    obj.get(camel)
-        .or_else(|| obj.get(snake))
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+    obj.get(camel).or_else(|| obj.get(snake)).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+    })
 }
 
 #[must_use]
@@ -1045,7 +1050,10 @@ pub fn parse_task_detail_json(raw: &str) -> Option<TaskDetailSnapshot> {
             .and_then(|v| v.as_str())
             .unwrap_or("default")
             .to_owned(),
-        model: t.get("model").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+        model: t
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
         goal_revision: parse_i64_or_str(t, "goalRevision", "goal_revision").unwrap_or(1),
         deadline_at: t
             .get("deadlineAt")
@@ -1206,36 +1214,36 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
         ConsoleSubTab::Automation => {
             if val.get("campaigns").is_some() || val.get("items").is_some() {
                 ws.campaigns = arr_of(&["campaigns", "items"])
-                .into_iter()
-                .take(100)
-                .filter_map(|v| {
-                    let id = v
-                        .get("id")
-                        .or_else(|| v.get("campaign_id"))
-                        .and_then(|x| x.as_str())?
-                        .to_owned();
-                    Some(CampaignItem {
-                        id: id.clone(),
-                        name: v
-                            .get("name")
-                            .or_else(|| v.get("title"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or(&id)
-                            .to_owned(),
-                        status: v
-                            .get("status")
-                            .or_else(|| v.get("state"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("ACTIVE")
-                            .to_owned(),
-                        progress: v
-                            .get("progress")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_owned(),
+                    .into_iter()
+                    .take(100)
+                    .filter_map(|v| {
+                        let id = v
+                            .get("id")
+                            .or_else(|| v.get("campaign_id"))
+                            .and_then(|x| x.as_str())?
+                            .to_owned();
+                        Some(CampaignItem {
+                            id: id.clone(),
+                            name: v
+                                .get("name")
+                                .or_else(|| v.get("title"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or(&id)
+                                .to_owned(),
+                            status: v
+                                .get("status")
+                                .or_else(|| v.get("state"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("ACTIVE")
+                                .to_owned(),
+                            progress: v
+                                .get("progress")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                        })
                     })
-                })
-                .collect();
+                    .collect();
             }
             let bindings = arr_of(&["bindings"]);
             if !bindings.is_empty() {
@@ -1262,10 +1270,7 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("")
                                 .to_owned(),
-                            enabled: v
-                                .get("enabled")
-                                .and_then(|x| x.as_bool())
-                                .unwrap_or(true),
+                            enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
                         })
                     })
                     .collect();
@@ -1281,7 +1286,11 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                             .or_else(|| v.get("intentId"))
                             .and_then(|x| x.as_str())?
                             .to_owned();
-                        let status = if v.get("readAt").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()) {
+                        let status = if v
+                            .get("readAt")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                        {
                             "READ".to_owned()
                         } else {
                             v.get("status")
@@ -1316,7 +1325,6 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                     })
                     .collect();
             }
-
         }
         ConsoleSubTab::Device => {
             ws.device_sessions = arr_of(&["devices", "sessions", "items"])
@@ -1535,50 +1543,50 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
             }
         }
         ConsoleSubTab::Events => {
-            ws.event_subscriptions = arr_of(&["subscriptions", "items"])
-                .into_iter()
-                .take(100)
-                .filter_map(|v| {
-                    let id = v
-                        .get("subscriptionId")
-                        .or_else(|| v.get("subscription_id"))
-                        .or_else(|| v.get("id"))
-                        .and_then(|x| x.as_str())?
-                        .to_owned();
-                    let event_types = v
-                        .get("eventTypes")
-                        .or_else(|| v.get("event_types"))
-                        .and_then(|x| x.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|e| e.as_str().map(ToOwned::to_owned))
-                                .collect()
+            ws.event_subscriptions =
+                arr_of(&["subscriptions", "items"])
+                    .into_iter()
+                    .take(100)
+                    .filter_map(|v| {
+                        let id = v
+                            .get("subscriptionId")
+                            .or_else(|| v.get("subscription_id"))
+                            .or_else(|| v.get("id"))
+                            .and_then(|x| x.as_str())?
+                            .to_owned();
+                        let event_types = v
+                            .get("eventTypes")
+                            .or_else(|| v.get("event_types"))
+                            .and_then(|x| x.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|e| e.as_str().map(ToOwned::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(EventSubscriptionItem {
+                            id,
+                            target_url: v
+                                .get("displayHint")
+                                .or_else(|| v.get("providerStableIdentity"))
+                                .or_else(|| v.get("target_url"))
+                                .or_else(|| v.get("url"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                            event_types,
+                            enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or_else(
+                                || v.get("status").and_then(|x| x.as_str()) != Some("paused"),
+                            ),
+                            status: v
+                                .get("status")
+                                .or_else(|| v.get("state"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("active")
+                                .to_owned(),
                         })
-                        .unwrap_or_default();
-                    Some(EventSubscriptionItem {
-                        id,
-                        target_url: v
-                            .get("displayHint")
-                            .or_else(|| v.get("providerStableIdentity"))
-                            .or_else(|| v.get("target_url"))
-                            .or_else(|| v.get("url"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_owned(),
-                        event_types,
-                        enabled: v
-                            .get("enabled")
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or_else(|| v.get("status").and_then(|x| x.as_str()) != Some("paused")),
-                        status: v
-                            .get("status")
-                            .or_else(|| v.get("state"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("active")
-                            .to_owned(),
                     })
-                })
-                .collect();
+                    .collect();
             let dels = arr_of(&["deliveries"]);
             if !dels.is_empty() {
                 ws.event_deliveries = dels
@@ -1618,38 +1626,38 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
         }
         ConsoleSubTab::Development => {
             if val.get("cycles").is_none() || val.get("projects").is_some() {
-            ws.dev_projects = arr_of(&["projects", "items"])
-                .into_iter()
-                .take(100)
-                .filter_map(|v| {
-                    let id = v
-                        .get("projectId")
-                        .or_else(|| v.get("project_id"))
-                        .or_else(|| v.get("id"))
-                        .and_then(|x| x.as_str())?
-                        .to_owned();
-                    Some(DevProjectItem {
-                        id: id.clone(),
-                        name: v
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or(&id)
-                            .to_owned(),
-                        repo_url: v
-                            .get("repository")
-                            .or_else(|| v.get("repo_url"))
-                            .or_else(|| v.get("repository_url"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_owned(),
-                        status: v
-                            .get("status")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("active")
-                            .to_owned(),
+                ws.dev_projects = arr_of(&["projects", "items"])
+                    .into_iter()
+                    .take(100)
+                    .filter_map(|v| {
+                        let id = v
+                            .get("projectId")
+                            .or_else(|| v.get("project_id"))
+                            .or_else(|| v.get("id"))
+                            .and_then(|x| x.as_str())?
+                            .to_owned();
+                        Some(DevProjectItem {
+                            id: id.clone(),
+                            name: v
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or(&id)
+                                .to_owned(),
+                            repo_url: v
+                                .get("repository")
+                                .or_else(|| v.get("repo_url"))
+                                .or_else(|| v.get("repository_url"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                            status: v
+                                .get("status")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("active")
+                                .to_owned(),
+                        })
                     })
-                })
-                .collect();
+                    .collect();
             }
             let cycs = arr_of(&["cycles"]);
             if !cycs.is_empty() {

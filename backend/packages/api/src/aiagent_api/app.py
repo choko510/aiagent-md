@@ -67,6 +67,7 @@ from aiagent_api.model_routes import build_model_router, fetch_model_catalog, qu
 from aiagent_api.multimodal_api import build_router, production_gate
 from aiagent_api.system_status import build_system_status
 from aiagent_api.ui_customization_routes import build_ui_customization_router
+from aiagent_api.ui_customization_v2_routes import build_ui_customization_v2_router
 from aiagent_api.ui_spaces_routes import build_ui_spaces_router
 
 from .browser_observe_routes import (
@@ -685,6 +686,7 @@ def create_app(
             row = await asyncio.to_thread(get_db().one, "SELECT * FROM agent.resolve_api_token(%s)", (h,))
             if row is None:
                 raise HTTPException(401, "unauthenticated")
+            request.state.auth_session_binding = sha256_bytes(f"bearer:{h}".encode())
             return Scope(row["tenant_id"], row["user_id"], row["workspace_id"])
 
         raw_cookie = request.cookies.get(_SESSION_COOKIE)
@@ -701,6 +703,7 @@ def create_app(
             expected_csrf = str(row["csrf_token"])
             if not csrf_hdr or not hmac.compare_digest(csrf_hdr, expected_csrf):
                 raise HTTPException(403, detail={"error": "CSRF_INVALID"})
+        request.state.auth_session_binding = sha256_bytes(f"session:{s_hash}".encode())
         return Scope(row["tenant_id"], row["user_id"], row["workspace_id"])
 
     S = Annotated[Scope, Depends(scope)]
@@ -780,6 +783,27 @@ def create_app(
             store=ui_customization_store,
             model_catalog_provider=model_catalog_provider,
             model_studio_invoker=model_studio_invoker,
+        )
+    )
+    from aiagent_core.ui_customization import resolve_studio_invoker
+    from aiagent_core.ui_customization_v2 import build_production_capability_services
+
+    v2_studio_invoker = resolve_studio_invoker(
+        model_catalog_provider=model_catalog_provider,
+        model_studio_invoker=model_studio_invoker,
+    )
+    v2_capability_services = build_production_capability_services(
+        get_db,
+        ui_spaces_store=ui_spaces_store,
+        task_dispatcher=ui_task_dispatcher,
+        model_studio_invoker=v2_studio_invoker,
+    )
+    app.include_router(
+        build_ui_customization_v2_router(
+            get_db,
+            scope,
+            capability_services=v2_capability_services,
+            studio_invoker=v2_studio_invoker,
         )
     )
 

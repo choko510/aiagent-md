@@ -4,7 +4,9 @@
 
 use crate::dom_patch::{MobileDomPatch, MobileDomPatchTracker, build_ios_dom_snapshot};
 use crate::routes::{SessionInstanceId, TransportIdentityEnvelope};
-use crate::shell_html::render_ios_shell_html;
+use crate::shell_html::{
+    render_ios_shell_css, render_ios_shell_html_with_customization_v2, render_ios_shell_js,
+};
 use crate::transport_policy::{
     IOS_APP_SCHEME, IosKeychainContract, is_allowed_webview_navigation, validate_session_origin,
 };
@@ -21,6 +23,8 @@ use client_core::{
 };
 #[cfg(debug_assertions)]
 use client_core::{ChannelSummary, SpaceSummary};
+use client_mobile_shell::MobilePlatform;
+use client_mobile_shell::customization_v2::MobileCustomizationV2State;
 use client_theme::{builtin_dark, builtin_high_contrast, builtin_light, builtin_oled};
 use client_ui_model::validate_surface_str;
 use client_view_model::{
@@ -367,6 +371,69 @@ pub enum IosAction {
         reason: Option<String>,
     },
     StudioRecoverLkg,
+    // R10-04: Customization Platform 2.0 real /v1/ui/v2/* product path
+    EnterSafeModeV2 {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ExitSafeModeV2,
+    StudioV2Generate {
+        prompt: String,
+    },
+    StudioV2Patch {
+        base_release_id: String,
+        prompt: String,
+    },
+    StudioV2Approve {
+        #[serde(alias = "release_id")]
+        draft_id: String,
+    },
+    StudioV2Activate {
+        release_id: String,
+    },
+    StudioV2Rollback,
+    ExtensionV2Toggle {
+        extension_id: String,
+        enabled: bool,
+    },
+    ExtensionV2Revoke {
+        extension_id: String,
+    },
+    SyncV2 {
+        #[serde(default)]
+        since_revision: Option<u64>,
+    },
+    LkgV2Promote {
+        #[serde(default)]
+        release_id: Option<String>,
+    },
+    CapabilityV2Execute {
+        extension_id: String,
+        capability: String,
+        #[serde(default)]
+        payload_json: String,
+        #[serde(default)]
+        message_id: Option<String>,
+    },
+    ConfirmCapabilityV2 {
+        challenge_id: String,
+    },
+    CancelCapabilityConfirmV2,
+    SetDeclarativeFormInputV2 {
+        surface_id: String,
+        extension_id: String,
+        node_id: String,
+        #[serde(default)]
+        field_name: String,
+        #[serde(default)]
+        action_id: Option<String>,
+        #[serde(default)]
+        message_id: Option<String>,
+        value_json: String,
+    },
+    FetchCapabilityReceiptV2 {
+        operation_key: String,
+    },
 }
 
 /// Security and UX invariants exposed in every snapshot for automated verification.
@@ -569,6 +636,15 @@ pub struct IosSession {
     pub notices: Vec<String>,
     pub task_controls: BTreeMap<String, IosTaskControlRecord>,
     pub parity: crate::parity::IosParityController,
+    pub customization_v2: MobileCustomizationV2State,
+    last_capability_request: Option<(
+        String,
+        String,
+        serde_json::Value,
+        Option<client_ui_model::MessageExtensionScopeKey>,
+    )>,
+    last_capability_operation_id: Option<String>,
+    next_capability_op_seq: u64,
     draft_identity: String,
     dom_patch_tracker: MobileDomPatchTracker,
     logged_out: bool,
@@ -641,6 +717,10 @@ impl IosSession {
             notices: Vec::new(),
             task_controls: BTreeMap::new(),
             parity: parity_ctrl,
+            customization_v2: MobileCustomizationV2State::default_for_platform(MobilePlatform::Ios),
+            last_capability_request: None,
+            last_capability_operation_id: None,
+            next_capability_op_seq: 1,
             draft_identity: next_draft_identity(),
             dom_patch_tracker: MobileDomPatchTracker::default(),
             logged_out: false,
@@ -649,6 +729,77 @@ impl IosSession {
         };
         session.sync_worker_attachment_fence();
         Ok(session)
+    }
+
+    /// Records throttled live render telemetry for an extension (R11-04).
+    /// Background, low-power, and OS-stall frames are excluded from blaming extensions.
+    pub fn record_render_telemetry(
+        &mut self,
+        extension_id: &str,
+        render_ms: f32,
+        is_background: bool,
+        is_low_power: bool,
+        is_os_stall: bool,
+        now_ms: u64,
+    ) -> serde_json::Value {
+        let outcome = self.customization_v2.record_render_telemetry(
+            extension_id,
+            f64::from(render_ms),
+            now_ms,
+            is_background,
+            is_low_power,
+            is_os_stall,
+        );
+        serde_json::json!({
+            "ok": true,
+            "extensionId": extension_id,
+            "recorded": matches!(outcome, client_theme::TelemetrySampleOutcome::Recorded(_)),
+            "quarantined": self.customization_v2.watchdog.is_extension_quarantined(extension_id),
+            "safeMode": self.customization_v2.watchdog.is_global_safe_mode()
+                || self.customization_v2.safe_mode.active,
+        })
+    }
+
+    /// Records per-extension phase-accurate render telemetry (`ir_or_html_ms`, `dom_apply_ms`,
+    /// `frame_ms`) into `ExtensionWatchdog` without equal-split cross-blame (R12-05).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_render_phase_telemetry(
+        &mut self,
+        extension_id: &str,
+        ir_or_html_ms: f32,
+        dom_apply_ms: f32,
+        frame_ms: f32,
+        is_background: bool,
+        is_low_power: bool,
+        is_os_stall: bool,
+        now_ms: u64,
+    ) -> serde_json::Value {
+        let timing = client_theme::ExtensionRenderPhaseTiming::new(
+            f64::from(ir_or_html_ms),
+            f64::from(dom_apply_ms),
+            f64::from(frame_ms),
+        );
+        let outcome = self.customization_v2.record_render_phase_telemetry(
+            extension_id,
+            timing,
+            now_ms,
+            is_background,
+            is_low_power,
+            is_os_stall,
+        );
+        let quarantined = self
+            .customization_v2
+            .watchdog
+            .is_extension_quarantined(extension_id);
+        let safe_mode = self.customization_v2.watchdog.is_global_safe_mode()
+            || self.customization_v2.safe_mode.active;
+        serde_json::json!({
+            "ok": true,
+            "extensionId": extension_id,
+            "outcome": outcome,
+            "quarantined": quarantined,
+            "safeMode": safe_mode,
+        })
     }
 
     /// Returns the current transport identity envelope bound to this session instance.
@@ -891,7 +1042,474 @@ impl IosSession {
     /// Renders the zero-React Rust-authored HTML shell for `aiagent-app://`.
     #[must_use]
     pub fn render_shell_html(&self) -> String {
-        render_ios_shell_html(self)
+        render_ios_shell_html_with_customization_v2(self, &self.customization_v2)
+    }
+
+    /// Renders the static local-scheme stylesheet served at `aiagent-app://shell/app.css`.
+    #[must_use]
+    pub fn render_shell_css(&self) -> String {
+        render_ios_shell_css(self)
+    }
+
+    /// Renders the static local-scheme script served at `aiagent-app://shell/app.js`.
+    #[must_use]
+    pub fn render_shell_js() -> String {
+        render_ios_shell_js()
+    }
+
+    fn enqueue_v2_http_request(
+        &mut self,
+        op: &str,
+        method: &str,
+        path: String,
+        body_json: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<(), String> {
+        let req = crate::parity::IosParityTransportRequest {
+            identity: self.identity_envelope(),
+            request_kind: format!("v2:{op}"),
+            method: method.to_owned(),
+            path,
+            body_json,
+            idempotency_key: idempotency_key.filter(|k| !k.trim().is_empty()),
+        };
+        self.worker.send(IosWorkerCommand::ParityHttpRequest {
+            session_epoch: self.app.session.scope.session_epoch,
+            request: req,
+        })
+    }
+
+    fn reconcile_v2_http_response(
+        &mut self,
+        identity: &crate::routes::TransportIdentityEnvelope,
+        op: &str,
+        status: u16,
+        body: &str,
+    ) -> bool {
+        if self.identity_envelope().verify_match(identity).is_err() {
+            return false;
+        }
+        if !(200..300).contains(&status) {
+            if op == "capability_v2_execute"
+                && let Some(challenge) =
+                    client_transport::customization_v2::parse_confirmation_challenge_from_error(
+                        status, body,
+                    )
+            {
+                let (payload, message_scope_key) = self
+                    .last_capability_request
+                    .as_ref()
+                    .map(|(_, _, p, scope)| (p.clone(), scope.clone()))
+                    .unwrap_or_else(|| (serde_json::json!({}), None));
+                let session_epoch = message_scope_key
+                    .as_ref()
+                    .map(|s| s.session_epoch)
+                    .unwrap_or(self.app.session.scope.session_epoch);
+                let chat_id = message_scope_key.as_ref().map(|s| s.chat_id.clone());
+                let message_id = message_scope_key.as_ref().map(|s| s.message_id.clone());
+                let preview = challenge.confirmation_preview.as_ref().map(|p| {
+                    client_core::ConfirmationPreview {
+                        action_title: p.action_title.clone(),
+                        summary: p.summary.clone(),
+                        target: p.target.clone(),
+                        destination: p.destination.clone(),
+                        side_effects: p.side_effects.clone(),
+                        risk_level: p.risk_level.clone(),
+                        structured_fields: p
+                            .structured_fields
+                            .iter()
+                            .map(|f| client_core::ConfirmationPreviewField {
+                                label: f.label.clone(),
+                                value: f.value.clone(),
+                            })
+                            .collect(),
+                        capability_id: p.capability_id.clone(),
+                        extension_id: p.extension_id.clone(),
+                        payload_sha256: p.payload_sha256.clone(),
+                    }
+                });
+                let stable_op_id = challenge
+                    .operation_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| self.last_capability_operation_id.clone())
+                    .unwrap_or_else(|| {
+                        let seq = self.next_capability_op_seq;
+                        self.next_capability_op_seq = self.next_capability_op_seq.saturating_add(1);
+                        format!("ios-cap-op-{}-{seq}", self.app.session.scope.session_epoch)
+                    });
+                let pending =
+                    client_mobile_shell::customization_v2::MobilePendingCapabilityConfirmation {
+                        challenge_id: challenge.challenge_id.clone(),
+                        extension_id: challenge.extension_id.clone(),
+                        capability_id: challenge.capability_id.clone(),
+                        release_id: challenge.release_id.clone(),
+                        artifact_sha256: challenge.artifact_sha256.clone(),
+                        payload_sha256: challenge.payload_sha256.clone(),
+                        config_revision: challenge.config_revision,
+                        revocation_epoch: challenge.revocation_epoch,
+                        expires_at: challenge.expires_at.clone(),
+                        summary: challenge.summary.clone(),
+                        original_payload_json: payload.to_string(),
+                        idempotency_key: stable_op_id.clone(),
+                        session_epoch,
+                        chat_id,
+                        message_id,
+                        confirmation_preview: preview,
+                        auth_session_binding: challenge.auth_session_binding.clone(),
+                        operation_id: Some(stable_op_id),
+                        confirmation_generation: 0,
+                    };
+                match self.customization_v2.open_pending_confirmation(pending) {
+                    Ok(_) => {
+                        self.customization_v2.studio.status_message = format!(
+                            "Trusted confirmation required for {}::{}",
+                            challenge.extension_id, challenge.capability_id
+                        );
+                    }
+                    Err(err) => {
+                        self.customization_v2.studio.status_message = format!(
+                            "Ignored concurrent confirmation for {}::{}: {err}",
+                            challenge.extension_id, challenge.capability_id
+                        );
+                    }
+                }
+                return true;
+            }
+            if op == "capability_v2_confirm"
+                && self.customization_v2.confirmation_guard.is_in_flight()
+            {
+                let gen_now = self.customization_v2.confirmation_guard.generation();
+                let _ = self
+                    .customization_v2
+                    .confirmation_guard
+                    .fail_in_flight(gen_now);
+            }
+            self.customization_v2.studio.status_message =
+                format!("Server rejected {op} (HTTP {status})");
+            return false;
+        }
+        let parsed: serde_json::Value = if body.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(body) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.customization_v2.studio.status_message =
+                        format!("Invalid server JSON for {op}");
+                    return false;
+                }
+            }
+        };
+        let release_obj = parsed
+            .get("release")
+            .filter(|v| v.is_object())
+            .unwrap_or(&parsed);
+
+        if let Some(rev) = parsed
+            .get("config_revision")
+            .or_else(|| parsed.get("configRevision"))
+            .or_else(|| release_obj.get("configRevision"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.customization_v2.config_revision = rev;
+        }
+        if let Some(epoch) = parsed
+            .get("revocation_epoch")
+            .or_else(|| parsed.get("revocationEpoch"))
+            .or_else(|| release_obj.get("revocationEpoch"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.customization_v2.revocation_epoch = epoch;
+        }
+
+        let extracted_release_id = release_obj
+            .get("releaseId")
+            .or_else(|| release_obj.get("release_id"))
+            .or_else(|| release_obj.get("id"))
+            .or_else(|| release_obj.get("draftId"))
+            .or_else(|| release_obj.get("draft_id"))
+            .or_else(|| parsed.get("releaseId"))
+            .or_else(|| parsed.get("release_id"))
+            .or_else(|| parsed.get("draftId"))
+            .or_else(|| parsed.get("draft_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        let extracted_sha = release_obj
+            .get("artifactSha256")
+            .or_else(|| release_obj.get("artifact_sha256"))
+            .or_else(|| parsed.get("artifactSha256"))
+            .or_else(|| parsed.get("artifact_sha256"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        let extracted_caps: Option<Vec<String>> = release_obj
+            .get("permissions")
+            .or_else(|| release_obj.get("requestedCapabilities"))
+            .or_else(|| parsed.get("permissions"))
+            .or_else(|| parsed.get("requestedCapabilities"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+
+        let extracted_ext_id = release_obj
+            .get("extensionId")
+            .or_else(|| release_obj.get("extension_id"))
+            .or_else(|| parsed.get("extensionId"))
+            .or_else(|| parsed.get("extension_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        if let Some(sha) = extracted_sha.as_ref() {
+            self.customization_v2.studio.artifact_sha256 = Some(sha.clone());
+        }
+        if let Some(caps) = extracted_caps {
+            self.customization_v2.studio.requested_capabilities = caps;
+        }
+        if let Some(ext_id) = extracted_ext_id.as_deref()
+            && let Some(ext) = self
+                .customization_v2
+                .extensions
+                .iter_mut()
+                .find(|e| e.extension_id == ext_id)
+        {
+            if let Some(rel) = extracted_release_id.as_ref() {
+                ext.active_release_id = Some(rel.clone());
+            }
+            if let Some(sha) = extracted_sha.as_ref() {
+                ext.artifact_sha256 = Some(sha.clone());
+            }
+        }
+
+        match op {
+            "studio_v2_generate" | "studio_v2_patch" => {
+                if let Some(rel) = extracted_release_id {
+                    self.customization_v2.studio.base_release_id = Some(rel.clone());
+                    self.customization_v2.studio.status_message =
+                        format!("Server draft ready: {rel}");
+                }
+            }
+            "studio_v2_approve" => {
+                let draft = extracted_release_id.as_deref().unwrap_or("draft");
+                if let Some(rel) = extracted_release_id.as_ref() {
+                    self.customization_v2.studio.base_release_id = Some(rel.clone());
+                }
+                self.customization_v2.studio.status_message =
+                    format!("Server approved draft: {draft}");
+            }
+            "studio_v2_activate" => {
+                if parsed.get("contributions").is_some()
+                    || parsed.get("themeOverrides").is_some()
+                    || parsed.get("loadReferenceExtensions").is_some()
+                    || parsed.get("extensions").is_some()
+                {
+                    let _ = self.customization_v2.apply_json_payload(body);
+                }
+                let rel = extracted_release_id.as_deref().unwrap_or("active");
+                self.customization_v2.studio.base_release_id = Some(rel.to_owned());
+                if let Some(ext_id) = extracted_ext_id.as_deref()
+                    && let Some(ext) = self
+                        .customization_v2
+                        .extensions
+                        .iter_mut()
+                        .find(|e| e.extension_id == ext_id)
+                {
+                    ext.active_release_id = Some(rel.to_owned());
+                    if let Some(sha) = extracted_sha.as_ref() {
+                        ext.artifact_sha256 = Some(sha.clone());
+                    }
+                    ext.enabled = true;
+                }
+                self.customization_v2.studio.status_message =
+                    format!("Server activated release: {rel}");
+            }
+            "studio_v2_rollback" => {
+                if parsed.get("contributions").is_some()
+                    || parsed.get("themeOverrides").is_some()
+                    || parsed.get("loadReferenceExtensions").is_some()
+                    || parsed.get("extensions").is_some()
+                {
+                    let _ = self.customization_v2.apply_json_payload(body);
+                }
+                self.customization_v2.exit_safe_mode();
+                let rel = extracted_release_id.as_deref().unwrap_or("lkg");
+                self.customization_v2.studio.status_message =
+                    format!("Server rolled back to LKG release: {rel}");
+            }
+            "extension_v2_toggle" => {
+                let ext_id = extracted_ext_id.as_deref().unwrap_or_default();
+                let enabled = parsed
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                for contrib in &mut self.customization_v2.contributions {
+                    if contrib.extension_id == ext_id {
+                        contrib.enabled = enabled;
+                    }
+                }
+                for ext in &mut self.customization_v2.extensions {
+                    if ext.extension_id == ext_id {
+                        ext.enabled = enabled;
+                    }
+                }
+                self.customization_v2.studio.status_message = format!(
+                    "Server toggled {ext_id}: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+            }
+            "extension_v2_revoke" => {
+                let ext_id = extracted_ext_id.as_deref().unwrap_or_default();
+                self.customization_v2
+                    .contributions
+                    .retain(|c| c.extension_id != ext_id);
+                self.customization_v2
+                    .extensions
+                    .retain(|e| e.extension_id != ext_id);
+                self.customization_v2.studio.status_message =
+                    format!("Server revoked extension: {ext_id}");
+            }
+            "sync_v2" => {
+                if parsed.get("contributions").is_some()
+                    || parsed.get("themeOverrides").is_some()
+                    || parsed.get("loadReferenceExtensions").is_some()
+                    || parsed.get("safeMode").is_some()
+                    || parsed.get("extensions").is_some()
+                {
+                    let _ = self.customization_v2.apply_json_payload(body);
+                }
+                self.customization_v2.studio.status_message = format!(
+                    "Synced v2 config revision {}",
+                    self.customization_v2.config_revision
+                );
+            }
+            "lkg_v2_promote" => {
+                let rel = extracted_release_id.as_deref().unwrap_or("lkg");
+                self.customization_v2.studio.status_message =
+                    format!("Server promoted LKG release: {rel}");
+            }
+            "capability_v2_confirm" => {
+                let gen_now = self.customization_v2.confirmation_guard.generation();
+                if let Some(token) = parsed
+                    .get("confirmationToken")
+                    .or_else(|| parsed.get("confirmation_token"))
+                    .and_then(serde_json::Value::as_str)
+                    && let Ok(pending) =
+                        self.customization_v2.complete_pending_confirmation(gen_now)
+                {
+                    let stable_op_id = parsed
+                        .get("operationId")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| pending.stable_operation_id().to_owned());
+                    self.last_capability_operation_id = Some(stable_op_id.clone());
+                    let retry_payload: serde_json::Value =
+                        serde_json::from_str(&pending.original_payload_json)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                    let retry_body = serde_json::json!({
+                        "extensionId": pending.extension_id,
+                        "capabilityId": pending.capability_id,
+                        "releaseSha256": pending.artifact_sha256,
+                        "artifactSha256": pending.artifact_sha256,
+                        "configRevision": pending.config_revision,
+                        "revocationEpoch": pending.revocation_epoch,
+                        "payload": retry_payload,
+                        "confirmationToken": token,
+                        "idempotencyKey": stable_op_id,
+                    })
+                    .to_string();
+                    let scope_opt = pending.message_id.clone().map(|mid| {
+                        client_ui_model::MessageExtensionScopeKey::new(
+                            pending.session_epoch,
+                            pending
+                                .chat_id
+                                .clone()
+                                .unwrap_or_else(|| "default".to_owned()),
+                            mid,
+                        )
+                    });
+                    self.last_capability_request = Some((
+                        pending.extension_id.clone(),
+                        pending.capability_id.clone(),
+                        retry_payload,
+                        scope_opt,
+                    ));
+                    let _ = self.enqueue_v2_http_request(
+                        "capability_v2_execute",
+                        "POST",
+                        client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE
+                            .to_owned(),
+                        Some(retry_body),
+                        (!stable_op_id.is_empty()).then_some(stable_op_id),
+                    );
+                    self.customization_v2.studio.status_message = format!(
+                        "Confirmed capability {}; re-executing with single-use token",
+                        pending.capability_id
+                    );
+                }
+            }
+            "capability_v2_receipt" => {
+                let receipt_status = parsed
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                self.customization_v2.studio.status_message =
+                    format!("Capability receipt status: {receipt_status}");
+            }
+            "capability_v2_execute" => {
+                let gen_now = self.customization_v2.confirmation_guard.generation();
+                let _ = self.customization_v2.complete_pending_confirmation(gen_now);
+                let cap = parsed
+                    .get("capabilityId")
+                    .or_else(|| parsed.get("capability"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("capability");
+                let result_val = parsed.get("result").unwrap_or(&parsed);
+                if let Some((ext_id, req_cap, _, scope_opt)) = self.last_capability_request.clone()
+                {
+                    let mut scoped_tmp: BTreeMap<
+                        client_ui_model::MessageExtensionScopeKey,
+                        BTreeMap<String, serde_json::Value>,
+                    > = BTreeMap::new();
+                    {
+                        let model = self
+                            .customization_v2
+                            .extension_data_models
+                            .entry(ext_id.clone())
+                            .or_default();
+                        let _ = client_core::apply_capability_result_to_bindings(
+                            &ext_id,
+                            &req_cap,
+                            result_val,
+                            model,
+                            &mut scoped_tmp,
+                            scope_opt.as_ref(),
+                        );
+                    }
+                    for (scope_key, kv) in scoped_tmp {
+                        for (k, v) in kv {
+                            self.customization_v2.set_message_scoped_binding(
+                                &ext_id,
+                                scope_key.session_epoch,
+                                &scope_key.chat_id,
+                                &scope_key.message_id,
+                                k,
+                                v,
+                            );
+                        }
+                    }
+                }
+                self.customization_v2.studio.status_message =
+                    format!("Server executed capability: {cap}");
+            }
+            _ => {}
+        }
+        true
     }
 
     /// Polls queued HTTP/SSE requests for execution by Swift `URLSession`.
@@ -1597,6 +2215,10 @@ impl IosSession {
             }
             IosAction::LogoutAndPurge { reason } => {
                 self.logged_out = true;
+                self.customization_v2 =
+                    MobileCustomizationV2State::default_for_platform(MobilePlatform::Ios);
+                self.last_capability_request = None;
+                self.last_capability_operation_id = None;
                 self.cancel_all_transport();
                 effects = reduce(&mut self.app, Action::LogoutAndPurge { reason });
                 let next_epoch = self.app.session.scope.session_epoch;
@@ -2146,6 +2768,562 @@ impl IosSession {
             IosAction::StudioRecoverLkg => {
                 error =
                     self.dispatch_parity_action(crate::parity::IosParityAction::StudioRecoverLkg);
+            }
+            IosAction::EnterSafeModeV2 { reason } => {
+                self.customization_v2.enter_safe_mode(
+                    reason.unwrap_or_else(|| "iOS Safe Mode entered by operator".to_owned()),
+                );
+            }
+            IosAction::ExitSafeModeV2 => {
+                self.customization_v2.exit_safe_mode();
+            }
+            IosAction::StudioV2Generate { prompt } => {
+                if prompt.trim().is_empty() {
+                    error = Some("studio_v2_prompt_required".to_owned());
+                } else {
+                    self.customization_v2.studio.open = true;
+                    self.customization_v2.studio.prompt_draft = prompt.clone();
+                    let body = serde_json::json!({
+                        "prompt": prompt,
+                        "packageKind": "client-ui",
+                    })
+                    .to_string();
+                    if let Err(err) = self.enqueue_v2_http_request(
+                        "studio_v2_generate",
+                        "POST",
+                        client_transport::customization_v2::ROUTE_UI_V2_STUDIO_GENERATE.to_owned(),
+                        Some(body),
+                        None,
+                    ) {
+                        error = Some(err);
+                    } else {
+                        self.customization_v2.studio.status_message =
+                            "Pending server response: POST /v1/ui/v2/studio/generate".to_owned();
+                    }
+                }
+            }
+            IosAction::StudioV2Patch {
+                base_release_id,
+                prompt,
+            } => {
+                if base_release_id.trim().is_empty() || prompt.trim().is_empty() {
+                    error = Some("studio_v2_patch_args_required".to_owned());
+                } else {
+                    self.customization_v2.studio.open = true;
+                    self.customization_v2.studio.base_release_id = Some(base_release_id.clone());
+                    self.customization_v2.studio.prompt_draft = prompt.clone();
+                    let expected_sha = self
+                        .customization_v2
+                        .studio
+                        .artifact_sha256
+                        .clone()
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "baseReleaseId": base_release_id,
+                        "expectedBaseArtifactSha256": expected_sha,
+                        "prompt": prompt,
+                    })
+                    .to_string();
+                    if let Err(err) = self.enqueue_v2_http_request(
+                        "studio_v2_patch",
+                        "POST",
+                        client_transport::customization_v2::ROUTE_UI_V2_STUDIO_PATCH.to_owned(),
+                        Some(body),
+                        None,
+                    ) {
+                        error = Some(err);
+                    } else {
+                        self.customization_v2.studio.status_message =
+                            "Pending server response: POST /v1/ui/v2/studio/patch".to_owned();
+                    }
+                }
+            }
+            IosAction::StudioV2Approve { draft_id } => {
+                if draft_id.trim().is_empty() {
+                    error = Some("studio_v2_draft_id_required".to_owned());
+                } else {
+                    let path = client_transport::customization_v2::route_ui_v2_release_approve(
+                        draft_id.trim(),
+                    );
+                    let expected_sha = self
+                        .customization_v2
+                        .studio
+                        .artifact_sha256
+                        .clone()
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "expectedArtifactSha256": expected_sha,
+                        "approvedCapabilities": self.customization_v2.studio.requested_capabilities,
+                    })
+                    .to_string();
+                    if let Err(err) = self.enqueue_v2_http_request(
+                        "studio_v2_approve",
+                        "POST",
+                        path.clone(),
+                        Some(body),
+                        None,
+                    ) {
+                        error = Some(err);
+                    } else {
+                        self.customization_v2.studio.status_message =
+                            format!("Pending server response: POST {path}");
+                    }
+                }
+            }
+            IosAction::StudioV2Activate { release_id } => {
+                if release_id.trim().is_empty() {
+                    error = Some("studio_v2_release_id_required".to_owned());
+                } else {
+                    let path = client_transport::customization_v2::route_ui_v2_release_activate(
+                        release_id.trim(),
+                    );
+                    let expected_sha = self
+                        .customization_v2
+                        .studio
+                        .artifact_sha256
+                        .clone()
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "expectedArtifactSha256": expected_sha,
+                        "expectedConfigRevision": self.customization_v2.config_revision,
+                        "platform": "ios_wkwebview",
+                    })
+                    .to_string();
+                    if let Err(err) = self.enqueue_v2_http_request(
+                        "studio_v2_activate",
+                        "POST",
+                        path.clone(),
+                        Some(body),
+                        None,
+                    ) {
+                        error = Some(err);
+                    } else {
+                        self.customization_v2.studio.status_message =
+                            format!("Pending server response: POST {path}");
+                    }
+                }
+            }
+            IosAction::StudioV2Rollback => {
+                // Fail-closed: NEVER exit Safe Mode before real 2xx server response.
+                let body = serde_json::json!({
+                    "target": "lkg",
+                    "expectedConfigRevision": self.customization_v2.config_revision,
+                })
+                .to_string();
+                if let Err(err) = self.enqueue_v2_http_request(
+                    "studio_v2_rollback",
+                    "POST",
+                    client_transport::customization_v2::ROUTE_UI_V2_ROLLBACK.to_owned(),
+                    Some(body),
+                    None,
+                ) {
+                    error = Some(err);
+                } else {
+                    self.customization_v2.studio.status_message =
+                        "Pending server response: POST /v1/ui/v2/rollback".to_owned();
+                }
+            }
+            IosAction::ExtensionV2Toggle {
+                extension_id,
+                enabled,
+            } => {
+                let ext_id = extension_id.trim();
+                if ext_id.is_empty() {
+                    error = Some("extension_id_required".to_owned());
+                } else if enabled {
+                    let resolved = self
+                        .customization_v2
+                        .extensions
+                        .iter()
+                        .find(|e| e.extension_id == ext_id)
+                        .and_then(|e| {
+                            let rel = e
+                                .active_release_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?
+                                .to_owned();
+                            let sha = e
+                                .artifact_sha256
+                                .clone()
+                                .or_else(|| self.customization_v2.studio.artifact_sha256.clone())
+                                .unwrap_or_default();
+                            Some((rel, sha))
+                        });
+                    if let Some((release_id, expected_sha)) = resolved {
+                        let path = client_transport::customization_v2::route_ui_v2_release_activate(
+                            &release_id,
+                        );
+                        let body = serde_json::json!({
+                            "expectedArtifactSha256": expected_sha,
+                            "expectedConfigRevision": self.customization_v2.config_revision,
+                            "platform": "ios_wkwebview",
+                        })
+                        .to_string();
+                        if let Err(err) = self.enqueue_v2_http_request(
+                            "extension_v2_toggle",
+                            "POST",
+                            path.clone(),
+                            Some(body),
+                            None,
+                        ) {
+                            error = Some(err);
+                        } else {
+                            self.customization_v2.studio.status_message =
+                                format!("Pending server response: POST {path}");
+                        }
+                    } else {
+                        error = Some(format!("extension_active_release_id_missing:{ext_id}"));
+                    }
+                } else {
+                    let path =
+                        client_transport::customization_v2::route_ui_v2_extension_disable(ext_id);
+                    let body = serde_json::json!({
+                        "expectedConfigRevision": self.customization_v2.config_revision,
+                    })
+                    .to_string();
+                    if let Err(err) = self.enqueue_v2_http_request(
+                        "extension_v2_toggle",
+                        "POST",
+                        path.clone(),
+                        Some(body),
+                        None,
+                    ) {
+                        error = Some(err);
+                    } else {
+                        self.customization_v2.studio.status_message =
+                            format!("Pending server response: POST {path}");
+                    }
+                }
+            }
+            IosAction::ExtensionV2Revoke { extension_id } => {
+                let ext_id = extension_id.trim();
+                if ext_id.is_empty() {
+                    error = Some("extension_id_required".to_owned());
+                } else if let Some(release_id) = self
+                    .customization_v2
+                    .extensions
+                    .iter()
+                    .find(|e| e.extension_id == ext_id)
+                    .and_then(|e| e.active_release_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                {
+                    let path =
+                        client_transport::customization_v2::route_ui_v2_release_revoke(&release_id);
+                    let body = serde_json::json!({ "reason": "user_revoked" }).to_string();
+                    if let Err(err) = self.enqueue_v2_http_request(
+                        "extension_v2_revoke",
+                        "POST",
+                        path.clone(),
+                        Some(body),
+                        None,
+                    ) {
+                        error = Some(err);
+                    } else {
+                        self.customization_v2.studio.status_message =
+                            format!("Pending server response: POST {path}");
+                    }
+                } else {
+                    error = Some(format!("extension_active_release_id_missing:{ext_id}"));
+                }
+            }
+            IosAction::SyncV2 { since_revision } => {
+                if let Some(rev) = since_revision {
+                    let body = serde_json::json!({
+                        "deviceId": "ios-wkwebview",
+                        "platform": "ios_wkwebview",
+                        "appliedConfigRevision": rev,
+                        "appliedRevocationEpoch": self.customization_v2.revocation_epoch,
+                    })
+                    .to_string();
+                    if let Err(err) = self.enqueue_v2_http_request(
+                        "sync_v2",
+                        "POST",
+                        client_transport::customization_v2::ROUTE_UI_V2_DEVICES_SYNC.to_owned(),
+                        Some(body),
+                        None,
+                    ) {
+                        error = Some(err);
+                    } else {
+                        self.customization_v2.studio.status_message =
+                            "Pending server response: POST /v1/ui/v2/devices/sync".to_owned();
+                    }
+                } else if let Err(err) = self.enqueue_v2_http_request(
+                    "sync_v2",
+                    "GET",
+                    client_transport::customization_v2::ROUTE_UI_V2_STATE.to_owned(),
+                    None,
+                    None,
+                ) {
+                    error = Some(err);
+                } else {
+                    self.customization_v2.studio.status_message =
+                        "Pending server response: GET /v1/ui/v2/state".to_owned();
+                }
+            }
+            IosAction::LkgV2Promote { release_id: _ } => {
+                let body = serde_json::json!({
+                    "expectedConfigRevision": self.customization_v2.config_revision,
+                })
+                .to_string();
+                if let Err(err) = self.enqueue_v2_http_request(
+                    "lkg_v2_promote",
+                    "POST",
+                    client_transport::customization_v2::ROUTE_UI_V2_PROMOTE_LKG.to_owned(),
+                    Some(body),
+                    None,
+                ) {
+                    error = Some(err);
+                } else {
+                    self.customization_v2.studio.status_message =
+                        "Pending server response: POST /v1/ui/v2/lkg/promote".to_owned();
+                }
+            }
+            IosAction::CapabilityV2Execute {
+                extension_id,
+                capability,
+                payload_json,
+                message_id,
+            } => {
+                let ext_id = extension_id.trim();
+                let cap_id = capability.trim();
+                if ext_id.is_empty() || cap_id.is_empty() {
+                    error = Some("capability_v2_args_required".to_owned());
+                } else {
+                    let parsed_map = serde_json::from_str::<serde_json::Value>(&payload_json)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    let surface_id = parsed_map
+                        .get("surfaceId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let action_id = parsed_map
+                        .get("actionId")
+                        .and_then(serde_json::Value::as_str);
+                    let mut form_inputs = if !surface_id.is_empty() {
+                        self.customization_v2.collect_declarative_form_inputs(
+                            surface_id,
+                            ext_id,
+                            action_id,
+                            message_id.as_deref(),
+                        )
+                    } else {
+                        BTreeMap::new()
+                    };
+                    for (k, v) in parsed_map {
+                        if !matches!(k.as_str(), "surfaceId" | "actionId") {
+                            form_inputs.insert(k, v);
+                        }
+                    }
+                    let matched_msg = message_id
+                        .as_deref()
+                        .and_then(|mid| self.app.chat.messages.iter().find(|m| m.id == mid));
+                    let chat_id = self.app.chat.channel_id.clone();
+                    let action_ctx = client_ui_model::ActionExecutionContext {
+                        chat_id: chat_id.clone(),
+                        channel_id: self.app.chat.channel_id.clone(),
+                        message_id: message_id.clone(),
+                        message_text: matched_msg.map(|m| m.content.clone()),
+                        message_role: matched_msg.map(|m| match m.role {
+                            client_core::MessageRole::User => "user".to_owned(),
+                            client_core::MessageRole::Assistant => "assistant".to_owned(),
+                            client_core::MessageRole::System => "system".to_owned(),
+                        }),
+                        composer_text: Some(self.app.chat.draft_text.clone()),
+                        form_inputs,
+                        extension_local_state: self
+                            .customization_v2
+                            .extension_data_models
+                            .get(ext_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                    };
+                    let scope_key = message_id.as_ref().map(|mid| {
+                        client_ui_model::MessageExtensionScopeKey::new(
+                            self.app.session.scope.session_epoch,
+                            chat_id.clone().unwrap_or_else(|| "default".to_owned()),
+                            mid.clone(),
+                        )
+                    });
+                    match client_core::resolve_capability_execution_target(
+                        cap_id,
+                        None,
+                        &action_ctx,
+                    ) {
+                        Ok(client_core::CapabilityExecutionTarget::LocalUiAction(effect)) => {
+                            match effect {
+                                client_core::LocalUiActionEffect::InsertComposerText { text } => {
+                                    if self.app.chat.draft_text.is_empty() {
+                                        self.app.chat.draft_text = text;
+                                    } else {
+                                        self.app.chat.draft_text.push(' ');
+                                        self.app.chat.draft_text.push_str(&text);
+                                    }
+                                    self.customization_v2.studio.status_message =
+                                        format!("Inserted text into composer via {ext_id}");
+                                }
+                                client_core::LocalUiActionEffect::NavigateRoute { route } => {
+                                    self.customization_v2.studio.status_message =
+                                        format!("Navigated locally to route: {route}");
+                                }
+                            }
+                        }
+                        Ok(client_core::CapabilityExecutionTarget::ServerCapability {
+                            capability_id,
+                            payload,
+                            ..
+                        }) => {
+                            let release_sha256 = self
+                                .customization_v2
+                                .extensions
+                                .iter()
+                                .find(|e| e.extension_id == ext_id)
+                                .and_then(|e| e.artifact_sha256.clone())
+                                .or_else(|| self.customization_v2.studio.artifact_sha256.clone())
+                                .unwrap_or_default();
+                            let op_seq = self.next_capability_op_seq;
+                            self.next_capability_op_seq =
+                                self.next_capability_op_seq.saturating_add(1);
+                            let idempotency_key = format!(
+                                "ios-cap-op-{}-{op_seq}",
+                                self.app.session.scope.session_epoch
+                            );
+                            let body = serde_json::json!({
+                                "extensionId": ext_id,
+                                "capabilityId": capability_id,
+                                "releaseSha256": release_sha256,
+                                "artifactSha256": release_sha256,
+                                "configRevision": self.customization_v2.config_revision,
+                                "revocationEpoch": self.customization_v2.revocation_epoch,
+                                "payload": payload,
+                                "idempotencyKey": idempotency_key,
+                            })
+                            .to_string();
+                            self.last_capability_operation_id = Some(idempotency_key.clone());
+                            self.last_capability_request =
+                                Some((ext_id.to_owned(), capability_id, payload, scope_key));
+                            if let Err(err) = self.enqueue_v2_http_request(
+                                "capability_v2_execute",
+                                "POST",
+                                client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE
+                                    .to_owned(),
+                                Some(body),
+                                Some(idempotency_key),
+                            ) {
+                                error = Some(err);
+                            } else {
+                                self.customization_v2.studio.status_message =
+                                    "Pending server response: POST /v1/ui/v2/capabilities/execute"
+                                        .to_owned();
+                            }
+                        }
+                        Err(err) => {
+                            error = Some(err);
+                        }
+                    }
+                }
+            }
+            IosAction::ConfirmCapabilityV2 { challenge_id } => {
+                match self
+                    .customization_v2
+                    .begin_confirm_capability(challenge_id.trim())
+                {
+                    Ok(pending) => {
+                        let stable_op_id = pending.stable_operation_id().to_owned();
+                        let body = serde_json::json!({
+                            "challengeId": pending.challenge_id,
+                            "extensionId": pending.extension_id,
+                            "capabilityId": pending.capability_id,
+                            "artifactSha256": pending.artifact_sha256,
+                            "payloadSha256": pending.payload_sha256,
+                            "configRevision": pending.config_revision,
+                            "revocationEpoch": pending.revocation_epoch,
+                            "operationId": stable_op_id,
+                        })
+                        .to_string();
+                        if let Err(err) = self.enqueue_v2_http_request(
+                            "capability_v2_confirm",
+                            "POST",
+                            client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_CONFIRM
+                                .to_owned(),
+                            Some(body),
+                            (!stable_op_id.is_empty()).then_some(stable_op_id),
+                        ) {
+                            let gen_now = self.customization_v2.confirmation_guard.generation();
+                            let _ = self
+                                .customization_v2
+                                .confirmation_guard
+                                .fail_in_flight(gen_now);
+                            error = Some(err);
+                        } else {
+                            self.customization_v2.studio.status_message =
+                                "Pending server response: POST /v1/ui/v2/capabilities/confirm"
+                                    .to_owned();
+                        }
+                    }
+                    Err(err) => {
+                        error = Some(err);
+                    }
+                }
+            }
+            IosAction::CancelCapabilityConfirmV2 => {
+                let _ = self.customization_v2.cancel_pending_confirmation();
+                self.customization_v2.studio.status_message =
+                    "Capability confirmation cancelled by user".to_owned();
+            }
+            IosAction::SetDeclarativeFormInputV2 {
+                surface_id,
+                extension_id,
+                node_id,
+                field_name,
+                action_id,
+                message_id,
+                value_json,
+            } => {
+                let val: serde_json::Value = serde_json::from_str(&value_json)
+                    .unwrap_or_else(|_| serde_json::Value::String(value_json.clone()));
+                let fname = if field_name.trim().is_empty() {
+                    node_id.as_str()
+                } else {
+                    field_name.as_str()
+                };
+                if let Err(err) = self.customization_v2.set_declarative_form_input(
+                    &surface_id,
+                    &extension_id,
+                    &node_id,
+                    fname,
+                    message_id.as_deref(),
+                    action_id.as_deref(),
+                    val,
+                ) {
+                    error = Some(format!("declarative_form_input_rejected:{err}"));
+                }
+            }
+            IosAction::FetchCapabilityReceiptV2 { operation_key } => {
+                match client_transport::customization_v2::build_capability_receipt_request(
+                    &operation_key,
+                ) {
+                    Ok(req) => {
+                        if let Err(err) = self.enqueue_v2_http_request(
+                            "capability_v2_receipt",
+                            &req.method,
+                            req.path.clone(),
+                            None,
+                            None,
+                        ) {
+                            error = Some(err);
+                        } else {
+                            self.customization_v2.studio.status_message =
+                                format!("Pending server response: {} {}", req.method, req.path);
+                        }
+                    }
+                    Err(err) => {
+                        error = Some(format!("capability_receipt_operation_key_invalid:{err}"));
+                    }
+                }
             }
         }
 
@@ -2764,6 +3942,18 @@ impl IosSession {
                     if session_epoch != current_epoch {
                         continue;
                     }
+                    if let Some(op) = request_kind.strip_prefix("v2:") {
+                        let ok = self.reconcile_v2_http_response(&identity, op, status, &body);
+                        summaries.push(IosPolledEventSummary {
+                            kind: if ok {
+                                "customization_v2_reconciled".to_owned()
+                            } else {
+                                "customization_v2_rejected".to_owned()
+                            },
+                            detail: Some(format!("{op}:{status}")),
+                        });
+                        continue;
+                    }
                     self.parity.identity = self.identity_envelope();
                     if self
                         .parity
@@ -3188,7 +4378,10 @@ mod r11_security_effect_fencing_tests {
             acknowledged_url_overflow: false,
         });
         assert!(after_wrong_sid.purge_secret_store);
-        assert_eq!(after_wrong_sid.purge_kv_prefixes, vec!["tenant_a:".to_owned()]);
+        assert_eq!(
+            after_wrong_sid.purge_kv_prefixes,
+            vec!["tenant_a:".to_owned()]
+        );
 
         let after_valid_sid = session.ack_security_effects(&IosSecurityEffectsAck {
             session_instance_id: batch.session_instance_id.clone(),

@@ -1,16 +1,27 @@
 import Foundation
 import WebKit
 
-/// Serves locally generated, zero-React Rust-authored DOM over the custom `aiagent-app://` scheme
-/// and blocks all arbitrary external WebView navigations via `WKNavigationDelegate`.
+/// Serves locally generated, zero-React Rust-authored DOM, CSS, and JS over the custom
+/// `aiagent-app://` scheme (enforcing hardened CSP with zero `'unsafe-inline'`) and blocks
+/// all arbitrary external WebView navigations via `WKNavigationDelegate`.
 final class LocalSchemeHandler: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
     static let scheme = "aiagent-app"
     static let shellEntryURL = URL(string: "aiagent-app://shell/index.html")!
+    static let shellCssURL = URL(string: "aiagent-app://shell/app.css")!
+    static let shellJsURL = URL(string: "aiagent-app://shell/app.js")!
 
     private let renderHTML: @MainActor () -> String
+    private let renderCSS: @MainActor () -> String
+    private let renderJS: @MainActor () -> String
 
-    init(renderHTML: @escaping @MainActor () -> String) {
+    init(
+        renderHTML: @escaping @MainActor () -> String,
+        renderCSS: @escaping @MainActor () -> String = { "" },
+        renderJS: @escaping @MainActor () -> String = { "" }
+    ) {
         self.renderHTML = renderHTML
+        self.renderCSS = renderCSS
+        self.renderJS = renderJS
         super.init()
     }
 
@@ -29,11 +40,29 @@ final class LocalSchemeHandler: NSObject, WKURLSchemeHandler, WKNavigationDelega
         }
 
         Task { @MainActor in
-            let html = self.renderHTML()
-            let data = Data(html.utf8)
-            let response = URLResponse(
+            let (body, mimeType): (String, String)
+            switch url.path {
+            case "/app.css":
+                (body, mimeType) = (self.renderCSS(), "text/css")
+            case "/app.js":
+                (body, mimeType) = (self.renderJS(), "application/javascript")
+            default:
+                (body, mimeType) = (self.renderHTML(), "text/html")
+            }
+            let data = Data(body.utf8)
+            let headers: [String: String] = [
+                "Content-Type": "\(mimeType); charset=utf-8",
+                "Content-Length": "\(data.count)",
+                "Content-Security-Policy": "default-src 'none'; style-src aiagent-app:; script-src aiagent-app:; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';",
+            ]
+            let response = HTTPURLResponse(
                 url: url,
-                mimeType: "text/html",
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            ) ?? URLResponse(
+                url: url,
+                mimeType: mimeType,
                 expectedContentLength: data.count,
                 textEncodingName: "utf-8"
             )
