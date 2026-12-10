@@ -783,6 +783,29 @@ pub fn verify_capability_receipt_json(
 
 /// Parses an HTTP 409 `USER_CONFIRMATION_REQUIRED` JSON error body into a
 /// [`CapabilityConfirmChallenge`]. Supports both top-level and `detail`/`error`-nested shapes.
+/// Extracts a normalized error code from FastAPI (`{"detail": {"error": ...}}`) or
+/// top-level (`{"error": ...}` / `{"code": ...}`) JSON error payloads.
+#[must_use]
+pub fn extract_v2_error_code(body: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let container = parsed
+        .get("detail")
+        .filter(|v| v.is_object())
+        .or_else(|| parsed.get("error").filter(|v| v.is_object()))
+        .unwrap_or(&parsed);
+    container
+        .get("error")
+        .and_then(Value::as_str)
+        .or_else(|| container.get("code").and_then(Value::as_str))
+        .or_else(|| parsed.get("code").and_then(Value::as_str))
+        .or_else(|| parsed.get("error").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Parses an HTTP 409 `USER_CONFIRMATION_REQUIRED` / `CONFIRMATION_REQUIRED` JSON error body
+/// into a [`CapabilityConfirmChallenge`]. Supports both top-level and `detail`/`error`-nested shapes.
 #[must_use]
 pub fn parse_confirmation_challenge_from_error(
     status: u16,
@@ -798,17 +821,214 @@ pub fn parse_confirmation_challenge_from_error(
         .or_else(|| parsed.get("error").filter(|v| v.is_object()))
         .unwrap_or(&parsed);
     let code = container
-        .get("code")
+        .get("error")
         .and_then(Value::as_str)
+        .or_else(|| container.get("code").and_then(Value::as_str))
         .or_else(|| parsed.get("code").and_then(Value::as_str))
         .or_else(|| parsed.get("error").and_then(Value::as_str))?;
-    if code != "USER_CONFIRMATION_REQUIRED" {
+    if code != "USER_CONFIRMATION_REQUIRED" && code != "CONFIRMATION_REQUIRED" {
         return None;
     }
     let challenge_val = container
         .get("confirmationChallenge")
         .or_else(|| parsed.get("confirmationChallenge"))?;
     serde_json::from_value::<CapabilityConfirmChallenge>(challenge_val.clone()).ok()
+}
+
+/// Strict error-code classification for HTTP 409 responses from `POST /v1/ui/v2/capabilities/execute`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V2Capability409Classification {
+    /// Non-executed challenge requiring explicit Trusted Shell confirmation before retry.
+    ConfirmationRequired(Box<CapabilityConfirmChallenge>),
+    /// Ambiguous / in-progress / outcome-unknown / unrecognized 409: MUST preserve unresolved lock.
+    PreserveLockUnknown {
+        code: Option<String>,
+        reason: String,
+    },
+    /// Definitive conflict where no ambiguous in-flight side effect remains.
+    DefinitiveFailure { code: String, reason: String },
+}
+
+/// Classifies an HTTP 409 response from `POST /v1/ui/v2/capabilities/execute` fail-closed.
+///
+/// `IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_OUTCOME_UNKNOWN`, `STALE_EXECUTION_LEASE`,
+/// malformed confirmation challenges, and missing/unrecognized error codes all map to
+/// [`V2Capability409Classification::PreserveLockUnknown`] so callers never release an
+/// unresolved persistence lock blindly.
+#[must_use]
+pub fn classify_v2_capability_409_error(body: &str) -> V2Capability409Classification {
+    if let Some(challenge) = parse_confirmation_challenge_from_error(409, body) {
+        return V2Capability409Classification::ConfirmationRequired(Box::new(challenge));
+    }
+    let Some(code) = extract_v2_error_code(body) else {
+        return V2Capability409Classification::PreserveLockUnknown {
+            code: None,
+            reason: "capability-execute HTTP 409 missing structured error code (fail-closed lock preserved)".to_owned(),
+        };
+    };
+    match code.as_str() {
+        "IDEMPOTENCY_IN_PROGRESS" | "IDEMPOTENCY_OUTCOME_UNKNOWN" | "STALE_EXECUTION_LEASE" => {
+            V2Capability409Classification::PreserveLockUnknown {
+                reason: format!(
+                    "capability-execute HTTP 409 {code}: unresolved lock preserved until receipt reconciliation"
+                ),
+                code: Some(code),
+            }
+        }
+        "USER_CONFIRMATION_REQUIRED" | "CONFIRMATION_REQUIRED" => {
+            V2Capability409Classification::PreserveLockUnknown {
+                reason: format!(
+                    "capability-execute HTTP 409 {code} had invalid/missing confirmationChallenge (fail-closed lock preserved)"
+                ),
+                code: Some(code),
+            }
+        }
+        "IDEMPOTENCY_KEY_CONFLICT"
+        | "IDEMPOTENCY_RECONCILED_NOT_EXECUTED"
+        | "IDEMPOTENCY_OPERATION_FAILED"
+        | "CONFIRMATION_INVALID"
+        | "CONFIRMATION_ALREADY_USED"
+        | "CONFIRMATION_EXPIRED"
+        | "CONFIRMATION_SESSION_MISMATCH"
+        | "ARTIFACT_DIGEST_MISMATCH"
+        | "REVOCATION_EPOCH_MISMATCH"
+        | "CONFIG_REVISION_CONFLICT"
+        | "NO_ACTIVE_SNAPSHOT"
+        | "APPROVAL_REQUIRED"
+        | "CAPABILITY_PERMISSION_DENIED"
+        | "EXTENSION_REVOKED"
+        | "EXTENSION_DISABLED" => V2Capability409Classification::DefinitiveFailure {
+            reason: format!("capability-execute conflict (HTTP 409 {code})"),
+            code,
+        },
+        _ => V2Capability409Classification::PreserveLockUnknown {
+            reason: format!(
+                "capability-execute HTTP 409 unrecognized code '{code}' (fail-closed lock preserved)"
+            ),
+            code: Some(code),
+        },
+    }
+}
+
+/// Validates an HTTP 2xx JSON response from `POST /v1/ui/v2/capabilities/execute` before
+/// settling an idempotent operation as `Succeeded`.
+///
+/// Verifies:
+/// 1. Top-level JSON object schema with an explicit success indicator (`ok: true` or
+///    canonical success `status`) and no non-empty `error` field.
+/// 2. Structured object payload under `result` or `output`.
+/// 3. Strict operation identity match (`extensionId`, `capabilityId`, and for side effects
+///    `operationId` / `idempotencyKey` matching `expected_operation_id`).
+pub fn validate_v2_capability_2xx_response(
+    expected_extension_id: &str,
+    expected_capability_id: &str,
+    expected_operation_id: Option<&str>,
+    is_side_effect: bool,
+    val: &Value,
+) -> Result<(), String> {
+    let Some(obj) = val.as_object() else {
+        return Err("capability-execute 2xx response must be a JSON object".to_owned());
+    };
+    if let Some(err_val) = obj.get("error")
+        && !err_val.is_null()
+        && err_val.as_str().is_none_or(|s| !s.trim().is_empty())
+    {
+        return Err("capability-execute 2xx response contained non-empty error field".to_owned());
+    }
+
+    let ok_flag = match obj.get("ok") {
+        Some(Value::Bool(true)) => Some(true),
+        Some(Value::Bool(false)) => {
+            return Err("capability-execute 2xx response reported ok=false".to_owned());
+        }
+        Some(_) => {
+            return Err("capability-execute 2xx response had non-boolean ok field".to_owned());
+        }
+        None => None,
+    };
+
+    let status_ok = match obj.get("status") {
+        Some(Value::String(s)) => {
+            let norm = s.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "ok" | "succeeded" | "executed" | "completed") {
+                Some(true)
+            } else {
+                return Err(format!(
+                    "capability-execute 2xx response reported non-success status '{s}'"
+                ));
+            }
+        }
+        Some(_) => {
+            return Err("capability-execute 2xx response had non-string status field".to_owned());
+        }
+        None => None,
+    };
+
+    if ok_flag != Some(true) && status_ok != Some(true) {
+        return Err(
+            "capability-execute 2xx response missing explicit success state (ok=true or success status)"
+                .to_owned(),
+        );
+    }
+
+    let payload_obj = obj.get("result").or_else(|| obj.get("output"));
+    if !payload_obj.is_some_and(Value::is_object) {
+        return Err(
+            "capability-execute 2xx response missing structured object result/output".to_owned(),
+        );
+    }
+
+    let resp_ext = obj
+        .get("extensionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "capability-execute 2xx response missing extensionId identity".to_owned()
+        })?;
+    if resp_ext != expected_extension_id.trim() {
+        return Err(format!(
+            "capability-execute 2xx response extensionId mismatch (expected '{}', got '{resp_ext}')",
+            expected_extension_id.trim()
+        ));
+    }
+
+    let resp_cap = obj
+        .get("capabilityId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "capability-execute 2xx response missing capabilityId identity".to_owned()
+        })?;
+    if resp_cap != expected_capability_id.trim() {
+        return Err(format!(
+            "capability-execute 2xx response capabilityId mismatch (expected '{}', got '{resp_cap}')",
+            expected_capability_id.trim()
+        ));
+    }
+
+    if is_side_effect
+        && let Some(expected_op) = expected_operation_id.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let resp_op = obj
+            .get("operationId")
+            .or_else(|| obj.get("idempotencyKey"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "capability-execute 2xx side-effect response missing operationId identity"
+                    .to_owned()
+            })?;
+        if resp_op != expected_op {
+            return Err(format!(
+                "capability-execute 2xx response operationId mismatch (expected '{expected_op}', got '{resp_op}')"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 // ============================================================================
@@ -943,10 +1163,12 @@ pub mod native_client {
                 .bytes()
                 .map_err(|e| TransportError::Io(redact_secret_text(&e.to_string())))?;
             if !(200..300).contains(&status) {
-                let message = redact_secret_text(&String::from_utf8_lossy(&resp_bytes));
+                let raw = String::from_utf8_lossy(&resp_bytes);
+                let code = extract_v2_error_code(&raw);
+                let message = redact_secret_text(&raw);
                 return Err(TransportError::HttpStatus {
                     status,
-                    code: None,
+                    code,
                     message,
                 });
             }

@@ -5137,3 +5137,377 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
     );
     assert!(!decoded_mig.scoped_completed_gen.contains_key(&scope_b));
 }
+
+#[test]
+fn r12_hotfix_v2_capability_409_classification_2xx_validation_and_session_fencing() {
+    use client_app_web::browser_executor::{
+        apply_v2_capability_execute_response_fenced, begin_v2_capability_idempotent_op,
+        decode_persisted_idempotency_state_json, merge_and_encode_unresolved_snapshots_at,
+    };
+    use client_core::{OperationOutcome, ReconciliationUiStatus};
+
+    let t0 = 1_770_000_000_000u64;
+    let release_sha = "a".repeat(64);
+    let payload = serde_json::json!({"chatId": "chat-hf1"});
+
+    // 1. HTTP 409 IDEMPOTENCY_IN_PROGRESS & IDEMPOTENCY_OUTCOME_UNKNOWN MUST preserve persistent lock
+    for (idx, code) in [
+        "IDEMPOTENCY_IN_PROGRESS",
+        "IDEMPOTENCY_OUTCOME_UNKNOWN",
+        "STALE_EXECUTION_LEASE",
+        "UNKNOWN_FUTURE_409_CODE",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut ctrl = authed_controller("tenant-hf", "user-hf", "ws-hf");
+        let epoch = ctrl.state.session.scope.session_epoch;
+        let cap_payload = serde_json::json!({"chatId": format!("chat-409-{idx}")});
+        let (handle, _exp) = begin_v2_capability_idempotent_op(
+            &mut ctrl,
+            "ext.context-meter",
+            "context.compact.run",
+            &release_sha,
+            1,
+            &cap_payload,
+            t0 + idx as u64 * 10,
+        )
+        .expect("begin op");
+
+        let body_409 = serde_json::json!({
+            "detail": {
+                "error": code,
+                "idempotencyKey": handle.key
+            }
+        })
+        .to_string();
+
+        let res = apply_v2_capability_execute_response_fenced(
+            &mut ctrl,
+            epoch,
+            Some(&handle),
+            "ext.context-meter",
+            "context.compact.run",
+            &handle.key,
+            true,
+            &cap_payload,
+            None,
+            409,
+            &body_409,
+            t0 + idx as u64 * 10 + 1,
+        )
+        .expect("epoch matched");
+        assert!(
+            res.is_none(),
+            "HTTP 409 {code} MUST NOT prune unresolved persistence lock"
+        );
+        let op = ctrl
+            .state
+            .idempotency
+            .get(&handle.scoped_op)
+            .expect("tracked op must remain");
+        assert!(
+            matches!(op.outcome, OperationOutcome::UnknownNeedsReconciliation { .. }),
+            "HTTP 409 {code} must transition to UnknownNeedsReconciliation, got {:?}",
+            op.outcome
+        );
+        assert_eq!(
+            ctrl.state.workspace.safe_start.reconciliation_status,
+            ReconciliationUiStatus::UnknownLocked
+        );
+        // Persisted storage MUST retain the unresolved lock
+        let encoded = merge_and_encode_unresolved_snapshots_at(
+            None,
+            &ctrl,
+            res.as_deref(),
+            t0 + idx as u64 * 10 + 2,
+        )
+        .expect("encode")
+        .expect("non-empty unresolved storage");
+        let decoded = decode_persisted_idempotency_state_json(&encoded).expect("decode");
+        assert_eq!(decoded.unresolved.len(), 1);
+        assert_eq!(decoded.unresolved[0].idempotency_key, handle.key);
+
+        // Blind retry MUST remain blocked
+        assert!(
+            begin_v2_capability_idempotent_op(
+                &mut ctrl,
+                "ext.context-meter",
+                "context.compact.run",
+                &release_sha,
+                1,
+                &cap_payload,
+                t0 + idx as u64 * 10 + 3,
+            )
+            .is_err(),
+            "HTTP 409 {code} must keep operation locked against blind retry"
+        );
+    }
+
+    // 2. HTTP 409 IDEMPOTENCY_KEY_CONFLICT -> FailedDefinitive (terminal, not Unknown)
+    {
+        let mut ctrl = authed_controller("tenant-hf", "user-hf", "ws-hf");
+        let epoch = ctrl.state.session.scope.session_epoch;
+        let (handle, _exp) = begin_v2_capability_idempotent_op(
+            &mut ctrl,
+            "ext.context-meter",
+            "context.compact.run",
+            &release_sha,
+            1,
+            &payload,
+            t0 + 100,
+        )
+        .expect("begin op");
+        let body_409 = serde_json::json!({
+            "detail": { "error": "IDEMPOTENCY_KEY_CONFLICT" }
+        })
+        .to_string();
+        let res = apply_v2_capability_execute_response_fenced(
+            &mut ctrl,
+            epoch,
+            Some(&handle),
+            "ext.context-meter",
+            "context.compact.run",
+            &handle.key,
+            true,
+            &payload,
+            None,
+            409,
+            &body_409,
+            t0 + 101,
+        )
+        .expect("epoch matched");
+        assert_eq!(res.as_deref(), Some(handle.scoped_op.as_str()));
+        let op = ctrl.state.idempotency.get(&handle.scoped_op).unwrap();
+        assert!(matches!(
+            op.outcome,
+            OperationOutcome::FailedDefinitive {
+                http_status: Some(409),
+                ..
+            }
+        ));
+    }
+
+    // 3. HTTP 2xx strict validation: invalid schema / ok=false / wrong extensionId / wrong capabilityId / wrong or missing operationId MUST NOT settle Succeeded!
+    let bad_2xx_cases: Vec<(&str, serde_json::Value)> = vec![
+        ("empty_object", serde_json::json!({})),
+        (
+            "ok_false",
+            serde_json::json!({
+                "ok": false,
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "operationId": "PLACEHOLDER",
+                "result": {"compacted": true}
+            }),
+        ),
+        (
+            "status_failed",
+            serde_json::json!({
+                "status": "failed",
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "operationId": "PLACEHOLDER",
+                "result": {"compacted": true}
+            }),
+        ),
+        (
+            "non_empty_error",
+            serde_json::json!({
+                "ok": true,
+                "error": "partial_failure",
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "operationId": "PLACEHOLDER",
+                "result": {"compacted": true}
+            }),
+        ),
+        (
+            "missing_result_object",
+            serde_json::json!({
+                "ok": true,
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "operationId": "PLACEHOLDER",
+                "result": "not-an-object"
+            }),
+        ),
+        (
+            "wrong_extension_id",
+            serde_json::json!({
+                "ok": true,
+                "extensionId": "ext.other",
+                "capabilityId": "context.compact.run",
+                "operationId": "PLACEHOLDER",
+                "result": {"compacted": true}
+            }),
+        ),
+        (
+            "wrong_capability_id",
+            serde_json::json!({
+                "ok": true,
+                "extensionId": "ext.context-meter",
+                "capabilityId": "chat.messages.send",
+                "operationId": "PLACEHOLDER",
+                "result": {"compacted": true}
+            }),
+        ),
+        (
+            "missing_operation_id",
+            serde_json::json!({
+                "ok": true,
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "result": {"compacted": true}
+            }),
+        ),
+        (
+            "wrong_operation_id",
+            serde_json::json!({
+                "ok": true,
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "operationId": "different-op-id",
+                "result": {"compacted": true}
+            }),
+        ),
+    ];
+
+    for (idx, (label, mut body)) in bad_2xx_cases.into_iter().enumerate() {
+        let mut ctrl = authed_controller("tenant-hf", "user-hf", "ws-hf");
+        let epoch = ctrl.state.session.scope.session_epoch;
+        let cap_payload = serde_json::json!({"chatId": format!("chat-2xx-bad-{idx}")});
+        let (handle, _exp) = begin_v2_capability_idempotent_op(
+            &mut ctrl,
+            "ext.context-meter",
+            "context.compact.run",
+            &release_sha,
+            1,
+            &cap_payload,
+            t0 + 200 + idx as u64 * 10,
+        )
+        .expect("begin op");
+        if body.get("operationId").and_then(|v| v.as_str()) == Some("PLACEHOLDER") {
+            body["operationId"] = serde_json::Value::String(handle.key.clone());
+        }
+        let res = apply_v2_capability_execute_response_fenced(
+            &mut ctrl,
+            epoch,
+            Some(&handle),
+            "ext.context-meter",
+            "context.compact.run",
+            &handle.key,
+            true,
+            &cap_payload,
+            None,
+            200,
+            &body.to_string(),
+            t0 + 201 + idx as u64 * 10,
+        )
+        .expect("epoch matched");
+        assert!(
+            res.is_none(),
+            "Bad 2xx case '{label}' MUST preserve unresolved persistence lock"
+        );
+        let op = ctrl.state.idempotency.get(&handle.scoped_op).unwrap();
+        assert!(
+            matches!(
+                op.outcome,
+                OperationOutcome::ProtocolErrorAfterPossibleCommit { http_status: 200, .. }
+            ),
+            "Bad 2xx case '{label}' must settle to ProtocolErrorAfterPossibleCommit, got {:?}",
+            op.outcome
+        );
+        assert_eq!(
+            ctrl.state.workspace.safe_start.reconciliation_status,
+            ReconciliationUiStatus::UnknownLocked
+        );
+    }
+
+    // 4. Valid HTTP 200 canonical envelope settles cleanly to Succeeded
+    {
+        let mut ctrl = authed_controller("tenant-hf", "user-hf", "ws-hf");
+        let epoch = ctrl.state.session.scope.session_epoch;
+        let (handle, _exp) = begin_v2_capability_idempotent_op(
+            &mut ctrl,
+            "ext.context-meter",
+            "context.compact.run",
+            &release_sha,
+            1,
+            &payload,
+            t0 + 500,
+        )
+        .expect("begin op");
+        let good_200 = serde_json::json!({
+            "ok": true,
+            "extensionId": "ext.context-meter",
+            "capabilityId": "context.compact.run",
+            "operationId": handle.key,
+            "revocationEpoch": 1,
+            "result": {"compacted": true, "taskId": "task-123"}
+        })
+        .to_string();
+        let res = apply_v2_capability_execute_response_fenced(
+            &mut ctrl,
+            epoch,
+            Some(&handle),
+            "ext.context-meter",
+            "context.compact.run",
+            &handle.key,
+            true,
+            &payload,
+            None,
+            200,
+            &good_200,
+            t0 + 501,
+        )
+        .expect("epoch matched");
+        assert_eq!(res.as_deref(), Some(handle.scoped_op.as_str()));
+        let op = ctrl.state.idempotency.get(&handle.scoped_op).unwrap();
+        assert!(matches!(op.outcome, OperationOutcome::Succeeded { .. }));
+    }
+
+    // 5. Session fencing: stale epoch response MUST NOT mutate idempotency or UI state
+    {
+        let mut ctrl = authed_controller("tenant-hf", "user-hf", "ws-hf");
+        let stale_epoch = ctrl.state.session.scope.session_epoch;
+        let (handle, _exp) = begin_v2_capability_idempotent_op(
+            &mut ctrl,
+            "ext.context-meter",
+            "context.compact.run",
+            &release_sha,
+            1,
+            &payload,
+            t0 + 600,
+        )
+        .expect("begin op");
+        // Advance session epoch (simulating logout/re-login or account switch)
+        ctrl.state.session.scope.session_epoch = stale_epoch + 1;
+        let good_200 = serde_json::json!({
+            "ok": true,
+            "extensionId": "ext.context-meter",
+            "capabilityId": "context.compact.run",
+            "operationId": handle.key,
+            "result": {"compacted": true}
+        })
+        .to_string();
+        let res = apply_v2_capability_execute_response_fenced(
+            &mut ctrl,
+            stale_epoch,
+            Some(&handle),
+            "ext.context-meter",
+            "context.compact.run",
+            &handle.key,
+            true,
+            &payload,
+            None,
+            200,
+            &good_200,
+            t0 + 601,
+        );
+        assert_eq!(res, Err("stale_session_epoch"));
+        // Operation outcome must remain untouched (still InFlight, NOT Succeeded)
+        let op = ctrl.state.idempotency.get(&handle.scoped_op).unwrap();
+        assert!(matches!(op.outcome, OperationOutcome::Pending));
+    }
+}

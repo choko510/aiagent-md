@@ -2561,6 +2561,240 @@ pub fn record_v2_capability_expectation(
         .set_v2_capability_expectation(logical_op_id, expectation)
 }
 
+/// Outcome of classifying a Customization V2 `POST /v1/ui/v2/capabilities/execute` HTTP response
+/// against strict 2xx schema/identity/success validation and error-code-aware HTTP 409 rules.
+#[derive(Debug, Clone, PartialEq)]
+pub enum V2CapabilityExecuteSettlementDecision {
+    /// HTTP 2xx passed JSON, schema, success-state, and operation-identity checks.
+    Succeeded(serde_json::Value),
+    /// HTTP 409 `USER_CONFIRMATION_REQUIRED` / `CONFIRMATION_REQUIRED` with valid challenge.
+    ConfirmationRequired(Box<client_transport::CapabilityConfirmChallenge>),
+    /// Side-effect outcome is unknown or in-progress (including 409 `IDEMPOTENCY_IN_PROGRESS` /
+    /// `IDEMPOTENCY_OUTCOME_UNKNOWN` / `STALE_EXECUTION_LEASE` / unrecognized 409, 408/429/5xx,
+    /// invalid JSON, or 2xx schema/identity/success violation): MUST preserve unresolved lock.
+    PreserveLock {
+        settlement: WorkspaceIdempotencySettlement,
+        reason: String,
+    },
+    /// Definitive non-ambiguous failure (e.g. 409 `IDEMPOTENCY_KEY_CONFLICT`, 400/403/404/422).
+    FailedDefinitive { http_status: u16, reason: String },
+}
+
+/// Pure, session-independent classifier for `POST /v1/ui/v2/capabilities/execute` HTTP responses.
+#[must_use]
+pub fn classify_v2_capability_execute_response(
+    status: u16,
+    raw_body: &str,
+    expected_extension_id: &str,
+    expected_capability_id: &str,
+    expected_operation_id: Option<&str>,
+    is_side_effect: bool,
+) -> V2CapabilityExecuteSettlementDecision {
+    if (200..300).contains(&status) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_body) else {
+            let reason = format!("capability-execute returned invalid JSON on HTTP {status}");
+            return V2CapabilityExecuteSettlementDecision::PreserveLock {
+                settlement: WorkspaceIdempotencySettlement::ProtocolErrorAfterPossibleCommit {
+                    http_status: status,
+                    reason: reason.clone(),
+                },
+                reason,
+            };
+        };
+        if let Err(err) = client_transport::validate_v2_capability_2xx_response(
+            expected_extension_id,
+            expected_capability_id,
+            expected_operation_id,
+            is_side_effect,
+            &val,
+        ) {
+            let reason =
+                format!("capability-execute HTTP {status} response validation failed: {err}");
+            return V2CapabilityExecuteSettlementDecision::PreserveLock {
+                settlement: WorkspaceIdempotencySettlement::ProtocolErrorAfterPossibleCommit {
+                    http_status: status,
+                    reason: reason.clone(),
+                },
+                reason,
+            };
+        }
+        return V2CapabilityExecuteSettlementDecision::Succeeded(val);
+    }
+
+    if status == 409 {
+        return match client_transport::classify_v2_capability_409_error(raw_body) {
+            client_transport::V2Capability409Classification::ConfirmationRequired(challenge) => {
+                V2CapabilityExecuteSettlementDecision::ConfirmationRequired(challenge)
+            }
+            client_transport::V2Capability409Classification::PreserveLockUnknown {
+                reason, ..
+            } => V2CapabilityExecuteSettlementDecision::PreserveLock {
+                settlement: WorkspaceIdempotencySettlement::Unknown {
+                    reason: reason.clone(),
+                },
+                reason,
+            },
+            client_transport::V2Capability409Classification::DefinitiveFailure { reason, .. } => {
+                V2CapabilityExecuteSettlementDecision::FailedDefinitive {
+                    http_status: 409,
+                    reason,
+                }
+            }
+        };
+    }
+
+    let msg = format!("capability-execute failed (HTTP {status}): {raw_body}");
+    let is_unknown_status = status == 408 || status == 429 || status >= 500;
+    if is_unknown_status {
+        V2CapabilityExecuteSettlementDecision::PreserveLock {
+            settlement: WorkspaceIdempotencySettlement::Unknown {
+                reason: msg.clone(),
+            },
+            reason: msg,
+        }
+    } else {
+        V2CapabilityExecuteSettlementDecision::FailedDefinitive {
+            http_status: status,
+            reason: msg,
+        }
+    }
+}
+
+/// Applies a session-fenced `POST /v1/ui/v2/capabilities/execute` HTTP response to `ctrl`.
+///
+/// Returns `Ok(Some(settled_op_id))` when the tracked operation settled to a terminal/retryable
+/// state that may be pruned from unresolved storage, `Ok(None)` when the unresolved lock MUST
+/// remain persisted (or no side-effect handle exists), and `Err("stale_session_epoch")` when
+/// `session_epoch` no longer matches (zero state mutations performed).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_v2_capability_execute_response_fenced(
+    ctrl: &mut WebAppController,
+    expected_epoch: u64,
+    handle: Option<&WorkspaceIdempotencyHandle>,
+    extension_id: &str,
+    capability_id: &str,
+    stable_op_id: &str,
+    is_side_effect: bool,
+    payload: &serde_json::Value,
+    message_scope: Option<&client_transport::client_ui_model::MessageExtensionScopeKey>,
+    status: u16,
+    raw_body: &str,
+    now_ms: u64,
+) -> Result<Option<String>, &'static str> {
+    if !ctrl.state.session.is_authenticated()
+        || !ctrl.state.session.scope.matches_session_epoch(expected_epoch)
+    {
+        return Err("stale_session_epoch");
+    }
+
+    match classify_v2_capability_execute_response(
+        status,
+        raw_body,
+        extension_id,
+        capability_id,
+        Some(stable_op_id),
+        is_side_effect,
+    ) {
+        V2CapabilityExecuteSettlementDecision::Succeeded(val) => {
+            let settled_id = if let Some(h) = handle {
+                settle_workspace_idempotent_op(
+                    ctrl,
+                    h,
+                    &WorkspaceIdempotencySettlement::Succeeded,
+                    now_ms,
+                );
+                Some(h.scoped_op.clone())
+            } else {
+                None
+            };
+            let result_val = val
+                .get("result")
+                .or_else(|| val.get("output"))
+                .unwrap_or(&val);
+            if let Some(sk) = message_scope
+                && (sk.session_epoch != ctrl.state.session.scope.session_epoch
+                    || !ctrl.state.chat.messages.iter().any(|m| m.id == sk.message_id))
+            {
+                return Ok(settled_id);
+            }
+            if let Some(active) = ctrl.customization_v2.pending_confirmation_state.active()
+                && active.operation_identity.operation_id == stable_op_id
+            {
+                let active_gen = ctrl.customization_v2.active_confirmation_generation();
+                let _ = ctrl.customization_v2.complete_pending_confirmation(active_gen);
+            }
+            if let Err(err) = ctrl.customization_v2.apply_capability_result(
+                extension_id,
+                capability_id,
+                result_val,
+                message_scope,
+            ) {
+                ctrl.customization_v2.fail_pending(&err);
+            }
+            Ok(settled_id)
+        }
+        V2CapabilityExecuteSettlementDecision::ConfirmationRequired(challenge) => {
+            let settled_id = if let Some(h) = handle {
+                settle_workspace_idempotent_op(
+                    ctrl,
+                    h,
+                    &WorkspaceIdempotencySettlement::FailedRetryable {
+                        http_status: Some(409),
+                        reason: "user confirmation required".to_owned(),
+                    },
+                    now_ms,
+                );
+                Some(h.scoped_op.clone())
+            } else {
+                None
+            };
+            if let Err(guard_err) = ctrl.customization_v2.open_pending_confirmation(
+                (*challenge).clone(),
+                payload.clone(),
+                expected_epoch,
+                message_scope.cloned(),
+                Some(stable_op_id.to_owned()),
+            ) {
+                ctrl.customization_v2.fail_pending(&guard_err.to_string());
+            }
+            Ok(settled_id)
+        }
+        V2CapabilityExecuteSettlementDecision::PreserveLock { settlement, reason } => {
+            if let Some(h) = handle {
+                settle_workspace_idempotent_op(ctrl, h, &settlement, now_ms);
+            }
+            if is_side_effect {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    client_core::ReconciliationUiStatus::UnknownLocked;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(reason.clone());
+            }
+            ctrl.customization_v2.fail_pending(&reason);
+            Ok(None)
+        }
+        V2CapabilityExecuteSettlementDecision::FailedDefinitive {
+            http_status,
+            reason,
+        } => {
+            let settled_id = if let Some(h) = handle {
+                settle_workspace_idempotent_op(
+                    ctrl,
+                    h,
+                    &WorkspaceIdempotencySettlement::FailedDefinitive {
+                        http_status: Some(http_status),
+                        reason: reason.clone(),
+                    },
+                    now_ms,
+                );
+                Some(h.scoped_op.clone())
+            } else {
+                None
+            };
+            ctrl.customization_v2.fail_pending(&reason);
+            Ok(settled_id)
+        }
+    }
+}
+
 /// Settles a chat `SendMessage` operation as `Succeeded` and advances `completed_gen` for its
 /// base logical ID (stripping `:attempt=<N>`) ONLY when `mark_succeeded` succeeds.
 pub fn settle_chat_message_succeeded_in_controller(
@@ -7290,180 +7524,71 @@ pub mod wasm_net {
                 Some(&stable_op_id),
             ) {
                 Ok(req) => match execute_api_text(&req).await {
-                    Ok((status, raw_body)) if (200..300).contains(&status) => {
-                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_body) else {
-                            let reason = format!(
-                                "capability-execute returned invalid JSON on HTTP {status}"
-                            );
-                            if let Some(ref handle) = idem_handle {
-                                ws_idem_settle(
-                                    with_ctrl,
-                                    handle,
-                                    WsIdemSettlement::Unknown {
-                                        reason: reason.clone(),
-                                    },
-                                );
-                            }
-                            with_ctrl(&mut |c| {
-                                if c.state.session.scope.session_epoch == epoch {
-                                    c.state.workspace.safe_start.reconciliation_status =
-                                        client_core::ReconciliationUiStatus::UnknownLocked;
-                                    c.state.workspace.safe_start.reconciliation_detail =
-                                        Some(reason.clone());
-                                    c.customization_v2.fail_pending(&reason);
-                                }
-                            });
-                            patch_ui();
-                            return;
-                        };
-                        if let Some(ref handle) = idem_handle {
-                            ws_idem_settle(with_ctrl, handle, WsIdemSettlement::Succeeded);
-                        }
-                        let result_val = val
-                            .get("result")
-                            .or_else(|| val.get("output"))
-                            .unwrap_or(&val);
+                    Ok((status, raw_body)) => {
+                        let now = ws_now_ms();
+                        let mut outcome: Result<Option<String>, &'static str> =
+                            Err("stale_session_epoch");
                         with_ctrl(&mut |c| {
-                            if c.state.session.scope.session_epoch != epoch {
-                                return;
-                            }
-                            if let Some(ref sk) = message_scope
-                                && (sk.session_epoch != c.state.session.scope.session_epoch
-                                    || !c.state.chat.messages.iter().any(|m| m.id == sk.message_id))
-                            {
-                                return;
-                            }
-                            if let Some(active) =
-                                c.customization_v2.pending_confirmation_state.active()
-                                && active.operation_identity.operation_id == stable_op_id
-                            {
-                                let active_gen =
-                                    c.customization_v2.active_confirmation_generation();
-                                let _ =
-                                    c.customization_v2.complete_pending_confirmation(active_gen);
-                            }
-                            if let Err(err) = c.customization_v2.apply_capability_result(
+                            outcome = apply_v2_capability_execute_response_fenced(
+                                c,
+                                epoch,
+                                idem_handle.as_ref(),
                                 &extension_id,
                                 &capability_id,
-                                result_val,
+                                &stable_op_id,
+                                is_side_effect,
+                                &payload,
                                 message_scope.as_ref(),
-                            ) {
-                                c.customization_v2.fail_pending(&err);
-                            }
+                                status,
+                                &raw_body,
+                                now,
+                            );
                         });
-                        patch_ui();
-                    }
-                    Ok((409, raw)) => {
-                        if let Some(challenge) =
-                            crate::customization_v2_ui::parse_confirmation_challenge(409, &raw)
-                        {
-                            // Non-executed confirmation challenge: release as FailedRetryable so
-                            // user confirmation can re-execute the exact same logical op & key.
-                            if let Some(ref handle) = idem_handle {
-                                ws_idem_settle(
-                                    with_ctrl,
-                                    handle,
-                                    WsIdemSettlement::FailedRetryable {
-                                        http_status: Some(409),
-                                        reason: "user confirmation required".to_owned(),
-                                    },
-                                );
-                            }
-                            with_ctrl(&mut |c| {
-                                if c.state.session.scope.session_epoch != epoch {
-                                    return;
-                                }
-                                if let Err(guard_err) =
-                                    c.customization_v2.open_pending_confirmation(
-                                        challenge.clone(),
-                                        payload.clone(),
-                                        epoch,
-                                        message_scope.clone(),
-                                        Some(stable_op_id.clone()),
-                                    )
-                                {
-                                    c.customization_v2.fail_pending(&guard_err.to_string());
-                                }
-                            });
-                            patch_ui();
-                        } else {
-                            let msg = format!("capability-execute conflict (HTTP 409): {raw}");
-                            if let Some(ref handle) = idem_handle {
-                                ws_idem_settle(
-                                    with_ctrl,
-                                    handle,
-                                    WsIdemSettlement::FailedDefinitive {
-                                        http_status: Some(409),
-                                        reason: msg.clone(),
-                                    },
-                                );
-                            }
-                            with_ctrl(&mut |c| {
-                                if c.state.session.scope.session_epoch == epoch {
-                                    c.customization_v2.fail_pending(&msg);
-                                }
-                            });
-                            patch_ui();
+                        let Ok(settled_op_id) = outcome else {
+                            return;
+                        };
+                        if idem_handle.is_some() {
+                            let _ = persist_unresolved_idempotency_to_storage(
+                                with_ctrl,
+                                settled_op_id.as_deref(),
+                            );
                         }
-                    }
-                    Ok((status, body_opt)) => {
-                        let msg =
-                            format!("capability-execute failed (HTTP {status}): {:?}", body_opt);
-                        let is_unknown_status = status == 408 || status == 429 || status >= 500;
-                        if let Some(ref handle) = idem_handle {
-                            if is_unknown_status {
-                                ws_idem_settle(
-                                    with_ctrl,
-                                    handle,
-                                    WsIdemSettlement::Unknown {
-                                        reason: msg.clone(),
-                                    },
-                                );
-                            } else {
-                                ws_idem_settle(
-                                    with_ctrl,
-                                    handle,
-                                    WsIdemSettlement::FailedDefinitive {
-                                        http_status: Some(status),
-                                        reason: msg.clone(),
-                                    },
-                                );
-                            }
-                        }
-                        with_ctrl(&mut |c| {
-                            if c.state.session.scope.session_epoch == epoch {
-                                if is_unknown_status && is_side_effect {
-                                    c.state.workspace.safe_start.reconciliation_status =
-                                        client_core::ReconciliationUiStatus::UnknownLocked;
-                                    c.state.workspace.safe_start.reconciliation_detail =
-                                        Some(msg.clone());
-                                }
-                                c.customization_v2.fail_pending(&msg);
-                            }
-                        });
                         patch_ui();
                     }
                     Err(err) => {
-                        if let Some(ref handle) = idem_handle {
-                            ws_idem_settle(
-                                with_ctrl,
-                                handle,
-                                WsIdemSettlement::Unknown {
-                                    reason: err.clone(),
-                                },
-                            );
-                        }
+                        let now = ws_now_ms();
+                        let mut still_same_epoch = false;
                         with_ctrl(&mut |c| {
-                            if c.state.session.scope.session_epoch == epoch {
-                                if is_side_effect {
-                                    c.state.workspace.safe_start.reconciliation_status =
-                                        client_core::ReconciliationUiStatus::UnknownLocked;
-                                    c.state.workspace.safe_start.reconciliation_detail =
-                                        Some(err.clone());
-                                }
-                                c.customization_v2.fail_pending(&err);
+                            if !c.state.session.is_authenticated()
+                                || !c.state.session.scope.matches_session_epoch(epoch)
+                            {
+                                return;
                             }
+                            still_same_epoch = true;
+                            if let Some(ref handle) = idem_handle {
+                                settle_workspace_idempotent_op(
+                                    c,
+                                    handle,
+                                    &WsIdemSettlement::Unknown {
+                                        reason: err.clone(),
+                                    },
+                                    now,
+                                );
+                            }
+                            if is_side_effect {
+                                c.state.workspace.safe_start.reconciliation_status =
+                                    client_core::ReconciliationUiStatus::UnknownLocked;
+                                c.state.workspace.safe_start.reconciliation_detail =
+                                    Some(err.clone());
+                            }
+                            c.customization_v2.fail_pending(&err);
                         });
+                        if !still_same_epoch {
+                            return;
+                        }
+                        if idem_handle.is_some() {
+                            let _ = persist_unresolved_idempotency_to_storage(with_ctrl, None);
+                        }
                         patch_ui();
                     }
                 },

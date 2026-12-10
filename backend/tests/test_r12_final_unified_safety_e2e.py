@@ -944,3 +944,244 @@ def test_r12_final_compound_context_compact_partial_success_and_recovery_pg15(
         assert int(cnt) == 1
     finally:
         api_db.close()
+
+
+@pytest.mark.pg
+def test_r12_final_v2_capability_response_lost_reload_receipt_chromium_e2e(
+    pg: PgEnv, dbs: dict[str, Database], tmp_path: Path
+) -> None:
+    """Real PG15 + FastAPI + Rust/WASM Chromium E2E for Customization V2 side-effect safety.
+
+    Verifies end-to-end on a real Customization V2 action (`ext.context-meter` -> `context.compact.run`):
+    1. User clicks `act_compact` in real Chromium UI -> HTTP 409 `USER_CONFIRMATION_REQUIRED`
+       opens Trusted Shell confirmation modal -> user clicks `[data-v2-confirm-approve]`.
+    2. Confirmed `POST /v1/ui/v2/capabilities/execute` commits to real PG15 (HTTP 200),
+       then Playwright aborts the response (`Response Lost`).
+    3. `localStorage["aiagent.v8.idempotency.unresolved.v1"]` (`version == 3`) persists the
+       secret-free unresolved lock with `operationName == "ui.v2.capability"` and
+       `v2CapabilityExpectation.extensionId == "ext.context-meter"`.
+    4. Repeat click on `act_compact` BEFORE reload is blocked (0 duplicate POSTs, 1 PG15 side effect).
+    5. Full `page.reload()` preserves the lock; clicking `act_compact` AFTER reload is still blocked
+       (0 duplicate POSTs).
+    6. Clicking product recovery UI (`#v8-reconcile-unresolved-btn`) queries the real
+       `GET /v1/idempotency/receipts/{key}?operationName=ui.v2.capability&extensionId=ext.context-meter`,
+       settles to `confirmed_committed`, clears the unresolved lock, and preserves strictly 1 PG15
+       downstream compaction task & message (ZERO duplicate side effects).
+    """
+    pw = _require_wasm_and_playwright()
+    base_url, account_a, _account_b, server, th, sock, owner_db = _make_live_server(pg, dbs, tmp_path)
+    token_a = str(account_a["token"])
+    api_a, csrf_a = _api_session(base_url, token_a)
+
+    scope_a = Scope(
+        tenant_id=str(account_a["tenant_id"]),
+        user_id=str(account_a["user_id"]),
+        workspace_id=str(account_a["workspace_id"]),
+    )
+
+    # Seed a real personal chat + message and activate `ext.context-meter` in PG15
+    chat_resp = api_a.post(
+        "/v1/ui/chats",
+        json={"title": "R12-Final V2 Safety Chat"},
+        headers={"X-CSRF-Token": csrf_a},
+    )
+    assert chat_resp.status_code == 201, chat_resp.text
+    chat_obj = chat_resp.json().get("chat") or chat_resp.json()
+    channel_id = str(
+        chat_obj.get("defaultChannelId") or chat_obj.get("channelId") or chat_obj.get("channel_id") or chat_obj["id"]
+    )
+    msg_resp = api_a.post(
+        f"/v1/ui/channels/{channel_id}/messages",
+        json={"content": "R12-Final V2 compaction seed message"},
+        headers={"X-CSRF-Token": csrf_a},
+    )
+    assert msg_resp.status_code == 201, msg_resp.text
+
+    store = PostgresUiCustomizationV2Store(dbs["api"])
+    _activate_pg_ext(store, scope_a, "ext.context-meter")
+
+    observed_compact_executes: list[dict[str, Any]] = []
+    observed_v2_receipts: list[str] = []
+    commit_lost = {"triggered": False, "committed_status": 0}
+
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 1000})
+
+            def handle_v2_execute(route: Any) -> None:
+                req = route.request
+                if req.method != "POST":
+                    route.continue_()
+                    return
+                body = req.post_data_json or {}
+                cap_id = str(body.get("capabilityId") or "")
+                if cap_id != "context.compact.run":
+                    route.continue_()
+                    return
+                idem_key = req.headers.get("idempotency-key", "") or str(body.get("idempotencyKey") or "")
+                has_token = bool(body.get("confirmationToken"))
+                observed_compact_executes.append(
+                    {
+                        "idempotency_key": idem_key,
+                        "has_confirmation_token": has_token,
+                        "extension_id": str(body.get("extensionId") or ""),
+                    }
+                )
+                # Let the confirmed side-effect POST commit in real PG15, then drop the response.
+                if has_token and not commit_lost["triggered"]:
+                    commit_lost["triggered"] = True
+                    resp = route.fetch()
+                    commit_lost["committed_status"] = resp.status
+                    route.abort("failed")
+                    return
+                route.continue_()
+
+            def handle_v2_receipt_observe(route: Any) -> None:
+                if route.request.method == "GET":
+                    observed_v2_receipts.append(route.request.url)
+                route.continue_()
+
+            context.route("**/v1/ui/v2/capabilities/execute", handle_v2_execute)
+            context.route("**/v1/idempotency/receipts/**", handle_v2_receipt_observe)
+            page = context.new_page()
+
+            def _open_seeded_chat() -> None:
+                if (
+                    page.locator(".v8-history-item").count() == 0
+                    or not page.locator(".v8-history-item").first.is_visible()
+                ):
+                    if page.locator("#btn-home").count() > 0:
+                        page.locator("#btn-home").click()
+                chat_btn = page.locator(".v8-history-item").first
+                chat_btn.wait_for(timeout=15000)
+                chat_btn.click()
+                page.locator(
+                    '[data-product-anchor="chat.header.widgets"] [data-v2-ext="ext.context-meter"] '
+                    '[data-v2-ext-action="act_compact"]'
+                ).first.wait_for(timeout=15000)
+
+            # 1. Login, open seeded chat, click real V2 extension button -> 409 Trusted Shell modal
+            _login_in_page(page, base_url, token_a)
+            _open_seeded_chat()
+
+            compact_btn = page.locator(
+                '[data-product-anchor="chat.header.widgets"] [data-v2-ext="ext.context-meter"] '
+                '[data-v2-ext-action="act_compact"]'
+            ).first
+            compact_btn.click()
+
+            modal = page.locator("#v8-trusted-shell #v8-v2-confirm-modal:not([hidden])")
+            modal.wait_for(timeout=15000)
+            modal_text = modal.text_content() or ""
+            assert "ext.context-meter" in modal_text
+            assert "context.compact.run" in modal_text
+
+            # 2. Approve in Trusted Shell -> confirmed execute commits in PG15, response lost
+            page.locator("#v8-v2-confirm-modal [data-v2-confirm-approve]").click()
+
+            page.wait_for_function(
+                """(key) => {
+                    const raw = window.localStorage.getItem(key);
+                    if (!raw) return false;
+                    try {
+                        const parsed = JSON.parse(raw);
+                        return Array.isArray(parsed.unresolved) && parsed.unresolved.some(
+                            (e) => e.operationName === 'ui.v2.capability'
+                                && e.outcome && e.outcome.kind === 'unknown_needs_reconciliation'
+                        );
+                    } catch {
+                        return false;
+                    }
+                }""",
+                arg=UNRESOLVED_STORAGE_KEY,
+                timeout=15000,
+            )
+            assert commit_lost["triggered"] is True
+            assert commit_lost["committed_status"] in (200, 201)
+            # Exactly 2 POSTs to context.compact.run: initial 409 challenge + confirmed commit (same key)
+            assert len(observed_compact_executes) == 2, observed_compact_executes
+            assert observed_compact_executes[0]["has_confirmation_token"] is False
+            assert observed_compact_executes[1]["has_confirmation_token"] is True
+            assert observed_compact_executes[0]["idempotency_key"] == observed_compact_executes[1]["idempotency_key"]
+            op_key = observed_compact_executes[1]["idempotency_key"]
+            assert op_key
+
+            # 3. Verify localStorage v3 persistence & zero secrets
+            raw_storage = page.evaluate(
+                "(key) => window.localStorage.getItem(key)",
+                UNRESOLVED_STORAGE_KEY,
+            )
+            assert isinstance(raw_storage, str) and raw_storage
+            assert token_a not in raw_storage
+            assert csrf_a not in raw_storage
+            parsed_storage = json.loads(raw_storage)
+            assert parsed_storage.get("version") == 3
+            v2_entries = [
+                e for e in (parsed_storage.get("unresolved") or []) if e.get("operationName") == "ui.v2.capability"
+            ]
+            assert len(v2_entries) == 1, parsed_storage
+            assert v2_entries[0].get("idempotencyKey") == op_key
+            exp = v2_entries[0].get("v2CapabilityExpectation") or {}
+            assert exp.get("extensionId") == "ext.context-meter"
+            assert exp.get("capabilityId") == "context.compact.run"
+
+            # Verify strictly 1 downstream compaction task in PG15
+            tasks_before = api_a.get("/v1/tasks")
+            assert tasks_before.status_code == 200
+            items_before = tasks_before.json().get("items") or tasks_before.json().get("tasks") or []
+            assert len(items_before) == 1, f"Expected strictly 1 PG15 compaction task: {items_before}"
+
+            # 4. Repeat click BEFORE reload -> blocked by lock, ZERO duplicate POST
+            compact_btn.click()
+            page.wait_for_timeout(500)
+            assert len(observed_compact_executes) == 2, (
+                f"Repeat click before reload bypassed V2 lock: {observed_compact_executes}"
+            )
+
+            # 5. Full page reload -> lock preserved, clicking `act_compact` still blocked (ZERO duplicate POST)
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector('#v8-root[data-auth-state="authenticated"]', timeout=15000)
+            _open_seeded_chat()
+            page.locator(
+                '[data-product-anchor="chat.header.widgets"] [data-v2-ext="ext.context-meter"] '
+                '[data-v2-ext-action="act_compact"]'
+            ).first.click()
+            page.wait_for_timeout(500)
+            assert len(observed_compact_executes) == 2, (
+                f"Click after reload bypassed V2 lock: {observed_compact_executes}"
+            )
+
+            # 6. Product UI Receipt reconciliation (`#v8-reconcile-unresolved-btn`) ->
+            #    calls real GET /v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability&extensionId=ext.context-meter,
+            #    settles to `confirmed_committed`, clears unresolved lock, ZERO duplicate side effects in PG15.
+            _open_console_tasks(page)
+            page.click("#v8-reconcile-unresolved-btn")
+            page.wait_for_selector(
+                '#v8-reconciliation-status[data-reconcile-status="confirmed_committed"]',
+                timeout=15000,
+            )
+            assert any(
+                "operationName=ui.v2.capability" in u and "extensionId=ext.context-meter" in u
+                for u in observed_v2_receipts
+            ), f"Expected real V2 receipt query with extensionId, got {observed_v2_receipts}"
+
+            after_reconcile = page.evaluate(
+                "(key) => window.localStorage.getItem(key)",
+                UNRESOLVED_STORAGE_KEY,
+            )
+            if after_reconcile:
+                parsed_after = json.loads(after_reconcile)
+                assert len(parsed_after.get("unresolved") or []) == 0, parsed_after
+
+            assert len(observed_compact_executes) == 2, observed_compact_executes
+            tasks_after = api_a.get("/v1/tasks")
+            assert tasks_after.status_code == 200
+            items_after = tasks_after.json().get("items") or tasks_after.json().get("tasks") or []
+            assert len(items_after) == 1, f"Expected strictly 1 PG15 compaction task after recovery: {items_after}"
+
+            context.close()
+            browser.close()
+    finally:
+        api_a.close()
+        _stop_live_server(server, th, sock, owner_db)
