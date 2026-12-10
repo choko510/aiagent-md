@@ -161,6 +161,18 @@ async def main_async() -> None:
     try:
         while not life.stopping.is_set():
             try:
+                admit = config.check_untrusted_admission_allowed("relay")
+                if not admit.allowed:
+                    log(
+                        logger,
+                        logging.WARNING,
+                        "relay tick skipped: attestation denied",
+                        reason=admit.revoked_reason or admit.failure_reason,
+                        phase=admit.canonical_phase,
+                    )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(life.stopping.wait(), timeout=interval)
+                    continue
                 fired = await asyncio.to_thread(sched.tick)
                 sent = await asyncio.to_thread(relay.run_once)
                 dead = await asyncio.to_thread(queue.dead_letter_exhausted, "run")

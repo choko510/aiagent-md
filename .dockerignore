@@ -1,0 +1,27 @@
+# Exclude non-runtime files from Docker build context (D3-F)
+.git
+.github
+.premerge
+docs/
+audit/
+conformance/
+governance/
+prompts/
+web/node_modules
+web/.vite
+client-ui-rs/target
+backend/.venv
+backend/.pytest_cache
+backend/.mypy_cache
+backend/.ruff_cache
+backend/tests
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.egg-info
+deploy/compose/secrets
+deploy/compose/.ops-audit.jsonl
+deploy/kvm
+*.log
+*.tmp
+.DS_Store

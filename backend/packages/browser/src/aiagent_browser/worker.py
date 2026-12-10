@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urljoin, urlsplit
 
 from .contracts import BrowserError, BrowserTarget, FormInput, PrivacyInspection, RawCaptureResult, TabSummary
+from .lifecycle_manager import BrowserCapacityError, OnDemandBrowserManager
 from .live_observe import safe_origin_of
 
 if TYPE_CHECKING:
@@ -172,13 +174,33 @@ def _resolve_dev_chromium_executable(default_executable: str | None) -> str | No
 class PlaywrightBrowserWorker:
     """Offline fixture renderer, not a production egress transport or privileged CDP broker."""
 
-    def __init__(self, *, executable_path: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        executable_path: str | None = None,
+        lifecycle_manager: OnDemandBrowserManager | None = None,
+        idle_timeout_s: float | None = None,
+        max_sessions: int | None = None,
+        auto_shutdown_when_idle: bool = True,
+    ) -> None:
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._pages: dict[str, _PrivatePage] = {}
+        self._session_scopes: dict[str, tuple[str, str, str]] = {}
         self._lock = asyncio.Lock()
         env_exec = os.environ.get("AIAGENT_BROWSER_CHROMIUM_EXECUTABLE", "").strip()
         self._executable_path = executable_path if executable_path is not None else (env_exec or None)
+        self._lifecycle = (
+            lifecycle_manager
+            if lifecycle_manager is not None
+            else OnDemandBrowserManager.from_env(
+                idle_timeout_s=idle_timeout_s,
+                max_sessions=max_sessions,
+                default_max_sessions=8,
+            )
+        )
+        self._auto_shutdown_when_idle = auto_shutdown_when_idle
+        self._reaper_task: asyncio.Task[None] | None = None
 
     async def _browser_or_start(self) -> Browser:
         # Import remains private so callers never obtain Page/CDP handles.
@@ -210,11 +232,31 @@ class PlaywrightBrowserWorker:
         *,
         storage_state: dict[str, Any] | None = None,
         allow_js: bool = False,
+        tenant_id: str = "default",
+        user_id: str = "default",
+        task_id: str = "default",
     ) -> None:
         async with self._lock:
             if session_id in self._pages:
                 raise BrowserError("DUPLICATE_SESSION")
-            browser = await self._browser_or_start()
+            try:
+                self._lifecycle.acquire(
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    task_id=task_id,
+                )
+            except BrowserCapacityError as exc:
+                raise BrowserError("BROWSER_CAPACITY_EXCEEDED") from exc
+            except PermissionError as exc:
+                raise BrowserError("SESSION_ISOLATION_DENIED") from exc
+            try:
+                browser = await self._browser_or_start()
+            except BaseException:
+                self._lifecycle.close_session(session_id)
+                if self._auto_shutdown_when_idle and not self._pages:
+                    await self._shutdown_browser()
+                raise
             context: BrowserContext | None = None
             try:
                 ctx_kwargs: dict[str, Any] = {
@@ -240,6 +282,9 @@ class PlaywrightBrowserWorker:
                         await context.close()
                     except Exception:
                         pass
+                self._lifecycle.close_session(session_id)
+                if self._auto_shutdown_when_idle and not self._pages:
+                    await self._shutdown_browser()
                 raise BrowserError("BROWSER_START_BLOCKED") from exc
             first_tab = _PrivateTab(tab_id="tab-1", page=page)
             self._pages[session_id] = _PrivatePage(
@@ -249,6 +294,7 @@ class PlaywrightBrowserWorker:
                 active_tab_id="tab-1",
                 next_tab_seq=2,
             )
+            self._session_scopes[session_id] = (tenant_id, user_id, task_id)
 
     def _tab(self, session_id: str, tab_id: str | None = None) -> _PrivateTab:
         obj = self._pages.get(session_id)
@@ -260,6 +306,7 @@ class PlaywrightBrowserWorker:
             raise BrowserError("TAB_NOT_FOUND")
         if tab.page.is_closed():
             raise BrowserError("BROWSER_CRASHED")
+        self._lifecycle.touch(session_id)
         return tab
 
     def _page(self, session_id: str) -> Page:
@@ -705,8 +752,16 @@ class PlaywrightBrowserWorker:
         allow_js: bool = False,
     ) -> None:
         async with self._lock:
-            await self._close_locked(session_id)
-        await self.start(session_id, storage_state=storage_state, allow_js=allow_js)
+            tenant_id, user_id, task_id = self._session_scopes.get(session_id, ("default", "default", "default"))
+            await self._close_locked(session_id, shutdown_if_idle=False)
+        await self.start(
+            session_id,
+            storage_state=storage_state,
+            allow_js=allow_js,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            task_id=task_id,
+        )
 
     async def observe(self, session_id: str) -> str:
         async with self._lock:
@@ -904,13 +959,68 @@ class PlaywrightBrowserWorker:
                     session_id, exc, timeout_code="ACTION_TIMEOUT", default_code="ACTION_FAILED"
                 ) from exc
 
-    async def _close_locked(self, session_id: str) -> None:
+    def set_human_takeover(self, session_id: str, active: bool, *, now: float | None = None) -> None:
+        """Protect or unprotect a session from idle reaping during Human Takeover."""
+        self._lifecycle.set_human_takeover(session_id, active, now=now)
+
+    def set_live_observe(self, session_id: str, active: bool, *, now: float | None = None) -> None:
+        """Protect or unprotect a session from idle reaping during Live Observation."""
+        self._lifecycle.set_live_observe(session_id, active, now=now)
+
+    def lifecycle_status(self) -> dict[str, Any]:
+        """Expose on-demand browser lifecycle metrics alongside live Chromium process status."""
+        snap = self._lifecycle.status()
+        snap["browserProcessRunning"] = self._browser is not None and self._browser.is_connected()
+        return snap
+
+    async def reap_idle_sessions(self, *, now: float | None = None) -> list[str]:
+        """Reap idle sessions past AIAGENT_BROWSER_IDLE_TIMEOUT_S and shut down Chromium when idle."""
+        async with self._lock:
+            reaped = self._lifecycle.reap_idle(now=now)
+            for session_id in reaped:
+                self._session_scopes.pop(session_id, None)
+                obj = self._pages.pop(session_id, None)
+                if obj is not None:
+                    try:
+                        await obj.context.close()
+                    except Exception:
+                        pass
+            if self._auto_shutdown_when_idle and not self._pages:
+                await self._shutdown_browser()
+            return reaped
+
+    def start_idle_reaper(self, *, interval_s: float = 15.0) -> None:
+        """Start a background task that periodically reaps idle browser sessions."""
+        if self._reaper_task is not None and not self._reaper_task.done():
+            return
+        poll = max(1.0, float(interval_s))
+
+        async def _loop() -> None:
+            while True:
+                await asyncio.sleep(poll)
+                await self.reap_idle_sessions()
+
+        self._reaper_task = asyncio.create_task(_loop())
+
+    async def stop_idle_reaper(self) -> None:
+        task = self._reaper_task
+        self._reaper_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _close_locked(self, session_id: str, *, shutdown_if_idle: bool = True) -> None:
+        self._session_scopes.pop(session_id, None)
         obj = self._pages.pop(session_id, None)
         if obj is not None:
             try:
                 await obj.context.close()
             except Exception:
                 pass  # crash cleanup: no secrets or raw exception to caller
+        self._lifecycle.close_session(session_id)
+        if shutdown_if_idle and self._auto_shutdown_when_idle and not self._pages:
+            await self._shutdown_browser()
 
     async def close(self, session_id: str) -> None:
         async with self._lock:
@@ -939,7 +1049,9 @@ class PlaywrightBrowserWorker:
             return True
 
     async def shutdown(self) -> None:
+        await self.stop_idle_reaper()
         async with self._lock:
             for session_id in tuple(self._pages):
-                await self._close_locked(session_id)
+                await self._close_locked(session_id, shutdown_if_idle=False)
+            self._lifecycle.close_all()
             await self._shutdown_browser()

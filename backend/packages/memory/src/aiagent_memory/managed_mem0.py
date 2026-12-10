@@ -18,6 +18,7 @@ from enum import StrEnum
 from typing import Any
 
 from .feedback_learning import FeedbackEntry, FeedbackIntent, FeedbackScope, PostgresFeedbackLearningStore
+from .lazy_runtime import BoundedMemoryCache, ExtractionDeduplicator, LazyResource
 
 _SECRET_OR_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-[a-zA-Z0-9_-]{12,}", re.IGNORECASE),
@@ -121,10 +122,7 @@ def evaluate_conditional_production_activation(
     return True, "OK_CONDITIONAL_PRODUCTION", ()
 
 
-def load_pinned_mem0_prompts(*, enabled: bool) -> dict[str, str]:
-    """Lazily loads pinned mem0ai==2.2.1 prompts ONLY when enabled, with telemetry neutralized (M0-T01, M0-T17, M0-T24)."""
-    if not enabled:
-        return {}
+def _import_pinned_mem0_prompts() -> dict[str, str]:
     os.environ["MEM0_TELEMETRY"] = "false"
     import mem0.configs.prompts as mem0_prompts
 
@@ -134,6 +132,16 @@ def load_pinned_mem0_prompts(*, enabled: bool) -> dict[str, str]:
         "update_memory": str(mem0_prompts.DEFAULT_UPDATE_MEMORY_PROMPT),
         "procedural": str(mem0_prompts.PROCEDURAL_MEMORY_SYSTEM_PROMPT),
     }
+
+
+_PINNED_PROMPTS_LAZY: LazyResource[dict[str, str]] = LazyResource(_import_pinned_mem0_prompts)
+
+
+def load_pinned_mem0_prompts(*, enabled: bool) -> dict[str, str]:
+    """Lazily loads pinned mem0ai==2.2.1 prompts ONLY when enabled via LazyResource (M0-T01, M0-T17, M0-T24)."""
+    if not enabled:
+        return {}
+    return dict(_PINNED_PROMPTS_LAZY.get())
 
 
 @dataclass(frozen=True)
@@ -211,10 +219,31 @@ class ManagedMem0Extractor:
         *,
         mode: MemoryPolicyMode = MemoryPolicyMode.EXTRACT_CANDIDATES,
         budget_micro_usd: int = 100_000,
+        deduplicator: ExtractionDeduplicator | None = None,
+        dedup_max_digests: int = 1024,
+        dedup_window_seconds: float | None = 300.0,
     ) -> None:
         self._mode = mode
         self._budget = budget_micro_usd
         self._spent = 0
+        self._deduplicator = (
+            deduplicator
+            if deduplicator is not None
+            else ExtractionDeduplicator(max_digests=dedup_max_digests, window_seconds=dedup_window_seconds)
+        )
+
+    def should_extract_turn(
+        self,
+        tenant_id: str,
+        conversation_id: str,
+        payload: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        return self._deduplicator.should_extract(tenant_id, conversation_id, payload, now=now)
+
+    def dedup_stats(self) -> dict[str, int]:
+        return self._deduplicator.stats()
 
     def extract_candidates(
         self,
@@ -338,6 +367,33 @@ EmbedFn = Callable[[str], list[float]]
 class HybridMemoryRetriever:
     """Hybrid keyword + semantic + entity + recency + explicit-preference retriever with canonical DB re-authorization (MEM-R3-C)."""
 
+    def __init__(
+        self,
+        *,
+        retrieval_cache: BoundedMemoryCache | None = None,
+        cache_max_entries: int = 256,
+        cache_ttl_seconds: float | None = 60.0,
+    ) -> None:
+        self._retrieval_cache = (
+            retrieval_cache
+            if retrieval_cache is not None
+            else BoundedMemoryCache(max_entries=cache_max_entries, ttl_seconds=cache_ttl_seconds)
+        )
+
+    def invalidate_tenant(self, tenant_id: str) -> int:
+        """Invalidate all cached hybrid retrieval results for a tenant on write/delete/tombstone."""
+        return self._retrieval_cache.invalidate_tenant(tenant_id)
+
+    def cache_stats(self) -> dict[str, int]:
+        return self._retrieval_cache.stats()
+
+    @staticmethod
+    def _canonical_fingerprint(canonical_items: list[RetrievalItem]) -> str:
+        sig = "|".join(
+            f"{it.entry_id}:{it.version}:{int(it.active)}:{int(it.revoked)}:{int(it.expired)}" for it in canonical_items
+        )
+        return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:24]
+
     def retrieve(
         self,
         *,
@@ -349,12 +405,25 @@ class HybridMemoryRetriever:
         now_epoch: float = 0.0,
         top_k: int = 5,
         max_tokens: int = 512,
+        tenant_id: str | None = None,
     ) -> tuple[list[RetrievalItem], bool]:
         """Returns (ranked_authorized_items, used_keyword_fallback).
 
         NEVER resurrects revoked/inactive/expired items even if present in vector_index (M0-T10, M0-T23).
         Automatically degrades safely to keyword+entity scoring if embed_fn raises (M0-T15).
         """
+        cache_key: str | None = None
+        if tenant_id is not None:
+            fp = self._canonical_fingerprint(canonical_items)
+            q_digest = hashlib.sha256(query.encode("utf-8")).hexdigest()[:24]
+            ents_key = ",".join(sorted(e.lower() for e in query_entities))
+            use_sem = int(embed_fn is not None and vector_index is not None)
+            cache_key = f"{q_digest}|{ents_key}|{top_k}|{max_tokens}|{use_sem}|{fp}"
+            cached = self._retrieval_cache.get(tenant_id, cache_key)
+            if cached is not None:
+                cached_items, cached_fallback = cached
+                return list(cached_items), bool(cached_fallback)
+
         q_tokens = _tokenize(query)
         q_ents = {e.lower() for e in query_entities}
 
@@ -439,6 +508,8 @@ class HybridMemoryRetriever:
             if len(selected) >= top_k:
                 break
 
+        if tenant_id is not None and cache_key is not None:
+            self._retrieval_cache.put(tenant_id, cache_key, (tuple(selected), used_fallback))
         return selected, used_fallback
 
 
@@ -536,8 +607,12 @@ def extract_from_conversation_via_gateway(
     server_verified_trusted_source: bool,
     existing_entries: dict[str, FeedbackEntry],
     extraction_cost_micro_usd: int = 0,
+    deduplicate: bool = True,
+    now: float | None = None,
 ) -> list[ManagedMemoryCandidate]:
-    """Real Mem0 conversation extraction via Model Gateway using pinned mem0ai==2.2.1 prompts (R4-1/R6-A)."""
+    """Real Mem0 conversation extraction via Model Gateway using pinned mem0ai==2.2.1 prompts (R4-1/R6-A, R1-06)."""
+    if deduplicate and not extractor.should_extract_turn(tenant_id, scope_id, conversation_text, now=now):
+        return []
     prompts = load_pinned_mem0_prompts(enabled=True)
     system_prompt = prompts["user_extraction"]
     raw_output = model_gateway_complete(system_prompt, conversation_text)

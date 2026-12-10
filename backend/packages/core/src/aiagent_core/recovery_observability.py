@@ -1,8 +1,47 @@
-"""Recovery incarnation fencing, production preflight check, and unified cost/latency observability (BE-55, BE-57, BE-58, BE-59)."""
+"""Recovery incarnation fencing, production preflight check, untrusted admission audit, and cost/latency observability (BE-55..59, D1, R1-05, R2-01, R2-03)."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
+
+from . import config, docker_attestation
+
+UntrustedAdmissionDecision = config.UntrustedAdmissionDecision
+UntrustedAdmissionError = config.UntrustedAdmissionError
+
+
+def check_untrusted_admission_allowed(
+    service_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    require_full_runtime: bool = True,
+    now: datetime | None = None,
+) -> UntrustedAdmissionDecision:
+    """Check live attestation validity, phase (`FULL_RUNTIME_VERIFIED` for untrusted admission), and revocation state."""
+    return config.check_untrusted_admission_allowed(
+        service_name,
+        env=env,
+        require_full_runtime=require_full_runtime,
+        now=now,
+    )
+
+
+def require_untrusted_admission(
+    service_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    require_full_runtime: bool = True,
+    now: datetime | None = None,
+) -> UntrustedAdmissionDecision:
+    """Require live attestation for untrusted execution admission; raises UntrustedAdmissionError on denial."""
+    return config.require_untrusted_admission(
+        service_name,
+        env=env,
+        require_full_runtime=require_full_runtime,
+        now=now,
+    )
 
 
 @dataclass(frozen=True)
@@ -10,20 +49,45 @@ class ProductionPreflightReport:
     passed: bool
     environment: str
     missing_requirements: tuple[str, ...] = field(default_factory=tuple)
+    deployment_mode: str = "docker"
+    attestation_phase: str | None = None
+    deployment_identity: str | None = None
+    attestation_revoked: bool = False
 
 
 def evaluate_production_preflight(
     *,
     profile: str,
-    kvm_attested: bool,
+    kvm_attested: bool = False,
     sentinel_reachable: bool,
     rls_enabled: bool,
     production_hard_off_intact: bool,
+    docker_attested: bool | None = None,
+    deployment_mode: str | None = None,
+    attestation_expired: bool = False,
+    attestation_phase: str | None = None,
+    deployment_identity: str | None = None,
+    attestation_revoked: bool = False,
+    require_full_runtime: bool = False,
 ) -> ProductionPreflightReport:
-    """Fail-closed production preflight: never downgrades security invariants."""
+    """Fail-closed production preflight: supports Docker-first and Legacy KVM without downgrading invariants."""
+    eff_mode = deployment_mode or ("docker" if docker_attested is not None else "kvm")
+    canonical_phase = docker_attestation.normalize_attestation_phase(attestation_phase)
+    eff_revoked = bool(attestation_revoked) or canonical_phase == docker_attestation.AttestationPhase.REVOKED
+    eff_expired = bool(attestation_expired) or canonical_phase == docker_attestation.AttestationPhase.EXPIRED
+
     missing: list[str] = []
     if profile == "production":
-        if not kvm_attested:
+        if eff_mode == "docker":
+            if not bool(docker_attested):
+                missing.append("docker_isolation_attestation")
+            if eff_revoked:
+                missing.append("docker_isolation_attestation_revoked")
+            if eff_expired:
+                missing.append("docker_isolation_attestation_expired")
+            if require_full_runtime and canonical_phase != docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED:
+                missing.append("docker_isolation_attestation_full_runtime_required")
+        elif not kvm_attested:
             missing.append("kvm_isolation_attestation")
         if not sentinel_reachable:
             missing.append("sentinel_authority")
@@ -31,7 +95,15 @@ def evaluate_production_preflight(
             missing.append("postgres_rls")
         if not production_hard_off_intact:
             missing.append("production_hard_off_guard")
-    return ProductionPreflightReport(passed=len(missing) == 0, environment=profile, missing_requirements=tuple(missing))
+    return ProductionPreflightReport(
+        passed=len(missing) == 0,
+        environment=profile,
+        missing_requirements=tuple(missing),
+        deployment_mode=eff_mode,
+        attestation_phase=attestation_phase,
+        deployment_identity=deployment_identity,
+        attestation_revoked=eff_revoked,
+    )
 
 
 @dataclass

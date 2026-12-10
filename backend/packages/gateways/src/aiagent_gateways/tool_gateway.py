@@ -1170,8 +1170,16 @@ class ToolGateway:
         result = list_fn(claim)
         return list(result) if isinstance(result, list) else []
 
+    @staticmethod
+    def _require_attestation() -> None:
+        try:
+            config.require_untrusted_admission("tool_gateway")
+        except config.UntrustedAdmissionError as exc:
+            raise RpcError("ATTESTATION_REQUIRED", str(exc)) from exc
+
     # ------------------------------------------------------------------ submit
     async def submit(self, claim: Claim, tool_call_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_attestation()
         with self.db.conn() as c:
             prop = control.find_proposal(c, claim.tenant_id, claim.run_id, tool_call_id)
             hit = control.find_tool(c, claim.tenant_id, claim.run_id, tool_call_id)
@@ -1417,6 +1425,7 @@ class ToolGateway:
 
     async def submit_development_git(self, claim: Claim, tool_call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Internal Development endpoint; caller authentication is enforced by the RPC server."""
+        self._require_attestation()
         if not self._development_git_enabled or config.profile() == "production":
             raise RpcError("DENIED", "development Git is disabled")
         with self.db.conn() as c:
@@ -1885,6 +1894,7 @@ class ToolGateway:
         spec: ToolSpec | None = None,
         mcp_context: McpCallContext | None = None,
     ) -> dict[str, Any]:
+        self._require_attestation()
         with self.db.tx() as c:
             c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (claim.run_id,))
             run = c.execute(
@@ -2483,6 +2493,7 @@ class ToolGateway:
         expected_args: dict[str, Any],
     ) -> dict[str, Any]:
         """Dispatch an already-proposed `dev_github_pr` intent through canonical ToolGateway.submit (R2-04/R2-09)."""
+        self._require_attestation()
         if not is_uuid7(intent_id):
             raise RpcError("BAD_REQUEST")
         with self.db.conn() as c:
@@ -2658,6 +2669,7 @@ class ToolGateway:
         revoke_after: bool = True,
     ) -> dict[str, Any]:
         """Authorize & dispatch Browser Preview debug via dedicated PreviewCapability to Sandbox Cell (R3-02/R3-03/R3-05)."""
+        self._require_attestation()
         from aiagent_development.browser_debugger import run_sandbox_cell_preview_debug_async
         from aiagent_development.contracts import ScopeDenied
         from aiagent_development.pg_store import PreviewBroker

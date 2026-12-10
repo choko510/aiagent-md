@@ -599,3 +599,21 @@ def test_cli_entrypoint_and_admin_token_lifecycle(tmp_path: Path, capsys: pytest
             assert row is None
     finally:
         drop_database(env_cli.name)
+
+
+def test_hotfix_verify_attestation_file_and_drift_schedule_cli(tmp_path: Path) -> None:
+    """Verify file-only bindingVerification flag and separated drift/renewal schedule generation."""
+    att_file = tmp_path / "isolation.json"
+    att_file.write_text('{"mode": "docker", "attestationPhase": "REVOKED", "revoked": true}', encoding="utf-8")
+    ver = ops.verify_attestation_file(att_file)
+    assert ver["complete"] is False
+    assert ver["bindingVerification"]["fieldPresenceVerified"] is False
+    assert ver["bindingVerification"]["liveEnvironmentMatched"] is False
+    assert ver["bindingVerification"]["verificationScope"] == "file_only"
+
+    paths = ops.DeployPaths.from_repo(REPO_ROOT, secrets_dir=tmp_path / "sec", audit_log_file=tmp_path / "audit.jsonl")
+    sched = ops.generate_renewal_schedule(paths, fmt="all", interval_hours=6, drift_interval_minutes=1)
+    assert sched["ok"] is True
+    assert sched["driftIntervalMinutes"] == 1
+    assert sched["intervalHours"] == 6
+    assert "attest-drift-check" in sched["snippets"]["cron"]["driftEntry"]

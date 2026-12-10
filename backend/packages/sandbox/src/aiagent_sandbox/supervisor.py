@@ -43,6 +43,7 @@ from aiagent_domain.rpcwire import (
     verify_request,
 )
 
+from .docker_lifecycle import SandboxAdmissionError, SandboxLifecycleManager
 from .grant import GrantError, parse_preview_unix_endpoint_ref, verify, verify_preview_capability
 from .landlock import block_cross_task_process_access, disable_dumpability, restrict_to_workspace
 
@@ -265,6 +266,96 @@ class Limits:
     fsize_bytes: int = 64 * 1024 * 1024
 
 
+def _remount_cgroup_rw(cg_root: Path) -> bool:
+    """Attempt MS_REMOUNT rw on private cgroup v2 mount inside Docker container (R1-02)."""
+    if sys.platform != "linux":
+        return False
+    try:
+        st = os.statvfs(cg_root)
+        if not (st.f_flag & getattr(os, "ST_RDONLY", 1)):
+            return True
+    except OSError:
+        return False
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+        libc.mount.restype = ctypes.c_int
+        target = str(cg_root).encode("utf-8")
+        # MS_REMOUNT|MS_NOSUID|MS_NODEV|MS_NOEXEC (46), then with MS_RELATIME (2097198)
+        return any(libc.mount(None, target, None, flags, None) == 0 for flags in (46, 2097198))
+    except OSError:
+        return False
+
+
+def _prepare_cgroup_v2_delegation(cg_root: Path | None = None) -> Path | None:
+    """Prepare a delegated cgroup v2 subtree for Browser Cells inside a Docker container (R1-02).
+
+    Handles Linux cgroup v2's 'no internal processes' rule inside `cgroup: private` containers:
+    1. Remounts `/sys/fs/cgroup` rw if mounted read-only (requires CAP_SYS_ADMIN in private cgroupns).
+    2. Moves PID 1 / supervisor processes into a `supervisor/` leaf cgroup so controllers can be enabled.
+    3. Enables `+memory +pids +cpu` in `cgroup.subtree_control` and creates a `browser-cells/` subtree.
+    Returns the writable delegated directory for per-cell cgroups, or None if unavailable.
+    """
+    root = cg_root or Path("/sys/fs/cgroup")
+    controllers_file = root / "cgroup.controllers"
+    if not controllers_file.exists():
+        return None
+    _remount_cgroup_rw(root)
+    rel = ""
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip().lstrip("/")
+                break
+    base = (root / rel) if rel else root
+    if not (base / "cgroup.controllers").exists():
+        base = root
+    try:
+        available = set((base / "cgroup.controllers").read_text(encoding="utf-8").split())
+    except OSError:
+        return None
+    desired = [c for c in ("memory", "pids", "cpu") if c in available]
+    if not desired:
+        return None
+
+    # Check if subtree_control already exposes desired controllers
+    current_subtree: set[str] = set()
+    with contextlib.suppress(OSError):
+        current_subtree = set((base / "cgroup.subtree_control").read_text(encoding="utf-8").split())
+
+    if not set(desired).issubset(current_subtree):
+        # Move internal processes (e.g. PID 1 supervisor) into a leaf cgroup first
+        try:
+            procs_text = (base / "cgroup.procs").read_text(encoding="utf-8").strip()
+            pids = [p for p in procs_text.splitlines() if p.strip().isdigit()]
+            if pids:
+                sup_leaf = base / "supervisor"
+                sup_leaf.mkdir(exist_ok=True)
+                for pid in pids:
+                    with contextlib.suppress(OSError):
+                        (sup_leaf / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
+            enable_str = " ".join(f"+{c}" for c in desired)
+            (base / "cgroup.subtree_control").write_text(f"{enable_str}\n", encoding="utf-8")
+        except OSError as exc:
+            log.warning("cgroup v2 delegation setup failed at %s: %s", base, exc)
+            return None
+
+    browser_root = base / "browser-cells"
+    try:
+        browser_root.mkdir(exist_ok=True)
+        br_avail = set((browser_root / "cgroup.controllers").read_text(encoding="utf-8").split())
+        br_desired = [c for c in desired if c in br_avail]
+        if br_desired:
+            enable_str = " ".join(f"+{c}" for c in br_desired)
+            (browser_root / "cgroup.subtree_control").write_text(f"{enable_str}\n", encoding="utf-8")
+        return browser_root
+    except OSError as exc:
+        log.warning("cgroup v2 browser-cells setup failed at %s: %s", browser_root, exc)
+        return base
+
+
 @dataclass
 class _BrowserCgroup:
     """Per-cell cgroup v2 resource controller for Browser Cells (R3-04: memory.max, pids.max, cpu.max)."""
@@ -303,7 +394,8 @@ class _BrowserCgroup:
                     swap_file.write_text("0\n", encoding="utf-8")
             (cell_dir / "pids.max").write_text(f"{pids_max}\n", encoding="utf-8")
             (cell_dir / "cpu.max").write_text(f"{cpu_quota_us} 100000\n", encoding="utf-8")
-        except OSError:
+        except OSError as exc:
+            log.warning("failed to configure browser cgroup at %s: %s", cell_dir, exc)
             with contextlib.suppress(OSError):
                 cell_dir.rmdir()
             return None
@@ -363,6 +455,7 @@ class Supervisor:
     preview_capability_key: bytes | None = None
     require_browser_cgroup: bool = False
     cgroup_root: Path | None = None
+    lifecycle: SandboxLifecycleManager | None = None
     _active: dict[str, tuple[str, str, str, asyncio.Event]] = field(default_factory=dict)
     _active_previews: dict[str, tuple[str, asyncio.Event]] = field(default_factory=dict)
     _heartbeats: dict[str, tuple[float, float]] = field(default_factory=dict)
@@ -379,6 +472,7 @@ class Supervisor:
                 raise RuntimeError("preview_capability_key must be distinct from grant_key")
         self.root.mkdir(parents=True, exist_ok=True)
         self.consumed_path = self.consumed_path or self.root / ".consumed-grants"
+        self.lifecycle = self.lifecycle or SandboxLifecycleManager.from_env(self.root)
 
     def _consume(self, gid: str) -> None:
         # The journal is a local replay safeguard, not the canonical Authority.
@@ -883,6 +977,17 @@ class Supervisor:
             raise GrantError("HEARTBEAT_REQUIRED")
         self._consume(g.grant_id)
         execution = g.execution_id
+        lifecycle_exec_id = execution or g.grant_id
+        assert self.lifecycle is not None
+        try:
+            self.lifecycle.admit(
+                execution_id=lifecycle_exec_id,
+                tenant_id=g.tenant_id,
+                task_id=g.task_id,
+                wall_seconds=max(1.0, float(g.wall_ms) / 1000.0),
+            )
+        except SandboxAdmissionError as exc:
+            raise GrantError(exc.code) from exc
         if source_fd is not None:
             assert execution is not None
             self._consume("execution:" + execution)
@@ -974,6 +1079,8 @@ class Supervisor:
                 "truncated": truncated,
             }
         finally:
+            assert self.lifecycle is not None
+            self.lifecycle.release(lifecycle_exec_id)
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
                 await asyncio.gather(heartbeat_task, return_exceptions=True)
@@ -1424,6 +1531,9 @@ def main() -> None:
         )
         == "1"
     )
+    delegated_cgroup_root = _prepare_cgroup_v2_delegation()
+    if delegated_cgroup_root is not None:
+        log.info("browser cgroup v2 delegation ready at %s", delegated_cgroup_root)
     sup = Supervisor(
         Path(os.environ.get("AIAGENT_SANDBOX_ROOT", "/var/lib/aiagent/cells")),
         bytes.fromhex(key_hex),
@@ -1433,6 +1543,7 @@ def main() -> None:
         cell_gid=int(uid) if uid else None,
         preview_capability_key=preview_cap_key,
         require_browser_cgroup=require_browser_cgroup,
+        cgroup_root=delegated_cgroup_root,
     )
     rpc_key = bytes.fromhex(rpc)
     source_sessions = _configured_source_sessions(sup, rpc_key)
@@ -1440,7 +1551,12 @@ def main() -> None:
         serve(
             sup,
             {"tool_gateway": rpc_key},
-            os.environ.get("AIAGENT_SANDBOX_LISTEN", "vsock:4294967295:7000"),
+            os.environ.get(
+                "AIAGENT_SANDBOX_LISTEN",
+                "vsock:4294967295:7000"
+                if os.environ.get("AIAGENT_DEPLOYMENT_MODE", "docker").strip().lower() == "kvm"
+                else "tcp:0.0.0.0:7000",
+            ),
             source_sessions=source_sessions,
         )
     )

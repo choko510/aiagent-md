@@ -147,6 +147,35 @@ class BrowserSessionService:
         """Bind a LiveObservationManager after service construction."""
         self._live_observer = live_observer
 
+    async def _start_worker_session(self, session_id: str, authority: Authority) -> None:
+        try:
+            await self._worker.start(  # type: ignore[call-arg]
+                session_id,
+                tenant_id=authority.tenant_id,
+                user_id=authority.owner_user_id,
+                task_id=authority.task_id,
+            )
+        except TypeError:
+            await self._worker.start(session_id)
+
+    def _notify_worker_takeover(self, session_id: str, active: bool) -> None:
+        fn = getattr(self._worker, "set_human_takeover", None)
+        if callable(fn):
+            fn(session_id, active)
+
+    def _notify_worker_live_observe(self, session_id: str, active: bool) -> None:
+        fn = getattr(self._worker, "set_live_observe", None)
+        if callable(fn):
+            fn(session_id, active)
+
+    def lifecycle_status(self) -> dict[str, Any] | None:
+        """Return on-demand browser lifecycle metrics if exposed by the underlying worker."""
+        fn = getattr(self._worker, "lifecycle_status", None)
+        if callable(fn):
+            res = fn()
+            return dict(res) if isinstance(res, dict) else None
+        return None
+
     def _notify_observer_state(
         self,
         session_id: str,
@@ -211,7 +240,7 @@ class BrowserSessionService:
         try:
             async with entry.lock:
                 await self._fence.check(session_id, authority)
-                await self._worker.start(session_id)
+                await self._start_worker_session(session_id, authority)
                 await self._fence.check(session_id, authority)
                 entry.state = State.ACTIVE
                 if self._live_observer is not None:
@@ -221,6 +250,7 @@ class BrowserSessionService:
                         mode="AGENT",
                         session_generation=entry.generation,
                     )
+                    self._notify_worker_live_observe(session_id, True)
                 return SessionView(session_id, State.ACTIVE, 1, authority.goal_revision, authority.lease_epoch)
         except BaseException:
             entry.state = State.CLOSED
@@ -368,6 +398,7 @@ class BrowserSessionService:
             raise BrowserError("AUTHORITY_MISMATCH")
         await self._authority.authorize(human, "human_takeover", session_id)
         # Fence FIRST to invalidate a pending operation, then wait for local Page mutex.
+        self._notify_worker_takeover(session_id, True)
         self._notify_observer_state(session_id, state=State.PAUSED, mode="HUMAN", reason="HUMAN_TAKEOVER")
         await self._fence.advance(session_id, current, human, mode="HUMAN")
         async with entry.lock:
@@ -401,7 +432,7 @@ class BrowserSessionService:
             await self._fence.advance(session_id, current, renewed, mode="AGENT")
             await self._worker.close(session_id)
             try:
-                await self._worker.start(session_id)
+                await self._start_worker_session(session_id, renewed)
             except BrowserError:
                 entry.state = State.RECOVERING
                 raise
@@ -431,6 +462,8 @@ class BrowserSessionService:
         # Revoke first: in-flight observations will fail post-action fence.
         if self._live_observer is not None:
             self._live_observer.revoke_session(session_id, reason="SESSION_CANCELLED")
+            self._notify_worker_live_observe(session_id, False)
+        self._notify_worker_takeover(session_id, False)
         await self._fence.revoke(session_id, authority)
         async with entry.lock:
             entry.state = State.CLOSED
@@ -656,6 +689,7 @@ class BrowserSessionService:
                 entry.generation = db_generation
                 entry.state = State.ACTIVE
                 entry.last_challenge = None
+                self._notify_worker_takeover(session_id, False)
                 if self._live_observer is not None:
                     self._live_observer.attach_session(
                         session_id,

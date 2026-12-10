@@ -74,6 +74,10 @@ class _DbAuthorityPort:
 
     async def authorize(self, authority: Authority, operation: str, session_id: str | None) -> None:
         del operation, session_id
+        try:
+            config.require_untrusted_admission("browser_executor")
+        except config.UntrustedAdmissionError as exc:
+            raise BrowserError("ATTESTATION_REQUIRED") from exc
         with self._db.tx() as c:
             row = c.execute(
                 "SELECT t.owner_user_id, t.workspace_id, t.goal_revision, t.active_run_id,"
@@ -1034,7 +1038,23 @@ class BrowserSessionExecutor:
         finally:
             self.touch_activity()
 
+    async def _close_active_sessions_on_revocation(self) -> None:
+        """Close/revoke all active browser sessions immediately when isolation attestation is revoked."""
+        for sid in list(self._service._entries):
+            with contextlib.suppress(Exception):
+                await self._worker.close_session(sid)  # type: ignore[attr-defined]
+            with contextlib.suppress(Exception):
+                self._service._entries.pop(sid, None)
+        if self._live_observer is not None:
+            for sid in list(self._live_observer._sessions):
+                with contextlib.suppress(Exception):
+                    self._live_observer.revoke_session(sid, reason="ATTESTATION_REVOKED")
+        self._task_sessions.clear()
+
     async def _execute_on_loop(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
+        if not config.check_untrusted_admission_allowed("browser_executor").allowed:
+            await self._close_active_sessions_on_revocation()
+            raise ExecutorFailed("ATTESTATION_REQUIRED")
         ctx = self.context.get(effect_key)
         if ctx is None or "tool" not in ctx:
             raise ExecutorFailed("no admission context")

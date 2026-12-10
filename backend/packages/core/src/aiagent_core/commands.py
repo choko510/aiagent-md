@@ -11,6 +11,7 @@ import psycopg
 from aiagent_domain import sha256_hex, uuid7
 from psycopg.types.json import Jsonb
 
+from . import config
 from .control import TERMINAL, scope_active
 from .db import Database, Row
 from .events import append_event, enqueue_run_job
@@ -29,6 +30,13 @@ class CommandError(Exception):
     def __init__(self, code: str, http: int = 409, detail: str = "") -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code, self.http, self.detail = code, http, detail
+
+
+def _require_commands_admission() -> None:
+    try:
+        config.require_untrusted_admission("commands")
+    except config.UntrustedAdmissionError as exc:
+        raise CommandError("ATTESTATION_REQUIRED", http=503, detail=str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -114,6 +122,7 @@ def create_task_tx(
     initial_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Task + goal revision 1 + Run attempt 1 + seed HEAD entry + events + run.start outbox, inside caller's TX."""
+    _require_commands_admission()
     if not scope_active(c, tenant_id, owner_user_id, workspace_id):
         raise CommandError("SCOPE_REVOKED", 403)
     parsed_deadline = _parse_deadline(deadline_at)
@@ -327,6 +336,7 @@ def steer(db: Database, s: Scope, task_id: str, goal: str, expected_goal_revisio
     """New immutable goal revision (CAS on goal_revision). Old approvals/intents/snapshots become stale; the active
     run gets the new goal as a HEAD user entry and a resume job. The worker's old claim is refused at its next
     admission (StaleGoal), never silently continued."""
+    _require_commands_admission()
     with db.tx(tenant=s.tenant_id) as c:
         task, run = _lock_owned(c, s, task_id)
         if task["status_code"] in TERMINAL or run["status_code"] in TERMINAL:
@@ -507,6 +517,7 @@ def pause(db: Database, s: Scope, task_id: str) -> dict[str, str]:
 
 
 def resume(db: Database, s: Scope, task_id: str) -> dict[str, str]:
+    _require_commands_admission()
     with db.tx(tenant=s.tenant_id) as c:
         task, run = _lock_owned(c, s, task_id)
         if run["status_code"] in TERMINAL or run["cancel_requested"]:
@@ -548,6 +559,8 @@ def decide_approval(
     committed atomically (outbox). Self-approval by a model is impossible: only an authenticated owner reaches this."""
     if decision not in ("APPROVED", "REJECTED"):
         raise CommandError("BAD_DECISION", 422)
+    if decision == "APPROVED":
+        _require_commands_admission()
     with db.tx(tenant=s.tenant_id) as c:
         a = c.execute(
             "SELECT a.*, a.expires_at < now() AS expired, t.goal_revision AS task_goal FROM agent.approval_records a"

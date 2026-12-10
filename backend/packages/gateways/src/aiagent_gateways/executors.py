@@ -229,9 +229,15 @@ class SandboxCellExecutor:
         import time
         import uuid
 
+        from aiagent_core import config
         from aiagent_core.rpc import RpcClient
         from aiagent_domain.rpcwire import RpcAuthError, RpcError
         from aiagent_sandbox.grant import Grant, sign
+
+        try:
+            config.require_untrusted_admission("sandbox_executor")
+        except config.UntrustedAdmissionError as exc:
+            raise ExecutorFailed(f"ATTESTATION_REQUIRED: {exc}") from exc
 
         ctx = self.context.get(effect_key)
         if ctx is None:

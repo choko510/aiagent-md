@@ -19,6 +19,7 @@ import argparse
 import os
 import secrets
 import sys
+from pathlib import Path
 from typing import Any
 
 from aiagent_domain import uuid7
@@ -359,11 +360,24 @@ def main(argv: list[str] | None = None) -> int:
     assert s is not None
     dsn = s.reveal()
     if a.cmd == "logins":
-        pw = {}
+        pw: dict[str, str] = {}
+        pw_file = os.environ.get("AIAGENT_LOGIN_PASSWORDS_FILE")
+        if pw_file:
+            for raw_line in Path(pw_file).read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, val = line.split("=", 1)
+                k = k.strip()
+                val = val.strip().strip("'\"")
+                for short in GROUPS:
+                    if k == f"AIAGENT_LOGIN_{short.upper()}_PASSWORD" and val:
+                        pw[short] = val
         for short in GROUPS:
-            v = secret(f"AIAGENT_LOGIN_{short.upper()}_PASSWORD", required=False)
-            if v is not None:
-                pw[short] = v.reveal()
+            if short not in pw:
+                v = secret(f"AIAGENT_LOGIN_{short.upper()}_PASSWORD", required=False)
+                if v is not None:
+                    pw[short] = v.reveal()
         print("logins:", ", ".join(create_logins(dsn, pw).values()))
     elif a.cmd == "tenant":
         r = provision_tenant(dsn, token_ttl_seconds=a.ttl_seconds)
