@@ -9,6 +9,7 @@ pub mod navigation;
 pub mod ports;
 pub mod product_workspace;
 pub mod reducer;
+pub mod remote_devices;
 pub mod reference_extensions;
 pub mod session;
 pub mod sse;
@@ -104,4 +105,12 @@ pub use product_workspace::{
     MultimodalArtifactSummary, PendingWorkspaceConfirmation, ProductWorkspaceState,
     ReconciliationUiStatus, SafeStartState, SkillReleaseSnapshot, SystemStatusSnapshot,
     WorkspaceOperationIntent, WorkspaceTab, migrate_legacy_safestart_json, parse_legacy_url_query,
+};
+
+pub use remote_devices::{
+    ALLOWED_REMOTE_DEVICE_CAPABILITIES, RemoteDeviceActionRequest, RemoteDeviceCapabilities,
+    RemoteDeviceConsent, RemoteDeviceControlAction, RemoteDeviceDetail, RemoteDeviceDispatch,
+    RemoteDeviceExecutionPath, RemoteDeviceOperationReceipt, RemoteDevicePairingSession,
+    RemoteDeviceReceiptStatus, RemoteDeviceStatus, RemoteDeviceSummary, RemoteDevicesState,
+    is_allowed_remote_device_capability,
 };

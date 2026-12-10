@@ -1171,6 +1171,15 @@ impl AndroidAppSession {
                         });
                     }
                 }
+                Effect::FetchRemoteDevices { .. }
+                | Effect::FetchRemoteDeviceDetail { .. }
+                | Effect::StartRemoteDevicePairing { .. }
+                | Effect::ApproveRemoteDevicePairing { .. }
+                | Effect::ControlRemoteDevice { .. }
+                | Effect::UpdateRemoteDeviceConsent { .. }
+                | Effect::SubmitRemoteDeviceTask { .. } => {
+                    // Server-mediated /v1/devices/* REST management (no direct local IPC).
+                }
                 Effect::EmitNotice { .. } => {
                     // Surfaced via status snapshot / incremental DOM patch.
                 }

@@ -1514,6 +1514,13 @@ pub const fn classify_effect_handler(effect: &Effect) -> &'static str {
         Effect::PostApprovalDecision { .. } => "post_approval_decision",
         Effect::PersistStudioRelease { .. } => "persist_studio_release",
         Effect::RollbackStudioToLkg { .. } => "rollback_studio_to_lkg",
+        Effect::FetchRemoteDevices { .. } => "fetch_remote_devices",
+        Effect::FetchRemoteDeviceDetail { .. } => "fetch_remote_device_detail",
+        Effect::StartRemoteDevicePairing { .. } => "start_remote_device_pairing",
+        Effect::ApproveRemoteDevicePairing { .. } => "approve_remote_device_pairing",
+        Effect::ControlRemoteDevice { .. } => "control_remote_device",
+        Effect::UpdateRemoteDeviceConsent { .. } => "update_remote_device_consent",
+        Effect::SubmitRemoteDeviceTask { .. } => "submit_remote_device_task",
         Effect::EmitNotice { .. } => "emit_notice",
     }
 }
@@ -5596,6 +5603,15 @@ pub mod wasm_net {
                             });
                             patch_ui();
                         }
+                    }
+                    Effect::FetchRemoteDevices { .. }
+                    | Effect::FetchRemoteDeviceDetail { .. }
+                    | Effect::StartRemoteDevicePairing { .. }
+                    | Effect::ApproveRemoteDevicePairing { .. }
+                    | Effect::ControlRemoteDevice { .. }
+                    | Effect::UpdateRemoteDeviceConsent { .. }
+                    | Effect::SubmitRemoteDeviceTask { .. } => {
+                        // Server-mediated /v1/devices/* REST management via workspace hub.
                     }
                     Effect::EmitNotice { message } => {
                         with_ctrl(&mut |c| {

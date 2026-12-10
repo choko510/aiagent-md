@@ -1032,6 +1032,17 @@ impl DesktopAppState {
                 self.status_notice =
                     "Studio lifecycle effect routed via Studio panel gateway.".to_string();
             }
+            Effect::FetchRemoteDevices { .. }
+            | Effect::FetchRemoteDeviceDetail { .. }
+            | Effect::StartRemoteDevicePairing { .. }
+            | Effect::ApproveRemoteDevicePairing { .. }
+            | Effect::ControlRemoteDevice { .. }
+            | Effect::UpdateRemoteDeviceConsent { .. }
+            | Effect::SubmitRemoteDeviceTask { .. } => {
+                self.status_notice =
+                    "Remote Windows device action routed via server /v1/devices/* gateway."
+                        .to_string();
+            }
         }
     }
 

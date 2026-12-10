@@ -517,6 +517,42 @@ pub fn idempotency_receipt_with_extension(
     )
 }
 
+
+// --- R4-Cloud Server-Mediated Remote Windows Device Routes (`/v1/devices/*`) ---
+pub const ROUTE_DEVICES_CAPABILITIES: &str = "/v1/devices/capabilities";
+pub const ROUTE_DEVICES_PAIR_START: &str = "/v1/devices/pair/start";
+pub const ROUTE_DEVICES_PAIR_ATTACH: &str = "/v1/devices/pair/attach";
+pub const ROUTE_DEVICES_PAIR_APPROVE: &str = "/v1/devices/pair/approve";
+
+pub fn route_device_detail(device_id: &str) -> Result<String, &'static str> {
+    Ok(format!("{ROUTE_DEVICES}/{}", validate_segment(device_id)?))
+}
+
+pub fn route_device_consents(device_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_DEVICES}/{}/consents",
+        validate_segment(device_id)?
+    ))
+}
+
+pub fn route_device_dispatches(device_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_DEVICES}/{}/dispatches",
+        validate_segment(device_id)?
+    ))
+}
+
+pub fn route_device_control(device_id: &str, action: &str) -> Result<String, &'static str> {
+    let valid_action = match action {
+        "pause" | "resume" | "emergency-stop" | "revoke" => action,
+        _ => return Err("unsupported remote device control action"),
+    };
+    Ok(format!(
+        "{ROUTE_DEVICES}/{}/{valid_action}",
+        validate_segment(device_id)?
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

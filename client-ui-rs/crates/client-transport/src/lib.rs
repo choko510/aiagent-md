@@ -10,6 +10,7 @@ pub mod http;
 pub mod observe_ws;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub mod product_http;
+pub mod remote_devices;
 pub mod routes;
 pub mod secret_store;
 pub mod sha256;
@@ -94,4 +95,18 @@ pub use customization_v2::{
     route_ui_v2_extension_storage_key, route_ui_v2_release_approve, route_ui_v2_release_disable,
     route_ui_v2_release_export, route_ui_v2_release_quarantine, route_ui_v2_release_revoke,
     route_ui_v2_sync_device,
+};
+
+pub use remote_devices::{
+    DeviceCapabilitiesDto, DeviceConsentDto, DeviceConsentEnvelopeDto,
+    DeviceConsentUpdateRequestDto, DeviceDetailResponseDto, DeviceDispatchDto,
+    DeviceDispatchesResponseDto, DeviceEnvelopeDto, DevicePairApproveRequestDto,
+    DevicePairApproveResponseDto, DevicePairAttachRequestDto, DevicePairAttachResponseDto,
+    DevicePairStartRequestDto, DevicePairStartResponseDto, DeviceSummaryDto,
+    DevicesListResponseDto, RemoteDeviceTaskSubmitRequestDto, RemoteDeviceTaskSubmitResponseDto,
+};
+pub use routes::{
+    ROUTE_DEVICES, ROUTE_DEVICES_CAPABILITIES, ROUTE_DEVICES_PAIR_APPROVE,
+    ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, route_device_consents,
+    route_device_control, route_device_detail, route_device_dispatches,
 };
