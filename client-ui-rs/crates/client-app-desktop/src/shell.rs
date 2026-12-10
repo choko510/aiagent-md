@@ -9,8 +9,10 @@ use client_render_egui::{
     render_protected_shell_v2_chrome, to_color32,
 };
 use client_theme::{
-    EffectiveColorScheme, ProtectedShellInvariants, ResolvedThemeV2, SemanticTokensV2,
-    ThemeLayerPatchV2, WholeConfigSafeStart, resolve_theme_v2,
+    EffectiveColorScheme, ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog,
+    FrameTelemetryGuard, GlobalWatchdogBudget, ProtectedShellInvariants, ResolvedThemeV2,
+    SemanticTokensV2, TelemetryContextFlags, TelemetrySampleOutcome, ThemeLayerPatchV2,
+    WatchdogState, WatchdogTelemetrySampler, WholeConfigSafeStart, resolve_theme_v2,
 };
 use client_ui_model::SlotId;
 use egui::{CornerRadius, Frame, Margin, Rect, RichText, Stroke};
@@ -117,6 +119,18 @@ pub struct DesktopPlatformV2ShellState {
     pub active_slot_order: Vec<SlotId>,
     pub viewport_width_px: u32,
     pub host_mutations: Vec<DesktopHostMutation>,
+    pub watchdog: ExtensionWatchdog,
+    pub telemetry_sampler: WatchdogTelemetrySampler,
+    pub is_background: bool,
+    pub is_low_power: bool,
+    pub is_os_stall: bool,
+    pub message_scoped_bindings: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<
+            client_ui_model::MessageExtensionScopeKey,
+            std::collections::BTreeMap<String, serde_json::Value>,
+        >,
+    >,
 }
 
 impl Default for DesktopPlatformV2ShellState {
@@ -129,7 +143,13 @@ impl DesktopPlatformV2ShellState {
     /// Initializes the Desktop Platform 2.0 shell with Theme v2 and all 6 reference extensions composed.
     pub fn with_reference_extensions(system_scheme: EffectiveColorScheme) -> Self {
         let prefers_dark = system_scheme == EffectiveColorScheme::Dark;
-        let (theme_v2, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, prefers_dark);
+        let (theme_v2, _) = resolve_theme_v2(
+            &SemanticTokensV2::builtin_dark(),
+            None,
+            None,
+            None,
+            prefers_dark,
+        );
         let candidates = all_reference_extension_candidates();
         let ctx = CompositionContext {
             platform: "desktop".to_string(),
@@ -149,6 +169,15 @@ impl DesktopPlatformV2ShellState {
             active_slot_order: SlotId::ALL.to_vec(),
             viewport_width_px: 1280,
             host_mutations: Vec::new(),
+            watchdog: ExtensionWatchdog::new(
+                ExtensionQuota::default(),
+                GlobalWatchdogBudget::default(),
+            ),
+            telemetry_sampler: WatchdogTelemetrySampler::default(),
+            is_background: false,
+            is_low_power: false,
+            is_os_stall: false,
+            message_scoped_bindings: std::collections::BTreeMap::new(),
         }
     }
 
@@ -159,7 +188,13 @@ impl DesktopPlatformV2ShellState {
         system_scheme: EffectiveColorScheme,
     ) {
         let prefers_dark = system_scheme == EffectiveColorScheme::Dark;
-        let (resolved, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), active_theme, user_override, None, prefers_dark);
+        let (resolved, _) = resolve_theme_v2(
+            &SemanticTokensV2::builtin_dark(),
+            active_theme,
+            user_override,
+            None,
+            prefers_dark,
+        );
         self.theme_v2 = resolved;
         self.recompose();
     }
@@ -258,7 +293,13 @@ pub fn render_desktop_platform_v2_shell(
             continue;
         }
         for surf in &cand.manifest.surfaces {
-            surface_lookup.insert((cand.manifest.extension_id.as_str(), surf.surface_id.as_str()), surf);
+            surface_lookup.insert(
+                (
+                    cand.manifest.extension_id.as_str(),
+                    surf.surface_id.as_str(),
+                ),
+                surf,
+            );
         }
     }
 
@@ -297,7 +338,9 @@ pub fn render_desktop_platform_v2_shell(
         );
         telemetry.rendered_slots.push(slot);
         telemetry.total_rendered_nodes += strip_out.total_rendered_nodes;
-        telemetry.triggered_actions.extend(strip_out.triggered_actions);
+        telemetry
+            .triggered_actions
+            .extend(strip_out.triggered_actions);
         for item in &strip_items {
             if !telemetry
                 .rendered_extension_ids
@@ -346,9 +389,82 @@ impl DesktopPlatformV2ShellState {
     pub fn sync_from_controller(&mut self, ctrl: &crate::studio_panel::DesktopStudioV2Controller) {
         self.theme_v2 = ctrl.theme_v2.clone();
         self.candidates = ctrl.candidates.clone();
+        for c in &mut self.candidates {
+            if self
+                .watchdog
+                .is_extension_quarantined(&c.manifest.extension_id)
+            {
+                c.enabled = false;
+            }
+        }
         self.composition_plan = ctrl.composition_plan.clone();
         self.safe_start = ctrl.safe_start.clone();
         self.safe_mode_reason = ctrl.safe_mode_reason.clone();
+        self.message_scoped_bindings = ctrl.message_scoped_bindings.clone();
+    }
+
+    /// Records throttled live render telemetry for `ext_id` into `ExtensionWatchdog`.
+    /// Excludes background/low-power/OS-stall frames; single-extension quarantine disables
+    /// only that extension without entering global Safe Mode (R11-04).
+    pub fn record_extension_render_telemetry(
+        &mut self,
+        ext_id: &str,
+        render_ms: f64,
+        now_ms: u64,
+        nodes: usize,
+    ) -> TelemetrySampleOutcome {
+        let flags = TelemetryContextFlags {
+            is_background: self.is_background,
+            is_low_power: self.is_low_power,
+            is_os_stall: self.is_os_stall,
+        };
+        let sample = ExtensionUsageSample {
+            nodes,
+            expr_ops: nodes.saturating_mul(2),
+            render_ms,
+            events_per_sec: 1,
+            crashed: false,
+            is_foreground: !self.is_background,
+        };
+        let outcome =
+            self.telemetry_sampler
+                .record_if_due(&mut self.watchdog, ext_id, now_ms, sample, flags);
+        if outcome == TelemetrySampleOutcome::Recorded(WatchdogState::Quarantined) {
+            let mut changed = false;
+            for c in &mut self.candidates {
+                if c.manifest.extension_id == ext_id && c.enabled {
+                    c.enabled = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.recompose();
+            }
+        }
+        outcome
+    }
+
+    /// Recovers and re-enables a single quarantined extension cleanly.
+    pub fn recover_quarantined_extension(&mut self, ext_id: &str) -> bool {
+        let recovered = self.watchdog.recover_extension(ext_id);
+        let mut changed = false;
+        for c in &mut self.candidates {
+            if c.manifest.extension_id == ext_id && !c.enabled {
+                c.enabled = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompose();
+        }
+        recovered
+    }
+
+    /// Purges per-message extension bindings that do not belong to `active_session_epoch`.
+    pub fn retain_message_bindings_for_epoch(&mut self, active_session_epoch: u64) {
+        for ext_map in self.message_scoped_bindings.values_mut() {
+            ext_map.retain(|k, _| k.session_epoch == active_session_epoch);
+        }
     }
 
     /// Updates viewport width for responsive narrow/wide adaptation (`< 768px` enables narrow mode).
@@ -427,8 +543,7 @@ pub fn render_desktop_slot(
         .iter()
         .filter(|m| {
             !is_protected_desktop_anchor(&m.target_anchor)
-                && (m.target_anchor == anchor
-                    || m.target_anchor.starts_with(&format!("{anchor}.")))
+                && (m.target_anchor == anchor || m.target_anchor.starts_with(&format!("{anchor}.")))
         })
         .cloned()
         .collect();
@@ -438,10 +553,7 @@ pub fn render_desktop_slot(
             return DesktopSlotRenderResult::default();
         }
         if last_mut.op == DesktopHostMutationOp::Replace {
-            let label = last_mut
-                .label
-                .as_deref()
-                .unwrap_or("Replaced slot content");
+            let label = last_mut.label.as_deref().unwrap_or("Replaced slot content");
             ui.group(|ui| {
                 ui.label(
                     RichText::new(format!("[Extension: {}] {label}", last_mut.extension_id))
@@ -488,7 +600,10 @@ pub fn render_desktop_slot(
             }
             for surf in &cand.manifest.surfaces {
                 surface_lookup.insert(
-                    (cand.manifest.extension_id.as_str(), surf.surface_id.as_str()),
+                    (
+                        cand.manifest.extension_id.as_str(),
+                        surf.surface_id.as_str(),
+                    ),
                     surf,
                 );
             }
@@ -520,7 +635,18 @@ pub fn render_desktop_slot(
             }
         }
 
+        strip_items.retain(|item| !state.watchdog.is_extension_quarantined(item.extension_id));
         if !strip_items.is_empty() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let flags = TelemetryContextFlags {
+                is_background: state.is_background,
+                is_low_power: state.is_low_power,
+                is_os_stall: state.is_os_stall,
+            };
+            let guard = FrameTelemetryGuard::start(strip_items[0].extension_id, now_ms, flags);
             let strip_out = render_extension_slot_strip(
                 ui,
                 slot,
@@ -528,18 +654,25 @@ pub fn render_desktop_slot(
                 &state.theme_v2,
                 &mut state.surface_state,
             );
+            let elapsed_ms = guard.elapsed_ms(now_ms);
+            let ext_ids: Vec<String> = strip_items
+                .iter()
+                .map(|item| item.extension_id.to_string())
+                .collect();
+            let nodes_per_ext = (strip_out.total_rendered_nodes / ext_ids.len().max(1)).max(1);
+            let ms_per_ext = elapsed_ms / (ext_ids.len().max(1) as f64);
             result.rendered_nodes += strip_out.total_rendered_nodes;
             result.triggered_actions.extend(strip_out.triggered_actions);
-            for item in &strip_items {
-                if !result
-                    .rendered_extension_ids
-                    .iter()
-                    .any(|id| id == item.extension_id)
-                {
-                    result
-                        .rendered_extension_ids
-                        .push(item.extension_id.to_string());
+            for ext_id in ext_ids {
+                if !result.rendered_extension_ids.iter().any(|id| id == &ext_id) {
+                    result.rendered_extension_ids.push(ext_id.clone());
                 }
+                let _ = state.record_extension_render_telemetry(
+                    &ext_id,
+                    ms_per_ext,
+                    now_ms,
+                    nodes_per_ext,
+                );
             }
         }
     }
@@ -564,4 +697,181 @@ pub fn render_desktop_slot(
         return DesktopSlotRenderResult::default();
     }
     result
+}
+
+/// Permitted read-only message context for per-message extension slots
+/// (`chat.message.actions` and `chat.message.footer`) in Desktop (R11-03).
+#[derive(Debug, Clone, Copy)]
+pub struct DesktopMessageSlotContext<'a> {
+    pub session_epoch: u64,
+    pub chat_id: &'a str,
+    pub channel_id: &'a str,
+    pub message_id: &'a str,
+    pub message_role: &'a str,
+    pub message_text: &'a str,
+}
+
+/// Action triggered from a Desktop Platform 2.0 slot, optionally bound to a specific message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesktopTriggeredSlotAction {
+    pub extension_id: String,
+    pub capability_id: String,
+    pub message_context: Option<client_ui_model::ActionExecutionContext>,
+    pub message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
+}
+
+/// Renders `chat.message.actions` and `chat.message.footer` inline for a single message row
+/// inside `chat_view.rs`, scoped strictly by `(session_epoch, chat_id, message_id)` so
+/// virtualized rows never leak state across messages or session switches (R11-03).
+pub fn render_desktop_message_slots(
+    ui: &mut egui::Ui,
+    state: &mut DesktopPlatformV2ShellState,
+    msg: &DesktopMessageSlotContext<'_>,
+    now_ms: u64,
+) -> Vec<DesktopTriggeredSlotAction> {
+    if state.safe_start.in_safe_mode {
+        return Vec::new();
+    }
+    let scope_key = client_ui_model::MessageExtensionScopeKey::new(
+        msg.session_epoch,
+        msg.chat_id,
+        msg.message_id,
+    );
+    let mut triggered = Vec::new();
+
+    ui.push_id(scope_key.canonical_id(), |ui| {
+        // 1. chat.message.actions
+        let actions_res = render_desktop_slot(ui, state, SlotId::ChatMessageActions);
+        for (ext_id, cap_id) in actions_res.triggered_actions {
+            let ctx = client_ui_model::ActionExecutionContext {
+                chat_id: Some(msg.chat_id.to_string()),
+                channel_id: Some(msg.channel_id.to_string()),
+                message_id: Some(msg.message_id.to_string()),
+                message_text: Some(msg.message_text.to_string()),
+                message_role: Some(msg.message_role.to_string()),
+                composer_text: None,
+                form_inputs: std::collections::BTreeMap::new(),
+                extension_local_state: std::collections::BTreeMap::new(),
+            };
+            triggered.push(DesktopTriggeredSlotAction {
+                extension_id: ext_id,
+                capability_id: cap_id,
+                message_context: Some(ctx),
+                message_scope_key: Some(scope_key.clone()),
+            });
+        }
+
+        // 2. chat.message.footer (renders per-message scoped results such as translations)
+        let mut rendered_scoped_footer = false;
+        let footer_plan = state
+            .composition_plan
+            .slot_plans
+            .get(&SlotId::ChatMessageFooter)
+            .cloned();
+        if let Some(plan) = footer_plan {
+            for contrib in &plan.visible {
+                if state
+                    .watchdog
+                    .is_extension_quarantined(&contrib.extension_id)
+                {
+                    continue;
+                }
+                if let Some(bindings) = state
+                    .message_scoped_bindings
+                    .get(&contrib.extension_id)
+                    .and_then(|m| m.get(&scope_key))
+                    && let Some(translated) = bindings
+                        .get("translatedText")
+                        .and_then(serde_json::Value::as_str)
+                {
+                    let started = std::time::Instant::now();
+                    ui.group(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "[Extension: {}] {translated}",
+                                contrib.provenance_display_name
+                            ))
+                            .small(),
+                        );
+                    });
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let _ = state.record_extension_render_telemetry(
+                        &contrib.extension_id,
+                        elapsed_ms,
+                        now_ms,
+                        2,
+                    );
+                    rendered_scoped_footer = true;
+                }
+            }
+        }
+        if !rendered_scoped_footer {
+            let footer_res = render_desktop_slot(ui, state, SlotId::ChatMessageFooter);
+            for (ext_id, cap_id) in footer_res.triggered_actions {
+                let ctx = client_ui_model::ActionExecutionContext {
+                    chat_id: Some(msg.chat_id.to_string()),
+                    channel_id: Some(msg.channel_id.to_string()),
+                    message_id: Some(msg.message_id.to_string()),
+                    message_text: Some(msg.message_text.to_string()),
+                    message_role: Some(msg.message_role.to_string()),
+                    composer_text: None,
+                    form_inputs: std::collections::BTreeMap::new(),
+                    extension_local_state: std::collections::BTreeMap::new(),
+                };
+                triggered.push(DesktopTriggeredSlotAction {
+                    extension_id: ext_id,
+                    capability_id: cap_id,
+                    message_context: Some(ctx),
+                    message_scope_key: Some(scope_key.clone()),
+                });
+            }
+        }
+    });
+
+    triggered
+}
+
+/// User decision returned by the Desktop Trusted Shell capability confirmation modal (R11-01).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesktopConfirmModalDecision {
+    None,
+    Confirmed(Box<crate::studio_panel::DesktopPendingCapabilityConfirmation>),
+    Cancelled,
+}
+
+/// Renders the immutable Trusted Shell capability confirmation modal when a capability execution
+/// returns HTTP 409 `USER_CONFIRMATION_REQUIRED` with a `CapabilityConfirmChallenge`.
+pub fn render_desktop_capability_confirm_modal(
+    ctx: &egui::Context,
+    pending: &Option<crate::studio_panel::DesktopPendingCapabilityConfirmation>,
+) -> DesktopConfirmModalDecision {
+    let Some(item) = pending.as_ref() else {
+        return DesktopConfirmModalDecision::None;
+    };
+    let mut decision = DesktopConfirmModalDecision::None;
+    let ch = &item.challenge;
+    egui::Window::new("Trusted Shell: Confirm Extension Action")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.label(RichText::new("An extension requested a state-mutating capability.").strong());
+            ui.add_space(6.0);
+            ui.label(format!("Extension ID: {}", ch.extension_id));
+            ui.label(format!("Capability ID: {}", ch.capability_id));
+            ui.label(format!("Summary: {}", ch.summary));
+            ui.label(format!("Payload Digest (SHA-256): {}", ch.payload_sha256));
+            ui.label(format!("Release Digest (SHA-256): {}", ch.artifact_sha256));
+            ui.label(format!("Expires At: {}", ch.expires_at));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Confirm").clicked() {
+                    decision = DesktopConfirmModalDecision::Confirmed(Box::new(item.clone()));
+                }
+                if ui.button("Cancel").clicked() {
+                    decision = DesktopConfirmModalDecision::Cancelled;
+                }
+            });
+        });
+    decision
 }

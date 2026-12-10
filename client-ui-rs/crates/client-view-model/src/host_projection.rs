@@ -198,7 +198,11 @@ fn slot_presentation_for_viewport(
                 (
                     SlotPresentationMode::SingleColumnStack,
                     1,
-                    if slot.kind() == SlotKind::Exclusive { 1 } else { 6 },
+                    if slot.kind() == SlotKind::Exclusive {
+                        1
+                    } else {
+                        6
+                    },
                 )
             } else {
                 let cols = match viewport {
@@ -208,7 +212,11 @@ fn slot_presentation_for_viewport(
                 (
                     SlotPresentationMode::Inline,
                     cols,
-                    if slot.kind() == SlotKind::Exclusive { 1 } else { 8 },
+                    if slot.kind() == SlotKind::Exclusive {
+                        1
+                    } else {
+                        8
+                    },
                 )
             }
         }

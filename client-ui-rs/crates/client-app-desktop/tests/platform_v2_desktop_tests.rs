@@ -66,7 +66,10 @@ fn desktop_shell_renders_all_6_reference_extensions_simultaneously_with_theme_v2
     let ctx = egui::Context::default();
     let mut telemetry = DesktopPlatformV2ShellTelemetry::default();
     let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
-            telemetry = { let egui_ctx = ui.ctx().clone(); render_desktop_platform_v2_shell(&egui_ctx, ui, &mut shell_state) };
+        telemetry = {
+            let egui_ctx = ui.ctx().clone();
+            render_desktop_platform_v2_shell(&egui_ctx, ui, &mut shell_state)
+        };
     });
     full.textures_delta.clear();
 
@@ -83,7 +86,10 @@ fn desktop_shell_renders_all_6_reference_extensions_simultaneously_with_theme_v2
     shell_state.enter_safe_mode("watchdog threshold");
     let mut safe_tel = DesktopPlatformV2ShellTelemetry::default();
     let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
-            safe_tel = { let egui_ctx = ui.ctx().clone(); render_desktop_platform_v2_shell(&egui_ctx, ui, &mut shell_state) };
+        safe_tel = {
+            let egui_ctx = ui.ctx().clone();
+            render_desktop_platform_v2_shell(&egui_ctx, ui, &mut shell_state)
+        };
     });
     full.textures_delta.clear();
     assert!(safe_tel.safe_mode_active);
@@ -96,8 +102,15 @@ fn studio_v2_lifecycle_generate_patch_preview_diagnostics_approve_and_rollback()
     assert_eq!(ctrl.composition_plan.active_extension_ids.len(), 6);
 
     // 1. Generate draft
-    assert!(ctrl.generate_draft("Create focus timer", SAMPLE_CUSTOM_EXT_JSON), "validation errors: {:?}", ctrl.draft.as_ref().map(|d| &d.validation_errors));
-    assert_eq!(ctrl.draft.as_ref().unwrap().phase, StudioV2Phase::DraftGenerated);
+    assert!(
+        ctrl.generate_draft("Create focus timer", SAMPLE_CUSTOM_EXT_JSON),
+        "validation errors: {:?}",
+        ctrl.draft.as_ref().map(|d| &d.validation_errors)
+    );
+    assert_eq!(
+        ctrl.draft.as_ref().unwrap().phase,
+        StudioV2Phase::DraftGenerated
+    );
 
     // 2. Patch draft
     let patched = SAMPLE_CUSTOM_EXT_JSON.replace("25:00", "50:00");
@@ -106,7 +119,10 @@ fn studio_v2_lifecycle_generate_patch_preview_diagnostics_approve_and_rollback()
 
     // 3. Preview & diagnostics
     let diags = ctrl.preview_draft_diagnostics();
-    assert_eq!(ctrl.draft.as_ref().unwrap().phase, StudioV2Phase::Previewing);
+    assert_eq!(
+        ctrl.draft.as_ref().unwrap().phase,
+        StudioV2Phase::Previewing
+    );
     assert!(
         !diags
             .iter()
@@ -139,8 +155,8 @@ fn studio_v2_lifecycle_generate_patch_preview_diagnostics_approve_and_rollback()
     let ctx = egui::Context::default();
     let mut panel_nodes = 0;
     let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let tel = ctrl.render(ui);
-            panel_nodes = tel.preview_rendered_nodes;
+        let tel = ctrl.render(ui);
+        panel_nodes = tel.preview_rendered_nodes;
     });
     full.textures_delta.clear();
     assert!(panel_nodes >= 1);
@@ -171,10 +187,14 @@ fn desktop_safe_mode_resets_theme_v2_to_builtin_defaults_and_tier_labels_are_0_a
     use client_app_desktop::studio_panel::StudioPackageKind;
     use client_theme::{EffectiveColorScheme, SemanticTokensV2, ThemeLayerPatchV2};
 
-    assert_eq!(StudioPackageKind::ClientTheme.label(), "Client Theme (Tier 0)");
+    assert_eq!(
+        StudioPackageKind::ClientTheme.label(),
+        "Client Theme (Tier 0)"
+    );
     assert_eq!(StudioPackageKind::UiWidget.label(), "UI Widget (Tier 1)");
 
-    let mut shell = DesktopPlatformV2ShellState::with_reference_extensions(EffectiveColorScheme::Dark);
+    let mut shell =
+        DesktopPlatformV2ShellState::with_reference_extensions(EffectiveColorScheme::Dark);
     let patch = ThemeLayerPatchV2 {
         accent: Some("#7C3AED".to_string()),
         ..Default::default()
@@ -347,7 +367,6 @@ fn desktop_r10_05_host_mutations_reject_protected_and_support_responsive_narrow_
     }
 }
 
-
 #[test]
 fn r10_fix_b_desktop_p1_1_real_diagnostic_bisect_ddmin_and_interactive_session() {
     use client_app_desktop::studio_panel::DesktopStudioV2Controller;
@@ -371,7 +390,13 @@ fn r10_fix_b_desktop_p1_1_real_diagnostic_bisect_ddmin_and_interactive_session()
     );
 
     let step1 = ctrl.start_interactive_bisect();
-    assert!(matches!(step1, BisectSessionStep::PendingProbe { side_effects_disabled: true, .. }));
+    assert!(matches!(
+        step1,
+        BisectSessionStep::PendingProbe {
+            side_effects_disabled: true,
+            ..
+        }
+    ));
     let step2 = ctrl
         .submit_interactive_bisect_verdict(BisectUserVerdict::Bad)
         .expect("step2");
@@ -414,7 +439,10 @@ fn r10_fix_b_desktop_p2_2_hydrates_candidates_from_active_snapshot_manifests() {
     assert_eq!(ctrl.config_revision, 7);
     assert_eq!(ctrl.revocation_epoch, 3);
     assert_eq!(ctrl.candidates.len(), 1);
-    assert_eq!(ctrl.candidates[0].manifest.extension_id, "studio.hydrated-widget");
+    assert_eq!(
+        ctrl.candidates[0].manifest.extension_id,
+        "studio.hydrated-widget"
+    );
     assert_eq!(ctrl.candidates[0].release_id, "rel-hyd-7");
     assert_eq!(ctrl.candidates[0].artifact_sha256, "sha-hyd-777");
 }
@@ -427,7 +455,9 @@ fn r10_fix_b_desktop_p1_5_host_mutations_applied_in_render_desktop_slot() {
     };
     use client_ui_model::SlotId;
 
-    let mut shell = DesktopPlatformV2ShellState::with_reference_extensions(client_theme::EffectiveColorScheme::Dark);
+    let mut shell = DesktopPlatformV2ShellState::with_reference_extensions(
+        client_theme::EffectiveColorScheme::Dark,
+    );
     let ctx = egui::Context::default();
 
     shell
@@ -440,7 +470,8 @@ fn r10_fix_b_desktop_p1_5_host_mutations_applied_in_render_desktop_slot() {
         .unwrap();
     let mut hidden_nodes = 99;
     let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
-        hidden_nodes = render_desktop_slot(ui, &mut shell, SlotId::ChatHeaderWidgets).rendered_nodes;
+        hidden_nodes =
+            render_desktop_slot(ui, &mut shell, SlotId::ChatHeaderWidgets).rendered_nodes;
     });
     out1.textures_delta.clear();
     assert_eq!(hidden_nodes, 0);
@@ -456,10 +487,119 @@ fn r10_fix_b_desktop_p1_5_host_mutations_applied_in_render_desktop_slot() {
         .unwrap();
     let mut replaced_res = None;
     let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-        replaced_res = Some(render_desktop_slot(ui, &mut shell, SlotId::ChatHeaderWidgets));
+        replaced_res = Some(render_desktop_slot(
+            ui,
+            &mut shell,
+            SlotId::ChatHeaderWidgets,
+        ));
     });
     out2.textures_delta.clear();
     let replaced_res = replaced_res.unwrap();
     assert_eq!(replaced_res.rendered_nodes, 1);
-    assert_eq!(replaced_res.rendered_extension_ids, vec!["ext.mut".to_string()]);
+    assert_eq!(
+        replaced_res.rendered_extension_ids,
+        vec!["ext.mut".to_string()]
+    );
+}
+
+#[test]
+fn r11_desktop_consent_challenge_per_message_scoping_and_watchdog_telemetry() {
+    use client_app_desktop::shell::{
+        DesktopMessageSlotContext, DesktopPlatformV2ShellState, render_desktop_message_slots,
+    };
+    use client_app_desktop::studio_panel::{DesktopStudioV2Controller, StudioV2CommandOutcome};
+    use client_ui_model::MessageExtensionScopeKey;
+
+    // R11-01: 409 USER_CONFIRMATION_REQUIRED populates pending_capability_confirmation in Trusted Shell
+    let mut ctrl = DesktopStudioV2Controller::new_with_reference_extensions();
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.confirmation_required".to_owned(),
+        payload: serde_json::json!({
+            "challenge": {
+                "challengeId": "chg-desk-1",
+                "extensionId": "ext.context-meter",
+                "capabilityId": "chat.context.compact",
+                "releaseId": "rel-cm-1",
+                "artifactSha256": "a".repeat(64),
+                "payloadSha256": "b".repeat(64),
+                "configRevision": 9,
+                "revocationEpoch": 2,
+                "expiresAt": "2026-12-09T20:10:00Z",
+                "summary": "Compact chat context"
+            },
+            "payload": {"chatId": "chat-42"}
+        }),
+    });
+    let pending = ctrl
+        .pending_capability_confirmation
+        .as_ref()
+        .expect("pending confirmation must be stored");
+    assert_eq!(pending.challenge.challenge_id, "chg-desk-1");
+    assert_eq!(pending.challenge.capability_id, "chat.context.compact");
+
+    // R11-03: Per-message slots render inside message loop with isolated (session_epoch, chat_id, message_id) state
+    let mut shell = DesktopPlatformV2ShellState::with_reference_extensions(
+        client_theme::EffectiveColorScheme::Dark,
+    );
+    let key_a = MessageExtensionScopeKey::new(1, "chat-42", "msg-a");
+    let key_b = MessageExtensionScopeKey::new(1, "chat-42", "msg-b");
+    shell
+        .message_scoped_bindings
+        .entry("ext.message-translator".to_owned())
+        .or_default()
+        .entry(key_a.clone())
+        .or_default()
+        .insert("translatedText".to_owned(), serde_json::json!("訳文A"));
+    shell
+        .message_scoped_bindings
+        .entry("ext.message-translator".to_owned())
+        .or_default()
+        .entry(key_b.clone())
+        .or_default()
+        .insert("translatedText".to_owned(), serde_json::json!("訳文B"));
+
+    let ctx = egui::Context::default();
+    let mut triggered_len = 0;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let actions = render_desktop_message_slots(
+            ui,
+            &mut shell,
+            &DesktopMessageSlotContext {
+                session_epoch: 1,
+                chat_id: "chat-42",
+                channel_id: "chat-42",
+                message_id: "msg-a",
+                message_role: "assistant",
+                message_text: "Hello A",
+            },
+            1000,
+        );
+        triggered_len = actions.len();
+    });
+    out.textures_delta.clear();
+    assert_eq!(triggered_len, 0);
+    assert_eq!(
+        shell.message_scoped_bindings["ext.message-translator"][&key_a]["translatedText"],
+        serde_json::json!("訳文A")
+    );
+    assert_eq!(
+        shell.message_scoped_bindings["ext.message-translator"][&key_b]["translatedText"],
+        serde_json::json!("訳文B")
+    );
+    shell.retain_message_bindings_for_epoch(2);
+    assert!(shell.message_scoped_bindings.values().all(|m| m.is_empty()));
+
+    // R11-04: Watchdog telemetry ignores background frames and quarantines only the overloaded extension
+    shell.is_background = true;
+    shell.record_extension_render_telemetry("ext.context-meter", 150.0, 100, 12);
+    assert!(!shell.watchdog.is_extension_quarantined("ext.context-meter"));
+
+    shell.is_background = false;
+    for step in 0..8u64 {
+        shell.record_extension_render_telemetry("ext.context-meter", 95.0, 1000 + step * 200, 12);
+    }
+    assert!(shell.watchdog.is_extension_quarantined("ext.context-meter"));
+    assert!(!shell.watchdog.is_global_safe_mode());
+    assert!(shell.recover_quarantined_extension("ext.context-meter"));
+    assert!(!shell.watchdog.is_extension_quarantined("ext.context-meter"));
 }

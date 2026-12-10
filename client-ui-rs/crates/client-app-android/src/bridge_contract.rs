@@ -517,6 +517,20 @@ pub const BRIDGE_ACTION_CONTRACTS: &[WebBridgeActionContract] = &[
         requires_scope: true,
     },
     WebBridgeActionContract {
+        action_type: "confirm_capability_v2",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{challengeId: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "cancel_capability_confirm_v2",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
         action_type: "logout",
         privilege: BridgeActionPrivilege::NativeOnly,
         input_schema: "{}",

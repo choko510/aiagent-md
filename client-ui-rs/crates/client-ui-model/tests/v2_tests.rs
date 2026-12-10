@@ -138,7 +138,10 @@ fn expr_all_ops_and_finite_ieee754_arithmetic() {
         ]
     }))
     .unwrap();
-    assert_eq!(eval_expr(&cmp_expr, &ctx, &mut budget).unwrap(), json!(true));
+    assert_eq!(
+        eval_expr(&cmp_expr, &ctx, &mut budget).unwrap(),
+        json!(true)
+    );
 
     // Or & Lt & Gte
     let or_expr = parse_expr_value(&json!({
@@ -159,7 +162,10 @@ fn expr_all_ops_and_finite_ieee754_arithmetic() {
         "else": { "op": "lit", "value": "Guest" }
     }))
     .unwrap();
-    assert_eq!(eval_expr(&if_expr, &ctx, &mut budget).unwrap(), json!("Ada"));
+    assert_eq!(
+        eval_expr(&if_expr, &ctx, &mut budget).unwrap(),
+        json!("Ada")
+    );
 
     let len_expr = parse_expr_value(&json!({
         "op": "len",
@@ -197,7 +203,10 @@ fn expr_all_ops_and_finite_ieee754_arithmetic() {
         "right": { "op": "lit", "value": 10.0 }
     }))
     .unwrap();
-    assert_eq!(eval_expr(&overflow, &ctx, &mut budget).unwrap(), Value::Null);
+    assert_eq!(
+        eval_expr(&overflow, &ctx, &mut budget).unwrap(),
+        Value::Null
+    );
 
     // Concat & Format
     let concat_expr = parse_expr_value(&json!({
@@ -243,9 +252,7 @@ fn expr_enforces_adr044_limits_and_ref_denylist() {
     let depth4 = ExprAst::Not {
         arg: Box::new(ExprAst::Not {
             arg: Box::new(ExprAst::Not {
-                arg: Box::new(ExprAst::Lit {
-                    value: json!(true),
-                }),
+                arg: Box::new(ExprAst::Lit { value: json!(true) }),
             }),
         }),
     };
@@ -319,7 +326,10 @@ fn expr_enforces_adr044_limits_and_ref_denylist() {
     .unwrap();
     assert!(matches!(
         eval_expr(&in_expr, &big_ctx, &mut budget),
-        Err(ExprError::CollectionLimitExceeded { items: 257, max: 256 })
+        Err(ExprError::CollectionLimitExceeded {
+            items: 257,
+            max: 256
+        })
     ));
 
     // Strict Ref path allowlist & denylist

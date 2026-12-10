@@ -5,10 +5,12 @@ use crate::compatibility::find_directed_cycle;
 use client_theme::{
     ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog, GlobalWatchdogBudget, WatchdogState,
 };
+use client_ui_model::serde_json;
 use client_ui_model::{
-    MAX_CHAIN_EVENTS, MAX_EVENT_HOPS, MAX_EVENT_SUBSCRIPTIONS_GLOBAL,
-    MAX_EVENT_SUBSCRIPTIONS_PER_EXT, MAX_KV_KEYS_PER_EXT, MAX_KV_STORAGE_BYTES_PER_EXT,
-    MAX_KV_VALUE_BYTES, has_reserved_prefix, sha256_hex,
+    ActionExecutionContext as UiActionExecutionContext, MAX_CHAIN_EVENTS, MAX_EVENT_HOPS,
+    MAX_EVENT_SUBSCRIPTIONS_GLOBAL, MAX_EVENT_SUBSCRIPTIONS_PER_EXT, MAX_KV_KEYS_PER_EXT,
+    MAX_KV_STORAGE_BYTES_PER_EXT, MAX_KV_VALUE_BYTES, MessageExtensionScopeKey, UiActionV2,
+    has_reserved_prefix, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -58,6 +60,14 @@ impl CapabilityRegistryV2 {
             (
                 "context.usage.read",
                 "Read current context window usage telemetry",
+                ApprovalTier::Never,
+                false,
+                false,
+                false,
+            ),
+            (
+                "read_context",
+                "Legacy alias for reading current context window usage telemetry",
                 ApprovalTier::Never,
                 false,
                 false,
@@ -133,6 +143,54 @@ impl CapabilityRegistryV2 {
                 ApprovalTier::Never,
                 false,
                 false,
+                false,
+            ),
+            (
+                "chat.composer.insert",
+                "Insert text directly into the host chat composer draft (local UI action)",
+                ApprovalTier::Never,
+                false,
+                false,
+                false,
+            ),
+            (
+                "chat.context.compact",
+                "Request context compaction for the active chat",
+                ApprovalTier::UserConfirm,
+                true,
+                true,
+                false,
+            ),
+            (
+                "billing.cost.read",
+                "Read workspace billing and token cost summary",
+                ApprovalTier::Never,
+                false,
+                false,
+                false,
+            ),
+            (
+                "agent.tasks.read",
+                "Read active agent tasks and progress",
+                ApprovalTier::Never,
+                false,
+                false,
+                false,
+            ),
+            (
+                "agent.task.create",
+                "Create a new agent task in the active workspace",
+                ApprovalTier::UserConfirm,
+                true,
+                true,
+                false,
+            ),
+            (
+                "chat.composer.send",
+                "Send a chat message from an extension action into the active conversation",
+                ApprovalTier::UserConfirm,
+                true,
+                true,
                 false,
             ),
         ];
@@ -468,8 +526,10 @@ impl ActionEngine {
                 );
                 match &step.approval_binding {
                     None => {
-                        self.pending_intents
-                            .insert(format!("{}:{}", action.action_id, step.step_id), required.clone());
+                        self.pending_intents.insert(
+                            format!("{}:{}", action.action_id, step.step_id),
+                            required.clone(),
+                        );
                         return ActionOutcome::AwaitingApproval {
                             step_index: idx,
                             required_binding: required,
@@ -552,26 +612,48 @@ pub struct BusEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventBusError {
     ReservedTopic(String),
-    SubscriptionLimitPerExtExceeded { extension_id: String, limit: usize },
-    SubscriptionLimitGlobalExceeded { limit: usize },
+    SubscriptionLimitPerExtExceeded {
+        extension_id: String,
+        limit: usize,
+    },
+    SubscriptionLimitGlobalExceeded {
+        limit: usize,
+    },
     StaticCycleDetected(Vec<String>),
-    MaxHopsExceeded { hops: usize, max: usize },
-    MaxChainEventsExceeded { chain_id: String, max: usize },
-    RateLimitExceeded { extension_id: String, limit: usize },
+    MaxHopsExceeded {
+        hops: usize,
+        max: usize,
+    },
+    MaxChainEventsExceeded {
+        chain_id: String,
+        max: usize,
+    },
+    RateLimitExceeded {
+        extension_id: String,
+        limit: usize,
+    },
     GlobalRateLimitExceeded {
         global_rate: u32,
         limit: u32,
         throttled_extensions: Vec<String>,
     },
-    ExtensionQuarantined { extension_id: String },
+    ExtensionQuarantined {
+        extension_id: String,
+    },
 }
 
 impl fmt::Display for EventBusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReservedTopic(t) => write!(f, "reserved event topic '{t}' is forbidden"),
-            Self::SubscriptionLimitPerExtExceeded { extension_id, limit } => {
-                write!(f, "extension '{extension_id}' exceeded {limit} event subscriptions")
+            Self::SubscriptionLimitPerExtExceeded {
+                extension_id,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "extension '{extension_id}' exceeded {limit} event subscriptions"
+                )
             }
             Self::SubscriptionLimitGlobalExceeded { limit } => {
                 write!(f, "global event subscriptions exceeded {limit}")
@@ -583,10 +665,19 @@ impl fmt::Display for EventBusError {
                 write!(f, "event hop count {hops} exceeds MAX_EVENT_HOPS ({max})")
             }
             Self::MaxChainEventsExceeded { chain_id, max } => {
-                write!(f, "causal chain '{chain_id}' exceeded MAX_CHAIN_EVENTS ({max})")
+                write!(
+                    f,
+                    "causal chain '{chain_id}' exceeded MAX_CHAIN_EVENTS ({max})"
+                )
             }
-            Self::RateLimitExceeded { extension_id, limit } => {
-                write!(f, "extension '{extension_id}' exceeded {limit} events/sec rate limit")
+            Self::RateLimitExceeded {
+                extension_id,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "extension '{extension_id}' exceeded {limit} events/sec rate limit"
+                )
             }
             Self::GlobalRateLimitExceeded {
                 global_rate,
@@ -699,10 +790,7 @@ impl EventBusV2 {
                 limit: MAX_EVENT_SUBSCRIPTIONS_PER_EXT,
             });
         }
-        let existing_for_ext = self
-            .subscribes
-            .get(extension_id)
-            .map_or(0, BTreeSet::len);
+        let existing_for_ext = self.subscribes.get(extension_id).map_or(0, BTreeSet::len);
         let new_global = self.total_subscriptions() - existing_for_ext + subscribes.len();
         if new_global > MAX_EVENT_SUBSCRIPTIONS_GLOBAL {
             return Err(EventBusError::SubscriptionLimitGlobalExceeded {
@@ -948,10 +1036,8 @@ impl EventBusV2 {
         self.dedup_set.clear();
         self.coalesced_buffer.clear();
         self.delivered_queue.clear();
-        self.watchdog = ExtensionWatchdog::new(
-            ExtensionQuota::default(),
-            GlobalWatchdogBudget::default(),
-        );
+        self.watchdog =
+            ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
         count
     }
 }
@@ -980,19 +1066,31 @@ impl fmt::Display for KvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CrossNamespaceDenied { caller, target } => {
-                write!(f, "cross-namespace KV access denied: '{caller}' cannot access '{target}'")
+                write!(
+                    f,
+                    "cross-namespace KV access denied: '{caller}' cannot access '{target}'"
+                )
             }
             Self::ValueTooLarge { bytes, max } => {
-                write!(f, "KV value size {bytes} bytes exceeds {max} byte per-key cap")
+                write!(
+                    f,
+                    "KV value size {bytes} bytes exceeds {max} byte per-key cap"
+                )
             }
             Self::KeyLimitExceeded { keys, max } => {
                 write!(f, "KV key count {keys} exceeds {max} keys per extension")
             }
             Self::TotalQuotaExceeded { bytes, max } => {
-                write!(f, "KV total usage {bytes} bytes exceeds {max} byte per-extension quota")
+                write!(
+                    f,
+                    "KV total usage {bytes} bytes exceeds {max} byte per-extension quota"
+                )
             }
             Self::CasRevisionConflict { expected, actual } => {
-                write!(f, "KV CAS conflict: expected revision {expected}, actual {actual}")
+                write!(
+                    f,
+                    "KV CAS conflict: expected revision {expected}, actual {actual}"
+                )
             }
         }
     }
@@ -1125,4 +1223,768 @@ impl ExtensionKvStore {
         self.namespaces.clear();
         count
     }
+}
+
+// =============================================================================
+// 5. R11-02: Typed Action Payload Builder, Local vs Server Separation & Safe Bindings
+// =============================================================================
+
+/// Local host UI effect executed directly by the client without a backend capability call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalUiActionEffect {
+    InsertComposerText { text: String },
+    NavigateRoute { route: String },
+}
+
+/// Separation of local host UI actions vs. server-side `/v1/ui/v2/capabilities/execute` calls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CapabilityExecutionTarget {
+    LocalUiAction(LocalUiActionEffect),
+    ServerCapability {
+        capability_id: String,
+        payload: serde_json::Value,
+        requires_confirmation: bool,
+    },
+}
+
+/// Returns `true` for capabilities handled strictly locally inside the host UI shell.
+#[must_use]
+pub fn is_local_ui_capability(capability_id: &str) -> bool {
+    matches!(
+        capability_id.trim(),
+        "ui.composer.insert" | "chat.composer.insert" | "ui.navigation.open"
+    )
+}
+
+/// Returns `true` if `key` is a forbidden/sensitive/spoofing payload key that must NEVER be
+/// accepted in declarative action templates, form inputs, or capability payloads.
+#[must_use]
+pub fn is_forbidden_payload_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty() || has_reserved_prefix(&lower) {
+        return true;
+    }
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "userconfirmed",
+        "user_confirmed",
+        "confirmationtoken",
+        "confirmation_token",
+        "authorization",
+        "cookie",
+        "csrf",
+        "csrftoken",
+        "csrf_token",
+        "password",
+        "secret",
+        "apikey",
+        "api_key",
+        "privatekey",
+        "private_key",
+        "accesstoken",
+        "access_token",
+        "refreshtoken",
+        "refresh_token",
+        "authtoken",
+        "auth_token",
+        "sessiontoken",
+        "session_token",
+        "credentials",
+        "credential",
+        "releasesha256",
+        "release_sha256",
+        "revocationepoch",
+        "revocation_epoch",
+        "extensionid",
+        "extension_id",
+        "__proto__",
+        "constructor",
+        "prototype",
+    ];
+    if FORBIDDEN_EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("cookie")
+        || lower.contains("credential")
+        || lower.contains("csrf")
+        || lower.contains("private_key")
+        || lower.contains("privatekey")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("auth_token")
+        || lower.contains("authtoken")
+        || lower.contains("access_token")
+        || lower.contains("accesstoken")
+        || lower.contains("session_token")
+        || lower.contains("sessiontoken")
+        || lower.contains("confirmation_token")
+        || lower.contains("confirmationtoken")
+        || lower.contains("user_confirmed")
+        || lower.contains("userconfirmed")
+}
+
+fn validate_json_keys_recursive(val: &serde_json::Value) -> Result<(), String> {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if is_forbidden_payload_key(k) {
+                    return Err(format!("forbidden payload key rejected: '{k}'"));
+                }
+                validate_json_keys_recursive(v)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                validate_json_keys_recursive(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn resolve_template_string(
+    raw: &str,
+    ctx: &UiActionExecutionContext,
+) -> Result<serde_json::Value, String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("{{")
+        .and_then(|s| s.strip_suffix("}}"))
+        .map(str::trim)
+    {
+        if let Some(key) = inner.strip_prefix("context.") {
+            let val = match key {
+                "chatId" | "chat_id" => ctx.chat_id.clone(),
+                "channelId" | "channel_id" => ctx.channel_id.clone(),
+                "messageId" | "message_id" => ctx.message_id.clone(),
+                "messageText" | "message_text" => ctx.message_text.clone(),
+                "messageRole" | "message_role" => ctx.message_role.clone(),
+                "composerText" | "composer_text" => ctx.composer_text.clone(),
+                other => {
+                    return Err(format!(
+                        "unpermitted context binding '{{{{context.{other}}}}}' rejected"
+                    ));
+                }
+            };
+            return Ok(val.map_or(serde_json::Value::Null, serde_json::Value::String));
+        }
+        if let Some(key) = inner.strip_prefix("inputs.") {
+            if is_forbidden_payload_key(key) {
+                return Err(format!("forbidden input binding '{key}' rejected"));
+            }
+            return Ok(ctx
+                .form_inputs
+                .get(key)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null));
+        }
+        if let Some(key) = inner.strip_prefix("state.") {
+            if is_forbidden_payload_key(key) {
+                return Err(format!("forbidden state binding '{key}' rejected"));
+            }
+            return Ok(ctx
+                .extension_local_state
+                .get(key)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null));
+        }
+        return Err(format!("unsupported template binding '{{{{{inner}}}}}'"));
+    }
+    Ok(serde_json::Value::String(raw.to_string()))
+}
+
+fn resolve_template_value(
+    val: &serde_json::Value,
+    ctx: &UiActionExecutionContext,
+) -> Result<serde_json::Value, String> {
+    match val {
+        serde_json::Value::String(s) => resolve_template_string(s, ctx),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if is_forbidden_payload_key(k) {
+                    return Err(format!("forbidden payload key rejected: '{k}'"));
+                }
+                let resolved = resolve_template_value(v, ctx)?;
+                if !resolved.is_null() {
+                    out.insert(k.clone(), resolved);
+                }
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(resolve_template_value(item, ctx)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn first_non_empty_str<'a>(
+    candidates: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<String> {
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Resolves declarative action payload templates/defaults and permitted read-only context
+/// into a validated typed JSON payload for `capability_id`. Rejects forbidden keys and
+/// unknown capabilities; never falls back to a blind `{}` for capabilities with typed fields.
+pub fn build_typed_capability_payload(
+    capability_id: &str,
+    action_def: Option<&UiActionV2>,
+    ctx: &UiActionExecutionContext,
+) -> Result<serde_json::Value, String> {
+    let cap = capability_id.trim();
+    let registry = CapabilityRegistryV2::new();
+    if registry.get(cap).is_none() {
+        return Err(format!("unknown or forbidden capability '{cap}'"));
+    }
+
+    // Validate caller-supplied form_inputs and extension_local_state keys fail-closed.
+    for (k, v) in &ctx.form_inputs {
+        if is_forbidden_payload_key(k) {
+            return Err(format!("forbidden form input key rejected: '{k}'"));
+        }
+        validate_json_keys_recursive(v)?;
+    }
+    for (k, v) in &ctx.extension_local_state {
+        if is_forbidden_payload_key(k) {
+            return Err(format!(
+                "forbidden extension_local_state key rejected: '{k}'"
+            ));
+        }
+        validate_json_keys_recursive(v)?;
+    }
+
+    let mut base = serde_json::Map::new();
+    if let Some(act) = action_def {
+        if let Some(defaults) = &act.defaults {
+            for (k, v) in defaults {
+                if is_forbidden_payload_key(k) {
+                    return Err(format!("forbidden default key rejected: '{k}'"));
+                }
+                let resolved = resolve_template_value(v, ctx)?;
+                if !resolved.is_null() {
+                    base.insert(k.clone(), resolved);
+                }
+            }
+        }
+        if let Some(template) = &act.payload_template {
+            for (k, v) in template {
+                if is_forbidden_payload_key(k) {
+                    return Err(format!("forbidden payloadTemplate key rejected: '{k}'"));
+                }
+                let resolved = resolve_template_value(v, ctx)?;
+                if !resolved.is_null() {
+                    base.insert(k.clone(), resolved);
+                }
+            }
+        }
+    }
+
+    let mut out = serde_json::Map::new();
+    match cap {
+        "ui.composer.insert" | "chat.composer.insert" => {
+            let text = first_non_empty_str([
+                ctx.form_inputs
+                    .get("text")
+                    .and_then(serde_json::Value::as_str),
+                ctx.form_inputs
+                    .get("prompt")
+                    .and_then(serde_json::Value::as_str),
+                base.get("text").and_then(serde_json::Value::as_str),
+                ctx.extension_local_state
+                    .get("selectedPrompt")
+                    .and_then(serde_json::Value::as_str),
+                ctx.composer_text.as_deref(),
+            ])
+            .ok_or_else(|| format!("capability '{cap}' requires non-empty 'text'"))?;
+            out.insert("text".to_string(), serde_json::Value::String(text));
+        }
+        "ui.navigation.open" => {
+            let route = first_non_empty_str([
+                ctx.form_inputs
+                    .get("route")
+                    .and_then(serde_json::Value::as_str),
+                base.get("route").and_then(serde_json::Value::as_str),
+                action_def.and_then(|a| a.target.as_deref()),
+            ])
+            .ok_or_else(|| {
+                "capability 'ui.navigation.open' requires non-empty 'route'".to_string()
+            })?;
+            let lower = route.to_ascii_lowercase();
+            if lower.starts_with("/auth")
+                || lower.starts_with("/login")
+                || lower.starts_with("/admin")
+                || lower.starts_with("/safe-mode")
+                || lower.starts_with("javascript:")
+                || lower.starts_with("http://")
+                || lower.starts_with("https://")
+            {
+                return Err(format!("protected or external route '{route}' rejected"));
+            }
+            out.insert("route".to_string(), serde_json::Value::String(route));
+        }
+        "context.usage.read" | "read_context" => {
+            if let Some(chat_id) = first_non_empty_str([
+                base.get("chatId").and_then(serde_json::Value::as_str),
+                ctx.chat_id.as_deref(),
+            ]) {
+                out.insert("chatId".to_string(), serde_json::Value::String(chat_id));
+            }
+            if let Some(channel_id) = first_non_empty_str([
+                base.get("channelId").and_then(serde_json::Value::as_str),
+                ctx.channel_id.as_deref(),
+            ]) {
+                out.insert(
+                    "channelId".to_string(),
+                    serde_json::Value::String(channel_id),
+                );
+            }
+            if let Some(limit) = ctx
+                .form_inputs
+                .get("limit")
+                .or_else(|| base.get("limit"))
+                .and_then(serde_json::Value::as_u64)
+            {
+                out.insert("limit".to_string(), serde_json::Value::from(limit));
+            }
+            out.insert(
+                "scope".to_string(),
+                serde_json::Value::String("active_chat".to_string()),
+            );
+        }
+        "context.compact.run" | "chat.context.compact" => {
+            if let Some(chat_id) = first_non_empty_str([
+                base.get("chatId").and_then(serde_json::Value::as_str),
+                ctx.chat_id.as_deref(),
+            ]) {
+                out.insert("chatId".to_string(), serde_json::Value::String(chat_id));
+            }
+            if let Some(channel_id) = first_non_empty_str([
+                base.get("channelId").and_then(serde_json::Value::as_str),
+                ctx.channel_id.as_deref(),
+            ]) {
+                out.insert(
+                    "channelId".to_string(),
+                    serde_json::Value::String(channel_id),
+                );
+            }
+            let strategy = first_non_empty_str([
+                ctx.form_inputs
+                    .get("strategy")
+                    .and_then(serde_json::Value::as_str),
+                base.get("strategy").and_then(serde_json::Value::as_str),
+            ])
+            .unwrap_or_else(|| "auto".to_string());
+            out.insert("strategy".to_string(), serde_json::Value::String(strategy));
+        }
+        "usage.summary.read" | "billing.cost.read" => {
+            if let Some(chat_id) = first_non_empty_str([
+                base.get("chatId").and_then(serde_json::Value::as_str),
+                ctx.chat_id.as_deref(),
+            ]) {
+                out.insert("chatId".to_string(), serde_json::Value::String(chat_id));
+            }
+            let window = first_non_empty_str([
+                ctx.form_inputs
+                    .get("window")
+                    .and_then(serde_json::Value::as_str),
+                base.get("window").and_then(serde_json::Value::as_str),
+            ])
+            .unwrap_or_else(|| "session".to_string());
+            out.insert("window".to_string(), serde_json::Value::String(window));
+        }
+        "chat.message.translate" => {
+            let message_id = first_non_empty_str([
+                base.get("messageId").and_then(serde_json::Value::as_str),
+                ctx.message_id.as_deref(),
+            ]);
+            let text = first_non_empty_str([
+                base.get("text").and_then(serde_json::Value::as_str),
+                ctx.message_text.as_deref(),
+            ]);
+            if message_id.is_none() && text.is_none() {
+                return Err(
+                    "capability 'chat.message.translate' requires messageId or messageText in context"
+                        .to_string(),
+                );
+            }
+            if let Some(mid) = message_id {
+                out.insert("messageId".to_string(), serde_json::Value::String(mid));
+            }
+            if let Some(t) = text {
+                out.insert("text".to_string(), serde_json::Value::String(t));
+            }
+            if let Some(role) = ctx
+                .message_role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(
+                    "messageRole".to_string(),
+                    serde_json::Value::String(role.to_string()),
+                );
+            }
+            if let Some(chat_id) = first_non_empty_str([
+                base.get("chatId").and_then(serde_json::Value::as_str),
+                ctx.chat_id.as_deref(),
+            ]) {
+                out.insert("chatId".to_string(), serde_json::Value::String(chat_id));
+            }
+            let target_lang = first_non_empty_str([
+                ctx.form_inputs
+                    .get("targetLanguage")
+                    .and_then(serde_json::Value::as_str),
+                base.get("targetLanguage")
+                    .and_then(serde_json::Value::as_str),
+                ctx.extension_local_state
+                    .get("targetLanguage")
+                    .and_then(serde_json::Value::as_str),
+            ])
+            .unwrap_or_else(|| "en".to_string());
+            out.insert(
+                "targetLanguage".to_string(),
+                serde_json::Value::String(target_lang),
+            );
+        }
+        "agent.task.read" | "agent.tasks.read" => {
+            if let Some(chat_id) = first_non_empty_str([
+                base.get("chatId").and_then(serde_json::Value::as_str),
+                ctx.chat_id.as_deref(),
+            ]) {
+                out.insert("chatId".to_string(), serde_json::Value::String(chat_id));
+            }
+            if let Some(channel_id) = first_non_empty_str([
+                base.get("channelId").and_then(serde_json::Value::as_str),
+                ctx.channel_id.as_deref(),
+            ]) {
+                out.insert(
+                    "channelId".to_string(),
+                    serde_json::Value::String(channel_id),
+                );
+            }
+            let status_filter = first_non_empty_str([
+                ctx.form_inputs
+                    .get("status")
+                    .and_then(serde_json::Value::as_str),
+                base.get("status").and_then(serde_json::Value::as_str),
+            ])
+            .unwrap_or_else(|| "active".to_string());
+            out.insert(
+                "status".to_string(),
+                serde_json::Value::String(status_filter),
+            );
+        }
+        "agent.task.create" => {
+            let title = first_non_empty_str([
+                ctx.form_inputs
+                    .get("title")
+                    .and_then(serde_json::Value::as_str),
+                base.get("title").and_then(serde_json::Value::as_str),
+                ctx.composer_text.as_deref(),
+            ])
+            .ok_or_else(|| {
+                "capability 'agent.task.create' requires non-empty 'title'".to_string()
+            })?;
+            out.insert("title".to_string(), serde_json::Value::String(title));
+            if let Some(desc) = first_non_empty_str([
+                ctx.form_inputs
+                    .get("description")
+                    .and_then(serde_json::Value::as_str),
+                base.get("description").and_then(serde_json::Value::as_str),
+            ]) {
+                out.insert("description".to_string(), serde_json::Value::String(desc));
+            }
+            if let Some(chat_id) = ctx
+                .chat_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(
+                    "chatId".to_string(),
+                    serde_json::Value::String(chat_id.to_string()),
+                );
+            }
+            if let Some(channel_id) = ctx
+                .channel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(
+                    "channelId".to_string(),
+                    serde_json::Value::String(channel_id.to_string()),
+                );
+            }
+        }
+        "chat.messages.send" | "chat.composer.send" => {
+            let text = first_non_empty_str([
+                ctx.form_inputs
+                    .get("text")
+                    .and_then(serde_json::Value::as_str),
+                ctx.form_inputs
+                    .get("prompt")
+                    .and_then(serde_json::Value::as_str),
+                base.get("text").and_then(serde_json::Value::as_str),
+                ctx.extension_local_state
+                    .get("selectedPrompt")
+                    .and_then(serde_json::Value::as_str),
+                ctx.composer_text.as_deref(),
+            ])
+            .ok_or_else(|| format!("capability '{cap}' requires non-empty 'text'"))?;
+            out.insert("text".to_string(), serde_json::Value::String(text));
+            if let Some(chat_id) = first_non_empty_str([
+                base.get("chatId").and_then(serde_json::Value::as_str),
+                ctx.chat_id.as_deref(),
+            ]) {
+                out.insert("chatId".to_string(), serde_json::Value::String(chat_id));
+            }
+            if let Some(channel_id) = first_non_empty_str([
+                base.get("channelId").and_then(serde_json::Value::as_str),
+                ctx.channel_id.as_deref(),
+            ]) {
+                out.insert(
+                    "channelId".to_string(),
+                    serde_json::Value::String(channel_id),
+                );
+            }
+        }
+        "storage.kv.get" => {
+            let key = first_non_empty_str([
+                ctx.form_inputs
+                    .get("key")
+                    .and_then(serde_json::Value::as_str),
+                base.get("key").and_then(serde_json::Value::as_str),
+            ])
+            .ok_or_else(|| "capability 'storage.kv.get' requires non-empty 'key'".to_string())?;
+            if is_forbidden_payload_key(&key) {
+                return Err(format!("forbidden kv key '{key}' rejected"));
+            }
+            out.insert("key".to_string(), serde_json::Value::String(key));
+        }
+        "storage.kv.set" => {
+            let key = first_non_empty_str([
+                ctx.form_inputs
+                    .get("key")
+                    .and_then(serde_json::Value::as_str),
+                base.get("key").and_then(serde_json::Value::as_str),
+            ])
+            .ok_or_else(|| "capability 'storage.kv.set' requires non-empty 'key'".to_string())?;
+            if is_forbidden_payload_key(&key) {
+                return Err(format!("forbidden kv key '{key}' rejected"));
+            }
+            let value = ctx
+                .form_inputs
+                .get("value")
+                .or_else(|| base.get("value"))
+                .cloned()
+                .ok_or_else(|| "capability 'storage.kv.set' requires 'value'".to_string())?;
+            validate_json_keys_recursive(&value)?;
+            out.insert("key".to_string(), serde_json::Value::String(key));
+            out.insert("value".to_string(), value);
+        }
+        _ => {
+            return Err(format!("unsupported capability '{cap}'"));
+        }
+    }
+
+    let result = serde_json::Value::Object(out);
+    validate_json_keys_recursive(&result)?;
+    Ok(result)
+}
+
+/// Builds the typed payload AND classifies whether the action executes strictly locally
+/// (e.g. `chat.composer.insert` / `ui.composer.insert` / `ui.navigation.open`) or must be
+/// dispatched to `POST /v1/ui/v2/capabilities/execute`.
+pub fn resolve_capability_execution_target(
+    capability_id: &str,
+    action_def: Option<&UiActionV2>,
+    ctx: &UiActionExecutionContext,
+) -> Result<CapabilityExecutionTarget, String> {
+    let cap = capability_id.trim();
+    let payload = build_typed_capability_payload(cap, action_def, ctx)?;
+    match cap {
+        "ui.composer.insert" | "chat.composer.insert" => {
+            let text = payload
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Ok(CapabilityExecutionTarget::LocalUiAction(
+                LocalUiActionEffect::InsertComposerText { text },
+            ))
+        }
+        "ui.navigation.open" => {
+            let route = payload
+                .get("route")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Ok(CapabilityExecutionTarget::LocalUiAction(
+                LocalUiActionEffect::NavigateRoute { route },
+            ))
+        }
+        _ => {
+            let registry = CapabilityRegistryV2::new();
+            let spec_requires = registry
+                .get(cap)
+                .is_some_and(|s| s.approval_tier != ApprovalTier::Never);
+            let action_requires = action_def
+                .and_then(|a| a.requires_confirmation)
+                .unwrap_or(false);
+            Ok(CapabilityExecutionTarget::ServerCapability {
+                capability_id: cap.to_string(),
+                payload,
+                requires_confirmation: spec_requires || action_requires,
+            })
+        }
+    }
+}
+
+/// Safely reflects a capability execution result into ONLY the invoking extension's
+/// permitted data bindings (or per-message scoped bindings keyed by
+/// `(session_epoch, chat_id, message_id)` for `chat.message.translate`).
+/// Never writes protected/host/cross-extension keys.
+pub fn apply_capability_result_to_bindings(
+    extension_id: &str,
+    capability_id: &str,
+    result: &serde_json::Value,
+    extension_data_model: &mut BTreeMap<String, serde_json::Value>,
+    message_scoped_bindings: &mut BTreeMap<
+        MessageExtensionScopeKey,
+        BTreeMap<String, serde_json::Value>,
+    >,
+    scope_key: Option<&MessageExtensionScopeKey>,
+) -> Result<Vec<String>, String> {
+    if extension_id.trim().is_empty() || has_reserved_prefix(extension_id) {
+        return Err(format!("invalid extension_id '{extension_id}'"));
+    }
+    let Some(obj) = result.as_object() else {
+        return Err("capability result must be a JSON object".to_string());
+    };
+    let mut updated_keys = Vec::new();
+    let mut insert_safe =
+        |target: &mut BTreeMap<String, serde_json::Value>, key: &str, val: serde_json::Value| {
+            if !is_forbidden_payload_key(key) {
+                target.insert(key.to_string(), val);
+                updated_keys.push(key.to_string());
+            }
+        };
+
+    match capability_id.trim() {
+        "context.usage.read" | "context.compact.run" | "chat.context.compact" => {
+            for key in [
+                "contextUsedPct",
+                "usedPct",
+                "usedTokens",
+                "maxTokens",
+                "compacted",
+                "summary",
+            ] {
+                if let Some(v) = obj.get(key) {
+                    let target_key = if key == "usedPct" {
+                        "contextUsedPct"
+                    } else {
+                        key
+                    };
+                    insert_safe(extension_data_model, target_key, v.clone());
+                }
+            }
+        }
+        "usage.summary.read" | "billing.cost.read" => {
+            for key in [
+                "sessionCostUsd",
+                "totalCostUsd",
+                "totalTokens",
+                "currency",
+                "budgetStatus",
+            ] {
+                if let Some(v) = obj.get(key) {
+                    let target_key = if key == "totalCostUsd" {
+                        "sessionCostUsd"
+                    } else {
+                        key
+                    };
+                    insert_safe(extension_data_model, target_key, v.clone());
+                }
+            }
+        }
+        "chat.message.translate" => {
+            let key = scope_key.ok_or_else(|| {
+                "chat.message.translate requires MessageExtensionScopeKey to prevent cross-message bleed"
+                    .to_string()
+            })?;
+            let entry = message_scoped_bindings.entry(key.clone()).or_default();
+            for field in [
+                "translatedText",
+                "translation",
+                "targetLanguage",
+                "sourceLanguage",
+                "messageId",
+            ] {
+                if let Some(v) = obj.get(field) {
+                    let target_key = if field == "translation" {
+                        "translatedText"
+                    } else {
+                        field
+                    };
+                    insert_safe(entry, target_key, v.clone());
+                }
+            }
+        }
+        "agent.task.read" | "agent.tasks.read" | "agent.task.create" => {
+            for key in [
+                "tasks",
+                "taskCount",
+                "completedSteps",
+                "totalSteps",
+                "activeTaskStatus",
+                "taskId",
+                "title",
+            ] {
+                if let Some(v) = obj.get(key) {
+                    insert_safe(extension_data_model, key, v.clone());
+                }
+            }
+            if !obj.contains_key("taskCount")
+                && let Some(arr) = obj.get("tasks").and_then(serde_json::Value::as_array)
+            {
+                insert_safe(
+                    extension_data_model,
+                    "taskCount",
+                    serde_json::Value::from(arr.len() as u64),
+                );
+            }
+        }
+        "chat.messages.send" | "chat.composer.send" => {
+            for key in ["messageId", "sentAt", "status"] {
+                if let Some(v) = obj.get(key) {
+                    insert_safe(extension_data_model, key, v.clone());
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "no permitted data-binding reflection rule for capability '{other}'"
+            ));
+        }
+    }
+
+    Ok(updated_keys)
 }

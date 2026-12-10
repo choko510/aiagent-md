@@ -11,18 +11,29 @@
 
 use crate::cui_t18_guard::{CuiT18Policy, CuiT18Violation};
 use client_core::{
-    CompatibilityDiagnostic, CompatibilityEngine, CompositionContext, CompositionPlan,
-    DiagnosticSeverity, ExtensionCandidate, SlotRenderPlan, all_reference_extension_candidates,
+    CapabilityExecutionTarget, CompatibilityDiagnostic, CompatibilityEngine, CompositionContext,
+    CompositionPlan, DiagnosticSeverity, ExtensionCandidate, LocalUiActionEffect, SlotRenderPlan,
+    all_reference_extension_candidates, apply_capability_result_to_bindings,
+    resolve_capability_execution_target,
 };
 use client_theme::{
-    ResolvedThemeV2, SemanticTokensV2, ThemeLayerPatchV2, resolve_theme_v2, to_cssom_properties,
+    DEFAULT_GLOBAL_CASCADE_QUARANTINE_THRESHOLD, ExtensionQuota, ExtensionUsageSample,
+    ExtensionWatchdog, GlobalWatchdogBudget, ResolvedThemeV2, SemanticTokensV2,
+    TelemetryContextFlags, TelemetrySampleOutcome, ThemeLayerPatchV2, WatchdogTelemetrySampler,
+    resolve_theme_v2, to_cssom_properties,
+};
+use client_transport::client_ui_model::{
+    ActionExecutionContext as UiActionExecutionContext, MessageExtensionScopeKey, SlotId,
+    SurfaceV2, UiActionV2,
 };
 use client_transport::{
-    ExtensionInstallationDto, MarketplacePackageV2Dto, WorkspaceConfigHeadDto,
+    CapabilityConfirmChallenge, ExtensionInstallationDto, MarketplacePackageV2Dto,
+    WorkspaceConfigHeadDto, parse_confirmation_challenge_from_error,
 };
-use client_transport::client_ui_model::{SlotId, SurfaceV2};
 use client_view_model::escape_html;
-use client_view_model::html_surface::{HtmlRenderContext, render_surface_v2_html as render_shared_surface_v2_html};
+use client_view_model::html_surface::{
+    HtmlRenderContext, render_surface_v2_html as render_shared_surface_v2_html,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -188,7 +199,10 @@ pub fn render_all_16_slots_html(
     for cand in candidates {
         for surf in &cand.manifest.surfaces {
             surfaces_by_key.insert(
-                (cand.manifest.extension_id.as_str(), surf.surface_id.as_str()),
+                (
+                    cand.manifest.extension_id.as_str(),
+                    surf.surface_id.as_str(),
+                ),
                 surf,
             );
         }
@@ -216,7 +230,10 @@ pub fn render_slot_html(
     for cand in candidates {
         for surf in &cand.manifest.surfaces {
             surfaces_by_key.insert(
-                (cand.manifest.extension_id.as_str(), surf.surface_id.as_str()),
+                (
+                    cand.manifest.extension_id.as_str(),
+                    surf.surface_id.as_str(),
+                ),
                 surf,
             );
         }
@@ -251,6 +268,253 @@ pub struct WebHostMutation {
     pub target_id: String,
     pub op: WebHostMutationOp,
     pub payload_label: Option<String>,
+}
+
+/// Pending server-issued capability confirmation challenge awaiting explicit Trusted Shell approval (R11-01).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCapabilityConfirmation {
+    pub challenge: CapabilityConfirmChallenge,
+    pub payload: serde_json::Value,
+    pub session_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_scope: Option<MessageExtensionScopeKey>,
+    #[serde(default)]
+    pub in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parses an HTTP 409 `USER_CONFIRMATION_REQUIRED` challenge body, supporting both the canonical
+/// `client_transport::parse_confirmation_challenge_from_error` shape and FastAPI's
+/// `{"detail": {"error": "USER_CONFIRMATION_REQUIRED", "confirmationChallenge": ...}}` shape.
+#[must_use]
+pub fn parse_confirmation_challenge(status: u16, body: &str) -> Option<CapabilityConfirmChallenge> {
+    if let Some(ch) = parse_confirmation_challenge_from_error(status, body) {
+        return Some(ch);
+    }
+    if status != 409 {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let detail = parsed.get("detail").filter(|v| v.is_object())?;
+    let err_code = detail
+        .get("error")
+        .or_else(|| detail.get("code"))
+        .and_then(serde_json::Value::as_str)?;
+    if err_code != "USER_CONFIRMATION_REQUIRED" {
+        return None;
+    }
+    let ch_val = detail.get("confirmationChallenge")?;
+    serde_json::from_value::<CapabilityConfirmChallenge>(ch_val.clone()).ok()
+}
+
+/// Renders the immutable Trusted Shell confirmation modal content (R11-01, strict CSP).
+#[must_use]
+pub fn render_trusted_confirm_modal_html(
+    pending: Option<&PendingCapabilityConfirmation>,
+) -> String {
+    let Some(p) = pending else {
+        return String::new();
+    };
+    let ch = &p.challenge;
+    let ext = escape_html(&ch.extension_id);
+    let cap = escape_html(&ch.capability_id);
+    let summary = escape_html(if ch.summary.is_empty() {
+        "Confirm capability execution"
+    } else {
+        ch.summary.as_str()
+    });
+    let payload_sha = escape_html(&ch.payload_sha256);
+    let artifact_sha = escape_html(&ch.artifact_sha256);
+    let challenge_id = escape_html(&ch.challenge_id);
+    let expires_at = escape_html(&ch.expires_at);
+    let disabled_attr = if p.in_flight { " disabled" } else { "" };
+    let err_html = p.error.as_deref().map_or_else(String::new, |e| {
+        format!(
+            r#"<p class="v2-confirm-error" role="alert">{}</p>"#,
+            escape_html(e)
+        )
+    });
+    format!(
+        r#"<div class="v2-confirm-dialog" role="dialog" aria-modal="true" aria-label="Trusted Capability Confirmation" data-protected-shell="true" data-challenge-id="{challenge_id}" data-v2-ext="{ext}" data-v2-capability="{cap}">
+  <h4 class="v2-confirm-title">Confirm Extension Action</h4>
+  <p class="v2-confirm-summary">{summary}</p>
+  <dl class="v2-confirm-meta">
+    <dt>Extension</dt><dd data-confirm-field="extensionId">{ext}</dd>
+    <dt>Capability</dt><dd data-confirm-field="capabilityId">{cap}</dd>
+    <dt>Payload SHA-256</dt><dd data-confirm-field="payloadSha256"><code>{payload_sha}</code></dd>
+    <dt>Artifact SHA-256</dt><dd data-confirm-field="artifactSha256"><code>{artifact_sha}</code></dd>
+    <dt>Expires</dt><dd data-confirm-field="expiresAt">{expires_at}</dd>
+  </dl>
+  {err_html}
+  <div class="v2-confirm-actions">
+    <button type="button" class="v2-btn v2-btn-primary v2-touch-44" data-v2-confirm-approve="true" data-challenge-id="{challenge_id}"{disabled_attr}>Confirm &amp; Execute</button>
+    <button type="button" class="v2-btn v2-touch-44" data-v2-confirm-cancel="true" data-challenge-id="{challenge_id}"{disabled_attr}>Cancel</button>
+  </div>
+</div>"#
+    )
+}
+
+/// Returns monotonic timestamp in milliseconds (`performance.now()` on wasm32, `0.0` on native tests).
+#[must_use]
+pub fn monotonic_now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.performance())
+            .map(|p| p.now())
+            .unwrap_or(0.0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0.0
+    }
+}
+
+/// Projects live per-extension and per-message capability bindings into a cloned `SurfaceV2`
+/// so declarative reference surfaces render live PG15 data immediately without mutating
+/// the manifest template or violating strict CSP.
+#[must_use]
+pub fn project_surface_with_bindings(
+    surface: &SurfaceV2,
+    ext_bindings: Option<&BTreeMap<String, serde_json::Value>>,
+    msg_bindings: Option<&BTreeMap<String, serde_json::Value>>,
+) -> SurfaceV2 {
+    if ext_bindings.is_none() && msg_bindings.is_none() {
+        return surface.clone();
+    }
+    let mut cloned = surface.clone();
+    let dm = cloned.data_model.get_or_insert_with(serde_json::Map::new);
+    if let Some(eb) = ext_bindings {
+        for (k, v) in eb {
+            dm.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(mb) = msg_bindings {
+        for (k, v) in mb {
+            dm.insert(k.clone(), v.clone());
+        }
+    }
+
+    let ctx_pct = dm.get("contextUsedPct").and_then(serde_json::Value::as_f64);
+    let used_tokens = dm.get("usedTokens").and_then(serde_json::Value::as_u64);
+    let max_tokens = dm.get("maxTokens").and_then(serde_json::Value::as_u64);
+    let compacted = dm.get("compacted").and_then(serde_json::Value::as_bool);
+    let compact_summary = dm
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let session_cost = dm.get("sessionCostUsd").and_then(serde_json::Value::as_f64);
+    let total_tokens = dm.get("totalTokens").and_then(serde_json::Value::as_u64);
+    let currency = dm
+        .get("currency")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("USD")
+        .to_owned();
+    let translated_text = dm
+        .get("translatedText")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let target_lang = dm
+        .get("targetLanguage")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let task_count = dm.get("taskCount").and_then(serde_json::Value::as_u64);
+    let tasks_arr = dm
+        .get("tasks")
+        .and_then(serde_json::Value::as_array)
+        .cloned();
+
+    for node in &mut cloned.nodes {
+        let props = node.props.get_or_insert_with(serde_json::Map::new);
+        match node.id.as_str() {
+            "usage_metric" => {
+                if let Some(pct) = ctx_pct {
+                    props.insert("value".to_string(), serde_json::json!(format!("{pct:.1}%")));
+                }
+                if let (Some(u), Some(m)) = (used_tokens, max_tokens) {
+                    props.insert(
+                        "unit".to_string(),
+                        serde_json::json!(format!("{u}/{m} tokens")),
+                    );
+                }
+                if compacted == Some(true) {
+                    let cap = compact_summary
+                        .clone()
+                        .unwrap_or_else(|| "Compacted".to_string());
+                    props.insert("caption".to_string(), serde_json::json!(cap));
+                }
+            }
+            "usage_bar" => {
+                if let Some(pct) = ctx_pct {
+                    props.insert(
+                        "value".to_string(),
+                        serde_json::json!(pct.clamp(0.0, 100.0)),
+                    );
+                }
+            }
+            "cost_metric" => {
+                if let Some(cost) = session_cost {
+                    props.insert(
+                        "value".to_string(),
+                        serde_json::json!(format!("${cost:.4}")),
+                    );
+                }
+                if let Some(tok) = total_tokens {
+                    let summary = format!("{currency} ({tok} tokens)");
+                    props.insert("caption".to_string(), serde_json::json!(summary.clone()));
+                    props.insert("delta".to_string(), serde_json::json!(summary));
+                }
+            }
+            "translated_callout" => {
+                if let Some(ref txt) = translated_text {
+                    props.insert("message".to_string(), serde_json::json!(txt));
+                    if let Some(ref lang) = target_lang {
+                        props.insert(
+                            "title".to_string(),
+                            serde_json::json!(format!("Translation ({lang})")),
+                        );
+                    }
+                }
+            }
+            "task_kv" => {
+                if let Some(count) = task_count {
+                    let mut items = vec![serde_json::json!({
+                        "key": "Tasks",
+                        "value": count.to_string()
+                    })];
+                    if let Some(ref arr) = tasks_arr {
+                        for t in arr.iter().take(3) {
+                            let tid = t
+                                .get("taskId")
+                                .or_else(|| t.get("id"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("task");
+                            let status = t
+                                .get("status")
+                                .or_else(|| t.get("statusCode"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("active");
+                            items.push(serde_json::json!({
+                                "key": tid,
+                                "value": status
+                            }));
+                        }
+                    }
+                    props.insert("items".to_string(), serde_json::Value::Array(items));
+                }
+            }
+            "task_bar" => {
+                if let Some(count) = task_count {
+                    let val = if count > 0 { 100 } else { 0 };
+                    props.insert("value".to_string(), serde_json::json!(val));
+                }
+            }
+            _ => {}
+        }
+    }
+    cloned
 }
 
 fn render_single_slot_html(
@@ -360,12 +624,8 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
     );
     if let Some(base_id) = &state.base_release_id {
         let safe_base = escape_html(base_id);
-        let safe_base_sha = escape_html(
-            state
-                .expected_base_artifact_sha256
-                .as_deref()
-                .unwrap_or(""),
-        );
+        let safe_base_sha =
+            escape_html(state.expected_base_artifact_sha256.as_deref().unwrap_or(""));
         html.push_str(&format!(
             r#"<button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="patch" data-base-release="{safe_base}" data-base-sha="{safe_base_sha}"{busy_disabled}>CAS Patch</button>"#
         ));
@@ -391,7 +651,9 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
     }
 
     if !state.diff_lines.is_empty() {
-        html.push_str(r#"<div class="v2-studio-diff" role="region" aria-label="Manifest Diff"><ul>"#);
+        html.push_str(
+            r#"<div class="v2-studio-diff" role="region" aria-label="Manifest Diff"><ul>"#,
+        );
         for line in &state.diff_lines {
             let safe = escape_html(line);
             html.push_str(&format!(r#"<li><code>{safe}</code></li>"#));
@@ -434,14 +696,13 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
     } else {
         ""
     };
-    let activate_disabled = if has_blocked
-        || state.pending_operation.is_some()
-        || state.candidate_release_id.is_none()
-    {
-        " disabled"
-    } else {
-        ""
-    };
+    let activate_disabled =
+        if has_blocked || state.pending_operation.is_some() || state.candidate_release_id.is_none()
+        {
+            " disabled"
+        } else {
+            ""
+        };
     if !state.candidate_requested_capabilities.is_empty() {
         let caps_joined = escape_html(&state.candidate_requested_capabilities.join(", "));
         html.push_str(&format!(
@@ -573,6 +834,19 @@ pub struct WebCustomizationV2Runtime {
     pub host_mutations: Vec<WebHostMutation>,
     pub viewport_width_px: u32,
     pub device_id: String,
+    /// Pending Trusted Shell capability confirmation challenge (R11-01).
+    pub pending_confirmation: Option<PendingCapabilityConfirmation>,
+    /// Isolated per-extension data bindings populated by server capability results (R11-02).
+    pub extension_data_models: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// Isolated per-(extension_id, MessageExtensionScopeKey) bindings for message slots (R11-03).
+    pub message_scoped_bindings:
+        BTreeMap<(String, MessageExtensionScopeKey), BTreeMap<String, serde_json::Value>>,
+    /// Live per-extension watchdog enforcing isolation vs global Safe Mode (R11-04).
+    pub watchdog: ExtensionWatchdog,
+    /// Throttled telemetry sampler gating live render duration checks (R11-04).
+    pub telemetry_sampler: WatchdogTelemetrySampler,
+    /// Last executed local UI effect (e.g. composer insert / navigation) for verification (R11-02).
+    pub last_local_ui_effect: Option<LocalUiActionEffect>,
 }
 
 impl Default for WebCustomizationV2Runtime {
@@ -603,6 +877,15 @@ impl WebCustomizationV2Runtime {
             host_mutations: Vec::new(),
             viewport_width_px: 1280,
             device_id: "web-browser-default".to_string(),
+            pending_confirmation: None,
+            extension_data_models: BTreeMap::new(),
+            message_scoped_bindings: BTreeMap::new(),
+            watchdog: ExtensionWatchdog::new(
+                ExtensionQuota::default(),
+                GlobalWatchdogBudget::default(),
+            ),
+            telemetry_sampler: WatchdogTelemetrySampler::default(),
+            last_local_ui_effect: None,
         }
     }
 
@@ -756,7 +1039,7 @@ impl WebCustomizationV2Runtime {
             }
         }
 
-        let base_html = render_slot_html(slot, &plan_owned, &self.candidates);
+        let base_html = self.render_slot_with_bindings_and_watchdog(slot, &plan_owned, None);
         if slot_mutations.is_empty() {
             return base_html;
         }
@@ -830,6 +1113,396 @@ impl WebCustomizationV2Runtime {
     /// Restores standard host UI by clearing all applied host mutations.
     pub fn restore_standard_host_mutations(&mut self) {
         self.host_mutations.clear();
+    }
+
+    /// Renders a single slot using live per-extension bindings (and optional message-scoped bindings)
+    /// while skipping any extension currently quarantined by the live watchdog (R11-02 / R11-03 / R11-04).
+    fn render_slot_with_bindings_and_watchdog(
+        &self,
+        slot: SlotId,
+        plan: &CompositionPlan,
+        msg_ctx: Option<(&MessageExtensionScopeKey, &str)>,
+    ) -> String {
+        let mut surfaces_by_key: HashMap<(&str, &str), &SurfaceV2> = HashMap::new();
+        for cand in &self.candidates {
+            for surf in &cand.manifest.surfaces {
+                surfaces_by_key.insert(
+                    (
+                        cand.manifest.extension_id.as_str(),
+                        surf.surface_id.as_str(),
+                    ),
+                    surf,
+                );
+            }
+        }
+        let Some(slot_plan) = plan.slot_plans.get(&slot) else {
+            let slot_name = escape_html(slot.as_str());
+            return format!(
+                r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="true" role="region" aria-label="Slot {slot_name}"></section>"#
+            );
+        };
+        let slot_name = escape_html(slot_plan.slot.as_str());
+        let std_flag = if slot_plan.using_standard_ui {
+            "true"
+        } else {
+            "false"
+        };
+        let mut out = format!(
+            r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="{std_flag}" role="region" aria-label="Slot {slot_name}">"#
+        );
+        for contrib in &slot_plan.visible {
+            let ext_id = contrib.extension_id.as_str();
+            let safe_ext = escape_html(ext_id);
+            let safe_prov = escape_html(&contrib.provenance_display_name);
+            if self.watchdog.is_extension_quarantined(ext_id) {
+                out.push_str(&format!(
+                    r#"<div class="v2-quarantined-badge" data-v2-ext="{safe_ext}" data-watchdog-state="quarantined" role="status"><span>[Quarantined: {safe_prov}]</span><button type="button" class="v2-btn v2-touch-44" data-v2-watchdog-recover="{safe_ext}">Re-enable</button></div>"#
+                ));
+                continue;
+            }
+            if let Some(surf_id) = &contrib.surface_id
+                && let Some(surf) = surfaces_by_key.get(&(ext_id, surf_id.as_str()))
+            {
+                let ext_bindings = self.extension_data_models.get(ext_id);
+                let msg_bindings = msg_ctx.and_then(|(scope_key, _)| {
+                    self.message_scoped_bindings
+                        .get(&(ext_id.to_string(), scope_key.clone()))
+                });
+                let projected = project_surface_with_bindings(surf, ext_bindings, msg_bindings);
+                let rendered = render_surface_v2_html_for_slot(
+                    &projected,
+                    ext_id,
+                    &contrib.provenance_display_name,
+                    Some(slot_plan.slot),
+                );
+                if let Some((scope_key, role)) = msg_ctx {
+                    let safe_mid = escape_html(&scope_key.message_id);
+                    let safe_role = escape_html(role);
+                    let safe_scope = escape_html(&scope_key.canonical_id());
+                    out.push_str(&format!(
+                        r#"<div class="v2-msg-ext-item" data-v2-ext="{safe_ext}" data-v2-message-id="{safe_mid}" data-v2-message-role="{safe_role}" data-v2-scope-key="{safe_scope}">{rendered}</div>"#
+                    ));
+                } else {
+                    out.push_str(&rendered);
+                }
+            } else {
+                out.push_str(&format!(
+                    r#"<div class="v2-contrib-placeholder" data-v2-ext="{safe_ext}">[Extension: {safe_prov}]</div>"#
+                ));
+            }
+        }
+        if !slot_plan.overflow.is_empty() {
+            out.push_str(&format!(
+                r#"<details class="v2-slot-overflow"><summary class="v2-touch-44">More ({})</summary><ul>"#,
+                slot_plan.overflow.len()
+            ));
+            for ov in &slot_plan.overflow {
+                let ext = escape_html(&ov.extension_id);
+                let prov = escape_html(&ov.provenance_display_name);
+                out.push_str(&format!(
+                    r#"<li class="v2-overflow-item v2-touch-44" data-v2-ext="{ext}">[Extension: {prov}]</li>"#
+                ));
+            }
+            out.push_str("</ul></details>");
+        }
+        out.push_str("</section>");
+        out
+    }
+
+    /// Renders a per-message contextual extension slot (`chat.message.actions` or `chat.message.footer`)
+    /// strictly scoped to `MessageExtensionScopeKey` so multiple messages never cross-talk (R11-03).
+    #[must_use]
+    pub fn render_message_slot_html(
+        &self,
+        slot: SlotId,
+        session_epoch: u64,
+        chat_id: &str,
+        message_id: &str,
+        message_role: &str,
+    ) -> String {
+        if self.safe_mode.safe_mode_active {
+            return String::new();
+        }
+        let Some(slot_plan) = self.composition_plan.slot_plans.get(&slot) else {
+            return String::new();
+        };
+        if slot_plan.visible.is_empty() {
+            return String::new();
+        }
+        let scope_key = MessageExtensionScopeKey::new(session_epoch, chat_id, message_id);
+        let safe_slot = escape_html(slot.as_str());
+        let safe_mid = escape_html(message_id);
+        let safe_role = escape_html(message_role);
+        let safe_scope = escape_html(&scope_key.canonical_id());
+        let inner = self.render_slot_with_bindings_and_watchdog(
+            slot,
+            &self.composition_plan,
+            Some((&scope_key, message_role)),
+        );
+        format!(
+            r#"<div class="v2-msg-slot" data-msg-slot="{safe_slot}" data-v2-message-id="{safe_mid}" data-v2-message-role="{safe_role}" data-v2-scope-key="{safe_scope}">{inner}</div>"#
+        )
+    }
+
+    /// Renders a slot at its product anchor while recording live per-extension render duration
+    /// into `WatchdogTelemetrySampler` + `ExtensionWatchdog::record_sample_with_flags` (R11-04).
+    pub fn render_slot_for_anchor_instrumented(
+        &mut self,
+        slot: SlotId,
+        now_ms: u64,
+        flags: TelemetryContextFlags,
+    ) -> String {
+        if self.safe_mode.safe_mode_active {
+            return self.render_slot_for_anchor(slot);
+        }
+        let visible_exts: Vec<(String, usize)> = self
+            .composition_plan
+            .slot_plans
+            .get(&slot)
+            .map(|sp| {
+                sp.visible
+                    .iter()
+                    .filter(|c| !self.watchdog.is_extension_quarantined(&c.extension_id))
+                    .map(|c| {
+                        let nodes = self
+                            .candidates
+                            .iter()
+                            .find(|cand| cand.manifest.extension_id == c.extension_id)
+                            .map_or(1, |cand| {
+                                cand.manifest
+                                    .surfaces
+                                    .iter()
+                                    .map(|s| s.nodes.len())
+                                    .sum::<usize>()
+                                    .max(1)
+                            });
+                        (c.extension_id.clone(), nodes)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let t0 = monotonic_now_ms();
+        let html = self.render_slot_for_anchor(slot);
+        let elapsed_ms = (monotonic_now_ms() - t0).max(0.0);
+
+        if !visible_exts.is_empty() {
+            let per_ext_ms = elapsed_ms / (visible_exts.len() as f64);
+            for (ext_id, nodes) in visible_exts {
+                let _ = self.record_extension_render_sample(
+                    &ext_id, now_ms, per_ext_ms, nodes, nodes, flags,
+                );
+            }
+        }
+        html
+    }
+
+    /// Records a live render telemetry sample for `ext_id`, respecting `TelemetryContextFlags`
+    /// so background tabs, low-power mode, or OS stalls never falsely blame an extension (R11-04).
+    pub fn record_extension_render_sample(
+        &mut self,
+        ext_id: &str,
+        now_ms: u64,
+        render_ms: f64,
+        nodes: usize,
+        expr_ops: usize,
+        flags: TelemetryContextFlags,
+    ) -> TelemetrySampleOutcome {
+        let sample = ExtensionUsageSample {
+            nodes,
+            expr_ops,
+            render_ms,
+            events_per_sec: 1,
+            crashed: false,
+            is_foreground: !flags.is_background,
+        };
+        let outcome =
+            self.telemetry_sampler
+                .record_if_due(&mut self.watchdog, ext_id, now_ms, sample, flags);
+        let _ = self.watchdog.evaluate_global_cascade(
+            DEFAULT_GLOBAL_CASCADE_QUARANTINE_THRESHOLD,
+            self.safe_mode.consecutive_failures,
+        );
+        if self.watchdog.is_global_safe_mode() {
+            self.safe_mode.safe_mode_active = true;
+            self.safe_mode.reason =
+                Some("Global Safe Mode triggered by multi-extension watchdog cascade".to_string());
+        }
+        outcome
+    }
+
+    /// Explicitly recovers a single quarantined extension without touching other extensions (R11-04).
+    pub fn recover_quarantined_extension(&mut self, ext_id: &str) -> bool {
+        self.telemetry_sampler.reset_extension(ext_id);
+        self.watchdog.recover_extension(ext_id)
+    }
+
+    /// Stores a server-issued 409 confirmation challenge to open the Trusted Shell modal (R11-01).
+    pub fn set_pending_confirmation(
+        &mut self,
+        challenge: CapabilityConfirmChallenge,
+        payload: serde_json::Value,
+        session_epoch: u64,
+        message_scope: Option<MessageExtensionScopeKey>,
+    ) {
+        self.studio.pending_operation = None;
+        self.pending_confirmation = Some(PendingCapabilityConfirmation {
+            challenge,
+            payload,
+            session_epoch,
+            message_scope,
+            in_flight: false,
+            error: None,
+        });
+    }
+
+    /// Dismisses the Trusted Shell confirmation modal without executing (R11-01).
+    pub fn cancel_pending_confirmation(&mut self) {
+        self.pending_confirmation = None;
+        self.studio.pending_operation = None;
+    }
+
+    /// Renders the Trusted Shell confirmation modal HTML (empty when no challenge is pending).
+    #[must_use]
+    pub fn render_confirm_modal_html(&self) -> String {
+        render_trusted_confirm_modal_html(self.pending_confirmation.as_ref())
+    }
+
+    /// Looks up a declarative `UiActionV2` by `action_id` or `capability` within `extension_id`.
+    #[must_use]
+    pub fn find_action_def(
+        &self,
+        extension_id: &str,
+        action_or_cap_id: &str,
+    ) -> Option<&UiActionV2> {
+        let cand = self
+            .candidates
+            .iter()
+            .find(|c| c.manifest.extension_id == extension_id)?;
+        for surf in &cand.manifest.surfaces {
+            if let Some(act) = surf.actions.iter().find(|a| {
+                a.id == action_or_cap_id || a.capability.as_deref() == Some(action_or_cap_id)
+            }) {
+                return Some(act);
+            }
+        }
+        None
+    }
+
+    /// Resolves a clicked declarative action or read-only capability into a typed local UI effect
+    /// or typed server capability payload (never a blind `{}`) via `client_core::resolve_capability_execution_target` (R11-02).
+    pub fn resolve_action_for_extension(
+        &self,
+        extension_id: &str,
+        action_or_cap_id: &str,
+        ctx: &UiActionExecutionContext,
+    ) -> Result<CapabilityExecutionTarget, String> {
+        let action_def = self.find_action_def(extension_id, action_or_cap_id);
+        let capability_id = action_def
+            .and_then(|a| a.capability.as_deref())
+            .unwrap_or(action_or_cap_id);
+        let mut norm_ctx = ctx.clone();
+        // Backend validates `usage.summary.read` window against ("day", "week", "month").
+        if capability_id == "usage.summary.read" {
+            let valid = norm_ctx
+                .form_inputs
+                .get("window")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|w| matches!(w, "day" | "week" | "month"));
+            if !valid {
+                norm_ctx
+                    .form_inputs
+                    .insert("window".to_string(), serde_json::json!("day"));
+            }
+        }
+        resolve_capability_execution_target(capability_id, action_def, &norm_ctx)
+    }
+
+    /// Reflects a 2xx server capability result into ONLY the invoking extension's permitted
+    /// data bindings (or per-message `MessageExtensionScopeKey` bindings for `chat.message.translate`) (R11-02 / R11-03).
+    pub fn apply_capability_result(
+        &mut self,
+        extension_id: &str,
+        capability_id: &str,
+        result_val: &serde_json::Value,
+        scope_key: Option<&MessageExtensionScopeKey>,
+    ) -> Result<Vec<String>, String> {
+        let mut normalized = result_val.clone();
+        if let Some(obj) = normalized.as_object_mut() {
+            if !obj.contains_key("contextUsedPct")
+                && let Some(v) = obj
+                    .get("utilizationPct")
+                    .or_else(|| obj.get("usagePercent"))
+                    .cloned()
+            {
+                obj.insert("contextUsedPct".to_string(), v);
+            }
+            if !obj.contains_key("totalTokens")
+                && let Some(v) = obj.get("runTokensUsed").cloned()
+            {
+                obj.insert("totalTokens".to_string(), v);
+            }
+        }
+
+        let ext_model = self
+            .extension_data_models
+            .entry(extension_id.to_string())
+            .or_default();
+        let mut temp_msg_map: BTreeMap<
+            MessageExtensionScopeKey,
+            BTreeMap<String, serde_json::Value>,
+        > = BTreeMap::new();
+        if let Some(sk) = scope_key
+            && let Some(existing) = self
+                .message_scoped_bindings
+                .get(&(extension_id.to_string(), sk.clone()))
+        {
+            temp_msg_map.insert(sk.clone(), existing.clone());
+        }
+
+        let updated = apply_capability_result_to_bindings(
+            extension_id,
+            capability_id,
+            &normalized,
+            ext_model,
+            &mut temp_msg_map,
+            scope_key,
+        )?;
+
+        for (sk, bindings) in temp_msg_map {
+            self.message_scoped_bindings
+                .insert((extension_id.to_string(), sk), bindings);
+        }
+
+        self.studio.pending_operation = None;
+        self.studio.last_error = None;
+        self.studio.last_status = Some(format!(
+            "Capability {capability_id} updated {} ({} bindings)",
+            extension_id,
+            updated.len()
+        ));
+        Ok(updated)
+    }
+
+    /// Prunes stale per-message extension bindings when session epoch changes, chat switches,
+    /// or messages are deleted (R11-03).
+    pub fn prune_stale_message_bindings(
+        &mut self,
+        active_session_epoch: u64,
+        active_chat_id: Option<&str>,
+        valid_message_ids: &[&str],
+    ) {
+        self.message_scoped_bindings.retain(|(_, key), _| {
+            if key.session_epoch != active_session_epoch {
+                return false;
+            }
+            if let Some(cid) = active_chat_id
+                && key.chat_id != cid
+            {
+                return false;
+            }
+            valid_message_ids.contains(&key.message_id.as_str())
+        });
     }
 
     /// Marks an authoritative server request as in-flight (never claims success before 2xx).
@@ -940,8 +1613,7 @@ impl WebCustomizationV2Runtime {
             }
         }
         if let Some(mp_val) = val.get("marketplacePackages")
-            && let Ok(pkgs) =
-                serde_json::from_value::<Vec<MarketplacePackageV2Dto>>(mp_val.clone())
+            && let Ok(pkgs) = serde_json::from_value::<Vec<MarketplacePackageV2Dto>>(mp_val.clone())
         {
             self.manager.marketplace_packages = pkgs;
         }
@@ -974,7 +1646,9 @@ impl WebCustomizationV2Runtime {
                         .get(&rel_id)
                         .or_else(|| self.manager.release_digests_by_extension.get(&ext_id))
                         .cloned()
-                        .unwrap_or_else(|| client_transport::sha256_hex(m_val.to_string().as_bytes()));
+                        .unwrap_or_else(|| {
+                            client_transport::sha256_hex(m_val.to_string().as_bytes())
+                        });
                     self.manager
                         .release_digests_by_extension
                         .entry(ext_id.clone())
@@ -989,6 +1663,35 @@ impl WebCustomizationV2Runtime {
                 }
             }
         }
+        // Hydrate any installed built-in reference extensions not already present in activeSnapshot.manifests
+        let ref_cands = all_reference_extension_candidates();
+        for inst in &self.manager.installations {
+            if next_candidates
+                .iter()
+                .any(|c| c.manifest.extension_id == inst.extension_id)
+            {
+                continue;
+            }
+            if let Some(ref_cand) = ref_cands
+                .iter()
+                .find(|rc| rc.manifest.extension_id == inst.extension_id)
+            {
+                let rel_id = inst
+                    .active_release_id
+                    .clone()
+                    .unwrap_or_else(|| ref_cand.release_id.clone());
+                let sha = self
+                    .resolve_extension_artifact_sha256(&inst.extension_id, Some(&rel_id))
+                    .unwrap_or_else(|| ref_cand.artifact_sha256.clone());
+                next_candidates.push(ExtensionCandidate::from_manifest(
+                    rel_id,
+                    sha,
+                    ref_cand.manifest.clone(),
+                    inst.enabled && !inst.quarantined,
+                ));
+            }
+        }
+
         if !next_candidates.is_empty() {
             self.candidates = next_candidates;
         } else {
@@ -1175,7 +1878,9 @@ impl WebCustomizationV2Runtime {
                     .studio
                     .expected_base_artifact_sha256
                     .clone()
-                    .ok_or_else(|| "expectedBaseArtifactSha256 is required for CAS patch".to_string())?;
+                    .ok_or_else(|| {
+                        "expectedBaseArtifactSha256 is required for CAS patch".to_string()
+                    })?;
                 if let Some(p) = prompt {
                     self.studio.prompt = p.to_string();
                 }
@@ -1183,7 +1888,9 @@ impl WebCustomizationV2Runtime {
                     format!("{base_id}:{base_sha}:{}", self.studio.prompt).as_bytes(),
                 );
                 self.studio.candidate_artifact_sha256 = Some(new_sha.clone());
-                self.studio.diff_lines.push(format!("~ patch({base_id}): {}", self.studio.prompt));
+                self.studio
+                    .diff_lines
+                    .push(format!("~ patch({base_id}): {}", self.studio.prompt));
                 Ok(format!("patched:{new_sha}"))
             }
             "approve" => {
@@ -1193,7 +1900,9 @@ impl WebCustomizationV2Runtime {
                     .iter()
                     .any(|d| d.severity == DiagnosticSeverity::Blocked);
                 if has_blocked {
-                    return Err("cannot approve draft with Blocked compatibility diagnostics".to_string());
+                    return Err(
+                        "cannot approve draft with Blocked compatibility diagnostics".to_string(),
+                    );
                 }
                 let expected = approve_sha
                     .map(str::to_string)
@@ -1211,7 +1920,9 @@ impl WebCustomizationV2Runtime {
                     .iter()
                     .any(|d| d.severity == DiagnosticSeverity::Blocked);
                 if has_blocked {
-                    return Err("cannot activate draft with Blocked compatibility diagnostics".to_string());
+                    return Err(
+                        "cannot activate draft with Blocked compatibility diagnostics".to_string(),
+                    );
                 }
                 let expected = approve_sha
                     .map(str::to_string)
@@ -1235,7 +1946,11 @@ impl WebCustomizationV2Runtime {
                 let mut found = false;
                 let mut next_enabled = action == "enable";
                 if action == "toggle" {
-                    if let Some(c) = self.candidates.iter().find(|c| c.manifest.extension_id == id) {
+                    if let Some(c) = self
+                        .candidates
+                        .iter()
+                        .find(|c| c.manifest.extension_id == id)
+                    {
                         next_enabled = !c.enabled;
                         found = true;
                     } else if let Some(inst) = self
@@ -1364,10 +2079,14 @@ impl WebCustomizationV2Runtime {
                 let mid = self.safe_mode.bisect_testing_extensions.len() / 2;
                 if self.safe_mode.bisect_testing_extensions.len() > 1 {
                     if action == "bad" {
-                        self.safe_mode.bisect_testing_extensions.truncate(mid.max(1));
+                        self.safe_mode
+                            .bisect_testing_extensions
+                            .truncate(mid.max(1));
                     } else {
-                        self.safe_mode.bisect_testing_extensions =
-                            self.safe_mode.bisect_testing_extensions.split_off(mid.max(1));
+                        self.safe_mode.bisect_testing_extensions = self
+                            .safe_mode
+                            .bisect_testing_extensions
+                            .split_off(mid.max(1));
                     }
                 }
                 if self.safe_mode.bisect_testing_extensions.len() == 1 {

@@ -50,18 +50,37 @@ fn ios_ffi_applies_customization_v2_renders_6_reference_extensions_and_enters_sa
     )
     .unwrap();
 
-    let apply_raw =
-        unsafe { take_c_string(aiagent_ios_apply_customization_v2_json(session, payload.as_ptr())) };
+    let apply_raw = unsafe {
+        take_c_string(aiagent_ios_apply_customization_v2_json(
+            session,
+            payload.as_ptr(),
+        ))
+    };
     let apply_json: serde_json::Value =
         serde_json::from_str(&apply_raw).expect("valid apply response JSON");
     assert_eq!(apply_json["ok"], true);
     assert_eq!(apply_json["summary"]["configRevision"], 4);
     assert_eq!(apply_json["summary"]["totalExtensions"], 6);
-    assert_eq!(apply_json["cssom"]["properties"]["--aiagent-background"], "#0E131F");
-    assert_eq!(apply_json["cssom"]["properties"]["--aiagent-min-touch-target"], "44px");
-    assert_eq!(apply_json["cssom"]["properties"]["--aiagent-protected-bg"], "#0B0F19");
-    assert_eq!(apply_json["cssom"]["properties"]["--aiagent-protected-fg"], "#FFFFFF");
-    assert_eq!(apply_json["cssom"]["properties"]["--aiagent-motion-duration"], "0ms");
+    assert_eq!(
+        apply_json["cssom"]["properties"]["--aiagent-background"],
+        "#0E131F"
+    );
+    assert_eq!(
+        apply_json["cssom"]["properties"]["--aiagent-min-touch-target"],
+        "44px"
+    );
+    assert_eq!(
+        apply_json["cssom"]["properties"]["--aiagent-protected-bg"],
+        "#0B0F19"
+    );
+    assert_eq!(
+        apply_json["cssom"]["properties"]["--aiagent-protected-fg"],
+        "#FFFFFF"
+    );
+    assert_eq!(
+        apply_json["cssom"]["properties"]["--aiagent-motion-duration"],
+        "0ms"
+    );
 
     // 2. Render extensions HTML via C-FFI
     let html = unsafe { take_c_string(aiagent_ios_render_extensions_html(session)) };
@@ -93,8 +112,7 @@ fn ios_ffi_applies_customization_v2_renders_6_reference_extensions_and_enters_sa
 
     // 3. Enter Safe Mode via C-FFI
     let reason = CString::new("iOS WKWebView watchdog recovery").unwrap();
-    let safe_raw =
-        unsafe { take_c_string(aiagent_ios_enter_safe_mode(session, reason.as_ptr())) };
+    let safe_raw = unsafe { take_c_string(aiagent_ios_enter_safe_mode(session, reason.as_ptr())) };
     let safe_json: serde_json::Value =
         serde_json::from_str(&safe_raw).expect("valid safe mode response JSON");
     assert_eq!(safe_json["ok"], true);
@@ -115,7 +133,8 @@ fn ios_ffi_applies_customization_v2_renders_6_reference_extensions_and_enters_sa
 
 #[test]
 fn ios_ffi_rejects_null_handles_and_protected_slot_payloads() {
-    let null_err = unsafe { take_c_string(aiagent_ios_enter_safe_mode(ptr::null_mut(), ptr::null())) };
+    let null_err =
+        unsafe { take_c_string(aiagent_ios_enter_safe_mode(ptr::null_mut(), ptr::null())) };
     let parsed: serde_json::Value = serde_json::from_str(&null_err).unwrap();
     assert_eq!(parsed["ok"], false);
 
@@ -166,8 +185,14 @@ fn ios_shell_html_wires_protected_header_tokens_and_theme_v2_cssom_applicator() 
     assert!(js.contains("data-v2-action"));
     assert!(js.contains("data-v2-form"));
     // Mounted extensions & theme v2 tokens present
-    assert!(!doc.contains("id=\"rust-theme-v2-tokens\""), "initial mount must not inject inline <style id=rust-theme-v2-tokens>");
-    assert!(doc.contains("data-theme-v2-cssom="), "initial Theme v2 tokens must be delivered via CSSOM data attribute");
+    assert!(
+        !doc.contains("id=\"rust-theme-v2-tokens\""),
+        "initial mount must not inject inline <style id=rust-theme-v2-tokens>"
+    );
+    assert!(
+        doc.contains("data-theme-v2-cssom="),
+        "initial Theme v2 tokens must be delivered via CSSOM data attribute"
+    );
     assert!(doc.contains("id=\"v8-customization-v2-host\""));
     assert!(doc.contains("ext.context-meter"));
     assert!(doc.contains("ext.custom-home"));
@@ -187,7 +212,12 @@ fn ios_live_render_shell_html_mounts_customization_v2_and_header_declares_ffi() 
         .to_string(),
     )
     .unwrap();
-    let _ = unsafe { take_c_string(aiagent_ios_apply_customization_v2_json(session, payload.as_ptr())) };
+    let _ = unsafe {
+        take_c_string(aiagent_ios_apply_customization_v2_json(
+            session,
+            payload.as_ptr(),
+        ))
+    };
 
     let shell_html = unsafe { take_c_string(aiagent_ios_render_shell_html(session)) };
     assert!(!shell_html.contains("id=\"rust-theme-v2-tokens\""));
@@ -295,7 +325,10 @@ fn r10_04_ios_v2_actions_queue_real_urlsession_http_requests_and_reconcile_stric
     let reqs = polled["requests"].as_array().expect("requests array");
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0]["method"], "POST");
-    assert_eq!(reqs[0]["url"], "https://spaces.example.com/v1/ui/v2/rollback");
+    assert_eq!(
+        reqs[0]["url"],
+        "https://spaces.example.com/v1/ui/v2/rollback"
+    );
 
     // Deliver 500 Internal Server Error -> MUST fail closed and keep safe_mode = true
     let fail_resp = CString::new(
@@ -327,23 +360,76 @@ fn r10_04_ios_v2_actions_queue_real_urlsession_http_requests_and_reconcile_stric
 
     // Now test all 10 /v1/ui/v2/* endpoints end-to-end with 200 OK reconciliation
     let ops = [
-        (r#"{"type":"studio_v2_generate","prompt":"Add cost badge"}"#, "POST", "/v1/ui/v2/studio/generate", r#"{"draft_id":"draft-1","config_revision":2}"#),
-        (r#"{"type":"studio_v2_patch","base_release_id":"rel-1","prompt":"Compact"}"#, "POST", "/v1/ui/v2/studio/patch", r#"{"release_id":"rel-2","config_revision":3}"#),
-        (r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#, "POST", "/v1/ui/v2/releases/draft-1/approve", r#"{"draft_id":"draft-1","config_revision":4}"#),
-        (r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/releases/rel-2/activate", r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#),
-        (r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#, "POST", "/v1/ui/v2/extensions/ext.cost-tracker/disable", r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#),
-        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/releases/rel-ext-custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
-        (r#"{"type":"sync_v2","since_revision":7}"#, "POST", "/v1/ui/v2/devices/sync", r#"{"config_revision":8}"#),
-        (r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/lkg/promote", r#"{"release_id":"rel-2","config_revision":9}"#),
-        (r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#, "POST", "/v1/ui/v2/capabilities/execute", r#"{"capability":"read_context","config_revision":10}"#),
-        (r#"{"type":"studio_v2_rollback"}"#, "POST", "/v1/ui/v2/rollback", r#"{"release_id":"rel-2","config_revision":11}"#),
+        (
+            r#"{"type":"studio_v2_generate","prompt":"Add cost badge"}"#,
+            "POST",
+            "/v1/ui/v2/studio/generate",
+            r#"{"draft_id":"draft-1","config_revision":2}"#,
+        ),
+        (
+            r#"{"type":"studio_v2_patch","base_release_id":"rel-1","prompt":"Compact"}"#,
+            "POST",
+            "/v1/ui/v2/studio/patch",
+            r#"{"release_id":"rel-2","config_revision":3}"#,
+        ),
+        (
+            r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#,
+            "POST",
+            "/v1/ui/v2/releases/draft-1/approve",
+            r#"{"draft_id":"draft-1","config_revision":4}"#,
+        ),
+        (
+            r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#,
+            "POST",
+            "/v1/ui/v2/releases/rel-2/activate",
+            r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#,
+        ),
+        (
+            r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#,
+            "POST",
+            "/v1/ui/v2/extensions/ext.cost-tracker/disable",
+            r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#,
+        ),
+        (
+            r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#,
+            "POST",
+            "/v1/ui/v2/releases/rel-ext-custom-home/revoke",
+            r#"{"extension_id":"ext.custom-home","config_revision":7}"#,
+        ),
+        (
+            r#"{"type":"sync_v2","since_revision":7}"#,
+            "POST",
+            "/v1/ui/v2/devices/sync",
+            r#"{"config_revision":8}"#,
+        ),
+        (
+            r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#,
+            "POST",
+            "/v1/ui/v2/lkg/promote",
+            r#"{"release_id":"rel-2","config_revision":9}"#,
+        ),
+        (
+            r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#,
+            "POST",
+            "/v1/ui/v2/capabilities/execute",
+            r#"{"capability":"read_context","config_revision":10}"#,
+        ),
+        (
+            r#"{"type":"studio_v2_rollback"}"#,
+            "POST",
+            "/v1/ui/v2/rollback",
+            r#"{"release_id":"rel-2","config_revision":11}"#,
+        ),
     ];
 
     for (cmd_str, expected_method, expected_path, body_str) in ops {
         let cmd_c = CString::new(cmd_str).unwrap();
         let disp = unsafe { take_c_string(aiagent_ios_dispatch_json(handle, cmd_c.as_ptr())) };
         let disp_json: serde_json::Value = serde_json::from_str(&disp).unwrap();
-        assert_eq!(disp_json["ok"], true, "dispatch failed: {cmd_str} -> {disp}");
+        assert_eq!(
+            disp_json["ok"], true,
+            "dispatch failed: {cmd_str} -> {disp}"
+        );
 
         let p_raw = unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) };
         let p_json: serde_json::Value = serde_json::from_str(&p_raw).unwrap();
@@ -408,12 +494,17 @@ fn r10_remediation_ios_scheme_csp_and_canonical_v2_wire_contracts() {
     assert!(!handle.is_null());
 
     // P0-3: Canonical nested {"release": {"releaseId", "artifactSha256", "permissions"}} reconciliation
-    let gen_cmd = CString::new(r#"{"type":"studio_v2_generate","prompt":"Compact header"}"#).unwrap();
-    let gen_disp: serde_json::Value =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_dispatch_json(handle, gen_cmd.as_ptr())) }).unwrap();
+    let gen_cmd =
+        CString::new(r#"{"type":"studio_v2_generate","prompt":"Compact header"}"#).unwrap();
+    let gen_disp: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, gen_cmd.as_ptr()))
+    })
+    .unwrap();
     assert_eq!(gen_disp["ok"], true);
-    let polled: serde_json::Value =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let polled: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
+    })
+    .unwrap();
     let req = &polled["requests"][0];
     let ok_resp = CString::new(
         serde_json::json!({
@@ -438,18 +529,31 @@ fn r10_remediation_ios_scheme_csp_and_canonical_v2_wire_contracts() {
         .to_string(),
     )
     .unwrap();
-    let _ = unsafe { take_c_string(aiagent_ios_submit_transport_response_json(handle, ok_resp.as_ptr())) };
+    let _ = unsafe {
+        take_c_string(aiagent_ios_submit_transport_response_json(
+            handle,
+            ok_resp.as_ptr(),
+        ))
+    };
     let _ = unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) };
 
     // P1-2: studio_v2_approve accepts release_id alias and forwards reconciled artifactSha256 + permissions
-    let appr_cmd = CString::new(r#"{"type":"studio_v2_approve","release_id":"rel-ios-999"}"#).unwrap();
-    let appr_disp: serde_json::Value =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_dispatch_json(handle, appr_cmd.as_ptr())) }).unwrap();
+    let appr_cmd =
+        CString::new(r#"{"type":"studio_v2_approve","release_id":"rel-ios-999"}"#).unwrap();
+    let appr_disp: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, appr_cmd.as_ptr()))
+    })
+    .unwrap();
     assert_eq!(appr_disp["ok"], true);
-    let polled: serde_json::Value =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let polled: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
+    })
+    .unwrap();
     let req = &polled["requests"][0];
-    assert_eq!(req["url"], "https://spaces.example.com/v1/ui/v2/releases/rel-ios-999/approve");
+    assert_eq!(
+        req["url"],
+        "https://spaces.example.com/v1/ui/v2/releases/rel-ios-999/approve"
+    );
     let appr_body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
     assert_eq!(
         appr_body["expectedArtifactSha256"],
@@ -462,13 +566,20 @@ fn r10_remediation_ios_scheme_csp_and_canonical_v2_wire_contracts() {
 
     // P1-2: lkg_v2_promote succeeds without release_id
     let lkg_cmd = CString::new(r#"{"type":"lkg_v2_promote"}"#).unwrap();
-    let lkg_disp: serde_json::Value =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_dispatch_json(handle, lkg_cmd.as_ptr())) }).unwrap();
+    let lkg_disp: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, lkg_cmd.as_ptr()))
+    })
+    .unwrap();
     assert_eq!(lkg_disp["ok"], true);
-    let polled: serde_json::Value =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let polled: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
+    })
+    .unwrap();
     let req = &polled["requests"][0];
-    assert_eq!(req["url"], "https://spaces.example.com/v1/ui/v2/lkg/promote");
+    assert_eq!(
+        req["url"],
+        "https://spaces.example.com/v1/ui/v2/lkg/promote"
+    );
     let lkg_body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
     assert_eq!(lkg_body["expectedConfigRevision"], 15);
 
@@ -507,14 +618,17 @@ fn r10_remediation_ios_scheme_csp_and_canonical_v2_wire_contracts() {
     })
     .unwrap();
     assert_eq!(toggle_on["ok"], true);
-    let polled: serde_json::Value =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let polled: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
+    })
+    .unwrap();
     let req = &polled["requests"][0];
     assert_eq!(
         req["url"],
         "https://spaces.example.com/v1/ui/v2/releases/rel-ext-cost-tracker/activate"
     );
-    let toggle_body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+    let toggle_body: serde_json::Value =
+        serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
     assert!(
         !toggle_body["expectedArtifactSha256"]
             .as_str()
@@ -522,9 +636,9 @@ fn r10_remediation_ios_scheme_csp_and_canonical_v2_wire_contracts() {
             .is_empty()
     );
 
-    // P0-2: Canonical POST /v1/ui/v2/capabilities/execute schema
+    // R11-01: Canonical POST /v1/ui/v2/capabilities/execute without hardcoded userConfirmed bypass
     let cap_cmd = CString::new(
-        r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{\"limit\":3}"}"#,
+        r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"context.usage.read","payload_json":"{\"limit\":3}"}"#,
     )
     .unwrap();
     let cap_disp: serde_json::Value = serde_json::from_str(&unsafe {
@@ -532,22 +646,186 @@ fn r10_remediation_ios_scheme_csp_and_canonical_v2_wire_contracts() {
     })
     .unwrap();
     assert_eq!(cap_disp["ok"], true);
-    let polled: serde_json::Value =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) }).unwrap();
+    let polled: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
+    })
+    .unwrap();
     let req = &polled["requests"][0];
-    assert_eq!(req["url"], "https://spaces.example.com/v1/ui/v2/capabilities/execute");
+    assert_eq!(
+        req["url"],
+        "https://spaces.example.com/v1/ui/v2/capabilities/execute"
+    );
     let cap_body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
     assert_eq!(cap_body["extensionId"], "ext.context-meter");
-    assert_eq!(cap_body["capabilityId"], "read_context");
+    assert_eq!(cap_body["capabilityId"], "context.usage.read");
     assert!(!cap_body["releaseSha256"].as_str().unwrap_or("").is_empty());
     assert_eq!(cap_body["revocationEpoch"], 6);
-    assert_eq!(cap_body["payload"], serde_json::json!({"limit": 3}));
-    assert_eq!(cap_body["userConfirmed"], true);
+    assert_eq!(cap_body["payload"]["limit"], 3);
+    assert!(cap_body.get("userConfirmed").is_none());
+    assert!(cap_body.get("confirmationToken").is_none());
     assert!(
         cap_body["idempotencyKey"]
             .as_str()
             .unwrap_or("")
             .starts_with("ios-cap-")
+    );
+
+    // R11-01: HTTP 409 USER_CONFIRMATION_REQUIRED -> Trusted Shell confirm -> retry with confirmationToken
+    let challenge_json = serde_json::json!({
+        "error": "USER_CONFIRMATION_REQUIRED",
+        "confirmationChallenge": {
+            "challengeId": "chg-ios-1",
+            "extensionId": "ext.context-meter",
+            "capabilityId": "chat.context.compact",
+            "releaseId": "rel-ios-1",
+            "artifactSha256": "a".repeat(64),
+            "payloadSha256": "b".repeat(64),
+            "configRevision": 14,
+            "revocationEpoch": 6,
+            "expiresAt": "2026-12-09T20:00:00Z",
+            "summary": "Compact active conversation context"
+        }
+    })
+    .to_string();
+    let resp_409 = serde_json::json!({
+        "request_id": req["request_id"],
+        "generation": req["generation"],
+        "session_epoch": req["session_epoch"],
+        "identity": req["identity"],
+        "status": 409,
+        "headers": {},
+        "body": challenge_json,
+        "network_error": serde_json::Value::Null
+    })
+    .to_string();
+    let resp_409_c = CString::new(resp_409).unwrap();
+    let _ = unsafe {
+        take_c_string(aiagent_ios_submit_transport_response_json(
+            handle,
+            resp_409_c.as_ptr(),
+        ))
+    };
+    let _ = unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) };
+    let ext_html = unsafe { take_c_string(aiagent_ios_render_extensions_html(handle)) };
+    assert!(ext_html.contains("data-capability-confirm-modal=\"true\""));
+    assert!(ext_html.contains("chg-ios-1"));
+
+    // User clicks Confirm in Trusted Shell modal
+    let confirm_cmd =
+        CString::new(r#"{"type":"confirm_capability_v2","challenge_id":"chg-ios-1"}"#).unwrap();
+    let confirm_disp: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, confirm_cmd.as_ptr()))
+    })
+    .unwrap();
+    assert_eq!(confirm_disp["ok"], true);
+    let polled_confirm: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
+    })
+    .unwrap();
+    let confirm_req = &polled_confirm["requests"][0];
+    assert_eq!(
+        confirm_req["url"],
+        "https://spaces.example.com/v1/ui/v2/capabilities/confirm"
+    );
+
+    // Server issues single-use confirmationToken -> Rust auto-retries execute with confirmationToken
+    let confirm_ok_resp = serde_json::json!({
+        "request_id": confirm_req["request_id"],
+        "generation": confirm_req["generation"],
+        "session_epoch": confirm_req["session_epoch"],
+        "identity": confirm_req["identity"],
+        "status": 200,
+        "headers": {},
+        "body": serde_json::json!({
+            "confirmationToken": "tok-ios-777",
+            "challengeId": "chg-ios-1",
+            "expiresAt": "2026-12-09T20:05:00Z"
+        }).to_string(),
+        "network_error": serde_json::Value::Null
+    })
+    .to_string();
+    let confirm_ok_c = CString::new(confirm_ok_resp).unwrap();
+    let _ = unsafe {
+        take_c_string(aiagent_ios_submit_transport_response_json(
+            handle,
+            confirm_ok_c.as_ptr(),
+        ))
+    };
+    let _ = unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) };
+    let polled_retry: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
+    })
+    .unwrap();
+    let retry_req = &polled_retry["requests"][0];
+    assert_eq!(
+        retry_req["url"],
+        "https://spaces.example.com/v1/ui/v2/capabilities/execute"
+    );
+    let retry_body: serde_json::Value =
+        serde_json::from_str(retry_req["body"].as_str().unwrap()).unwrap();
+    assert_eq!(retry_body["confirmationToken"], "tok-ios-777");
+    assert!(retry_body.get("userConfirmed").is_none());
+
+    // R11-02: Local UI action (chat.composer.insert) updates composer draft locally without HTTP
+    let local_cmd = CString::new(
+        r#"{"type":"capability_v2_execute","extension_id":"ext.prompt-snippets","capability":"chat.composer.insert","payload_json":"{\"text\":\"Draft summary\"}"}"#,
+    )
+    .unwrap();
+    let local_disp: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, local_cmd.as_ptr()))
+    })
+    .unwrap();
+    assert_eq!(local_disp["ok"], true);
+    let polled_empty: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
+    })
+    .unwrap();
+    assert!(
+        polled_empty["requests"].as_array().unwrap().is_empty(),
+        "local UI action must not queue server HTTP"
+    );
+
+    // R11-04: Watchdog telemetry C-FFI excludes background frames and quarantines foreground overload
+    let ext_id_c = CString::new("ext.context-meter").unwrap();
+    let bg_tel: serde_json::Value = serde_json::from_str(&unsafe {
+        take_c_string(client_app_ios::aiagent_ios_record_render_telemetry(
+            handle,
+            ext_id_c.as_ptr(),
+            120.0,
+            true,
+            false,
+            false,
+            1000,
+        ))
+    })
+    .unwrap();
+    assert_eq!(bg_tel["ok"], true);
+    assert_eq!(bg_tel["quarantined"], false);
+    assert_eq!(bg_tel["safeMode"], false);
+
+    let mut quarantined = false;
+    for step in 0..8u64 {
+        let fg_tel: serde_json::Value = serde_json::from_str(&unsafe {
+            take_c_string(client_app_ios::aiagent_ios_record_render_telemetry(
+                handle,
+                ext_id_c.as_ptr(),
+                95.0,
+                false,
+                false,
+                false,
+                2000 + step * 200,
+            ))
+        })
+        .unwrap();
+        assert_eq!(fg_tel["safeMode"], false);
+        if fg_tel["quarantined"] == true {
+            quarantined = true;
+            break;
+        }
+    }
+    assert!(
+        quarantined,
+        "foreground overload must quarantine single extension"
     );
 
     unsafe { aiagent_ios_destroy_session(handle) };

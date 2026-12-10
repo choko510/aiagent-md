@@ -630,7 +630,6 @@ fn decode_query_component(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-
 /// Typed operation intent for immutable workspace confirmation flows (HF-03).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1515,7 +1514,7 @@ mod tests {
             unverified_count: 0,
             preview_chunks: vec!["Confidential".into()],
             last_answer: Some("Answer".into()),
-                    ..Default::default()
+            ..Default::default()
         });
         ws.system_status.schema_version = Some(65);
         ws.purge();
@@ -1570,24 +1569,32 @@ mod tests {
             confirm.verify_integrity(7, 13, "e3b0c44298fc1c149afbf4c8996fb924"),
             Ok(())
         );
-        assert!(confirm
-            .verify_integrity(8, 13, "e3b0c44298fc1c149afbf4c8996fb924")
-            .is_err());
-        assert!(confirm
-            .verify_integrity(7, 14, "e3b0c44298fc1c149afbf4c8996fb924")
-            .is_err());
-        assert!(confirm
-            .verify_integrity(7, 13, "deadbeef000000000000000000000000")
-            .is_err());
+        assert!(
+            confirm
+                .verify_integrity(8, 13, "e3b0c44298fc1c149afbf4c8996fb924")
+                .is_err()
+        );
+        assert!(
+            confirm
+                .verify_integrity(7, 14, "e3b0c44298fc1c149afbf4c8996fb924")
+                .is_err()
+        );
+        assert!(
+            confirm
+                .verify_integrity(7, 13, "deadbeef000000000000000000000000")
+                .is_err()
+        );
         assert!(confirm.verify_integrity(7, 13, "").is_err());
 
         let missing_digest = PendingWorkspaceConfirmation {
             payload_sha256: String::new(),
             ..confirm.clone()
         };
-        assert!(missing_digest
-            .verify_integrity(7, 13, "e3b0c44298fc1c149afbf4c8996fb924")
-            .is_err());
+        assert!(
+            missing_digest
+                .verify_integrity(7, 13, "e3b0c44298fc1c149afbf4c8996fb924")
+                .is_err()
+        );
 
         let legacy_default = PendingWorkspaceConfirmation {
             action_kind: "skill_revoke".into(),
@@ -1600,9 +1607,11 @@ mod tests {
         assert!(legacy_default.intent.is_none());
         assert_eq!(legacy_default.captured_session_epoch, 0);
         assert!(legacy_default.payload_sha256.is_empty());
-        assert!(legacy_default
-            .verify_integrity(0, 0, "e3b0c44298fc1c149afbf4c8996fb924")
-            .is_err());
+        assert!(
+            legacy_default
+                .verify_integrity(0, 0, "e3b0c44298fc1c149afbf4c8996fb924")
+                .is_err()
+        );
     }
 
     #[test]

@@ -55,14 +55,20 @@ pub const RESERVED_PREFIXES: &[&str] = &[
 pub const CANONICAL_CAPABILITIES_V2: &[&str] = &[
     "context.usage.read",
     "context.compact.run",
+    "chat.context.compact",
     "usage.summary.read",
+    "billing.cost.read",
     "chat.message.translate",
     "chat.messages.send",
+    "chat.composer.send",
     "storage.kv.get",
     "storage.kv.set",
     "agent.task.read",
+    "agent.tasks.read",
+    "agent.task.create",
     "ui.navigation.open",
     "ui.composer.insert",
+    "chat.composer.insert",
 ];
 
 const ALLOWED_PLATFORMS: &[&str] = &[
@@ -547,7 +553,64 @@ pub struct UiActionV2 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defaults: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_template: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<ExprAst>,
+}
+
+/// Permitted read-only action execution context shared across Desktop, Web, Android, and iOS.
+/// Strictly excludes credentials, tokens, host internals, and other extensions' state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionExecutionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer_text: Option<String>,
+    #[serde(default)]
+    pub form_inputs: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub extension_local_state: BTreeMap<String, Value>,
+}
+
+/// Deterministic per-message scope key isolating extension state and results by
+/// `(session_epoch, chat_id, message_id)` so multiple messages never cross-talk and
+/// session switches or recycled virtual-scroll rows never surface stale state.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageExtensionScopeKey {
+    pub session_epoch: u64,
+    pub chat_id: String,
+    pub message_id: String,
+}
+
+impl MessageExtensionScopeKey {
+    pub fn new(
+        session_epoch: u64,
+        chat_id: impl Into<String>,
+        message_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_epoch,
+            chat_id: chat_id.into(),
+            message_id: message_id.into(),
+        }
+    }
+
+    pub fn canonical_id(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.session_epoch, self.chat_id, self.message_id
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -601,6 +664,7 @@ pub fn upgrade_v1_to_v2(surface: &SurfaceV1) -> SurfaceV2 {
                 tool_key: a.tool_key.clone(),
                 requires_confirmation: a.requires_confirmation,
                 defaults: a.defaults.clone(),
+                payload_template: None,
                 when: None,
             })
             .collect(),
@@ -793,7 +857,9 @@ const SURFACE_V2_TOP_KEYS: &[&str] = &[
     "settingsSchema",
 ];
 
-const NODE_V2_KEYS: &[&str] = &["id", "kind", "children", "props", "when", "visible", "repeat"];
+const NODE_V2_KEYS: &[&str] = &[
+    "id", "kind", "children", "props", "when", "visible", "repeat",
+];
 const REPEAT_KEYS: &[&str] = &["binding", "itemVar", "maxItems", "source", "key"];
 const ACTION_V2_KEYS: &[&str] = &[
     "id",
@@ -805,6 +871,7 @@ const ACTION_V2_KEYS: &[&str] = &[
     "toolKey",
     "requiresConfirmation",
     "defaults",
+    "payloadTemplate",
     "when",
 ];
 
@@ -866,11 +933,20 @@ const TEXT_ALIGN_VALUES: &[&str] = &["start", "center", "end"];
 const TEXT_VARIANTS: &[&str] = &["body", "heading", "subheading", "caption", "code", "muted"];
 const CARD_VARIANTS: &[&str] = &["default", "elevated", "outlined"];
 const IMAGE_FITS: &[&str] = &["contain", "cover", "scale-down"];
-const TONE_VALUES: &[&str] = &["neutral", "info", "success", "warning", "danger", "positive", "negative"];
+const TONE_VALUES: &[&str] = &[
+    "neutral", "info", "success", "warning", "danger", "positive", "negative",
+];
 const BUTTON_VARIANTS: &[&str] = &["primary", "secondary", "ghost"];
 const DIVIDER_ORIENTATIONS: &[&str] = &["horizontal", "vertical"];
 const CHART_TYPES: &[&str] = &["line", "bar"];
-const KEY_VALUE_LAYOUTS: &[&str] = &["stacked", "inline", "grid", "horizontal", "vertical", "two-column"];
+const KEY_VALUE_LAYOUTS: &[&str] = &[
+    "stacked",
+    "inline",
+    "grid",
+    "horizontal",
+    "vertical",
+    "two-column",
+];
 const DATETIME_MODES: &[&str] = &["date", "time", "datetime"];
 const FALLBACK_MODES: &[&str] = &["hide", "message", "standard_ui"];
 
@@ -902,7 +978,9 @@ fn allowed_props_for_kind_v2(kind: ComponentKindV2) -> &'static [&'static str] {
             "binding",
         ],
         ComponentKindV2::Button => &["label", "actionId", "variant", "disabled"],
-        ComponentKindV2::Toggle => &["label", "checked", "binding", "bind", "actionId", "disabled"],
+        ComponentKindV2::Toggle => &[
+            "label", "checked", "binding", "bind", "actionId", "disabled",
+        ],
         ComponentKindV2::Select => &[
             "label", "options", "value", "binding", "bind", "actionId", "disabled",
         ],
@@ -931,14 +1009,7 @@ fn allowed_props_for_kind_v2(kind: ComponentKindV2) -> &'static [&'static str] {
             "expr",
             "caption",
         ],
-        ComponentKindV2::Callout => &[
-            "title",
-            "message",
-            "tone",
-            "dismissible",
-            "binding",
-            "expr",
-        ],
+        ComponentKindV2::Callout => &["title", "message", "tone", "dismissible", "binding", "expr"],
         ComponentKindV2::KeyValue => &["items", "binding", "layout", "dividers", "caption"],
         ComponentKindV2::Accordion => &["sections", "allowMultiple", "defaultOpenIds", "actionId"],
         ComponentKindV2::List => &[
@@ -952,7 +1023,8 @@ fn allowed_props_for_kind_v2(kind: ComponentKindV2) -> &'static [&'static str] {
             "maxVisibleItems",
         ],
         ComponentKindV2::Slider => &[
-            "label", "value", "min", "max", "step", "unit", "binding", "bind", "actionId", "disabled",
+            "label", "value", "min", "max", "step", "unit", "binding", "bind", "actionId",
+            "disabled",
         ],
         ComponentKindV2::NumberInput => &[
             "label",
@@ -971,7 +1043,16 @@ fn allowed_props_for_kind_v2(kind: ComponentKindV2) -> &'static [&'static str] {
             "label", "value", "mode", "min", "max", "binding", "bind", "actionId", "disabled",
         ],
         ComponentKindV2::ChoiceGroup => &[
-            "label", "options", "value", "multiple", "mode", "orientation", "binding", "bind", "actionId", "disabled",
+            "label",
+            "options",
+            "value",
+            "multiple",
+            "mode",
+            "orientation",
+            "binding",
+            "bind",
+            "actionId",
+            "disabled",
         ],
         ComponentKindV2::CodeBlock => &[
             "code", "language", "title", "copyable", "maxLines", "binding",
@@ -1129,10 +1210,7 @@ fn as_finite_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 
-fn check_prop_expr_and_count(
-    val: &Value,
-    expr_count: &mut usize,
-) -> Result<ExprAst, V2Reject> {
+fn check_prop_expr_and_count(val: &Value, expr_count: &mut usize) -> Result<ExprAst, V2Reject> {
     *expr_count += 1;
     if *expr_count > MAX_EXPRS_PER_SURFACE {
         return Err(V2Reject::new(
@@ -1250,8 +1328,18 @@ fn validate_node_props_v2(
 
     // Allow validated $expr/$ref objects in safe display/value props; reject everywhere else
     const EXPR_CAPABLE_PROPS: &[&str] = &[
-        "expr", "text", "label", "tone", "value", "caption", "delta", "deltaTone", "title",
-        "subtitle", "message", "markdown",
+        "expr",
+        "text",
+        "label",
+        "tone",
+        "value",
+        "caption",
+        "delta",
+        "deltaTone",
+        "title",
+        "subtitle",
+        "message",
+        "markdown",
     ];
     for (k, v) in props {
         if v.as_object()
@@ -1381,7 +1469,10 @@ fn validate_node_props_v2(
             }
             if let Some(m) = props.get("markdown") {
                 let s = m.as_str().ok_or_else(|| {
-                    V2Reject::new(RejectCode::INVALID_PROPS, "RichText.markdown must be string")
+                    V2Reject::new(
+                        RejectCode::INVALID_PROPS,
+                        "RichText.markdown must be string",
+                    )
                 })?;
                 if s.to_ascii_lowercase().contains("file:///") {
                     return Err(V2Reject::new(
@@ -1403,7 +1494,10 @@ fn validate_node_props_v2(
             if let Some(g) = props.get("gap")
                 && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
             {
-                return Err(V2Reject::new(RejectCode::INVALID_PROPS, "invalid Column.gap"));
+                return Err(V2Reject::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Column.gap",
+                ));
             }
             if let Some(a) = props.get("align")
                 && !a.as_str().is_some_and(|s| ALIGN_VALUES.contains(&s))
@@ -1431,7 +1525,10 @@ fn validate_node_props_v2(
             if let Some(a) = props.get("align")
                 && !a.as_str().is_some_and(|s| ALIGN_VALUES.contains(&s))
             {
-                return Err(V2Reject::new(RejectCode::INVALID_PROPS, "invalid Row.align"));
+                return Err(V2Reject::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Row.align",
+                ));
             }
             if let Some(j) = props.get("justify")
                 && !j.as_str().is_some_and(|s| JUSTIFY_VALUES.contains(&s))
@@ -2212,7 +2309,9 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
             return match (v1_res.valid, v1_res.value) {
                 (true, Some(v1)) => Ok(upgrade_v1_to_v2(&v1)),
                 _ => Err(V2Reject::new(
-                    v1_res.reject_code.unwrap_or(RejectCode::INVALID_SURFACE_META),
+                    v1_res
+                        .reject_code
+                        .unwrap_or(RejectCode::INVALID_SURFACE_META),
                     v1_res
                         .message
                         .unwrap_or_else(|| "v1 surface validation failed".to_string()),
@@ -2350,9 +2449,7 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
     let actions_arr = obj
         .get("actions")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            V2Reject::new(RejectCode::INVALID_SURFACE_META, "actions must be a list")
-        })?;
+        .ok_or_else(|| V2Reject::new(RejectCode::INVALID_SURFACE_META, "actions must be a list"))?;
     if actions_arr.len() > MAX_ACTIONS {
         return Err(V2Reject::new(
             RejectCode::INVALID_SURFACE_META,
@@ -2525,6 +2622,10 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
 
         let requires_confirmation = act.get("requiresConfirmation").and_then(Value::as_bool);
         let defaults = act.get("defaults").and_then(Value::as_object).cloned();
+        let payload_template = act
+            .get("payloadTemplate")
+            .and_then(Value::as_object)
+            .cloned();
 
         parsed_actions.push(UiActionV2 {
             id: aid,
@@ -2535,6 +2636,7 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
             tool_key,
             requires_confirmation,
             defaults,
+            payload_template,
             when,
         });
     }
@@ -2664,7 +2766,10 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
                 validate_expr_json_v2(&vis_obj["$expr"]).map_err(V2Reject::from_expr)?;
             } else if vis_obj.len() == 1 && vis_obj.contains_key("$ref") {
                 let ref_str = vis_obj["$ref"].as_str().ok_or_else(|| {
-                    V2Reject::new(RejectCode::UNSAFE_BINDING_PATH, "visible.$ref must be string")
+                    V2Reject::new(
+                        RejectCode::UNSAFE_BINDING_PATH,
+                        "visible.$ref must be string",
+                    )
                 })?;
                 if normalize_ref_path_v2(ref_str).is_err() {
                     return Err(V2Reject::new(
@@ -2701,8 +2806,7 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
                                 "repeat.source must be a {$ref: path} object",
                             )
                         })?;
-                    let norm_path = normalize_ref_path_v2(ref_path)
-                        .map_err(V2Reject::from_expr)?;
+                    let norm_path = normalize_ref_path_v2(ref_path).map_err(V2Reject::from_expr)?;
                     let key_var = r_obj
                         .get("key")
                         .or_else(|| r_obj.get("itemVar"))
@@ -2838,10 +2942,7 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
                 format!("tree depth {depth} exceeds max {MAX_DEPTH}"),
             ));
         }
-        let children_slice: &[String] = node_map[nid]
-            .children
-            .as_deref()
-            .unwrap_or(&[]);
+        let children_slice: &[String] = node_map[nid].children.as_deref().unwrap_or(&[]);
         if next_idx < children_slice.len() {
             stack.push((nid, depth, next_idx + 1));
             let cid = children_slice[next_idx].as_str();
@@ -2972,7 +3073,10 @@ fn validate_settings_schema(val: &Value) -> Result<Map<String, Value>, V2Reject>
     }
     while let Some((k, v)) = stack.pop() {
         let kl = k.to_ascii_lowercase();
-        if kl.contains("password") || kl.contains("secret") || kl == "format" && v.as_str() == Some("password") {
+        if kl.contains("password")
+            || kl.contains("secret")
+            || kl == "format" && v.as_str() == Some("password")
+        {
             return Err(V2Reject::new(
                 RejectCode::SPOOFED_PROTECTED_CONTROL,
                 format!("password/secret field '{k}' forbidden in settingsSchema"),
@@ -3102,7 +3206,10 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
     let mut integrity_catalog_id: Option<&str> = None;
     if let Some(int_val) = obj.get("integrity") {
         let int_obj = int_val.as_object().ok_or_else(|| {
-            V2Reject::new(RejectCode::INVALID_SURFACE_META, "integrity must be an object")
+            V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                "integrity must be an object",
+            )
         })?;
         const INTEGRITY_KEYS: &[&str] = &[
             "manifestSha256",
@@ -3278,7 +3385,9 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
             (true, Some(s)) => s,
             _ => {
                 return Err(V2Reject::new(
-                    s_res.reject_code.unwrap_or(RejectCode::INVALID_SURFACE_META),
+                    s_res
+                        .reject_code
+                        .unwrap_or(RejectCode::INVALID_SURFACE_META),
                     s_res
                         .message
                         .unwrap_or_else(|| "invalid surface in manifest".to_string()),
@@ -3445,7 +3554,10 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
                         && !contains_external_url(s)
                 })
                 .ok_or_else(|| {
-                    V2Reject::new(RejectCode::UNSAFE_RESOURCE_REF, "invalid contribution.route")
+                    V2Reject::new(
+                        RejectCode::UNSAFE_RESOURCE_REF,
+                        "invalid contribution.route",
+                    )
                 })?;
             if has_reserved_prefix(r.trim_start_matches('/')) {
                 return Err(V2Reject::new(
@@ -3558,10 +3670,7 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
                         .as_str()
                         .filter(|s| is_valid_identifier(s))
                         .ok_or_else(|| {
-                            V2Reject::new(
-                                RejectCode::INVALID_SURFACE_META,
-                                "invalid publish topic",
-                            )
+                            V2Reject::new(RejectCode::INVALID_SURFACE_META, "invalid publish topic")
                         })?;
                     if has_reserved_prefix(topic) {
                         return Err(V2Reject::new(
@@ -3734,10 +3843,7 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
                 .to_string();
             let message = if let Some(m_val) = fb.get("message") {
                 let m = m_val.as_str().ok_or_else(|| {
-                    V2Reject::new(
-                        RejectCode::INVALID_PROPS,
-                        "fallback.message must be string",
-                    )
+                    V2Reject::new(RejectCode::INVALID_PROPS, "fallback.message must be string")
                 })?;
                 if has_html_or_code_injection(m) {
                     return Err(V2Reject::new(
@@ -3853,7 +3959,9 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
                 .get("signedBy")
                 .map(|v| {
                     v.as_str()
-                        .filter(|s| !s.is_empty() && s.len() <= 128 && !has_html_or_code_injection(s))
+                        .filter(|s| {
+                            !s.is_empty() && s.len() <= 128 && !has_html_or_code_injection(s)
+                        })
                         .map(ToString::to_string)
                         .ok_or_else(|| {
                             V2Reject::new(
@@ -3925,14 +4033,13 @@ pub fn validate_manifest_v2_str(raw: &str) -> ValidationResult<ManifestV2> {
     validate_manifest_v2_raw(raw.as_bytes())
 }
 
-
 // =========================================================================
 // Unified Golden-Parity Helpers (Iterative ExprAst JSON, State Paths, Contributes)
 // =========================================================================
 
 fn is_safe_writable_state_path(path: &str, allow_settings: bool) -> bool {
-    let prefix_ok = path.starts_with("/local/")
-        || (allow_settings && path.starts_with("/settings/"));
+    let prefix_ok =
+        path.starts_with("/local/") || (allow_settings && path.starts_with("/settings/"));
     if !prefix_ok || path.contains("..") || has_unsafe_control_char(path) {
         return false;
     }
@@ -3965,7 +4072,10 @@ fn validate_unified_contributes_v2(
     surface_ids: &HashSet<String>,
 ) -> Result<Vec<ContributionV2>, V2Reject> {
     let obj = val.as_object().ok_or_else(|| {
-        V2Reject::new(RejectCode::INVALID_SURFACE_META, "contributes must be an object")
+        V2Reject::new(
+            RejectCode::INVALID_SURFACE_META,
+            "contributes must be an object",
+        )
     })?;
     const CONTRIBUTES_KEYS: &[&str] = &["slots", "commands", "routes", "settings"];
     for k in obj.keys() {
@@ -3982,7 +4092,10 @@ fn validate_unified_contributes_v2(
 
     if let Some(slots_val) = obj.get("slots") {
         let slots = slots_val.as_array().ok_or_else(|| {
-            V2Reject::new(RejectCode::INVALID_SURFACE_META, "contributes.slots must be a list")
+            V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                "contributes.slots must be a list",
+            )
         })?;
         if slots.len() > MAX_CONTRIBUTIONS_PER_MANIFEST {
             return Err(V2Reject::new(
@@ -4005,7 +4118,10 @@ fn validate_unified_contributes_v2(
         ];
         for s_val in slots {
             let so = s_val.as_object().ok_or_else(|| {
-                V2Reject::new(RejectCode::INVALID_SURFACE_META, "slot entry must be object")
+                V2Reject::new(
+                    RejectCode::INVALID_SURFACE_META,
+                    "slot entry must be object",
+                )
             })?;
             for sk in so.keys() {
                 if !SLOT_KEYS.contains(&sk.as_str()) {
@@ -4080,7 +4196,9 @@ fn validate_unified_contributes_v2(
                 }
                 Some(sid.to_string())
             } else {
-                so.get("surfaceRef").and_then(Value::as_str).map(ToString::to_string)
+                so.get("surfaceRef")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
             };
 
             out.push(ContributionV2 {
@@ -4089,16 +4207,28 @@ fn validate_unified_contributes_v2(
                 surface_id,
                 priority: so.get("priority").and_then(Value::as_i64).map(|n| n as i32),
                 when: None,
-                shortcut: so.get("shortcut").and_then(Value::as_str).map(ToString::to_string),
-                route: so.get("route").and_then(Value::as_str).map(ToString::to_string),
-                command: so.get("commandId").and_then(Value::as_str).map(ToString::to_string),
+                shortcut: so
+                    .get("shortcut")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                route: so
+                    .get("route")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                command: so
+                    .get("commandId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
             });
         }
     }
 
     if let Some(cmds_val) = obj.get("commands") {
         let cmds = cmds_val.as_array().ok_or_else(|| {
-            V2Reject::new(RejectCode::INVALID_SURFACE_META, "contributes.commands must be a list")
+            V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                "contributes.commands must be a list",
+            )
         })?;
         const CMD_KEYS: &[&str] = &[
             "commandId",
@@ -4111,7 +4241,10 @@ fn validate_unified_contributes_v2(
         ];
         for c_val in cmds {
             let co = c_val.as_object().ok_or_else(|| {
-                V2Reject::new(RejectCode::INVALID_SURFACE_META, "command entry must be object")
+                V2Reject::new(
+                    RejectCode::INVALID_SURFACE_META,
+                    "command entry must be object",
+                )
             })?;
             for ck in co.keys() {
                 if !CMD_KEYS.contains(&ck.as_str()) {
@@ -4220,7 +4353,9 @@ pub fn validate_expr_json_v2(root: &Value) -> Result<(), ExprError> {
             Value::Object(m) => {
                 if let Some(ref_val) = m.get("$ref") {
                     if m.len() != 1 {
-                        return Err(ExprError::InvalidAst("$ref object must have only $ref".into()));
+                        return Err(ExprError::InvalidAst(
+                            "$ref object must have only $ref".into(),
+                        ));
                     }
                     let path = ref_val
                         .as_str()
@@ -4230,13 +4365,17 @@ pub fn validate_expr_json_v2(root: &Value) -> Result<(), ExprError> {
                 }
                 if let Some(idx_val) = m.get("$index") {
                     if m.len() != 1 || idx_val.as_bool() != Some(true) {
-                        return Err(ExprError::InvalidAst("$index object must be {$index: true}".into()));
+                        return Err(ExprError::InvalidAst(
+                            "$index object must be {$index: true}".into(),
+                        ));
                     }
                     continue;
                 }
                 if let Some(item_val) = m.get("$item") {
                     if m.len() != 1 {
-                        return Err(ExprError::InvalidAst("$item object must have only $item".into()));
+                        return Err(ExprError::InvalidAst(
+                            "$item object must have only $item".into(),
+                        ));
                     }
                     let field = item_val
                         .as_str()
@@ -4326,10 +4465,9 @@ pub fn validate_expr_json_v2(root: &Value) -> Result<(), ExprError> {
                         stack.push((cond, depth + 1));
                     }
                     "format" => {
-                        let tmpl = m
-                            .get("template")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| ExprError::InvalidAst("format missing template".into()))?;
+                        let tmpl = m.get("template").and_then(Value::as_str).ok_or_else(|| {
+                            ExprError::InvalidAst("format missing template".into())
+                        })?;
                         if tmpl.len() > MAX_STRING_BYTES_UTF8 {
                             return Err(ExprError::StringTooLarge {
                                 bytes: tmpl.len(),
@@ -4363,7 +4501,8 @@ pub fn validate_expr_json_v2(root: &Value) -> Result<(), ExprError> {
                         stack.push((val_expr, depth + 1));
                     }
                     "in" => {
-                        if let (Some(needle), Some(haystack)) = (m.get("needle"), m.get("haystack")) {
+                        if let (Some(needle), Some(haystack)) = (m.get("needle"), m.get("haystack"))
+                        {
                             stack.push((haystack, depth + 1));
                             stack.push((needle, depth + 1));
                         } else if let Some(args) = m.get("args").and_then(Value::as_array)
@@ -4372,7 +4511,9 @@ pub fn validate_expr_json_v2(root: &Value) -> Result<(), ExprError> {
                             stack.push((&args[1], depth + 1));
                             stack.push((&args[0], depth + 1));
                         } else {
-                            return Err(ExprError::InvalidAst("in requires needle/haystack".into()));
+                            return Err(ExprError::InvalidAst(
+                                "in requires needle/haystack".into(),
+                            ));
                         }
                     }
                     other => {
@@ -4418,7 +4559,11 @@ pub fn eval_expr_json_v2(
                 }
                 budget.consume(1)?;
                 match v {
-                    Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+                    Value::Null
+                    | Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::String(_)
+                    | Value::Array(_) => {
                         vals.push(v.clone());
                     }
                     Value::Object(m) => {
@@ -4451,28 +4596,49 @@ pub fn eval_expr_json_v2(
                             }
                             "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "add" | "sub" | "mul"
                             | "div" | "mod" => {
-                                let (l, r) = if let Some(args) = m.get("args").and_then(Value::as_array) {
-                                    (&args[0], &args[1])
-                                } else {
-                                    (&m["left"], &m["right"])
-                                };
-                                work.push(Frame::Apply { op, arity: 2, decimals: None, template: None });
+                                let (l, r) =
+                                    if let Some(args) = m.get("args").and_then(Value::as_array) {
+                                        (&args[0], &args[1])
+                                    } else {
+                                        (&m["left"], &m["right"])
+                                    };
+                                work.push(Frame::Apply {
+                                    op,
+                                    arity: 2,
+                                    decimals: None,
+                                    template: None,
+                                });
                                 work.push(Frame::Eval(r));
                                 work.push(Frame::Eval(l));
                             }
                             "and" | "or" | "coalesce" | "concat" => {
                                 let args = m["args"].as_array().unwrap();
-                                work.push(Frame::Apply { op, arity: args.len(), decimals: None, template: None });
+                                work.push(Frame::Apply {
+                                    op,
+                                    arity: args.len(),
+                                    decimals: None,
+                                    template: None,
+                                });
                                 for a in args.iter().rev() {
                                     work.push(Frame::Eval(a));
                                 }
                             }
                             "not" | "len" => {
-                                work.push(Frame::Apply { op, arity: 1, decimals: None, template: None });
+                                work.push(Frame::Apply {
+                                    op,
+                                    arity: 1,
+                                    decimals: None,
+                                    template: None,
+                                });
                                 work.push(Frame::Eval(&m["arg"]));
                             }
                             "if" => {
-                                work.push(Frame::Apply { op: "if", arity: 3, decimals: None, template: None });
+                                work.push(Frame::Apply {
+                                    op: "if",
+                                    arity: 3,
+                                    decimals: None,
+                                    template: None,
+                                });
                                 work.push(Frame::Eval(&m["else"]));
                                 work.push(Frame::Eval(&m["then"]));
                                 work.push(Frame::Eval(&m["cond"]));
@@ -4492,7 +4658,12 @@ pub fn eval_expr_json_v2(
                                 work.push(Frame::Eval(&m["value"]));
                             }
                             "clamp" => {
-                                work.push(Frame::Apply { op: "clamp", arity: 3, decimals: None, template: None });
+                                work.push(Frame::Apply {
+                                    op: "clamp",
+                                    arity: 3,
+                                    decimals: None,
+                                    template: None,
+                                });
                                 work.push(Frame::Eval(&m["max"]));
                                 work.push(Frame::Eval(&m["min"]));
                                 work.push(Frame::Eval(&m["value"]));
@@ -4501,7 +4672,12 @@ pub fn eval_expr_json_v2(
                                 let tmpl = m.get("template").and_then(Value::as_str);
                                 let args = m.get("args").and_then(Value::as_array);
                                 let arity = args.map_or(0, Vec::len);
-                                work.push(Frame::Apply { op: "format", arity, decimals: None, template: tmpl });
+                                work.push(Frame::Apply {
+                                    op: "format",
+                                    arity,
+                                    decimals: None,
+                                    template: tmpl,
+                                });
                                 if let Some(arr) = args {
                                     for a in arr.iter().rev() {
                                         work.push(Frame::Eval(a));
@@ -4509,24 +4685,38 @@ pub fn eval_expr_json_v2(
                                 }
                             }
                             "in" => {
-                                let (needle, haystack) = if let (Some(n), Some(h)) = (m.get("needle"), m.get("haystack")) {
+                                let (needle, haystack) = if let (Some(n), Some(h)) =
+                                    (m.get("needle"), m.get("haystack"))
+                                {
                                     (n, h)
                                 } else {
                                     let args = m["args"].as_array().unwrap();
                                     (&args[0], &args[1])
                                 };
-                                work.push(Frame::Apply { op: "in", arity: 2, decimals: None, template: None });
+                                work.push(Frame::Apply {
+                                    op: "in",
+                                    arity: 2,
+                                    decimals: None,
+                                    template: None,
+                                });
                                 work.push(Frame::Eval(haystack));
                                 work.push(Frame::Eval(needle));
                             }
                             other => {
-                                return Err(ExprError::InvalidAst(format!("unsupported op '{other}'")));
+                                return Err(ExprError::InvalidAst(format!(
+                                    "unsupported op '{other}'"
+                                )));
                             }
                         }
                     }
                 }
             }
-            Frame::Apply { op, arity, decimals, template } => {
+            Frame::Apply {
+                op,
+                arity,
+                decimals,
+                template,
+            } => {
                 let start = vals.len().saturating_sub(arity);
                 let args: Vec<Value> = vals.drain(start..).collect();
                 let res = match op {
@@ -4539,8 +4729,16 @@ pub fn eval_expr_json_v2(
                     "add" => arith_f64(&args[0], &args[1], |a, b| a + b),
                     "sub" => arith_f64(&args[0], &args[1], |a, b| a - b),
                     "mul" => arith_f64(&args[0], &args[1], |a, b| a * b),
-                    "div" => arith_f64(&args[0], &args[1], |a, b| if b == 0.0 { f64::NAN } else { a / b }),
-                    "mod" => arith_f64(&args[0], &args[1], |a, b| if b == 0.0 { f64::NAN } else { a % b }),
+                    "div" => arith_f64(
+                        &args[0],
+                        &args[1],
+                        |a, b| if b == 0.0 { f64::NAN } else { a / b },
+                    ),
+                    "mod" => arith_f64(
+                        &args[0],
+                        &args[1],
+                        |a, b| if b == 0.0 { f64::NAN } else { a % b },
+                    ),
                     "and" => Value::Bool(args.iter().all(is_truthy_v2)),
                     "or" => Value::Bool(args.iter().any(is_truthy_v2)),
                     "not" => Value::Bool(!is_truthy_v2(&args[0])),
@@ -4607,7 +4805,9 @@ pub fn eval_expr_json_v2(
                         Value::String(out)
                     }
                     "in" => match &args[1] {
-                        Value::Array(arr) => Value::Bool(arr.iter().any(|x| strict_json_eq(&args[0], x))),
+                        Value::Array(arr) => {
+                            Value::Bool(arr.iter().any(|x| strict_json_eq(&args[0], x)))
+                        }
                         Value::String(hay) => match args[0].as_str() {
                             Some(n) => Value::Bool(hay.contains(n)),
                             None => Value::Bool(false),

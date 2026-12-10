@@ -1,5 +1,7 @@
 use client_theme::{SemanticTokensV2, resolve_theme_v2};
-use client_ui_model::{CATALOG_ID_V2, ComponentKindV2, SCHEMA_VERSION_V2, SlotId, SurfaceV2, UiNodeV2};
+use client_ui_model::{
+    CATALOG_ID_V2, ComponentKindV2, SCHEMA_VERSION_V2, SlotId, SurfaceV2, UiNodeV2,
+};
 use client_view_model::{
     HostCompositionInput, HostSlotEntry, HtmlRenderContext, MAX_MOBILE_VISIBLE_EXTENSIONS,
     SlotPresentationMode, TargetPlatform, ViewportClass, project_host_view, render_surface_v2_html,
@@ -60,34 +62,169 @@ fn build_all_29_components_surface() -> SurfaceV2 {
             ],
             json!({ "gap": "md" }),
         ),
-        make_node("n_row", ComponentKindV2::Row, vec![], json!({ "gap": "sm" })),
-        make_node("n_grid", ComponentKindV2::Grid, vec![], json!({ "columns": 2 })),
-        make_node("n_card", ComponentKindV2::Card, vec![], json!({ "title": "Card Title" })),
-        make_node("n_text", ComponentKindV2::Text, vec![], json!({ "text": "Hello v2" })),
-        make_node("n_rich_text", ComponentKindV2::RichText, vec![], json!({ "markdown": "**Bold** text" })),
-        make_node("n_badge", ComponentKindV2::Badge, vec![], json!({ "label": "Active", "tone": "success" })),
-        make_node("n_button", ComponentKindV2::Button, vec![], json!({ "label": "Run", "actionId": "act_run", "variant": "primary" })),
-        make_node("n_text_input", ComponentKindV2::TextInput, vec![], json!({ "label": "Query", "placeholder": "Type here", "actionId": "act_query" })),
-        make_node("n_select", ComponentKindV2::Select, vec![], json!({ "label": "Mode", "options": ["Fast", "Deep"], "actionId": "act_mode" })),
-        make_node("n_toggle", ComponentKindV2::Toggle, vec![], json!({ "label": "Auto-compact", "checked": true, "actionId": "act_toggle" })),
-        make_node("n_form", ComponentKindV2::Form, vec![], json!({ "title": "Quick Form", "submitLabel": "Send", "actionId": "act_form" })),
-        make_node("n_tabs", ComponentKindV2::Tabs, vec![], json!({ "tabs": ["Overview", "Details"] })),
-        make_node("n_table", ComponentKindV2::Table, vec![], json!({ "columns": ["Key", "Val"], "rows": [["Tokens", "12k"]] })),
-        make_node("n_chart", ComponentKindV2::Chart, vec![], json!({ "title": "Usage", "series": [{"label": "Mon", "value": 10}, {"label": "Tue", "value": 25}] })),
-        make_node("n_progress", ComponentKindV2::Progress, vec![], json!({ "value": 64, "max": 100, "label": "Context" })),
+        make_node(
+            "n_row",
+            ComponentKindV2::Row,
+            vec![],
+            json!({ "gap": "sm" }),
+        ),
+        make_node(
+            "n_grid",
+            ComponentKindV2::Grid,
+            vec![],
+            json!({ "columns": 2 }),
+        ),
+        make_node(
+            "n_card",
+            ComponentKindV2::Card,
+            vec![],
+            json!({ "title": "Card Title" }),
+        ),
+        make_node(
+            "n_text",
+            ComponentKindV2::Text,
+            vec![],
+            json!({ "text": "Hello v2" }),
+        ),
+        make_node(
+            "n_rich_text",
+            ComponentKindV2::RichText,
+            vec![],
+            json!({ "markdown": "**Bold** text" }),
+        ),
+        make_node(
+            "n_badge",
+            ComponentKindV2::Badge,
+            vec![],
+            json!({ "label": "Active", "tone": "success" }),
+        ),
+        make_node(
+            "n_button",
+            ComponentKindV2::Button,
+            vec![],
+            json!({ "label": "Run", "actionId": "act_run", "variant": "primary" }),
+        ),
+        make_node(
+            "n_text_input",
+            ComponentKindV2::TextInput,
+            vec![],
+            json!({ "label": "Query", "placeholder": "Type here", "actionId": "act_query" }),
+        ),
+        make_node(
+            "n_select",
+            ComponentKindV2::Select,
+            vec![],
+            json!({ "label": "Mode", "options": ["Fast", "Deep"], "actionId": "act_mode" }),
+        ),
+        make_node(
+            "n_toggle",
+            ComponentKindV2::Toggle,
+            vec![],
+            json!({ "label": "Auto-compact", "checked": true, "actionId": "act_toggle" }),
+        ),
+        make_node(
+            "n_form",
+            ComponentKindV2::Form,
+            vec![],
+            json!({ "title": "Quick Form", "submitLabel": "Send", "actionId": "act_form" }),
+        ),
+        make_node(
+            "n_tabs",
+            ComponentKindV2::Tabs,
+            vec![],
+            json!({ "tabs": ["Overview", "Details"] }),
+        ),
+        make_node(
+            "n_table",
+            ComponentKindV2::Table,
+            vec![],
+            json!({ "columns": ["Key", "Val"], "rows": [["Tokens", "12k"]] }),
+        ),
+        make_node(
+            "n_chart",
+            ComponentKindV2::Chart,
+            vec![],
+            json!({ "title": "Usage", "series": [{"label": "Mon", "value": 10}, {"label": "Tue", "value": 25}] }),
+        ),
+        make_node(
+            "n_progress",
+            ComponentKindV2::Progress,
+            vec![],
+            json!({ "value": 64, "max": 100, "label": "Context" }),
+        ),
         make_node("n_divider", ComponentKindV2::Divider, vec![], json!({})),
-        make_node("n_image", ComponentKindV2::Image, vec![], json!({ "alt": "Preview asset", "assetId": "asset_1" })),
-        make_node("n_error", ComponentKindV2::Error, vec![], json!({ "message": "Transient warning" })),
-        make_node("n_metric", ComponentKindV2::Metric, vec![], json!({ "label": "Cost", "value": "$0.14", "unit": "USD", "delta": "-5%" })),
-        make_node("n_callout", ComponentKindV2::Callout, vec![], json!({ "title": "Heads up", "text": "Quota near limit", "tone": "warning" })),
-        make_node("n_key_value", ComponentKindV2::KeyValue, vec![], json!({ "items": [{"key": "Model", "value": "Gemini"}, {"key": "Tier", "value": "1"}] })),
-        make_node("n_accordion", ComponentKindV2::Accordion, vec![], json!({ "title": "Advanced", "content": "Details inside" })),
-        make_node("n_list", ComponentKindV2::List, vec![], json!({ "items": ["Item A", "Item B"] })),
-        make_node("n_slider", ComponentKindV2::Slider, vec![], json!({ "label": "Temp", "min": 0, "max": 100, "value": 50, "actionId": "act_slider" })),
-        make_node("n_number_input", ComponentKindV2::NumberInput, vec![], json!({ "label": "Max Steps", "value": 5, "min": 1, "max": 20, "actionId": "act_num" })),
-        make_node("n_datetime_input", ComponentKindV2::DateTimeInput, vec![], json!({ "label": "Schedule", "value": "2026-12-09T10:00", "actionId": "act_dt" })),
-        make_node("n_choice_group", ComponentKindV2::ChoiceGroup, vec![], json!({ "label": "Format", "options": ["Concise", "Detailed"], "selected": "Concise", "actionId": "act_choice" })),
-        make_node("n_code_block", ComponentKindV2::CodeBlock, vec![], json!({ "language": "rust", "code": "fn main() { println!(\"hi\"); }" })),
+        make_node(
+            "n_image",
+            ComponentKindV2::Image,
+            vec![],
+            json!({ "alt": "Preview asset", "assetId": "asset_1" }),
+        ),
+        make_node(
+            "n_error",
+            ComponentKindV2::Error,
+            vec![],
+            json!({ "message": "Transient warning" }),
+        ),
+        make_node(
+            "n_metric",
+            ComponentKindV2::Metric,
+            vec![],
+            json!({ "label": "Cost", "value": "$0.14", "unit": "USD", "delta": "-5%" }),
+        ),
+        make_node(
+            "n_callout",
+            ComponentKindV2::Callout,
+            vec![],
+            json!({ "title": "Heads up", "text": "Quota near limit", "tone": "warning" }),
+        ),
+        make_node(
+            "n_key_value",
+            ComponentKindV2::KeyValue,
+            vec![],
+            json!({ "items": [{"key": "Model", "value": "Gemini"}, {"key": "Tier", "value": "1"}] }),
+        ),
+        make_node(
+            "n_accordion",
+            ComponentKindV2::Accordion,
+            vec![],
+            json!({ "title": "Advanced", "content": "Details inside" }),
+        ),
+        make_node(
+            "n_list",
+            ComponentKindV2::List,
+            vec![],
+            json!({ "items": ["Item A", "Item B"] }),
+        ),
+        make_node(
+            "n_slider",
+            ComponentKindV2::Slider,
+            vec![],
+            json!({ "label": "Temp", "min": 0, "max": 100, "value": 50, "actionId": "act_slider" }),
+        ),
+        make_node(
+            "n_number_input",
+            ComponentKindV2::NumberInput,
+            vec![],
+            json!({ "label": "Max Steps", "value": 5, "min": 1, "max": 20, "actionId": "act_num" }),
+        ),
+        make_node(
+            "n_datetime_input",
+            ComponentKindV2::DateTimeInput,
+            vec![],
+            json!({ "label": "Schedule", "value": "2026-12-09T10:00", "actionId": "act_dt" }),
+        ),
+        make_node(
+            "n_choice_group",
+            ComponentKindV2::ChoiceGroup,
+            vec![],
+            json!({ "label": "Format", "options": ["Concise", "Detailed"], "selected": "Concise", "actionId": "act_choice" }),
+        ),
+        make_node(
+            "n_code_block",
+            ComponentKindV2::CodeBlock,
+            vec![],
+            json!({ "language": "rust", "code": "fn main() { println!(\"hi\"); }" }),
+        ),
     ];
 
     assert_eq!(nodes.len(), 29, "must cover all 29 UI IR v2 components");
@@ -118,7 +255,10 @@ fn html_surface_renders_all_29_components_with_cui_t18_compliance() {
     assert!(!lower.contains(" onclick="), "must never emit onclick=");
     assert!(!lower.contains(" onerror="), "must never emit onerror=");
     assert!(!lower.contains(" onload="), "must never emit onload=");
-    assert!(!lower.contains("javascript:"), "must never emit javascript:");
+    assert!(
+        !lower.contains("javascript:"),
+        "must never emit javascript:"
+    );
 
     assert!(html.contains("data-ext-id=\"ext.all29\""));
     assert!(html.contains("data-action=\"act_run\""));
@@ -322,7 +462,12 @@ fn host_projection_adapts_desktop_vs_mobile_and_enforces_safe_mode_and_mobile_ca
     };
     let mobile_capped = project_host_view(&many_input, TargetPlatform::Ios, 390);
     assert!(mobile_capped.total_visible_extensions <= MAX_MOBILE_VISIBLE_EXTENSIONS);
-    assert!(mobile_capped.mobile_cap_overflowed > 0 || !mobile_capped.slots[&SlotId::HomeWidgets].overflow_items.is_empty());
+    assert!(
+        mobile_capped.mobile_cap_overflowed > 0
+            || !mobile_capped.slots[&SlotId::HomeWidgets]
+                .overflow_items
+                .is_empty()
+    );
 
     // Safe Mode: extensions suppressed, recovery banner independent of Extension Host
     let safe_input = HostCompositionInput {
@@ -338,5 +483,10 @@ fn host_projection_adapts_desktop_vs_mobile_and_enforces_safe_mode_and_mobile_ca
     assert!(safe_view.safe_mode.can_run_bisect);
     assert!(safe_view.safe_mode.can_rollback_lkg);
     assert_eq!(safe_view.total_visible_extensions, 0);
-    assert!(safe_view.slots.values().all(|slot| slot.visible_items.is_empty() && slot.overflow_items.is_empty()));
+    assert!(
+        safe_view
+            .slots
+            .values()
+            .all(|slot| slot.visible_items.is_empty() && slot.overflow_items.is_empty())
+    );
 }

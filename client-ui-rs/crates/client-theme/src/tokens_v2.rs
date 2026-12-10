@@ -18,12 +18,8 @@ pub const MAX_THEME_IMAGE_DIMENSION: u32 = 2048;
 pub const MAX_DECODED_RGBA_DESKTOP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DECODED_RGBA_MOBILE_BYTES: usize = 8 * 1024 * 1024;
 
-pub const ALLOWED_THEME_ASSET_MIMES: &[&str] = &[
-    "image/png",
-    "image/webp",
-    "image/jpeg",
-    "font/woff2",
-];
+pub const ALLOWED_THEME_ASSET_MIMES: &[&str] =
+    &["image/png", "image/webp", "image/jpeg", "font/woff2"];
 
 const PROTECTED_COMPONENT_PREFIXES: &[&str] = &[
     "protected",
@@ -345,10 +341,8 @@ pub fn is_valid_font_family(font: &str) -> bool {
     if font.is_empty() || font.len() > 128 {
         return false;
     }
-    font.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b' ' | b',' | b'\'' | b'"' | b'_' | b'-')
-    })
+    font.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b',' | b'\'' | b'"' | b'_' | b'-'))
 }
 
 pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
@@ -386,9 +380,11 @@ pub fn wcag_contrast_ratio(fg_hex: &str, bg_hex: &str) -> Option<f64> {
 fn is_protected_component_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     has_reserved_prefix(&lower)
-        || PROTECTED_COMPONENT_PREFIXES
-            .iter()
-            .any(|p| lower == *p || lower.starts_with(&format!("{p}.")) || lower.starts_with(&format!("{p}_")))
+        || PROTECTED_COMPONENT_PREFIXES.iter().any(|p| {
+            lower == *p
+                || lower.starts_with(&format!("{p}."))
+                || lower.starts_with(&format!("{p}_"))
+        })
 }
 
 fn is_safe_css_value(val: &str) -> bool {
@@ -551,7 +547,11 @@ fn apply_layer(
             ("background", &patch.background, &tokens.background),
             ("foreground", &patch.foreground, &tokens.foreground),
             ("surface", &patch.surface, &tokens.surface),
-            ("surfaceElevated", &patch.surface_elevated, &tokens.surface_elevated),
+            (
+                "surfaceElevated",
+                &patch.surface_elevated,
+                &tokens.surface_elevated,
+            ),
             ("border", &patch.border, &tokens.border),
             ("danger", &patch.danger, &tokens.danger),
             ("warning", &patch.warning, &tokens.warning),
@@ -561,7 +561,9 @@ fn apply_layer(
                 diagnostics.push(ThemeFallbackDiagnostic {
                     layer,
                     token: name.to_string(),
-                    reason: format!("palette override '{name}' is not permitted at layer {layer:?}"),
+                    reason: format!(
+                        "palette override '{name}' is not permitted at layer {layer:?}"
+                    ),
                     fallback_value: current.clone(),
                 });
             }
@@ -868,8 +870,7 @@ fn enforce_wcag_floor(
         tokens.surface_elevated = safe_defaults.surface_elevated.clone();
     }
 
-    let acc_ratio =
-        wcag_contrast_ratio(&tokens.accent_foreground, &tokens.accent).unwrap_or(0.0);
+    let acc_ratio = wcag_contrast_ratio(&tokens.accent_foreground, &tokens.accent).unwrap_or(0.0);
     if acc_ratio < WCAG_AA_TEXT_CONTRAST_MIN {
         diagnostics.push(ThemeFallbackDiagnostic {
             layer: ThemeLayer::WcagFloor,
@@ -937,7 +938,9 @@ fn enforce_wcag_floor(
             }
         }
     }
-    tokens.component_overrides.retain(|_, props| !props.is_empty());
+    tokens
+        .component_overrides
+        .retain(|_, props| !props.is_empty());
 }
 
 /// 4-layer deterministic Theme v2 resolution:
@@ -954,7 +957,12 @@ pub fn resolve_theme_v2(
     let mut tokens = defaults.clone();
 
     if let Some(patch) = active_theme {
-        apply_layer(ThemeLayer::ActiveTheme, patch, &mut tokens, &mut diagnostics);
+        apply_layer(
+            ThemeLayer::ActiveTheme,
+            patch,
+            &mut tokens,
+            &mut diagnostics,
+        );
     }
     if let Some(patch) = device_overrides {
         apply_layer(
@@ -965,7 +973,12 @@ pub fn resolve_theme_v2(
         );
     }
     if let Some(patch) = local_styles {
-        apply_layer(ThemeLayer::LocalStyles, patch, &mut tokens, &mut diagnostics);
+        apply_layer(
+            ThemeLayer::LocalStyles,
+            patch,
+            &mut tokens,
+            &mut diagnostics,
+        );
     }
 
     let effective_color_scheme = match tokens.color_scheme {
@@ -1171,15 +1184,44 @@ pub struct ThemeAssetRef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThemeAssetError {
-    TooManyAssets { count: usize, max: usize },
-    AssetTooLarge { key: String, bytes: usize, max: usize },
-    TotalSizeExceeded { bytes: usize, max: usize },
-    InvalidAssetRef { key: String, reason: String },
-    DisallowedMime { key: String, mime: String },
-    InvalidImageDimensions { key: String, width: u32, height: u32 },
-    DecodedRgbaBudgetExceeded { key: String, bytes: usize, max: usize },
-    InvalidSha256 { key: String },
-    MissingMetadata { key: String, field: &'static str },
+    TooManyAssets {
+        count: usize,
+        max: usize,
+    },
+    AssetTooLarge {
+        key: String,
+        bytes: usize,
+        max: usize,
+    },
+    TotalSizeExceeded {
+        bytes: usize,
+        max: usize,
+    },
+    InvalidAssetRef {
+        key: String,
+        reason: String,
+    },
+    DisallowedMime {
+        key: String,
+        mime: String,
+    },
+    InvalidImageDimensions {
+        key: String,
+        width: u32,
+        height: u32,
+    },
+    DecodedRgbaBudgetExceeded {
+        key: String,
+        bytes: usize,
+        max: usize,
+    },
+    InvalidSha256 {
+        key: String,
+    },
+    MissingMetadata {
+        key: String,
+        field: &'static str,
+    },
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -1227,8 +1269,9 @@ pub fn validate_theme_assets(
         {
             return Err(ThemeAssetError::InvalidAssetRef {
                 key: asset.key.clone(),
-                reason: "must be opaque builtin:/artifact: ref with no external URL or SVG/HTML/JS/CSS"
-                    .to_string(),
+                reason:
+                    "must be opaque builtin:/artifact: ref with no external URL or SVG/HTML/JS/CSS"
+                        .to_string(),
             });
         }
 
@@ -1269,9 +1312,7 @@ pub fn validate_theme_assets(
                     height: h,
                 });
             }
-            let decoded = (w as usize)
-                .saturating_mul(h as usize)
-                .saturating_mul(4);
+            let decoded = (w as usize).saturating_mul(h as usize).saturating_mul(4);
             total_decoded_rgba = total_decoded_rgba.saturating_add(decoded);
             if total_decoded_rgba > decoded_cap {
                 return Err(ThemeAssetError::DecodedRgbaBudgetExceeded {

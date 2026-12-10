@@ -98,7 +98,9 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
                 sum = escape_html(&j.summary),
             ));
         }
-        format!("<div class=\"v8-panel\"><h3>Multimodal Parse Jobs</h3><ul class=\"v8-list\">{rows}</ul></div>")
+        format!(
+            "<div class=\"v8-panel\"><h3>Multimodal Parse Jobs</h3><ul class=\"v8-list\">{rows}</ul></div>"
+        )
     };
 
     format!(

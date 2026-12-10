@@ -7,6 +7,7 @@ import os
 import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import conftest
 import psycopg
@@ -973,6 +974,48 @@ def test_r10_01_pg_multi_worker_rate_limit_idempotency_and_real_adapters(
     assert ctx_res["estimatedTokens"] > 0
     assert ctx_res["source"] == "postgres"
 
+    def _pg_confirm_token(
+        disp: Any,
+        *,
+        ext_id: str,
+        cap_id: str,
+        rel_sha: str,
+        epoch: int,
+        payload: dict[str, Any],
+    ) -> str:
+        with pytest.raises(UiCustomizationV2Error) as exc_c:
+            disp.execute(
+                s1,
+                extension_id=ext_id,
+                capability_id=cap_id,
+                release_sha256=rel_sha,
+                revocation_epoch=epoch,
+                payload=payload,
+                user_confirmed=True,
+            )
+        assert exc_c.value.http_status == 409
+        assert exc_c.value.code == "USER_CONFIRMATION_REQUIRED"
+        chal = exc_c.value.detail["confirmationChallenge"]
+        conf = disp.confirm_challenge(
+            s1,
+            challenge_id=chal["challengeId"],
+            extension_id=chal["extensionId"],
+            capability_id=chal["capabilityId"],
+            artifact_sha256=chal["artifactSha256"],
+            payload_sha256=chal["payloadSha256"],
+            config_revision=chal["configRevision"],
+            revocation_epoch=chal["revocationEpoch"],
+        )
+        return str(conf["confirmationToken"])
+
+    send_tok = _pg_confirm_token(
+        disp_w2,
+        ext_id="ext.quick-prompts",
+        cap_id="chat.messages.send",
+        rel_sha=str(rels["ext.quick-prompts"]["artifactSha256"]),
+        epoch=1,
+        payload={"channelId": ch_id, "text": "PG real message send"},
+    )
     send_res = disp_w2.execute(
         s1,
         extension_id="ext.quick-prompts",
@@ -980,13 +1023,21 @@ def test_r10_01_pg_multi_worker_rate_limit_idempotency_and_real_adapters(
         release_sha256=str(rels["ext.quick-prompts"]["artifactSha256"]),
         revocation_epoch=1,
         payload={"channelId": ch_id, "text": "PG real message send"},
-        user_confirmed=True,
+        confirmation_token=send_tok,
         idempotency_key="pg-send-idem-1",
     )["result"]
     assert send_res["sent"] is True
     assert send_res["source"] == "postgres"
 
     # 2. Multi-worker PG idempotency replay: Worker 1 compacts, Worker 2 replays identical Idempotency-Key
+    cmp_tok1 = _pg_confirm_token(
+        disp_w1,
+        ext_id="ext.context-meter",
+        cap_id="context.compact.run",
+        rel_sha=str(rels["ext.context-meter"]["artifactSha256"]),
+        epoch=1,
+        payload={"channelId": ch_id},
+    )
     cmp1 = disp_w1.execute(
         s1,
         extension_id="ext.context-meter",
@@ -994,8 +1045,16 @@ def test_r10_01_pg_multi_worker_rate_limit_idempotency_and_real_adapters(
         release_sha256=str(rels["ext.context-meter"]["artifactSha256"]),
         revocation_epoch=1,
         payload={"channelId": ch_id},
-        user_confirmed=True,
+        confirmation_token=cmp_tok1,
         idempotency_key="pg-compact-idem-1",
+    )
+    cmp_tok2 = _pg_confirm_token(
+        disp_w2,
+        ext_id="ext.context-meter",
+        cap_id="context.compact.run",
+        rel_sha=str(rels["ext.context-meter"]["artifactSha256"]),
+        epoch=1,
+        payload={"channelId": ch_id},
     )
     cmp2 = disp_w2.execute(
         s1,
@@ -1004,7 +1063,7 @@ def test_r10_01_pg_multi_worker_rate_limit_idempotency_and_real_adapters(
         release_sha256=str(rels["ext.context-meter"]["artifactSha256"]),
         revocation_epoch=1,
         payload={"channelId": ch_id},
-        user_confirmed=True,
+        confirmation_token=cmp_tok2,
         idempotency_key="pg-compact-idem-1",
     )
     assert cmp2 == cmp1

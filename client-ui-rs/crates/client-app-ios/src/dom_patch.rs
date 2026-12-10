@@ -117,20 +117,33 @@ pub fn render_channel_list_html(session: &IosSession) -> String {
     html
 }
 
-/// Renders the inner HTML of `#v8-message-list`.
+/// Renders the inner HTML of `#v8-message-list`, embedding per-message
+/// `chat.message.actions` and `chat.message.footer` slots scoped by `(session_epoch, chat_id, message_id)` (R11-03).
 #[must_use]
 pub fn render_message_list_html(session: &IosSession) -> String {
     let mut html = String::new();
+    let chat_id = session.app.chat.channel_id.as_deref().unwrap_or("default");
+    let session_epoch = session.app.session.scope.session_epoch;
     for msg in &session.app.chat.messages {
-        let role_label = match msg.role {
-            client_core::MessageRole::User => "User",
-            client_core::MessageRole::Assistant => "Assistant",
-            client_core::MessageRole::System => "System",
+        let (role_label, role_wire) = match msg.role {
+            client_core::MessageRole::User => ("User", "user"),
+            client_core::MessageRole::Assistant => ("Assistant", "assistant"),
+            client_core::MessageRole::System => ("System", "system"),
         };
         let id_esc = escape_html(&msg.id);
         let content_esc = escape_html(&msg.content);
+        let msg_slots = client_mobile_shell::customization_v2::render_mobile_message_slots_html(
+            &session.customization_v2,
+            &client_mobile_shell::customization_v2::MobileMessageSlotContext {
+                session_epoch,
+                chat_id,
+                message_id: msg.id.as_str(),
+                message_role: role_wire,
+                message_text: msg.content.as_str(),
+            },
+        );
         html.push_str(&format!(
-            "<article class=\"message-card\" data-message-id=\"{id_esc}\" aria-label=\"{role_label} message\"><div class=\"message-role\">{role_label}</div><div class=\"message-body\">{content_esc}</div></article>"
+            "<article class=\"message-card\" data-message-id=\"{id_esc}\" aria-label=\"{role_label} message\"><div class=\"message-role\">{role_label}</div><div class=\"message-body\">{content_esc}</div>{msg_slots}</article>"
         ));
     }
     if html.is_empty() {

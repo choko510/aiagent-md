@@ -131,9 +131,7 @@ fn resolve_text_prop(
     {
         return value_to_display_string(val);
     }
-    p.get(key)
-        .map(value_to_display_string)
-        .unwrap_or_default()
+    p.get(key).map(value_to_display_string).unwrap_or_default()
 }
 
 fn prop_str<'a>(props: Option<&'a Map<String, Value>>, key: &str) -> &'a str {
@@ -203,7 +201,9 @@ pub fn render_surface_v2(
             &mut out,
         );
     } else {
-        ui.label(RichText::new(&surface.fallback_text).color(hex_to_color32(&theme.tokens.warning)));
+        ui.label(
+            RichText::new(&surface.fallback_text).color(hex_to_color32(&theme.tokens.warning)),
+        );
     }
 
     out
@@ -260,8 +260,8 @@ fn render_node_v2(
     }
 
     if let Some(repeat) = &node.repeat {
-        let Some(items) = resolve_binding(data_model.as_object(), &repeat.binding)
-            .and_then(Value::as_array)
+        let Some(items) =
+            resolve_binding(data_model.as_object(), &repeat.binding).and_then(Value::as_array)
         else {
             return;
         };
@@ -357,12 +357,16 @@ fn render_node_single_v2(
         }
         ComponentKindV2::Column => {
             ui.vertical(|ui| {
-                render_children_v2(ui, node, node_map, data_model, theme, state, budget, depth, out);
+                render_children_v2(
+                    ui, node, node_map, data_model, theme, state, budget, depth, out,
+                );
             });
         }
         ComponentKindV2::Row => {
             ui.horizontal_wrapped(|ui| {
-                render_children_v2(ui, node, node_map, data_model, theme, state, budget, depth, out);
+                render_children_v2(
+                    ui, node, node_map, data_model, theme, state, budget, depth, out,
+                );
             });
         }
         ComponentKindV2::Grid => {
@@ -442,33 +446,39 @@ fn render_node_single_v2(
             ui.add(egui::ProgressBar::new(frac).text(prop_str(props, "label")));
         }
         ComponentKindV2::Table => {
-            egui::Grid::new(format!("tbl_{}", node.id)).striped(true).show(ui, |ui| {
-                if let Some(cols) = props.and_then(|p| p.get("columns")).and_then(Value::as_array) {
-                    for col in cols {
-                        let lbl = col
-                            .get("label")
-                            .and_then(Value::as_str)
-                            .or_else(|| col.as_str())
-                            .unwrap_or("");
-                        ui.label(RichText::new(lbl).strong().color(fg));
-                    }
-                    ui.end_row();
-                }
-                if let Some(rows) = props.and_then(|p| p.get("rows")).and_then(Value::as_array) {
-                    for row in rows {
-                        if let Some(arr) = row.as_array() {
-                            for cell in arr {
-                                ui.label(value_to_display_string(cell));
-                            }
-                        } else if let Some(obj) = row.as_object() {
-                            for v in obj.values() {
-                                ui.label(value_to_display_string(v));
-                            }
+            egui::Grid::new(format!("tbl_{}", node.id))
+                .striped(true)
+                .show(ui, |ui| {
+                    if let Some(cols) = props
+                        .and_then(|p| p.get("columns"))
+                        .and_then(Value::as_array)
+                    {
+                        for col in cols {
+                            let lbl = col
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .or_else(|| col.as_str())
+                                .unwrap_or("");
+                            ui.label(RichText::new(lbl).strong().color(fg));
                         }
                         ui.end_row();
                     }
-                }
-            });
+                    if let Some(rows) = props.and_then(|p| p.get("rows")).and_then(Value::as_array)
+                    {
+                        for row in rows {
+                            if let Some(arr) = row.as_array() {
+                                for cell in arr {
+                                    ui.label(value_to_display_string(cell));
+                                }
+                            } else if let Some(obj) = row.as_object() {
+                                for v in obj.values() {
+                                    ui.label(value_to_display_string(v));
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    }
+                });
         }
         ComponentKindV2::Chart => {
             let title = prop_str(props, "title");
@@ -506,8 +516,9 @@ fn render_node_single_v2(
             egui::ComboBox::from_label(label)
                 .selected_text(selected.as_str())
                 .show_ui(ui, |ui| {
-                    if let Some(opts) =
-                        props.and_then(|p| p.get("options")).and_then(Value::as_array)
+                    if let Some(opts) = props
+                        .and_then(|p| p.get("options"))
+                        .and_then(Value::as_array)
                     {
                         for opt in opts {
                             let v = opt.get("value").and_then(Value::as_str).unwrap_or("");
@@ -529,7 +540,9 @@ fn render_node_single_v2(
             });
         }
         ComponentKindV2::Form => {
-            render_children_v2(ui, node, node_map, data_model, theme, state, budget, depth, out);
+            render_children_v2(
+                ui, node, node_map, data_model, theme, state, budget, depth, out,
+            );
             let submit = prop_str(props, "submitLabel");
             let submit_text = if submit.is_empty() { "Submit" } else { submit };
             if ui.button(submit_text).clicked() {
@@ -571,7 +584,11 @@ fn render_node_single_v2(
         }
         ComponentKindV2::Error => {
             let msg = prop_str(props, "message");
-            ui.label(RichText::new(msg).strong().color(hex_to_color32(&theme.tokens.danger)));
+            ui.label(
+                RichText::new(msg)
+                    .strong()
+                    .color(hex_to_color32(&theme.tokens.danger)),
+            );
         }
         // ---------- 10 new v2 components ----------
         ComponentKindV2::Metric => {
@@ -587,7 +604,12 @@ fn render_node_single_v2(
                 .show(ui, |ui| {
                     ui.label(RichText::new(label).size(11.0).color(border));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{val}{unit}")).strong().size(18.0).color(fg));
+                        ui.label(
+                            RichText::new(format!("{val}{unit}"))
+                                .strong()
+                                .size(18.0)
+                                .color(fg),
+                        );
                         if !delta.is_empty() {
                             let c = tone_color(prop_str(props, "deltaTone"), theme);
                             ui.label(RichText::new(delta).size(12.0).color(c));
@@ -617,26 +639,35 @@ fn render_node_single_v2(
                 });
         }
         ComponentKindV2::KeyValue => {
-            egui::Grid::new(format!("kv_{}", node.id)).num_columns(2).show(ui, |ui| {
-                if let Some(items) = props.and_then(|p| p.get("items")).and_then(Value::as_array) {
-                    for item in items {
-                        let k = item.get("key").and_then(Value::as_str).unwrap_or("");
-                        let v = item
-                            .get("value")
-                            .map(value_to_display_string)
-                            .unwrap_or_default();
-                        ui.label(RichText::new(k).strong().color(border));
-                        ui.label(RichText::new(v).color(fg));
-                        ui.end_row();
+            egui::Grid::new(format!("kv_{}", node.id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    if let Some(items) =
+                        props.and_then(|p| p.get("items")).and_then(Value::as_array)
+                    {
+                        for item in items {
+                            let k = item.get("key").and_then(Value::as_str).unwrap_or("");
+                            let v = item
+                                .get("value")
+                                .map(value_to_display_string)
+                                .unwrap_or_default();
+                            ui.label(RichText::new(k).strong().color(border));
+                            ui.label(RichText::new(v).color(fg));
+                            ui.end_row();
+                        }
                     }
-                }
-            });
+                });
         }
         ComponentKindV2::Accordion => {
-            if let Some(sections) = props.and_then(|p| p.get("sections")).and_then(Value::as_array)
+            if let Some(sections) = props
+                .and_then(|p| p.get("sections"))
+                .and_then(Value::as_array)
             {
                 for sec in sections {
-                    let title = sec.get("title").and_then(Value::as_str).unwrap_or("Section");
+                    let title = sec
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Section");
                     egui::CollapsingHeader::new(title).show(ui, |ui| {
                         render_children_v2(
                             ui, node, node_map, data_model, theme, state, budget, depth, out,
@@ -652,7 +683,9 @@ fn render_node_single_v2(
                         ui.label(format!("• {}", value_to_display_string(item)));
                     }
                 }
-                render_children_v2(ui, node, node_map, data_model, theme, state, budget, depth, out);
+                render_children_v2(
+                    ui, node, node_map, data_model, theme, state, budget, depth, out,
+                );
             });
         }
         ComponentKindV2::Slider => {
@@ -695,7 +728,10 @@ fn render_node_single_v2(
                 .or_insert_with(|| prop_str(props, "value").to_string());
             ui.label(RichText::new(label).strong().color(fg));
             ui.horizontal_wrapped(|ui| {
-                if let Some(opts) = props.and_then(|p| p.get("options")).and_then(Value::as_array) {
+                if let Some(opts) = props
+                    .and_then(|p| p.get("options"))
+                    .and_then(Value::as_array)
+                {
                     for opt in opts {
                         let v = opt.get("value").and_then(Value::as_str).unwrap_or("");
                         let l = opt.get("label").and_then(Value::as_str).unwrap_or(v);
@@ -946,7 +982,8 @@ mod repeat_tests {
             data_model: Some(data),
         };
 
-        let (theme, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let (theme, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
         let ctx = egui::Context::default();
         let mut state = SurfaceV2RenderState::default();
         let mut output = SurfaceV2RenderOutput::default();
@@ -1016,7 +1053,8 @@ mod repeat_tests {
             data_model: Some(data),
         };
 
-        let (theme, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let (theme, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
         let ctx = egui::Context::default();
         let mut state = SurfaceV2RenderState::default();
         let mut output = SurfaceV2RenderOutput::default();

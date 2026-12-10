@@ -124,6 +124,7 @@ pub enum DomPatchRegion {
     SlotAppRoutes,
     SlotCommandPalette,
     SlotNotificationsItems,
+    V2ConfirmModal,
 }
 
 impl DomPatchRegion {
@@ -165,6 +166,7 @@ impl DomPatchRegion {
             Self::SlotAppRoutes => "v8-slot-app-routes",
             Self::SlotCommandPalette => "v8-slot-command-palette",
             Self::SlotNotificationsItems => "v8-slot-notifications-items",
+            Self::V2ConfirmModal => "v8-v2-confirm-modal",
         }
     }
 
@@ -205,6 +207,7 @@ pub struct DomAttributesSnapshot {
     pub login_busy: bool,
     pub new_space_form_open: bool,
     pub new_channel_form_open: bool,
+    pub v2_confirm_modal_open: bool,
 }
 
 /// Complete snapshot of all patchable DOM regions & attributes.
@@ -332,6 +335,7 @@ pub fn render_skeleton_html(
                 <button id=\"btn-theme-cycle\" type=\"button\" class=\"v8-btn\" aria-label=\"テーマ切替\">切替</button>\
                 <button id=\"btn-logout\" type=\"button\" class=\"v8-btn\" aria-label=\"ログアウト\">ログアウト</button>\
               </div>\
+              <div id=\"v8-v2-confirm-modal\" class=\"v8-v2-confirm-modal\" data-testid=\"v2-trusted-confirm-modal\" data-protected-shell=\"true\" hidden></div>\
             </header>\
             <div class=\"v8-body\">\
               <nav id=\"v8-rail\" class=\"v8-rail\" aria-label=\"スペースナビゲーション\" data-orientation=\"left-vertical\">\

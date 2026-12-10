@@ -15,6 +15,9 @@ pub const DEFAULT_GLOBAL_MAX_NODES: usize = 2048;
 pub const DEFAULT_GLOBAL_MAX_RENDER_MS: f64 = 50.0;
 pub const DEFAULT_GLOBAL_MAX_UPDATES_PER_SEC: u32 = 30;
 pub const REVOCATION_TOMBSTONES_FILENAME: &str = "revocation_tombstones.json";
+pub const DEFAULT_TELEMETRY_MIN_INTERVAL_MS: u64 = 100;
+pub const DEFAULT_TELEMETRY_FRAME_STRIDE: u64 = 1;
+pub const DEFAULT_GLOBAL_CASCADE_QUARANTINE_THRESHOLD: usize = 3;
 
 // =========================================================================
 // 1. Whole-Configuration Content-Addressed LKG Snapshot
@@ -158,8 +161,12 @@ impl RevocationTombstoneStore {
         if snapshot.revocation_epoch < self.min_revocation_epoch {
             return true;
         }
-        if self.revoked_release_sha256s.contains(&snapshot.snapshot_sha256)
-            || self.revoked_release_sha256s.contains(&snapshot.theme_sha256)
+        if self
+            .revoked_release_sha256s
+            .contains(&snapshot.snapshot_sha256)
+            || self
+                .revoked_release_sha256s
+                .contains(&snapshot.theme_sha256)
         {
             return true;
         }
@@ -333,7 +340,10 @@ impl WholeConfigSafeStart {
         if tombstones.is_snapshot_revoked(candidate) {
             return Err(LkgRestoreRejectReason::RevokedByTombstone);
         }
-        if self.quarantined_releases.contains(&candidate.snapshot_sha256) {
+        if self
+            .quarantined_releases
+            .contains(&candidate.snapshot_sha256)
+        {
             return Err(LkgRestoreRejectReason::QuarantinedRelease {
                 sha256: candidate.snapshot_sha256.clone(),
             });
@@ -393,9 +403,7 @@ impl WholeConfigSafeStart {
                                     return Err(LkgRestoreRejectReason::UnsatisfiedDependency {
                                         extension_id: ext_id.clone(),
                                         dependency_id: dep_id.clone(),
-                                        reason: format!(
-                                            "version {dep_ver} does not satisfy {req}"
-                                        ),
+                                        reason: format!("version {dep_ver} does not satisfy {req}"),
                                     });
                                 }
                                 Err(e) => {
@@ -784,7 +792,14 @@ impl ExtensionWatchdog {
             .records
             .iter()
             .filter(|(_, r)| !r.background_suspended && r.state < WatchdogState::Quarantined)
-            .map(|(id, r)| (id.clone(), r.last_nodes, r.last_render_ms, r.last_events_per_sec))
+            .map(|(id, r)| {
+                (
+                    id.clone(),
+                    r.last_nodes,
+                    r.last_render_ms,
+                    r.last_events_per_sec,
+                )
+            })
             .collect();
         if rate_only_exceeded {
             ranked.sort_by(|a, b| {
@@ -820,6 +835,296 @@ impl ExtensionWatchdog {
             }
         }
         throttled
+    }
+
+    /// Records a runtime sample while honoring environment exclusion flags
+    /// (`is_background`, `is_low_power`, `is_os_stall`). When any exclusion flag is set
+    /// (or the host is not visible / sample is not foreground), the extension is NEVER
+    /// blamed or escalated toward quarantine.
+    pub fn record_sample_with_flags(
+        &mut self,
+        ext_id: &str,
+        sample: ExtensionUsageSample,
+        flags: TelemetryContextFlags,
+    ) -> WatchdogState {
+        if flags.should_skip_blame() || !self.app_visible || !sample.is_foreground {
+            let rec = self.records.entry(ext_id.to_string()).or_default();
+            rec.background_suspended =
+                !self.app_visible || flags.is_background || !sample.is_foreground;
+            return rec.state;
+        }
+        self.record_sample(ext_id, sample)
+    }
+
+    /// Returns `true` if `ext_id` is currently quarantined by the watchdog.
+    pub fn is_extension_quarantined(&self, ext_id: &str) -> bool {
+        self.records
+            .get(ext_id)
+            .is_some_and(|r| r.state == WatchdogState::Quarantined)
+    }
+
+    /// Returns all currently quarantined extension IDs in deterministic sorted order.
+    pub fn quarantined_extension_ids(&self) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|(_, r)| r.state == WatchdogState::Quarantined)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Returns `true` only when global Safe Mode has been escalated (never by a single extension).
+    pub fn is_global_safe_mode(&self) -> bool {
+        self.global_state == WatchdogState::SafeMode
+    }
+
+    /// Explicitly recovers / re-enables a single quarantined or throttled extension.
+    pub fn recover_extension(&mut self, ext_id: &str) -> bool {
+        let Some(rec) = self.records.get_mut(ext_id) else {
+            return false;
+        };
+        let was_degraded = rec.state != WatchdogState::Healthy;
+        rec.state = WatchdogState::Healthy;
+        rec.consecutive_violations = 0;
+        rec.crash_count = 0;
+        rec.background_suspended = !self.app_visible;
+        // Recompute global_state from remaining records (unless already in explicit global SafeMode).
+        if self.global_state != WatchdogState::SafeMode {
+            self.global_state = self
+                .records
+                .values()
+                .map(|r| r.state)
+                .max()
+                .unwrap_or(WatchdogState::Healthy);
+        }
+        was_degraded
+    }
+
+    /// Evaluates whether a multi-extension cascade or repeated boot failure justifies
+    /// escalating to global Safe Mode. A single quarantined extension NEVER triggers Safe Mode.
+    pub fn evaluate_global_cascade(
+        &mut self,
+        multi_extension_threshold: usize,
+        repeated_boot_failures: u32,
+    ) -> WatchdogState {
+        let threshold = multi_extension_threshold.max(2);
+        let quarantined_count = self
+            .records
+            .values()
+            .filter(|r| r.state == WatchdogState::Quarantined)
+            .count();
+        if repeated_boot_failures >= MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE
+            || quarantined_count >= threshold
+        {
+            self.global_state = WatchdogState::SafeMode;
+        }
+        self.global_state
+    }
+}
+
+/// Environment flags passed with live render telemetry so background tabs, low-power mode,
+/// and OS-level scheduling stalls never trigger false extension quarantine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryContextFlags {
+    pub is_background: bool,
+    pub is_low_power: bool,
+    pub is_os_stall: bool,
+}
+
+impl TelemetryContextFlags {
+    #[must_use]
+    pub const fn foreground() -> Self {
+        Self {
+            is_background: false,
+            is_low_power: false,
+            is_os_stall: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn should_skip_blame(&self) -> bool {
+        self.is_background || self.is_low_power || self.is_os_stall
+    }
+}
+
+/// Outcome returned by [`WatchdogTelemetrySampler::record_if_due`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetrySampleOutcome {
+    ThrottledSkipped,
+    SkippedNonForegroundOrStall,
+    Recorded(WatchdogState),
+}
+
+/// Lightweight throttled telemetry sampler that gates watchdog measurements by minimum
+/// wall-clock interval (default `>= 100ms`) and/or frame stride so telemetry never adds
+/// measurable render-loop overhead.
+#[derive(Debug, Clone)]
+pub struct WatchdogTelemetrySampler {
+    pub min_interval_ms: u64,
+    pub frame_stride: u64,
+    last_sample_ms_by_ext: BTreeMap<String, u64>,
+    frame_counter_by_ext: BTreeMap<String, u64>,
+    pub total_recorded: u64,
+    pub total_throttled_skipped: u64,
+    pub total_env_skipped: u64,
+}
+
+impl Default for WatchdogTelemetrySampler {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_TELEMETRY_MIN_INTERVAL_MS,
+            DEFAULT_TELEMETRY_FRAME_STRIDE,
+        )
+    }
+}
+
+impl WatchdogTelemetrySampler {
+    #[must_use]
+    pub fn new(min_interval_ms: u64, frame_stride: u64) -> Self {
+        Self {
+            min_interval_ms: min_interval_ms.max(1),
+            frame_stride: frame_stride.max(1),
+            last_sample_ms_by_ext: BTreeMap::new(),
+            frame_counter_by_ext: BTreeMap::new(),
+            total_recorded: 0,
+            total_throttled_skipped: 0,
+            total_env_skipped: 0,
+        }
+    }
+
+    /// Returns `true` if `ext_id` is due for a telemetry sample at `now_ms` according to
+    /// `frame_stride` and `min_interval_ms`.
+    pub fn should_sample(&mut self, ext_id: &str, now_ms: u64) -> bool {
+        let count = self
+            .frame_counter_by_ext
+            .entry(ext_id.to_string())
+            .or_insert(0);
+        let current_idx = *count;
+        *count = count.saturating_add(1);
+
+        if self.frame_stride > 1 && !current_idx.is_multiple_of(self.frame_stride) {
+            return false;
+        }
+        if let Some(&last_ms) = self.last_sample_ms_by_ext.get(ext_id)
+            && now_ms.saturating_sub(last_ms) < self.min_interval_ms
+        {
+            return false;
+        }
+        self.last_sample_ms_by_ext
+            .insert(ext_id.to_string(), now_ms);
+        true
+    }
+
+    /// Records a render sample into `watchdog` if environment flags allow blaming and the
+    /// sampling throttle permits this frame.
+    pub fn record_if_due(
+        &mut self,
+        watchdog: &mut ExtensionWatchdog,
+        ext_id: &str,
+        now_ms: u64,
+        sample: ExtensionUsageSample,
+        flags: TelemetryContextFlags,
+    ) -> TelemetrySampleOutcome {
+        if flags.should_skip_blame() || !sample.is_foreground || !watchdog.app_visible {
+            self.total_env_skipped = self.total_env_skipped.saturating_add(1);
+            let _ = watchdog.record_sample_with_flags(ext_id, sample, flags);
+            return TelemetrySampleOutcome::SkippedNonForegroundOrStall;
+        }
+        if !self.should_sample(ext_id, now_ms) {
+            self.total_throttled_skipped = self.total_throttled_skipped.saturating_add(1);
+            return TelemetrySampleOutcome::ThrottledSkipped;
+        }
+        self.total_recorded = self.total_recorded.saturating_add(1);
+        let state = watchdog.record_sample_with_flags(ext_id, sample, flags);
+        TelemetrySampleOutcome::Recorded(state)
+    }
+
+    pub fn reset_extension(&mut self, ext_id: &str) {
+        self.last_sample_ms_by_ext.remove(ext_id);
+        self.frame_counter_by_ext.remove(ext_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.last_sample_ms_by_ext.clear();
+        self.frame_counter_by_ext.clear();
+        self.total_recorded = 0;
+        self.total_throttled_skipped = 0;
+        self.total_env_skipped = 0;
+    }
+}
+
+/// Lightweight per-extension render timing guard usable in Desktop (`egui`), Android, iOS, and Web.
+#[derive(Debug, Clone)]
+pub struct FrameTelemetryGuard {
+    pub extension_id: String,
+    pub flags: TelemetryContextFlags,
+    #[cfg(not(target_arch = "wasm32"))]
+    started_at: Option<std::time::Instant>,
+    started_ms: u64,
+}
+
+impl FrameTelemetryGuard {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn start(
+        extension_id: impl Into<String>,
+        now_ms: u64,
+        flags: TelemetryContextFlags,
+    ) -> Self {
+        Self {
+            extension_id: extension_id.into(),
+            flags,
+            started_at: Some(std::time::Instant::now()),
+            started_ms: now_ms,
+        }
+    }
+
+    #[must_use]
+    pub fn start_at_ms(
+        extension_id: impl Into<String>,
+        started_ms: u64,
+        flags: TelemetryContextFlags,
+    ) -> Self {
+        Self {
+            extension_id: extension_id.into(),
+            flags,
+            #[cfg(not(target_arch = "wasm32"))]
+            started_at: None,
+            started_ms,
+        }
+    }
+
+    #[must_use]
+    pub fn elapsed_ms(&self, now_ms: u64) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(started) = self.started_at {
+            return started.elapsed().as_secs_f64() * 1000.0;
+        }
+        now_ms.saturating_sub(self.started_ms) as f64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        self,
+        sampler: &mut WatchdogTelemetrySampler,
+        watchdog: &mut ExtensionWatchdog,
+        now_ms: u64,
+        nodes: usize,
+        expr_ops: usize,
+        events_per_sec: u32,
+        crashed: bool,
+    ) -> TelemetrySampleOutcome {
+        let render_ms = self.elapsed_ms(now_ms);
+        let sample = ExtensionUsageSample {
+            nodes,
+            expr_ops,
+            render_ms,
+            events_per_sec,
+            crashed,
+            is_foreground: !self.flags.is_background,
+        };
+        sampler.record_if_due(watchdog, &self.extension_id, now_ms, sample, self.flags)
     }
 }
 
@@ -938,7 +1243,8 @@ impl ExtensionBisect {
             ProbeResult::Fail => {
                 return BisectOutcome::Inconclusive {
                     steps_used: steps,
-                    reason: "fault reproduces with zero extensions enabled (host fault)".to_string(),
+                    reason: "fault reproduces with zero extensions enabled (host fault)"
+                        .to_string(),
                 };
             }
             ProbeResult::Indeterminate => {
@@ -1366,12 +1672,13 @@ impl InteractiveBisectSession {
 
         match self.phase {
             InteractivePhase::Done => {
-                let outcome = self.finished_outcome.clone().unwrap_or(
-                    BisectOutcome::Inconclusive {
-                        steps_used: self.steps_used,
-                        reason: "session already finished".to_string(),
-                    },
-                );
+                let outcome =
+                    self.finished_outcome
+                        .clone()
+                        .unwrap_or(BisectOutcome::Inconclusive {
+                            steps_used: self.steps_used,
+                            reason: "session already finished".to_string(),
+                        });
                 BisectSessionStep::Finished { outcome }
             }
             InteractivePhase::BaselineFull => match verdict {

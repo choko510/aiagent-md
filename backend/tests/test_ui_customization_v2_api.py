@@ -182,6 +182,51 @@ def _hdr(user: dict[str, str], **extra: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {user['token']}", **extra}
 
 
+def _obtain_confirmation_token(
+    client: TestClient,
+    u: dict[str, Any],
+    *,
+    ext_id: str,
+    cap_id: str,
+    rel_sha: str,
+    epoch: int,
+    payload: dict[str, Any] | None = None,
+) -> str:
+    # Step A: Bare userConfirmed: True MUST be rejected with 409 USER_CONFIRMATION_REQUIRED
+    r_chal = client.post(
+        "/v1/ui/v2/capabilities/execute",
+        headers=_hdr(u),
+        json={
+            "extensionId": ext_id,
+            "capabilityId": cap_id,
+            "releaseSha256": rel_sha,
+            "revocationEpoch": epoch,
+            "payload": payload or {},
+            "userConfirmed": True,
+        },
+    )
+    assert r_chal.status_code == 409, r_chal.text
+    detail = r_chal.json()["detail"]
+    assert detail["error"] == "USER_CONFIRMATION_REQUIRED"
+    chal = detail["confirmationChallenge"]
+    # Step B: Trusted shell confirms challenge and receives single-use token
+    r_conf = client.post(
+        "/v1/ui/v2/capabilities/confirm",
+        headers=_hdr(u),
+        json={
+            "challengeId": chal["challengeId"],
+            "extensionId": chal["extensionId"],
+            "capabilityId": chal["capabilityId"],
+            "artifactSha256": chal["artifactSha256"],
+            "payloadSha256": chal["payloadSha256"],
+            "configRevision": chal["configRevision"],
+            "revocationEpoch": chal["revocationEpoch"],
+        },
+    )
+    assert r_conf.status_code == 200, r_conf.text
+    return str(r_conf.json()["confirmationToken"])
+
+
 def _activate_ref_extension(client: TestClient, user: dict[str, str], ext_id: str) -> dict[str, Any]:
     gen = client.post(
         "/v1/ui/v2/studio/generate",
@@ -244,17 +289,27 @@ def test_all_6_reference_extensions_simultaneously_active_and_capabilities() -> 
             idem: str | None = None,
         ):
             headers = _hdr(u, **({"Idempotency-Key": idem} if idem else {}))
+            body_json: dict[str, Any] = {
+                "extensionId": ext_id,
+                "capabilityId": cap_id,
+                "releaseSha256": active_rels[ext_id]["artifactSha256"],
+                "revocationEpoch": epoch,
+                "payload": payload or {},
+            }
+            if confirmed:
+                body_json["confirmationToken"] = _obtain_confirmation_token(
+                    client,
+                    u,
+                    ext_id=ext_id,
+                    cap_id=cap_id,
+                    rel_sha=active_rels[ext_id]["artifactSha256"],
+                    epoch=epoch,
+                    payload=payload,
+                )
             return client.post(
                 "/v1/ui/v2/capabilities/execute",
                 headers=headers,
-                json={
-                    "extensionId": ext_id,
-                    "capabilityId": cap_id,
-                    "releaseSha256": active_rels[ext_id]["artifactSha256"],
-                    "revocationEpoch": epoch,
-                    "payload": payload or {},
-                    "userConfirmed": confirmed,
-                },
+                json=body_json,
             )
 
         assert exec_cap("ext.context-meter", "context.usage.read").status_code == 200
@@ -599,7 +654,7 @@ def test_threat_t11_translate_and_compact_and_kv_quotas() -> None:
         rel_cm = _activate_ref_extension(client, u, "ext.context-meter")
         rel_tr = _activate_ref_extension(client, u, "ext.message-translator")
 
-        # Compact without userConfirmed -> 403
+        # Compact without confirmationToken (even with bare userConfirmed: True) -> 409 USER_CONFIRMATION_REQUIRED
         r1 = client.post(
             "/v1/ui/v2/capabilities/execute",
             headers=_hdr(u, **{"Idempotency-Key": "k1"}),
@@ -608,12 +663,21 @@ def test_threat_t11_translate_and_compact_and_kv_quotas() -> None:
                 "capabilityId": "context.compact.run",
                 "releaseSha256": rel_cm["artifactSha256"],
                 "revocationEpoch": 1,
-                "userConfirmed": False,
+                "userConfirmed": True,
             },
         )
-        assert r1.status_code == 403
+        assert r1.status_code == 409
+        assert r1.json()["detail"]["error"] == "USER_CONFIRMATION_REQUIRED"
 
-        # Compact without Idempotency-Key -> 400
+        # Compact with valid confirmationToken but without Idempotency-Key -> 400
+        tok_no_idem = _obtain_confirmation_token(
+            client,
+            u,
+            ext_id="ext.context-meter",
+            cap_id="context.compact.run",
+            rel_sha=rel_cm["artifactSha256"],
+            epoch=1,
+        )
         r2 = client.post(
             "/v1/ui/v2/capabilities/execute",
             headers=_hdr(u),
@@ -622,7 +686,7 @@ def test_threat_t11_translate_and_compact_and_kv_quotas() -> None:
                 "capabilityId": "context.compact.run",
                 "releaseSha256": rel_cm["artifactSha256"],
                 "revocationEpoch": 1,
-                "userConfirmed": True,
+                "confirmationToken": tok_no_idem,
             },
         )
         assert r2.status_code == 400
@@ -845,17 +909,27 @@ def test_p0_3_unwired_capabilities_return_501_and_navigation_allowlist() -> None
             idem: str | None = None,
         ):
             headers = _hdr(u, **({"Idempotency-Key": idem} if idem else {}))
+            body_json: dict[str, Any] = {
+                "extensionId": ext_id,
+                "capabilityId": cap_id,
+                "releaseSha256": rels[ext_id]["artifactSha256"],
+                "revocationEpoch": epoch,
+                "payload": payload or {},
+            }
+            if confirmed:
+                body_json["confirmationToken"] = _obtain_confirmation_token(
+                    client,
+                    u,
+                    ext_id=ext_id,
+                    cap_id=cap_id,
+                    rel_sha=rels[ext_id]["artifactSha256"],
+                    epoch=epoch,
+                    payload=payload,
+                )
             return client.post(
                 "/v1/ui/v2/capabilities/execute",
                 headers=headers,
-                json={
-                    "extensionId": ext_id,
-                    "capabilityId": cap_id,
-                    "releaseSha256": rels[ext_id]["artifactSha256"],
-                    "revocationEpoch": epoch,
-                    "payload": payload or {},
-                    "userConfirmed": confirmed,
-                },
+                json=body_json,
             )
 
         # Unwired backend service capabilities must honestly return 501 CAPABILITY_UNAVAILABLE
@@ -1632,6 +1706,15 @@ def test_r10_01_production_translate_and_spaces_adapters_in_app() -> None:
         assert r_tr.json()["result"]["source"] == "model_gateway"
 
         # 3. Real chat.messages.send via ProductionChatService + InMemoryUiSpacesStore
+        send_tok = _obtain_confirmation_token(
+            client,
+            u,
+            ext_id="ext.quick-prompts",
+            cap_id="chat.messages.send",
+            rel_sha=rel_qp["artifactSha256"],
+            epoch=epoch,
+            payload={"channelId": ch_id, "text": "Posted by extension"},
+        )
         r_send = client.post(
             "/v1/ui/v2/capabilities/execute",
             headers=_hdr(u, **{"Idempotency-Key": "send-prod-1"}),
@@ -1641,7 +1724,7 @@ def test_r10_01_production_translate_and_spaces_adapters_in_app() -> None:
                 "releaseSha256": rel_qp["artifactSha256"],
                 "revocationEpoch": epoch,
                 "payload": {"channelId": ch_id, "text": "Posted by extension"},
-                "userConfirmed": True,
+                "confirmationToken": send_tok,
             },
         )
         assert r_send.status_code == 200, r_send.text
@@ -1649,6 +1732,15 @@ def test_r10_01_production_translate_and_spaces_adapters_in_app() -> None:
         assert len(spaces.list_channel_messages(scope, ch_id)) == 2
 
         # 4. Real context.compact.run dispatches task and writes summary message
+        cmp_tok = _obtain_confirmation_token(
+            client,
+            u,
+            ext_id="ext.context-meter",
+            cap_id="context.compact.run",
+            rel_sha=rel_cm["artifactSha256"],
+            epoch=epoch,
+            payload={"channelId": ch_id},
+        )
         r_cmp = client.post(
             "/v1/ui/v2/capabilities/execute",
             headers=_hdr(u, **{"Idempotency-Key": "cmp-prod-1"}),
@@ -1658,7 +1750,7 @@ def test_r10_01_production_translate_and_spaces_adapters_in_app() -> None:
                 "releaseSha256": rel_cm["artifactSha256"],
                 "revocationEpoch": epoch,
                 "payload": {"channelId": ch_id},
-                "userConfirmed": True,
+                "confirmationToken": cmp_tok,
             },
         )
         assert r_cmp.status_code == 200, r_cmp.text

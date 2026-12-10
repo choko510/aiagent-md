@@ -14,18 +14,19 @@ use client_core::{
     all_reference_extensions,
 };
 use client_theme::{SemanticTokensV2, ThemeLayerPatchV2, resolve_theme_v2};
+use client_transport::client_ui_model::SlotId;
 use client_transport::{
     ActivateV2Request, CapabilityExecuteV2Request, ComposeV2Request, DeviceSyncV2Request,
     ExtensionInstallationDto, ExtensionStoragePutRequest, ImportExtensionV2Request,
-    MarketplacePackageV2Dto, PromoteLkgV2Request, ROUTE_UI_V2_CAPABILITIES_EXECUTE, ROUTE_UI_V2_COMPOSE, ROUTE_UI_V2_IMPORT,
-    ROUTE_UI_V2_MARKETPLACE_PACKAGES, ROUTE_UI_V2_PROMOTE_LKG,
-    ROUTE_UI_V2_ROLLBACK, ROUTE_UI_V2_STATE, ROUTE_UI_V2_STUDIO_GENERATE, ROUTE_UI_V2_STUDIO_PATCH,
-    ReleaseApproveV2Request, ReleaseReasonV2Request, RollbackV2Request, StudioV2GenerateRequest,
-    StudioV2PatchRequest, WorkspaceConfigHeadDto, route_ui_v2_extension_storage_key,
-    route_ui_v2_release_approve, route_ui_v2_release_disable, route_ui_v2_release_export,
-    route_ui_v2_release_quarantine, route_ui_v2_release_revoke, route_ui_v2_sync_device,
+    MarketplacePackageV2Dto, PromoteLkgV2Request, ROUTE_UI_V2_CAPABILITIES_EXECUTE,
+    ROUTE_UI_V2_COMPOSE, ROUTE_UI_V2_IMPORT, ROUTE_UI_V2_MARKETPLACE_PACKAGES,
+    ROUTE_UI_V2_PROMOTE_LKG, ROUTE_UI_V2_ROLLBACK, ROUTE_UI_V2_STATE, ROUTE_UI_V2_STUDIO_GENERATE,
+    ROUTE_UI_V2_STUDIO_PATCH, ReleaseApproveV2Request, ReleaseReasonV2Request, RollbackV2Request,
+    StudioV2GenerateRequest, StudioV2PatchRequest, WorkspaceConfigHeadDto,
+    route_ui_v2_extension_storage_key, route_ui_v2_release_approve, route_ui_v2_release_disable,
+    route_ui_v2_release_export, route_ui_v2_release_quarantine, route_ui_v2_release_revoke,
+    route_ui_v2_sync_device,
 };
-use client_transport::client_ui_model::SlotId;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -66,17 +67,40 @@ fn cui_t18_guard_allows_v2_declarative_and_blocks_wasm_script_eval_inline_style(
 
     // Runtime guest WASM bytes rejected
     assert!(matches!(
-        policy.verify_wasm_load(&WasmSourceKind::RuntimeGeneratedBytes { byte_len: 128 }, None),
+        policy.verify_wasm_load(
+            &WasmSourceKind::RuntimeGeneratedBytes { byte_len: 128 },
+            None
+        ),
         Err(CuiT18Violation::DynamicGuestWasmForbidden { .. })
     ));
 
     // eval / <script> / <iframe> / javascript: / inline style= / on*= rejected
     assert!(policy.audit_js_glue_source("eval('1+1')", None).is_err());
-    assert!(policy.audit_strict_csp_html("<script>alert(1)</script>").is_err());
-    assert!(policy.audit_strict_csp_html("<iframe src='x'></iframe>").is_err());
-    assert!(policy.audit_strict_csp_html("<a href='javascript:void(0)'>x</a>").is_err());
-    assert!(policy.audit_strict_csp_html("<div style=\"color:red\">x</div>").is_err());
-    assert!(policy.audit_strict_csp_html("<button onclick=\"x()\">x</button>").is_err());
+    assert!(
+        policy
+            .audit_strict_csp_html("<script>alert(1)</script>")
+            .is_err()
+    );
+    assert!(
+        policy
+            .audit_strict_csp_html("<iframe src='x'></iframe>")
+            .is_err()
+    );
+    assert!(
+        policy
+            .audit_strict_csp_html("<a href='javascript:void(0)'>x</a>")
+            .is_err()
+    );
+    assert!(
+        policy
+            .audit_strict_csp_html("<div style=\"color:red\">x</div>")
+            .is_err()
+    );
+    assert!(
+        policy
+            .audit_strict_csp_html("<button onclick=\"x()\">x</button>")
+            .is_err()
+    );
 }
 
 #[test]
@@ -94,17 +118,34 @@ fn cssom_theme_v2_applicator_is_csp_safe_and_updates_tokens() {
         accent: Some("#7C3AED".to_string()),
         ..Default::default()
     };
-    let (patched, _) =
-        resolve_theme_v2(&SemanticTokensV2::builtin_dark(), Some(&patch), None, None, true);
+    let (patched, _) = resolve_theme_v2(
+        &SemanticTokensV2::builtin_dark(),
+        Some(&patch),
+        None,
+        None,
+        true,
+    );
     let diff2 = apply_theme_v2_cssom(&mut active_props, &patched);
     assert!(diff2.set_properties.contains_key("--aiagent-accent"));
-    assert_eq!(active_props.get("--aiagent-accent").map(String::as_str), Some("#7C3AED"));
+    assert_eq!(
+        active_props.get("--aiagent-accent").map(String::as_str),
+        Some("#7C3AED")
+    );
 
     // Reject unsafe CSSOM injection attempts
     assert!(!is_safe_cssom_property("--other-var", "#fff"));
-    assert!(!is_safe_cssom_property("--aiagent-bg", "url(https://evil.test/x)"));
-    assert!(!is_safe_cssom_property("--aiagent-bg", "#fff; background: red"));
-    assert!(!is_safe_cssom_property("--aiagent-bg", "javascript:alert(1)"));
+    assert!(!is_safe_cssom_property(
+        "--aiagent-bg",
+        "url(https://evil.test/x)"
+    ));
+    assert!(!is_safe_cssom_property(
+        "--aiagent-bg",
+        "#fff; background: red"
+    ));
+    assert!(!is_safe_cssom_property(
+        "--aiagent-bg",
+        "javascript:alert(1)"
+    ));
 }
 
 #[test]
@@ -481,15 +522,18 @@ fn transport_v2_routes_and_dtos_serialize_cleanly() {
         extension_id: "ext.context-meter".to_string(),
         release_sha256: "c".repeat(64),
         capability_id: "context.usage.read".to_string(),
-        revocation_epoch: 1,
-        payload: json!({}),
-        user_confirmed: true,
+        payload: json!({"scope": "active_chat"}),
+        confirmation_token: Some("cfm-tok-123".to_string()),
+        artifact_sha256: Some("c".repeat(64)),
+        config_revision: Some(2),
+        revocation_epoch: Some(1),
         idempotency_key: Some("idem-1".to_string()),
         approval_binding_sha256: None,
     })
     .unwrap();
     assert!(cap_json.contains("capabilityId"));
-    assert!(cap_json.contains("userConfirmed"));
+    assert!(cap_json.contains("confirmationToken"));
+    assert!(!cap_json.contains("userConfirmed"));
 }
 
 #[test]
@@ -681,7 +725,10 @@ fn r10_02_server_reconciliation_pending_and_fail_closed() {
     });
     let rel_id = rt.reconcile_v2_generate_json(&gen_json, false).unwrap();
     assert_eq!(rel_id, "rel-pg-001");
-    assert_eq!(rt.studio.candidate_release_id.as_deref(), Some("rel-pg-001"));
+    assert_eq!(
+        rt.studio.candidate_release_id.as_deref(),
+        Some("rel-pg-001")
+    );
 
     let approve_json = serde_json::json!({
         "release": { "id": "rel-pg-001", "status": "approved" }
@@ -713,7 +760,6 @@ fn r10_02_server_reconciliation_pending_and_fail_closed() {
     assert!(panel_html.contains(r#"data-v2-studio-action="activate""#));
     assert!(panel_html.contains(r#"data-v2-mgr-action="quarantine""#));
 }
-
 
 #[test]
 fn r10_fix_b_web_p1_2_p1_3_per_extension_digest_and_v2_action_attrs() {
@@ -774,7 +820,8 @@ fn r10_fix_b_web_p1_2_p1_3_per_extension_digest_and_v2_action_attrs() {
     });
     rt.reconcile_v2_state_json(&state_json).unwrap();
     assert_eq!(
-        rt.resolve_extension_artifact_sha256("ext.alpha", Some("rel-alpha-1")).as_deref(),
+        rt.resolve_extension_artifact_sha256("ext.alpha", Some("rel-alpha-1"))
+            .as_deref(),
         Some("sha-alpha-verified-123")
     );
     assert_eq!(
@@ -792,7 +839,8 @@ fn r10_fix_b_web_p1_5_host_mutations_applied_during_slot_rendering() {
     use client_transport::client_ui_model::SlotId;
 
     let mut rt = WebCustomizationV2Runtime::new_empty();
-    rt.load_reference_extensions(&CuiT18Policy::default()).unwrap();
+    rt.load_reference_extensions(&CuiT18Policy::default())
+        .unwrap();
 
     rt.apply_host_mutation(WebHostMutation {
         extension_id: "ext.layout".to_string(),
@@ -846,4 +894,357 @@ fn r10_fix_b_web_p1_5_host_mutations_applied_during_slot_rendering() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn r11_01_trusted_shell_confirm_modal_parses_409_challenge_and_passes_strict_csp() {
+    use client_app_web::customization_v2_ui::parse_confirmation_challenge;
+    use client_app_web::dom_patch::DomPatchRegion;
+    use client_transport::{
+        CapabilityConfirmRequest, ROUTE_UI_V2_CAPABILITIES_CONFIRM,
+        build_confirm_capability_request,
+    };
+
+    let mut ctrl = WebAppController::new();
+    let skeleton = ctrl.render_initial_skeleton_html();
+    assert!(skeleton.contains(r#"id="v8-v2-confirm-modal""#));
+    assert!(skeleton.contains(r#"data-testid="v2-trusted-confirm-modal""#));
+
+    // FastAPI 409 detail.error shape
+    let fastapi_409 = serde_json::json!({
+        "detail": {
+            "error": "USER_CONFIRMATION_REQUIRED",
+            "confirmationChallenge": {
+                "challengeId": "chal-001",
+                "extensionId": "ext.context-meter",
+                "capabilityId": "context.compact.run",
+                "releaseId": "rel-cm-1",
+                "artifactSha256": "a".repeat(64),
+                "payloadSha256": "b".repeat(64),
+                "configRevision": 3,
+                "revocationEpoch": 1,
+                "expiresAt": "2026-12-10T15:00:00Z",
+                "summary": "Confirm execution of context.compact.run for ext.context-meter"
+            }
+        }
+    })
+    .to_string();
+
+    let chal = parse_confirmation_challenge(409, &fastapi_409)
+        .expect("must parse FastAPI 409 USER_CONFIRMATION_REQUIRED challenge");
+    assert_eq!(chal.challenge_id, "chal-001");
+    assert_eq!(chal.capability_id, "context.compact.run");
+
+    // Verify confirm HTTP request builder
+    let confirm_req = CapabilityConfirmRequest::from(&chal);
+    let http_req =
+        build_confirm_capability_request(&confirm_req, Some("csrf-xyz"), Some("idem-001"))
+            .expect("confirm request builds cleanly");
+    assert_eq!(http_req.path, ROUTE_UI_V2_CAPABILITIES_CONFIRM);
+    assert_eq!(
+        http_req.headers.get("X-CSRF-Token").map(String::as_str),
+        Some("csrf-xyz")
+    );
+
+    // Store pending confirmation and verify DOM snapshot + strict CSP
+    ctrl.customization_v2.set_pending_confirmation(
+        chal,
+        serde_json::json!({"chatId": "ch-1", "strategy": "auto"}),
+        1,
+        None,
+    );
+    let snap = ctrl.build_dom_snapshot();
+    assert!(snap.attrs.v2_confirm_modal_open);
+    let modal_html = snap
+        .regions
+        .get(&DomPatchRegion::V2ConfirmModal)
+        .expect("V2ConfirmModal region present");
+    assert!(modal_html.contains("data-v2-confirm-approve"));
+    assert!(modal_html.contains("data-v2-confirm-cancel"));
+    assert!(modal_html.contains("ext.context-meter"));
+    assert!(modal_html.contains("context.compact.run"));
+    assert!(modal_html.contains(&"b".repeat(64)));
+    assert!(ctrl.cui_t18.audit_strict_csp_html(modal_html).is_ok());
+
+    // Cancel clears modal cleanly
+    ctrl.customization_v2.cancel_pending_confirmation();
+    let snap2 = ctrl.build_dom_snapshot();
+    assert!(!snap2.attrs.v2_confirm_modal_open);
+    assert!(
+        snap2
+            .regions
+            .get(&DomPatchRegion::V2ConfirmModal)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn r11_02_typed_payload_local_ui_composer_insert_and_isolated_binding_reflection() {
+    use client_core::{CapabilityExecutionTarget, LocalUiActionEffect};
+
+    let mut ctrl = WebAppController::new();
+    ctrl.customization_v2
+        .load_reference_extensions(&ctrl.cui_t18)
+        .expect("reference extensions load");
+    ctrl.state.chat.channel_id = Some("ch-live-1".to_string());
+
+    // 1. Quick Prompts `act_insert` -> LocalUiAction(InsertComposerText), zero server call!
+    let ctx_qp = ctrl.build_action_execution_context("ext.quick-prompts", None, BTreeMap::new());
+    let target = ctrl
+        .customization_v2
+        .resolve_action_for_extension("ext.quick-prompts", "act_insert", &ctx_qp)
+        .expect("act_insert resolves");
+    match target {
+        CapabilityExecutionTarget::LocalUiAction(
+            effect @ LocalUiActionEffect::InsertComposerText { .. },
+        ) => {
+            let draft = ctrl.execute_local_ui_effect(effect);
+            assert_eq!(draft, "Summarize thread");
+            assert_eq!(ctrl.state.chat.draft_text, "Summarize thread");
+        }
+        other => panic!("expected LocalUiAction(InsertComposerText), got {other:?}"),
+    }
+
+    // 2. Context Meter `act_compact` -> ServerCapability with typed payload (NOT empty {})
+    let ctx_cm = ctrl.build_action_execution_context("ext.context-meter", None, BTreeMap::new());
+    let target_cm = ctrl
+        .customization_v2
+        .resolve_action_for_extension("ext.context-meter", "act_compact", &ctx_cm)
+        .expect("act_compact resolves");
+    match target_cm {
+        CapabilityExecutionTarget::ServerCapability {
+            capability_id,
+            payload,
+            requires_confirmation,
+        } => {
+            assert_eq!(capability_id, "context.compact.run");
+            assert!(requires_confirmation);
+            assert_eq!(payload["chatId"], "ch-live-1");
+            assert_eq!(payload["strategy"], "auto");
+        }
+        other => panic!("expected ServerCapability, got {other:?}"),
+    }
+
+    // 3. Cost Tracker `usage.summary.read` -> normalized backend window ("day") + binding reflection
+    let ctx_cost = ctrl.build_action_execution_context("ext.cost-tracker", None, BTreeMap::new());
+    let target_cost = ctrl
+        .customization_v2
+        .resolve_action_for_extension("ext.cost-tracker", "usage.summary.read", &ctx_cost)
+        .expect("usage.summary.read resolves");
+    match target_cost {
+        CapabilityExecutionTarget::ServerCapability {
+            capability_id,
+            payload,
+            requires_confirmation,
+        } => {
+            assert_eq!(capability_id, "usage.summary.read");
+            assert!(!requires_confirmation);
+            assert_eq!(payload["window"], "day");
+        }
+        other => panic!("expected ServerCapability, got {other:?}"),
+    }
+
+    // Reflect real server result into ext.cost-tracker ONLY (zero cross-extension bleed)
+    ctrl.customization_v2
+        .apply_capability_result(
+            "ext.cost-tracker",
+            "usage.summary.read",
+            &serde_json::json!({
+                "totalCostUsd": 0.425,
+                "currency": "USD",
+                "totalTokens": 12345
+            }),
+            None,
+        )
+        .expect("apply cost result");
+    let hdr_html = ctrl
+        .customization_v2
+        .render_slot_for_anchor(SlotId::ChatHeaderWidgets);
+    assert!(
+        hdr_html.contains("$0.4250"),
+        "updated cost missing in {hdr_html}"
+    );
+    assert!(hdr_html.contains("12345 tokens"));
+    assert!(
+        !ctrl
+            .customization_v2
+            .extension_data_models
+            .contains_key("ext.context-meter")
+    );
+}
+
+#[test]
+fn r11_03_per_message_contextual_slots_isolate_messages_and_prune_stale_epochs() {
+    use client_core::{ChatMessage, DeliveryStatus, MessageRole};
+    use client_transport::client_ui_model::MessageExtensionScopeKey;
+
+    let mut ctrl = WebAppController::new();
+    ctrl.customization_v2
+        .load_reference_extensions(&ctrl.cui_t18)
+        .expect("reference extensions load");
+    ctrl.state.session.scope.session_epoch = 2;
+    ctrl.state.chat.channel_id = Some("ch-trans-1".to_string());
+    ctrl.state.chat.messages = vec![
+        ChatMessage {
+            id: "msg-a".to_string(),
+            channel_id: "ch-trans-1".to_string(),
+            thread_id: None,
+            role: MessageRole::User,
+            content: "こんにちは世界".to_string(),
+            created_at: "2026-12-10T10:00:00Z".to_string(),
+            updated_at: None,
+            reply_to_message_id: None,
+            run_id: None,
+            delivery_status: DeliveryStatus::Sent,
+            artifact_ids: vec![],
+            ui_surface: None,
+            pinned: false,
+        },
+        ChatMessage {
+            id: "msg-b".to_string(),
+            channel_id: "ch-trans-1".to_string(),
+            thread_id: None,
+            role: MessageRole::Assistant,
+            content: "お疲れ様です".to_string(),
+            created_at: "2026-12-10T10:01:00Z".to_string(),
+            updated_at: None,
+            reply_to_message_id: None,
+            run_id: None,
+            delivery_status: DeliveryStatus::Sent,
+            artifact_ids: vec![],
+            ui_surface: None,
+            pinned: false,
+        },
+    ];
+
+    // Translate ONLY msg-a
+    let scope_a = MessageExtensionScopeKey::new(2, "ch-trans-1", "msg-a");
+    ctrl.customization_v2
+        .apply_capability_result(
+            "ext.message-translator",
+            "chat.message.translate",
+            &serde_json::json!({
+                "translatedText": "Hello World",
+                "targetLanguage": "en",
+                "messageId": "msg-a"
+            }),
+            Some(&scope_a),
+        )
+        .expect("apply translation for msg-a");
+
+    let feed_html = ctrl.render_feed_slice_html(0.0, 800.0, 800.0, 4);
+    assert!(ctrl.cui_t18.audit_strict_csp_html(&feed_html).is_ok());
+
+    // Split by article boundaries to verify strict per-message isolation
+    let articles: Vec<&str> = feed_html.split("<article ").skip(1).collect();
+    assert_eq!(articles.len(), 2);
+    assert!(articles[0].contains(r#"data-message-id="msg-a""#));
+    assert!(articles[0].contains(r#"data-msg-slot="chat.message.actions""#));
+    assert!(articles[0].contains(r#"data-msg-slot="chat.message.footer""#));
+    assert!(articles[0].contains("Hello World"));
+
+    assert!(articles[1].contains(r#"data-message-id="msg-b""#));
+    assert!(articles[1].contains(r#"data-msg-slot="chat.message.actions""#));
+    assert!(
+        !articles[1].contains("Hello World"),
+        "msg-a translation leaked into msg-b!"
+    );
+
+    // Pruning on session epoch change removes stale bindings
+    ctrl.customization_v2
+        .prune_stale_message_bindings(3, Some("ch-trans-1"), &["msg-a", "msg-b"]);
+    assert!(ctrl.customization_v2.message_scoped_bindings.is_empty());
+}
+
+#[test]
+fn r11_04_watchdog_single_extension_quarantine_recovery_and_background_exclusion() {
+    use client_theme::{TelemetryContextFlags, TelemetrySampleOutcome};
+
+    let mut ctrl = WebAppController::new();
+    ctrl.customization_v2
+        .load_reference_extensions(&ctrl.cui_t18)
+        .expect("reference extensions load");
+
+    // 1. Background tab samples MUST NEVER blame or quarantine an extension
+    let bg_flags = TelemetryContextFlags {
+        is_background: true,
+        is_low_power: false,
+        is_os_stall: false,
+    };
+    for step in 0..5u64 {
+        let out = ctrl.customization_v2.record_extension_render_sample(
+            "ext.context-meter",
+            1000 + step * 200,
+            250.0,
+            1000,
+            5000,
+            bg_flags,
+        );
+        assert_eq!(out, TelemetrySampleOutcome::SkippedNonForegroundOrStall);
+    }
+    assert!(
+        !ctrl
+            .customization_v2
+            .watchdog
+            .is_extension_quarantined("ext.context-meter")
+    );
+
+    // 2. Foreground overload quarantines ONLY ext.context-meter, leaving ext.cost-tracker healthy
+    //    and global Safe Mode FALSE
+    let fg_flags = TelemetryContextFlags::foreground();
+    let _ = ctrl.customization_v2.record_extension_render_sample(
+        "ext.context-meter",
+        3000,
+        45.0,
+        600,
+        2500,
+        fg_flags,
+    );
+    let _ = ctrl.customization_v2.record_extension_render_sample(
+        "ext.context-meter",
+        3200,
+        45.0,
+        600,
+        2500,
+        fg_flags,
+    );
+    assert!(
+        ctrl.customization_v2
+            .watchdog
+            .is_extension_quarantined("ext.context-meter")
+    );
+    assert!(
+        !ctrl
+            .customization_v2
+            .watchdog
+            .is_extension_quarantined("ext.cost-tracker")
+    );
+    assert!(!ctrl.customization_v2.watchdog.is_global_safe_mode());
+    assert!(!ctrl.customization_v2.safe_mode.safe_mode_active);
+
+    // Rendered slot skips quarantined ext.context-meter (shows recover button) while ext.cost-tracker still renders
+    let slot_html = ctrl
+        .customization_v2
+        .render_slot_for_anchor(SlotId::ChatHeaderWidgets);
+    assert!(slot_html.contains(r#"data-v2-watchdog-recover="ext.context-meter""#));
+    assert!(slot_html.contains("surf_cost_tracker"));
+    assert!(!slot_html.contains("surf_context_meter"));
+    assert!(ctrl.cui_t18.audit_strict_csp_html(&slot_html).is_ok());
+
+    // 3. Explicit recovery re-enables ext.context-meter cleanly
+    assert!(
+        ctrl.customization_v2
+            .recover_quarantined_extension("ext.context-meter")
+    );
+    assert!(
+        !ctrl
+            .customization_v2
+            .watchdog
+            .is_extension_quarantined("ext.context-meter")
+    );
+    let recovered_html = ctrl
+        .customization_v2
+        .render_slot_for_anchor(SlotId::ChatHeaderWidgets);
+    assert!(recovered_html.contains("surf_context_meter"));
 }

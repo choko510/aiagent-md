@@ -207,9 +207,7 @@ impl OperationOutcome {
             Self::FailedRetryable { .. } => "failed_retryable",
             Self::UnknownNeedsReconciliation { .. } => "unknown_needs_reconciliation",
             Self::Cancelled { .. } => "cancelled",
-            Self::ProtocolErrorAfterPossibleCommit { .. } => {
-                "protocol_error_after_possible_commit"
-            }
+            Self::ProtocolErrorAfterPossibleCommit { .. } => "protocol_error_after_possible_commit",
         }
     }
 }
@@ -1466,8 +1464,9 @@ impl IdempotencyTracker {
             let (outcome, updated_at_ms) = match snap.outcome {
                 OperationOutcome::Pending => (
                     OperationOutcome::UnknownNeedsReconciliation {
-                        reason: "restored in-flight operation after reload; reconciliation required"
-                            .to_owned(),
+                        reason:
+                            "restored in-flight operation after reload; reconciliation required"
+                                .to_owned(),
                         dispatched_at_ms: snap.updated_at_ms,
                     },
                     now_ms,
@@ -1739,7 +1738,12 @@ mod r11_ttl_tests {
             )
             .unwrap();
         tracker
-            .mark_failed_retryable_with_status("op-retry", Some(503), "service unavailable".into(), 210)
+            .mark_failed_retryable_with_status(
+                "op-retry",
+                Some(503),
+                "service unavailable".into(),
+                210,
+            )
             .unwrap();
         assert_eq!(tracker.unresolved_count(), 0);
         assert_eq!(tracker.settled_count(), 1);
@@ -2177,7 +2181,13 @@ mod r11_ttl_tests {
 
         // Register 3 unresolved operations before the flood
         let _ = tracker
-            .begin_scoped("unres-pending", OperationKind::TaskControl, b"p", &scope, t0)
+            .begin_scoped(
+                "unres-pending",
+                OperationKind::TaskControl,
+                b"p",
+                &scope,
+                t0,
+            )
             .unwrap();
         let _ = tracker
             .begin_scoped(
@@ -2252,7 +2262,13 @@ mod r11_ttl_tests {
         for i in 0..500u64 {
             let id = format!("chat-{i:03}");
             let _ = tracker
-                .begin_scoped(&id, OperationKind::SendMessage, id.as_bytes(), &scope, t0 + i)
+                .begin_scoped(
+                    &id,
+                    OperationKind::SendMessage,
+                    id.as_bytes(),
+                    &scope,
+                    t0 + i,
+                )
                 .unwrap();
             tracker.mark_succeeded(&id, t0 + i).unwrap();
         }
@@ -2327,7 +2343,11 @@ mod r11_ttl_tests {
         assert_eq!(tracker.completed_gen_count(), MAX_COMPLETED_GEN_ENTRIES);
         assert!(tracker.generation_floor().0 >= 1);
         // Protected base ID MUST NOT have been evicted
-        assert!(tracker.completed_generations_snapshot().contains_key("ws:protected"));
+        assert!(
+            tracker
+                .completed_generations_snapshot()
+                .contains_key("ws:protected")
+        );
         assert!(tracker.current_generation("ws:protected") >= 1);
     }
 
@@ -2337,7 +2357,13 @@ mod r11_ttl_tests {
         let scope = test_scope(12);
 
         let k_pend = tracker
-            .begin_scoped("s-pend", OperationKind::McpLifecycle, b"restart", &scope, 100)
+            .begin_scoped(
+                "s-pend",
+                OperationKind::McpLifecycle,
+                b"restart",
+                &scope,
+                100,
+            )
             .unwrap();
         let k_unk = tracker
             .begin_scoped(
@@ -2352,7 +2378,13 @@ mod r11_ttl_tests {
             .mark_unknown_needs_reconciliation("s-unk", "socket closed".into(), 120)
             .unwrap();
         let _ = tracker
-            .begin_scoped("s-proto", OperationKind::DevelopmentControl, b"build", &scope, 130)
+            .begin_scoped(
+                "s-proto",
+                OperationKind::DevelopmentControl,
+                b"build",
+                &scope,
+                130,
+            )
             .unwrap();
         tracker
             .mark_protocol_error_after_possible_commit("s-proto", 200, "bad json".into(), 140)
@@ -2376,16 +2408,19 @@ mod r11_ttl_tests {
         // Previously Pending is now UnknownNeedsReconciliation and blocks blind retry
         assert!(restored.is_locked_unknown("s-pend"));
         assert_eq!(
-            restored.begin_scoped("s-pend", OperationKind::McpLifecycle, b"restart", &scope, 510),
+            restored.begin_scoped(
+                "s-pend",
+                OperationKind::McpLifecycle,
+                b"restart",
+                &scope,
+                510
+            ),
             Err(IdempotencyError::LockedUnknown {
                 logical_op_id: "s-pend".to_owned(),
                 idempotency_key: k_pend,
             })
         );
-        assert_eq!(
-            restored.get("s-unk").unwrap().idempotency_key,
-            k_unk
-        );
+        assert_eq!(restored.get("s-unk").unwrap().idempotency_key, k_unk);
         assert!(restored.is_protocol_error_locked("s-proto"));
     }
 
@@ -2511,9 +2546,8 @@ mod r11_ttl_tests {
 
         // At 30d - 1ms: chat still retained.
         assert_eq!(
-            tracker.prune_expired_completed_generations(
-                t0 + CHAT_MESSAGE_SUCCEEDED_RETENTION_MS - 1
-            ),
+            tracker
+                .prune_expired_completed_generations(t0 + CHAT_MESSAGE_SUCCEEDED_RETENTION_MS - 1),
             0
         );
         assert_eq!(tracker.current_generation("web-msg-ch-1-abc"), 1);
@@ -2549,9 +2583,8 @@ mod r11_ttl_tests {
 
         // Even 60 days later, prune_expired_completed_generations MUST NOT prune ws:protected.
         assert_eq!(
-            tracker.prune_expired_completed_generations(
-                t0 + 2 * CHAT_MESSAGE_SUCCEEDED_RETENTION_MS
-            ),
+            tracker
+                .prune_expired_completed_generations(t0 + 2 * CHAT_MESSAGE_SUCCEEDED_RETENTION_MS),
             0
         );
         assert_eq!(tracker.current_generation("ws:protected"), 1);
@@ -2636,12 +2669,15 @@ mod r11_ttl_tests {
             let cur_gen = tracker.current_generation(&base);
             let op_id = format!("{base}:attempt={cur_gen}");
             let key = tracker
-                .begin_scoped(&op_id, OperationKind::TaskControl, b"same-payload", &scope, t0 + i)
+                .begin_scoped(
+                    &op_id,
+                    OperationKind::TaskControl,
+                    b"same-payload",
+                    &scope,
+                    t0 + i,
+                )
                 .unwrap();
-            assert!(
-                seen_keys.insert(key),
-                "idempotency key reused at op {i}"
-            );
+            assert!(seen_keys.insert(key), "idempotency key reused at op {i}");
             tracker.mark_succeeded(&op_id, t0 + i).unwrap();
             let allocated = tracker.allocate_generation(&base, t0 + i);
             assert!(allocated >= 1);
@@ -2651,7 +2687,10 @@ mod r11_ttl_tests {
         // Map stays strictly bounded at MAX_COMPLETED_GEN_ENTRIES (512) and floor > 0.
         assert_eq!(tracker.completed_gen_count(), MAX_COMPLETED_GEN_ENTRIES);
         let (floor, floor_ts) = tracker.generation_floor();
-        assert!(floor >= 1, "generation_floor must advance on non-expired eviction");
+        assert!(
+            floor >= 1,
+            "generation_floor must advance on non-expired eviction"
+        );
         assert!(floor_ts >= t0);
 
         // Re-executing the very first evicted base_id MUST NOT roll back to generation 0 or reuse key!
@@ -2663,7 +2702,13 @@ mod r11_ttl_tests {
         );
         let op_retry = format!("{evicted_base}:attempt={next_gen}");
         let retry_key = tracker
-            .begin_scoped(&op_retry, OperationKind::TaskControl, b"same-payload", &scope, t0 + 5_000)
+            .begin_scoped(
+                &op_retry,
+                OperationKind::TaskControl,
+                b"same-payload",
+                &scope,
+                t0 + 5_000,
+            )
             .unwrap();
         assert!(
             seen_keys.insert(retry_key),
@@ -2681,7 +2726,8 @@ mod r11_ttl_tests {
         assert_eq!(tracker.generation_floor(), (0, 0));
 
         // Prune after 24h TTL: all 10 removed WITHOUT advancing generation_floor.
-        let pruned = tracker.prune_expired_completed_generations(t0 + DEFAULT_SUCCEEDED_RETENTION_MS + 1);
+        let pruned =
+            tracker.prune_expired_completed_generations(t0 + DEFAULT_SUCCEEDED_RETENTION_MS + 1);
         assert_eq!(pruned, 10);
         assert_eq!(tracker.completed_gen_count(), 0);
         assert_eq!(tracker.generation_floor(), (0, 0));

@@ -61,33 +61,163 @@ fn build_all_29_surface() -> SurfaceV2 {
             json!({}),
         ),
         make_node("n_row", ComponentKindV2::Row, vec![], json!({})),
-        make_node("n_grid", ComponentKindV2::Grid, vec![], json!({ "columns": 2 })),
-        make_node("n_card", ComponentKindV2::Card, vec![], json!({ "title": "Card" })),
-        make_node("n_text", ComponentKindV2::Text, vec![], json!({ "text": "Hello" })),
-        make_node("n_rich_text", ComponentKindV2::RichText, vec![], json!({ "markdown": "MD" })),
-        make_node("n_badge", ComponentKindV2::Badge, vec![], json!({ "label": "OK", "tone": "success" })),
-        make_node("n_button", ComponentKindV2::Button, vec![], json!({ "label": "Go", "actionId": "act_go" })),
-        make_node("n_text_input", ComponentKindV2::TextInput, vec![], json!({ "label": "Name" })),
-        make_node("n_select", ComponentKindV2::Select, vec![], json!({ "label": "Env", "options": ["Dev", "Prod"] })),
-        make_node("n_toggle", ComponentKindV2::Toggle, vec![], json!({ "label": "Live" })),
-        make_node("n_form", ComponentKindV2::Form, vec![], json!({ "title": "Form" })),
-        make_node("n_tabs", ComponentKindV2::Tabs, vec![], json!({ "tabs": ["One", "Two"] })),
-        make_node("n_table", ComponentKindV2::Table, vec![], json!({ "columns": ["A"], "rows": [["1"]] })),
-        make_node("n_chart", ComponentKindV2::Chart, vec![], json!({ "title": "Chart", "series": [{"label": "A", "value": 10}] })),
-        make_node("n_progress", ComponentKindV2::Progress, vec![], json!({ "value": 50, "max": 100 })),
+        make_node(
+            "n_grid",
+            ComponentKindV2::Grid,
+            vec![],
+            json!({ "columns": 2 }),
+        ),
+        make_node(
+            "n_card",
+            ComponentKindV2::Card,
+            vec![],
+            json!({ "title": "Card" }),
+        ),
+        make_node(
+            "n_text",
+            ComponentKindV2::Text,
+            vec![],
+            json!({ "text": "Hello" }),
+        ),
+        make_node(
+            "n_rich_text",
+            ComponentKindV2::RichText,
+            vec![],
+            json!({ "markdown": "MD" }),
+        ),
+        make_node(
+            "n_badge",
+            ComponentKindV2::Badge,
+            vec![],
+            json!({ "label": "OK", "tone": "success" }),
+        ),
+        make_node(
+            "n_button",
+            ComponentKindV2::Button,
+            vec![],
+            json!({ "label": "Go", "actionId": "act_go" }),
+        ),
+        make_node(
+            "n_text_input",
+            ComponentKindV2::TextInput,
+            vec![],
+            json!({ "label": "Name" }),
+        ),
+        make_node(
+            "n_select",
+            ComponentKindV2::Select,
+            vec![],
+            json!({ "label": "Env", "options": ["Dev", "Prod"] }),
+        ),
+        make_node(
+            "n_toggle",
+            ComponentKindV2::Toggle,
+            vec![],
+            json!({ "label": "Live" }),
+        ),
+        make_node(
+            "n_form",
+            ComponentKindV2::Form,
+            vec![],
+            json!({ "title": "Form" }),
+        ),
+        make_node(
+            "n_tabs",
+            ComponentKindV2::Tabs,
+            vec![],
+            json!({ "tabs": ["One", "Two"] }),
+        ),
+        make_node(
+            "n_table",
+            ComponentKindV2::Table,
+            vec![],
+            json!({ "columns": ["A"], "rows": [["1"]] }),
+        ),
+        make_node(
+            "n_chart",
+            ComponentKindV2::Chart,
+            vec![],
+            json!({ "title": "Chart", "series": [{"label": "A", "value": 10}] }),
+        ),
+        make_node(
+            "n_progress",
+            ComponentKindV2::Progress,
+            vec![],
+            json!({ "value": 50, "max": 100 }),
+        ),
         make_node("n_divider", ComponentKindV2::Divider, vec![], json!({})),
-        make_node("n_image", ComponentKindV2::Image, vec![], json!({ "alt": "Logo" })),
-        make_node("n_error", ComponentKindV2::Error, vec![], json!({ "message": "Err" })),
-        make_node("n_metric", ComponentKindV2::Metric, vec![], json!({ "label": "CPU", "value": "12%" })),
-        make_node("n_callout", ComponentKindV2::Callout, vec![], json!({ "title": "Note", "text": "Info", "tone": "info" })),
-        make_node("n_key_value", ComponentKindV2::KeyValue, vec![], json!({ "items": [{"key": "K", "value": "V"}] })),
-        make_node("n_accordion", ComponentKindV2::Accordion, vec![], json!({ "title": "More", "content": "Body" })),
-        make_node("n_list", ComponentKindV2::List, vec![], json!({ "items": ["A", "B"] })),
-        make_node("n_slider", ComponentKindV2::Slider, vec![], json!({ "label": "Gain", "min": 0, "max": 10, "value": 5 })),
-        make_node("n_number_input", ComponentKindV2::NumberInput, vec![], json!({ "label": "Count", "value": 3 })),
-        make_node("n_datetime_input", ComponentKindV2::DateTimeInput, vec![], json!({ "label": "When", "value": "2026-12-09" })),
-        make_node("n_choice_group", ComponentKindV2::ChoiceGroup, vec![], json!({ "label": "Pick", "options": ["X", "Y"] })),
-        make_node("n_code_block", ComponentKindV2::CodeBlock, vec![], json!({ "language": "rust", "code": "let x = 1;" })),
+        make_node(
+            "n_image",
+            ComponentKindV2::Image,
+            vec![],
+            json!({ "alt": "Logo" }),
+        ),
+        make_node(
+            "n_error",
+            ComponentKindV2::Error,
+            vec![],
+            json!({ "message": "Err" }),
+        ),
+        make_node(
+            "n_metric",
+            ComponentKindV2::Metric,
+            vec![],
+            json!({ "label": "CPU", "value": "12%" }),
+        ),
+        make_node(
+            "n_callout",
+            ComponentKindV2::Callout,
+            vec![],
+            json!({ "title": "Note", "text": "Info", "tone": "info" }),
+        ),
+        make_node(
+            "n_key_value",
+            ComponentKindV2::KeyValue,
+            vec![],
+            json!({ "items": [{"key": "K", "value": "V"}] }),
+        ),
+        make_node(
+            "n_accordion",
+            ComponentKindV2::Accordion,
+            vec![],
+            json!({ "title": "More", "content": "Body" }),
+        ),
+        make_node(
+            "n_list",
+            ComponentKindV2::List,
+            vec![],
+            json!({ "items": ["A", "B"] }),
+        ),
+        make_node(
+            "n_slider",
+            ComponentKindV2::Slider,
+            vec![],
+            json!({ "label": "Gain", "min": 0, "max": 10, "value": 5 }),
+        ),
+        make_node(
+            "n_number_input",
+            ComponentKindV2::NumberInput,
+            vec![],
+            json!({ "label": "Count", "value": 3 }),
+        ),
+        make_node(
+            "n_datetime_input",
+            ComponentKindV2::DateTimeInput,
+            vec![],
+            json!({ "label": "When", "value": "2026-12-09" }),
+        ),
+        make_node(
+            "n_choice_group",
+            ComponentKindV2::ChoiceGroup,
+            vec![],
+            json!({ "label": "Pick", "options": ["X", "Y"] }),
+        ),
+        make_node(
+            "n_code_block",
+            ComponentKindV2::CodeBlock,
+            vec![],
+            json!({ "language": "rust", "code": "let x = 1;" }),
+        ),
     ];
 
     SurfaceV2 {
@@ -113,15 +243,26 @@ fn apply_theme_v2_to_egui_maps_semantic_tokens_and_density() {
         density: Some(DensityV2::Spacious),
         ..Default::default()
     };
-    let (resolved, _) =
-        resolve_theme_v2(&SemanticTokensV2::builtin_dark(), Some(&patch), None, None, true);
+    let (resolved, _) = resolve_theme_v2(
+        &SemanticTokensV2::builtin_dark(),
+        Some(&patch),
+        None,
+        None,
+        true,
+    );
 
     let ctx = egui::Context::default();
     apply_theme_v2_to_egui(&ctx, &resolved);
 
     let visuals = ctx.style_of(egui::Theme::Dark).visuals.clone();
-    assert_eq!(visuals.panel_fill, hex_to_color32(&resolved.tokens.background));
-    assert_eq!(visuals.selection.bg_fill, hex_to_color32(&resolved.tokens.accent));
+    assert_eq!(
+        visuals.panel_fill,
+        hex_to_color32(&resolved.tokens.background)
+    );
+    assert_eq!(
+        visuals.selection.bg_fill,
+        hex_to_color32(&resolved.tokens.accent)
+    );
 }
 
 #[test]
@@ -134,9 +275,9 @@ fn render_surface_v2_renders_all_29_components_in_headless_egui() {
     let mut rendered_nodes = 0;
     let mut rendered_kinds = Vec::new();
     let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let out = render_surface_v2(ui, &surface, &theme, &mut state);
-            rendered_nodes = out.rendered_nodes;
-            rendered_kinds = out.rendered_kinds;
+        let out = render_surface_v2(ui, &surface, &theme, &mut state);
+        rendered_nodes = out.rendered_nodes;
+        rendered_kinds = out.rendered_kinds;
     });
     full.textures_delta.clear();
 
@@ -174,26 +315,21 @@ fn render_extension_slot_strip_and_protected_shell_v2_chrome_work_headless() {
     let mut ext_count = 0;
 
     let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _events = render_protected_shell_v2_chrome(
-                ui,
-                &theme.protected_shell,
-                true,
-                Some("safe mode test"),
-            );
-            let items = [SlotStripItem {
-                extension_id: "ext.cost-tracker",
-                display_name: "Cost Tracker",
-                surface: &surface,
-            }];
-            let strip = render_extension_slot_strip(
-                ui,
-                SlotId::NotificationsItems,
-                &items,
-                &theme,
-                &mut state,
-            );
-            provenance_rendered = strip.provenance_chrome_rendered;
-            ext_count = strip.rendered_extensions;
+        let _events = render_protected_shell_v2_chrome(
+            ui,
+            &theme.protected_shell,
+            true,
+            Some("safe mode test"),
+        );
+        let items = [SlotStripItem {
+            extension_id: "ext.cost-tracker",
+            display_name: "Cost Tracker",
+            surface: &surface,
+        }];
+        let strip =
+            render_extension_slot_strip(ui, SlotId::NotificationsItems, &items, &theme, &mut state);
+        provenance_rendered = strip.provenance_chrome_rendered;
+        ext_count = strip.rendered_extensions;
     });
     full.textures_delta.clear();
 

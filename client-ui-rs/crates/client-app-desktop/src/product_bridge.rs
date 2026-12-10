@@ -2,8 +2,6 @@ use crate::studio_panel::{
     StudioCommand, StudioCommandOutcome, StudioV2Command, StudioV2CommandOutcome,
     execute_studio_command, execute_studio_v2_command,
 };
-use client_transport::ProductClientConfig;
-use client_transport::customization_v2::CustomizationV2HttpClient;
 use client_core::SseIncomingEvent;
 pub use client_runtime::{
     LiveSyncPayload, chat_sse_to_incoming_event, core_to_dto_message, dto_to_core_activity,
@@ -16,6 +14,8 @@ pub use client_runtime::{
     TransportInstanceId,
 };
 use client_runtime::{SyncFailure, build_runtime_client, fetch_model_catalog, perform_full_sync};
+use client_transport::ProductClientConfig;
+use client_transport::customization_v2::CustomizationV2HttpClient;
 use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse,
     AuthCredentials, ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest,
@@ -639,7 +639,9 @@ fn run_worker_loop(
                 cookie,
                 csrf_token,
             } => {
-                let v2_creds = if let Some(b) = bearer_token.as_ref().filter(|s| !s.trim().is_empty()) {
+                let v2_creds = if let Some(b) =
+                    bearer_token.as_ref().filter(|s| !s.trim().is_empty())
+                {
                     AuthCredentials::bearer(b.clone()).unwrap_or(AuthCredentials::None)
                 } else if let Some(ck) = cookie.as_ref().filter(|s| !s.trim().is_empty()) {
                     match client_transport::SecretString::new(ck.clone()) {
@@ -724,7 +726,10 @@ fn run_worker_loop(
                                     let v2_creds = AuthCredentials::bearer(login_bearer.clone())
                                         .unwrap_or(AuthCredentials::None);
                                     v2_client = CustomizationV2HttpClient::new(
-                                        ProductClientConfig::new(c.origin().clone(), v2_creds.clone()),
+                                        ProductClientConfig::new(
+                                            c.origin().clone(),
+                                            v2_creds.clone(),
+                                        ),
                                         v2_creds,
                                     )
                                     .ok()

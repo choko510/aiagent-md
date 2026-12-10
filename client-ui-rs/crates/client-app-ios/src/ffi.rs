@@ -766,12 +766,15 @@ pub unsafe extern "C" fn aiagent_ios_render_extensions_html(
         return json_error_ptr("session pointer is null");
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        match with_live_session(session, |inner, _| render_ios_extensions_html(&inner.customization_v2)) {
+        match with_live_session(session, |inner, _| {
+            render_ios_extensions_html(&inner.customization_v2)
+        }) {
             Ok(html) => to_c_string_ptr(html),
             Err(err) => json_error_ptr(err),
         }
     }));
-    result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_render_extensions_html"))
+    result
+        .unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_render_extensions_html"))
 }
 
 /// Immediately activates Safe Mode on the live iOS session, independent of the Extension Host,
@@ -821,4 +824,53 @@ pub unsafe extern "C" fn aiagent_ios_enter_safe_mode(
         }
     }));
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_enter_safe_mode"))
+}
+
+/// Records throttled live render telemetry for an extension on iOS (R11-04).
+///
+/// Background, low-power, and OS-stall frames are explicitly excluded from blaming extensions.
+/// Single-extension overload quarantines only the offending extension without triggering global Safe Mode.
+/// The returned JSON string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`]; `extension_id` must be a valid
+/// NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_record_render_telemetry(
+    session: *mut AiAgentIosSession,
+    extension_id: *const c_char,
+    render_ms: f32,
+    is_background: bool,
+    is_low_power: bool,
+    is_os_stall: bool,
+    now_ms: u64,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    if extension_id.is_null() {
+        return json_error_ptr("extension_id pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees valid NUL-terminated C string.
+        let ext_id = match unsafe { read_bounded_c_str(extension_id, MAX_FFI_INPUT_BYTES) } {
+            Ok(s) => s,
+            Err(err) => return json_error_ptr(err),
+        };
+        match with_live_session(session, |inner, _| {
+            inner.record_render_telemetry(
+                &ext_id,
+                render_ms,
+                is_background,
+                is_low_power,
+                is_os_stall,
+                now_ms,
+            )
+        }) {
+            Ok(payload) => to_c_string_ptr(payload.to_string()),
+            Err(err) => json_error_ptr(err),
+        }
+    }));
+    result
+        .unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_record_render_telemetry"))
 }

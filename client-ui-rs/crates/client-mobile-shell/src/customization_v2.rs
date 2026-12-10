@@ -21,11 +21,15 @@ use crate::navigation::{
 };
 use client_core::{ExtensionHost, all_reference_extensions};
 use client_theme::{
-    ProtectedShellTokens, ResolvedThemeV2, SemanticTokensV2, ThemeLayerPatchV2, resolve_theme_v2,
-    to_cssom_properties,
+    ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog, GlobalWatchdogBudget,
+    ProtectedShellTokens, ResolvedThemeV2, SemanticTokensV2, TelemetryContextFlags,
+    TelemetrySampleOutcome, ThemeLayerPatchV2, WatchdogState, WatchdogTelemetrySampler,
+    resolve_theme_v2, to_cssom_properties,
 };
 use client_view_model::escape_html;
-use client_view_model::html_surface::{HtmlRenderContext, render_surface_v2_html as render_shared_surface_v2_html};
+use client_view_model::html_surface::{
+    HtmlRenderContext, render_surface_v2_html as render_shared_surface_v2_html,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -118,7 +122,10 @@ pub fn adaptive_mode_for_slot(slot: &str) -> MobileAdaptiveMode {
         "navigation.items" | "workspace.panels" => MobileAdaptiveMode::BottomSheetDrawer,
         "chat.header.actions" | "composer.actions" => MobileAdaptiveMode::OverflowMenu,
         "chat.message.actions" | "chat.message.footer" => MobileAdaptiveMode::TapLongPress,
-        "home.layout" | "home.widgets" | "workspace.dashboard" | "settings.sections"
+        "home.layout"
+        | "home.widgets"
+        | "workspace.dashboard"
+        | "settings.sections"
         | "app.routes" => MobileAdaptiveMode::SingleColumnTabs,
         "composer.shortcuts" | "command.palette" => MobileAdaptiveMode::TouchShortcutChip,
         _ => MobileAdaptiveMode::InlineWidgetStrip,
@@ -233,8 +240,50 @@ pub struct MobileSafeModeState {
     pub lkg_revision: Option<u64>,
 }
 
+/// Pending server-issued capability confirmation challenge awaiting explicit user approval
+/// in the Trusted Shell modal (R11-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePendingCapabilityConfirmation {
+    pub challenge_id: String,
+    pub extension_id: String,
+    pub capability_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
+    pub artifact_sha256: String,
+    pub payload_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_epoch: Option<i64>,
+    pub expires_at: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub original_payload_json: String,
+    #[serde(default)]
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub session_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+/// Permitted read-only message context passed when rendering per-message slots
+/// (`chat.message.actions` and `chat.message.footer`) in Android/iOS timelines (R11-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobileMessageSlotContext<'a> {
+    pub session_epoch: u64,
+    pub chat_id: &'a str,
+    pub message_id: &'a str,
+    pub message_role: &'a str,
+    pub message_text: &'a str,
+}
+
 /// Complete mobile Customization Platform 2.0 state shared by Android and iOS shells.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileCustomizationV2State {
     pub theme: ResolvedThemeV2,
@@ -247,8 +296,20 @@ pub struct MobileCustomizationV2State {
     #[serde(default)]
     pub revocation_epoch: u64,
     pub snapshot_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_confirmation: Option<MobilePendingCapabilityConfirmation>,
     #[serde(skip)]
     pub rendered_surfaces: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub extension_data_models: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// Scoped by `extension_id` -> `"{session_epoch}:{chat_id}:{message_id}"` -> key/value bindings.
+    #[serde(skip)]
+    pub message_scoped_bindings:
+        BTreeMap<String, BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
+    #[serde(skip)]
+    pub watchdog: ExtensionWatchdog,
+    #[serde(skip)]
+    pub telemetry_sampler: WatchdogTelemetrySampler,
 }
 
 /// JSON payload accepted by Android bridge and iOS C-FFI to apply Customization v2 updates.
@@ -323,7 +384,15 @@ impl MobileCustomizationV2State {
             config_revision: 1,
             revocation_epoch: 1,
             snapshot_sha256: String::new(),
+            pending_confirmation: None,
             rendered_surfaces: BTreeMap::new(),
+            extension_data_models: BTreeMap::new(),
+            message_scoped_bindings: BTreeMap::new(),
+            watchdog: ExtensionWatchdog::new(
+                ExtensionQuota::default(),
+                GlobalWatchdogBudget::default(),
+            ),
+            telemetry_sampler: WatchdogTelemetrySampler::default(),
         }
     }
 
@@ -453,6 +522,109 @@ impl MobileCustomizationV2State {
     pub fn exit_safe_mode(&mut self) {
         self.safe_mode.active = false;
         self.safe_mode.reason = None;
+    }
+
+    /// Records throttled live render telemetry for `ext_id` into `ExtensionWatchdog`,
+    /// excluding background, low-power, and OS-stall frames from blame (R11-04).
+    /// Quarantining a single extension disables only that extension without entering global Safe Mode.
+    pub fn record_render_telemetry(
+        &mut self,
+        ext_id: &str,
+        render_ms: f64,
+        now_ms: u64,
+        is_background: bool,
+        is_low_power: bool,
+        is_os_stall: bool,
+    ) -> TelemetrySampleOutcome {
+        let flags = TelemetryContextFlags {
+            is_background,
+            is_low_power,
+            is_os_stall,
+        };
+        let sample = ExtensionUsageSample {
+            nodes: 16,
+            expr_ops: 32,
+            render_ms,
+            events_per_sec: 1,
+            crashed: false,
+            is_foreground: !is_background,
+        };
+        let outcome =
+            self.telemetry_sampler
+                .record_if_due(&mut self.watchdog, ext_id, now_ms, sample, flags);
+        if outcome == TelemetrySampleOutcome::Recorded(WatchdogState::Quarantined) {
+            for ext in &mut self.extensions {
+                if ext.extension_id == ext_id {
+                    ext.quarantined = true;
+                    ext.enabled = false;
+                }
+            }
+            for contrib in &mut self.contributions {
+                if contrib.extension_id == ext_id {
+                    contrib.enabled = false;
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Recovers and re-enables a single quarantined extension cleanly.
+    pub fn recover_quarantined_extension(&mut self, ext_id: &str) -> bool {
+        let recovered = self.watchdog.recover_extension(ext_id);
+        for ext in &mut self.extensions {
+            if ext.extension_id == ext_id {
+                ext.quarantined = false;
+                ext.enabled = true;
+            }
+        }
+        for contrib in &mut self.contributions {
+            if contrib.extension_id == ext_id {
+                contrib.enabled = true;
+            }
+        }
+        recovered
+    }
+
+    /// Purges any per-message extension bindings whose `session_epoch` does not match `active_epoch`.
+    pub fn retain_message_bindings_for_epoch(&mut self, active_epoch: u64) {
+        let prefix = format!("{active_epoch}:");
+        for ext_map in self.message_scoped_bindings.values_mut() {
+            ext_map.retain(|scope_key, _| scope_key.starts_with(&prefix));
+        }
+    }
+
+    /// Sets a per-message scoped binding for `ext_id` at `(session_epoch, chat_id, message_id)`.
+    pub fn set_message_scoped_binding(
+        &mut self,
+        ext_id: &str,
+        session_epoch: u64,
+        chat_id: &str,
+        message_id: &str,
+        key: impl Into<String>,
+        value: serde_json::Value,
+    ) {
+        let scope_id = format!("{session_epoch}:{chat_id}:{message_id}");
+        self.message_scoped_bindings
+            .entry(ext_id.to_string())
+            .or_default()
+            .entry(scope_id)
+            .or_default()
+            .insert(key.into(), value);
+    }
+
+    /// Reads per-message scoped bindings for `ext_id` at `(session_epoch, chat_id, message_id)`.
+    #[must_use]
+    pub fn get_message_scoped_bindings(
+        &self,
+        ext_id: &str,
+        session_epoch: u64,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Option<&BTreeMap<String, serde_json::Value>> {
+        let scope_id = format!("{session_epoch}:{chat_id}:{message_id}");
+        self.message_scoped_bindings
+            .get(ext_id)
+            .and_then(|m| m.get(&scope_id))
     }
 
     /// Applies a JSON Customization v2 payload, enforcing protected-slot rejection and WCAG AA theme resolution.
@@ -739,6 +911,12 @@ pub fn render_mobile_customization_v2_html(state: &MobileCustomizationV2State) -
     // 4. Mobile Extension Manager
     render_extension_manager(&mut html, &state.extensions, state.safe_mode.active);
 
+    // 5. Trusted Shell Capability Confirmation Modal (R11-01, immutable by extensions)
+    let confirm_modal = render_mobile_capability_confirm_modal_html(state);
+    if !confirm_modal.is_empty() {
+        html.push_str(&confirm_modal);
+    }
+
     html.push_str("</div>\n");
     html
 }
@@ -880,7 +1058,10 @@ fn render_extension_card(
     );
     let surface_key = format!("{}::{}", contrib.extension_id, contrib.contribution_id);
     if let Some(surface_html) = rendered_surfaces.get(&surface_key) {
-        let _ = writeln!(html, "        <div class=\"ext-card-surface\">{surface_html}</div>");
+        let _ = writeln!(
+            html,
+            "        <div class=\"ext-card-surface\">{surface_html}</div>"
+        );
     } else {
         let _ = writeln!(
             html,
@@ -1026,5 +1207,157 @@ pub fn render_mobile_slot_anchor_html(state: &MobileCustomizationV2State, slot: 
         }
     }
     html.push_str("</div>");
+    html
+}
+
+/// Renders the Trusted Shell capability confirmation dialog when `state.pending_confirmation`
+/// is set (R11-01). Marked `data-protected-shell="true"` so extensions can never override it.
+#[must_use]
+pub fn render_mobile_capability_confirm_modal_html(state: &MobileCustomizationV2State) -> String {
+    let Some(ch) = &state.pending_confirmation else {
+        return String::new();
+    };
+    let mut html = String::with_capacity(512);
+    let _ = writeln!(
+        html,
+        r#"  <section id="v8-capability-confirm-modal" class="protected-confirm-modal" role="alertdialog" aria-modal="true" aria-label="Confirm Extension Capability" data-protected-shell="true" data-capability-confirm-modal="true" data-challenge-id="{}">"#,
+        escape_html(&ch.challenge_id)
+    );
+    let _ = writeln!(html, "    <h2>Confirm Extension Action</h2>");
+    let _ = writeln!(
+        html,
+        r#"    <p class="confirm-summary">{}</p>"#,
+        escape_html(&ch.summary)
+    );
+    let _ = writeln!(html, r#"    <dl class="confirm-meta">"#);
+    let _ = writeln!(
+        html,
+        r#"      <dt>Extension</dt><dd data-confirm-extension-id="{}">{}</dd>"#,
+        escape_html(&ch.extension_id),
+        escape_html(&ch.extension_id)
+    );
+    let _ = writeln!(
+        html,
+        r#"      <dt>Capability</dt><dd data-confirm-capability-id="{}">{}</dd>"#,
+        escape_html(&ch.capability_id),
+        escape_html(&ch.capability_id)
+    );
+    let _ = writeln!(
+        html,
+        r#"      <dt>Payload Digest</dt><dd data-confirm-payload-sha256="{}">{}</dd>"#,
+        escape_html(&ch.payload_sha256),
+        escape_html(&ch.payload_sha256)
+    );
+    let _ = writeln!(
+        html,
+        r#"      <dt>Release Digest</dt><dd data-confirm-artifact-sha256="{}">{}</dd>"#,
+        escape_html(&ch.artifact_sha256),
+        escape_html(&ch.artifact_sha256)
+    );
+    let _ = writeln!(html, "    </dl>");
+    let _ = writeln!(
+        html,
+        r#"    <div class="confirm-actions"><button type="button" class="touch-target confirm-approve-btn" data-v2-action="confirm_capability_v2" data-challenge-id="{}" aria-label="Confirm capability">Confirm</button><button type="button" class="touch-target confirm-cancel-btn" data-v2-action="cancel_capability_confirm_v2" data-challenge-id="{}" aria-label="Cancel capability">Cancel</button></div>"#,
+        escape_html(&ch.challenge_id),
+        escape_html(&ch.challenge_id)
+    );
+    let _ = writeln!(html, "  </section>");
+    html
+}
+
+/// Renders `chat.message.actions` and `chat.message.footer` inline for a single chat message,
+/// scoped strictly by `(session_epoch, chat_id, message_id)` so multiple messages never
+/// cross-talk and recycled rows never show stale extension results (R11-03).
+#[must_use]
+pub fn render_mobile_message_slots_html(
+    state: &MobileCustomizationV2State,
+    msg: &MobileMessageSlotContext<'_>,
+) -> String {
+    if state.safe_mode.active {
+        return String::new();
+    }
+    let scope_id = format!("{}:{}:{}", msg.session_epoch, msg.chat_id, msg.message_id);
+    let scope_esc = escape_html(&scope_id);
+    let chat_esc = escape_html(msg.chat_id);
+    let msg_esc = escape_html(msg.message_id);
+    let role_esc = escape_html(msg.message_role);
+
+    let mut html = String::with_capacity(512);
+
+    // 1. chat.message.actions (per-message contextual actions)
+    let action_contribs: Vec<&MobileExtensionContribution> = state
+        .contributions
+        .iter()
+        .filter(|c| {
+            c.enabled
+                && c.slot == "chat.message.actions"
+                && !state.watchdog.is_extension_quarantined(&c.extension_id)
+        })
+        .take(3)
+        .collect();
+    if !action_contribs.is_empty() {
+        let _ = writeln!(
+            html,
+            r#"<div class="msg-ext-actions" data-slot-anchor="chat.message.actions" data-message-scope="{scope_esc}" data-chat-id="{chat_esc}" data-message-id="{msg_esc}" data-message-role="{role_esc}" role="group" aria-label="Message extension actions">"#
+        );
+        for c in action_contribs {
+            let label = c.action_label.as_deref().unwrap_or(c.title.as_str());
+            let cap = c.capability.as_deref().unwrap_or("");
+            let act_id = c.action_id.as_deref().unwrap_or("invoke");
+            let _ = writeln!(
+                html,
+                r#"  <button type="button" class="touch-target msg-ext-action-btn" data-v2-action="capability_v2_execute" data-v2-extension-id="{}" data-v2-action-id="{}" data-v2-capability="{}" data-v2-chat-id="{chat_esc}" data-v2-message-id="{msg_esc}" data-v2-message-role="{role_esc}" aria-label="{}">[Extension: {}] {}</button>"#,
+                escape_html(&c.extension_id),
+                escape_html(act_id),
+                escape_html(cap),
+                escape_html(label),
+                escape_html(&c.display_name),
+                escape_html(label),
+            );
+        }
+        html.push_str("</div>");
+    }
+
+    // 2. chat.message.footer (per-message contextual footer + message-scoped bindings)
+    let footer_contribs: Vec<&MobileExtensionContribution> = state
+        .contributions
+        .iter()
+        .filter(|c| {
+            c.enabled
+                && c.slot == "chat.message.footer"
+                && !state.watchdog.is_extension_quarantined(&c.extension_id)
+        })
+        .take(2)
+        .collect();
+    if !footer_contribs.is_empty() {
+        let _ = writeln!(
+            html,
+            r#"<div class="msg-ext-footer" data-slot-anchor="chat.message.footer" data-message-scope="{scope_esc}" data-chat-id="{chat_esc}" data-message-id="{msg_esc}" role="region" aria-label="Message extension footer">"#
+        );
+        for c in footer_contribs {
+            let scoped_text = state
+                .get_message_scoped_bindings(
+                    &c.extension_id,
+                    msg.session_epoch,
+                    msg.chat_id,
+                    msg.message_id,
+                )
+                .and_then(|m| {
+                    m.get("translatedText")
+                        .or_else(|| m.get("translation"))
+                        .and_then(serde_json::Value::as_str)
+                });
+            let body_text = scoped_text.unwrap_or(c.summary.as_str());
+            let _ = writeln!(
+                html,
+                r#"  <div class="msg-ext-footer-item" data-extension-id="{}" data-message-id="{msg_esc}"><span class="ext-provenance-badge">[Extension: {}]</span> <span class="msg-ext-footer-text">{}</span></div>"#,
+                escape_html(&c.extension_id),
+                escape_html(&c.display_name),
+                escape_html(body_text),
+            );
+        }
+        html.push_str("</div>");
+    }
+
     html
 }

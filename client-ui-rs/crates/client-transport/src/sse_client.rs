@@ -203,7 +203,9 @@ impl ChatSseEvent {
                 let message: MessageDto = serde_json::from_value(msg_val).map_err(|e| {
                     TransportError::SseFrameError(redact_secret_text(&e.to_string()))
                 })?;
-                Ok(Self::MessageFinal { message: Box::new(message) })
+                Ok(Self::MessageFinal {
+                    message: Box::new(message),
+                })
             }
             _ => Ok(Self::Unknown {
                 event: frame.event.clone(),

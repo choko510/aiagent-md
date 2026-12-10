@@ -2731,7 +2731,30 @@ impl AppleUrlSessionTransportQueue {
         }
 
         // Handle non-2xx statuses (e.g., 400, 404, 409, 410).
+        // Preserve raw JSON body for ParityHttp (including v2 HTTP 409 USER_CONFIRMATION_REQUIRED).
         if !(200..=299).contains(&resp.status) {
+            if let PendingOpKind::ParityHttp {
+                identity,
+                request_kind,
+            } = entry.kind
+            {
+                let body_str = resp.body.clone().unwrap_or_default();
+                self.events.push_back(IosWorkerEvent::ParityHttpResponse {
+                    session_epoch: entry.session_epoch,
+                    identity,
+                    request_kind,
+                    status: resp.status,
+                    body: body_str,
+                });
+                return IosTransportSubmitResult {
+                    ok: true,
+                    ignored_stale: false,
+                    retry_scheduled: false,
+                    retry_after_ms: None,
+                    event_count: self.events.len().saturating_sub(before_events),
+                    error: None,
+                };
+            }
             let reason = format!("http_status_{}", resp.status);
             self.emit_terminal_http_error(entry, resp.status, reason);
             return IosTransportSubmitResult {

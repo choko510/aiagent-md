@@ -53,22 +53,37 @@ impl fmt::Display for SyncV2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ForbiddenDeviceOverride { key } => {
-                write!(f, "device override key '{key}' is forbidden (visual/layout only)")
+                write!(
+                    f,
+                    "device override key '{key}' is forbidden (visual/layout only)"
+                )
             }
             Self::InvalidOverrideScale { field } => {
-                write!(f, "device override '{field}' must be finite and within safe bounds")
+                write!(
+                    f,
+                    "device override '{field}' must be finite and within safe bounds"
+                )
             }
-            Self::StaleRevocationEpoch { desired, min_required } => {
+            Self::StaleRevocationEpoch {
+                desired,
+                min_required,
+            } => {
                 write!(
                     f,
                     "desired revocation_epoch {desired} is older than tombstone floor {min_required}"
                 )
             }
             Self::RevokedReleaseBlocked { release_id } => {
-                write!(f, "snapshot references tombstoned revoked release '{release_id}'")
+                write!(
+                    f,
+                    "snapshot references tombstoned revoked release '{release_id}'"
+                )
             }
             Self::RevokedArtifactHashBlocked { sha256 } => {
-                write!(f, "snapshot references tombstoned artifact sha256 '{sha256}'")
+                write!(
+                    f,
+                    "snapshot references tombstoned artifact sha256 '{sha256}'"
+                )
             }
             Self::InvalidSnapshotSha256 => {
                 f.write_str("snapshot_sha256 must be a 64-character lowercase hex string")

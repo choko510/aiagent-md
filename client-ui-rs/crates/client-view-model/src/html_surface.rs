@@ -219,8 +219,8 @@ fn render_node_html(
     }
 
     if let Some(repeat) = &node.repeat {
-        let Some(items) = resolve_binding(data_model.as_object(), &repeat.binding)
-            .and_then(Value::as_array)
+        let Some(items) =
+            resolve_binding(data_model.as_object(), &repeat.binding).and_then(Value::as_array)
         else {
             return;
         };
@@ -326,7 +326,16 @@ fn render_node_single_html(
                 out,
                 "<div class=\"cui-column cui-gap-{gap}\" data-node-id=\"{id_attr}\">"
             );
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             out.push_str("</div>");
         }
         ComponentKindV2::Row => {
@@ -335,7 +344,16 @@ fn render_node_single_html(
                 out,
                 "<div class=\"cui-row cui-gap-{gap}\" data-node-id=\"{id_attr}\">"
             );
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             out.push_str("</div>");
         }
         ComponentKindV2::Grid => {
@@ -348,7 +366,16 @@ fn render_node_single_html(
                 out,
                 "<div class=\"cui-grid cui-grid-cols-{cols}\" data-node-id=\"{id_attr}\">"
             );
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             out.push_str("</div>");
         }
         ComponentKindV2::Divider => {
@@ -374,7 +401,11 @@ fn render_node_single_html(
             );
             let title = prop_str(props, "title");
             if !title.is_empty() {
-                let _ = write!(out, "<h4 class=\"cui-card-title\">{}</h4>", escape_html(title));
+                let _ = write!(
+                    out,
+                    "<h4 class=\"cui-card-title\">{}</h4>",
+                    escape_html(title)
+                );
             }
             let subtitle = prop_str(props, "subtitle");
             if !subtitle.is_empty() {
@@ -384,7 +415,16 @@ fn render_node_single_html(
                     escape_html(subtitle)
                 );
             }
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             out.push_str("</article>");
         }
         ComponentKindV2::Image => {
@@ -418,8 +458,14 @@ fn render_node_single_html(
             );
         }
         ComponentKindV2::Table => {
-            let _ = write!(out, "<table class=\"cui-table\" data-node-id=\"{id_attr}\">");
-            if let Some(cols) = props.and_then(|p| p.get("columns")).and_then(Value::as_array) {
+            let _ = write!(
+                out,
+                "<table class=\"cui-table\" data-node-id=\"{id_attr}\">"
+            );
+            if let Some(cols) = props
+                .and_then(|p| p.get("columns"))
+                .and_then(Value::as_array)
+            {
                 out.push_str("<thead><tr>");
                 for col in cols {
                     let lbl = col
@@ -501,7 +547,10 @@ fn render_node_single_html(
                 "<label class=\"cui-select cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><select data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>",
                 escape_html(label)
             );
-            if let Some(opts) = props.and_then(|p| p.get("options")).and_then(Value::as_array) {
+            if let Some(opts) = props
+                .and_then(|p| p.get("options"))
+                .and_then(Value::as_array)
+            {
                 for opt in opts {
                     let v = opt.get("value").and_then(Value::as_str).unwrap_or("");
                     let l = opt.get("label").and_then(Value::as_str).unwrap_or(v);
@@ -534,7 +583,16 @@ fn render_node_single_html(
                 out,
                 "<form class=\"cui-form\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>"
             );
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             let _ = write!(
                 out,
                 "<button type=\"submit\" class=\"cui-button cui-button-primary cui-touch-target v2-touch-44\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>{}</button></form>",
@@ -542,7 +600,10 @@ fn render_node_single_html(
             );
         }
         ComponentKindV2::Tabs => {
-            let _ = write!(out, "<div class=\"cui-tabs\" data-node-id=\"{id_attr}\"><div class=\"cui-tablist\" role=\"tablist\">");
+            let _ = write!(
+                out,
+                "<div class=\"cui-tabs\" data-node-id=\"{id_attr}\"><div class=\"cui-tablist\" role=\"tablist\">"
+            );
             if let Some(tabs) = props.and_then(|p| p.get("tabs")).and_then(Value::as_array) {
                 for tab in tabs {
                     let tid = tab.get("id").and_then(Value::as_str).unwrap_or("");
@@ -556,7 +617,16 @@ fn render_node_single_html(
                 }
             }
             out.push_str("</div>");
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             out.push_str("</div>");
         }
         ComponentKindV2::Error => {
@@ -602,12 +672,29 @@ fn render_node_single_html(
                 "<aside class=\"cui-callout cui-tone-{tone}\" role=\"note\" data-node-id=\"{id_attr}\">"
             );
             if !title.is_empty() {
-                let _ = write!(out, "<strong class=\"cui-callout-title\">{}</strong>", escape_html(title));
+                let _ = write!(
+                    out,
+                    "<strong class=\"cui-callout-title\">{}</strong>",
+                    escape_html(title)
+                );
             }
             if !msg.is_empty() {
-                let _ = write!(out, "<p class=\"cui-callout-message\">{}</p>", escape_html(&msg));
+                let _ = write!(
+                    out,
+                    "<p class=\"cui-callout-message\">{}</p>",
+                    escape_html(&msg)
+                );
             }
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             out.push_str("</aside>");
         }
         ComponentKindV2::KeyValue => {
@@ -634,8 +721,13 @@ fn render_node_single_html(
             out.push_str("</dl>");
         }
         ComponentKindV2::Accordion => {
-            let _ = write!(out, "<div class=\"cui-accordion\" data-node-id=\"{id_attr}\">");
-            if let Some(sections) = props.and_then(|p| p.get("sections")).and_then(Value::as_array)
+            let _ = write!(
+                out,
+                "<div class=\"cui-accordion\" data-node-id=\"{id_attr}\">"
+            );
+            if let Some(sections) = props
+                .and_then(|p| p.get("sections"))
+                .and_then(Value::as_array)
             {
                 for sec in sections {
                     let title = sec.get("title").and_then(Value::as_str).unwrap_or("");
@@ -646,7 +738,16 @@ fn render_node_single_html(
                     );
                 }
             }
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             out.push_str("</div>");
         }
         ComponentKindV2::List => {
@@ -668,7 +769,16 @@ fn render_node_single_html(
                     );
                 }
             }
-            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
+            render_children_html(
+                node,
+                node_map,
+                data_model,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
             out.push_str("</ul>");
         }
         ComponentKindV2::Slider => {
@@ -718,7 +828,10 @@ fn render_node_single_html(
                 "<fieldset class=\"cui-choice-group\" role=\"radiogroup\" data-node-id=\"{id_attr}\"><legend>{}</legend>",
                 escape_html(label)
             );
-            if let Some(opts) = props.and_then(|p| p.get("options")).and_then(Value::as_array) {
+            if let Some(opts) = props
+                .and_then(|p| p.get("options"))
+                .and_then(Value::as_array)
+            {
                 for opt in opts {
                     let v = opt.get("value").and_then(Value::as_str).unwrap_or("");
                     let l = opt.get("label").and_then(Value::as_str).unwrap_or(v);
@@ -736,7 +849,10 @@ fn render_node_single_html(
             let code = resolve_text_prop(props, "code", data_model, budget);
             let lang = sanitize_token_class(prop_str(props, "language"), "text");
             let title = prop_str(props, "title");
-            let _ = write!(out, "<div class=\"cui-codeblock\" data-node-id=\"{id_attr}\">");
+            let _ = write!(
+                out,
+                "<div class=\"cui-codeblock\" data-node-id=\"{id_attr}\">"
+            );
             if !title.is_empty() {
                 let _ = write!(
                     out,
@@ -821,7 +937,9 @@ mod repeat_tests {
 
     #[test]
     fn html_surface_enforces_max_expanded_nodes_per_surface_cap() {
-        let big: Vec<Value> = (0..100).map(|i| json!({"v": format!("item-{i}")})).collect();
+        let big: Vec<Value> = (0..100)
+            .map(|i| json!({"v": format!("item-{i}")}))
+            .collect();
         let mut data = Map::new();
         data.insert("outer".to_string(), Value::Array(big.clone()));
         data.insert("inner".to_string(), Value::Array(big));

@@ -172,9 +172,7 @@ fn parse_core_uint(part: &str, label: &str) -> Result<u64, SemVerError> {
 }
 
 fn is_valid_ident_chars(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Strictly parses a SemVer 2.0.0 version string (`MAJOR.MINOR.PATCH[-PRE][+BUILD]`).
@@ -437,7 +435,9 @@ pub fn matches_req(version: &SemVer, req: &VersionReq) -> bool {
         }
     }
 
-    req.comparators.iter().all(|c| c.matches_precedence(version))
+    req.comparators
+        .iter()
+        .all(|c| c.matches_precedence(version))
 }
 
 pub fn matches_req_str(version: &str, req: &str) -> Result<bool, SemVerError> {

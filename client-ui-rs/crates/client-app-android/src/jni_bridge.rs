@@ -287,6 +287,34 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeDeliverV2Respons
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRecordRenderTelemetry<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    ext_id: JString<'caller>,
+    render_ms: jni::sys::jdouble,
+    now_ms: jlong,
+    is_background: jni::sys::jboolean,
+    is_low_power: jni::sys::jboolean,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let ext: String = ext_id.try_to_string(env)?;
+            let out = crate::record_render_telemetry_json(
+                decode_handle(handle),
+                &ext,
+                render_ms,
+                now_ms.max(0) as u64,
+                is_background == JNI_TRUE,
+                is_low_power == JNI_TRUE,
+                false,
+            );
+            JString::from_str(env, out)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::decode_handle;

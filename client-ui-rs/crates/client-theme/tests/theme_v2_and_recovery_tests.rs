@@ -52,8 +52,14 @@ fn theme_v2_four_layer_resolution_and_auto_color_scheme() {
         Some(&local_styles),
         true,
     );
-    assert!(diags_dark.is_empty(), "unexpected diagnostics: {diags_dark:?}");
-    assert_eq!(resolved_dark.effective_color_scheme, EffectiveColorScheme::Dark);
+    assert!(
+        diags_dark.is_empty(),
+        "unexpected diagnostics: {diags_dark:?}"
+    );
+    assert_eq!(
+        resolved_dark.effective_color_scheme,
+        EffectiveColorScheme::Dark
+    );
     assert_eq!(resolved_dark.tokens.accent, "#7C3AED");
     assert_eq!(resolved_dark.tokens.density, DensityV2::Compact);
     assert_eq!(resolved_dark.tokens.icon_style, IconStyleV2::Rounded);
@@ -71,7 +77,10 @@ fn theme_v2_four_layer_resolution_and_auto_color_scheme() {
         Some(&local_styles),
         false,
     );
-    assert_eq!(resolved_light.effective_color_scheme, EffectiveColorScheme::Light);
+    assert_eq!(
+        resolved_light.effective_color_scheme,
+        EffectiveColorScheme::Light
+    );
 }
 
 #[test]
@@ -84,7 +93,9 @@ fn theme_v2_enforces_wcag_contrast_protected_shell_font_allowlist_and_diagnostic
 
     // Positive font allowlist
     assert!(is_valid_font_family("Inter, 'Noto Sans JP', sans-serif"));
-    assert!(!is_valid_font_family("Inter; background: url(https://evil.test/x)"));
+    assert!(!is_valid_font_family(
+        "Inter; background: url(https://evil.test/x)"
+    ));
     assert!(!is_valid_font_family("<script>alert(1)</script>"));
     assert!(!is_valid_font_family(""));
 
@@ -96,7 +107,10 @@ fn theme_v2_enforces_wcag_contrast_protected_shell_font_allowlist_and_diagnostic
     bad_comp.insert("trusted_shell.bar".to_string(), prot);
 
     let mut unsupported = BTreeMap::new();
-    unsupported.insert("customCss".to_string(), "body { display: none; }".to_string());
+    unsupported.insert(
+        "customCss".to_string(),
+        "body { display: none; }".to_string(),
+    );
 
     let hostile = ThemeLayerPatchV2 {
         background: Some("#111111".to_string()),
@@ -118,12 +132,28 @@ fn theme_v2_enforces_wcag_contrast_protected_shell_font_allowlist_and_diagnostic
     );
 
     // Every rejected style MUST produce a fallback diagnostic (never silently dropped)
-    assert!(diags.iter().any(|d| d.token == "foreground/background" && d.layer == ThemeLayer::WcagFloor));
-    assert!(diags.iter().any(|d| d.token == "border" && d.layer == ThemeLayer::WcagFloor));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.token == "foreground/background" && d.layer == ThemeLayer::WcagFloor)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.token == "border" && d.layer == ThemeLayer::WcagFloor)
+    );
     assert!(diags.iter().any(|d| d.token == "fontFamily"));
     assert!(diags.iter().any(|d| d.token == "motionDurationMs"));
-    assert!(diags.iter().any(|d| d.token == "componentOverrides.protected.approval"));
-    assert!(diags.iter().any(|d| d.token == "componentOverrides.trusted_shell.bar"));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.token == "componentOverrides.protected.approval")
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.token == "componentOverrides.trusted_shell.bar")
+    );
     assert!(diags.iter().any(|d| d.token == "customCss"));
 
     // Resolved tokens satisfy WCAG AA floors and bounded motion
@@ -193,7 +223,9 @@ fn theme_v2_asset_validator_enforces_adr044_budgets_and_security() {
     ));
 
     // > 16 assets rejected
-    let too_many: Vec<_> = (0..17).map(|i| make_png(&format!("a{i}"), 1024, 64, 64)).collect();
+    let too_many: Vec<_> = (0..17)
+        .map(|i| make_png(&format!("a{i}"), 1024, 64, 64))
+        .collect();
     assert!(matches!(
         validate_theme_assets(&too_many, AssetTargetProfile::Desktop),
         Err(ThemeAssetError::TooManyAssets { count: 17, max: 16 })
@@ -201,7 +233,10 @@ fn theme_v2_asset_validator_enforces_adr044_budgets_and_security() {
 
     // > 256 KiB single asset rejected
     assert!(matches!(
-        validate_theme_assets(&[make_png("big", 256 * 1024 + 1, 64, 64)], AssetTargetProfile::Desktop),
+        validate_theme_assets(
+            &[make_png("big", 256 * 1024 + 1, 64, 64)],
+            AssetTargetProfile::Desktop
+        ),
         Err(ThemeAssetError::AssetTooLarge { .. })
     ));
 
@@ -216,7 +251,10 @@ fn theme_v2_asset_validator_enforces_adr044_budgets_and_security() {
 
     // > 2048 dimension rejected
     assert!(matches!(
-        validate_theme_assets(&[make_png("huge", 4096, 2049, 64)], AssetTargetProfile::Desktop),
+        validate_theme_assets(
+            &[make_png("huge", 4096, 2049, 64)],
+            AssetTargetProfile::Desktop
+        ),
         Err(ThemeAssetError::InvalidImageDimensions { .. })
     ));
 
@@ -343,9 +381,15 @@ fn watchdog_escalation_ladder_and_global_fairness() {
     };
 
     assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::Throttled);
-    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::Quarantined);
+    assert_eq!(
+        wd.record_sample("ext.heavy", bad),
+        WatchdogState::Quarantined
+    );
     // Single-extension isolation (P1-3): remains capped at Quarantined, never forces SafeMode
-    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::Quarantined);
+    assert_eq!(
+        wd.record_sample("ext.heavy", bad),
+        WatchdogState::Quarantined
+    );
     assert_eq!(wd.global_state, WatchdogState::Quarantined);
 
     // Global fairness throttles highest-cost extensions when global nodes > 2048
@@ -380,10 +424,26 @@ fn watchdog_escalation_ladder_and_global_fairness() {
 #[test]
 fn extension_bisect_and_ddmin_isolate_single_and_pairwise_faults() {
     let candidates = vec![
-        ExtensionCandidate { id: "ext.alpha".into(), recently_changed: false, changed_at_epoch: 10 },
-        ExtensionCandidate { id: "ext.beta".into(), recently_changed: false, changed_at_epoch: 20 },
-        ExtensionCandidate { id: "ext.gamma".into(), recently_changed: true, changed_at_epoch: 99 },
-        ExtensionCandidate { id: "ext.delta".into(), recently_changed: false, changed_at_epoch: 30 },
+        ExtensionCandidate {
+            id: "ext.alpha".into(),
+            recently_changed: false,
+            changed_at_epoch: 10,
+        },
+        ExtensionCandidate {
+            id: "ext.beta".into(),
+            recently_changed: false,
+            changed_at_epoch: 20,
+        },
+        ExtensionCandidate {
+            id: "ext.gamma".into(),
+            recently_changed: true,
+            changed_at_epoch: 99,
+        },
+        ExtensionCandidate {
+            id: "ext.delta".into(),
+            recently_changed: false,
+            changed_at_epoch: 30,
+        },
     ];
     let bisect = ExtensionBisect::new(16);
 
@@ -473,7 +533,6 @@ fn extension_bisect_and_ddmin_isolate_single_and_pairwise_faults() {
     ));
 }
 
-
 // =========================================================================
 // 4. Remediation Verification Tests (Reviewer B P1-2, Reviewer C P0-6, P1-1..P1-4)
 // =========================================================================
@@ -523,8 +582,11 @@ fn wcag_rechecks_all_3_surface_pairs_and_enforces_component_override_contrast_an
             >= WCAG_AA_TEXT_CONTRAST_MIN
     );
     assert!(
-        wcag_contrast_ratio(&resolved.tokens.foreground, &resolved.tokens.surface_elevated)
-            .unwrap()
+        wcag_contrast_ratio(
+            &resolved.tokens.foreground,
+            &resolved.tokens.surface_elevated
+        )
+        .unwrap()
             >= WCAG_AA_TEXT_CONTRAST_MIN
     );
 
@@ -534,9 +596,21 @@ fn wcag_rechecks_all_3_surface_pairs_and_enforces_component_override_contrast_an
     assert!(!card.contains_key("radius"));
     assert_eq!(card.get("padding").map(String::as_str), Some("12px"));
     assert!(!resolved.tokens.component_overrides.contains_key("button"));
-    assert!(diags.iter().any(|d| d.token == "componentOverrides.card.contrast"));
-    assert!(diags.iter().any(|d| d.token == "componentOverrides.card.radius"));
-    assert!(diags.iter().any(|d| d.token == "componentOverrides.button.padding"));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.token == "componentOverrides.card.contrast")
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.token == "componentOverrides.card.radius")
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.token == "componentOverrides.button.padding")
+    );
 }
 
 #[test]
@@ -607,12 +681,18 @@ fn watchdog_global_rate_cap_30_per_sec_and_ddmin_safety_guards() {
         ConfigElement::Extension("ext.b".into()),
     ];
     let out_unsafe = unsafe_ddmin.minimize(&elems, |_| ProbeResult::Fail);
-    assert!(matches!(out_unsafe, DdminOutcome::Inconclusive { probes_used: 0, .. }));
+    assert!(matches!(
+        out_unsafe,
+        DdminOutcome::Inconclusive { probes_used: 0, .. }
+    ));
 
     // P1-4: DeltaDebugger empty-set host-fault probe detects host fault
     let safe_ddmin = DeltaDebugger::new(32);
     let out_host_fault = safe_ddmin.minimize(&elems, |_| ProbeResult::Fail);
-    assert!(matches!(out_host_fault, DdminOutcome::Inconclusive { probes_used: 2, .. }));
+    assert!(matches!(
+        out_host_fault,
+        DdminOutcome::Inconclusive { probes_used: 2, .. }
+    ));
 }
 
 #[test]
@@ -813,31 +893,291 @@ fn begin_boot_with_context_revalidates_digest_semver_and_capabilities_on_boot() 
     let mut ctx = LkgRestoreValidationContext::default();
     ctx.expected_artifact_digests
         .insert("ext.good".to_string(), "sha256:good-ext".to_string());
-    ctx.expected_artifact_digests
-        .insert("ext.unapproved".to_string(), "sha256:unapproved-ext".to_string());
-    ctx.extension_required_capabilities
-        .insert("ext.unapproved".to_string(), ["chat.send".to_string()].into_iter().collect());
-    ctx.extension_required_capabilities
-        .insert("ext.good".to_string(), ["ui.read".to_string()].into_iter().collect());
-    ctx.approved_capabilities
-        .insert("ext.good".to_string(), ["ui.read".to_string()].into_iter().collect());
+    ctx.expected_artifact_digests.insert(
+        "ext.unapproved".to_string(),
+        "sha256:unapproved-ext".to_string(),
+    );
+    ctx.extension_required_capabilities.insert(
+        "ext.unapproved".to_string(),
+        ["chat.send".to_string()].into_iter().collect(),
+    );
+    ctx.extension_required_capabilities.insert(
+        "ext.good".to_string(),
+        ["ui.read".to_string()].into_iter().collect(),
+    );
+    ctx.approved_capabilities.insert(
+        "ext.good".to_string(),
+        ["ui.read".to_string()].into_iter().collect(),
+    );
 
     // Boot with context: desired rejected (UnapprovedCapability), LKG[0] rejected (ArtifactDigestMismatch),
     // falls through cleanly to LKG[1] (lkg_good).
     let decision = ss.begin_boot_with_context(Some(&desired), &tombstones, Some(&ctx));
     assert_eq!(decision.source, BootSource::LkgSecondary);
     assert_eq!(
-        decision.snapshot.as_ref().map(|s| s.snapshot_sha256.as_str()),
+        decision
+            .snapshot
+            .as_ref()
+            .map(|s| s.snapshot_sha256.as_str()),
         Some(lkg_good.snapshot_sha256.as_str())
     );
     assert!(
-        decision.warnings.iter().any(|w| w.contains("UnapprovedCapability")),
+        decision
+            .warnings
+            .iter()
+            .any(|w| w.contains("UnapprovedCapability")),
         "expected UnapprovedCapability warning: {:?}",
         decision.warnings
     );
     assert!(
-        decision.warnings.iter().any(|w| w.contains("ArtifactDigestMismatch")),
+        decision
+            .warnings
+            .iter()
+            .any(|w| w.contains("ArtifactDigestMismatch")),
         "expected ArtifactDigestMismatch warning: {:?}",
         decision.warnings
     );
+}
+
+// =========================================================================
+// R11-04: Live Watchdog Telemetry (Throttling, Env Exclusions, Isolation)
+// =========================================================================
+
+#[test]
+fn r11_04_watchdog_telemetry_throttling_and_stride() {
+    use client_theme::{
+        FrameTelemetryGuard, TelemetryContextFlags, TelemetrySampleOutcome,
+        WatchdogTelemetrySampler,
+    };
+
+    let mut wd = ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
+    let mut sampler = WatchdogTelemetrySampler::new(100, 1);
+
+    let healthy = ExtensionUsageSample {
+        nodes: 12,
+        expr_ops: 20,
+        render_ms: 2.0,
+        events_per_sec: 1,
+        crashed: false,
+        is_foreground: true,
+    };
+
+    assert_eq!(
+        sampler.record_if_due(
+            &mut wd,
+            "ext.meter",
+            1_000,
+            healthy,
+            TelemetryContextFlags::foreground()
+        ),
+        TelemetrySampleOutcome::Recorded(WatchdogState::Healthy)
+    );
+    // Within 100ms window -> throttled/skipped
+    assert_eq!(
+        sampler.record_if_due(
+            &mut wd,
+            "ext.meter",
+            1_050,
+            healthy,
+            TelemetryContextFlags::foreground()
+        ),
+        TelemetrySampleOutcome::ThrottledSkipped
+    );
+    assert_eq!(
+        sampler.record_if_due(
+            &mut wd,
+            "ext.meter",
+            1_099,
+            healthy,
+            TelemetryContextFlags::foreground()
+        ),
+        TelemetrySampleOutcome::ThrottledSkipped
+    );
+    // At >= 100ms -> recorded
+    assert_eq!(
+        sampler.record_if_due(
+            &mut wd,
+            "ext.meter",
+            1_100,
+            healthy,
+            TelemetryContextFlags::foreground()
+        ),
+        TelemetrySampleOutcome::Recorded(WatchdogState::Healthy)
+    );
+    assert_eq!(sampler.total_recorded, 2);
+    assert_eq!(sampler.total_throttled_skipped, 2);
+
+    // Frame stride = 3 skips intermediate frames even when time elapsed >= 100ms
+    let mut stride_sampler = WatchdogTelemetrySampler::new(100, 3);
+    let g0 =
+        FrameTelemetryGuard::start_at_ms("ext.stride", 2_000, TelemetryContextFlags::foreground());
+    assert_eq!(
+        g0.finish(&mut stride_sampler, &mut wd, 2_002, 10, 10, 1, false),
+        TelemetrySampleOutcome::Recorded(WatchdogState::Healthy)
+    );
+    let g1 =
+        FrameTelemetryGuard::start_at_ms("ext.stride", 2_200, TelemetryContextFlags::foreground());
+    assert_eq!(
+        g1.finish(&mut stride_sampler, &mut wd, 2_202, 10, 10, 1, false),
+        TelemetrySampleOutcome::ThrottledSkipped
+    );
+    let g2 =
+        FrameTelemetryGuard::start_at_ms("ext.stride", 2_400, TelemetryContextFlags::foreground());
+    assert_eq!(
+        g2.finish(&mut stride_sampler, &mut wd, 2_402, 10, 10, 1, false),
+        TelemetrySampleOutcome::ThrottledSkipped
+    );
+    let g3 =
+        FrameTelemetryGuard::start_at_ms("ext.stride", 2_600, TelemetryContextFlags::foreground());
+    assert_eq!(
+        g3.finish(&mut stride_sampler, &mut wd, 2_602, 10, 10, 1, false),
+        TelemetrySampleOutcome::Recorded(WatchdogState::Healthy)
+    );
+}
+
+#[test]
+fn r11_04_background_low_power_and_os_stall_never_trigger_false_quarantine() {
+    use client_theme::{TelemetryContextFlags, TelemetrySampleOutcome, WatchdogTelemetrySampler};
+
+    let mut wd = ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
+    let mut sampler = WatchdogTelemetrySampler::new(100, 1);
+
+    let slow_sample = ExtensionUsageSample {
+        nodes: 20,
+        expr_ops: 30,
+        render_ms: 95.0, // Far above 16ms quota
+        events_per_sec: 1,
+        crashed: false,
+        is_foreground: true,
+    };
+
+    let bg = TelemetryContextFlags {
+        is_background: true,
+        is_low_power: false,
+        is_os_stall: false,
+    };
+    let low_power = TelemetryContextFlags {
+        is_background: false,
+        is_low_power: true,
+        is_os_stall: false,
+    };
+    let os_stall = TelemetryContextFlags {
+        is_background: false,
+        is_low_power: false,
+        is_os_stall: true,
+    };
+
+    for (idx, flags) in [bg, low_power, os_stall, bg, low_power, os_stall]
+        .into_iter()
+        .enumerate()
+    {
+        let now_ms = 5_000 + (idx as u64) * 200;
+        assert_eq!(
+            sampler.record_if_due(&mut wd, "ext.innocent", now_ms, slow_sample, flags),
+            TelemetrySampleOutcome::SkippedNonForegroundOrStall
+        );
+    }
+
+    assert!(!wd.is_extension_quarantined("ext.innocent"));
+    assert!(!wd.is_global_safe_mode());
+    assert_eq!(sampler.total_env_skipped, 6);
+    assert_eq!(sampler.total_recorded, 0);
+}
+
+#[test]
+fn r11_04_foreground_overload_quarantines_single_extension_and_recovers_without_safe_mode() {
+    use client_theme::{TelemetryContextFlags, TelemetrySampleOutcome, WatchdogTelemetrySampler};
+
+    let mut wd = ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
+    let mut sampler = WatchdogTelemetrySampler::new(100, 1);
+
+    let overload = ExtensionUsageSample {
+        nodes: 40,
+        expr_ops: 100,
+        render_ms: 48.0, // > 16ms
+        events_per_sec: 2,
+        crashed: false,
+        is_foreground: true,
+    };
+    let healthy = ExtensionUsageSample {
+        nodes: 20,
+        expr_ops: 20,
+        render_ms: 2.0,
+        events_per_sec: 1,
+        crashed: false,
+        is_foreground: true,
+    };
+
+    // Healthy peer stays unaffected
+    assert_eq!(
+        sampler.record_if_due(
+            &mut wd,
+            "ext.peer",
+            10_000,
+            healthy,
+            TelemetryContextFlags::foreground()
+        ),
+        TelemetrySampleOutcome::Recorded(WatchdogState::Healthy)
+    );
+
+    // 1st overload sample -> Throttled
+    assert_eq!(
+        sampler.record_if_due(
+            &mut wd,
+            "ext.slow",
+            10_000,
+            overload,
+            TelemetryContextFlags::foreground()
+        ),
+        TelemetrySampleOutcome::Recorded(WatchdogState::Throttled)
+    );
+    // 2nd overload sample (>= 100ms later) -> Quarantined
+    assert_eq!(
+        sampler.record_if_due(
+            &mut wd,
+            "ext.slow",
+            10_150,
+            overload,
+            TelemetryContextFlags::foreground()
+        ),
+        TelemetrySampleOutcome::Recorded(WatchdogState::Quarantined)
+    );
+    assert!(wd.is_extension_quarantined("ext.slow"));
+    assert!(!wd.is_extension_quarantined("ext.peer"));
+    assert_eq!(wd.quarantined_extension_ids(), vec!["ext.slow".to_string()]);
+    // Single-extension quarantine NEVER triggers global Safe Mode
+    assert!(!wd.is_global_safe_mode());
+    assert_ne!(wd.evaluate_global_cascade(3, 0), WatchdogState::SafeMode);
+
+    // Recovery / re-enable clears quarantine cleanly
+    assert!(wd.recover_extension("ext.slow"));
+    assert!(!wd.is_extension_quarantined("ext.slow"));
+    assert!(wd.quarantined_extension_ids().is_empty());
+    assert_eq!(wd.global_state, WatchdogState::Healthy);
+
+    // Multi-extension cascade (3 simultaneously quarantined) escalates to global Safe Mode
+    for ext in ["ext.bad1", "ext.bad2", "ext.bad3"] {
+        assert_eq!(
+            sampler.record_if_due(
+                &mut wd,
+                ext,
+                20_000,
+                overload,
+                TelemetryContextFlags::foreground()
+            ),
+            TelemetrySampleOutcome::Recorded(WatchdogState::Throttled)
+        );
+        assert_eq!(
+            sampler.record_if_due(
+                &mut wd,
+                ext,
+                20_200,
+                overload,
+                TelemetryContextFlags::foreground()
+            ),
+            TelemetrySampleOutcome::Recorded(WatchdogState::Quarantined)
+        );
+    }
+    assert_eq!(wd.evaluate_global_cascade(3, 0), WatchdogState::SafeMode);
+    assert!(wd.is_global_safe_mode());
 }

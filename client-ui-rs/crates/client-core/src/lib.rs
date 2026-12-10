@@ -27,9 +27,12 @@ pub use browser_observe::{
 };
 pub use capability_engine::{
     ActionDenyReason, ActionEngine, ActionExecutionContext, ActionOutcome, ActionScope, ActionStep,
-    ApprovalIntentBinding, ApprovalTier, BusEvent, CapabilityRegistryV2, CapabilitySpecV2,
-    EVENT_DEDUP_RING_CAPACITY, EventBusError, EventBusV2, ExtensionKvStore, KvEntry, KvError,
-    MAX_EVENTS_PER_SEC_PER_EXT, MultiStepAction, PublishOutcome, StepExecutionResult,
+    ApprovalIntentBinding, ApprovalTier, BusEvent, CapabilityExecutionTarget, CapabilityRegistryV2,
+    CapabilitySpecV2, EVENT_DEDUP_RING_CAPACITY, EventBusError, EventBusV2, ExtensionKvStore,
+    KvEntry, KvError, LocalUiActionEffect, MAX_EVENTS_PER_SEC_PER_EXT, MultiStepAction,
+    PublishOutcome, StepExecutionResult, apply_capability_result_to_bindings,
+    build_typed_capability_payload, is_forbidden_payload_key, is_local_ui_capability,
+    resolve_capability_execution_target,
 };
 pub use chat::{
     ActiveRunSnapshot, AttachmentDraft, AttachmentUploadStatus, ChatManagementState, ChatMessage,
@@ -92,10 +95,9 @@ pub use sync_v2::{
 };
 
 pub use product_workspace::{
-    CapabilityBadge, ConsoleSubTab, ConsoleTaskSummary, InstalledSkillItem, LegacyUrlRoute,
-    MarketplaceCatalogItem, McpDiscoverySnapshot, McpProviderItem, McpUpgradeDraft,
-    EmergencyStopStatus, MultimodalArtifactSummary, PendingWorkspaceConfirmation,
-    ProductWorkspaceState, ReconciliationUiStatus, SafeStartState,
-    SkillReleaseSnapshot, SystemStatusSnapshot, WorkspaceOperationIntent, WorkspaceTab,
-    migrate_legacy_safestart_json, parse_legacy_url_query,
+    CapabilityBadge, ConsoleSubTab, ConsoleTaskSummary, EmergencyStopStatus, InstalledSkillItem,
+    LegacyUrlRoute, MarketplaceCatalogItem, McpDiscoverySnapshot, McpProviderItem, McpUpgradeDraft,
+    MultimodalArtifactSummary, PendingWorkspaceConfirmation, ProductWorkspaceState,
+    ReconciliationUiStatus, SafeStartState, SkillReleaseSnapshot, SystemStatusSnapshot,
+    WorkspaceOperationIntent, WorkspaceTab, migrate_legacy_safestart_json, parse_legacy_url_query,
 };

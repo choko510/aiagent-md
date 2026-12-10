@@ -596,11 +596,15 @@ pub fn render_ios_shell_html_with_customization_v2(
         render_mobile_slot_anchor_html(v2_state, "home.widgets"),
         render_mobile_slot_anchor_html(v2_state, "app.routes"),
     );
-    let feed_slots = format!(
-        "<div class=\"v8-slot-anchor-group\" data-anchor=\"message-feed\">{}{}</div>",
-        render_mobile_slot_anchor_html(v2_state, "chat.message.actions"),
-        render_mobile_slot_anchor_html(v2_state, "chat.message.footer"),
-    );
+    let feed_slots = if session.app.chat.messages.is_empty() {
+        format!(
+            "<div class=\"v8-slot-anchor-group\" data-anchor=\"message-feed\">{}{}</div>",
+            render_mobile_slot_anchor_html(v2_state, "chat.message.actions"),
+            render_mobile_slot_anchor_html(v2_state, "chat.message.footer"),
+        )
+    } else {
+        String::new()
+    };
     let composer_slots = format!(
         "<div class=\"v8-slot-anchor-group\" data-anchor=\"composer-bar\">{}{}</div>",
         render_mobile_slot_anchor_html(v2_state, "composer.actions"),

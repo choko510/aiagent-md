@@ -1834,7 +1834,6 @@ fn r10_0_04_incremental_search_matches_stay_exact() {
     assert_eq!(state.chat.management.search_matches, vec!["m-0", "m-3"]);
 }
 
-
 #[test]
 fn p2_01_evicted_finished_run_cursorless_run_state_triggers_snapshot_and_never_resurrects() {
     use client_core::{
@@ -1849,11 +1848,10 @@ fn p2_01_evicted_finished_run_cursorless_run_state_triggers_snapshot_and_never_r
 
     // Finalize > MAX_RECENT_FINALIZED_RUNS (256) runs so run-0000 is evicted from Layer 2
     for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 4) {
-        let outcome = state.chat.apply_run_state(
-            format!("run-{i:04}"),
-            None,
-            "SUCCEEDED".to_owned(),
-        );
+        let outcome =
+            state
+                .chat
+                .apply_run_state(format!("run-{i:04}"), None, "SUCCEEDED".to_owned());
         assert_eq!(outcome, RunStateApplyOutcome::Applied);
     }
     assert!(state.chat.has_evicted_finalized_runs);
@@ -1908,7 +1906,10 @@ fn p2_01_evicted_finished_run_cursorless_run_state_triggers_snapshot_and_never_r
         },
     );
     let dup_effects = reduce(&mut state, Action::DrainSseQueue { max_items: 16 });
-    assert!(dup_effects.is_empty(), "in-flight resync must be deduplicated");
+    assert!(
+        dup_effects.is_empty(),
+        "in-flight resync must be deduplicated"
+    );
 
     // Authoritative snapshot arrives WITHOUT run-0000 -> remains absent
     let _ = state.chat.hydrate_page(
@@ -1935,11 +1936,9 @@ fn p2_01_brand_new_running_run_cursorless_run_state_after_eviction_reconciles_vi
 
     // Trigger Layer-2 eviction (>256 finished runs)
     for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 4) {
-        let _ = state.chat.apply_run_state(
-            format!("run-old-{i:04}"),
-            None,
-            "SUCCEEDED".to_owned(),
-        );
+        let _ = state
+            .chat
+            .apply_run_state(format!("run-old-{i:04}"), None, "SUCCEEDED".to_owned());
     }
     assert!(state.chat.has_evicted_finalized_runs);
 

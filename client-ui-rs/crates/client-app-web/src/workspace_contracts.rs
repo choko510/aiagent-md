@@ -40,17 +40,26 @@ impl fmt::Display for ContractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingRequiredField { operation, field } => {
-                write!(f, "Protocol error ({operation}): missing required field '{field}'")
+                write!(
+                    f,
+                    "Protocol error ({operation}): missing required field '{field}'"
+                )
             }
             Self::InvalidContractValue {
                 operation,
                 field,
                 reason,
             } => {
-                write!(f, "Protocol error ({operation}): invalid '{field}': {reason}")
+                write!(
+                    f,
+                    "Protocol error ({operation}): invalid '{field}': {reason}"
+                )
             }
             Self::InvalidJson { operation, detail } => {
-                write!(f, "Protocol error ({operation}): invalid JSON payload ({detail})")
+                write!(
+                    f,
+                    "Protocol error ({operation}): invalid JSON payload ({detail})"
+                )
             }
         }
     }
@@ -176,9 +185,19 @@ fn extract_scan_blocking(release: Option<&Value>, root: Option<&Value>) -> bool 
     if let Some(flag) = release
         .and_then(|r| r.pointer("/scan/blocking"))
         .and_then(Value::as_bool)
-        .or_else(|| release.and_then(|r| r.get("scanBlocking")).and_then(Value::as_bool))
-        .or_else(|| root.and_then(|r| r.pointer("/scan/blocking")).and_then(Value::as_bool))
-        .or_else(|| root.and_then(|r| r.get("scanBlocking")).and_then(Value::as_bool))
+        .or_else(|| {
+            release
+                .and_then(|r| r.get("scanBlocking"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            root.and_then(|r| r.pointer("/scan/blocking"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            root.and_then(|r| r.get("scanBlocking"))
+                .and_then(Value::as_bool)
+        })
     {
         return flag;
     }
@@ -279,11 +298,8 @@ pub fn build_skill_approval_request(
     );
 
     if matches!(act, "enable" | "update" | "rollback") {
-        let rev = require_positive_revision(
-            op,
-            "expectedRevision",
-            expected_revision.unwrap_or(0),
-        )?;
+        let rev =
+            require_positive_revision(op, "expectedRevision", expected_revision.unwrap_or(0))?;
         map.insert("expectedRevision".to_owned(), json!(rev));
         if let Some(inst) = installation_id.map(str::trim).filter(|s| !s.is_empty()) {
             map.insert("installationId".to_owned(), Value::String(inst.to_owned()));
@@ -291,7 +307,10 @@ pub fn build_skill_approval_request(
     }
     if matches!(act, "update" | "rollback") {
         let target = require_non_empty(op, "targetReleaseId", target_release_id.unwrap_or(""))?;
-        map.insert("targetReleaseId".to_owned(), Value::String(target.to_owned()));
+        map.insert(
+            "targetReleaseId".to_owned(),
+            Value::String(target.to_owned()),
+        );
     }
 
     Ok(Value::Object(map))
@@ -422,7 +441,11 @@ pub fn parse_skill_ingest_response(
     let risk_level = release
         .and_then(|r| r.pointer("/scan/riskClass"))
         .and_then(Value::as_str)
-        .or_else(|| release.and_then(|r| r.pointer("/scan/decision")).and_then(Value::as_str))
+        .or_else(|| {
+            release
+                .and_then(|r| r.pointer("/scan/decision"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| v.get("riskLevel").and_then(Value::as_str))
         .map(str::to_owned);
 
@@ -435,7 +458,11 @@ pub fn parse_skill_ingest_response(
     let skill_name = release
         .and_then(|r| r.pointer("/manifest/name"))
         .and_then(Value::as_str)
-        .or_else(|| release.and_then(|r| r.get("skillName")).and_then(Value::as_str))
+        .or_else(|| {
+            release
+                .and_then(|r| r.get("skillName"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| release.and_then(|r| r.get("name")).and_then(Value::as_str))
         .or_else(|| v.get("skillName").and_then(Value::as_str))
         .or_else(|| v.pointer("/manifest/name").and_then(Value::as_str))
@@ -446,7 +473,11 @@ pub fn parse_skill_ingest_response(
     let version = release
         .and_then(|r| r.pointer("/manifest/version"))
         .and_then(Value::as_str)
-        .or_else(|| release.and_then(|r| r.get("version")).and_then(Value::as_str))
+        .or_else(|| {
+            release
+                .and_then(|r| r.get("version"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| v.get("version").and_then(Value::as_str))
         .or_else(|| v.pointer("/manifest/version").and_then(Value::as_str))
         .map(str::trim)
@@ -468,7 +499,11 @@ pub fn parse_skill_ingest_response(
         policy_revision: receipt_result
             .and_then(|r| r.get("policyRevision"))
             .and_then(Value::as_str)
-            .or_else(|| release.and_then(|r| r.get("policyRevision")).and_then(Value::as_str))
+            .or_else(|| {
+                release
+                    .and_then(|r| r.get("policyRevision"))
+                    .and_then(Value::as_str)
+            })
             .map(str::to_owned),
         expires_at: receipt_result
             .and_then(|r| r.get("expiresAt"))
@@ -554,8 +589,7 @@ pub fn parse_skill_installations_response(
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or_else(|| {
-                effective.eq_ignore_ascii_case("enabled")
-                    || desired.eq_ignore_ascii_case("enabled")
+                effective.eq_ignore_ascii_case("enabled") || desired.eq_ignore_ascii_case("enabled")
             });
         let status = if !effective.is_empty() {
             effective.to_owned()
@@ -582,7 +616,10 @@ pub fn parse_skill_installations_response(
             .to_owned();
         let record_version = item
             .get("recordVersion")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            })
             .filter(|&n| n >= 1)
             .ok_or(ContractError::MissingRequiredField {
                 operation: op,
@@ -720,10 +757,7 @@ pub fn parse_skill_history_response(body: &str) -> Result<Vec<SkillVersionEntry>
             version,
             status,
             installed_at,
-            active: item
-                .get("active")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            active: item.get("active").and_then(Value::as_bool).unwrap_or(false),
             skill_name,
             requested_capabilities,
             scan_blocking,
@@ -1100,15 +1134,18 @@ pub fn build_mcp_register_request(
     let mut tool_schemas: Vec<Value> = Vec::new();
     let mut allowed_tools: Vec<String> = Vec::new();
     if let Some(raw_tools) = tool_schemas_json.map(str::trim).filter(|s| !s.is_empty()) {
-        let parsed: Value = serde_json::from_str(raw_tools).map_err(|e| ContractError::InvalidJson {
-            operation: op,
-            detail: e.to_string(),
-        })?;
-        let arr = parsed.as_array().ok_or_else(|| ContractError::InvalidContractValue {
-            operation: op,
-            field: "toolSchemas",
-            reason: "must be a JSON array of tool schema objects".to_owned(),
-        })?;
+        let parsed: Value =
+            serde_json::from_str(raw_tools).map_err(|e| ContractError::InvalidJson {
+                operation: op,
+                detail: e.to_string(),
+            })?;
+        let arr = parsed
+            .as_array()
+            .ok_or_else(|| ContractError::InvalidContractValue {
+                operation: op,
+                field: "toolSchemas",
+                reason: "must be a JSON array of tool schema objects".to_owned(),
+            })?;
         for item in arr {
             if let Some(tool_name) = item.get("name").and_then(Value::as_str) {
                 allowed_tools.push(tool_name.to_owned());
@@ -1167,11 +1204,13 @@ pub fn build_mcp_pin_request(
         operation: op,
         detail: e.to_string(),
     })?;
-    let arr = parsed.as_array().ok_or_else(|| ContractError::InvalidContractValue {
-        operation: op,
-        field: "tools",
-        reason: "must be a JSON array of tool schema objects".to_owned(),
-    })?;
+    let arr = parsed
+        .as_array()
+        .ok_or_else(|| ContractError::InvalidContractValue {
+            operation: op,
+            field: "tools",
+            reason: "must be a JSON array of tool schema objects".to_owned(),
+        })?;
     if arr.is_empty() {
         return Err(ContractError::InvalidContractValue {
             operation: op,
@@ -1190,7 +1229,8 @@ pub fn build_mcp_pin_request(
             .ok_or_else(|| ContractError::InvalidContractValue {
                 operation: op,
                 field: "tools",
-                reason: "every tool schema must include a non-empty 'name' or 'sourceName'".to_owned(),
+                reason: "every tool schema must include a non-empty 'name' or 'sourceName'"
+                    .to_owned(),
             })?;
         let mut obj = tool.as_object().cloned().unwrap_or_default();
         obj.insert("name".to_owned(), Value::String(name.to_owned()));
@@ -1206,10 +1246,7 @@ pub fn build_mcp_pin_request(
 }
 
 /// Builds `POST /v1/mcp/providers/{providerId}/credentials` payload (`BindMcpCredentialRequest`).
-pub fn build_mcp_credential_bind_request(
-    header_name: &str,
-    secret: &str,
-) -> Result<Value, String> {
+pub fn build_mcp_credential_bind_request(header_name: &str, secret: &str) -> Result<Value, String> {
     let clean_header = header_name.trim();
     if clean_header.is_empty() {
         return Err(
@@ -1260,10 +1297,11 @@ pub fn build_mcp_upgrade_request(
     let mut tool_schemas: Vec<Value> = Vec::new();
     let mut allowed_tools: Vec<String> = Vec::new();
     if let Some(raw_tools) = tool_schemas_json.map(str::trim).filter(|s| !s.is_empty()) {
-        let parsed: Value = serde_json::from_str(raw_tools).map_err(|e| ContractError::InvalidJson {
-            operation: op,
-            detail: e.to_string(),
-        })?;
+        let parsed: Value =
+            serde_json::from_str(raw_tools).map_err(|e| ContractError::InvalidJson {
+                operation: op,
+                detail: e.to_string(),
+            })?;
         if let Some(arr) = parsed.as_array() {
             for item in arr {
                 if let Some(name) = item
@@ -1313,13 +1351,13 @@ pub fn parse_mcp_discover_response(body: &str) -> Result<ParsedMcpDiscovery, Con
         operation: op,
         detail: e.to_string(),
     })?;
-    let tools = v
-        .get("tools")
-        .and_then(Value::as_array)
-        .ok_or(ContractError::MissingRequiredField {
-            operation: op,
-            field: "tools",
-        })?;
+    let tools =
+        v.get("tools")
+            .and_then(Value::as_array)
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "tools",
+            })?;
     let tool_names: Vec<String> = tools
         .iter()
         .filter_map(|t| {
@@ -1702,13 +1740,13 @@ pub fn parse_multimodal_context_response(
         operation: op,
         detail: e.to_string(),
     })?;
-    let arr = v
-        .get("chunks")
-        .and_then(Value::as_array)
-        .ok_or(ContractError::MissingRequiredField {
-            operation: op,
-            field: "chunks",
-        })?;
+    let arr =
+        v.get("chunks")
+            .and_then(Value::as_array)
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "chunks",
+            })?;
     let mut chunks = Vec::with_capacity(arr.len());
     let mut anchored = 0usize;
     let mut unverified = 0usize;
@@ -1848,7 +1886,9 @@ pub fn build_multimodal_handoff_task_request(
 }
 
 /// Builds `POST /v1/campaigns/{id}/{action}` payload (`expectedControlVersion`).
-pub fn build_campaign_control_request(expected_control_version: i64) -> Result<Value, ContractError> {
+pub fn build_campaign_control_request(
+    expected_control_version: i64,
+) -> Result<Value, ContractError> {
     let rev = require_positive_revision(
         "campaign_control",
         "expectedControlVersion",
@@ -1886,7 +1926,9 @@ pub fn build_artifact_generate_request(
     let t = require_non_empty(op, "title", title)?;
     let p = require_non_empty(op, "prompt", prompt)?;
     let fmt = match format.trim().to_ascii_lowercase().as_str() {
-        "html" | "pdf" | "docx" | "xlsx" | "pptx" | "svg" | "png" => format.trim().to_ascii_lowercase(),
+        "html" | "pdf" | "docx" | "xlsx" | "pptx" | "svg" | "png" => {
+            format.trim().to_ascii_lowercase()
+        }
         other => {
             return Err(ContractError::InvalidContractValue {
                 operation: op,
@@ -1957,11 +1999,7 @@ pub fn build_approval_decision_request(
 ) -> Result<Value, ContractError> {
     let op = "task_approval_decide";
     let rev = require_positive_revision(op, "expectedRecordVersion", expected_record_version)?;
-    let sha = require_sha256(
-        op,
-        "requestSha256",
-        request_sha256.unwrap_or(""),
-    )?;
+    let sha = require_sha256(op, "requestSha256", request_sha256.unwrap_or(""))?;
     let norm = match decision.trim().to_ascii_uppercase().as_str() {
         "APPROVE" | "APPROVED" => "APPROVED",
         "DENY" | "REJECT" | "REJECTED" => "REJECTED",
@@ -2038,15 +2076,9 @@ mod tests {
 
     #[test]
     fn skill_approval_and_install_builders_enforce_digest_and_revision() {
-        let approval = build_skill_approval_request(
-            "install",
-            "rel-1",
-            SAMPLE_SHA,
-            None,
-            None,
-            None,
-        )
-        .expect("valid install approval");
+        let approval =
+            build_skill_approval_request("install", "rel-1", SAMPLE_SHA, None, None, None)
+                .expect("valid install approval");
         assert_eq!(approval["action"], "install");
         assert_eq!(approval["releaseId"], "rel-1");
         assert_eq!(approval["expectedContentDigest"], SAMPLE_SHA);
@@ -2162,12 +2194,8 @@ mod tests {
 
     #[test]
     fn multimodal_builders_and_parsers_are_strict_camel_case_and_fail_closed() {
-        let req = build_multimodal_create_job_request(
-            &["summary".to_owned()],
-            false,
-            "mm-idem-1",
-        )
-        .expect("valid create job");
+        let req = build_multimodal_create_job_request(&["summary".to_owned()], false, "mm-idem-1")
+            .expect("valid create job");
         assert_eq!(req["idempotencyKey"], "mm-idem-1");
         assert!(build_multimodal_create_job_request(&[], false, "").is_err());
 
@@ -2346,7 +2374,10 @@ mod tests {
         let history = parse_skill_history_response(&history_json).expect("valid history");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].skill_name, "repo-auditor");
-        assert_eq!(history[0].requested_capabilities, vec!["fs:read".to_owned()]);
+        assert_eq!(
+            history[0].requested_capabilities,
+            vec!["fs:read".to_owned()]
+        );
         assert_eq!(history[0].dependencies, vec!["base-lib".to_owned()]);
         assert!(!history[0].scan_blocking);
         assert_eq!(history[0].trust_level, "low");
@@ -2355,8 +2386,16 @@ mod tests {
 
     #[test]
     fn hf02_capability_diff_and_target_verification_enforce_cross_skill_guard() {
-        let installed_caps = vec!["net:http".to_owned(), "fs:read".to_owned(), "fs:read".to_owned()];
-        let target_caps = vec!["proc:exec".to_owned(), "fs:read".to_owned(), "env:read".to_owned()];
+        let installed_caps = vec![
+            "net:http".to_owned(),
+            "fs:read".to_owned(),
+            "fs:read".to_owned(),
+        ];
+        let target_caps = vec![
+            "proc:exec".to_owned(),
+            "fs:read".to_owned(),
+            "env:read".to_owned(),
+        ];
         let (added, removed) = compute_capability_diff(&installed_caps, &target_caps);
         assert_eq!(added, vec!["env:read".to_owned(), "proc:exec".to_owned()]);
         assert_eq!(removed, vec!["net:http".to_owned()]);

@@ -652,10 +652,105 @@ impl WebAppController {
         Ok((target, effects))
     }
 
-    /// Handles browser `visibilitychange` — immediately wipes any Browser Live Observation frame when hidden.
+    /// Handles browser `visibilitychange` — immediately wipes any Browser Live Observation frame when hidden
+    /// and notifies the Platform 2.0 watchdog so background tabs never falsely blame extensions (R11-04).
     pub fn handle_visibility_change(&mut self, visible: bool) {
         BrowserObserveAdapter::on_visibility_change(&mut self.state.browser_observe, visible);
+        self.customization_v2.watchdog.set_app_visibility(visible);
         let _ = self.dispatch(Action::AppVisibilityChanged { visible });
+    }
+
+    /// Builds a least-privilege `ActionExecutionContext` for `extension_id` from active chat/channel,
+    /// optional message lookup, current composer draft, scoped form inputs, and ONLY that extension's
+    /// own local state (never tokens, credentials, or other extensions' state) (R11-02 / R11-03).
+    #[must_use]
+    pub fn build_action_execution_context(
+        &self,
+        extension_id: &str,
+        message_id: Option<&str>,
+        form_inputs: BTreeMap<String, serde_json::Value>,
+    ) -> client_transport::client_ui_model::ActionExecutionContext {
+        let chat_id =
+            self.state
+                .chat
+                .channel_id
+                .clone()
+                .or_else(|| match &self.state.navigation.section {
+                    PrimarySection::PersonalChat { chat_id, .. } => Some(chat_id.clone()),
+                    _ => None,
+                });
+        let channel_id = self.state.chat.channel_id.clone();
+        let (msg_text, msg_role) = message_id
+            .and_then(|mid| self.state.chat.messages.iter().find(|m| m.id == mid))
+            .map(|m| {
+                let role = match m.role {
+                    MessageRole::User => "user",
+                    MessageRole::Assistant => "assistant",
+                    MessageRole::System => "system",
+                };
+                (Some(m.content.clone()), Some(role.to_owned()))
+            })
+            .unwrap_or((None, None));
+        let composer_text = if self.state.chat.draft_text.is_empty() {
+            None
+        } else {
+            Some(self.state.chat.draft_text.clone())
+        };
+        let extension_local_state = self
+            .customization_v2
+            .extension_data_models
+            .get(extension_id)
+            .cloned()
+            .unwrap_or_default();
+        client_transport::client_ui_model::ActionExecutionContext {
+            chat_id,
+            channel_id,
+            message_id: message_id.map(str::to_owned),
+            message_text: msg_text,
+            message_role: msg_role,
+            composer_text,
+            form_inputs,
+            extension_local_state,
+        }
+    }
+
+    /// Executes a local UI extension effect directly in the host without a server round-trip (R11-02).
+    pub fn execute_local_ui_effect(&mut self, effect: client_core::LocalUiActionEffect) -> String {
+        self.customization_v2.last_local_ui_effect = Some(effect.clone());
+        match effect {
+            client_core::LocalUiActionEffect::InsertComposerText { text } => {
+                let next_draft = if self.state.chat.draft_text.trim().is_empty() {
+                    text
+                } else {
+                    format!("{}\n{}", self.state.chat.draft_text, text)
+                };
+                let _ = self.dispatch(Action::UpdateDraft {
+                    text: next_draft.clone(),
+                });
+                next_draft
+            }
+            client_core::LocalUiActionEffect::NavigateRoute { route } => {
+                let lower = route.to_ascii_lowercase();
+                if lower.starts_with("/activity") {
+                    let _ = self.dispatch(Action::OpenSection {
+                        section: PrimarySection::Activity,
+                    });
+                } else if lower.starts_with("/studio") {
+                    let _ = self.dispatch(Action::OpenSection {
+                        section: PrimarySection::Studio,
+                    });
+                } else if lower.starts_with("/workspace") {
+                    let _ = self.dispatch(Action::OpenSection {
+                        section: PrimarySection::Console,
+                    });
+                } else {
+                    let _ = self.dispatch(Action::OpenSection {
+                        section: PrimarySection::Home,
+                    });
+                }
+                route
+            }
+        }
     }
 
     /// Dispatches a Platform 2.0 Studio action (`data-v2-studio-action`: `generate`, `patch`, `approve`).
@@ -1098,8 +1193,16 @@ impl WebAppController {
             let cid = escape_html(&chat.chat_id);
             let title = escape_html(&chat.title);
             let pin_label = if chat.pinned { "Unpin" } else { "Pin" };
-            let arch_label = if chat.archived { "Unarchive" } else { "Archive" };
-            let pin_badge = if chat.pinned { " <span class=\"v8-badge\">pinned</span>" } else { "" };
+            let arch_label = if chat.archived {
+                "Unarchive"
+            } else {
+                "Archive"
+            };
+            let pin_badge = if chat.pinned {
+                " <span class=\"v8-badge\">pinned</span>"
+            } else {
+                ""
+            };
             let rename_ctrl = if self.renaming_chat_id.as_deref() == Some(chat.chat_id.as_str()) {
                 format!(
                     "<form class=\"v8-inline-form\" data-chat-rename-form=\"{cid}\">\
@@ -1108,15 +1211,20 @@ impl WebAppController {
                     </form>"
                 )
             } else {
-                format!("<button type=\"button\" class=\"v8-btn\" data-chat-action=\"rename_open\" data-target-chat-id=\"{cid}\">Rename</button>")
+                format!(
+                    "<button type=\"button\" class=\"v8-btn\" data-chat-action=\"rename_open\" data-target-chat-id=\"{cid}\">Rename</button>"
+                )
             };
-            let del_ctrl = if self.confirm_delete_chat_id.as_deref() == Some(chat.chat_id.as_str()) {
+            let del_ctrl = if self.confirm_delete_chat_id.as_deref() == Some(chat.chat_id.as_str())
+            {
                 format!(
                     "<button type=\"button\" class=\"v8-btn-danger\" data-chat-action=\"delete_confirm\" data-target-chat-id=\"{cid}\">Confirm Delete</button>\
                      <button type=\"button\" class=\"v8-btn\" data-chat-action=\"delete_cancel\" data-target-chat-id=\"{cid}\">Cancel</button>"
                 )
             } else {
-                format!("<button type=\"button\" class=\"v8-btn\" data-chat-action=\"delete_open\" data-target-chat-id=\"{cid}\">Delete</button>")
+                format!(
+                    "<button type=\"button\" class=\"v8-btn\" data-chat-action=\"delete_open\" data-target-chat-id=\"{cid}\">Delete</button>"
+                )
             };
             buf.push_str(&format!(
                 "<li class=\"v8-history-row\" data-history-chat-id=\"{cid}\" data-pinned=\"{}\" data-archived=\"{}\">\
@@ -1444,16 +1552,28 @@ impl WebAppController {
             self.state.chat.messages.len(),
         ));
 
+        let session_epoch = self.state.session.scope.session_epoch;
+        let active_chat_id = self
+            .state
+            .chat
+            .channel_id
+            .clone()
+            .or_else(|| match &self.state.navigation.section {
+                PrimarySection::PersonalChat { chat_id, .. } => Some(chat_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "default-chat".to_owned());
+
         for msg in &self.state.chat.messages[window.start_index..window.end_index] {
             let role_label = match msg.role {
                 MessageRole::User => "User",
                 MessageRole::Assistant => "Assistant",
                 MessageRole::System => "System",
             };
+            let role_lower = role_label.to_ascii_lowercase();
+            let safe_mid = escape_html(&msg.id);
             buf.push_str(&format!(
-                "<article class=\"v8-msg\" role=\"article\" data-msg-id=\"{}\" data-role=\"{}\">",
-                escape_html(&msg.id),
-                role_label.to_ascii_lowercase(),
+                "<article class=\"v8-msg\" role=\"article\" data-msg-id=\"{safe_mid}\" data-message-id=\"{safe_mid}\" data-role=\"{role_lower}\">",
             ));
             buf.push_str(&format!(
                 "<div class=\"v8-msg-meta\"><span class=\"v8-author\">{role_label}</span><time>{}</time></div>",
@@ -1469,14 +1589,30 @@ impl WebAppController {
                     msg.artifact_ids.len(),
                 ));
             }
+            let msg_actions_ext = self.customization_v2.render_message_slot_html(
+                client_transport::client_ui_model::SlotId::ChatMessageActions,
+                session_epoch,
+                &active_chat_id,
+                &msg.id,
+                &role_lower,
+            );
             buf.push_str(&format!(
                 "<div class=\"v8-msg-actions\">\
-                  <button type=\"button\" class=\"v8-btn\" data-branch-msg-id=\"{}\">Branch Thread</button>\
-                  <button type=\"button\" class=\"v8-btn\" data-propose-space-msg-id=\"{}\">Propose Space</button>\
+                  <button type=\"button\" class=\"v8-btn\" data-branch-msg-id=\"{safe_mid}\">Branch Thread</button>\
+                  <button type=\"button\" class=\"v8-btn\" data-propose-space-msg-id=\"{safe_mid}\">Propose Space</button>\
+                  {msg_actions_ext}\
                  </div>",
-                escape_html(&msg.id),
-                escape_html(&msg.id),
             ));
+            let msg_footer_ext = self.customization_v2.render_message_slot_html(
+                client_transport::client_ui_model::SlotId::ChatMessageFooter,
+                session_epoch,
+                &active_chat_id,
+                &msg.id,
+                &role_lower,
+            );
+            if !msg_footer_ext.is_empty() {
+                buf.push_str(&msg_footer_ext);
+            }
             buf.push_str("</article>");
         }
         if !self.pending_space_proposals.is_empty() {
@@ -1633,7 +1769,11 @@ impl WebAppController {
                             )
                         })
                         .unwrap_or_default();
-                    let approve_disabled = if locked || !action_avail { " disabled" } else { "" };
+                    let approve_disabled = if locked || !action_avail {
+                        " disabled"
+                    } else {
+                        ""
+                    };
                     let reject_disabled = if locked { " disabled" } else { "" };
                     approvals_html.push_str(&format!(
                         "<li class=\"v8-approval-item\" data-approval-id=\"{}\" data-approval-status=\"{:?}\" data-action-available=\"{action_avail}\">\
@@ -2229,23 +2369,146 @@ impl WebAppController {
             self.render_attachment_drafts_html(),
         );
         {
+            use client_theme::TelemetryContextFlags;
             use client_transport::client_ui_model::SlotId;
-            regions.insert(DomPatchRegion::SlotNavigationItems, self.customization_v2.render_slot_for_anchor(SlotId::NavigationItems));
-            regions.insert(DomPatchRegion::SlotChatHeaderActions, self.customization_v2.render_slot_for_anchor(SlotId::ChatHeaderActions));
-            regions.insert(DomPatchRegion::SlotChatHeaderWidgets, self.customization_v2.render_slot_for_anchor(SlotId::ChatHeaderWidgets));
-            regions.insert(DomPatchRegion::SlotChatMessageActions, self.customization_v2.render_slot_for_anchor(SlotId::ChatMessageActions));
-            regions.insert(DomPatchRegion::SlotChatMessageFooter, self.customization_v2.render_slot_for_anchor(SlotId::ChatMessageFooter));
-            regions.insert(DomPatchRegion::SlotComposerActions, self.customization_v2.render_slot_for_anchor(SlotId::ComposerActions));
-            regions.insert(DomPatchRegion::SlotComposerShortcuts, self.customization_v2.render_slot_for_anchor(SlotId::ComposerShortcuts));
-            regions.insert(DomPatchRegion::SlotWorkspacePanels, self.customization_v2.render_slot_for_anchor(SlotId::WorkspacePanels));
-            regions.insert(DomPatchRegion::SlotWorkspaceDashboard, self.customization_v2.render_slot_for_anchor(SlotId::WorkspaceDashboard));
-            regions.insert(DomPatchRegion::SlotHomeWidgets, self.customization_v2.render_slot_for_anchor(SlotId::HomeWidgets));
-            regions.insert(DomPatchRegion::SlotHomeLayout, self.customization_v2.render_slot_for_anchor(SlotId::HomeLayout));
-            regions.insert(DomPatchRegion::SlotSettingsSections, self.customization_v2.render_slot_for_anchor(SlotId::SettingsSections));
-            regions.insert(DomPatchRegion::SlotMobileBottomNavigation, self.customization_v2.render_slot_for_anchor(SlotId::MobileBottomNavigation));
-            regions.insert(DomPatchRegion::SlotAppRoutes, self.customization_v2.render_slot_for_anchor(SlotId::AppRoutes));
-            regions.insert(DomPatchRegion::SlotCommandPalette, self.customization_v2.render_slot_for_anchor(SlotId::CommandPalette));
-            regions.insert(DomPatchRegion::SlotNotificationsItems, self.customization_v2.render_slot_for_anchor(SlotId::NotificationsItems));
+            let now_ms = crate::customization_v2_ui::monotonic_now_ms().max(0.0) as u64;
+            let flags = TelemetryContextFlags {
+                is_background: !self.customization_v2.watchdog.app_visible,
+                is_low_power: false,
+                is_os_stall: false,
+            };
+            regions.insert(
+                DomPatchRegion::SlotNavigationItems,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::NavigationItems,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotChatHeaderActions,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::ChatHeaderActions,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotChatHeaderWidgets,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::ChatHeaderWidgets,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotChatMessageActions,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::ChatMessageActions,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotChatMessageFooter,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::ChatMessageFooter,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotComposerActions,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::ComposerActions,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotComposerShortcuts,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::ComposerShortcuts,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotWorkspacePanels,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::WorkspacePanels,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotWorkspaceDashboard,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::WorkspaceDashboard,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotHomeWidgets,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::HomeWidgets,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotHomeLayout,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::HomeLayout,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotSettingsSections,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::SettingsSections,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotMobileBottomNavigation,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::MobileBottomNavigation,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotAppRoutes,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::AppRoutes,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotCommandPalette,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::CommandPalette,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::SlotNotificationsItems,
+                self.customization_v2.render_slot_for_anchor_instrumented(
+                    SlotId::NotificationsItems,
+                    now_ms,
+                    flags,
+                ),
+            );
+            regions.insert(
+                DomPatchRegion::V2ConfirmModal,
+                self.customization_v2.render_confirm_modal_html(),
+            );
         }
         regions.insert(
             DomPatchRegion::ModelSelect,
@@ -2281,6 +2544,7 @@ impl WebAppController {
             login_busy: self.login_busy,
             new_space_form_open: self.new_space_form_open,
             new_channel_form_open: self.new_channel_form_open,
+            v2_confirm_modal_open: self.customization_v2.pending_confirmation.is_some(),
         };
 
         DomShellSnapshot { regions, attrs }
@@ -2315,22 +2579,54 @@ impl WebAppController {
         let header_title = self.current_header_title();
 
         use client_transport::client_ui_model::SlotId;
-        let slot_nav = self.customization_v2.render_slot_for_anchor(SlotId::NavigationItems);
-        let slot_hdr_widgets = self.customization_v2.render_slot_for_anchor(SlotId::ChatHeaderWidgets);
-        let slot_hdr_actions = self.customization_v2.render_slot_for_anchor(SlotId::ChatHeaderActions);
-        let slot_cmd = self.customization_v2.render_slot_for_anchor(SlotId::CommandPalette);
-        let slot_routes = self.customization_v2.render_slot_for_anchor(SlotId::AppRoutes);
-        let slot_home_layout = self.customization_v2.render_slot_for_anchor(SlotId::HomeLayout);
-        let slot_home_widgets = self.customization_v2.render_slot_for_anchor(SlotId::HomeWidgets);
-        let slot_msg_actions = self.customization_v2.render_slot_for_anchor(SlotId::ChatMessageActions);
-        let slot_msg_footer = self.customization_v2.render_slot_for_anchor(SlotId::ChatMessageFooter);
-        let slot_notif = self.customization_v2.render_slot_for_anchor(SlotId::NotificationsItems);
-        let slot_settings = self.customization_v2.render_slot_for_anchor(SlotId::SettingsSections);
-        let slot_ws_dash = self.customization_v2.render_slot_for_anchor(SlotId::WorkspaceDashboard);
-        let slot_ws_panels = self.customization_v2.render_slot_for_anchor(SlotId::WorkspacePanels);
-        let slot_comp_actions = self.customization_v2.render_slot_for_anchor(SlotId::ComposerActions);
-        let slot_comp_shortcuts = self.customization_v2.render_slot_for_anchor(SlotId::ComposerShortcuts);
-        let slot_mobile_nav = self.customization_v2.render_slot_for_anchor(SlotId::MobileBottomNavigation);
+        let slot_nav = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::NavigationItems);
+        let slot_hdr_widgets = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::ChatHeaderWidgets);
+        let slot_hdr_actions = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::ChatHeaderActions);
+        let slot_cmd = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::CommandPalette);
+        let slot_routes = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::AppRoutes);
+        let slot_home_layout = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::HomeLayout);
+        let slot_home_widgets = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::HomeWidgets);
+        let slot_msg_actions = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::ChatMessageActions);
+        let slot_msg_footer = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::ChatMessageFooter);
+        let slot_notif = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::NotificationsItems);
+        let slot_settings = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::SettingsSections);
+        let slot_ws_dash = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::WorkspaceDashboard);
+        let slot_ws_panels = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::WorkspacePanels);
+        let slot_comp_actions = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::ComposerActions);
+        let slot_comp_shortcuts = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::ComposerShortcuts);
+        let slot_mobile_nav = self
+            .customization_v2
+            .render_slot_for_anchor(SlotId::MobileBottomNavigation);
 
         let main_body = match &self.state.navigation.section {
             PrimarySection::Activity => format!(
@@ -2663,218 +2959,246 @@ mod wasm_entry {
         let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
             return;
         };
-        let plan = CONTROLLER.with(|c| c.borrow_mut().compute_incremental_patch());
+        let doc_visible = doc.visibility_state() == VisibilityState::Visible;
+        let plan = CONTROLLER.with(|c| {
+            let mut ctrl = c.borrow_mut();
+            ctrl.customization_v2
+                .watchdog
+                .set_app_visibility(doc_visible);
+            ctrl.compute_incremental_patch()
+        });
         if !plan.is_empty() {
+            // Apply strict-CSP theme attribute on <html> (zero inline style="...")
+            if let Some(html_el) = doc.document_element() {
+                let _ = html_el.set_attribute("data-theme", &plan.attrs.theme_id);
+            }
 
-        // Apply strict-CSP theme attribute on <html> (zero inline style="...")
-        if let Some(html_el) = doc.document_element() {
-            let _ = html_el.set_attribute("data-theme", &plan.attrs.theme_id);
-        }
+            if plan.attrs_changed {
+                if let Some(root) = doc.get_element_by_id("v8-root") {
+                    let _ = root.set_attribute("data-theme", &plan.attrs.theme_id);
+                    let _ = root.set_attribute("data-form-factor", &plan.attrs.form_factor);
+                    let _ = root.set_attribute(
+                        "data-auth-state",
+                        if plan.attrs.authenticated {
+                            "authenticated"
+                        } else {
+                            "unauthenticated"
+                        },
+                    );
+                }
+                set_hidden_by_id(&doc, "v8-login-view", plan.attrs.authenticated);
+                set_hidden_by_id(&doc, "v8-shell-view", !plan.attrs.authenticated);
 
-        if plan.attrs_changed {
-            if let Some(root) = doc.get_element_by_id("v8-root") {
-                let _ = root.set_attribute("data-theme", &plan.attrs.theme_id);
-                let _ = root.set_attribute("data-form-factor", &plan.attrs.form_factor);
-                let _ = root.set_attribute(
-                    "data-auth-state",
-                    if plan.attrs.authenticated {
-                        "authenticated"
-                    } else {
-                        "unauthenticated"
-                    },
+                set_hidden_by_id(
+                    &doc,
+                    "v8-chat-section",
+                    plan.attrs.active_section_kind != "chat",
                 );
-            }
-            set_hidden_by_id(&doc, "v8-login-view", plan.attrs.authenticated);
-            set_hidden_by_id(&doc, "v8-shell-view", !plan.attrs.authenticated);
-
-            set_hidden_by_id(
-                &doc,
-                "v8-chat-section",
-                plan.attrs.active_section_kind != "chat",
-            );
-            set_hidden_by_id(
-                &doc,
-                "v8-activity",
-                plan.attrs.active_section_kind != "activity",
-            );
-            set_hidden_by_id(
-                &doc,
-                "v8-studio",
-                plan.attrs.active_section_kind != "studio",
-            );
-            set_hidden_by_id(
-                &doc,
-                "v8-workspace",
-                plan.attrs.active_section_kind != "workspace",
-            );
-
-            if let Some(ch_panel) = doc.get_element_by_id("v8-channels") {
-                let _ = ch_panel.set_attribute("data-mode", &plan.attrs.channel_panel_mode);
-            }
-            set_hidden_by_id(&doc, "v8-channels", !plan.attrs.channel_panel_visible);
-            set_hidden_by_id(&doc, "v8-history-overlay", !plan.attrs.history_open);
-
-            if let Some(side) = doc.get_element_by_id("v8-side") {
-                let _ = side.set_attribute("data-mode", &plan.attrs.right_panel_mode);
-            }
-            set_hidden_by_id(&doc, "v8-side", !plan.attrs.right_panel_open);
-
-            set_hidden_by_id(&doc, "v8-approval-badge", !plan.attrs.has_approval_badge);
-            set_hidden_by_id(&doc, "v8-takeover-badge", !plan.attrs.has_takeover_badge);
-
-            if let Some(composer) = doc.get_element_by_id("v8-composer") {
-                let _ = composer.set_attribute("data-placement", &plan.attrs.composer_placement);
-            }
-            if let Some(studio) = doc.get_element_by_id("v8-studio") {
-                let _ = studio.set_attribute(
-                    "data-wasm-enabled",
-                    if plan.attrs.studio_wasm_enabled {
-                        "true"
-                    } else {
-                        "false"
-                    },
+                set_hidden_by_id(
+                    &doc,
+                    "v8-activity",
+                    plan.attrs.active_section_kind != "activity",
                 );
-            }
-            if let Some(ts_el) = doc.get_element_by_id("v8-trusted-shell") {
-                let _ = ts_el.set_attribute(
-                    "data-cui-t18-locked",
-                    if plan.attrs.cui_t18_locked {
-                        "true"
-                    } else {
-                        "false"
-                    },
+                set_hidden_by_id(
+                    &doc,
+                    "v8-studio",
+                    plan.attrs.active_section_kind != "studio",
                 );
-            }
-            set_hidden_by_id(&doc, "v8-new-space-form", !plan.attrs.new_space_form_open);
-            set_hidden_by_id(
-                &doc,
-                "v8-new-channel-form",
-                !plan.attrs.new_channel_form_open,
-            );
-            if let Some(btn) = doc.get_element_by_id("btn-login-submit") {
-                if plan.attrs.login_busy {
-                    let _ = btn.set_attribute("disabled", "");
-                } else {
-                    let _ = btn.remove_attribute("disabled");
+                set_hidden_by_id(
+                    &doc,
+                    "v8-workspace",
+                    plan.attrs.active_section_kind != "workspace",
+                );
+
+                if let Some(ch_panel) = doc.get_element_by_id("v8-channels") {
+                    let _ = ch_panel.set_attribute("data-mode", &plan.attrs.channel_panel_mode);
+                }
+                set_hidden_by_id(&doc, "v8-channels", !plan.attrs.channel_panel_visible);
+                set_hidden_by_id(&doc, "v8-history-overlay", !plan.attrs.history_open);
+
+                if let Some(side) = doc.get_element_by_id("v8-side") {
+                    let _ = side.set_attribute("data-mode", &plan.attrs.right_panel_mode);
+                }
+                set_hidden_by_id(&doc, "v8-side", !plan.attrs.right_panel_open);
+
+                set_hidden_by_id(&doc, "v8-approval-badge", !plan.attrs.has_approval_badge);
+                set_hidden_by_id(&doc, "v8-takeover-badge", !plan.attrs.has_takeover_badge);
+
+                if let Some(composer) = doc.get_element_by_id("v8-composer") {
+                    let _ =
+                        composer.set_attribute("data-placement", &plan.attrs.composer_placement);
+                }
+                if let Some(studio) = doc.get_element_by_id("v8-studio") {
+                    let _ = studio.set_attribute(
+                        "data-wasm-enabled",
+                        if plan.attrs.studio_wasm_enabled {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    );
+                }
+                if let Some(ts_el) = doc.get_element_by_id("v8-trusted-shell") {
+                    let _ = ts_el.set_attribute(
+                        "data-cui-t18-locked",
+                        if plan.attrs.cui_t18_locked {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    );
+                }
+                set_hidden_by_id(&doc, "v8-new-space-form", !plan.attrs.new_space_form_open);
+                set_hidden_by_id(
+                    &doc,
+                    "v8-new-channel-form",
+                    !plan.attrs.new_channel_form_open,
+                );
+                set_hidden_by_id(
+                    &doc,
+                    "v8-v2-confirm-modal",
+                    !plan.attrs.v2_confirm_modal_open,
+                );
+                if let Some(btn) = doc.get_element_by_id("btn-login-submit") {
+                    if plan.attrs.login_busy {
+                        let _ = btn.set_attribute("disabled", "");
+                    } else {
+                        let _ = btn.remove_attribute("disabled");
+                    }
                 }
             }
-        }
 
-        let focused_aria_tab: Option<(&'static str, String)> = doc
-            .active_element()
-            .filter(|ae| ae.get_attribute("role").as_deref() == Some("tab"))
-            .and_then(|ae| {
-                if let Some(v) = ae.get_attribute("data-workspace-tab") {
-                    Some(("data-workspace-tab", v))
-                } else if let Some(v) = ae.get_attribute("data-console-subtab") {
-                    Some(("data-console-subtab", v))
-                } else if let Some(v) = ae.get_attribute("data-activity-filter") {
-                    Some(("data-activity-filter", v))
-                } else {
-                    None
-                }
-            });
-        let focused_ws_input: Option<(String, String, Option<u32>, Option<u32>)> =
-            doc.active_element().and_then(|ae| {
-                let id = ae.id();
-                if id.is_empty() || id == "v8-input" {
-                    return None;
-                }
-                if let Ok(inp) = ae.clone().dyn_into::<HtmlInputElement>() {
-                    let kind = inp.type_();
-                    if matches!(
-                        kind.as_str(),
-                        "password" | "file" | "checkbox" | "radio" | "button" | "submit" | "reset" | "hidden"
-                    ) {
+            let focused_aria_tab: Option<(&'static str, String)> = doc
+                .active_element()
+                .filter(|ae| ae.get_attribute("role").as_deref() == Some("tab"))
+                .and_then(|ae| {
+                    if let Some(v) = ae.get_attribute("data-workspace-tab") {
+                        Some(("data-workspace-tab", v))
+                    } else if let Some(v) = ae.get_attribute("data-console-subtab") {
+                        Some(("data-console-subtab", v))
+                    } else if let Some(v) = ae.get_attribute("data-activity-filter") {
+                        Some(("data-activity-filter", v))
+                    } else {
+                        None
+                    }
+                });
+            let focused_ws_input: Option<(String, String, Option<u32>, Option<u32>)> =
+                doc.active_element().and_then(|ae| {
+                    let id = ae.id();
+                    if id.is_empty() || id == "v8-input" {
                         return None;
                     }
-                    let val = inp.value();
-                    let sel_start = inp.selection_start().ok().flatten();
-                    let sel_end = inp.selection_end().ok().flatten();
-                    return Some((id, val, sel_start, sel_end));
-                } else if let Ok(ta) = ae.dyn_into::<HtmlTextAreaElement>() {
-                    let val = ta.value();
-                    let sel_start = ta.selection_start().ok().flatten();
-                    let sel_end = ta.selection_end().ok().flatten();
-                    return Some((id, val, sel_start, sel_end));
-                }
-                None
-            });
-        for (region, content) in plan.changed_regions {
-            if let Some(el) = doc.get_element_by_id(region.element_id()) {
-                if region.is_text_only() {
-                    el.set_text_content(Some(&content));
-                } else {
-                    el.set_inner_html(&content);
-                }
-            }
-        }
-        if let Some((ref inp_id, ref inp_val, sel_start, sel_end)) = focused_ws_input
-            && let Some(el) = doc.get_element_by_id(inp_id)
-        {
-            if let Ok(inp) = el.clone().dyn_into::<HtmlInputElement>() {
-                if inp.value() != *inp_val {
-                    inp.set_value(inp_val);
-                }
-                let _ = inp.focus();
-                if let (Some(s), Some(e)) = (sel_start, sel_end) {
-                    let _ = inp.set_selection_range(s, e);
-                }
-            } else if let Ok(ta) = el.dyn_into::<HtmlTextAreaElement>() {
-                if ta.value() != *inp_val {
-                    ta.set_value(inp_val);
-                }
-                let _ = ta.focus();
-                if let (Some(s), Some(e)) = (sel_start, sel_end) {
-                    let _ = ta.set_selection_range(s, e);
+                    if let Ok(inp) = ae.clone().dyn_into::<HtmlInputElement>() {
+                        let kind = inp.type_();
+                        if matches!(
+                            kind.as_str(),
+                            "password"
+                                | "file"
+                                | "checkbox"
+                                | "radio"
+                                | "button"
+                                | "submit"
+                                | "reset"
+                                | "hidden"
+                        ) {
+                            return None;
+                        }
+                        let val = inp.value();
+                        let sel_start = inp.selection_start().ok().flatten();
+                        let sel_end = inp.selection_end().ok().flatten();
+                        return Some((id, val, sel_start, sel_end));
+                    } else if let Ok(ta) = ae.dyn_into::<HtmlTextAreaElement>() {
+                        let val = ta.value();
+                        let sel_start = ta.selection_start().ok().flatten();
+                        let sel_end = ta.selection_end().ok().flatten();
+                        return Some((id, val, sel_start, sel_end));
+                    }
+                    None
+                });
+            for (region, content) in plan.changed_regions {
+                if let Some(el) = doc.get_element_by_id(region.element_id()) {
+                    if region.is_text_only() {
+                        el.set_text_content(Some(&content));
+                    } else {
+                        el.set_inner_html(&content);
+                    }
                 }
             }
-        }
-        if let Some((tab_attr, tab_key)) = focused_aria_tab
-            && doc.active_element().and_then(|ae| ae.get_attribute("role")).as_deref() != Some("tab")
-            && !tab_key.contains('"')
-            && !tab_key.contains('\\')
-            && let Ok(Some(tab_el)) = doc.query_selector(&format!(
-                "[role=\"tab\"][{tab_attr}=\"{tab_key}\"]"
-            ))
-            && let Ok(html_tab) = tab_el.dyn_into::<HtmlElement>()
-        {
-            let _ = html_tab.focus();
-        }
+            if let Some((ref inp_id, ref inp_val, sel_start, sel_end)) = focused_ws_input
+                && let Some(el) = doc.get_element_by_id(inp_id)
+            {
+                if let Ok(inp) = el.clone().dyn_into::<HtmlInputElement>() {
+                    if inp.value() != *inp_val {
+                        inp.set_value(inp_val);
+                    }
+                    let _ = inp.focus();
+                    if let (Some(s), Some(e)) = (sel_start, sel_end) {
+                        let _ = inp.set_selection_range(s, e);
+                    }
+                } else if let Ok(ta) = el.dyn_into::<HtmlTextAreaElement>() {
+                    if ta.value() != *inp_val {
+                        ta.set_value(inp_val);
+                    }
+                    let _ = ta.focus();
+                    if let (Some(s), Some(e)) = (sel_start, sel_end) {
+                        let _ = ta.set_selection_range(s, e);
+                    }
+                }
+            }
+            if let Some((tab_attr, tab_key)) = focused_aria_tab
+                && doc
+                    .active_element()
+                    .and_then(|ae| ae.get_attribute("role"))
+                    .as_deref()
+                    != Some("tab")
+                && !tab_key.contains('"')
+                && !tab_key.contains('\\')
+                && let Ok(Some(tab_el)) =
+                    doc.query_selector(&format!("[role=\"tab\"][{tab_attr}=\"{tab_key}\"]"))
+                && let Ok(html_tab) = tab_el.dyn_into::<HtmlElement>()
+            {
+                let _ = html_tab.focus();
+            }
         }
 
         // Sync safe-mode, theme-id, confirm-dialog inert/focus, and per-target draft value
-        let (safe_mode, safe_reason, theme_id, has_confirm, draft_to_apply) = CONTROLLER.with(|c| {
-            let mut ctrl = c.borrow_mut();
-            let sm = ctrl.state.workspace.safe_start.safe_mode
-                || ctrl.state.workspace.safe_start.emergency_stopped;
-            let sr = ctrl
-                .state
-                .workspace
-                .safe_start
-                .last_recovery_reason
-                .clone()
-                .unwrap_or_else(|| "safe_mode".to_owned());
-            let tid = format!("builtin.{}", ctrl.theme_preset.id());
-            let hc = ctrl.state.workspace.pending_confirmation.is_some();
-            let cur_key = format!(
-                "{:?}:{:?}",
-                ctrl.state.chat.channel_id, ctrl.state.chat.thread_id
-            );
-            let draft_sync = if ctrl.last_synced_draft_key.as_deref() != Some(cur_key.as_str()) {
-                if let Some(prev_key) = ctrl.last_synced_draft_key.take() {
-                    let prev_draft = ctrl.state.chat.draft_text.clone();
-                    ctrl.target_drafts.insert(prev_key, prev_draft);
-                }
-                let restored = ctrl.target_drafts.get(&cur_key).cloned().unwrap_or_default();
-                ctrl.state.chat.draft_text = restored.clone();
-                ctrl.last_synced_draft_key = Some(cur_key);
-                Some(restored)
-            } else {
-                None
-            };
-            (sm, sr, tid, hc, draft_sync)
-        });
+        let (safe_mode, safe_reason, theme_id, has_confirm, draft_to_apply) =
+            CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                let sm = ctrl.state.workspace.safe_start.safe_mode
+                    || ctrl.state.workspace.safe_start.emergency_stopped;
+                let sr = ctrl
+                    .state
+                    .workspace
+                    .safe_start
+                    .last_recovery_reason
+                    .clone()
+                    .unwrap_or_else(|| "safe_mode".to_owned());
+                let tid = format!("builtin.{}", ctrl.theme_preset.id());
+                let hc = ctrl.state.workspace.pending_confirmation.is_some();
+                let cur_key = format!(
+                    "{:?}:{:?}",
+                    ctrl.state.chat.channel_id, ctrl.state.chat.thread_id
+                );
+                let draft_sync = if ctrl.last_synced_draft_key.as_deref() != Some(cur_key.as_str())
+                {
+                    if let Some(prev_key) = ctrl.last_synced_draft_key.take() {
+                        let prev_draft = ctrl.state.chat.draft_text.clone();
+                        ctrl.target_drafts.insert(prev_key, prev_draft);
+                    }
+                    let restored = ctrl
+                        .target_drafts
+                        .get(&cur_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    ctrl.state.chat.draft_text = restored.clone();
+                    ctrl.last_synced_draft_key = Some(cur_key);
+                    Some(restored)
+                } else {
+                    None
+                };
+                (sm, sr, tid, hc, draft_sync)
+            });
         if let Some(root) = doc.get_element_by_id("v8-root") {
             let _ = root.set_attribute("data-safe-mode", if safe_mode { "true" } else { "false" });
             let _ = root.set_attribute("data-theme-id", &theme_id);
@@ -2896,9 +3220,7 @@ mod wasm_entry {
                 }
             }
         }
-        if has_confirm
-            && let Some(dlg) = doc.get_element_by_id("v8-workspace-confirm-dialog")
-        {
+        if has_confirm && let Some(dlg) = doc.get_element_by_id("v8-workspace-confirm-dialog") {
             let active_in_dlg = doc
                 .active_element()
                 .map(|ae| dlg.contains(Some(&ae)))
@@ -2938,7 +3260,7 @@ mod wasm_entry {
             return;
         };
         let Some(btn) = target
-            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
+            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-confirm-approve], [data-v2-confirm-cancel], [data-v2-watchdog-recover], [data-v2-action], [data-v2-capability], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
             .ok()
             .flatten()
         else {
@@ -3018,7 +3340,12 @@ mod wasm_entry {
                             .map(|ch| !ch.pinned)
                             .unwrap_or(true)
                     });
-                    wasm_net::spawn_patch_chat(cid, serde_json::json!({"pinned": next_pinned}).to_string(), with_controller, patch_dom);
+                    wasm_net::spawn_patch_chat(
+                        cid,
+                        serde_json::json!({"pinned": next_pinned}).to_string(),
+                        with_controller,
+                        patch_dom,
+                    );
                 }
                 "toggle_archive" => {
                     let next_arch = CONTROLLER.with(|c| {
@@ -3031,7 +3358,12 @@ mod wasm_entry {
                             .map(|ch| !ch.archived)
                             .unwrap_or(true)
                     });
-                    wasm_net::spawn_patch_chat(cid, serde_json::json!({"archived": next_arch}).to_string(), with_controller, patch_dom);
+                    wasm_net::spawn_patch_chat(
+                        cid,
+                        serde_json::json!({"archived": next_arch}).to_string(),
+                        with_controller,
+                        patch_dom,
+                    );
                 }
                 "rename_open" => {
                     CONTROLLER.with(|c| {
@@ -3072,7 +3404,13 @@ mod wasm_entry {
             patch_dom();
             if let Some(channel_id) = ch_id {
                 let title = format!("Branch from {}", &msg_id[..msg_id.len().min(12)]);
-                wasm_net::spawn_create_thread(channel_id, title, Some(msg_id), with_controller, patch_dom);
+                wasm_net::spawn_create_thread(
+                    channel_id,
+                    title,
+                    Some(msg_id),
+                    with_controller,
+                    patch_dom,
+                );
             }
             return;
         }
@@ -3080,7 +3418,13 @@ mod wasm_entry {
             let ch_id = CONTROLLER.with(|c| c.borrow().state.chat.channel_id.clone());
             if let Some(channel_id) = ch_id {
                 let name = format!("Space from {}", &msg_id[..msg_id.len().min(8)]);
-                wasm_net::spawn_create_space_proposal(channel_id, msg_id, name, with_controller, patch_dom);
+                wasm_net::spawn_create_space_proposal(
+                    channel_id,
+                    msg_id,
+                    name,
+                    with_controller,
+                    patch_dom,
+                );
             }
             return;
         }
@@ -3446,9 +3790,15 @@ mod wasm_entry {
                 (
                     p,
                     ctrl.customization_v2.studio.base_release_id.clone(),
-                    ctrl.customization_v2.studio.expected_base_artifact_sha256.clone(),
+                    ctrl.customization_v2
+                        .studio
+                        .expected_base_artifact_sha256
+                        .clone(),
                     ctrl.customization_v2.studio.candidate_release_id.clone(),
-                    ctrl.customization_v2.studio.candidate_artifact_sha256.clone(),
+                    ctrl.customization_v2
+                        .studio
+                        .candidate_artifact_sha256
+                        .clone(),
                     rev,
                 )
             });
@@ -3506,7 +3856,13 @@ mod wasm_entry {
                             .clone()
                     });
                     if !rid.is_empty() && !sha.is_empty() {
-                        wasm_net::spawn_v2_release_approve(rid, sha, caps, with_controller, patch_dom);
+                        wasm_net::spawn_v2_release_approve(
+                            rid,
+                            sha,
+                            caps,
+                            with_controller,
+                            patch_dom,
+                        );
                     }
                 }
                 "activate" => {
@@ -3536,11 +3892,23 @@ mod wasm_entry {
         }
         if let Some(mgr_action) = btn.get_attribute("data-v2-mgr-action") {
             let ext_id = btn.get_attribute("data-v2-ext").filter(|s| !s.is_empty());
-            let rel_id_attr = btn.get_attribute("data-release-id").filter(|s| !s.is_empty());
+            let rel_id_attr = btn
+                .get_attribute("data-release-id")
+                .filter(|s| !s.is_empty());
             let (cfg_rev, rev_epoch, device_id, safe_active, inst_info) = CONTROLLER.with(|c| {
                 let ctrl = c.borrow();
-                let rev = ctrl.customization_v2.manager.head.as_ref().map_or(1, |h| h.config_revision);
-                let epoch = ctrl.customization_v2.manager.head.as_ref().map_or(1, |h| h.revocation_epoch);
+                let rev = ctrl
+                    .customization_v2
+                    .manager
+                    .head
+                    .as_ref()
+                    .map_or(1, |h| h.config_revision);
+                let epoch = ctrl
+                    .customization_v2
+                    .manager
+                    .head
+                    .as_ref()
+                    .map_or(1, |h| h.revocation_epoch);
                 let info = ext_id.as_deref().and_then(|eid| {
                     ctrl.customization_v2
                         .manager
@@ -3578,15 +3946,28 @@ mod wasm_entry {
                     if let Some(eid) = ext_id {
                         let currently_enabled = inst_info.as_ref().is_none_or(|(en, _)| *en);
                         if currently_enabled || mgr_action == "disable" {
-                            wasm_net::spawn_v2_extension_disable(eid, cfg_rev, with_controller, patch_dom);
-                        } else if let Some(rid) = rel_id_attr.or_else(|| inst_info.and_then(|(_, r)| r)) {
+                            wasm_net::spawn_v2_extension_disable(
+                                eid,
+                                cfg_rev,
+                                with_controller,
+                                patch_dom,
+                            );
+                        } else if let Some(rid) =
+                            rel_id_attr.or_else(|| inst_info.and_then(|(_, r)| r))
+                        {
                             let sha = CONTROLLER.with(|c| {
                                 c.borrow()
                                     .customization_v2
                                     .resolve_extension_artifact_sha256(&eid, Some(&rid))
                             });
                             if let Some(sha) = sha {
-                                wasm_net::spawn_v2_release_activate(rid, sha, cfg_rev, with_controller, patch_dom);
+                                wasm_net::spawn_v2_release_activate(
+                                    rid,
+                                    sha,
+                                    cfg_rev,
+                                    with_controller,
+                                    patch_dom,
+                                );
                             } else {
                                 CONTROLLER.with(|c| {
                                     c.borrow_mut().customization_v2.fail_pending(&format!(
@@ -3622,7 +4003,8 @@ mod wasm_entry {
                     }
                 }
                 "install-pkg" | "install_pkg" => {
-                    if let Some(pkg_id) = btn.get_attribute("data-pkg-id").filter(|s| !s.is_empty()) {
+                    if let Some(pkg_id) = btn.get_attribute("data-pkg-id").filter(|s| !s.is_empty())
+                    {
                         wasm_net::spawn_v2_marketplace_install(pkg_id, with_controller, patch_dom);
                     }
                 }
@@ -3645,7 +4027,10 @@ mod wasm_entry {
                 }
                 other => {
                     CONTROLLER.with(|c| {
-                        let _ = c.borrow_mut().customization_v2.handle_safe_mode_action(other);
+                        let _ = c
+                            .borrow_mut()
+                            .customization_v2
+                            .handle_safe_mode_action(other);
                     });
                     patch_dom();
                 }
@@ -3654,7 +4039,33 @@ mod wasm_entry {
         }
         if let Some(bisect_action) = btn.get_attribute("data-v2-bisect-action") {
             CONTROLLER.with(|c| {
-                let _ = c.borrow_mut().customization_v2.handle_bisect_action(&bisect_action);
+                let _ = c
+                    .borrow_mut()
+                    .customization_v2
+                    .handle_bisect_action(&bisect_action);
+            });
+            patch_dom();
+            return;
+        }
+        if btn.get_attribute("data-v2-confirm-approve").is_some() {
+            wasm_net::spawn_v2_capability_confirm_and_execute(with_controller, patch_dom);
+            return;
+        }
+        if btn.get_attribute("data-v2-confirm-cancel").is_some() {
+            CONTROLLER.with(|c| {
+                c.borrow_mut()
+                    .customization_v2
+                    .cancel_pending_confirmation();
+            });
+            patch_dom();
+            return;
+        }
+        if let Some(recover_ext_id) = btn.get_attribute("data-v2-watchdog-recover") {
+            CONTROLLER.with(|c| {
+                let _ = c
+                    .borrow_mut()
+                    .customization_v2
+                    .recover_quarantined_extension(&recover_ext_id);
             });
             patch_dom();
             return;
@@ -3662,6 +4073,8 @@ mod wasm_entry {
         if let Some(cap_action) = btn
             .get_attribute("data-v2-ext-action")
             .or_else(|| btn.get_attribute("data-v2-slot-action"))
+            .or_else(|| btn.get_attribute("data-v2-action"))
+            .or_else(|| btn.get_attribute("data-v2-capability"))
             .or_else(|| {
                 if btn.get_attribute("data-ext-id").is_some()
                     || btn.get_attribute("data-v2-ext").is_some()
@@ -3675,39 +4088,144 @@ mod wasm_entry {
             let ext_id = btn
                 .get_attribute("data-v2-ext")
                 .or_else(|| btn.get_attribute("data-ext-id"))
+                .or_else(|| {
+                    btn.closest("[data-v2-ext], [data-ext-id]")
+                        .ok()
+                        .flatten()
+                        .and_then(|el| {
+                            el.get_attribute("data-v2-ext")
+                                .or_else(|| el.get_attribute("data-ext-id"))
+                        })
+                })
                 .unwrap_or_else(|| "extension.unknown".to_owned());
-            let rel_id_opt = btn.get_attribute("data-release-id").filter(|s| !s.is_empty());
-            let (sha_opt, rev_epoch) = CONTROLLER.with(|c| {
+            let rel_id_opt = btn
+                .get_attribute("data-release-id")
+                .filter(|s| !s.is_empty());
+            let msg_id_opt = btn
+                .get_attribute("data-v2-message-id")
+                .or_else(|| {
+                    btn.closest("[data-v2-message-id], [data-message-id], [data-msg-id]")
+                        .ok()
+                        .flatten()
+                        .and_then(|el| {
+                            el.get_attribute("data-v2-message-id")
+                                .or_else(|| el.get_attribute("data-message-id"))
+                                .or_else(|| el.get_attribute("data-msg-id"))
+                        })
+                })
+                .filter(|s| !s.is_empty());
+
+            // Sync live composer input value so ActionExecutionContext has fresh composer_text
+            if let Some(input_el) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id("v8-input"))
+                .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
+            {
+                let live_val = input_el.value();
+                CONTROLLER.with(|c| {
+                    let mut ctrl = c.borrow_mut();
+                    if ctrl.state.chat.draft_text != live_val {
+                        let _ = ctrl.dispatch(Action::UpdateDraft { text: live_val });
+                    }
+                });
+            }
+
+            let resolved = CONTROLLER.with(|c| {
                 let ctrl = c.borrow();
+                let ctx = ctrl.build_action_execution_context(
+                    &ext_id,
+                    msg_id_opt.as_deref(),
+                    BTreeMap::new(),
+                );
+                let target_res =
+                    ctrl.customization_v2
+                        .resolve_action_for_extension(&ext_id, &cap_action, &ctx);
                 let sha = ctrl
                     .customization_v2
                     .resolve_extension_artifact_sha256(&ext_id, rel_id_opt.as_deref());
-                let epoch = ctrl
+                let cfg_rev = ctrl
+                    .customization_v2
+                    .manager
+                    .head
+                    .as_ref()
+                    .map(|h| h.config_revision as i64);
+                let rev_epoch = ctrl
                     .customization_v2
                     .manager
                     .head
                     .as_ref()
                     .map_or(1, |h| h.revocation_epoch);
-                (sha, epoch)
-            });
-            if let Some(sha) = sha_opt {
-                wasm_net::spawn_v2_capability_execute(
-                    ext_id,
-                    sha,
-                    cap_action,
-                    rev_epoch,
-                    serde_json::json!({}),
-                    true,
-                    with_controller,
-                    patch_dom,
-                );
-            } else {
-                CONTROLLER.with(|c| {
-                    c.borrow_mut().customization_v2.fail_pending(&format!(
-                        "Blocked capability '{cap_action}' for '{ext_id}': no verified installed release digest"
-                    ));
+                let scope_key = msg_id_opt.as_deref().map(|mid| {
+                    let chat_id = ctrl
+                        .state
+                        .chat
+                        .channel_id
+                        .clone()
+                        .or_else(|| match &ctrl.state.navigation.section {
+                            PrimarySection::PersonalChat { chat_id, .. } => Some(chat_id.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "default-chat".to_owned());
+                    client_transport::client_ui_model::MessageExtensionScopeKey::new(
+                        ctrl.state.session.scope.session_epoch,
+                        chat_id,
+                        mid,
+                    )
                 });
-                patch_dom();
+                (target_res, sha, cfg_rev, rev_epoch, scope_key)
+            });
+
+            match resolved.0 {
+                Ok(client_core::CapabilityExecutionTarget::LocalUiAction(effect)) => {
+                    let is_insert = matches!(
+                        effect,
+                        client_core::LocalUiActionEffect::InsertComposerText { .. }
+                    );
+                    let updated_val =
+                        CONTROLLER.with(|c| c.borrow_mut().execute_local_ui_effect(effect));
+                    if is_insert
+                        && let Some(input_el) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.get_element_by_id("v8-input"))
+                            .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
+                    {
+                        input_el.set_value(&updated_val);
+                    }
+                    patch_dom();
+                }
+                Ok(client_core::CapabilityExecutionTarget::ServerCapability {
+                    capability_id,
+                    payload,
+                    ..
+                }) => {
+                    if let Some(sha) = resolved.1 {
+                        wasm_net::spawn_v2_capability_execute(
+                            ext_id,
+                            sha,
+                            capability_id,
+                            resolved.2,
+                            resolved.3,
+                            payload,
+                            None,
+                            resolved.4,
+                            with_controller,
+                            patch_dom,
+                        );
+                    } else {
+                        CONTROLLER.with(|c| {
+                            c.borrow_mut().customization_v2.fail_pending(&format!(
+                                "Blocked capability '{capability_id}' for '{ext_id}': no verified installed release digest"
+                            ));
+                        });
+                        patch_dom();
+                    }
+                }
+                Err(err) => {
+                    CONTROLLER.with(|c| {
+                        c.borrow_mut().customization_v2.fail_pending(&err);
+                    });
+                    patch_dom();
+                }
             }
             return;
         }
@@ -3909,7 +4427,9 @@ mod wasm_entry {
             wasm_net::spawn_device_emergency_stop(with_controller, patch_dom);
             return;
         }
-        if btn.get_attribute("data-console-reconcile-unresolved").is_some()
+        if btn
+            .get_attribute("data-console-reconcile-unresolved")
+            .is_some()
             || btn.id() == "v8-reconcile-unresolved-btn"
         {
             wasm_net::spawn_reconcile_unresolved_operations(with_controller, patch_dom);
@@ -3934,8 +4454,9 @@ mod wasm_entry {
                     return None;
                 };
                 let Ok(serialized) = serde_json::to_string(intent) else {
-                    ctrl.state.workspace.error_banner =
-                        Some("confirmation integrity failed: unable to serialize intent".to_owned());
+                    ctrl.state.workspace.error_banner = Some(
+                        "confirmation integrity failed: unable to serialize intent".to_owned(),
+                    );
                     return None;
                 };
                 let computed_sha = client_transport::sha256_hex(serialized.as_bytes());
@@ -4606,7 +5127,9 @@ mod wasm_entry {
                 if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                     let read_input = |el_id: &str| -> String {
                         doc.get_element_by_id(el_id)
-                            .and_then(|el| js_sys::Reflect::get(&el, &JsValue::from_str("value")).ok())
+                            .and_then(|el| {
+                                js_sys::Reflect::get(&el, &JsValue::from_str("value")).ok()
+                            })
                             .and_then(|v| v.as_string())
                             .unwrap_or_default()
                             .trim()
@@ -4624,12 +5147,13 @@ mod wasm_entry {
                                 draft.pinned_version = version.clone();
                             }
                         } else {
-                            ws.mcp_upgrade_draft = Some(client_core::product_workspace::McpUpgradeDraft {
-                                provider_id: target_id.clone(),
-                                endpoint_url: endpoint.clone(),
-                                pinned_version: version.clone(),
-                                discovered: None,
-                            });
+                            ws.mcp_upgrade_draft =
+                                Some(client_core::product_workspace::McpUpgradeDraft {
+                                    provider_id: target_id.clone(),
+                                    endpoint_url: endpoint.clone(),
+                                    pinned_version: version.clone(),
+                                    discovered: None,
+                                });
                         }
                     });
                     match crate::workspace_contracts::build_mcp_discover_request(&endpoint) {
@@ -4691,9 +5215,23 @@ mod wasm_entry {
                     )
                 });
                 if !binding_id.is_empty() {
-                    let t = if title.is_empty() { "Manual Notification".to_owned() } else { title };
-                    let s = if summary.is_empty() { "Dry-run preview".to_owned() } else { summary };
-                    wasm_net::spawn_notify_manual_dryrun(binding_id, t, s, with_controller, patch_dom);
+                    let t = if title.is_empty() {
+                        "Manual Notification".to_owned()
+                    } else {
+                        title
+                    };
+                    let s = if summary.is_empty() {
+                        "Dry-run preview".to_owned()
+                    } else {
+                        summary
+                    };
+                    wasm_net::spawn_notify_manual_dryrun(
+                        binding_id,
+                        t,
+                        s,
+                        with_controller,
+                        patch_dom,
+                    );
                 }
                 return;
             }
@@ -4827,7 +5365,11 @@ mod wasm_entry {
                 match crate::workspace_contracts::build_approval_decision_request(
                     decision,
                     rec_ver,
-                    if sha.trim().is_empty() { None } else { Some(sha.as_str()) },
+                    if sha.trim().is_empty() {
+                        None
+                    } else {
+                        Some(sha.as_str())
+                    },
                 ) {
                     Ok(v) => Some(v.to_string()),
                     Err(err) => {
@@ -5111,12 +5653,13 @@ mod wasm_entry {
                 let git_ref = read_input(&doc, "v8-skill-github-ref");
                 clear_input(&doc, "v8-skill-github-url");
                 clear_input(&doc, "v8-skill-github-ref");
-                let locator = if git_ref.is_empty() { url } else { format!("{url}@{git_ref}") };
+                let locator = if git_ref.is_empty() {
+                    url
+                } else {
+                    format!("{url}@{git_ref}")
+                };
                 match crate::workspace_contracts::build_skill_ingest_source_request(
-                    "github",
-                    &locator,
-                    None,
-                    None,
+                    "github", &locator, None, None,
                 ) {
                     Ok(body_val) => {
                         wasm_net::spawn_workspace_json_post(
@@ -5154,7 +5697,10 @@ mod wasm_entry {
                         if !ver.trim().is_empty()
                             && let Some(obj) = body_val.as_object_mut()
                         {
-                            obj.insert("version".to_owned(), serde_json::Value::String(ver.trim().to_owned()));
+                            obj.insert(
+                                "version".to_owned(),
+                                serde_json::Value::String(ver.trim().to_owned()),
+                            );
                         }
                         clear_input(&doc, "v8-skill-clawhub-owner");
                         clear_input(&doc, "v8-skill-clawhub-slug");
@@ -5262,10 +5808,20 @@ mod wasm_entry {
                 let auth_mode = read_input(&doc, "v8-mcp-auth-mode");
                 let provider_id: String = name
                     .chars()
-                    .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '-' })
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() {
+                            ch.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
                     .collect();
                 let provider_id = provider_id.trim_matches('-').to_owned();
-                let provider_id = if provider_id.len() < 3 { format!("mcp-{provider_id}") } else { provider_id };
+                let provider_id = if provider_id.len() < 3 {
+                    format!("mcp-{provider_id}")
+                } else {
+                    provider_id
+                };
                 let discovered_tools_json = CONTROLLER.with(|c| {
                     let ws = &c.borrow().state.workspace;
                     if !ws.mcp_discovered_tools_json.is_empty() {
@@ -5283,7 +5839,11 @@ mod wasm_entry {
                     &provider_id,
                     &name,
                     &url,
-                    if pinned_ver.is_empty() { "1.0.0" } else { &pinned_ver },
+                    if pinned_ver.is_empty() {
+                        "1.0.0"
+                    } else {
+                        &pinned_ver
+                    },
                     auth_mode_opt,
                     discovered_tools_json.as_deref(),
                 ) {
@@ -5323,7 +5883,10 @@ mod wasm_entry {
                     Ok(body_val) => {
                         wasm_net::spawn_workspace_json_post(
                             "mcp_credentials".to_owned(),
-                            client_transport::routes::route_mcp_provider_action(&pid, "credentials"),
+                            client_transport::routes::route_mcp_provider_action(
+                                &pid,
+                                "credentials",
+                            ),
                             body_val.to_string(),
                             "marketplace",
                             with_controller,
@@ -5549,10 +6112,9 @@ mod wasm_entry {
                             .map(|t| t.goal_revision.max(1))
                             .unwrap_or(1)
                     });
-                    let Ok(body_val) = crate::workspace_contracts::build_task_steer_request(
-                        &msg,
-                        expected_rev,
-                    ) else {
+                    let Ok(body_val) =
+                        crate::workspace_contracts::build_task_steer_request(&msg, expected_rev)
+                    else {
                         return;
                     };
                     let body = body_val.to_string();
@@ -5574,10 +6136,14 @@ mod wasm_entry {
                 let recipient = read_input(&doc, "v8-memory-consent-recipient");
                 clear_input(&doc, "v8-memory-consent-recipient");
                 if client_transport::routes::validate_segment(&recipient).is_ok() {
-                    let body = serde_json::json!({ "granted": true, "scope": recipient }).to_string();
+                    let body =
+                        serde_json::json!({ "granted": true, "scope": recipient }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "memory_consent".to_owned(),
-                        format!("{}/{recipient}", client_transport::routes::ROUTE_MEMORY_CONSENTS),
+                        format!(
+                            "{}/{recipient}",
+                            client_transport::routes::ROUTE_MEMORY_CONSENTS
+                        ),
                         body,
                         "console",
                         with_controller,
@@ -5599,7 +6165,8 @@ mod wasm_entry {
                     && !key.is_empty()
                     && !val.is_empty()
                 {
-                    let body = serde_json::json!({ "key": key, "value": val, "content": val }).to_string();
+                    let body =
+                        serde_json::json!({ "key": key, "value": val, "content": val }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "memory_create".to_owned(),
                         client_transport::routes::route_task_memory(&tid),
@@ -5641,7 +6208,12 @@ mod wasm_entry {
                     c.borrow_mut().renaming_chat_id = None;
                 });
                 if !new_title.is_empty() {
-                    wasm_net::spawn_patch_chat(cid, serde_json::json!({"title": new_title}).to_string(), with_controller, patch_dom);
+                    wasm_net::spawn_patch_chat(
+                        cid,
+                        serde_json::json!({"title": new_title}).to_string(),
+                        with_controller,
+                        patch_dom,
+                    );
                 } else {
                     patch_dom();
                 }
@@ -5656,13 +6228,25 @@ mod wasm_entry {
                 let model = read_input(&doc, "v8-context-policy-model");
                 let enabled_str = read_input(&doc, "v8-context-policy-enabled");
                 let verifier_mode = read_input(&doc, "v8-context-policy-mode");
-                let verifier = if verifier_mode.is_empty() { read_input(&doc, "v8-context-policy-verifier") } else { verifier_mode };
+                let verifier = if verifier_mode.is_empty() {
+                    read_input(&doc, "v8-context-policy-verifier")
+                } else {
+                    verifier_mode
+                };
                 if !task_id.is_empty() {
                     let _ = (model, enabled_str);
-                    let vmode = if verifier.is_empty() { "off".to_owned() } else { verifier };
+                    let vmode = if verifier.is_empty() {
+                        "off".to_owned()
+                    } else {
+                        verifier
+                    };
                     wasm_net::spawn_update_context_policy(
                         task_id,
-                        if recipient.is_empty() { "default".to_owned() } else { recipient },
+                        if recipient.is_empty() {
+                            "default".to_owned()
+                        } else {
+                            recipient
+                        },
                         vmode,
                         with_controller,
                         patch_dom,
@@ -5681,7 +6265,11 @@ mod wasm_entry {
                 if !title.is_empty() {
                     wasm_net::spawn_create_watch(
                         title,
-                        if prompt.is_empty() { "Monitor updates".to_owned() } else { prompt },
+                        if prompt.is_empty() {
+                            "Monitor updates".to_owned()
+                        } else {
+                            prompt
+                        },
                         None,
                         None,
                         with_controller,
@@ -5700,8 +6288,16 @@ mod wasm_entry {
                 clear_input(&doc, "v8-notify-target");
                 clear_input(&doc, "v8-notify-label");
                 if !target_val.is_empty() {
-                    let ch = if channel.is_empty() { "webhook" } else { &channel };
-                    let lbl = if label.is_empty() { target_val.clone() } else { label };
+                    let ch = if channel.is_empty() {
+                        "webhook"
+                    } else {
+                        &channel
+                    };
+                    let lbl = if label.is_empty() {
+                        target_val.clone()
+                    } else {
+                        label
+                    };
                     let dest = if ch == "webhook" {
                         serde_json::json!({ "url": target_val })
                     } else {
@@ -5712,7 +6308,8 @@ mod wasm_entry {
                         "label": lbl,
                         "destination": dest,
                         "consentGranted": true
-                    }).to_string();
+                    })
+                    .to_string();
                     wasm_net::spawn_workspace_json_post(
                         "notify_binding".to_owned(),
                         client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS.to_owned(),
@@ -5754,7 +6351,8 @@ mod wasm_entry {
                         "baseUrl": url,
                         "statusCode": 200,
                         "html": "<html><body></body></html>"
-                    }).to_string();
+                    })
+                    .to_string();
                     wasm_net::spawn_workspace_json_post(
                         "extraction_create".to_owned(),
                         client_transport::routes::ROUTE_WEB_EXTRACTION_ARTIFACTS.to_owned(),
@@ -5777,9 +6375,7 @@ mod wasm_entry {
                 clear_input(&doc, "v8-artifact-prompt");
                 if !title.is_empty() && !prompt.is_empty() {
                     let Ok(body_val) = crate::workspace_contracts::build_artifact_generate_request(
-                        &kind,
-                        &title,
-                        &prompt,
+                        &kind, &title, &prompt,
                     ) else {
                         return;
                     };
@@ -5821,7 +6417,10 @@ mod wasm_entry {
                         Ok(val) => {
                             wasm_net::spawn_workspace_json_post(
                                 "artifact_revise".to_owned(),
-                                format!("{}/{aid}/revise", client_transport::routes::ROUTE_ARTIFACTS_GENERATED),
+                                format!(
+                                    "{}/{aid}/revise",
+                                    client_transport::routes::ROUTE_ARTIFACTS_GENERATED
+                                ),
                                 val.to_string(),
                                 "console",
                                 with_controller,
@@ -5854,7 +6453,8 @@ mod wasm_entry {
                             "baseUrl": url,
                             "authMode": if auth.is_empty() { "api_key" } else { &auth }
                         }
-                    }).to_string();
+                    })
+                    .to_string();
                     wasm_net::spawn_workspace_json_post(
                         "connector_stage".to_owned(),
                         "/v1/connectors/manifests/stage".to_owned(),
@@ -5874,10 +6474,14 @@ mod wasm_entry {
                 let secret = read_input(&doc, "v8-connector-cred-secret");
                 clear_input(&doc, "v8-connector-cred-secret");
                 if client_transport::routes::validate_segment(&pid).is_ok() && !secret.is_empty() {
-                    let body = serde_json::json!({ "credentialType": "api_key", "apiKey": secret }).to_string();
+                    let body = serde_json::json!({ "credentialType": "api_key", "apiKey": secret })
+                        .to_string();
                     wasm_net::spawn_workspace_json_post(
                         "connector_credentials".to_owned(),
-                        format!("{}/{pid}/credentials", client_transport::routes::ROUTE_CONNECTORS),
+                        format!(
+                            "{}/{pid}/credentials",
+                            client_transport::routes::ROUTE_CONNECTORS
+                        ),
                         body,
                         "console",
                         with_controller,
@@ -5901,7 +6505,8 @@ mod wasm_entry {
                             "currency": "JPY"
                         }],
                         "targetCurrency": "JPY"
-                    }).to_string();
+                    })
+                    .to_string();
                     wasm_net::spawn_workspace_json_post(
                         "intelligence_analyze".to_owned(),
                         "/v1/intelligence/analyze".to_owned(),
@@ -5928,7 +6533,8 @@ mod wasm_entry {
                             "query": topic,
                             "isExploration": true
                         }]
-                    }).to_string();
+                    })
+                    .to_string();
                     wasm_net::spawn_workspace_json_post(
                         "intelligence_radar".to_owned(),
                         "/v1/intelligence/radar/plan".to_owned(),
@@ -5961,7 +6567,8 @@ mod wasm_entry {
                         "displayHint": url,
                         "goalTemplate": "Handle incoming webhook event",
                         "eventTypes": event_types,
-                    }).to_string();
+                    })
+                    .to_string();
                     wasm_net::spawn_workspace_json_post(
                         "event_sub_create".to_owned(),
                         client_transport::routes::ROUTE_EVENTS_SUBSCRIPTIONS.to_owned(),
@@ -5987,7 +6594,8 @@ mod wasm_entry {
                         "repository": repo,
                         "defaultBranch": "main",
                         "framework": "web",
-                    }).to_string();
+                    })
+                    .to_string();
                     wasm_net::spawn_workspace_json_post(
                         "dev_project_create".to_owned(),
                         client_transport::routes::ROUTE_DEVELOPMENT_PROJECTS.to_owned(),
@@ -6018,7 +6626,11 @@ mod wasm_entry {
                 let fname = file.name();
                 let mime = {
                     let m = file.type_();
-                    if m.is_empty() { "application/octet-stream".to_owned() } else { m }
+                    if m.is_empty() {
+                        "application/octet-stream".to_owned()
+                    } else {
+                        m
+                    }
                 };
                 let ab_promise = file.array_buffer();
                 wasm_bindgen_futures::spawn_local(async move {
@@ -6328,8 +6940,10 @@ mod wasm_entry {
                             ws.console_task_deadline_draft = s;
                             ws.last_failed_task_idempotency_key = None;
                         }),
-                        "v8-notify-send-title" => CONTROLLER.with(|c| c.borrow_mut().state.workspace.notify_draft_title = s),
-                        "v8-notify-send-body" => CONTROLLER.with(|c| c.borrow_mut().state.workspace.notify_draft_body = s),
+                        "v8-notify-send-title" => CONTROLLER
+                            .with(|c| c.borrow_mut().state.workspace.notify_draft_title = s),
+                        "v8-notify-send-body" => CONTROLLER
+                            .with(|c| c.borrow_mut().state.workspace.notify_draft_body = s),
                         _ => {}
                     }
                 }
@@ -6424,9 +7038,17 @@ mod wasm_entry {
                     if has_confirm
                         && let Some(doc) = web_sys::window().and_then(|w| w.document())
                         && let Some(dlg) = doc.get_element_by_id("v8-workspace-confirm-dialog")
-                        && let Ok(qsa_fn) = js_sys::Reflect::get(dlg.as_ref(), &JsValue::from_str("querySelectorAll"))
+                        && let Ok(qsa_fn) = js_sys::Reflect::get(
+                            dlg.as_ref(),
+                            &JsValue::from_str("querySelectorAll"),
+                        )
                         && let Ok(func) = qsa_fn.dyn_into::<js_sys::Function>()
-                        && let Ok(list_val) = func.call1(dlg.as_ref(), &JsValue::from_str("button:not([disabled]), [tabindex]:not([tabindex=\"-1\"])"))
+                        && let Ok(list_val) = func.call1(
+                            dlg.as_ref(),
+                            &JsValue::from_str(
+                                "button:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
+                            ),
+                        )
                     {
                         let nodes = js_sys::Array::from(&list_val);
                         let len = nodes.length();
@@ -6435,13 +7057,22 @@ mod wasm_entry {
                             let mut cur_idx: Option<u32> = None;
                             for i in 0..len {
                                 let n = nodes.get(i);
-                                if active.as_ref().is_some_and(|a| AsRef::<JsValue>::as_ref(a) == &n) {
+                                if active
+                                    .as_ref()
+                                    .is_some_and(|a| AsRef::<JsValue>::as_ref(a) == &n)
+                                {
                                     cur_idx = Some(i);
                                     break;
                                 }
                             }
                             let next_idx = match cur_idx {
-                                Some(i) if ev.shift_key() => if i == 0 { len - 1 } else { i - 1 },
+                                Some(i) if ev.shift_key() => {
+                                    if i == 0 {
+                                        len - 1
+                                    } else {
+                                        i - 1
+                                    }
+                                }
                                 Some(i) => (i + 1) % len,
                                 None => 0,
                             };
@@ -6457,9 +7088,13 @@ mod wasm_entry {
                     && let Some(el) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
                     && el.get_attribute("role").as_deref() == Some("tab")
                     && let Ok(Some(tablist)) = el.closest("[role=\"tablist\"]")
-                    && let Ok(qsa_fn) = js_sys::Reflect::get(tablist.as_ref(), &JsValue::from_str("querySelectorAll"))
+                    && let Ok(qsa_fn) = js_sys::Reflect::get(
+                        tablist.as_ref(),
+                        &JsValue::from_str("querySelectorAll"),
+                    )
                     && let Ok(func) = qsa_fn.dyn_into::<js_sys::Function>()
-                    && let Ok(list_val) = func.call1(tablist.as_ref(), &JsValue::from_str("[role=\"tab\"]"))
+                    && let Ok(list_val) =
+                        func.call1(tablist.as_ref(), &JsValue::from_str("[role=\"tab\"]"))
                 {
                     let tabs = js_sys::Array::from(&list_val);
                     let len = tabs.length();
@@ -6473,7 +7108,13 @@ mod wasm_entry {
                         }
                         let next_idx = match key.as_str() {
                             "ArrowRight" => (cur_idx + 1) % len,
-                            "ArrowLeft" => if cur_idx == 0 { len - 1 } else { cur_idx - 1 },
+                            "ArrowLeft" => {
+                                if cur_idx == 0 {
+                                    len - 1
+                                } else {
+                                    cur_idx - 1
+                                }
+                            }
                             "Home" => 0,
                             "End" => len - 1,
                             _ => cur_idx,
@@ -6485,10 +7126,17 @@ mod wasm_entry {
                             html_el.click();
                             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                                 let active_opt = if !tablist_id.is_empty() {
-                                    doc.get_element_by_id(&tablist_id)
-                                        .and_then(|tl| tl.query_selector("[role=\"tab\"][aria-selected=\"true\"]").ok().flatten())
+                                    doc.get_element_by_id(&tablist_id).and_then(|tl| {
+                                        tl.query_selector("[role=\"tab\"][aria-selected=\"true\"]")
+                                            .ok()
+                                            .flatten()
+                                    })
                                 } else {
-                                    doc.query_selector("[role=\"tablist\"] [role=\"tab\"][aria-selected=\"true\"]").ok().flatten()
+                                    doc.query_selector(
+                                        "[role=\"tablist\"] [role=\"tab\"][aria-selected=\"true\"]",
+                                    )
+                                    .ok()
+                                    .flatten()
                                 };
                                 if let Some(active_tab) = active_opt
                                     && let Ok(active_html) = active_tab.dyn_into::<HtmlElement>()
@@ -6779,16 +7427,19 @@ mod wasm_entry {
         arg1: Option<String>,
         arg2: Option<String>,
     ) -> Result<String, JsValue> {
-        CONTROLLER.with(|c| {
-            let mut ctrl = c.borrow_mut();
-            match category {
-                "studio" => ctrl.handle_v2_studio_action(action, arg1.as_deref(), arg2.as_deref()),
-                "manager" => ctrl.handle_v2_manager_action(action, arg1.as_deref()),
-                "safe" => ctrl.handle_v2_safe_mode_action(action),
-                "bisect" => ctrl.handle_v2_bisect_action(action),
-                other => Err(format!("unknown v2 action category: {other}")),
-            }
-        })
-        .map_err(|e| JsValue::from_str(&e))
+        CONTROLLER
+            .with(|c| {
+                let mut ctrl = c.borrow_mut();
+                match category {
+                    "studio" => {
+                        ctrl.handle_v2_studio_action(action, arg1.as_deref(), arg2.as_deref())
+                    }
+                    "manager" => ctrl.handle_v2_manager_action(action, arg1.as_deref()),
+                    "safe" => ctrl.handle_v2_safe_mode_action(action),
+                    "bisect" => ctrl.handle_v2_bisect_action(action),
+                    other => Err(format!("unknown v2 action category: {other}")),
+                }
+            })
+            .map_err(|e| JsValue::from_str(&e))
     }
 }

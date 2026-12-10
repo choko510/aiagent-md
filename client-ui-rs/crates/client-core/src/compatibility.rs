@@ -7,16 +7,14 @@
 //! - Deterministic `CompositionPlan` + `snapshot_sha256`
 //! - `cascade_impact_on_disable` & `generate_pairwise_risk_matrix`
 
-use crate::extension_host::{
-    ExtensionHost, HostSlotPolicy, SlotRenderPlan, UserSlotPreferences,
-};
+use crate::extension_host::{ExtensionHost, HostSlotPolicy, SlotRenderPlan, UserSlotPreferences};
 use client_ui_model::{
     CANONICAL_CAPABILITIES_V2, MAX_ACTIVE_EXTENSIONS_HARD, MAX_ACTIVE_EXTENSIONS_SOFT,
     MAX_EVENT_SUBSCRIPTIONS_GLOBAL, MAX_EVENT_SUBSCRIPTIONS_PER_EXT,
     MAX_EXPANDED_NODES_PER_SURFACE, MAX_GLOBAL_EXPANDED_NODES, MAX_KV_STORAGE_BYTES_PER_EXT,
     MAX_NODES_V2, ManifestV2, SCHEMA_VERSION_V1, SCHEMA_VERSION_V2, SlotId, SlotKind,
-    contrast_ratio, has_reserved_prefix, is_hex_color, is_valid_capability_id_v2, matches_req, parse_semver,
-    parse_version_req, sha256_hex,
+    contrast_ratio, has_reserved_prefix, is_hex_color, is_valid_capability_id_v2, matches_req,
+    parse_semver, parse_version_req, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -221,10 +219,7 @@ pub struct CompatibilityEngine;
 impl CompatibilityEngine {
     /// Evaluates the full enabled extension set across all 11 conflict categories and produces
     /// a deterministic `CompositionPlan` with a content-addressed `snapshot_sha256`.
-    pub fn compose(
-        candidates: &[ExtensionCandidate],
-        ctx: &CompositionContext,
-    ) -> CompositionPlan {
+    pub fn compose(candidates: &[ExtensionCandidate], ctx: &CompositionContext) -> CompositionPlan {
         let mut diagnostics: Vec<CompatibilityDiagnostic> = Vec::new();
         let enabled: Vec<&ExtensionCandidate> = candidates.iter().filter(|c| c.enabled).collect();
 
@@ -261,7 +256,9 @@ impl CompatibilityEngine {
                     .map(|c| c.manifest.extension_id.clone())
                     .collect(),
                 slot: None,
-                suggested_resolution: Some("Consider disabling unused extensions for optimal performance".to_string()),
+                suggested_resolution: Some(
+                    "Consider disabling unused extensions for optimal performance".to_string(),
+                ),
             });
         }
 
@@ -390,7 +387,9 @@ impl CompatibilityEngine {
                     severity: DiagnosticSeverity::Blocked,
                     category: ConflictCategory::ThemeContrastVisibility,
                     code: "INVALID_THEME_COLOR".to_string(),
-                    message: format!("extension '{ext_id}' specifies invalid hex color ({fg} / {bg})"),
+                    message: format!(
+                        "extension '{ext_id}' specifies invalid hex color ({fg} / {bg})"
+                    ),
                     extensions: vec![ext_id.to_string()],
                     slot: None,
                     suggested_resolution: None,
@@ -571,7 +570,10 @@ impl CompatibilityEngine {
                                 ),
                                 extensions: vec![prev.clone(), ext_id.to_string()],
                                 slot: Some(contrib.slot),
-                                suggested_resolution: Some("Choose which extension owns this shortcut or rebind".to_string()),
+                                suggested_resolution: Some(
+                                    "Choose which extension owns this shortcut or rebind"
+                                        .to_string(),
+                                ),
                             });
                         }
                     } else {
@@ -607,7 +609,9 @@ impl CompatibilityEngine {
                     ),
                     extensions: vec![ext_id.clone()],
                     slot: None,
-                    suggested_resolution: Some("Skipped on this platform with degraded fallback".to_string()),
+                    suggested_resolution: Some(
+                        "Skipped on this platform with degraded fallback".to_string(),
+                    ),
                 });
             } else {
                 platform_eligible.push(cand);
@@ -772,7 +776,9 @@ impl CompatibilityEngine {
                         ),
                         extensions: vec![ext_id.clone(), conflict_id.clone()],
                         slot: None,
-                        suggested_resolution: Some(format!("Disable either '{ext_id}' or '{conflict_id}'")),
+                        suggested_resolution: Some(format!(
+                            "Disable either '{ext_id}' or '{conflict_id}'"
+                        )),
                     });
                 }
             }
@@ -904,7 +910,10 @@ impl CompatibilityEngine {
             }
             global_subs += sub_count;
             for topic in &cand.manifest.events.subscribes {
-                topic_subscribers.entry(topic.as_str()).or_default().push(ext_id);
+                topic_subscribers
+                    .entry(topic.as_str())
+                    .or_default()
+                    .push(ext_id);
             }
         }
 
@@ -1170,7 +1179,9 @@ fn compute_plan_sha256(
     }
     buf.push_str(";slots=");
     for slot in SlotId::ALL {
-        let Some(plan) = slot_plans.get(&slot) else { continue; };
+        let Some(plan) = slot_plans.get(&slot) else {
+            continue;
+        };
         buf.push_str(slot.as_str());
         buf.push(':');
         for c in &plan.visible {

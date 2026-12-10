@@ -20,9 +20,10 @@ pub mod jni_bridge;
 pub mod render;
 pub mod worker;
 
-use crate::bridge_contract::{validate_customization_v2_bridge_json, validate_strict_bridge_json, validate_webview_bridge_json};
-use client_mobile_shell::MobilePlatform;
-use client_mobile_shell::customization_v2::MobileCustomizationV2State;
+use crate::bridge_contract::{
+    validate_customization_v2_bridge_json, validate_strict_bridge_json,
+    validate_webview_bridge_json,
+};
 use crate::render::{MobileDomPatch, MobileDomPatchTracker};
 use crate::worker::{
     AndroidTransportWorker, MAX_ATTACHMENT_UPLOAD_BYTES, WorkerCommand, WorkerEvent,
@@ -32,6 +33,8 @@ use client_core::{
     Action, AppState, ApprovalStatus, AttachmentDraft, AttachmentUploadStatus, AuthStatus, Effect,
     ObserveFreshness, PrimarySection, RightPanel, SecretString, TakeoverTrustedState, reduce,
 };
+use client_mobile_shell::MobilePlatform;
+use client_mobile_shell::customization_v2::MobileCustomizationV2State;
 use client_theme::{ThemeSnapshot, builtin_dark, builtin_light, parse_and_validate_theme};
 pub use client_transport::routes::{
     SessionInstanceId, TransportIdentityEnvelope, TransportIdentityMismatch, TransportInstanceId,
@@ -400,6 +403,10 @@ pub enum AndroidCommand {
         #[serde(default)]
         payload_json: String,
     },
+    ConfirmCapabilityV2 {
+        challenge_id: String,
+    },
+    CancelCapabilityConfirmV2,
     Logout,
 }
 
@@ -566,7 +573,9 @@ impl AndroidAppSession {
             keystore_policy: AndroidKeystorePolicy::default(),
             patch_tracker: MobileDomPatchTracker::default(),
             selectable_models: Vec::new(),
-            customization_v2: MobileCustomizationV2State::default_for_platform(MobilePlatform::Android),
+            customization_v2: MobileCustomizationV2State::default_for_platform(
+                MobilePlatform::Android,
+            ),
             pending_v2_requests: Vec::new(),
             inflight_v2_requests: BTreeMap::new(),
             next_v2_request_seq: 1,
@@ -2173,34 +2182,144 @@ impl AndroidAppSession {
                     .ok()
                     .filter(serde_json::Value::is_object)
                     .unwrap_or_else(|| serde_json::json!({}));
-                let release_sha256 = self
-                    .customization_v2
-                    .extensions
-                    .iter()
-                    .find(|e| e.extension_id == ext_id)
-                    .and_then(|e| e.artifact_sha256.clone())
-                    .or_else(|| self.customization_v2.studio.artifact_sha256.clone())
-                    .unwrap_or_default();
-                let idempotency_key = format!("android-cap-{}", self.next_v2_request_seq);
-                let body = serde_json::json!({
-                    "extensionId": ext_id,
-                    "capabilityId": cap_id,
-                    "releaseSha256": release_sha256,
-                    "revocationEpoch": self.customization_v2.revocation_epoch,
-                    "payload": input_val,
-                    "userConfirmed": true,
-                    "idempotencyKey": idempotency_key,
-                })
-                .to_string();
+                let input_map = input_val.as_object().cloned().unwrap_or_default();
+                let mut form_inputs = std::collections::BTreeMap::new();
+                for (k, v) in &input_map {
+                    if !matches!(
+                        k.as_str(),
+                        "chatId" | "channelId" | "messageId" | "messageText" | "messageRole"
+                    ) {
+                        form_inputs.insert(k.clone(), v.clone());
+                    }
+                }
+                let action_ctx = client_ui_model::ActionExecutionContext {
+                    chat_id: input_map
+                        .get("chatId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| self.state.chat.channel_id.clone()),
+                    channel_id: input_map
+                        .get("channelId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| self.state.chat.channel_id.clone()),
+                    message_id: input_map
+                        .get("messageId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    message_text: input_map
+                        .get("messageText")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    message_role: input_map
+                        .get("messageRole")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    composer_text: Some(self.state.chat.draft_text.clone()),
+                    form_inputs,
+                    extension_local_state: self
+                        .customization_v2
+                        .extension_data_models
+                        .get(ext_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                match client_core::resolve_capability_execution_target(cap_id, None, &action_ctx) {
+                    Ok(client_core::CapabilityExecutionTarget::LocalUiAction(
+                        client_core::LocalUiActionEffect::InsertComposerText { text },
+                    )) => {
+                        if !self.state.chat.draft_text.is_empty()
+                            && !self.state.chat.draft_text.ends_with(' ')
+                        {
+                            self.state.chat.draft_text.push(' ');
+                        }
+                        self.state.chat.draft_text.push_str(&text);
+                        self.customization_v2.studio.status_message =
+                            format!("Inserted local composer text from {ext_id}");
+                        self.ok_response(true, 1)
+                    }
+                    Ok(client_core::CapabilityExecutionTarget::LocalUiAction(
+                        client_core::LocalUiActionEffect::NavigateRoute { route },
+                    )) => {
+                        self.customization_v2.studio.status_message =
+                            format!("Navigated locally to {route}");
+                        self.ok_response(true, 1)
+                    }
+                    Ok(client_core::CapabilityExecutionTarget::ServerCapability {
+                        capability_id: resolved_cap,
+                        payload,
+                        ..
+                    }) => {
+                        let release_sha256 = self
+                            .customization_v2
+                            .extensions
+                            .iter()
+                            .find(|e| e.extension_id == ext_id)
+                            .and_then(|e| e.artifact_sha256.clone())
+                            .or_else(|| self.customization_v2.studio.artifact_sha256.clone())
+                            .unwrap_or_default();
+                        let idempotency_key = format!("android-cap-{}", self.next_v2_request_seq);
+                        let req = client_transport::CapabilityExecuteV2Request {
+                            extension_id: ext_id.to_owned(),
+                            release_sha256: release_sha256.clone(),
+                            capability_id: resolved_cap,
+                            payload,
+                            confirmation_token: None,
+                            artifact_sha256: Some(release_sha256),
+                            config_revision: Some(self.customization_v2.config_revision as i64),
+                            revocation_epoch: Some(self.customization_v2.revocation_epoch as i64),
+                            idempotency_key: Some(idempotency_key),
+                            approval_binding_sha256: None,
+                        };
+                        let body = serde_json::to_string(&req).unwrap_or_else(|_| "{}".to_owned());
+                        self.enqueue_v2_request(
+                            "capability_v2_execute",
+                            "POST",
+                            client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE,
+                            Some(body),
+                        );
+                        self.customization_v2.studio.status_message =
+                            "Pending server response: POST /v1/ui/v2/capabilities/execute"
+                                .to_owned();
+                        self.ok_response(true, 1)
+                    }
+                    Err(err) => self.err_response(format!("capability_v2_payload_rejected:{err}")),
+                }
+            }
+            AndroidCommand::ConfirmCapabilityV2 { challenge_id } => {
+                let cid = challenge_id.trim();
+                let Some(pending) = self.customization_v2.pending_confirmation.clone() else {
+                    return self.err_response("no_pending_capability_confirmation".to_owned());
+                };
+                if cid.is_empty() || pending.challenge_id != cid {
+                    return self.err_response("capability_challenge_id_mismatch".to_owned());
+                }
+                let confirm_req = client_transport::CapabilityConfirmRequest {
+                    challenge_id: pending.challenge_id,
+                    extension_id: pending.extension_id,
+                    capability_id: pending.capability_id,
+                    release_id: pending.release_id,
+                    artifact_sha256: pending.artifact_sha256,
+                    payload_sha256: pending.payload_sha256,
+                    config_revision: pending.config_revision,
+                    revocation_epoch: pending.revocation_epoch,
+                };
+                let body = serde_json::to_string(&confirm_req).unwrap_or_else(|_| "{}".to_owned());
                 self.enqueue_v2_request(
-                    "capability_v2_execute",
+                    "confirm_capability_v2",
                     "POST",
-                    client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE,
+                    client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_CONFIRM,
                     Some(body),
                 );
                 self.customization_v2.studio.status_message =
-                    "Pending server response: POST /v1/ui/v2/capabilities/execute".to_owned();
+                    "Pending server response: POST /v1/ui/v2/capabilities/confirm".to_owned();
                 self.ok_response(true, 1)
+            }
+            AndroidCommand::CancelCapabilityConfirmV2 => {
+                self.customization_v2.pending_confirmation = None;
+                self.customization_v2.studio.status_message =
+                    "Capability confirmation cancelled by user.".to_owned();
+                self.ok_response(true, 0)
             }
             AndroidCommand::Logout => {
                 let current_epoch = self.state.session.scope.session_epoch;
@@ -2987,10 +3106,7 @@ impl AndroidAppSession {
 
     /// Reconciles authoritative Customization Platform 2.0 state strictly from a real `/v1/ui/v2/*`
     /// server HTTP response. Non-2xx responses fail closed without mutating authoritative state.
-    pub fn deliver_response(
-        &mut self,
-        response: AndroidV2TransportResponse,
-    ) -> Result<(), String> {
+    pub fn deliver_response(&mut self, response: AndroidV2TransportResponse) -> Result<(), String> {
         let req = self
             .inflight_v2_requests
             .remove(&response.request_id)
@@ -3002,11 +3118,63 @@ impl AndroidAppSession {
             return Err("stale_v2_response_identity_mismatch".to_owned());
         }
 
-        if !(200..300).contains(&response.status) {
+        if req.operation == "capability_v2_execute"
+            && response.status == 409
+            && let Some(challenge) = client_transport::parse_confirmation_challenge_from_error(
+                response.status,
+                &response.body_json,
+            )
+        {
+            let orig_req: serde_json::Value = req
+                .body_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let orig_payload = orig_req
+                .get("payload")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let orig_idem = orig_req
+                .get("idempotencyKey")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let chat_id = orig_payload
+                .get("chatId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let message_id = orig_payload
+                .get("messageId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             self.customization_v2.studio.status_message = format!(
-                "Server rejected {} (HTTP {})",
-                req.path, response.status
+                "Confirmation required: {} ({})",
+                challenge.capability_id, challenge.extension_id
             );
+            self.customization_v2.pending_confirmation =
+                Some(client_mobile_shell::MobilePendingCapabilityConfirmation {
+                    challenge_id: challenge.challenge_id,
+                    extension_id: challenge.extension_id,
+                    capability_id: challenge.capability_id,
+                    release_id: challenge.release_id,
+                    artifact_sha256: challenge.artifact_sha256,
+                    payload_sha256: challenge.payload_sha256,
+                    config_revision: challenge.config_revision,
+                    revocation_epoch: challenge.revocation_epoch,
+                    expires_at: challenge.expires_at,
+                    summary: challenge.summary,
+                    original_payload_json: orig_payload.to_string(),
+                    idempotency_key: orig_idem,
+                    session_epoch: self.state.session.scope.session_epoch,
+                    chat_id,
+                    message_id,
+                });
+            return Ok(());
+        }
+
+        if !(200..300).contains(&response.status) {
+            self.customization_v2.studio.status_message =
+                format!("Server rejected {} (HTTP {})", req.path, response.status);
             return Err(format!("server_http_error:{}", response.status));
         }
 
@@ -3217,12 +3385,117 @@ impl AndroidAppSession {
                 self.customization_v2.studio.status_message =
                     format!("Server promoted LKG release: {rel}");
             }
+            "confirm_capability_v2" => {
+                let token = parsed
+                    .get("confirmationToken")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "missing_confirmation_token".to_owned())?
+                    .to_owned();
+                let Some(pending) = self.customization_v2.pending_confirmation.take() else {
+                    return Err("missing_pending_capability_confirmation".to_owned());
+                };
+                let orig_payload: serde_json::Value =
+                    serde_json::from_str(&pending.original_payload_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                let retry_req = client_transport::CapabilityExecuteV2Request {
+                    extension_id: pending.extension_id,
+                    release_sha256: pending.artifact_sha256.clone(),
+                    capability_id: pending.capability_id,
+                    payload: orig_payload,
+                    confirmation_token: Some(token),
+                    artifact_sha256: Some(pending.artifact_sha256),
+                    config_revision: pending.config_revision,
+                    revocation_epoch: pending.revocation_epoch,
+                    idempotency_key: Some(pending.idempotency_key),
+                    approval_binding_sha256: None,
+                };
+                let body = serde_json::to_string(&retry_req).unwrap_or_else(|_| "{}".to_owned());
+                self.enqueue_v2_request(
+                    "capability_v2_execute",
+                    "POST",
+                    client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE,
+                    Some(body),
+                );
+                self.customization_v2.studio.status_message =
+                    "Confirmation accepted; executing capability with single-use token.".to_owned();
+            }
             "capability_v2_execute" => {
+                self.customization_v2.pending_confirmation = None;
+                let orig_req: serde_json::Value = req
+                    .body_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let ext_id = parsed
+                    .get("extensionId")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        orig_req
+                            .get("extensionId")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .unwrap_or_default();
                 let cap = parsed
                     .get("capabilityId")
                     .or_else(|| parsed.get("capability"))
                     .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        orig_req
+                            .get("capabilityId")
+                            .and_then(serde_json::Value::as_str)
+                    })
                     .unwrap_or("capability");
+                if !ext_id.is_empty()
+                    && let Some(output) = parsed.get("output").filter(|v| v.is_object())
+                {
+                    let orig_payload = orig_req.get("payload");
+                    let chat_id = orig_payload
+                        .and_then(|p| p.get("chatId"))
+                        .and_then(serde_json::Value::as_str)
+                        .or(self.state.chat.channel_id.as_deref());
+                    let message_id = orig_payload
+                        .and_then(|p| p.get("messageId"))
+                        .and_then(serde_json::Value::as_str);
+                    let scope_key = match (chat_id, message_id) {
+                        (Some(c), Some(m)) if !c.is_empty() && !m.is_empty() => {
+                            Some(client_ui_model::MessageExtensionScopeKey::new(
+                                self.state.session.scope.session_epoch,
+                                c,
+                                m,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let ext_model = self
+                        .customization_v2
+                        .extension_data_models
+                        .entry(ext_id.to_owned())
+                        .or_default();
+                    let mut tmp_msg_map = std::collections::BTreeMap::new();
+                    if client_core::apply_capability_result_to_bindings(
+                        ext_id,
+                        cap,
+                        output,
+                        ext_model,
+                        &mut tmp_msg_map,
+                        scope_key.as_ref(),
+                    )
+                    .is_ok()
+                    {
+                        for (sk, vals) in tmp_msg_map {
+                            for (k, v) in vals {
+                                self.customization_v2.set_message_scoped_binding(
+                                    ext_id,
+                                    sk.session_epoch,
+                                    &sk.chat_id,
+                                    &sk.message_id,
+                                    k,
+                                    v,
+                                );
+                            }
+                        }
+                    }
+                }
                 self.customization_v2.studio.status_message =
                     format!("Server executed capability: {cap}");
             }
@@ -3519,4 +3792,41 @@ pub fn should_submit_on_enter(
         session.should_submit_on_enter(event_is_composing, key_code, shift_key, now_ms)
     })
     .unwrap_or(false)
+}
+
+/// Records throttled live render telemetry for an extension from Android WebView / native frame
+/// callbacks into `ExtensionWatchdog` (R11-04). Excludes background, low-power, and OS stalls.
+#[must_use]
+pub fn record_render_telemetry_json(
+    handle: u64,
+    ext_id: &str,
+    render_ms: f64,
+    now_ms: u64,
+    is_background: bool,
+    is_low_power: bool,
+    is_os_stall: bool,
+) -> String {
+    with_session(handle, |session| {
+        let outcome = session.customization_v2.record_render_telemetry(
+            ext_id,
+            render_ms,
+            now_ms,
+            is_background,
+            is_low_power,
+            is_os_stall,
+        );
+        let safe_mode = session.customization_v2.watchdog.is_global_safe_mode()
+            || session.customization_v2.safe_mode.active;
+        serde_json::json!({
+            "ok": true,
+            "outcome": outcome,
+            "quarantined": session.customization_v2.watchdog.is_extension_quarantined(ext_id),
+            "safeMode": safe_mode,
+            "globalSafeMode": safe_mode,
+        })
+        .to_string()
+    })
+    .unwrap_or_else(|| {
+        serde_json::json!({"ok": false, "error": "invalid_session_handle"}).to_string()
+    })
 }

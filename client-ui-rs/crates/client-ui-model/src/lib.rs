@@ -1,3 +1,4 @@
+pub use serde_json;
 pub mod expr;
 pub mod json_scanner;
 pub mod queue;
@@ -31,16 +32,16 @@ pub use types::{
     ThemeProtectedShellV1, ThemeTypographyV1, UiActionV1, UiNodeV1, ValidationResult,
 };
 pub use v2::{
-    ActionKindV2, CANONICAL_CAPABILITIES_V2, CATALOG_ID_V1, CATALOG_ID_V2, ComponentKindV2,
-    ContributionV2, FallbackSpecV2, MAX_ACTIVE_EXTENSIONS_HARD, MAX_ACTIVE_EXTENSIONS_SOFT,
-    MAX_CHAIN_EVENTS, MAX_EVENT_HOPS, MAX_EVENT_SUBSCRIPTIONS_GLOBAL,
+    ActionExecutionContext, ActionKindV2, CANONICAL_CAPABILITIES_V2, CATALOG_ID_V1, CATALOG_ID_V2,
+    ComponentKindV2, ContributionV2, FallbackSpecV2, MAX_ACTIVE_EXTENSIONS_HARD,
+    MAX_ACTIVE_EXTENSIONS_SOFT, MAX_CHAIN_EVENTS, MAX_EVENT_HOPS, MAX_EVENT_SUBSCRIPTIONS_GLOBAL,
     MAX_EVENT_SUBSCRIPTIONS_PER_EXT, MAX_EXPANDED_NODES_PER_SURFACE, MAX_EXPRS_PER_SURFACE,
     MAX_GLOBAL_EXPANDED_NODES, MAX_KV_KEYS_PER_EXT, MAX_KV_STORAGE_BYTES_PER_EXT,
-    MAX_KV_VALUE_BYTES, MAX_NODES_V2, ManifestEventsV2, ManifestV2, ProvenanceV2,
-    RESERVED_PREFIXES, RepeatSpecV2, ResourceBudgetV2, SCHEMA_VERSION_V1, SCHEMA_VERSION_V2,
-    SlotId, SlotKind, SurfaceV1, SurfaceV2, UiActionV2, UiNodeV2, classify_slot_id,
-    has_reserved_prefix, is_valid_capability_id_v2, upgrade_v1_to_v2, validate_manifest_v2,
-    validate_manifest_v2_raw, validate_manifest_v2_str, validate_surface_v2,
+    MAX_KV_VALUE_BYTES, MAX_NODES_V2, ManifestEventsV2, ManifestV2, MessageExtensionScopeKey,
+    ProvenanceV2, RESERVED_PREFIXES, RepeatSpecV2, ResourceBudgetV2, SCHEMA_VERSION_V1,
+    SCHEMA_VERSION_V2, SlotId, SlotKind, SurfaceV1, SurfaceV2, UiActionV2, UiNodeV2,
+    classify_slot_id, has_reserved_prefix, is_valid_capability_id_v2, upgrade_v1_to_v2,
+    validate_manifest_v2, validate_manifest_v2_raw, validate_manifest_v2_str, validate_surface_v2,
     validate_surface_v2_raw, validate_surface_v2_str,
 };
 pub use validator::{

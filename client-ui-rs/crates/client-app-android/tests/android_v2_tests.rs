@@ -23,7 +23,9 @@ fn android_mobile_css_enforces_r09_p1_02_and_p1_10_protected_trusted_shell_bar()
         .find(".trusted-shell-bar {")
         .expect("mobile.css must define .trusted-shell-bar");
     let rest = &css[start..];
-    let end = rest.find('}').expect("closing brace for .trusted-shell-bar");
+    let end = rest
+        .find('}')
+        .expect("closing brace for .trusted-shell-bar");
     let block = &rest[..=end];
 
     assert!(
@@ -59,8 +61,14 @@ fn android_renders_all_6_reference_extensions_theme_v2_and_safe_mode() {
     assert_eq!(cssom["properties"]["--aiagent-protected-fg"], "#FFFFFF");
 
     let full_html = render_skeleton_with_customization_v2(&session, &v2_state);
-    assert!(!full_html.contains("id=\"rust-theme-v2-tokens\""), "inline <style id=rust-theme-v2-tokens> is forbidden (P1-3)");
-    assert!(full_html.contains("data-theme-v2-cssom="), "Theme v2 tokens must be delivered via CSSOM JSON attribute");
+    assert!(
+        !full_html.contains("id=\"rust-theme-v2-tokens\""),
+        "inline <style id=rust-theme-v2-tokens> is forbidden (P1-3)"
+    );
+    assert!(
+        full_html.contains("data-theme-v2-cssom="),
+        "Theme v2 tokens must be delivered via CSSOM JSON attribute"
+    );
     assert!(full_html.contains("id=\"v8-customization-v2-host\""));
     assert!(full_html.contains("data-platform=\"android\""));
     assert!(full_html.contains("id=\"v8-safe-mode-bar\""));
@@ -267,16 +275,66 @@ fn r10_04_android_v2_commands_queue_real_http_requests_and_reconcile_only_on_2xx
     // 2. Full FFI JSON roundtrip across all 10 /v1/ui/v2/* operations
     let handle = create_session();
     let ops = [
-        (r#"{"type":"studio_v2_generate","prompt":"Add cost badge"}"#, "POST", "/v1/ui/v2/studio/generate", r#"{"draft_id":"draft-1","config_revision":2}"#),
-        (r#"{"type":"studio_v2_patch","base_release_id":"rel-1","prompt":"Compact"}"#, "POST", "/v1/ui/v2/studio/patch", r#"{"release_id":"rel-2","config_revision":3}"#),
-        (r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#, "POST", "/v1/ui/v2/releases/draft-1/approve", r#"{"draft_id":"draft-1","config_revision":4}"#),
-        (r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/releases/rel-2/activate", r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#),
-        (r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#, "POST", "/v1/ui/v2/extensions/ext.cost-tracker/disable", r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#),
-        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/releases/rel-ext-custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
-        (r#"{"type":"sync_v2","since_revision":7}"#, "POST", "/v1/ui/v2/devices/sync", r#"{"config_revision":8}"#),
-        (r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/lkg/promote", r#"{"release_id":"rel-2","config_revision":9}"#),
-        (r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#, "POST", "/v1/ui/v2/capabilities/execute", r#"{"capability":"read_context","config_revision":10}"#),
-        (r#"{"type":"studio_v2_rollback"}"#, "POST", "/v1/ui/v2/rollback", r#"{"release_id":"rel-2","config_revision":11}"#),
+        (
+            r#"{"type":"studio_v2_generate","prompt":"Add cost badge"}"#,
+            "POST",
+            "/v1/ui/v2/studio/generate",
+            r#"{"draft_id":"draft-1","config_revision":2}"#,
+        ),
+        (
+            r#"{"type":"studio_v2_patch","base_release_id":"rel-1","prompt":"Compact"}"#,
+            "POST",
+            "/v1/ui/v2/studio/patch",
+            r#"{"release_id":"rel-2","config_revision":3}"#,
+        ),
+        (
+            r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#,
+            "POST",
+            "/v1/ui/v2/releases/draft-1/approve",
+            r#"{"draft_id":"draft-1","config_revision":4}"#,
+        ),
+        (
+            r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#,
+            "POST",
+            "/v1/ui/v2/releases/rel-2/activate",
+            r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#,
+        ),
+        (
+            r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#,
+            "POST",
+            "/v1/ui/v2/extensions/ext.cost-tracker/disable",
+            r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#,
+        ),
+        (
+            r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#,
+            "POST",
+            "/v1/ui/v2/releases/rel-ext-custom-home/revoke",
+            r#"{"extension_id":"ext.custom-home","config_revision":7}"#,
+        ),
+        (
+            r#"{"type":"sync_v2","since_revision":7}"#,
+            "POST",
+            "/v1/ui/v2/devices/sync",
+            r#"{"config_revision":8}"#,
+        ),
+        (
+            r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#,
+            "POST",
+            "/v1/ui/v2/lkg/promote",
+            r#"{"release_id":"rel-2","config_revision":9}"#,
+        ),
+        (
+            r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#,
+            "POST",
+            "/v1/ui/v2/capabilities/execute",
+            r#"{"capability":"read_context","config_revision":10}"#,
+        ),
+        (
+            r#"{"type":"studio_v2_rollback"}"#,
+            "POST",
+            "/v1/ui/v2/rollback",
+            r#"{"release_id":"rel-2","config_revision":11}"#,
+        ),
     ];
 
     for (cmd_json, expected_method, expected_path, server_body) in ops {
@@ -300,7 +358,10 @@ fn r10_04_android_v2_commands_queue_real_http_requests_and_reconcile_only_on_2xx
         let deliv: serde_json::Value =
             serde_json::from_str(&deliver_v2_response_json(handle, &deliv_json))
                 .expect("deliver json");
-        assert_eq!(deliv["ok"], true, "deliver failed for {expected_path}: {deliv}");
+        assert_eq!(
+            deliv["ok"], true,
+            "deliver failed for {expected_path}: {deliv}"
+        );
     }
 
     destroy_session(handle);
@@ -310,7 +371,7 @@ fn r10_04_android_v2_commands_queue_real_http_requests_and_reconcile_only_on_2xx
 fn r10_remediation_android_jni_kotlin_drain_and_canonical_v2_wire_contracts() {
     use client_app_android::{
         create_session, deliver_v2_response_json, destroy_session, dispatch_json,
-        poll_v2_requests_json,
+        poll_v2_requests_json, record_render_telemetry_json, render_extensions_v2_html,
     };
 
     // P0-1: Verify JNI exports + Kotlin RustBridge & MainActivity HTTP drain loop
@@ -334,8 +395,7 @@ fn r10_remediation_android_jni_kotlin_drain_and_canonical_v2_wire_contracts() {
     assert!(main_activity_kt.contains("Idempotency-Key"));
 
     // P1-2: spaces_v8_mobile.html sends draft_id on v2 click
-    let mobile_html =
-        include_str!("../../../android/app/src/main/assets/spaces_v8_mobile.html");
+    let mobile_html = include_str!("../../../android/app/src/main/assets/spaces_v8_mobile.html");
     assert!(mobile_html.contains("draft_id:"));
 
     let handle = create_session();
@@ -379,7 +439,10 @@ fn r10_remediation_android_jni_kotlin_drain_and_canonical_v2_wire_contracts() {
     assert_eq!(appr_disp["ok"], true);
     let polled: Vec<serde_json::Value> =
         serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
-    assert_eq!(polled[0]["path"], "/v1/ui/v2/releases/rel-uuid-1234/approve");
+    assert_eq!(
+        polled[0]["path"],
+        "/v1/ui/v2/releases/rel-uuid-1234/approve"
+    );
     let appr_body: serde_json::Value =
         serde_json::from_str(polled[0]["bodyJson"].as_str().unwrap()).unwrap();
     assert_eq!(
@@ -457,10 +520,10 @@ fn r10_remediation_android_jni_kotlin_drain_and_canonical_v2_wire_contracts() {
             .is_empty()
     );
 
-    // P0-2: Canonical POST /v1/ui/v2/capabilities/execute schema
+    // R11-01: Canonical POST /v1/ui/v2/capabilities/execute without hardcoded userConfirmed bypass
     let cap_disp: serde_json::Value = serde_json::from_str(&dispatch_json(
         handle,
-        r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{\"limit\":5}"}"#,
+        r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"context.usage.read","payload_json":"{\"limit\":5}"}"#,
     ))
     .unwrap();
     assert_eq!(cap_disp["ok"], true);
@@ -470,16 +533,132 @@ fn r10_remediation_android_jni_kotlin_drain_and_canonical_v2_wire_contracts() {
     let cap_body: serde_json::Value =
         serde_json::from_str(polled[0]["bodyJson"].as_str().unwrap()).unwrap();
     assert_eq!(cap_body["extensionId"], "ext.context-meter");
-    assert_eq!(cap_body["capabilityId"], "read_context");
+    assert_eq!(cap_body["capabilityId"], "context.usage.read");
     assert!(!cap_body["releaseSha256"].as_str().unwrap_or("").is_empty());
     assert_eq!(cap_body["revocationEpoch"], 4);
-    assert_eq!(cap_body["payload"], serde_json::json!({"limit": 5}));
-    assert_eq!(cap_body["userConfirmed"], true);
+    assert_eq!(cap_body["payload"]["limit"], 5);
+    assert!(cap_body.get("userConfirmed").is_none());
+    assert!(cap_body.get("confirmationToken").is_none());
     assert!(
         cap_body["idempotencyKey"]
             .as_str()
             .unwrap_or("")
             .starts_with("android-cap-")
+    );
+
+    // R11-01: HTTP 409 USER_CONFIRMATION_REQUIRED -> Trusted Shell confirm -> retry with confirmationToken
+    let challenge_resp = serde_json::json!({
+        "error": "USER_CONFIRMATION_REQUIRED",
+        "confirmationChallenge": {
+            "challengeId": "chg-and-1",
+            "extensionId": "ext.context-meter",
+            "capabilityId": "chat.context.compact",
+            "releaseId": "rel-cm-1",
+            "artifactSha256": "a".repeat(64),
+            "payloadSha256": "b".repeat(64),
+            "configRevision": 12,
+            "revocationEpoch": 4,
+            "expiresAt": "2026-12-09T20:00:00Z",
+            "summary": "Compact chat context"
+        }
+    })
+    .to_string();
+    let deliver_409_payload = serde_json::json!({
+        "requestId": polled[0]["requestId"],
+        "status": 409,
+        "bodyJson": challenge_resp,
+    })
+    .to_string();
+    let deliver_409: serde_json::Value =
+        serde_json::from_str(&deliver_v2_response_json(handle, &deliver_409_payload)).unwrap();
+    assert_eq!(deliver_409["ok"], true);
+    let modal_html = render_extensions_v2_html(handle);
+    assert!(modal_html.contains("data-capability-confirm-modal=\"true\""));
+    assert!(modal_html.contains("chg-and-1"));
+
+    // User clicks Confirm in Trusted Shell modal
+    let confirm_disp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"confirm_capability_v2","challenge_id":"chg-and-1"}"#,
+    ))
+    .unwrap();
+    assert_eq!(confirm_disp["ok"], true);
+    let confirm_reqs: Vec<serde_json::Value> =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(confirm_reqs[0]["path"], "/v1/ui/v2/capabilities/confirm");
+
+    // Server returns confirmationToken -> Rust auto-retries /v1/ui/v2/capabilities/execute with confirmationToken
+    let confirm_ok = serde_json::json!({
+        "confirmationToken": "tok-and-999",
+        "challengeId": "chg-and-1",
+        "expiresAt": "2026-12-09T20:05:00Z"
+    })
+    .to_string();
+    let confirm_ok_payload = serde_json::json!({
+        "requestId": confirm_reqs[0]["requestId"],
+        "status": 200,
+        "bodyJson": confirm_ok,
+    })
+    .to_string();
+    let _ = deliver_v2_response_json(handle, &confirm_ok_payload);
+    let retry_reqs: Vec<serde_json::Value> =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(retry_reqs[0]["path"], "/v1/ui/v2/capabilities/execute");
+    let retry_body: serde_json::Value =
+        serde_json::from_str(retry_reqs[0]["bodyJson"].as_str().unwrap()).unwrap();
+    assert_eq!(retry_body["confirmationToken"], "tok-and-999");
+    assert!(retry_body.get("userConfirmed").is_none());
+
+    // R11-02: Local UI action (chat.composer.insert) updates composer draft locally without HTTP
+    let local_disp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"capability_v2_execute","extension_id":"ext.prompt-snippets","capability":"chat.composer.insert","payload_json":"{\"text\":\"Summarize this PR\"}"}"#,
+    ))
+    .unwrap();
+    assert_eq!(local_disp["ok"], true);
+    let no_http: Vec<serde_json::Value> =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert!(
+        no_http.is_empty(),
+        "local UI capability must not queue HTTP"
+    );
+
+    // R11-04: Watchdog telemetry throttles, ignores background frames, and quarantines foreground overload
+    let bg_res: serde_json::Value = serde_json::from_str(&record_render_telemetry_json(
+        handle,
+        "ext.context-meter",
+        120.0,
+        1000,
+        true,
+        false,
+        false,
+    ))
+    .unwrap();
+    assert_eq!(bg_res["ok"], true);
+    assert_eq!(bg_res["quarantined"], false);
+    assert_eq!(bg_res["safeMode"], false);
+
+    let mut quarantined = false;
+    for step in 0..8u64 {
+        let fg_res: serde_json::Value = serde_json::from_str(&record_render_telemetry_json(
+            handle,
+            "ext.context-meter",
+            95.0,
+            2000 + step * 200,
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(fg_res["safeMode"], false);
+        if fg_res["quarantined"] == true {
+            quarantined = true;
+            break;
+        }
+    }
+    assert!(
+        quarantined,
+        "foreground overload must quarantine single extension"
     );
 
     destroy_session(handle);

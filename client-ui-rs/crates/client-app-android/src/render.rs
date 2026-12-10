@@ -28,6 +28,7 @@ pub fn render_theme_css(theme: &ThemeSnapshot) -> String {
     tokens.to_css_root_block()
 }
 
+use client_mobile_shell::MobilePlatform;
 pub use client_mobile_shell::customization_v2::{
     ALL_16_STABLE_SLOTS, MobileCustomizationV2State, MobileV2ApplySummary,
     render_mobile_customization_v2_html, render_mobile_slot_anchor_html, theme_v2_cssom_json,
@@ -37,7 +38,6 @@ pub use client_mobile_shell::dom_patch::{
     MobileDomAttributes, MobileDomPatch, MobileDomPatchItem, MobileDomPatchRegion,
     MobileDomPatchTracker, MobileDomShellSnapshot,
 };
-use client_mobile_shell::MobilePlatform;
 
 /// Renders the static mobile skeleton DOM ONCE at initial mount.
 ///
@@ -386,9 +386,30 @@ fn render_message_list_inner(session: &AndroidAppSession) -> String {
                 msg.artifact_ids.len()
             )
         };
+        let active_chat_id = session
+            .state
+            .chat
+            .channel_id
+            .as_deref()
+            .unwrap_or("default-chat");
+        let role_str = match msg.role {
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+            MessageRole::System => "system",
+        };
+        let msg_slots = client_mobile_shell::render_mobile_message_slots_html(
+            &session.customization_v2,
+            &client_mobile_shell::MobileMessageSlotContext {
+                session_epoch: session.state.session.scope.session_epoch,
+                chat_id: active_chat_id,
+                message_id: &msg.id,
+                message_role: role_str,
+                message_text: &msg.content,
+            },
+        );
         let _ = writeln!(
             html,
-            "<article class=\"message {role_class}\" data-message-id=\"{}\"><div class=\"message-body\">{rendered_body}</div>{attach_badge}</article>",
+            "<article class=\"message {role_class}\" data-message-id=\"{}\"><div class=\"message-body\">{rendered_body}</div>{attach_badge}{msg_slots}</article>",
             escape_html(&msg.id)
         );
     }

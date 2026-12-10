@@ -37,13 +37,18 @@ impl fmt::Display for ExprError {
                 write!(f, "expression eval budget exceeded ({ops} > {max})")
             }
             Self::StringTooLarge { bytes, max } => {
-                write!(f, "expression string output {bytes} exceeds {max} UTF-8 bytes")
+                write!(
+                    f,
+                    "expression string output {bytes} exceeds {max} UTF-8 bytes"
+                )
             }
             Self::CollectionLimitExceeded { items, max } => {
                 write!(f, "collection size {items} exceeds max {max}")
             }
             Self::UnsafeRefPath(path) => write!(f, "unsafe or forbidden ref path: {path}"),
-            Self::UnsafeControlChar => f.write_str("unsafe control or bidi character in expression"),
+            Self::UnsafeControlChar => {
+                f.write_str("unsafe control or bidi character in expression")
+            }
             Self::NonFiniteNumber => f.write_str("non-finite number in expression"),
             Self::InvalidAst(msg) => write!(f, "invalid expression AST: {msg}"),
         }
@@ -548,13 +553,13 @@ pub fn parse_expr_value(val: &Value) -> Result<ExprAst, ExprError> {
                     || !obj.contains_key("args")
                 {
                     return Err(ExprError::InvalidAst(
-                        "format expects exact keys: op, template (string), args (array)".to_string(),
+                        "format expects exact keys: op, template (string), args (array)"
+                            .to_string(),
                     ));
                 }
-                let args = obj
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| ExprError::InvalidAst("format.args must be array".to_string()))?;
+                let args = obj.get("args").and_then(Value::as_array).ok_or_else(|| {
+                    ExprError::InvalidAst("format.args must be array".to_string())
+                })?;
                 for child in args.iter().rev() {
                     stack.push((child, depth + 1));
                 }
@@ -567,8 +572,8 @@ pub fn parse_expr_value(val: &Value) -> Result<ExprAst, ExprError> {
         }
     }
 
-    let ast: ExprAst = serde_json::from_value(val.clone())
-        .map_err(|e| ExprError::InvalidAst(e.to_string()))?;
+    let ast: ExprAst =
+        serde_json::from_value(val.clone()).map_err(|e| ExprError::InvalidAst(e.to_string()))?;
     validate_expr(&ast)?;
     Ok(ast)
 }
@@ -935,9 +940,9 @@ pub fn eval_expr(
                 let out = match op {
                     BinaryOp::Eq => Value::Bool(values_equal(&lhs, &rhs)),
                     BinaryOp::Ne => Value::Bool(!values_equal(&lhs, &rhs)),
-                    BinaryOp::Lt => Value::Bool(
-                        compare_ordered(&lhs, &rhs) == Some(std::cmp::Ordering::Less),
-                    ),
+                    BinaryOp::Lt => {
+                        Value::Bool(compare_ordered(&lhs, &rhs) == Some(std::cmp::Ordering::Less))
+                    }
                     BinaryOp::Lte => Value::Bool(matches!(
                         compare_ordered(&lhs, &rhs),
                         Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)

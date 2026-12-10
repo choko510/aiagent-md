@@ -61,7 +61,8 @@ pub const EXT_CONTEXT_METER_JSON: &str = r#"{
           "kind": "InvokeCapability",
           "label": "Compact Context",
           "capability": "context.compact.run",
-          "requiresConfirmation": true
+          "requiresConfirmation": true,
+          "defaults": { "strategy": "auto" }
         }
       ],
       "dataModel": {
@@ -173,7 +174,8 @@ pub const EXT_MESSAGE_TRANSLATOR_JSON: &str = r#"{
           "id": "act_translate",
           "kind": "InvokeCapability",
           "label": "Translate",
-          "capability": "chat.message.translate"
+          "capability": "chat.message.translate",
+          "defaults": { "targetLanguage": "en" }
         }
       ],
       "dataModel": {
@@ -275,14 +277,16 @@ pub const EXT_QUICK_PROMPTS_JSON: &str = r#"{
           "id": "act_insert",
           "kind": "InvokeCapability",
           "label": "Insert Prompt",
-          "capability": "ui.composer.insert"
+          "capability": "ui.composer.insert",
+          "defaults": { "text": "Summarize thread" }
         },
         {
           "id": "act_send",
           "kind": "InvokeCapability",
           "label": "Send Prompt",
           "capability": "chat.messages.send",
-          "requiresConfirmation": true
+          "requiresConfirmation": true,
+          "defaults": { "text": "Summarize thread" }
         }
       ],
       "dataModel": {}

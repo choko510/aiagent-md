@@ -128,11 +128,24 @@ pub struct SlotRenderPlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostMutationOp {
-    Append { item_id: String },
-    Insert { index: usize, item_id: String },
-    Move { item_id: String, to_index: usize },
-    Hide { item_id: String },
-    Replace { target_item_id: String, replacement_id: String },
+    Append {
+        item_id: String,
+    },
+    Insert {
+        index: usize,
+        item_id: String,
+    },
+    Move {
+        item_id: String,
+        to_index: usize,
+    },
+    Hide {
+        item_id: String,
+    },
+    Replace {
+        target_item_id: String,
+        replacement_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,10 +169,16 @@ impl fmt::Display for ExtensionHostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ProtectedSlotRejected { slot, .. } => {
-                write!(f, "protected/reserved slot '{slot}' cannot be targeted by extensions")
+                write!(
+                    f,
+                    "protected/reserved slot '{slot}' cannot be targeted by extensions"
+                )
             }
             Self::ProtectedRegionRejected { region } => {
-                write!(f, "protected host region '{region}' cannot be mutated by extensions")
+                write!(
+                    f,
+                    "protected host region '{region}' cannot be mutated by extensions"
+                )
             }
             Self::UnknownSlot { slot } => write!(f, "unknown slot identifier '{slot}'"),
             Self::DuplicateContribution { key } => write!(f, "duplicate contribution key '{key}'"),
@@ -294,8 +313,16 @@ impl ExtensionHost {
             let b_user_rank = user_order
                 .and_then(|o| o.iter().position(|k| k == &b_key))
                 .unwrap_or(usize::MAX);
-            let a_host_prio = policy.host_priority_overrides.get(&a_key).copied().unwrap_or(0);
-            let b_host_prio = policy.host_priority_overrides.get(&b_key).copied().unwrap_or(0);
+            let a_host_prio = policy
+                .host_priority_overrides
+                .get(&a_key)
+                .copied()
+                .unwrap_or(0);
+            let b_host_prio = policy
+                .host_priority_overrides
+                .get(&b_key)
+                .copied()
+                .unwrap_or(0);
 
             a_user_rank
                 .cmp(&b_user_rank)
@@ -326,7 +353,9 @@ impl ExtensionHost {
                     };
                 }
                 if let Some(chosen_owner) = prefs.exclusive_owners.get(&slot) {
-                    if let Some(pos) = filtered.iter().position(|c| &c.extension_id == chosen_owner)
+                    if let Some(pos) = filtered
+                        .iter()
+                        .position(|c| &c.extension_id == chosen_owner)
                     {
                         let winner = filtered.remove(pos);
                         return SlotRenderPlan {

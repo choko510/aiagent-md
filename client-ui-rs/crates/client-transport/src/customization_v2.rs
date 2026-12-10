@@ -26,6 +26,7 @@ pub const ROUTE_UI_V2_DEVICES_SYNC: &str = "/v1/ui/v2/devices/sync";
 pub const ROUTE_UI_V2_MARKETPLACE_PUBLISH: &str = "/v1/ui/v2/marketplace/publish";
 pub const ROUTE_UI_V2_MARKETPLACE_PACKAGES: &str = "/v1/ui/v2/marketplace/packages";
 pub const ROUTE_UI_V2_CAPABILITIES_EXECUTE: &str = "/v1/ui/v2/capabilities/execute";
+pub const ROUTE_UI_V2_CAPABILITIES_CONFIRM: &str = "/v1/ui/v2/capabilities/confirm";
 
 #[must_use]
 pub fn route_ui_v2_release_approve(release_id: &str) -> String {
@@ -389,16 +390,24 @@ pub struct CapabilityExecuteV2Request {
     pub extension_id: String,
     pub release_sha256: String,
     pub capability_id: String,
-    pub revocation_epoch: u64,
     #[serde(default)]
     pub payload: Value,
-    #[serde(default)]
-    pub user_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_epoch: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_binding_sha256: Option<String>,
 }
+
+/// Alias for [`CapabilityExecuteV2Request`] used across shared client crates.
+pub type CapabilityExecuteRequest = CapabilityExecuteV2Request;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -410,6 +419,150 @@ pub struct CapabilityExecuteV2Response {
     pub error: Option<String>,
     #[serde(default)]
     pub retry_allowed: bool,
+}
+
+/// Server-issued challenge returned with HTTP 409 `USER_CONFIRMATION_REQUIRED` when a
+/// mutating capability requires explicit Trusted Shell user confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityConfirmChallenge {
+    pub challenge_id: String,
+    pub extension_id: String,
+    pub capability_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
+    pub artifact_sha256: String,
+    pub payload_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_epoch: Option<i64>,
+    pub expires_at: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// Request sent to `POST /v1/ui/v2/capabilities/confirm` only after the user explicitly
+/// clicks Confirm in the Trusted Shell modal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityConfirmRequest {
+    pub challenge_id: String,
+    pub extension_id: String,
+    pub capability_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
+    pub artifact_sha256: String,
+    pub payload_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_epoch: Option<i64>,
+}
+
+impl From<&CapabilityConfirmChallenge> for CapabilityConfirmRequest {
+    fn from(ch: &CapabilityConfirmChallenge) -> Self {
+        Self {
+            challenge_id: ch.challenge_id.clone(),
+            extension_id: ch.extension_id.clone(),
+            capability_id: ch.capability_id.clone(),
+            release_id: ch.release_id.clone(),
+            artifact_sha256: ch.artifact_sha256.clone(),
+            payload_sha256: ch.payload_sha256.clone(),
+            config_revision: ch.config_revision,
+            revocation_epoch: ch.revocation_epoch,
+        }
+    }
+}
+
+/// Single-use confirmation token returned by `POST /v1/ui/v2/capabilities/confirm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityConfirmResponse {
+    pub confirmation_token: String,
+    pub challenge_id: String,
+    pub expires_at: String,
+}
+
+/// Typed result of `POST /v1/ui/v2/capabilities/execute`, cleanly separating completed
+/// executions from HTTP 409 `USER_CONFIRMATION_REQUIRED` challenges.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CapabilityExecuteOutcome {
+    Executed(CapabilityExecuteV2Response),
+    ConfirmationRequired(CapabilityConfirmChallenge),
+}
+
+/// Serialized HTTP request descriptor for `POST /v1/ui/v2/capabilities/confirm` usable across
+/// Desktop, Web, Android, and iOS transport layers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityConfirmHttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: BTreeMap<String, String>,
+    pub body_json: String,
+}
+
+/// Builds a `POST /v1/ui/v2/capabilities/confirm` HTTP request with CSRF and optional
+/// `Idempotency-Key` headers.
+pub fn build_confirm_capability_request(
+    req: &CapabilityConfirmRequest,
+    csrf_token: Option<&str>,
+    idempotency_key: Option<&str>,
+) -> Result<CapabilityConfirmHttpRequest, String> {
+    if req.challenge_id.trim().is_empty()
+        || req.extension_id.trim().is_empty()
+        || req.capability_id.trim().is_empty()
+    {
+        return Err("challengeId, extensionId, and capabilityId are required".to_string());
+    }
+    let mut headers = BTreeMap::new();
+    headers.insert("Content-Type".to_string(), "application/json".to_string());
+    headers.insert("Accept".to_string(), "application/json".to_string());
+    if let Some(csrf) = csrf_token.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.insert("X-CSRF-Token".to_string(), csrf.to_string());
+    }
+    if let Some(idem) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.insert("Idempotency-Key".to_string(), idem.to_string());
+    }
+    let body_json = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    Ok(CapabilityConfirmHttpRequest {
+        method: "POST".to_string(),
+        path: ROUTE_UI_V2_CAPABILITIES_CONFIRM.to_string(),
+        headers,
+        body_json,
+    })
+}
+
+/// Parses an HTTP 409 `USER_CONFIRMATION_REQUIRED` JSON error body into a
+/// [`CapabilityConfirmChallenge`]. Supports both top-level and `detail`/`error`-nested shapes.
+#[must_use]
+pub fn parse_confirmation_challenge_from_error(
+    status: u16,
+    body: &str,
+) -> Option<CapabilityConfirmChallenge> {
+    if status != 409 {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let container = parsed
+        .get("detail")
+        .filter(|v| v.is_object())
+        .or_else(|| parsed.get("error").filter(|v| v.is_object()))
+        .unwrap_or(&parsed);
+    let code = container
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("code").and_then(Value::as_str))
+        .or_else(|| parsed.get("error").and_then(Value::as_str))?;
+    if code != "USER_CONFIRMATION_REQUIRED" {
+        return None;
+    }
+    let challenge_val = container
+        .get("confirmationChallenge")
+        .or_else(|| parsed.get("confirmationChallenge"))?;
+    serde_json::from_value::<CapabilityConfirmChallenge>(challenge_val.clone()).ok()
 }
 
 // ============================================================================
@@ -485,21 +638,28 @@ pub mod native_client {
                 .credentials
                 .read()
                 .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
-            let is_mutating = matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
+            let is_mutating = matches!(
+                *method,
+                Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+            );
             match &*creds {
                 AuthCredentials::None => {}
                 AuthCredentials::Bearer(bearer) => {
                     let val = HeaderValue::from_str(&format!("Bearer {}", bearer.expose()))
-                        .map_err(|_| TransportError::Protocol("invalid bearer header".to_string()))?;
+                        .map_err(|_| {
+                            TransportError::Protocol("invalid bearer header".to_string())
+                        })?;
                     headers.insert(AUTHORIZATION, val);
                 }
                 AuthCredentials::SessionCookie { cookie, csrf_token } => {
-                    let val = HeaderValue::from_str(cookie.expose())
-                        .map_err(|_| TransportError::Protocol("invalid cookie header".to_string()))?;
+                    let val = HeaderValue::from_str(cookie.expose()).map_err(|_| {
+                        TransportError::Protocol("invalid cookie header".to_string())
+                    })?;
                     headers.insert(COOKIE, val);
                     if is_mutating && let Some(csrf) = csrf_token {
-                        let val = HeaderValue::from_str(csrf.expose())
-                            .map_err(|_| TransportError::Protocol("invalid csrf header".to_string()))?;
+                        let val = HeaderValue::from_str(csrf.expose()).map_err(|_| {
+                            TransportError::Protocol("invalid csrf header".to_string())
+                        })?;
                         headers.insert(HeaderName::from_static("x-csrf-token"), val);
                     }
                 }
@@ -663,7 +823,12 @@ pub mod native_client {
         }
 
         pub fn list_marketplace(&self) -> Result<Value, TransportError> {
-            self.request_json::<(), Value>(Method::GET, ROUTE_UI_V2_MARKETPLACE_PACKAGES, None, None)
+            self.request_json::<(), Value>(
+                Method::GET,
+                ROUTE_UI_V2_MARKETPLACE_PACKAGES,
+                None,
+                None,
+            )
         }
 
         pub fn install_marketplace(
@@ -684,6 +849,60 @@ pub mod native_client {
             self.request_json(
                 Method::POST,
                 ROUTE_UI_V2_CAPABILITIES_EXECUTE,
+                Some(req),
+                idempotency_key,
+            )
+        }
+
+        pub fn execute_capability_checked(
+            &self,
+            req: &CapabilityExecuteV2Request,
+            idempotency_key: Option<&str>,
+        ) -> Result<CapabilityExecuteOutcome, TransportError> {
+            validate_product_endpoint_path(ROUTE_UI_V2_CAPABILITIES_EXECUTE)?;
+            let url = self.config.origin.url_for(ROUTE_UI_V2_CAPABILITIES_EXECUTE);
+            let headers = self.build_headers(&Method::POST, idempotency_key)?;
+            let bytes = serde_json::to_vec(req)
+                .map_err(|e| TransportError::Protocol(redact_secret_text(&e.to_string())))?;
+            let resp = self
+                .http
+                .request(Method::POST, &url)
+                .headers(headers)
+                .header(CONTENT_TYPE, "application/json")
+                .body(bytes)
+                .send()
+                .map_err(|e| TransportError::Io(redact_secret_text(&e.to_string())))?;
+            let status = resp.status().as_u16();
+            let resp_bytes = resp
+                .bytes()
+                .map_err(|e| TransportError::Io(redact_secret_text(&e.to_string())))?;
+            if status == 409 {
+                let raw = String::from_utf8_lossy(&resp_bytes);
+                if let Some(challenge) = parse_confirmation_challenge_from_error(status, &raw) {
+                    return Ok(CapabilityExecuteOutcome::ConfirmationRequired(challenge));
+                }
+            }
+            if !(200..300).contains(&status) {
+                let message = redact_secret_text(&String::from_utf8_lossy(&resp_bytes));
+                return Err(TransportError::HttpStatus {
+                    status,
+                    code: None,
+                    message,
+                });
+            }
+            let parsed = serde_json::from_slice::<CapabilityExecuteV2Response>(&resp_bytes)
+                .map_err(|e| TransportError::Parse(redact_secret_text(&e.to_string())))?;
+            Ok(CapabilityExecuteOutcome::Executed(parsed))
+        }
+
+        pub fn confirm_capability(
+            &self,
+            req: &CapabilityConfirmRequest,
+            idempotency_key: Option<&str>,
+        ) -> Result<CapabilityConfirmResponse, TransportError> {
+            self.request_json(
+                Method::POST,
+                ROUTE_UI_V2_CAPABILITIES_CONFIRM,
                 Some(req),
                 idempotency_key,
             )

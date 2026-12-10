@@ -160,21 +160,50 @@ fn theme_v2_cssom_emits_safe_area_font_scale_reduced_motion_and_immutable_protec
     })
     .to_string();
 
-    let summary = state.apply_json_payload(&payload).expect("valid v2 payload");
+    let summary = state
+        .apply_json_payload(&payload)
+        .expect("valid v2 payload");
     assert!(summary.ok);
 
     let props = theme_v2_cssom_properties(&state.theme, &state.env);
-    assert_eq!(props.get("--aiagent-background").map(String::as_str), Some("#10141E"));
-    assert_eq!(props.get("--aiagent-safe-top").map(String::as_str), Some("32px"));
-    assert_eq!(props.get("--aiagent-safe-bottom").map(String::as_str), Some("20px"));
-    assert_eq!(props.get("--aiagent-font-scale").map(String::as_str), Some("1.25"));
-    assert_eq!(props.get("--aiagent-motion").map(String::as_str), Some("reduced"));
-    assert_eq!(props.get("--aiagent-motion-duration").map(String::as_str), Some("0ms"));
-    assert_eq!(props.get("--aiagent-min-touch-target").map(String::as_str), Some("48px"));
+    assert_eq!(
+        props.get("--aiagent-background").map(String::as_str),
+        Some("#10141E")
+    );
+    assert_eq!(
+        props.get("--aiagent-safe-top").map(String::as_str),
+        Some("32px")
+    );
+    assert_eq!(
+        props.get("--aiagent-safe-bottom").map(String::as_str),
+        Some("20px")
+    );
+    assert_eq!(
+        props.get("--aiagent-font-scale").map(String::as_str),
+        Some("1.25")
+    );
+    assert_eq!(
+        props.get("--aiagent-motion").map(String::as_str),
+        Some("reduced")
+    );
+    assert_eq!(
+        props.get("--aiagent-motion-duration").map(String::as_str),
+        Some("0ms")
+    );
+    assert_eq!(
+        props.get("--aiagent-min-touch-target").map(String::as_str),
+        Some("48px")
+    );
 
     // Protected shell tokens remain immutable
-    assert_eq!(props.get("--aiagent-protected-bg").map(String::as_str), Some("#0B0F19"));
-    assert_eq!(props.get("--aiagent-protected-fg").map(String::as_str), Some("#FFFFFF"));
+    assert_eq!(
+        props.get("--aiagent-protected-bg").map(String::as_str),
+        Some("#0B0F19")
+    );
+    assert_eq!(
+        props.get("--aiagent-protected-fg").map(String::as_str),
+        Some("#FFFFFF")
+    );
 
     let cssom_json = theme_v2_cssom_json(&state.theme, &state.env);
     let parsed: serde_json::Value = serde_json::from_str(&cssom_json).expect("valid cssom json");
@@ -202,4 +231,114 @@ fn apply_json_rejects_protected_slot_targets() {
 
     let err = state.apply_json_payload(&malicious).unwrap_err();
     assert!(err.contains("protected_slot_rejected"));
+}
+
+#[test]
+fn r11_mobile_shell_per_message_slot_scoping_and_confirmation_modal_and_telemetry() {
+    use client_mobile_shell::MobilePlatform;
+    use client_mobile_shell::customization_v2::{
+        MobileCustomizationV2State, MobileMessageSlotContext, MobilePendingCapabilityConfirmation,
+        render_mobile_customization_v2_html, render_mobile_message_slots_html,
+    };
+
+    let mut state = MobileCustomizationV2State::with_reference_extensions(MobilePlatform::Android);
+
+    // R11-03: Per-message bindings scoped by (session_epoch, chat_id, message_id)
+    state.set_message_scoped_binding(
+        "ext.message-translator",
+        1,
+        "chat-1",
+        "msg-1",
+        "translatedText",
+        serde_json::json!("こんにちは"),
+    );
+    state.set_message_scoped_binding(
+        "ext.message-translator",
+        1,
+        "chat-1",
+        "msg-2",
+        "translatedText",
+        serde_json::json!("さようなら"),
+    );
+
+    let html_m1 = render_mobile_message_slots_html(
+        &state,
+        &MobileMessageSlotContext {
+            session_epoch: 1,
+            chat_id: "chat-1",
+            message_id: "msg-1",
+            message_role: "assistant",
+            message_text: "Hello",
+        },
+    );
+    let html_m2 = render_mobile_message_slots_html(
+        &state,
+        &MobileMessageSlotContext {
+            session_epoch: 1,
+            chat_id: "chat-1",
+            message_id: "msg-2",
+            message_role: "assistant",
+            message_text: "Goodbye",
+        },
+    );
+    assert!(html_m1.contains(r#"data-message-id="msg-1""#));
+    assert!(html_m1.contains("こんにちは"));
+    assert!(!html_m1.contains("さようなら"));
+    assert!(html_m2.contains(r#"data-message-id="msg-2""#));
+    assert!(html_m2.contains("さようなら"));
+    assert!(!html_m2.contains("こんにちは"));
+
+    // Session switch evicts stale epoch bindings
+    state.retain_message_bindings_for_epoch(2);
+    assert!(
+        state
+            .get_message_scoped_bindings("ext.message-translator", 1, "chat-1", "msg-1")
+            .is_none()
+    );
+
+    // R11-01: Trusted Shell confirmation modal HTML renders challenge details
+    state.pending_confirmation = Some(MobilePendingCapabilityConfirmation {
+        challenge_id: "chg-mob-1".to_owned(),
+        extension_id: "ext.context-meter".to_owned(),
+        capability_id: "chat.context.compact".to_owned(),
+        release_id: Some("rel-1".to_owned()),
+        artifact_sha256: "a".repeat(64),
+        payload_sha256: "b".repeat(64),
+        config_revision: Some(5),
+        revocation_epoch: Some(2),
+        expires_at: "2026-12-09T20:05:00Z".to_owned(),
+        summary: "Compact active chat context".to_owned(),
+        original_payload_json: r#"{"chatId":"chat-1"}"#.to_owned(),
+        idempotency_key: "mob-cap-1".to_owned(),
+        session_epoch: 1,
+        chat_id: Some("chat-1".to_owned()),
+        message_id: None,
+    });
+    let v2_html = render_mobile_customization_v2_html(&state);
+    assert!(v2_html.contains(r#"data-capability-confirm-modal="true""#));
+    assert!(v2_html.contains("chg-mob-1"));
+    assert!(v2_html.contains("chat.context.compact"));
+
+    // R11-04: Watchdog telemetry ignores background/low-power/OS stalls and quarantines foreground overload
+    state.record_render_telemetry("ext.context-meter", 150.0, 100, true, false, false);
+    assert!(!state.watchdog.is_extension_quarantined("ext.context-meter"));
+    state.record_render_telemetry("ext.context-meter", 150.0, 300, false, true, false);
+    assert!(!state.watchdog.is_extension_quarantined("ext.context-meter"));
+    state.record_render_telemetry("ext.context-meter", 150.0, 500, false, false, true);
+    assert!(!state.watchdog.is_extension_quarantined("ext.context-meter"));
+
+    for step in 0..8u64 {
+        state.record_render_telemetry(
+            "ext.context-meter",
+            95.0,
+            1000 + step * 200,
+            false,
+            false,
+            false,
+        );
+    }
+    assert!(state.watchdog.is_extension_quarantined("ext.context-meter"));
+    assert!(!state.watchdog.is_global_safe_mode());
+    assert!(state.recover_quarantined_extension("ext.context-meter"));
+    assert!(!state.watchdog.is_extension_quarantined("ext.context-meter"));
 }

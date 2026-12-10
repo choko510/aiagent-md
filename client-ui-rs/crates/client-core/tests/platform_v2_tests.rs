@@ -125,7 +125,9 @@ fn extension_host_deterministic_ordering_and_overflow_grouping() {
     }
 
     let mut policy = HostSlotPolicy::default();
-    policy.slot_visible_caps.insert(SlotId::ChatHeaderWidgets, 3);
+    policy
+        .slot_visible_caps
+        .insert(SlotId::ChatHeaderWidgets, 3);
     policy
         .host_priority_overrides
         .insert("ext.d:w".to_string(), 100);
@@ -258,7 +260,11 @@ fn all_six_reference_extensions_validate_and_compose_cleanly() {
     let plan1 = CompatibilityEngine::compose(&candidates, &ctx);
     let plan2 = CompatibilityEngine::compose(&candidates, &ctx);
 
-    assert!(!plan1.has_blocked, "unexpected blocked: {:?}", plan1.diagnostics);
+    assert!(
+        !plan1.has_blocked,
+        "unexpected blocked: {:?}",
+        plan1.diagnostics
+    );
     assert!(!plan1.has_user_decision);
     assert!(plan1.can_auto_activate);
     assert_eq!(plan1.active_extension_ids.len(), 6);
@@ -273,9 +279,11 @@ fn all_six_reference_extensions_validate_and_compose_cleanly() {
     // Pairwise risk matrix across all 6 reference extensions (6*5/2 = 15 pairs, 0 blocked)
     let matrix = CompatibilityEngine::generate_pairwise_risk_matrix(&candidates, &ctx);
     assert_eq!(matrix.len(), 15);
-    assert!(matrix
-        .iter()
-        .all(|e| e.highest_severity < DiagnosticSeverity::UserDecision));
+    assert!(
+        matrix
+            .iter()
+            .all(|e| e.highest_severity < DiagnosticSeverity::UserDecision)
+    );
 }
 
 // =============================================================================
@@ -335,7 +343,14 @@ fn conflict_cat2_shared_overflow_and_exclusive_user_decision() {
 
     // Shared slot overflow -> AUTO_RESOLVED
     let shared: Vec<ExtensionCandidate> = (1..=5)
-        .map(|i| make_candidate(&format!("ext.hdr.{i}"), "1.0.0", "chat.header.widgets", true))
+        .map(|i| {
+            make_candidate(
+                &format!("ext.hdr.{i}"),
+                "1.0.0",
+                "chat.header.widgets",
+                true,
+            )
+        })
         .collect();
     let plan_ov = CompatibilityEngine::compose(&shared, &ctx);
     assert!(plan_ov.can_auto_activate);
@@ -481,7 +496,9 @@ fn conflict_cat8_protected_slot_and_invoke_tool_and_schema_version() {
     let mut bad = make_candidate("ext.badperm", "1.0.0", "workspace.panels", true);
     bad.raw_slot_targets
         .push("trusted_shell.approval_modal".to_string());
-    bad.manifest.capabilities.push("tool.invoke_tool.exec".to_string());
+    bad.manifest
+        .capabilities
+        .push("tool.invoke_tool.exec".to_string());
     bad.manifest.schema_version = 3;
 
     let plan = CompatibilityEngine::compose(&[bad], &ctx);
@@ -1030,7 +1047,11 @@ fn composition_scale_100_installed_20_enabled_50_enabled_51_blocked() {
         .expect("probe surface has dataModel.ctx");
 
     for (label, enabled_slice, compose_elapsed) in [
-        ("20-enabled (100 installed)", &candidates_100_20[..20], elapsed_20),
+        (
+            "20-enabled (100 installed)",
+            &candidates_100_20[..20],
+            elapsed_20,
+        ),
         ("50-enabled", &candidates_50[..50], elapsed_50),
     ] {
         let count = enabled_slice.len();
@@ -1087,10 +1108,8 @@ fn composition_scale_100_installed_20_enabled_50_enabled_51_blocked() {
 
         // 4. ExtensionWatchdog global fairness enforcement (aggregate > 30 events/sec)
         let tw = Instant::now();
-        let mut wd = ExtensionWatchdog::new(
-            ExtensionQuota::default(),
-            GlobalWatchdogBudget::default(),
-        );
+        let mut wd =
+            ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
         for (idx, c) in enabled_slice.iter().enumerate() {
             let rate = if idx < 5 { 8 } else { 1 };
             let st = wd.record_sample(
@@ -1297,4 +1316,183 @@ fn r10_06_theme_change_and_extension_update_compat_plus_real_diagnostic_ddmin() 
         }
         other => panic!("expected MinimalSubset([ext.good.a, ext.good.b]), got {other:?}"),
     }
+}
+
+// =============================================================================
+// R11-02: Typed Action Payloads, Context Binding, Local vs Server & Safe Reflection
+// =============================================================================
+
+#[test]
+fn r11_02_typed_payload_local_vs_server_separation_and_forbidden_keys() {
+    use client_core::{
+        CapabilityExecutionTarget, LocalUiActionEffect, all_reference_extensions,
+        apply_capability_result_to_bindings, build_typed_capability_payload,
+        is_local_ui_capability, resolve_capability_execution_target,
+    };
+    use client_ui_model::serde_json;
+    use client_ui_model::{ActionExecutionContext as UiCtx, MessageExtensionScopeKey};
+    use std::collections::BTreeMap;
+
+    // 1. All 6 reference extensions validate and match the typed action contract
+    let manifests = all_reference_extensions();
+    assert_eq!(manifests.len(), 6);
+    let base_ctx = UiCtx {
+        chat_id: Some("chat-42".to_string()),
+        channel_id: Some("chan-7".to_string()),
+        message_id: Some("msg-101".to_string()),
+        message_text: Some("Bonjour le monde".to_string()),
+        message_role: Some("assistant".to_string()),
+        composer_text: Some("Draft message".to_string()),
+        form_inputs: BTreeMap::new(),
+        extension_local_state: BTreeMap::new(),
+    };
+    for m in &manifests {
+        for s in &m.surfaces {
+            for act in &s.actions {
+                if let Some(cap) = act.capability.as_deref() {
+                    let payload = build_typed_capability_payload(cap, Some(act), &base_ctx)
+                        .unwrap_or_else(|e| panic!("{}::{} failed: {e}", m.extension_id, cap));
+                    assert!(
+                        !payload.as_object().expect("obj").is_empty(),
+                        "payload for {}::{} must never be empty {{}}",
+                        m.extension_id,
+                        cap
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Local UI actions are separated from server-side capability calls
+    assert!(is_local_ui_capability("chat.composer.insert"));
+    assert!(is_local_ui_capability("ui.composer.insert"));
+    assert!(is_local_ui_capability("ui.navigation.open"));
+    assert!(!is_local_ui_capability("context.usage.read"));
+    assert!(!is_local_ui_capability("chat.context.compact"));
+    assert!(!is_local_ui_capability("billing.cost.read"));
+    assert!(!is_local_ui_capability("chat.message.translate"));
+    assert!(!is_local_ui_capability("agent.tasks.read"));
+    assert!(!is_local_ui_capability("agent.task.create"));
+    assert!(!is_local_ui_capability("chat.composer.send"));
+
+    let mut insert_ctx = base_ctx.clone();
+    insert_ctx
+        .form_inputs
+        .insert("text".to_string(), serde_json::json!("Insert this prompt"));
+    let local_target =
+        resolve_capability_execution_target("chat.composer.insert", None, &insert_ctx)
+            .expect("local insert target");
+    assert_eq!(
+        local_target,
+        CapabilityExecutionTarget::LocalUiAction(LocalUiActionEffect::InsertComposerText {
+            text: "Insert this prompt".to_string()
+        })
+    );
+
+    let server_target =
+        resolve_capability_execution_target("chat.context.compact", None, &base_ctx)
+            .expect("server compact target");
+    match server_target {
+        CapabilityExecutionTarget::ServerCapability {
+            capability_id,
+            payload,
+            requires_confirmation,
+        } => {
+            assert_eq!(capability_id, "chat.context.compact");
+            assert!(requires_confirmation);
+            assert_eq!(payload["chatId"], "chat-42");
+            assert_eq!(payload["strategy"], "auto");
+        }
+        other => panic!("expected ServerCapability, got {other:?}"),
+    }
+
+    // 3. Forbidden keys in form_inputs or extension_local_state are rejected fail-closed
+    for bad_key in [
+        "userConfirmed",
+        "confirmationToken",
+        "csrfToken",
+        "password",
+        "cookie",
+        "protected.auth",
+    ] {
+        let mut bad_ctx = base_ctx.clone();
+        bad_ctx
+            .form_inputs
+            .insert(bad_key.to_string(), serde_json::json!("spoof"));
+        let err = build_typed_capability_payload("context.usage.read", None, &bad_ctx)
+            .expect_err("forbidden key must be rejected");
+        assert!(
+            err.contains("forbidden"),
+            "unexpected error for {bad_key}: {err}"
+        );
+    }
+
+    // 4. Safe data-binding reflection updates only invoking extension & scopes translations per message
+    let mut ext_model = BTreeMap::new();
+    let mut msg_bindings = BTreeMap::new();
+
+    let updated = apply_capability_result_to_bindings(
+        "ext.context-meter",
+        "context.usage.read",
+        &serde_json::json!({
+            "contextUsedPct": 78,
+            "usedTokens": 62400,
+            "maxTokens": 80000,
+            "csrfToken": "MUST_NOT_BE_STORED"
+        }),
+        &mut ext_model,
+        &mut msg_bindings,
+        None,
+    )
+    .expect("reflect context usage");
+    assert!(updated.contains(&"contextUsedPct".to_string()));
+    assert_eq!(ext_model["contextUsedPct"], serde_json::json!(78));
+    assert!(!ext_model.contains_key("csrfToken"));
+
+    let mut cost_model = BTreeMap::new();
+    apply_capability_result_to_bindings(
+        "ext.cost-tracker",
+        "billing.cost.read",
+        &serde_json::json!({ "sessionCostUsd": 0.42, "budgetStatus": "Within Budget" }),
+        &mut cost_model,
+        &mut msg_bindings,
+        None,
+    )
+    .expect("reflect cost");
+    assert_eq!(cost_model["sessionCostUsd"], serde_json::json!(0.42));
+
+    let scope_a = MessageExtensionScopeKey::new(1, "chat-42", "msg-101");
+    let scope_b = MessageExtensionScopeKey::new(1, "chat-42", "msg-102");
+    apply_capability_result_to_bindings(
+        "ext.message-translator",
+        "chat.message.translate",
+        &serde_json::json!({ "translatedText": "Hello world", "targetLanguage": "en" }),
+        &mut ext_model,
+        &mut msg_bindings,
+        Some(&scope_a),
+    )
+    .expect("reflect translation for msg-101");
+    assert_eq!(
+        msg_bindings
+            .get(&scope_a)
+            .and_then(|m| m.get("translatedText")),
+        Some(&serde_json::json!("Hello world"))
+    );
+    assert!(
+        !msg_bindings.contains_key(&scope_b),
+        "msg-102 must not see msg-101 translation"
+    );
+
+    // Translate without scope_key fails closed
+    assert!(
+        apply_capability_result_to_bindings(
+            "ext.message-translator",
+            "chat.message.translate",
+            &serde_json::json!({ "translatedText": "Leak" }),
+            &mut ext_model,
+            &mut msg_bindings,
+            None,
+        )
+        .is_err()
+    );
 }

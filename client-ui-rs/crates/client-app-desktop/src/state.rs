@@ -21,7 +21,10 @@ use crate::product_bridge::{
     load_persisted_ui_state, make_login_action, save_persisted_ui_state,
 };
 use crate::sample_data::{build_offline_dataset, sample_preview_surface};
-use crate::shell::{DesktopPlatformV2ShellState, DesktopShellRenderTelemetry, render_desktop_platform_v2_shell, render_desktop_slot, render_trusted_desktop_shell_bar};
+use crate::shell::{
+    DesktopPlatformV2ShellState, DesktopShellRenderTelemetry, render_desktop_platform_v2_shell,
+    render_desktop_slot, render_trusted_desktop_shell_bar,
+};
 use crate::studio_panel::{DesktopStudioV2Controller, StudioPanelState};
 use crate::virtualizer::MessageVirtualizer;
 use crate::workspace_links::{
@@ -1261,6 +1264,8 @@ impl DesktopAppState {
                 let avail_w = ui.available_width().max(320.0) as u32;
                 self.platform_v2_shell.set_viewport_width_px(avail_w);
                 let mut v2_triggered_actions: Vec<(String, String)> = Vec::new();
+                let mut message_scoped_v2_actions: Vec<crate::shell::DesktopTriggeredSlotAction> =
+                    Vec::new();
                 v2_triggered_actions.extend(
                     render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::NotificationsItems)
                         .triggered_actions,
@@ -1294,6 +1299,7 @@ impl DesktopAppState {
                             self.is_live_mode,
                             now_ms,
                             &mut self.status_notice,
+                            &mut self.platform_v2_shell,
                         );
                         self.last_content_w = chat_tel.scroll_content_w;
                         self.last_viewport_h = chat_tel.scroll_viewport_h;
@@ -1302,8 +1308,7 @@ impl DesktopAppState {
                         telemetry.visible_message_count = chat_tel.visible_message_count;
                         telemetry.rendered_surface_outputs = chat_tel.rendered_surface_outputs;
                         pending_chat_intents = intents;
-                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatMessageActions).triggered_actions);
-                        v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ChatMessageFooter).triggered_actions);
+                        message_scoped_v2_actions.extend(chat_tel.triggered_v2_actions);
                         v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ComposerActions).triggered_actions);
                         v2_triggered_actions.extend(render_desktop_slot(ui, &mut self.platform_v2_shell, client_ui_model::SlotId::ComposerShortcuts).triggered_actions);
                         if self.platform_v2_shell.is_narrow_viewport() {
@@ -1519,40 +1524,160 @@ impl DesktopAppState {
                     }
                 }
 
-                // Route all triggered Platform 2.0 extension slot actions to capability execution (Reviewer B P2-3)
-                for (ext_id, capability_id) in v2_triggered_actions {
-                    let release_sha256 = self
+                // Route all triggered Platform 2.0 extension slot actions via R11-01 + R11-02
+                // (typed payload builder, local vs server separation, zero userConfirmed bypass)
+                let mut all_v2_actions: Vec<crate::shell::DesktopTriggeredSlotAction> =
+                    v2_triggered_actions
+                        .into_iter()
+                        .map(|(extension_id, capability_id)| {
+                            crate::shell::DesktopTriggeredSlotAction {
+                                extension_id,
+                                capability_id,
+                                message_context: None,
+                                message_scope_key: None,
+                            }
+                        })
+                        .collect();
+                all_v2_actions.extend(message_scoped_v2_actions);
+
+                for act in all_v2_actions {
+                    let ext_id = act.extension_id;
+                    let capability_id = act.capability_id;
+                    let cand = self
                         .studio_v2
                         .candidates
                         .iter()
-                        .find(|c| c.manifest.extension_id == ext_id)
-                        .map(|c| c.artifact_sha256.clone())
-                        .unwrap_or_default();
-                    if release_sha256.is_empty() {
-                        self.studio_v2.apply_server_error(&format!(
-                            "Blocked capability '{capability_id}' for '{ext_id}': missing verified release digest"
-                        ));
-                    } else if self.is_live_mode {
-                        let idem = self.studio_v2.next_idempotency_key("capability");
-                        self.bridge.send(BridgeCommand::ExecuteStudioV2 {
-                            session_epoch: self.core.session.scope.session_epoch,
-                            command: crate::studio_panel::StudioV2Command::ExecuteCapability {
-                                extension_id: ext_id,
-                                release_sha256,
-                                capability_id,
-                                revocation_epoch: self.studio_v2.revocation_epoch,
-                                payload: serde_json::json!({}),
-                                user_initiated: true,
-                                idempotency_key: idem,
-                            },
-                        });
-                    } else {
-                        self.studio_v2.apply_server_error(
-                            "Extension capability execution requires a live backend connection (--server).",
-                        );
+                        .find(|c| c.manifest.extension_id == ext_id);
+                    let action_def = cand.and_then(|c| {
+                        c.manifest
+                            .surfaces
+                            .iter()
+                            .flat_map(|s| s.actions.iter())
+                            .find(|a| a.capability.as_deref() == Some(capability_id.as_str()))
+                            .cloned()
+                    });
+                    let mut action_ctx = act.message_context.unwrap_or_else(|| {
+                        client_ui_model::ActionExecutionContext {
+                            chat_id: self.core.chat.channel_id.clone(),
+                            channel_id: self.core.chat.channel_id.clone(),
+                            message_id: None,
+                            message_text: None,
+                            message_role: None,
+                            composer_text: Some(self.core.chat.draft_text.clone()),
+                            form_inputs: std::collections::BTreeMap::new(),
+                            extension_local_state: self
+                                .studio_v2
+                                .extension_data_models
+                                .get(&ext_id)
+                                .cloned()
+                                .unwrap_or_default(),
+                        }
+                    });
+                    if action_ctx.composer_text.is_none() && !self.core.chat.draft_text.is_empty() {
+                        action_ctx.composer_text = Some(self.core.chat.draft_text.clone());
+                    }
+
+                    match client_core::resolve_capability_execution_target(
+                        &capability_id,
+                        action_def.as_ref(),
+                        &action_ctx,
+                    ) {
+                        Ok(client_core::CapabilityExecutionTarget::LocalUiAction(
+                            client_core::LocalUiActionEffect::InsertComposerText { text },
+                        )) => {
+                            if !self.core.chat.draft_text.is_empty()
+                                && !self.core.chat.draft_text.ends_with(' ')
+                            {
+                                self.core.chat.draft_text.push(' ');
+                            }
+                            self.core.chat.draft_text.push_str(&text);
+                            self.status_notice =
+                                format!("Inserted text from extension '{ext_id}' into composer.");
+                        }
+                        Ok(client_core::CapabilityExecutionTarget::LocalUiAction(
+                            client_core::LocalUiActionEffect::NavigateRoute { route },
+                        )) => {
+                            if route.starts_with("/activity") {
+                                self.center_view = CenterView::Activity;
+                            } else if route.starts_with("/studio") {
+                                self.center_view = CenterView::Studio;
+                            } else {
+                                self.center_view = CenterView::Messages;
+                            }
+                            self.status_notice =
+                                format!("Navigated to '{route}' via extension '{ext_id}'.");
+                        }
+                        Ok(client_core::CapabilityExecutionTarget::ServerCapability {
+                            capability_id: resolved_cap,
+                            payload,
+                            ..
+                        }) => {
+                            let release_sha256 =
+                                cand.map(|c| c.artifact_sha256.clone()).unwrap_or_default();
+                            if release_sha256.is_empty() {
+                                self.studio_v2.apply_server_error(&format!(
+                                    "Blocked capability '{resolved_cap}' for '{ext_id}': missing verified release digest"
+                                ));
+                            } else if self.is_live_mode {
+                                let idem = self.studio_v2.next_idempotency_key("capability");
+                                self.bridge.send(BridgeCommand::ExecuteStudioV2 {
+                                    session_epoch: self.core.session.scope.session_epoch,
+                                    command: crate::studio_panel::StudioV2Command::ExecuteCapability {
+                                        extension_id: ext_id,
+                                        release_sha256,
+                                        capability_id: resolved_cap,
+                                        config_revision: Some(self.studio_v2.config_revision as i64),
+                                        revocation_epoch: Some(
+                                            self.studio_v2.revocation_epoch as i64,
+                                        ),
+                                        payload,
+                                        confirmation_token: None,
+                                        idempotency_key: idem,
+                                        message_scope_key: act.message_scope_key,
+                                    },
+                                });
+                            } else {
+                                self.studio_v2.apply_server_error(
+                                    "Extension capability execution requires a live backend connection (--server).",
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.studio_v2.apply_server_error(&format!(
+                                "Blocked capability '{capability_id}' for '{ext_id}': {err}"
+                            ));
+                        }
                     }
                 }
             });
+
+        // 4b. Trusted Shell Capability Confirmation Modal (R11-01)
+        match crate::shell::render_desktop_capability_confirm_modal(
+            &ctx,
+            &self.studio_v2.pending_capability_confirmation,
+        ) {
+            crate::shell::DesktopConfirmModalDecision::Confirmed(pending) => {
+                self.studio_v2.pending_capability_confirmation = None;
+                let confirm_idem = self.studio_v2.next_idempotency_key("capability-confirm");
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::ExecuteStudioV2 {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        command: crate::studio_panel::StudioV2Command::ConfirmCapability {
+                            challenge: pending.challenge,
+                            original_payload: pending.original_payload,
+                            original_idempotency_key: pending.original_idempotency_key,
+                            confirm_idempotency_key: confirm_idem,
+                            message_scope_key: pending.message_scope_key,
+                        },
+                    });
+                }
+            }
+            crate::shell::DesktopConfirmModalDecision::Cancelled => {
+                self.studio_v2.pending_capability_confirmation = None;
+                self.status_notice = "Extension capability action cancelled.".to_string();
+            }
+            crate::shell::DesktopConfirmModalDecision::None => {}
+        }
 
         // 5. 200ms Hover / Tap History Overlay Window
         let overlay_intents = render_history_overlay(

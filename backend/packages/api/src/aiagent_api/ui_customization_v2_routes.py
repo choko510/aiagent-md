@@ -484,6 +484,47 @@ def build_ui_customization_v2_router(
         rel = await asyncio.to_thread(_run, lambda: st.install_marketplace_package(s, package_id=pid))
         return {"release": rel}
 
+    @router.post("/capabilities/confirm")
+    async def confirm_v2_capability(request: Request, s: S) -> dict[str, Any]:
+        body = await _parse_json_dict(request)
+        challenge_id = body.get("challengeId")
+        ext_id = body.get("extensionId")
+        cap_id = body.get("capabilityId")
+        artifact_sha = body.get("artifactSha256")
+        payload_sha = body.get("payloadSha256")
+        config_rev = _opt_int(body, "configRevision")
+        rev_epoch = _opt_int(body, "revocationEpoch")
+        if (
+            not isinstance(challenge_id, str)
+            or not challenge_id.strip()
+            or not isinstance(ext_id, str)
+            or not ext_id.strip()
+            or not isinstance(cap_id, str)
+            or not cap_id.strip()
+            or not isinstance(artifact_sha, str)
+            or not artifact_sha.strip()
+            or not isinstance(payload_sha, str)
+            or not payload_sha.strip()
+            or config_rev is None
+            or rev_epoch is None
+        ):
+            raise HTTPException(422, detail={"error": "INVALID_CONFIRMATION_REQUEST"})
+        st = _resolve_store(request)
+        disp = _resolve_dispatcher(request, st)
+        return await asyncio.to_thread(
+            _run,
+            lambda: disp.confirm_challenge(
+                s,
+                challenge_id=challenge_id.strip(),
+                extension_id=ext_id.strip(),
+                capability_id=cap_id.strip(),
+                artifact_sha256=artifact_sha.strip(),
+                payload_sha256=payload_sha.strip(),
+                config_revision=config_rev,
+                revocation_epoch=rev_epoch,
+            ),
+        )
+
     @router.post("/capabilities/execute")
     async def execute_v2_capability(
         request: Request,
@@ -502,6 +543,12 @@ def build_ui_customization_v2_router(
             or rev_epoch is None
         ):
             raise HTTPException(422, detail={"error": "INVALID_CAPABILITY_REQUEST"})
+        raw_payload = body.get("payload")
+        if raw_payload is not None and not isinstance(raw_payload, dict):
+            raise HTTPException(422, detail={"error": "INVALID_CAPABILITY_PAYLOAD"})
+        raw_tok = body.get("confirmationToken")
+        if raw_tok is not None and not isinstance(raw_tok, str):
+            raise HTTPException(422, detail={"error": "INVALID_CONFIRMATION_TOKEN"})
         idem = idempotency_key or (body.get("idempotencyKey") if isinstance(body.get("idempotencyKey"), str) else None)
         st = _resolve_store(request)
         disp = _resolve_dispatcher(request, st)
@@ -513,8 +560,9 @@ def build_ui_customization_v2_router(
                 capability_id=cap_id,
                 release_sha256=rel_sha,
                 revocation_epoch=rev_epoch,
-                payload=body.get("payload") if isinstance(body.get("payload"), dict) else None,
+                payload=raw_payload,
                 user_confirmed=_strict_bool(body, "userConfirmed", default=False),
+                confirmation_token=raw_tok,
                 idempotency_key=idem,
             ),
         )

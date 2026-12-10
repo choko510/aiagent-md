@@ -610,7 +610,9 @@ impl StudioPanelState {
             if let Some(gen_resp) = &mut self.last_generate {
                 gen_resp.release = Some(rel.clone());
             }
-            if rel.status.eq_ignore_ascii_case("active") && (rel.package_kind == "client-theme" || rel.package_kind == "client_theme") {
+            if rel.status.eq_ignore_ascii_case("active")
+                && (rel.package_kind == "client-theme" || rel.package_kind == "client_theme")
+            {
                 self.studio_state.active_theme_release = Some(rel);
             }
         }
@@ -1036,7 +1038,6 @@ pub struct StudioV2Draft {
     pub approved_digest: Option<String>,
 }
 
-
 /// Non-blocking Platform 2.0 backend command dispatched from the Desktop egui UI thread
 /// onto the background `ProductBridge` worker thread (`mpsc` channel).
 #[derive(Debug, Clone, PartialEq)]
@@ -1107,11 +1108,29 @@ pub enum StudioV2Command {
         extension_id: String,
         release_sha256: String,
         capability_id: String,
-        revocation_epoch: u64,
+        config_revision: Option<i64>,
+        revocation_epoch: Option<i64>,
         payload: serde_json::Value,
-        user_initiated: bool,
+        confirmation_token: Option<String>,
         idempotency_key: String,
+        message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
     },
+    ConfirmCapability {
+        challenge: client_transport::customization_v2::CapabilityConfirmChallenge,
+        original_payload: serde_json::Value,
+        original_idempotency_key: String,
+        confirm_idempotency_key: String,
+        message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
+    },
+}
+
+/// Pending capability confirmation awaiting explicit user approval in Desktop Trusted Shell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesktopPendingCapabilityConfirmation {
+    pub challenge: client_transport::customization_v2::CapabilityConfirmChallenge,
+    pub original_payload: serde_json::Value,
+    pub original_idempotency_key: String,
+    pub message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -1126,7 +1145,8 @@ pub fn execute_studio_v2_command(
     cmd: &StudioV2Command,
 ) -> Result<StudioV2CommandOutcome, String> {
     use client_transport::customization_v2::{
-        ActivateV2Request, CapabilityExecuteV2Request, DeviceSyncV2Request, PromoteLkgV2Request,
+        ActivateV2Request, CapabilityConfirmRequest, CapabilityExecuteOutcome,
+        CapabilityExecuteV2Request, DeviceSyncV2Request, PromoteLkgV2Request,
         ReleaseApproveV2Request, ReleaseReasonV2Request, RollbackV2Request,
         StudioV2GenerateRequest, StudioV2PatchRequest,
     };
@@ -1346,29 +1366,93 @@ pub fn execute_studio_v2_command(
             extension_id,
             release_sha256,
             capability_id,
+            config_revision,
             revocation_epoch,
             payload,
-            user_initiated,
+            confirmation_token,
             idempotency_key,
+            message_scope_key,
         } => {
             let req = CapabilityExecuteV2Request {
                 extension_id: extension_id.clone(),
                 release_sha256: release_sha256.clone(),
                 capability_id: capability_id.clone(),
-                revocation_epoch: *revocation_epoch,
                 payload: payload.clone(),
-                user_confirmed: *user_initiated,
+                confirmation_token: confirmation_token.clone(),
+                artifact_sha256: Some(release_sha256.clone()),
+                config_revision: *config_revision,
+                revocation_epoch: *revocation_epoch,
                 idempotency_key: Some(idempotency_key.clone()),
                 approval_binding_sha256: None,
             };
-            client
-                .execute_capability(&req, Some(idempotency_key.as_str()))
-                .map_err(|e| e.to_string())
-                .and_then(|resp| serde_json::to_value(resp).map_err(|e| e.to_string()))
-                .map(|payload| StudioV2CommandOutcome {
+            match client
+                .execute_capability_checked(&req, Some(idempotency_key.as_str()))
+                .map_err(|e| e.to_string())?
+            {
+                CapabilityExecuteOutcome::Executed(resp) => Ok(StudioV2CommandOutcome {
                     operation: "capability.execute".to_string(),
-                    payload,
-                })
+                    payload: serde_json::json!({
+                        "status": resp.status,
+                        "extensionId": extension_id,
+                        "capabilityId": capability_id,
+                        "output": resp.output,
+                        "error": resp.error,
+                        "retryAllowed": resp.retry_allowed,
+                        "messageScopeKey": message_scope_key,
+                    }),
+                }),
+                CapabilityExecuteOutcome::ConfirmationRequired(challenge) => {
+                    Ok(StudioV2CommandOutcome {
+                        operation: "capability.confirmation_required".to_string(),
+                        payload: serde_json::json!({
+                            "status": "confirmation_required",
+                            "challenge": challenge,
+                            "originalPayload": payload,
+                            "originalIdempotencyKey": idempotency_key,
+                            "messageScopeKey": message_scope_key,
+                        }),
+                    })
+                }
+            }
+        }
+        StudioV2Command::ConfirmCapability {
+            challenge,
+            original_payload,
+            original_idempotency_key,
+            confirm_idempotency_key,
+            message_scope_key,
+        } => {
+            let confirm_req = CapabilityConfirmRequest::from(challenge);
+            let confirm_resp = client
+                .confirm_capability(&confirm_req, Some(confirm_idempotency_key.as_str()))
+                .map_err(|e| e.to_string())?;
+            let retry_req = CapabilityExecuteV2Request {
+                extension_id: challenge.extension_id.clone(),
+                release_sha256: challenge.artifact_sha256.clone(),
+                capability_id: challenge.capability_id.clone(),
+                payload: original_payload.clone(),
+                confirmation_token: Some(confirm_resp.confirmation_token),
+                artifact_sha256: Some(challenge.artifact_sha256.clone()),
+                config_revision: challenge.config_revision,
+                revocation_epoch: challenge.revocation_epoch,
+                idempotency_key: Some(original_idempotency_key.clone()),
+                approval_binding_sha256: None,
+            };
+            let exec_resp = client
+                .execute_capability(&retry_req, Some(original_idempotency_key.as_str()))
+                .map_err(|e| e.to_string())?;
+            Ok(StudioV2CommandOutcome {
+                operation: "capability.execute".to_string(),
+                payload: serde_json::json!({
+                    "status": exec_resp.status,
+                    "extensionId": challenge.extension_id,
+                    "capabilityId": challenge.capability_id,
+                    "output": exec_resp.output,
+                    "error": exec_resp.error,
+                    "retryAllowed": exec_resp.retry_allowed,
+                    "messageScopeKey": message_scope_key,
+                }),
+            })
         }
     }
 }
@@ -1410,6 +1494,12 @@ pub struct DesktopStudioV2Controller {
     pub interactive_bisect: Option<InteractiveBisectSession>,
     pub interactive_bisect_step: Option<BisectSessionStep>,
     pub last_ddmin_outcome: Option<DdminOutcome>,
+    pub pending_capability_confirmation: Option<DesktopPendingCapabilityConfirmation>,
+    pub extension_data_models: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    pub message_scoped_bindings: BTreeMap<
+        String,
+        BTreeMap<client_ui_model::MessageExtensionScopeKey, BTreeMap<String, serde_json::Value>>,
+    >,
 }
 
 impl Default for DesktopStudioV2Controller {
@@ -1420,7 +1510,8 @@ impl Default for DesktopStudioV2Controller {
 
 impl DesktopStudioV2Controller {
     pub fn new_with_reference_extensions() -> Self {
-        let (theme_v2, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let (theme_v2, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
         let candidates = all_reference_extension_candidates();
         let mut ctrl = Self {
             theme_v2,
@@ -1458,6 +1549,9 @@ impl DesktopStudioV2Controller {
             interactive_bisect: None,
             interactive_bisect_step: None,
             last_ddmin_outcome: None,
+            pending_capability_confirmation: None,
+            extension_data_models: BTreeMap::new(),
+            message_scoped_bindings: BTreeMap::new(),
         };
         ctrl.recompose();
         ctrl.record_healthy_lkg();
@@ -1501,11 +1595,17 @@ impl DesktopStudioV2Controller {
     }
 
     /// Studio 2.0 Step 1: Generate / load a candidate Manifest v2 draft from prompt + JSON.
-    pub fn generate_draft(&mut self, prompt: impl Into<String>, raw_manifest_json: impl Into<String>) -> bool {
+    pub fn generate_draft(
+        &mut self,
+        prompt: impl Into<String>,
+        raw_manifest_json: impl Into<String>,
+    ) -> bool {
         let raw = raw_manifest_json.into();
         let digest = sha256_hex(raw.as_bytes());
         let res = validate_manifest_v2_str(&raw);
-        if res.valid && let Some(manifest) = res.value {
+        if res.valid
+            && let Some(manifest) = res.value
+        {
             self.draft = Some(StudioV2Draft {
                 prompt: prompt.into(),
                 raw_manifest_json: raw,
@@ -1515,10 +1615,16 @@ impl DesktopStudioV2Controller {
                 phase: StudioV2Phase::DraftGenerated,
                 approved_digest: None,
             });
-            self.status_message = Some("Studio 2.0 draft validated and ready for preview".to_string());
+            self.status_message =
+                Some("Studio 2.0 draft validated and ready for preview".to_string());
             true
         } else {
-            let err_msgs: Vec<String> = vec![format!("{:?}: {}", res.reject_code, res.message.unwrap_or_else(|| "invalid manifest".to_string()))];
+            let err_msgs: Vec<String> = vec![format!(
+                "{:?}: {}",
+                res.reject_code,
+                res.message
+                    .unwrap_or_else(|| "invalid manifest".to_string())
+            )];
             self.draft = Some(StudioV2Draft {
                 prompt: prompt.into(),
                 raw_manifest_json: raw,
@@ -1611,7 +1717,10 @@ impl DesktopStudioV2Controller {
     /// Studio 2.0 Step 4: Approve the current draft (requires matching digest and zero BLOCKED diagnostics).
     pub fn approve_draft(&mut self, expected_digest: &str) -> Result<String, String> {
         let diags = self.preview_draft_diagnostics();
-        if diags.iter().any(|d| d.severity == DiagnosticSeverity::Blocked) {
+        if diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Blocked)
+        {
             return Err("cannot approve draft with BLOCKED compatibility diagnostics".to_string());
         }
         let Some(draft) = &mut self.draft else {
@@ -1672,7 +1781,8 @@ impl DesktopStudioV2Controller {
             return false;
         }
         if self.tombstones.is_snapshot_revoked(&lkg) {
-            self.status_message = Some("Rollback blocked: LKG snapshot is revoked by tombstone ledger".to_string());
+            self.status_message =
+                Some("Rollback blocked: LKG snapshot is revoked by tombstone ledger".to_string());
             return false;
         }
         if lkg
@@ -1680,7 +1790,8 @@ impl DesktopStudioV2Controller {
             .keys()
             .any(|ext_id| self.quarantined_extensions.contains(ext_id))
         {
-            self.status_message = Some("Rollback blocked: LKG snapshot contains a quarantined extension".to_string());
+            self.status_message =
+                Some("Rollback blocked: LKG snapshot contains a quarantined extension".to_string());
             return false;
         }
         for c in &mut self.candidates {
@@ -1703,7 +1814,13 @@ impl DesktopStudioV2Controller {
         system_scheme: EffectiveColorScheme,
     ) {
         let prefers_dark = system_scheme == EffectiveColorScheme::Dark;
-        let (resolved, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), Some(patch), None, None, prefers_dark);
+        let (resolved, _) = resolve_theme_v2(
+            &SemanticTokensV2::builtin_dark(),
+            Some(patch),
+            None,
+            None,
+            prefers_dark,
+        );
         self.theme_v2 = resolved;
         self.recompose();
     }
@@ -1762,9 +1879,10 @@ impl DesktopStudioV2Controller {
             ..CompositionContext::default()
         };
         let plan = CompatibilityEngine::compose(&subset_cands, &ctx);
-        let wcag_failed = plan.diagnostics.iter().any(|d| {
-            d.code.contains("CONTRAST") || d.code.contains("WCAG")
-        });
+        let wcag_failed = plan
+            .diagnostics
+            .iter()
+            .any(|d| d.code.contains("CONTRAST") || d.code.contains("WCAG"));
         let watchdog_violated = subset_ids
             .iter()
             .any(|id| self.quarantined_extensions.contains(id));
@@ -1839,9 +1957,7 @@ impl DesktopStudioV2Controller {
                     ConfigElement::Theme(_) => None,
                 })
                 .collect();
-            let include_theme = subset
-                .iter()
-                .any(|e| matches!(e, ConfigElement::Theme(_)));
+            let include_theme = subset.iter().any(|e| matches!(e, ConfigElement::Theme(_)));
             self.evaluate_subset_probe(&ext_ids, include_theme)
         });
         self.last_ddmin_outcome = Some(outcome.clone());
@@ -1896,11 +2012,87 @@ impl DesktopStudioV2Controller {
     pub fn apply_server_outcome(&mut self, outcome: &StudioV2CommandOutcome) {
         self.pending_operation = None;
         let payload = &outcome.payload;
+        if outcome.operation == "capability.confirmation_required" {
+            if let Some(ch_val) = payload.get("challenge")
+                && let Ok(challenge) = serde_json::from_value::<
+                    client_transport::customization_v2::CapabilityConfirmChallenge,
+                >(ch_val.clone())
+            {
+                let original_payload = payload
+                    .get("originalPayload")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let original_idempotency_key = payload
+                    .get("originalIdempotencyKey")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let message_scope_key = payload.get("messageScopeKey").and_then(|v| {
+                    serde_json::from_value::<client_ui_model::MessageExtensionScopeKey>(v.clone())
+                        .ok()
+                });
+                self.status_message = Some(format!(
+                    "Confirmation required for {} ({})",
+                    challenge.capability_id, challenge.extension_id
+                ));
+                self.pending_capability_confirmation = Some(DesktopPendingCapabilityConfirmation {
+                    challenge,
+                    original_payload,
+                    original_idempotency_key,
+                    message_scope_key,
+                });
+            }
+            return;
+        }
+        if outcome.operation == "capability.execute" {
+            self.pending_capability_confirmation = None;
+            let ext_id = payload
+                .get("extensionId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let cap_id = payload
+                .get("capabilityId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let scope_key = payload.get("messageScopeKey").and_then(|v| {
+                serde_json::from_value::<client_ui_model::MessageExtensionScopeKey>(v.clone()).ok()
+            });
+            if !ext_id.is_empty()
+                && !cap_id.is_empty()
+                && let Some(output) = payload.get("output")
+                && output.is_object()
+            {
+                let ext_model = self
+                    .extension_data_models
+                    .entry(ext_id.to_string())
+                    .or_default();
+                let msg_map = self
+                    .message_scoped_bindings
+                    .entry(ext_id.to_string())
+                    .or_default();
+                let _ = client_core::apply_capability_result_to_bindings(
+                    ext_id,
+                    cap_id,
+                    output,
+                    ext_model,
+                    msg_map,
+                    scope_key.as_ref(),
+                );
+            }
+            self.status_message = Some(format!("Capability '{cap_id}' completed for '{ext_id}'."));
+            return;
+        }
         if let Some(head) = payload.get("head") {
-            if let Some(rev) = head.get("configRevision").and_then(serde_json::Value::as_u64) {
+            if let Some(rev) = head
+                .get("configRevision")
+                .and_then(serde_json::Value::as_u64)
+            {
                 self.config_revision = rev;
             }
-            if let Some(epoch) = head.get("revocationEpoch").and_then(serde_json::Value::as_u64) {
+            if let Some(epoch) = head
+                .get("revocationEpoch")
+                .and_then(serde_json::Value::as_u64)
+            {
                 self.revocation_epoch = epoch;
                 self.tombstones.min_revocation_epoch =
                     self.tombstones.min_revocation_epoch.max(epoch);
@@ -1922,9 +2114,13 @@ impl DesktopStudioV2Controller {
 
         let mut inst_meta: BTreeMap<String, (bool, bool, Option<String>, Option<String>)> =
             BTreeMap::new();
-        if let Some(installations) = payload.get("installations").and_then(serde_json::Value::as_array) {
+        if let Some(installations) = payload
+            .get("installations")
+            .and_then(serde_json::Value::as_array)
+        {
             for inst in installations {
-                let Some(ext_id) = inst.get("extensionId").and_then(serde_json::Value::as_str) else {
+                let Some(ext_id) = inst.get("extensionId").and_then(serde_json::Value::as_str)
+                else {
                     continue;
                 };
                 let enabled = inst
@@ -2008,7 +2204,9 @@ impl DesktopStudioV2Controller {
                                 .map(|(_, sha)| sha.clone())
                                 .filter(|s| !s.is_empty())
                         })
-                        .unwrap_or_else(|| client_transport::sha256_hex(m_val.to_string().as_bytes()));
+                        .unwrap_or_else(|| {
+                            client_transport::sha256_hex(m_val.to_string().as_bytes())
+                        });
                     hydrated.push(ExtensionCandidate::from_manifest(
                         rel_id, sha, manifest, enabled,
                     ));
@@ -2035,7 +2233,9 @@ impl DesktopStudioV2Controller {
 
         let release_obj = payload.get("release").unwrap_or(payload);
         if (outcome.operation == "studio.generate" || outcome.operation == "studio.patch")
-            && let Some(manifest_val) = release_obj.get("manifest").or_else(|| payload.get("manifest"))
+            && let Some(manifest_val) = release_obj
+                .get("manifest")
+                .or_else(|| payload.get("manifest"))
         {
             let raw_json = manifest_val.to_string();
             let prompt = self.prompt_input.clone();
@@ -2066,7 +2266,8 @@ impl DesktopStudioV2Controller {
                 && let Some(manifest) = d.validated_manifest.clone()
             {
                 let ext_id = manifest.extension_id.clone();
-                self.candidates.retain(|c| c.manifest.extension_id != ext_id);
+                self.candidates
+                    .retain(|c| c.manifest.extension_id != ext_id);
                 self.candidates.push(ExtensionCandidate::from_manifest(
                     self.active_draft_release_id
                         .clone()
@@ -2122,12 +2323,14 @@ impl DesktopStudioV2Controller {
         if protected_events.rollback_lkg_clicked && !busy_mgr {
             let idem = self.next_idempotency_key("rollback");
             self.pending_operation = Some("rollback".to_string());
-            telemetry.dispatched_commands.push(StudioV2Command::Rollback {
-                confirm_reauth: true,
-                target_revision: None,
-                expected_config_revision: self.config_revision,
-                idempotency_key: idem,
-            });
+            telemetry
+                .dispatched_commands
+                .push(StudioV2Command::Rollback {
+                    confirm_reauth: true,
+                    target_revision: None,
+                    expected_config_revision: self.config_revision,
+                    idempotency_key: idem,
+                });
             telemetry.rollback_performed = true;
         }
         if protected_events.exit_safe_mode_clicked {
@@ -2187,12 +2390,14 @@ impl DesktopStudioV2Controller {
                 if enable {
                     let idem = self.next_idempotency_key("activate");
                     self.pending_operation = Some("release.activate".to_string());
-                    telemetry.dispatched_commands.push(StudioV2Command::Activate {
-                        release_id,
-                        expected_artifact_sha256: artifact_sha256,
-                        expected_config_revision: self.config_revision,
-                        idempotency_key: idem,
-                    });
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::Activate {
+                            release_id,
+                            expected_artifact_sha256: artifact_sha256,
+                            expected_config_revision: self.config_revision,
+                            idempotency_key: idem,
+                        });
                 } else {
                     let idem = self.next_idempotency_key("disable");
                     self.pending_operation = Some("extension.disable".to_string());
@@ -2256,12 +2461,14 @@ impl DesktopStudioV2Controller {
                 {
                     let idem = self.next_idempotency_key("rollback");
                     self.pending_operation = Some("rollback".to_string());
-                    telemetry.dispatched_commands.push(StudioV2Command::Rollback {
-                        confirm_reauth: true,
-                        target_revision: None,
-                        expected_config_revision: self.config_revision,
-                        idempotency_key: idem,
-                    });
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::Rollback {
+                            confirm_reauth: true,
+                            target_revision: None,
+                            expected_config_revision: self.config_revision,
+                            idempotency_key: idem,
+                        });
                     telemetry.rollback_performed = true;
                 }
                 if ui.button("Run Diagnostic Bisect").clicked() {
@@ -2328,17 +2535,22 @@ impl DesktopStudioV2Controller {
             ui.horizontal_wrapped(|ui| {
                 let busy = self.pending_operation.is_some();
                 if ui
-                    .add_enabled(!busy && !self.prompt_input.trim().is_empty(), egui::Button::new("Generate Draft"))
+                    .add_enabled(
+                        !busy && !self.prompt_input.trim().is_empty(),
+                        egui::Button::new("Generate Draft"),
+                    )
                     .clicked()
                 {
                     let idem = self.next_idempotency_key("generate");
                     self.pending_operation = Some("studio.generate".to_string());
-                    telemetry.dispatched_commands.push(StudioV2Command::Generate {
-                        package_kind: "client-ui".to_string(),
-                        prompt: self.prompt_input.trim().to_string(),
-                        target_slot: Some("workspace.panels".to_string()),
-                        idempotency_key: idem,
-                    });
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::Generate {
+                            package_kind: "client-ui".to_string(),
+                            prompt: self.prompt_input.trim().to_string(),
+                            target_slot: Some("workspace.panels".to_string()),
+                            idempotency_key: idem,
+                        });
                 }
                 if ui
                     .add_enabled(
@@ -2353,12 +2565,17 @@ impl DesktopStudioV2Controller {
                 {
                     let idem = self.next_idempotency_key("patch");
                     self.pending_operation = Some("studio.patch".to_string());
-                    telemetry.dispatched_commands.push(StudioV2Command::PatchCas {
-                        base_release_id,
-                        expected_base_artifact_sha256: self.expected_base_artifact_sha256.trim().to_string(),
-                        prompt: self.prompt_input.trim().to_string(),
-                        idempotency_key: idem,
-                    });
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::PatchCas {
+                            base_release_id,
+                            expected_base_artifact_sha256: self
+                                .expected_base_artifact_sha256
+                                .trim()
+                                .to_string(),
+                            prompt: self.prompt_input.trim().to_string(),
+                            idempotency_key: idem,
+                        });
                 }
                 let approve_info = self
                     .draft
@@ -2379,12 +2596,14 @@ impl DesktopStudioV2Controller {
                     {
                         let idem = self.next_idempotency_key("approve");
                         self.pending_operation = Some("release.approve".to_string());
-                        telemetry.dispatched_commands.push(StudioV2Command::Approve {
-                            release_id: release_id.clone(),
-                            expected_artifact_sha256: digest.clone(),
-                            approved_capabilities: caps,
-                            idempotency_key: idem,
-                        });
+                        telemetry
+                            .dispatched_commands
+                            .push(StudioV2Command::Approve {
+                                release_id: release_id.clone(),
+                                expected_artifact_sha256: digest.clone(),
+                                approved_capabilities: caps,
+                                idempotency_key: idem,
+                            });
                     }
                     if ui
                         .add_enabled(!busy, egui::Button::new("Activate Draft"))
@@ -2392,30 +2611,42 @@ impl DesktopStudioV2Controller {
                     {
                         let idem = self.next_idempotency_key("activate");
                         self.pending_operation = Some("release.activate".to_string());
-                        telemetry.dispatched_commands.push(StudioV2Command::Activate {
-                            release_id,
-                            expected_artifact_sha256: digest,
+                        telemetry
+                            .dispatched_commands
+                            .push(StudioV2Command::Activate {
+                                release_id,
+                                expected_artifact_sha256: digest,
+                                expected_config_revision: self.config_revision,
+                                idempotency_key: idem,
+                            });
+                    }
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Sync State"))
+                    .clicked()
+                {
+                    self.pending_operation = Some("devices.sync".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::SyncDevice {
+                            device_id: "desktop-egui".to_string(),
+                            applied_config_revision: self.config_revision,
+                            applied_revocation_epoch: self.revocation_epoch,
+                            safe_mode_active: self.safe_start.in_safe_mode,
+                        });
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Promote LKG"))
+                    .clicked()
+                {
+                    let idem = self.next_idempotency_key("promote_lkg");
+                    self.pending_operation = Some("lkg.promote".to_string());
+                    telemetry
+                        .dispatched_commands
+                        .push(StudioV2Command::PromoteLkg {
                             expected_config_revision: self.config_revision,
                             idempotency_key: idem,
                         });
-                    }
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Sync State")).clicked() {
-                    self.pending_operation = Some("devices.sync".to_string());
-                    telemetry.dispatched_commands.push(StudioV2Command::SyncDevice {
-                        device_id: "desktop-egui".to_string(),
-                        applied_config_revision: self.config_revision,
-                        applied_revocation_epoch: self.revocation_epoch,
-                        safe_mode_active: self.safe_start.in_safe_mode,
-                    });
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Promote LKG")).clicked() {
-                    let idem = self.next_idempotency_key("promote_lkg");
-                    self.pending_operation = Some("lkg.promote".to_string());
-                    telemetry.dispatched_commands.push(StudioV2Command::PromoteLkg {
-                        expected_config_revision: self.config_revision,
-                        idempotency_key: idem,
-                    });
                 }
             });
         });
@@ -2443,7 +2674,9 @@ impl DesktopStudioV2Controller {
                     }
                 }
                 for err in &draft.validation_errors {
-                    ui.label(RichText::new(format!("Validation error: {err}")).color(egui::Color32::RED));
+                    ui.label(
+                        RichText::new(format!("Validation error: {err}")).color(egui::Color32::RED),
+                    );
                 }
             });
         }
