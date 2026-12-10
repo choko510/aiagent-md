@@ -7676,7 +7676,12 @@ pub mod wasm_net {
                                     } else {
                                         remaining_locked += 1;
                                         final_status = st;
-                                        if !c.state.idempotency.is_locked_unknown(&snap.logical_op_id)
+                                        // Only prune from localStorage if the operation is actually
+                                        // settled (NOT Pending or Unknown/ProtocolError unresolved).
+                                        if c.state
+                                            .idempotency
+                                            .get(&snap.logical_op_id)
+                                            .is_none_or(|o| !o.outcome.is_unresolved())
                                         {
                                             settled_op = Some(snap.logical_op_id.clone());
                                         }
