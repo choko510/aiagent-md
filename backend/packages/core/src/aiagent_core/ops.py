@@ -794,7 +794,7 @@ class DeployPaths:
                 iso = cand.resolve() if cand.is_absolute() else (compose_dir / cand).resolve()
             else:
                 iso = Path("/etc/aiagent/isolation.json").resolve()
-        dist = (web_dist_dir or (root / "web" / "dist")).resolve()
+        dist = (web_dist_dir or (root / "client-ui-rs" / "dist" / "rust-web")).resolve()
         audit = (audit_log_file or (compose_dir / ".ops-audit.jsonl")).resolve()
         return cls(
             repo_root=root,
@@ -1231,7 +1231,7 @@ def evaluate_features(
             state=("READY_FOR_ACTIVATION" if is_prod else "READY_DEV") if web_ready else "UNWIRED",
             reason="OK" if web_ready else "WEB_DIST_NOT_BUILT",
             production_allowed=True,
-            env_flag="AIAGENT_WEB_DIST_DIR",
+            env_flag="AIAGENT_RUST_WEB_DIST_DIR",
         )
 
     return results
@@ -1560,7 +1560,7 @@ def plan(
             },
             {
                 "step": "build_web_dist",
-                "action": "already_built" if web_built else "npm_ci_and_build",
+                "action": "already_built" if web_built else "build_rust_web_wasm",
                 "webDistDir": str(paths.web_dist_dir),
             },
             {
@@ -2875,17 +2875,17 @@ def install(
         steps["secrets"] = {"action": "verified_existing", "secretsDir": str(paths.secrets_dir)}
 
     if build_web:
-        npm = shutil.which("npm")
-        if not npm:
-            raise OpsError("npm is required to build web/dist")
-        web_dir = paths.repo_root / "web"
-        if not (web_dir / "node_modules").is_dir():
-            ci_res = _run_cmd([npm, "--prefix", str(web_dir), "ci"], cwd=paths.repo_root, timeout=300)
-            if ci_res.returncode != 0:
-                raise OpsError(f"npm ci failed: {ci_res.stderr.strip()[-500:]}")
-        bld_res = _run_cmd([npm, "--prefix", str(web_dir), "run", "build"], cwd=paths.repo_root, timeout=300)
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            raise OpsError("bash is required to build Rust/WASM web dist")
+        build_script = paths.repo_root / "client-ui-rs" / "scripts" / "build-web-wasm.sh"
+        bld_res = _run_cmd(
+            [bash_bin, str(build_script), "--out-dir", str(paths.web_dist_dir)],
+            cwd=paths.repo_root / "client-ui-rs",
+            timeout=600,
+        )
         if bld_res.returncode != 0:
-            raise OpsError(f"npm run build failed: {bld_res.stderr.strip()[-500:]}")
+            raise OpsError(f"build-web-wasm.sh failed: {bld_res.stderr.strip()[-500:]}")
         steps["webDist"] = {"built": True, "path": str(paths.web_dist_dir)}
     else:
         steps["webDist"] = {

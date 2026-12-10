@@ -1,0 +1,207 @@
+{
+  "schemaVersion": 1,
+  "catalog": "aiagent.basic.v1",
+  "surfaceId": "surface-travel-itinerary-v1",
+  "revision": 2,
+  "root": "travel-root",
+  "title": "北陸・雪道ドライブ旅程ウィジェット (サンプル)",
+  "fallbackText": "北陸・雪道ドライブ計画 (12/29〜1/3): 金沢・白川郷・富山周遊。スタッドレス必須。",
+  "dataModel": {
+    "trip": {
+      "parkingPreference": "indoor",
+      "snowTiresReady": true,
+      "memo": "金沢駅西側の立体駐車場を優先",
+      "packingPct": 75
+    }
+  },
+  "actions": [
+    {
+      "id": "act-travel-tab",
+      "kind": "LocalSelect",
+      "label": "Switch itinerary tab",
+      "target": "ui.travelTab"
+    },
+    {
+      "id": "act-parking-select",
+      "kind": "LocalSelect",
+      "label": "Select parking preference",
+      "target": "trip.parkingPreference"
+    },
+    {
+      "id": "act-tires-toggle",
+      "kind": "LocalToggle",
+      "label": "Toggle snow tires checked",
+      "target": "trip.snowTiresReady"
+    },
+    {
+      "id": "act-save-draft",
+      "kind": "SubmitForm",
+      "label": "旅程ドラフトを保存",
+      "target": "itinerary.draft"
+    },
+    {
+      "id": "act-propose-inquiry",
+      "kind": "ProposeToolIntent",
+      "label": "宿泊候補の照会を提案",
+      "toolKey": "connector.hotel_inquiry",
+      "requiresConfirmation": true
+    }
+  ],
+  "nodes": [
+    {
+      "id": "travel-root",
+      "kind": "Column",
+      "props": { "gap": "md", "padding": "md", "align": "stretch" },
+      "children": ["travel-header", "travel-route-card", "travel-tabs", "travel-form"]
+    },
+    {
+      "id": "travel-header",
+      "kind": "Row",
+      "props": { "gap": "sm", "align": "center", "justify": "between", "wrap": true },
+      "children": ["travel-title", "snow-badge"]
+    },
+    {
+      "id": "travel-title",
+      "kind": "Text",
+      "props": { "text": "北陸・雪道ドライブ旅程 (4泊5日)", "variant": "heading" }
+    },
+    {
+      "id": "snow-badge",
+      "kind": "Badge",
+      "props": { "label": "冬用タイヤ規制注意", "tone": "warning" }
+    },
+    {
+      "id": "travel-route-card",
+      "kind": "Card",
+      "props": { "title": "周遊ルート概略", "subtitle": "東京 → 金沢 → 白川郷 → 富山", "variant": "elevated", "padding": "md" },
+      "children": ["route-image", "route-summary-md"]
+    },
+    {
+      "id": "route-image",
+      "kind": "Image",
+      "props": {
+        "artifactRef": "artifact:hokuriku-route-map-v1",
+        "alt": "北陸周遊ルート概略図",
+        "widthPx": 640,
+        "heightPx": 320,
+        "fit": "contain"
+      }
+    },
+    {
+      "id": "route-summary-md",
+      "kind": "RichText",
+      "props": {
+        "markdown": "**安全注意**: 予防的通行止めの場合は延泊を優先してください。[道路情報ガイド](https://example.invalid/road-guide)",
+        "maxPreviewChars": 4000
+      }
+    },
+    {
+      "id": "travel-tabs",
+      "kind": "Tabs",
+      "props": {
+        "activeTabId": "days-1-2",
+        "actionId": "act-travel-tab",
+        "tabs": [
+          { "id": "days-1-2", "label": "Day 1-2 (金沢)" },
+          { "id": "days-3-5", "label": "Day 3-5 (白川郷・富山)" }
+        ]
+      },
+      "children": ["tab-days-1-2", "tab-days-3-5"]
+    },
+    {
+      "id": "tab-days-1-2",
+      "kind": "Column",
+      "props": { "gap": "xs" },
+      "children": ["day1-text", "packing-progress"]
+    },
+    {
+      "id": "day1-text",
+      "kind": "Text",
+      "props": { "text": "12/29 東京発 → 金沢着（上信越道/北陸道経由）。夕方に近江町市場周辺を散策。", "variant": "body" }
+    },
+    {
+      "id": "packing-progress",
+      "kind": "Progress",
+      "props": { "binding": "trip.packingPct", "max": 100, "label": "冬装備準備" }
+    },
+    {
+      "id": "tab-days-3-5",
+      "kind": "Text",
+      "props": { "text": "12/31 白川郷展望台 → 富山泊。路面凍結に注意し日中移動を厳守。", "variant": "body" }
+    },
+    {
+      "id": "travel-form",
+      "kind": "Form",
+      "props": {
+        "title": "宿泊条件・装備メモ",
+        "submitLabel": "下書き保存",
+        "actionId": "act-save-draft",
+        "gap": "sm"
+      },
+      "children": ["form-divider", "parking-select", "tires-toggle", "memo-input", "form-actions-row"]
+    },
+    {
+      "id": "form-divider",
+      "kind": "Divider",
+      "props": { "orientation": "horizontal", "label": "条件設定" }
+    },
+    {
+      "id": "parking-select",
+      "kind": "Select",
+      "props": {
+        "label": "駐車場条件",
+        "binding": "trip.parkingPreference",
+        "actionId": "act-parking-select",
+        "options": [
+          { "value": "indoor", "label": "屋内・立体駐車場" },
+          { "value": "covered", "label": "屋根付き" },
+          { "value": "any", "label": "指定なし" }
+        ]
+      }
+    },
+    {
+      "id": "tires-toggle",
+      "kind": "Toggle",
+      "props": {
+        "label": "スタッドレス残溝50%以上を確認済み",
+        "binding": "trip.snowTiresReady",
+        "actionId": "act-tires-toggle"
+      }
+    },
+    {
+      "id": "memo-input",
+      "kind": "TextInput",
+      "props": {
+        "label": "宿泊希望メモ",
+        "binding": "trip.memo",
+        "placeholder": "例: 1泊2名3万円以内",
+        "multiline": false,
+        "maxLength": 500
+      }
+    },
+    {
+      "id": "form-actions-row",
+      "kind": "Row",
+      "props": { "gap": "sm", "justify": "end" },
+      "children": ["save-draft-btn", "propose-inquiry-btn"]
+    },
+    {
+      "id": "save-draft-btn",
+      "kind": "Button",
+      "props": {
+        "label": "旅程ドラフトを保存",
+        "actionId": "act-save-draft",
+        "variant": "secondary"
+      }
+    },
+    {
+      "id": "propose-inquiry-btn",
+      "kind": "Button",
+      "props": {
+        "label": "空室照会を提案 (要承認)",
+        "actionId": "act-propose-inquiry",
+        "variant": "primary"
+      }
+    }
+  ]
+}

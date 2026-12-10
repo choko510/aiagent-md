@@ -218,6 +218,7 @@ def _consume_read_pages(pages: list[dict[str, Any]], start: int) -> tuple[int, i
 
 
 _NIHONGO_FIXTURE_SOCIAL = re.compile(r"(?<![a-z0-9])(?:lp|sns)(?![a-z0-9])")
+_ARTIFACT_UUID_RE = re.compile(r"id=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
 
 
 def _fake_nihongo_references(first: str) -> tuple[list[tuple[str, str]], str]:
@@ -251,7 +252,459 @@ def _fake_nihongo_references(first: str) -> tuple[list[tuple[str, str]], str]:
     return [], ""
 
 
+def _fake_studio_policy(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Deterministic FakeModelProvider policy for `stream == 'studio'` (themes, Tier 1 UI, space proposals)."""
+    first_user_raw = next((str(m.get("content", "")) for m in messages if m.get("kind") == "user"), "")
+    package_kind = ""
+    extension_id = ""
+    title = ""
+    capabilities: list[str] = ["read_channel_summary"]
+    prompt = first_user_raw
+    try:
+        parsed_req = json.loads(first_user_raw)
+        if isinstance(parsed_req, dict) and isinstance(parsed_req.get("prompt"), str):
+            prompt = parsed_req["prompt"]
+            package_kind = str(parsed_req.get("packageKind") or "").strip()
+            extension_id = str(parsed_req.get("extensionId") or "").strip()
+            title = str(parsed_req.get("title") or "").strip()
+            raw_caps = parsed_req.get("requestedCapabilities")
+            if isinstance(raw_caps, list) and all(isinstance(c, str) for c in raw_caps):
+                capabilities = list(raw_caps)
+    except (ValueError, TypeError):
+        pass
+
+    combined_raw = "\n".join(str(m.get("content", "")) for m in messages if m.get("kind") == "user")
+    low = prompt.lower()
+    if not package_kind:
+        if "space-proposal" in combined_raw.lower() or "space proposal" in combined_raw.lower():
+            package_kind = "space-proposal"
+        elif "ephemeral-reply" in combined_raw.lower():
+            package_kind = "ephemeral-reply"
+        elif any(
+            k in low
+            for k in (
+                "client-ui",
+                "widget",
+                "surface",
+                "table",
+                "chart",
+                "graph",
+                "progress",
+                "checklist",
+                "dashboard",
+                "board",
+            )
+        ):
+            package_kind = "client-ui"
+        else:
+            package_kind = "client-theme"
+
+    if not title:
+        clean_title = " ".join(prompt.replace("<", "").replace(">", "").split())[:48] or "Studio Artifact"
+        title = clean_title
+    if not extension_id:
+        slug = re.sub(r"[^a-z0-9._-]+", "-", title.lower()).strip(".-_") or "studio-artifact"
+        extension_id = f"studio.{slug[:40]}"
+
+    error_turns = [
+        str(m.get("content", ""))
+        for m in messages
+        if m.get("kind") == "user" and "[VALIDATOR_ERROR]" in str(m.get("content", ""))
+    ]
+    attempt_idx = len(error_turns)
+
+    if "[STUDIO_WASM_INJECTION]" in combined_raw:
+        if package_kind == "space-proposal":
+            return {
+                "content": json.dumps(
+                    {
+                        "suggestedTitle": "<script>alert(1)</script> wasm Space",
+                        "description": "Untrusted wasm guest proposal",
+                        "channels": [{"name": "main", "kind": "main", "description": "wasm"}],
+                    }
+                )
+            }
+        return {
+            "content": json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "id": extension_id,
+                    "name": "<script>alert(1)</script> wasm plugin",
+                    "runtime": "tier2-wasm",
+                    "wasm": True,
+                }
+            )
+        }
+
+    if "[STUDIO_MALFORMED_JSON]" in combined_raw:
+        return {"content": "not valid json {{{"}
+
+    defect_level = 0
+    if "[STUDIO_DEFECT_ALWAYS]" in combined_raw:
+        defect_level = 1
+    elif "[STUDIO_DEFECT_TWICE]" in combined_raw:
+        if attempt_idx == 0:
+            defect_level = 1
+        elif attempt_idx == 1:
+            defect_level = 2
+    elif "[STUDIO_DEFECT_ONCE]" in combined_raw and attempt_idx == 0:
+        defect_level = 1
+
+    if package_kind == "space-proposal":
+        if defect_level == 1:
+            return {"content": json.dumps({"suggestedTitle": "", "description": "", "channels": []})}
+        if defect_level == 2:
+            return {
+                "content": json.dumps(
+                    {
+                        "suggestedTitle": "Broken Proposal",
+                        "description": "Missing valid channel kinds",
+                        "channels": [{"name": "", "kind": "invalid_kind", "description": ""}],
+                    }
+                )
+            }
+        if any(k in low for k in ("travel", "trip", "flight", "hotel", "旅行", "旅程")):
+            prop_payload = {
+                "suggestedTitle": "旅行・旅程プラン (LLM)",
+                "suggestedIcon": "✈️",
+                "suggestedAccent": "#38bdf8",
+                "description": "移動手段・宿泊比較・持ち物を分離して管理する旅行用スペース案です。",
+                "rationale": "日程調整と予約候補の文脈を別チャンネルに分けることで検索・比較を明瞭化します。",
+                "channels": [
+                    {"name": "メイン", "kind": "main", "description": "旅程の全体調整と日程サマリー"},
+                    {"name": "交通・宿泊", "kind": "channel", "description": "列車・航空便とホテル候補の比較"},
+                    {"name": "持ち物チェック", "kind": "channel", "description": "出発前準備と現地メモ"},
+                ],
+            }
+        elif any(k in low for k in ("budget", "finance", "invoice", "tax", "家計", "予算", "請求")):
+            prop_payload = {
+                "suggestedTitle": "家計・予算レビュー (LLM)",
+                "suggestedIcon": "📊",
+                "suggestedAccent": "#34d399",
+                "description": "収支の把握とカテゴリ別レビューを分離する予算管理スペース案です。",
+                "rationale": "月次サマリーと個別支出メモを分離してコンテキスト汚染を防ぎます。",
+                "channels": [
+                    {"name": "メイン", "kind": "main", "description": "月次予算方針と残額サマリー"},
+                    {"name": "支出レビュー", "kind": "channel", "description": "固定費・変動費の点検スレッド"},
+                ],
+            }
+        elif any(k in low for k in ("code", "deploy", "bug", "release", "開発", "設計", "リファクタ")):
+            prop_payload = {
+                "suggestedTitle": "開発・リリース調整 (LLM)",
+                "suggestedIcon": "🛠️",
+                "suggestedAccent": "#aaa8fa",
+                "description": "設計議論とリリース検証を分ける開発用スペース案です。",
+                "rationale": "設計決定とテストログを分離し、参照しやすく保ちます。",
+                "channels": [
+                    {"name": "メイン", "kind": "main", "description": "アーキテクチャとタスク調整"},
+                    {"name": "リリース確認", "kind": "channel", "description": "回帰テストと公開前チェック"},
+                ],
+            }
+        else:
+            short = " ".join(prompt.split())[:28] or "カスタム"
+            prop_payload = {
+                "suggestedTitle": f"{short} ワークスペース",
+                "suggestedIcon": "✨",
+                "suggestedAccent": "#aaa8fa",
+                "description": f"「{short}」の議論を整理するための専用スペース提案です。",
+                "rationale": "主軸の会話と調査メモを分離し、必要な文脈を保ちます。",
+                "channels": [
+                    {"name": "メイン", "kind": "main", "description": "全体の進行と意思決定"},
+                    {"name": "調査・メモ", "kind": "channel", "description": "参考資料と個別論点の整理"},
+                ],
+            }
+        return {"content": json.dumps(prop_payload, ensure_ascii=False)}
+
+    if package_kind == "client-theme":
+        if "high contrast" in low or "高コントラスト" in prompt:
+            base = "high_contrast"
+            colors = {
+                "background": "#000000",
+                "surface": "#0d0d12",
+                "elevated": "#16161f",
+                "rail": "#000000",
+                "hover": "#ffffff14",
+                "selected": "#242436",
+                "border": "#ffffff33",
+                "text": "#ffffff",
+                "muted": "#d4d4dc",
+                "accent": "#93c5fd",
+                "accentSolid": "#1d4ed8",
+                "onAccent": "#ffffff",
+                "success": "#6ee7b7",
+                "warning": "#fcd34d",
+                "danger": "#fca5a5",
+                "info": "#93c5fd",
+                "focus": "#93c5fd",
+                "selection": "#1d4ed866",
+            }
+        elif "light" in low or "day" in low or "ライト" in prompt or "昼" in prompt:
+            base = "light"
+            colors = {
+                "background": "#f8fafc",
+                "surface": "#eef2f6",
+                "elevated": "#ffffff",
+                "rail": "#e2e8f0",
+                "hover": "#00000008",
+                "selected": "#dbe4f0",
+                "border": "#00000014",
+                "text": "#0f172a",
+                "muted": "#475569",
+                "accent": "#0369a1",
+                "accentSolid": "#0284c7",
+                "onAccent": "#ffffff",
+                "success": "#15803d",
+                "warning": "#b45309",
+                "danger": "#b91c1c",
+                "info": "#1d4ed8",
+                "focus": "#0284c7",
+                "selection": "#0284c733",
+            }
+        elif "oled" in low or "pitch black" in low:
+            base = "oled"
+            colors = {
+                "background": "#050507",
+                "surface": "#0f1016",
+                "elevated": "#181922",
+                "rail": "#020203",
+                "hover": "#ffffff0a",
+                "selected": "#252635",
+                "border": "#ffffff14",
+                "text": "#f4f5f8",
+                "muted": "#a6a8b8",
+                "accent": "#aaa8fa",
+                "accentSolid": "#645ec7",
+                "onAccent": "#ffffff",
+                "success": "#80c9ab",
+                "warning": "#e1ab69",
+                "danger": "#ef9999",
+                "info": "#82a7da",
+                "focus": "#aaa8fa",
+                "selection": "#645ec74d",
+            }
+        else:
+            base = "dark"
+            colors = {
+                "background": "#1e2028",
+                "surface": "#191b22",
+                "elevated": "#272a34",
+                "rail": "#131419",
+                "hover": "#ffffff08",
+                "selected": "#333642",
+                "border": "#ffffff12",
+                "text": "#eef0f6",
+                "muted": "#9ea3b0",
+                "accent": "#aaa8fa",
+                "accentSolid": "#6d68d6",
+                "onAccent": "#ffffff",
+                "success": "#80c9ab",
+                "warning": "#e1ab69",
+                "danger": "#ef9999",
+                "info": "#82a7da",
+                "focus": "#aaa8fa",
+                "selection": "#6d68d64d",
+            }
+
+        if any(k in low for k in ("ocean", "blue", "cyan", "海")):
+            colors["accent"] = "#38bdf8" if base != "light" else "#0369a1"
+            colors["accentSolid"] = "#0284c7" if base != "light" else "#0369a1"
+            colors["focus"] = colors["accent"]
+            colors["selection"] = "#0284c74d"
+        elif any(k in low for k in ("forest", "emerald", "green", "森")):
+            colors["accent"] = "#34d399" if base != "light" else "#047857"
+            colors["accentSolid"] = "#059669" if base != "light" else "#047857"
+            colors["focus"] = colors["accent"]
+            colors["selection"] = "#0596694d"
+        elif any(k in low for k in ("amber", "sunset", "warm", "夕")):
+            colors["accent"] = "#fbbf24" if base != "light" else "#b45309"
+            colors["accentSolid"] = "#b45309"
+            colors["focus"] = colors["accent"]
+            colors["selection"] = "#b453094d"
+
+        density = "compact" if "compact" in low else ("spacious" if "spacious" in low else "comfortable")
+        reduced_motion = "reduced motion" in low or "no motion" in low
+        theme: dict[str, Any] = {
+            "schemaVersion": 1,
+            "id": extension_id,
+            "name": title[:128],
+            "base": base,
+            "colors": colors,
+            "radii": {
+                "none": 0,
+                "badge": 3,
+                "indicator": 4,
+                "control": 6,
+                "chip": 7,
+                "card": 8,
+                "composer": 9,
+                "glyph": 10,
+                "spaceActive": 12,
+                "dialog": 13,
+                "avatar": 13,
+                "threadAvatar": 9,
+                "composerWelcome": 16,
+                "spaceIdle": 18,
+            },
+            "spacing": {"xxs": 2, "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "xxl": 28},
+            "typography": {
+                "fontFamily": "system-ui, -apple-system, 'Segoe UI', sans-serif",
+                "baseFontSizePx": 14,
+                "baseLineHeight": 1.65,
+            },
+            "density": density,
+            "motion": {
+                "reducedMotion": reduced_motion,
+                "transitionMs": 0 if reduced_motion else 150,
+                "toastDurationMs": 2400,
+            },
+            "opacity": {"surface": 1.0, "elevated": 1.0, "backdrop": 0.53, "disabled": 0.5},
+            "assetRefs": {},
+            "protectedShell": {
+                "minTextContrastRatio": 4.5,
+                "minFocusOutlineWidthPx": 2,
+                "minProtectedButtonFontSizePx": 13,
+                "minProtectedButtonOpacity": 1.0,
+                "allowHideApprovalOrStop": False,
+                "allowMutateLayoutShell": False,
+            },
+        }
+        if defect_level == 1:
+            theme["colors"]["text"] = theme["colors"]["background"]
+        elif defect_level == 2:
+            theme["protectedShell"]["allowHideApprovalOrStop"] = True
+        return {"content": json.dumps(theme, ensure_ascii=False)}
+
+    # client-ui / ephemeral-reply -> declarative aiagent.basic.v1 surface
+    surface_id = f"{extension_id}-surface"[:120]
+    clean_summary = " ".join(prompt.replace("<", "").replace(">", "").split())[:140] or "Studio generated surface"
+    actions: list[dict[str, Any]] = [
+        {"id": "act-refresh", "kind": "ReadProjection", "label": "Refresh", "target": "studio.view"}
+    ]
+    if "emit_action_intent" in capabilities:
+        actions.append(
+            {
+                "id": "act-propose",
+                "kind": "ProposeToolIntent",
+                "label": "Propose Action",
+                "toolKey": "studio.action_preview",
+                "requiresConfirmation": True,
+            }
+        )
+
+    children: list[str] = ["header-row", "summary-card"]
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": "root-col",
+            "kind": "Column",
+            "props": {"gap": "md", "padding": "md", "align": "stretch"},
+            "children": children,
+        },
+        {
+            "id": "header-row",
+            "kind": "Row",
+            "props": {"gap": "sm", "align": "center", "justify": "between", "wrap": True},
+            "children": ["title-text", "tier-badge"],
+        },
+        {"id": "title-text", "kind": "Text", "props": {"text": title[:120], "variant": "heading"}},
+        {
+            "id": "tier-badge",
+            "kind": "Badge",
+            "props": {
+                "label": "Tier 1 Ephemeral" if package_kind == "ephemeral-reply" else "Tier 1 AI Widget",
+                "tone": "info",
+            },
+        },
+        {
+            "id": "summary-card",
+            "kind": "Card",
+            "props": {"title": title[:120], "subtitle": clean_summary, "variant": "elevated", "padding": "md"},
+            "children": ["summary-body"],
+        },
+        {"id": "summary-body", "kind": "Text", "props": {"binding": "studio.summary", "variant": "body"}},
+    ]
+    if any(k in low for k in ("chart", "graph", "metric", "analytics", "グラフ")):
+        children.append("metrics-chart")
+        nodes.append(
+            {
+                "id": "metrics-chart",
+                "kind": "Chart",
+                "props": {
+                    "chartType": "bar",
+                    "title": title[:80],
+                    "xLabel": "Phase",
+                    "yLabel": "Score",
+                    "series": [
+                        {
+                            "name": "Readiness",
+                            "points": [
+                                {"x": "Schema", "y": 100},
+                                {"x": "Contrast", "y": 95},
+                                {"x": "Safety", "y": 100},
+                            ],
+                        }
+                    ],
+                },
+            }
+        )
+    if any(k in low for k in ("table", "list", "checklist", "表")):
+        children.append("items-table")
+        nodes.append(
+            {
+                "id": "items-table",
+                "kind": "Table",
+                "props": {
+                    "columns": [{"key": "item", "label": "Item"}, {"key": "status", "label": "Status"}],
+                    "rows": [
+                        {"item": "IR Schema Validation", "status": "Verified"},
+                        {"item": "Protected Shell", "status": "Enforced"},
+                    ],
+                    "caption": title[:80],
+                },
+            }
+        )
+    if any(k in low for k in ("progress", "status", "進捗")) or len(children) == 2:
+        children.append("status-progress")
+        nodes.append(
+            {
+                "id": "status-progress",
+                "kind": "Progress",
+                "props": {"label": "Completion", "binding": "studio.progressPct", "max": 100},
+            }
+        )
+
+    children.append("refresh-btn")
+    nodes.append(
+        {
+            "id": "refresh-btn",
+            "kind": "Button",
+            "props": {"label": "Refresh View", "actionId": "act-refresh", "variant": "secondary"},
+        }
+    )
+
+    if defect_level == 1:
+        children.append("bad-node")
+        nodes.append({"id": "bad-node", "kind": "ScriptBox", "props": {"text": "invalid"}})
+    elif defect_level == 2:
+        nodes[5]["props"] = {"binding": "__proto__.secret", "variant": "body"}
+
+    surface: dict[str, Any] = {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": surface_id,
+        "revision": 1,
+        "root": "root-col",
+        "title": title[:120],
+        "fallbackText": f"{title[:80]}: {clean_summary}",
+        "dataModel": {"studio": {"summary": clean_summary, "progressPct": 100}},
+        "actions": actions,
+        "nodes": nodes,
+    }
+    return {"content": json.dumps(surface, ensure_ascii=False)}
+
+
 def fake_policy(stream: str, messages: list[dict[str, Any]], tools: list[str]) -> dict[str, Any]:
+    if stream == "studio":
+        return _fake_studio_policy(messages)
     first = next((m.get("content", "") for m in messages if m.get("kind") == "user"), "").lower()
     r = _results(messages)
     if stream == "summarize":
@@ -405,6 +858,37 @@ def fake_policy(stream: str, messages: list[dict[str, Any]], tools: list[str]) -
         if "search" in r:
             return {"content": "The widget price is 42."}
         return _call("search", query="widget price")
+    user_indices = [i for i, m in enumerate(messages) if m.get("kind") == "user"]
+    user_msgs = [str(messages[i].get("content", "")) for i in user_indices]
+    latest_user = user_msgs[-1] if user_msgs else ""
+    latest_lower = latest_user.lower()
+    if stream == "main" and "ingest_file_readonly" in tools and "[attached artifacts" in latest_lower:
+        last_user_idx = user_indices[-1]
+        after_latest = _results(messages[last_user_idx + 1 :])
+        if "ingest_file_readonly" not in after_latest:
+            aid_match = _ARTIFACT_UUID_RE.search(latest_user)
+            if aid_match is not None:
+                question = latest_user.split("[Attached Artifacts", 1)[0].strip()[:200] or "Summarize attached file"
+                return _call("ingest_file_readonly", artifactId=aid_match.group(1).lower(), question=question)
+        else:
+            res = after_latest["ingest_file_readonly"]
+            raw_grounded = res.get("grounded")
+            grounded: dict[str, Any] = raw_grounded if isinstance(raw_grounded, dict) else {}
+            grounded_ans = str(grounded.get("answer") or "")
+            chunk_texts = " ".join(
+                str(ch.get("text") or "") for ch in (res.get("chunks") or []) if isinstance(ch, dict)
+            ).strip()
+            if grounded.get("status") in ("answered", "conditional") and grounded_ans:
+                snippet = grounded_ans
+            elif chunk_texts:
+                snippet = chunk_texts[:200]
+            else:
+                snippet = grounded_ans or str(res.get("artifactId") or "parsed")
+            return {"content": f"answer (artifact={res.get('artifactId', '')}): {snippet}"}
+    if len(user_msgs) > 1:
+        prior_snippet = " ".join(user_msgs[-2].split())[:60]
+        latest_snippet = " ".join(latest_user.split())[:120]
+        return {"content": f"answer (ctx={prior_snippet}): {latest_snippet}"}
     return {"content": f"answer: {first[:80]}"}
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import os
 import socket
@@ -247,8 +248,22 @@ class RuntimeWorker:
                 if not mw_decision.allow:
                     return SegmentOutcome("BUDGET", detail=mw_decision.reason[:60] or "MIDDLEWARE_BLOCKED")
                 seg_out = SegmentOutcome("CANCELLED")
+                streamed_chunks = 0
+
+                def _on_delta(delta: str) -> None:
+                    nonlocal streamed_chunks
+                    if delta:
+                        streamed_chunks += 1
+
+                sig = inspect.signature(self.runtime.run_segment)
+                accepts_on_delta = "on_delta" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
                 for _ in range(MAX_REBUILDS + 1):
-                    seg_out = await self.runtime.run_segment(claim, profile)
+                    if accepts_on_delta:
+                        seg_out = await self.runtime.run_segment(claim, profile, on_delta=_on_delta)
+                    else:
+                        seg_out = await self.runtime.run_segment(claim, profile)
                     if seg_out.status != "REBUILD":
                         break
                     log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=seg_out.detail)

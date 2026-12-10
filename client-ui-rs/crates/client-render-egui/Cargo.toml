@@ -1,0 +1,11 @@
+[package]
+name = "client-render-egui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+client-ui-model = { path = "../client-ui-model" }
+client-theme = { path = "../client-theme" }
+egui.workspace = true
+serde_json.workspace = true

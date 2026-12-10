@@ -28,7 +28,7 @@ _RECOVERY_HINTS: dict[str, str] = {
     "EVENT_INGESTION_DISABLED": "Event/Webhook 受信は無効です。開発環境では AIAGENT_EVENT_INGESTION_ENABLED=1 で有効化できます。",
     "EVENT_INGESTION_API_ONLY_WORKER_OFF": "Event 受信のみ有効です。自動ディスパッチを行う場合は relay ワーカーを起動してください。",
     "DEVICE_DISABLED": "Device 制御は無効です。開発環境では AIAGENT_DEVICE_ENABLED=1 が必要です。",
-    "WEB_DIST_NOT_BUILT": "Web UI を配信するには web/ で `npm run build` を実行し AIAGENT_WEB_DIST_DIR を指定してください。",
+    "WEB_DIST_NOT_BUILT": "Rust/WASM Web UI を配信するには `client-ui-rs/scripts/build-web-wasm.sh` を実行し AIAGENT_RUST_WEB_DIST_DIR を指定してください。",
 }
 
 
@@ -202,7 +202,7 @@ async def build_system_status(
         features.append(
             {
                 "feature": "web_console_dist",
-                "envFlag": "AIAGENT_WEB_DIST_DIR",
+                "envFlag": "AIAGENT_RUST_WEB_DIST_DIR",
                 "enabled": web_ready,
                 "state": ("READY_FOR_ACTIVATION" if prof == "production" else "READY_DEV") if web_ready else "UNWIRED",
                 "reason": "OK" if web_ready else "WEB_DIST_NOT_BUILT",

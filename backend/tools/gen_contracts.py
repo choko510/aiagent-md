@@ -2,7 +2,6 @@
 
 contracts/domain/v1/*.schema.json is the only source of truth. Outputs:
   backend/packages/domain/src/aiagent_domain/generated.py
-  web/src/api/generated/domain.ts
 `--check` fails (exit 1) when the committed outputs differ from what the schemas produce (CI gate: diff 0).
 
 Supported subset (anything else is a generator error, never silently approximated): object with
@@ -21,7 +20,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_DIR = ROOT / "contracts" / "domain" / "v1"
 PY_OUT = ROOT / "backend" / "packages" / "domain" / "src" / "aiagent_domain" / "generated.py"
-TS_OUT = ROOT / "web" / "src" / "api" / "generated" / "domain.ts"
 INT64_TYPES = {"Int64", "NonNegativeInt64", "PositiveInt64"}
 
 
@@ -203,16 +201,14 @@ def gen_ts(defs: dict[str, Any], entities: list[tuple[str, dict[str, Any]]]) -> 
 
 def main() -> int:
     defs, entities = load()
-    py, ts = gen_py(defs, entities), gen_ts(defs, entities)
+    py = gen_py(defs, entities)
     if "--check" in sys.argv:
-        bad = [p for p, c in ((PY_OUT, py), (TS_OUT, ts)) if not p.exists() or p.read_text(encoding="utf-8") != c]
+        bad = [p for p, c in ((PY_OUT, py),) if not p.exists() or p.read_text(encoding="utf-8") != c]
         for p in bad:
             print(f"generated file out of date: {p.relative_to(ROOT)}", file=sys.stderr)
         return 1 if bad else 0
-    TS_OUT.parent.mkdir(parents=True, exist_ok=True)
     PY_OUT.write_text(py, encoding="utf-8", newline="\n")
-    TS_OUT.write_text(ts, encoding="utf-8", newline="\n")
-    print(f"wrote {PY_OUT.relative_to(ROOT)} and {TS_OUT.relative_to(ROOT)}")
+    print(f"wrote {PY_OUT.relative_to(ROOT)}")
     return 0
 
 

@@ -1,0 +1,277 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/choko510/aiagent-md/contracts/ui/v1/catalog.v1.json",
+  "title": "aiagent.basic.v1 Component Catalog (Provisional v1)",
+  "description": "Fixed built-in declarative UI component catalog for Canonical IR v1. Remote catalog fetching and executable widgets are forbidden.",
+  "schemaVersion": 1,
+  "catalog": "aiagent.basic.v1",
+  "status": "PROVISIONAL",
+  "limits": {
+    "maxSnapshotBytesUtf8": 262144,
+    "maxNodes": 256,
+    "maxDepth": 16,
+    "maxChildrenPerNode": 64,
+    "maxStringBytesUtf8": 8192,
+    "maxDataModelBytesUtf8": 262144,
+    "maxTableRows": 500,
+    "maxChartPoints": 1000,
+    "maxActions": 64,
+    "maxActiveSurfaces": 16,
+    "maxGlobalQueuedUpdates": 32,
+    "maxAggregateUpdatesPerSec": 30,
+    "maxSurfaceUpdatesPerSec": 10
+  },
+  "allowedActionKinds": [
+    "LocalSelect",
+    "LocalToggle",
+    "ReadProjection",
+    "SubmitForm",
+    "ProposeToolIntent"
+  ],
+  "components": {
+    "Text": {
+      "category": "display",
+      "allowsChildren": false,
+      "requiredProps": [],
+      "requiredOneOf": ["text", "binding"],
+      "props": {
+        "text": { "type": "string", "maxBytesUtf8": 8192 },
+        "binding": { "type": "safeBindingPath" },
+        "variant": { "type": "string", "enum": ["body", "heading", "subheading", "caption", "code", "muted"] },
+        "align": { "type": "string", "enum": ["start", "center", "end"] },
+        "truncate": { "type": "boolean" }
+      }
+    },
+    "RichText": {
+      "category": "display",
+      "allowsChildren": false,
+      "requiredProps": [],
+      "requiredOneOf": ["markdown", "binding"],
+      "props": {
+        "markdown": { "type": "safeMarkdown", "maxBytesUtf8": 8192 },
+        "binding": { "type": "safeBindingPath" },
+        "maxPreviewChars": { "type": "integer", "minimum": 64, "maximum": 50000 }
+      }
+    },
+    "Column": {
+      "category": "layout",
+      "allowsChildren": true,
+      "requiredProps": [],
+      "props": {
+        "gap": { "type": "string", "enum": ["none", "xs", "sm", "md", "lg"] },
+        "align": { "type": "string", "enum": ["start", "center", "end", "stretch"] },
+        "padding": { "type": "string", "enum": ["none", "xs", "sm", "md", "lg"] }
+      }
+    },
+    "Row": {
+      "category": "layout",
+      "allowsChildren": true,
+      "requiredProps": [],
+      "props": {
+        "gap": { "type": "string", "enum": ["none", "xs", "sm", "md", "lg"] },
+        "align": { "type": "string", "enum": ["start", "center", "end", "stretch"] },
+        "justify": { "type": "string", "enum": ["start", "center", "end", "between"] },
+        "wrap": { "type": "boolean" },
+        "padding": { "type": "string", "enum": ["none", "xs", "sm", "md", "lg"] }
+      }
+    },
+    "Grid": {
+      "category": "layout",
+      "allowsChildren": true,
+      "requiredProps": ["columns"],
+      "props": {
+        "columns": { "type": "integer", "minimum": 1, "maximum": 12 },
+        "gap": { "type": "string", "enum": ["none", "xs", "sm", "md", "lg"] },
+        "padding": { "type": "string", "enum": ["none", "xs", "sm", "md", "lg"] }
+      }
+    },
+    "Divider": {
+      "category": "display",
+      "allowsChildren": false,
+      "requiredProps": [],
+      "props": {
+        "orientation": { "type": "string", "enum": ["horizontal", "vertical"] },
+        "label": { "type": "string", "maxBytesUtf8": 256 }
+      }
+    },
+    "Card": {
+      "category": "container",
+      "allowsChildren": true,
+      "requiredProps": [],
+      "props": {
+        "title": { "type": "string", "maxBytesUtf8": 512 },
+        "subtitle": { "type": "string", "maxBytesUtf8": 1024 },
+        "variant": { "type": "string", "enum": ["default", "elevated", "outlined"] },
+        "padding": { "type": "string", "enum": ["none", "xs", "sm", "md", "lg"] }
+      }
+    },
+    "Image": {
+      "category": "media",
+      "allowsChildren": false,
+      "requiredProps": ["artifactRef", "alt"],
+      "props": {
+        "artifactRef": { "type": "opaqueArtifactRef", "pattern": "^artifact:[A-Za-z0-9._:/@-]{1,200}$" },
+        "alt": { "type": "string", "minLength": 1, "maxBytesUtf8": 512 },
+        "widthPx": { "type": "integer", "minimum": 1, "maximum": 2048 },
+        "heightPx": { "type": "integer", "minimum": 1, "maximum": 2048 },
+        "fit": { "type": "string", "enum": ["contain", "cover", "scale-down"] }
+      }
+    },
+    "Badge": {
+      "category": "display",
+      "allowsChildren": false,
+      "requiredProps": [],
+      "requiredOneOf": ["label", "binding"],
+      "props": {
+        "label": { "type": "string", "maxBytesUtf8": 256 },
+        "binding": { "type": "safeBindingPath" },
+        "tone": { "type": "string", "enum": ["neutral", "info", "success", "warning", "danger"] }
+      }
+    },
+    "Progress": {
+      "category": "display",
+      "allowsChildren": false,
+      "requiredProps": [],
+      "requiredOneOf": ["value", "binding", "indeterminate"],
+      "props": {
+        "value": { "type": "number", "minimum": 0 },
+        "max": { "type": "number", "exclusiveMinimum": 0 },
+        "binding": { "type": "safeBindingPath" },
+        "label": { "type": "string", "maxBytesUtf8": 512 },
+        "indeterminate": { "type": "boolean" }
+      }
+    },
+    "Table": {
+      "category": "data",
+      "allowsChildren": false,
+      "requiredProps": ["columns"],
+      "requiredOneOf": ["rows", "binding"],
+      "props": {
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "itemSchema": {
+            "key": { "type": "string", "minLength": 1, "maxBytesUtf8": 128 },
+            "label": { "type": "string", "minLength": 1, "maxBytesUtf8": 256 },
+            "align": { "type": "string", "enum": ["start", "center", "end"] }
+          }
+        },
+        "rows": { "type": "array", "maxItems": 500 },
+        "binding": { "type": "safeBindingPath" },
+        "pageSize": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "caption": { "type": "string", "maxBytesUtf8": 512 }
+      }
+    },
+    "Chart": {
+      "category": "data",
+      "allowsChildren": false,
+      "requiredProps": ["chartType"],
+      "requiredOneOf": ["series", "binding"],
+      "props": {
+        "chartType": { "type": "string", "enum": ["line", "bar"] },
+        "title": { "type": "string", "maxBytesUtf8": 512 },
+        "xLabel": { "type": "string", "maxBytesUtf8": 256 },
+        "yLabel": { "type": "string", "maxBytesUtf8": 256 },
+        "series": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "maxTotalPoints": 1000
+        },
+        "binding": { "type": "safeBindingPath" }
+      }
+    },
+    "Button": {
+      "category": "interactive",
+      "allowsChildren": false,
+      "requiredProps": ["label", "actionId"],
+      "props": {
+        "label": { "type": "string", "minLength": 1, "maxBytesUtf8": 256 },
+        "actionId": { "type": "actionRef" },
+        "variant": { "type": "string", "enum": ["primary", "secondary", "ghost"] },
+        "disabled": { "type": "boolean" }
+      }
+    },
+    "Toggle": {
+      "category": "interactive",
+      "allowsChildren": false,
+      "requiredProps": ["label"],
+      "props": {
+        "label": { "type": "string", "minLength": 1, "maxBytesUtf8": 256 },
+        "checked": { "type": "boolean" },
+        "binding": { "type": "safeBindingPath" },
+        "actionId": { "type": "actionRef" },
+        "disabled": { "type": "boolean" }
+      }
+    },
+    "Select": {
+      "category": "interactive",
+      "allowsChildren": false,
+      "requiredProps": ["label", "options"],
+      "props": {
+        "label": { "type": "string", "minLength": 1, "maxBytesUtf8": 256 },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100
+        },
+        "value": { "type": "string", "maxBytesUtf8": 256 },
+        "binding": { "type": "safeBindingPath" },
+        "actionId": { "type": "actionRef" },
+        "disabled": { "type": "boolean" }
+      }
+    },
+    "TextInput": {
+      "category": "interactive",
+      "allowsChildren": false,
+      "requiredProps": ["label"],
+      "props": {
+        "label": { "type": "string", "minLength": 1, "maxBytesUtf8": 256 },
+        "value": { "type": "string", "maxBytesUtf8": 4096 },
+        "binding": { "type": "safeBindingPath" },
+        "placeholder": { "type": "string", "maxBytesUtf8": 256 },
+        "multiline": { "type": "boolean" },
+        "maxLength": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "actionId": { "type": "actionRef" },
+        "disabled": { "type": "boolean" }
+      }
+    },
+    "Form": {
+      "category": "interactive",
+      "allowsChildren": true,
+      "requiredProps": ["actionId"],
+      "props": {
+        "title": { "type": "string", "maxBytesUtf8": 512 },
+        "submitLabel": { "type": "string", "maxBytesUtf8": 256 },
+        "actionId": { "type": "actionRef" },
+        "gap": { "type": "string", "enum": ["none", "xs", "sm", "md", "lg"] }
+      }
+    },
+    "Tabs": {
+      "category": "container",
+      "allowsChildren": true,
+      "requiredProps": ["tabs"],
+      "props": {
+        "tabs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "activeTabId": { "type": "string", "maxBytesUtf8": 128 },
+        "actionId": { "type": "actionRef" }
+      }
+    },
+    "Error": {
+      "category": "feedback",
+      "allowsChildren": false,
+      "requiredProps": ["message"],
+      "props": {
+        "title": { "type": "string", "maxBytesUtf8": 512 },
+        "message": { "type": "string", "minLength": 1, "maxBytesUtf8": 2048 },
+        "code": { "type": "string", "maxBytesUtf8": 128 },
+        "recoverable": { "type": "boolean" }
+      }
+    }
+  }
+}

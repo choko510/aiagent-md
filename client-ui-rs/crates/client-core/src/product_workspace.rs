@@ -1,0 +1,1799 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::navigation::PrimarySection;
+
+/// Sub-tabs of the unified Console workspace (1:1 parity with retired Classic React Console).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleSubTab {
+    #[default]
+    Tasks,
+    Memory,
+    Browser,
+    Automation,
+    Device,
+    Extraction,
+    Artifacts,
+    Connectors,
+    Intelligence,
+    Events,
+    Development,
+}
+
+impl ConsoleSubTab {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tasks" | "task" => Some(Self::Tasks),
+            "memory" | "policy" => Some(Self::Memory),
+            "browser" | "takeover" => Some(Self::Browser),
+            "automation" | "watches" | "campaigns" => Some(Self::Automation),
+            "device" | "devices" => Some(Self::Device),
+            "extraction" => Some(Self::Extraction),
+            "artifacts" | "artifact" => Some(Self::Artifacts),
+            "connectors" | "connector" => Some(Self::Connectors),
+            "intelligence" => Some(Self::Intelligence),
+            "events" | "webhooks" => Some(Self::Events),
+            "development" | "dev" | "ntlint" => Some(Self::Development),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tasks => "tasks",
+            Self::Memory => "memory",
+            Self::Browser => "browser",
+            Self::Automation => "automation",
+            Self::Device => "device",
+            Self::Extraction => "extraction",
+            Self::Artifacts => "artifacts",
+            Self::Connectors => "connectors",
+            Self::Intelligence => "intelligence",
+            Self::Events => "events",
+            Self::Development => "development",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tasks => "Tasks & Approvals",
+            Self::Memory => "Memory & Policy",
+            Self::Browser => "Browser Takeover",
+            Self::Automation => "Automation & Notify",
+            Self::Device => "Device Control",
+            Self::Extraction => "Web Extraction",
+            Self::Artifacts => "Artifacts",
+            Self::Connectors => "Connectors",
+            Self::Intelligence => "Intelligence",
+            Self::Events => "Events & Webhooks",
+            Self::Development => "Development / ntlint",
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Tasks,
+            Self::Memory,
+            Self::Browser,
+            Self::Automation,
+            Self::Device,
+            Self::Extraction,
+            Self::Artifacts,
+            Self::Connectors,
+            Self::Intelligence,
+            Self::Events,
+            Self::Development,
+        ]
+    }
+}
+
+/// Top-level Workspace hub view (Settings, Console, Marketplace, Installed Extensions, Multimodal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTab {
+    #[default]
+    Console,
+    Settings,
+    Marketplace,
+    Installed,
+    Multimodal,
+}
+
+impl WorkspaceTab {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "console" => Some(Self::Console),
+            "settings" | "status" => Some(Self::Settings),
+            "marketplace" => Some(Self::Marketplace),
+            "installed" | "extensions" => Some(Self::Installed),
+            "multimodal" | "ingest" => Some(Self::Multimodal),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Console => "console",
+            Self::Settings => "settings",
+            Self::Marketplace => "marketplace",
+            Self::Installed => "installed",
+            Self::Multimodal => "multimodal",
+        }
+    }
+}
+
+/// Secret-free diagnostic snapshot from `GET /v1/system/status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStatusSnapshot {
+    pub profile: String,
+    pub db_connected: bool,
+    pub schema_version: Option<i64>,
+    pub dispatch_paused: bool,
+    pub gateway_connected: bool,
+    pub memory_pressure: String,
+    pub recovery_hints: Vec<String>,
+    pub loaded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityBadge {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleTaskSummary {
+    pub id: String,
+    pub goal: String,
+    pub state: String,
+    pub profile: String,
+    pub model: Option<String>,
+    pub goal_revision: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceCatalogItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub version: String,
+    pub summary: String,
+    #[serde(default)]
+    pub owner_handle: String,
+    #[serde(default)]
+    pub slug: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledSkillItem {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub status: String,
+    #[serde(default)]
+    pub release_id: String,
+    #[serde(default)]
+    pub record_version: i64,
+    #[serde(default)]
+    pub content_digest: String,
+    #[serde(default)]
+    pub policy_revision: String,
+    #[serde(default)]
+    pub pending_approval_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProviderItem {
+    pub id: String,
+    #[serde(default)]
+    pub provider_id: String,
+    pub name: String,
+    pub endpoint: String,
+    pub enabled: bool,
+    pub approved: bool,
+    pub status: String,
+    #[serde(default)]
+    pub pinned_version: String,
+    #[serde(default)]
+    pub record_version: i64,
+    #[serde(default)]
+    pub manifest_digest: String,
+    #[serde(default)]
+    pub schema_digest: String,
+    #[serde(default)]
+    pub pinned_tools_json: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultimodalArtifactSummary {
+    pub artifact_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub parse_status: String,
+    pub anchored_count: usize,
+    pub unverified_count: usize,
+    pub preview_chunks: Vec<String>,
+    pub last_answer: Option<String>,
+    #[serde(default)]
+    pub active_job_id: Option<String>,
+    #[serde(default)]
+    pub citations: Vec<String>,
+}
+
+/// Status of a device emergency-stop request (confirmed ONLY after backend verification).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EmergencyStopStatus {
+    #[default]
+    Idle,
+    Requesting,
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
+/// UI status for Backend idempotency receipt reconciliation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReconciliationUiStatus {
+    #[default]
+    Idle,
+    Reconciling,
+    ConfirmedCommitted,
+    InProgress,
+    UnknownLocked,
+    Unreconcilable,
+}
+
+/// Safe-Start & Emergency Stop runtime state (Rust-only, no React fallback).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeStartState {
+    pub safe_mode: bool,
+    pub startup_attempts: u32,
+    pub lkg_theme_id: Option<String>,
+    pub quarantined_ids: Vec<String>,
+    pub emergency_stopped: bool,
+    #[serde(default)]
+    pub emergency_stop_status: EmergencyStopStatus,
+    #[serde(default)]
+    pub emergency_stop_detail: Option<String>,
+    #[serde(default)]
+    pub reconciliation_status: ReconciliationUiStatus,
+    #[serde(default)]
+    pub reconciliation_detail: Option<String>,
+    pub last_recovery_reason: Option<String>,
+}
+
+impl SafeStartState {
+    pub const MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE: u32 = 3;
+
+    pub fn begin_startup(&mut self, query_safe_mode: bool) {
+        self.startup_attempts = self.startup_attempts.saturating_add(1);
+        if query_safe_mode || self.startup_attempts >= Self::MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE {
+            self.safe_mode = true;
+            self.last_recovery_reason = Some(if query_safe_mode {
+                "safe_mode_query".to_owned()
+            } else {
+                "crash_loop_threshold".to_owned()
+            });
+        }
+    }
+
+    pub fn mark_healthy(&mut self) {
+        self.startup_attempts = 0;
+    }
+
+    pub fn trigger_emergency_reset(&mut self, reason: &str) {
+        self.safe_mode = true;
+        self.startup_attempts = 0;
+        self.lkg_theme_id = Some("builtin.dark".to_owned());
+        self.last_recovery_reason = Some(reason.to_owned());
+    }
+}
+
+/// Safely migrates non-secret Safe-Start / LKG fields from legacy React `localStorage` JSON
+/// (`aiagent.v8.safestart.state.v1` / `aiagent.v8.studio.lkg.v1.record`).
+///
+/// Rejects any secret-like fields (`token`, `secret`, `password`, `cookie`, `apiKey`, `authorization`)
+/// so sensitive data is never carried over.
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = raw.find(&needle)?;
+    let rest = raw[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_json_u32_field(raw: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\"");
+    let pos = raw.find(&needle)?;
+    let rest = raw[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn extract_json_string_array(raw: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let needle = format!("\"{key}\"");
+    let Some(pos) = raw.find(&needle) else {
+        return out;
+    };
+    let rest = raw[pos + needle.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return out;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix('[') else {
+        return out;
+    };
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ']' => break,
+            '"' => {
+                let mut item = String::new();
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if escaped {
+                        item.push(c);
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        item.push(c);
+                    }
+                }
+                if !item.is_empty() && item.len() <= 128 && !out.iter().any(|x| x == &item) {
+                    out.push(item);
+                    if out.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn json_contains_secret_key(raw: &str) -> bool {
+    // Reject any JSON key containing sensitive substrings or \u escapes (fail-closed).
+    const FORBIDDEN_KEY_SUBSTRINGS: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "cookie",
+        "authorization",
+        "apikey",
+        "api_key",
+        "credential",
+        "bearer",
+    ];
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        i += 1;
+        let mut escaped = false;
+        let mut has_unicode_escape = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                if b == b'u' || b == b'U' {
+                    has_unicode_escape = true;
+                }
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_slice = &raw[start..i];
+        i += 1;
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            if has_unicode_escape {
+                return true;
+            }
+            let lower_key = key_slice.to_ascii_lowercase();
+            if FORBIDDEN_KEY_SUBSTRINGS
+                .iter()
+                .any(|sub| lower_key.contains(sub))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[must_use]
+pub fn migrate_legacy_safestart_json(raw_json: &str) -> Option<SafeStartState> {
+    let trimmed = raw_json.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return None;
+    }
+    if json_contains_secret_key(trimmed) {
+        return None;
+    }
+    let lkg_theme_id = extract_json_string_field(trimmed, "lkgThemeId")
+        .or_else(|| extract_json_string_field(trimmed, "lkgThemeReleaseId"))
+        .filter(|s| !s.is_empty() && s.len() <= 128);
+    let startup_attempts = extract_json_u32_field(trimmed, "startupAttempts")
+        .map(|n| n.min(10))
+        .unwrap_or(0);
+    let mut quarantined_ids = Vec::new();
+    for field in [
+        "quarantinedThemeIds",
+        "quarantinedSurfaceIds",
+        "quarantinedReleaseIds",
+    ] {
+        for item in extract_json_string_array(trimmed, field) {
+            if !quarantined_ids.iter().any(|x| x == &item) && quarantined_ids.len() < 64 {
+                quarantined_ids.push(item);
+            }
+        }
+    }
+    Some(SafeStartState {
+        safe_mode: startup_attempts >= SafeStartState::MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE,
+        startup_attempts,
+        lkg_theme_id,
+        quarantined_ids,
+        emergency_stopped: false,
+        emergency_stop_status: EmergencyStopStatus::Idle,
+        emergency_stop_detail: None,
+        reconciliation_status: ReconciliationUiStatus::Idle,
+        reconciliation_detail: None,
+        last_recovery_reason: None,
+    })
+}
+
+/// Parsed URL query route supporting all legacy React URLs (`?ui=classic`, `?ui=v8`,
+/// `?ui=v8-sandbox`, `?tab=...`, `?sub=...`, `?chat=...`, `?space=...`, `?channel=...`,
+/// `?task=...`, `?safe_mode=1`) mapped directly into the Rust-only client.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyUrlRoute {
+    pub section: Option<PrimarySection>,
+    pub workspace_tab: Option<WorkspaceTab>,
+    pub console_sub_tab: Option<ConsoleSubTab>,
+    pub chat_id: Option<String>,
+    pub space_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub task_id: Option<String>,
+    pub safe_mode: bool,
+    pub migrated_from_legacy_ui: Option<String>,
+}
+
+/// Parses a URL query string (with or without leading `?`) into a [`LegacyUrlRoute`].
+#[must_use]
+pub fn parse_legacy_url_query(query: &str) -> LegacyUrlRoute {
+    let trimmed = query.trim().trim_start_matches('?');
+    let mut route = LegacyUrlRoute::default();
+    if trimmed.is_empty() {
+        return route;
+    }
+
+    for pair in trimmed.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = k.trim().to_ascii_lowercase();
+        let val = decode_query_component(v.trim());
+        match key.as_str() {
+            "ui" => {
+                let lower = val.to_ascii_lowercase();
+                if matches!(lower.as_str(), "classic" | "v8" | "v8-sandbox") {
+                    route.migrated_from_legacy_ui = Some(lower.clone());
+                    if lower == "classic" && route.section.is_none() {
+                        route.section = Some(PrimarySection::Console);
+                        route.workspace_tab = Some(WorkspaceTab::Console);
+                    }
+                }
+            }
+            "safe_mode" | "safemode" => {
+                let lower = val.to_ascii_lowercase();
+                if matches!(lower.as_str(), "1" | "true" | "yes") {
+                    route.safe_mode = true;
+                }
+            }
+            "tab" => {
+                if let Some(wt) = WorkspaceTab::parse(&val) {
+                    route.workspace_tab = Some(wt);
+                    route.section = Some(match wt {
+                        WorkspaceTab::Marketplace | WorkspaceTab::Installed => {
+                            PrimarySection::Marketplace
+                        }
+                        WorkspaceTab::Console
+                        | WorkspaceTab::Settings
+                        | WorkspaceTab::Multimodal => PrimarySection::Console,
+                    });
+                }
+            }
+            "sub" => {
+                if let Some(sub) = ConsoleSubTab::parse(&val) {
+                    route.console_sub_tab = Some(sub);
+                    if route.section.is_none() {
+                        route.section = Some(PrimarySection::Console);
+                    }
+                    if route.workspace_tab.is_none() {
+                        route.workspace_tab = Some(WorkspaceTab::Console);
+                    }
+                }
+            }
+            "chat" if is_safe_id(&val) => {
+                route.chat_id = Some(val);
+            }
+            "space" if is_safe_id(&val) => {
+                route.space_id = Some(val);
+            }
+            "channel" if is_safe_id(&val) => {
+                route.channel_id = Some(val);
+            }
+            "task" if is_safe_id(&val) => {
+                route.task_id = Some(val);
+            }
+            _ => {}
+        }
+    }
+    route
+}
+
+fn is_safe_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(byte) = u8::from_str_radix(hex, 16)
+            {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+            out.push(b'%');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Typed operation intent for immutable workspace confirmation flows (HF-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceOperationIntent {
+    SkillApproveRelease {
+        approval_id: String,
+        stage_id: String,
+        content_digest: String,
+        policy_revision: String,
+    },
+    SkillEnable {
+        installation_id: String,
+        release_id: String,
+        record_version: i64,
+        content_digest: String,
+        policy_revision: String,
+    },
+    SkillUpdate {
+        installation_id: String,
+        target_release_id: String,
+        record_version: i64,
+        content_digest: String,
+        policy_revision: String,
+    },
+    SkillRollback {
+        installation_id: String,
+        target_release_id: String,
+        record_version: i64,
+        content_digest: String,
+        policy_revision: String,
+    },
+    SkillRemove {
+        installation_id: String,
+        record_version: i64,
+    },
+    SkillRevoke {
+        installation_id: String,
+        record_version: i64,
+        reason: Option<String>,
+    },
+    McpApprove {
+        provider_id: String,
+        record_version: i64,
+        manifest_digest: String,
+        schema_digest: String,
+    },
+    McpPin {
+        provider_id: String,
+        record_version: i64,
+        pinned_version: String,
+        schema_digest: String,
+        tools_json: String,
+    },
+    McpEnable {
+        provider_id: String,
+        record_version: i64,
+        manifest_digest: String,
+        schema_digest: String,
+    },
+    McpUpgrade {
+        provider_id: String,
+        record_version: i64,
+        target_version: String,
+        endpoint_url: String,
+        schema_digest: String,
+        tools_json: String,
+    },
+    McpRevoke {
+        provider_id: String,
+        record_version: i64,
+        reason: Option<String>,
+    },
+    TaskApprovalDecide {
+        task_id: String,
+        approval_id: String,
+        decision: String,
+        request_sha256: String,
+        record_version: i64,
+        goal_revision: i64,
+    },
+    MemoryDelete {
+        memory_id: String,
+        version: i64,
+    },
+    MemoryConsentRevoke {
+        consent_id: String,
+        scope: String,
+    },
+    NotifyDeleteBinding {
+        binding_id: String,
+    },
+    NotifyOptOut {
+        binding_id: String,
+        reason: Option<String>,
+    },
+    ArtifactDelete {
+        artifact_id: String,
+        version: i64,
+    },
+    MultimodalRevokeArtifact {
+        artifact_id: String,
+    },
+    DeviceRevoke {
+        session_id: String,
+    },
+    ExtractionRevoke {
+        extraction_id: String,
+    },
+    ConnectorRevoke {
+        connector_id: String,
+    },
+    EventRotateSecret {
+        subscription_id: String,
+    },
+    EventDelete {
+        subscription_id: String,
+    },
+    NotifySendLive {
+        binding_id: String,
+        title: String,
+        summary_text: String,
+    },
+    NotifyDispatchPending {
+        intent_ids: Vec<String>,
+    },
+    DevDemoApprove {
+        cycle_id: String,
+        design_revision: i64,
+        demo_snapshot_digest: String,
+    },
+    LegacyRaw {
+        action_kind: String,
+        target_id: String,
+        payload_json: Option<String>,
+    },
+}
+
+/// Pending explicit user confirmation for a destructive or security-sensitive workspace action.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingWorkspaceConfirmation {
+    pub action_kind: String,
+    pub target_id: String,
+    pub title: String,
+    pub detail: String,
+    pub payload_json: String,
+    #[serde(default)]
+    pub intent_id: String,
+    #[serde(default)]
+    pub captured_session_epoch: u64,
+    #[serde(default)]
+    pub captured_request_generation: u64,
+    #[serde(default)]
+    pub summary_rows: Vec<(String, String)>,
+    #[serde(default)]
+    pub intent: Option<WorkspaceOperationIntent>,
+    #[serde(default)]
+    pub payload_sha256: String,
+}
+
+impl PendingWorkspaceConfirmation {
+    /// Verifies that this confirmation is still bound to the active session epoch,
+    /// workspace request generation, and immutable payload SHA-256 digest (fail-closed).
+    pub fn verify_integrity(
+        &self,
+        current_session_epoch: u64,
+        current_request_generation: u64,
+        recomputed_sha256: &str,
+    ) -> Result<(), &'static str> {
+        if self.captured_session_epoch != current_session_epoch {
+            return Err("confirmation expired: session epoch changed");
+        }
+        if self.captured_request_generation != current_request_generation {
+            return Err("confirmation expired: request generation changed");
+        }
+        if self.payload_sha256.trim().is_empty() || recomputed_sha256.trim().is_empty() {
+            return Err("confirmation integrity failed: missing payload digest");
+        }
+        if !constant_time_str_eq(&self.payload_sha256, recomputed_sha256) {
+            return Err("confirmation integrity failed: payload digest mismatch");
+        }
+        Ok(())
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceDetailSnapshot {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub version: String,
+    pub summary: String,
+    pub repository_url: String,
+    pub capabilities: Vec<String>,
+    pub raw_metadata: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillIngestJobSnapshot {
+    pub job_id: String,
+    pub source_type: String,
+    pub status: String,
+    pub stage_id: Option<String>,
+    pub approval_id: Option<String>,
+    pub risk_level: Option<String>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub content_digest: Option<String>,
+    #[serde(default)]
+    pub policy_revision: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub skill_name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub requested_capabilities: Vec<String>,
+    #[serde(default)]
+    pub scan_blocking: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedSkillFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedFilePreview {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillVersionEntry {
+    #[serde(default)]
+    pub release_id: String,
+    #[serde(default)]
+    pub content_digest: String,
+    pub version: String,
+    pub status: String,
+    pub installed_at: String,
+    pub active: bool,
+    #[serde(default)]
+    pub skill_name: String,
+    #[serde(default)]
+    pub requested_capabilities: Vec<String>,
+    #[serde(default)]
+    pub scan_blocking: bool,
+    #[serde(default)]
+    pub trust_level: String,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub policy_revision: String,
+}
+
+/// Staged or candidate skill release snapshot for explicit update and rollback selection (HF-02).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillReleaseSnapshot {
+    pub release_id: String,
+    pub skill_name: String,
+    pub version: String,
+    pub content_digest: String,
+    pub state: String,
+    pub trust_level: String,
+    pub scan_blocking: bool,
+    pub requested_capabilities: Vec<String>,
+    pub dependencies: Vec<String>,
+    pub policy_revision: String,
+}
+
+/// Per-provider or ad-hoc MCP discovery snapshot (HF-05).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpDiscoverySnapshot {
+    pub provider_id: String,
+    pub endpoint_url: String,
+    pub transport: String,
+    pub protocol_revision: String,
+    pub server_name: String,
+    pub server_version: String,
+    pub schema_digest: String,
+    pub tools_json: String,
+    pub tool_names: Vec<String>,
+    pub discovery_generation: u64,
+    pub matches_pinned_schema: Option<bool>,
+}
+
+/// Draft state for upgrading an existing pinned MCP provider (HF-05).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpUpgradeDraft {
+    pub provider_id: String,
+    pub endpoint_url: String,
+    pub pinned_version: String,
+    pub discovered: Option<McpDiscoverySnapshot>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetailSnapshot {
+    pub id: String,
+    pub goal: String,
+    pub state: String,
+    pub profile: String,
+    pub model: Option<String>,
+    pub goal_revision: i64,
+    pub deadline_at: Option<String>,
+    pub output_summary: Option<String>,
+    pub error: Option<String>,
+    pub pending_approvals: Vec<TaskApprovalSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskApprovalSummary {
+    pub approval_id: String,
+    pub task_id: String,
+    pub action_type: String,
+    pub status: String,
+    pub request_sha256: String,
+    pub record_version: i64,
+    pub goal_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSessionItem {
+    pub session_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub current_url: String,
+    pub takeover_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSessionItem {
+    pub session_id: String,
+    pub status: String,
+    pub target_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractionRecordItem {
+    pub extraction_id: String,
+    pub url: String,
+    pub status: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSessionItem {
+    pub session_id: String,
+    pub device_name: String,
+    pub status: String,
+    pub consent_granted: bool,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorItem {
+    pub id: String,
+    pub name: String,
+    pub connector_type: String,
+    pub status: String,
+    pub enabled: bool,
+    pub auth_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntelligenceReportItem {
+    pub id: String,
+    pub title: String,
+    pub severity: String,
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarItem {
+    pub id: String,
+    pub topic: String,
+    pub score: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchItem {
+    pub id: String,
+    pub name: String,
+    pub schedule: String,
+    pub status: String,
+    pub enabled: bool,
+    pub last_run_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignItem {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub progress: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationBindingItem {
+    pub id: String,
+    pub channel_type: String,
+    pub target: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationOutboxItem {
+    pub id: String,
+    pub channel_type: String,
+    pub status: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSnapshotItem {
+    pub id: String,
+    pub watch_id: String,
+    pub summary: String,
+    pub severity: String,
+    pub detected_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevProjectItem {
+    pub id: String,
+    pub name: String,
+    pub repo_url: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCycleItem {
+    pub id: String,
+    pub project_id: String,
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventSubscriptionItem {
+    pub id: String,
+    pub target_url: String,
+    pub event_types: Vec<String>,
+    pub enabled: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventDeliveryItem {
+    pub id: String,
+    pub subscription_id: String,
+    pub event_type: String,
+    pub status: String,
+    pub http_status: Option<u16>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryItem {
+    pub id: String,
+    pub namespace: String,
+    pub key: String,
+    pub value_preview: String,
+    pub classification: String,
+    pub status: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConsentItem {
+    pub id: String,
+    pub scope: String,
+    pub granted: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRevisionItem {
+    pub version: i64,
+    pub action: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedArtifactItem {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub status: String,
+    pub version: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactPreviewSnapshot {
+    pub artifact_id: String,
+    pub title: String,
+    pub mime_type: String,
+    pub content: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactVersionItem {
+    pub version: i64,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultimodalJobItem {
+    pub job_id: String,
+    pub artifact_id: String,
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserObservationSnapshot {
+    pub session_id: String,
+    pub mode: String,
+    pub state: String,
+    pub current_url: String,
+    pub observation_text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevDesignCandidateItem {
+    pub candidate_id: String,
+    pub label: String,
+    pub summary: String,
+    pub fixture_ref: String,
+    pub selected: bool,
+}
+
+/// Unified Rust-only state for Settings, Console (11 sub-tabs), Marketplace,
+/// Installed Extensions, Multimodal Ingestion, Artifacts, and Safe-Start Recovery.
+#[derive(Debug, Clone, Default)]
+pub struct ProductWorkspaceState {
+    pub active_tab: WorkspaceTab,
+    pub active_console_sub_tab: ConsoleSubTab,
+    /// Monotonic generation bumped on tab switch, purge, or logout to fence stale async responses.
+    pub active_request_generation: u64,
+    pub feedback_banner: Option<String>,
+    pub error_banner: Option<String>,
+    pub loading_section: Option<String>,
+    pub pending_confirmation: Option<PendingWorkspaceConfirmation>,
+    pub system_status: SystemStatusSnapshot,
+    pub capabilities: Vec<CapabilityBadge>,
+    // Console: Tasks & Approvals
+    pub console_tasks: Vec<ConsoleTaskSummary>,
+    pub console_tasks_query: String,
+    pub console_tasks_status_filter: String,
+    pub console_tasks_next_cursor: Option<String>,
+    pub selected_task_id: Option<String>,
+    pub selected_task_detail: Option<TaskDetailSnapshot>,
+    pub console_section_summary: Option<String>,
+    pub console_task_goal_draft: String,
+    pub console_task_profile_draft: String,
+    pub console_task_deadline_draft: String,
+    pub last_failed_task_idempotency_key: Option<String>,
+    pub task_sse_events: Vec<String>,
+    pub task_sse_truncated_count: usize,
+    // Marketplace & Skill Ingestion
+    pub marketplace_query: String,
+    pub marketplace_source_filter: String,
+    pub marketplace_kind_filter: String,
+    pub marketplace_cursor: Option<String>,
+    pub marketplace_next_cursor: Option<String>,
+    pub marketplace_total: usize,
+    pub marketplace_items: Vec<MarketplaceCatalogItem>,
+    pub selected_marketplace_detail: Option<MarketplaceDetailSnapshot>,
+    pub active_ingest_job: Option<SkillIngestJobSnapshot>,
+    pub staged_files: Vec<StagedSkillFileEntry>,
+    pub selected_file_preview: Option<StagedFilePreview>,
+    // Installed Skills & MCP Providers
+    pub installed_skills: Vec<InstalledSkillItem>,
+    pub selected_skill_id: Option<String>,
+    pub skill_versions: Vec<SkillVersionEntry>,
+    pub skill_history_by_installation: BTreeMap<String, Vec<SkillVersionEntry>>,
+    pub staged_releases_by_id: BTreeMap<String, SkillReleaseSnapshot>,
+    pub skill_update_picker_installation_id: Option<String>,
+    pub mcp_providers: Vec<McpProviderItem>,
+    pub selected_mcp_id: Option<String>,
+    pub mcp_discovered_tools: Vec<String>,
+    pub mcp_discovered_tools_json: String,
+    pub mcp_discovered_schema_digest: Option<String>,
+    pub mcp_discovered_provider_id: Option<String>,
+    pub mcp_discovered_endpoint_url: Option<String>,
+    pub mcp_discovery_by_provider: BTreeMap<String, McpDiscoverySnapshot>,
+    pub mcp_adhoc_discovery: Option<McpDiscoverySnapshot>,
+    pub mcp_discovery_generation: u64,
+    pub mcp_upgrade_draft: Option<McpUpgradeDraft>,
+    // Console: Browser & Live
+    pub browser_sessions: Vec<BrowserSessionItem>,
+    pub selected_browser_session_id: Option<String>,
+    pub selected_browser_observation: Option<BrowserObservationSnapshot>,
+    pub browser_obs_request_gen: u64,
+    pub live_sessions: Vec<LiveSessionItem>,
+    // Console: Extraction
+    pub extraction_records: Vec<ExtractionRecordItem>,
+    // Console: Device Control
+    pub device_sessions: Vec<DeviceSessionItem>,
+    // Console: Connectors
+    pub connectors: Vec<ConnectorItem>,
+    // Console: Intelligence & Radar
+    pub intelligence_reports: Vec<IntelligenceReportItem>,
+    pub radar_items: Vec<RadarItem>,
+    // Console: Automation, Notifications & Changes
+    pub watches: Vec<WatchItem>,
+    pub campaigns: Vec<CampaignItem>,
+    pub selected_campaign_id: Option<String>,
+    pub campaign_sse_events: Vec<String>,
+    pub campaign_stream_gen: u64,
+    pub notification_bindings: Vec<NotificationBindingItem>,
+    pub notification_outbox: Vec<NotificationOutboxItem>,
+    pub notify_selected_binding_id: String,
+    pub notify_draft_title: String,
+    pub notify_draft_body: String,
+    pub notify_dry_run_preview: Option<String>,
+    pub change_snapshots: Vec<ChangeSnapshotItem>,
+    // Console: Development / ntlint
+    pub dev_projects: Vec<DevProjectItem>,
+    pub dev_cycles: Vec<DevCycleItem>,
+    pub selected_dev_project_id: Option<String>,
+    pub selected_dev_cycle_id: Option<String>,
+    pub dev_design_revision: Option<i64>,
+    pub dev_design_candidates: Vec<DevDesignCandidateItem>,
+    pub dev_demo_decision: Option<String>,
+    pub dev_demo_snapshot_digest: Option<String>,
+    // Console: Events & Webhooks
+    pub event_subscriptions: Vec<EventSubscriptionItem>,
+    pub event_deliveries: Vec<EventDeliveryItem>,
+    // Console: Memory & Policy
+    pub memory_items: Vec<MemoryItem>,
+    pub memory_consents: Vec<MemoryConsentItem>,
+    pub selected_memory_id: Option<String>,
+    pub memory_revisions: Vec<MemoryRevisionItem>,
+    pub context_policy_summary: Option<String>,
+    // Console: Artifacts
+    pub generated_artifacts: Vec<GeneratedArtifactItem>,
+    pub selected_artifact_preview: Option<ArtifactPreviewSnapshot>,
+    pub artifact_versions: Vec<ArtifactVersionItem>,
+    // Multimodal Ingestion
+    pub multimodal_artifact: Option<MultimodalArtifactSummary>,
+    pub multimodal_jobs: Vec<MultimodalJobItem>,
+    pub multimodal_status_summary: Option<String>,
+    // Safe-Start
+    pub safe_start: SafeStartState,
+}
+
+impl ProductWorkspaceState {
+    /// Increments and returns the workspace request generation fence.
+    pub fn bump_request_generation(&mut self) -> u64 {
+        self.active_request_generation = self.active_request_generation.saturating_add(1);
+        self.active_request_generation
+    }
+
+    /// Purges all tenant-scoped workspace data on logout or account/workspace switch,
+    /// preserving only local Safe-Start recovery markers and bumping the generation fence.
+    pub fn purge(&mut self) {
+        self.bump_request_generation();
+        self.feedback_banner = None;
+        self.error_banner = None;
+        self.loading_section = None;
+        self.pending_confirmation = None;
+        self.system_status = SystemStatusSnapshot::default();
+        self.capabilities.clear();
+        self.console_tasks.clear();
+        self.console_tasks_query.clear();
+        self.console_tasks_status_filter.clear();
+        self.console_tasks_next_cursor = None;
+        self.selected_task_id = None;
+        self.selected_task_detail = None;
+        self.console_section_summary = None;
+        self.console_task_goal_draft.clear();
+        self.console_task_profile_draft.clear();
+        self.console_task_deadline_draft.clear();
+        self.last_failed_task_idempotency_key = None;
+        self.task_sse_events.clear();
+        self.task_sse_truncated_count = 0;
+        self.marketplace_query.clear();
+        self.marketplace_source_filter.clear();
+        self.marketplace_kind_filter.clear();
+        self.marketplace_cursor = None;
+        self.marketplace_next_cursor = None;
+        self.marketplace_total = 0;
+        self.marketplace_items.clear();
+        self.selected_marketplace_detail = None;
+        self.active_ingest_job = None;
+        self.staged_files.clear();
+        self.selected_file_preview = None;
+        self.installed_skills.clear();
+        self.selected_skill_id = None;
+        self.skill_versions.clear();
+        self.skill_history_by_installation.clear();
+        self.staged_releases_by_id.clear();
+        self.skill_update_picker_installation_id = None;
+        self.mcp_providers.clear();
+        self.selected_mcp_id = None;
+        self.mcp_discovered_tools.clear();
+        self.mcp_discovered_tools_json.clear();
+        self.mcp_discovered_schema_digest = None;
+        self.mcp_discovered_provider_id = None;
+        self.mcp_discovered_endpoint_url = None;
+        self.mcp_discovery_by_provider.clear();
+        self.mcp_adhoc_discovery = None;
+        self.mcp_discovery_generation = self.mcp_discovery_generation.saturating_add(1);
+        self.mcp_upgrade_draft = None;
+        self.browser_sessions.clear();
+        self.selected_browser_session_id = None;
+        self.selected_browser_observation = None;
+        self.browser_obs_request_gen = self.browser_obs_request_gen.saturating_add(1);
+        self.live_sessions.clear();
+        self.extraction_records.clear();
+        self.device_sessions.clear();
+        self.connectors.clear();
+        self.intelligence_reports.clear();
+        self.radar_items.clear();
+        self.watches.clear();
+        self.campaigns.clear();
+        self.selected_campaign_id = None;
+        self.campaign_sse_events.clear();
+        self.campaign_stream_gen = self.campaign_stream_gen.saturating_add(1);
+        self.notification_bindings.clear();
+        self.notification_outbox.clear();
+        self.notify_selected_binding_id.clear();
+        self.notify_draft_title.clear();
+        self.notify_draft_body.clear();
+        self.notify_dry_run_preview = None;
+        self.change_snapshots.clear();
+        self.dev_projects.clear();
+        self.dev_cycles.clear();
+        self.selected_dev_project_id = None;
+        self.selected_dev_cycle_id = None;
+        self.dev_design_revision = None;
+        self.dev_design_candidates.clear();
+        self.dev_demo_decision = None;
+        self.dev_demo_snapshot_digest = None;
+        self.event_subscriptions.clear();
+        self.event_deliveries.clear();
+        self.memory_items.clear();
+        self.memory_consents.clear();
+        self.selected_memory_id = None;
+        self.memory_revisions.clear();
+        self.context_policy_summary = None;
+        self.generated_artifacts.clear();
+        self.selected_artifact_preview = None;
+        self.artifact_versions.clear();
+        self.multimodal_artifact = None;
+        self.multimodal_jobs.clear();
+        self.multimodal_status_summary = None;
+        self.safe_start.emergency_stopped = false;
+    }
+
+    /// Purges all tenant-scoped workspace state on session or workspace change.
+    pub fn purge_for_session_change(&mut self) {
+        self.purge();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_url_query_maps_all_classic_and_v8_params() {
+        let classic =
+            parse_legacy_url_query("?ui=classic&tab=console&sub=browser&task=t_42&safe_mode=1");
+        assert_eq!(classic.migrated_from_legacy_ui.as_deref(), Some("classic"));
+        assert_eq!(classic.workspace_tab, Some(WorkspaceTab::Console));
+        assert_eq!(classic.console_sub_tab, Some(ConsoleSubTab::Browser));
+        assert_eq!(classic.task_id.as_deref(), Some("t_42"));
+        assert!(classic.safe_mode);
+
+        let v8 = parse_legacy_url_query("?ui=v8&space=sp_1&channel=ch_2&chat=conv_9");
+        assert_eq!(v8.migrated_from_legacy_ui.as_deref(), Some("v8"));
+        assert_eq!(v8.space_id.as_deref(), Some("sp_1"));
+        assert_eq!(v8.channel_id.as_deref(), Some("ch_2"));
+        assert_eq!(v8.chat_id.as_deref(), Some("conv_9"));
+
+        let mkt = parse_legacy_url_query("?tab=marketplace");
+        assert_eq!(mkt.workspace_tab, Some(WorkspaceTab::Marketplace));
+
+        let mm = parse_legacy_url_query("?tab=multimodal");
+        assert_eq!(mm.workspace_tab, Some(WorkspaceTab::Multimodal));
+    }
+
+    #[test]
+    fn legacy_safestart_migration_keeps_non_secrets_and_rejects_secrets() {
+        let valid = r#"{"lkgThemeId":"theme.ocean","startupAttempts":3,"quarantinedThemeIds":["bad.1","bad.2"]}"#;
+        let migrated = migrate_legacy_safestart_json(valid).expect("valid legacy safestart");
+        assert_eq!(migrated.lkg_theme_id.as_deref(), Some("theme.ocean"));
+        assert_eq!(migrated.startup_attempts, 3);
+        assert!(migrated.safe_mode);
+        assert_eq!(migrated.quarantined_ids, vec!["bad.1", "bad.2"]);
+
+        let secret = r#"{"lkgThemeId":"theme.ocean","accessToken":"secret-val"}"#;
+        assert!(migrate_legacy_safestart_json(secret).is_none());
+
+        let cookie = r#"{"session_cookie":"abc"}"#;
+        assert!(migrate_legacy_safestart_json(cookie).is_none());
+    }
+
+    #[test]
+    fn product_workspace_purge_clears_sensitive_session_data() {
+        let mut ws = ProductWorkspaceState::default();
+        ws.console_tasks.push(ConsoleTaskSummary {
+            id: "t1".into(),
+            goal: "Secret task".into(),
+            state: "RUNNING".into(),
+            profile: "default".into(),
+            model: Some("gpt".into()),
+            goal_revision: 1,
+            created_at: "2026-12-08T00:00:00Z".into(),
+        });
+        ws.multimodal_artifact = Some(MultimodalArtifactSummary {
+            artifact_id: "a1".into(),
+            filename: "private.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size_bytes: 2048,
+            parse_status: "PARSED".into(),
+            anchored_count: 2,
+            unverified_count: 0,
+            preview_chunks: vec!["Confidential".into()],
+            last_answer: Some("Answer".into()),
+            ..Default::default()
+        });
+        ws.system_status.schema_version = Some(65);
+        ws.purge();
+        assert!(ws.console_tasks.is_empty());
+        assert!(ws.multimodal_artifact.is_none());
+        assert!(ws.system_status.schema_version.is_none());
+    }
+
+    #[test]
+    fn decode_query_handles_multibyte_utf8_without_panic() {
+        assert_eq!(decode_query_component("%E3%81%82"), "あ");
+        assert_eq!(decode_query_component("%あ"), "%あ");
+        let r = parse_legacy_url_query("?tab=%あ&chat=conv_1");
+        assert_eq!(r.chat_id.as_deref(), Some("conv_1"));
+    }
+
+    #[test]
+    fn legacy_safestart_migration_rejects_escaped_quote_and_unicode_secret_keys() {
+        let escaped_quote = r#"{"lkgThemeId":"a\"b","accessToken":"secret"}"#;
+        assert!(migrate_legacy_safestart_json(escaped_quote).is_none());
+
+        let unicode_key = r#"{"\u0074oken":"secret","lkgThemeId":"clean"}"#;
+        assert!(migrate_legacy_safestart_json(unicode_key).is_none());
+    }
+
+    #[test]
+    fn pending_workspace_confirmation_verify_integrity_enforces_epoch_generation_and_digest() {
+        let confirm = PendingWorkspaceConfirmation {
+            action_kind: "skill_update".into(),
+            target_id: "inst-1".into(),
+            title: "Update skill".into(),
+            detail: "Update inst-1 to release rel-2".into(),
+            payload_json: r#"{"targetReleaseId":"rel-2"}"#.into(),
+            intent_id: "intent-42".into(),
+            captured_session_epoch: 7,
+            captured_request_generation: 13,
+            summary_rows: vec![
+                ("Installation".into(), "inst-1".into()),
+                ("Release".into(), "rel-2".into()),
+            ],
+            intent: Some(WorkspaceOperationIntent::SkillUpdate {
+                installation_id: "inst-1".into(),
+                target_release_id: "rel-2".into(),
+                record_version: 3,
+                content_digest: "sha256:abc".into(),
+                policy_revision: "pol-9".into(),
+            }),
+            payload_sha256: "e3b0c44298fc1c149afbf4c8996fb924".into(),
+        };
+
+        assert_eq!(
+            confirm.verify_integrity(7, 13, "e3b0c44298fc1c149afbf4c8996fb924"),
+            Ok(())
+        );
+        assert!(
+            confirm
+                .verify_integrity(8, 13, "e3b0c44298fc1c149afbf4c8996fb924")
+                .is_err()
+        );
+        assert!(
+            confirm
+                .verify_integrity(7, 14, "e3b0c44298fc1c149afbf4c8996fb924")
+                .is_err()
+        );
+        assert!(
+            confirm
+                .verify_integrity(7, 13, "deadbeef000000000000000000000000")
+                .is_err()
+        );
+        assert!(confirm.verify_integrity(7, 13, "").is_err());
+
+        let missing_digest = PendingWorkspaceConfirmation {
+            payload_sha256: String::new(),
+            ..confirm.clone()
+        };
+        assert!(
+            missing_digest
+                .verify_integrity(7, 13, "e3b0c44298fc1c149afbf4c8996fb924")
+                .is_err()
+        );
+
+        let legacy_default = PendingWorkspaceConfirmation {
+            action_kind: "skill_revoke".into(),
+            target_id: "sk1".into(),
+            title: "Revoke".into(),
+            detail: "d".into(),
+            payload_json: "{}".into(),
+            ..Default::default()
+        };
+        assert!(legacy_default.intent.is_none());
+        assert_eq!(legacy_default.captured_session_epoch, 0);
+        assert!(legacy_default.payload_sha256.is_empty());
+        assert!(
+            legacy_default
+                .verify_integrity(0, 0, "e3b0c44298fc1c149afbf4c8996fb924")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn skill_history_by_installation_isolates_entries_per_installation() {
+        let mut ws = ProductWorkspaceState::default();
+        ws.skill_history_by_installation.insert(
+            "inst-alpha".into(),
+            vec![SkillVersionEntry {
+                release_id: "rel-a1".into(),
+                content_digest: "sha256:aaa".into(),
+                version: "1.0.0".into(),
+                status: "ACTIVE".into(),
+                installed_at: "2026-12-09T00:00:00Z".into(),
+                active: true,
+                skill_name: "alpha-skill".into(),
+                requested_capabilities: vec!["net.read".into()],
+                scan_blocking: false,
+                trust_level: "verified".into(),
+                dependencies: vec!["core@1".into()],
+                policy_revision: "pol-1".into(),
+            }],
+        );
+        ws.skill_history_by_installation.insert(
+            "inst-beta".into(),
+            vec![SkillVersionEntry {
+                release_id: "rel-b2".into(),
+                content_digest: "sha256:bbb".into(),
+                version: "2.1.0".into(),
+                status: "STAGED".into(),
+                installed_at: "2026-12-09T01:00:00Z".into(),
+                active: false,
+                skill_name: "beta-skill".into(),
+                requested_capabilities: vec!["fs.write".into()],
+                scan_blocking: true,
+                trust_level: "untrusted".into(),
+                dependencies: vec![],
+                policy_revision: "pol-2".into(),
+            }],
+        );
+
+        ws.skill_history_by_installation.remove("inst-alpha");
+        assert!(!ws.skill_history_by_installation.contains_key("inst-alpha"));
+        let beta = ws
+            .skill_history_by_installation
+            .get("inst-beta")
+            .expect("inst-beta history remains intact");
+        assert_eq!(beta.len(), 1);
+        assert_eq!(beta[0].skill_name, "beta-skill");
+        assert!(beta[0].scan_blocking);
+        assert_eq!(beta[0].policy_revision, "pol-2");
+    }
+
+    #[test]
+    fn mcp_discovery_by_provider_isolates_snapshots_and_adhoc_state() {
+        let mut ws = ProductWorkspaceState::default();
+        let prov1 = McpDiscoverySnapshot {
+            provider_id: "prov-1".into(),
+            endpoint_url: "https://mcp1.example/rpc".into(),
+            transport: "streamable_http".into(),
+            protocol_revision: "2025-03-26".into(),
+            server_name: "SearchMCP".into(),
+            server_version: "1.2.0".into(),
+            schema_digest: "sha256:s1".into(),
+            tools_json: r#"[{"name":"search"}]"#.into(),
+            tool_names: vec!["search".into()],
+            discovery_generation: 1,
+            matches_pinned_schema: Some(true),
+        };
+        let prov2 = McpDiscoverySnapshot {
+            provider_id: "prov-2".into(),
+            endpoint_url: "https://mcp2.example/rpc".into(),
+            transport: "sse".into(),
+            protocol_revision: "2025-03-26".into(),
+            server_name: "CalendarMCP".into(),
+            server_version: "2.0.0".into(),
+            schema_digest: "sha256:s2".into(),
+            tools_json: r#"[{"name":"list_events"}]"#.into(),
+            tool_names: vec!["list_events".into()],
+            discovery_generation: 2,
+            matches_pinned_schema: Some(false),
+        };
+        let adhoc = McpDiscoverySnapshot {
+            provider_id: String::new(),
+            endpoint_url: "https://adhoc.example/rpc".into(),
+            transport: "streamable_http".into(),
+            protocol_revision: "2025-03-26".into(),
+            server_name: "AdhocMCP".into(),
+            server_version: "0.1.0".into(),
+            schema_digest: "sha256:adhoc".into(),
+            tools_json: "[]".into(),
+            tool_names: vec![],
+            discovery_generation: 3,
+            matches_pinned_schema: None,
+        };
+
+        ws.mcp_discovery_by_provider
+            .insert("prov-1".into(), prov1.clone());
+        ws.mcp_discovery_by_provider
+            .insert("prov-2".into(), prov2.clone());
+        ws.mcp_adhoc_discovery = Some(adhoc.clone());
+        ws.mcp_discovery_generation = 3;
+
+        ws.mcp_discovery_by_provider.remove("prov-1");
+        assert!(!ws.mcp_discovery_by_provider.contains_key("prov-1"));
+        assert_eq!(ws.mcp_discovery_by_provider.get("prov-2"), Some(&prov2));
+        assert_eq!(ws.mcp_adhoc_discovery.as_ref(), Some(&adhoc));
+    }
+
+    #[test]
+    fn purge_for_session_change_wipes_all_hf02_hf03_hf05_state() {
+        let mut ws = ProductWorkspaceState::default();
+        ws.skill_history_by_installation.insert(
+            "inst-1".into(),
+            vec![SkillVersionEntry {
+                release_id: "rel-1".into(),
+                version: "1.0.0".into(),
+                ..Default::default()
+            }],
+        );
+        ws.staged_releases_by_id.insert(
+            "rel-2".into(),
+            SkillReleaseSnapshot {
+                release_id: "rel-2".into(),
+                skill_name: "demo".into(),
+                version: "1.1.0".into(),
+                content_digest: "sha256:110".into(),
+                state: "STAGED".into(),
+                trust_level: "verified".into(),
+                scan_blocking: false,
+                requested_capabilities: vec!["net.read".into()],
+                dependencies: vec![],
+                policy_revision: "pol-3".into(),
+            },
+        );
+        ws.skill_update_picker_installation_id = Some("inst-1".into());
+        let snap = McpDiscoverySnapshot {
+            provider_id: "prov-1".into(),
+            endpoint_url: "https://mcp.example/rpc".into(),
+            discovery_generation: 4,
+            ..Default::default()
+        };
+        ws.mcp_discovery_by_provider
+            .insert("prov-1".into(), snap.clone());
+        ws.mcp_adhoc_discovery = Some(snap.clone());
+        ws.mcp_discovery_generation = 4;
+        ws.mcp_upgrade_draft = Some(McpUpgradeDraft {
+            provider_id: "prov-1".into(),
+            endpoint_url: "https://mcp.example/rpc".into(),
+            pinned_version: "1.0.0".into(),
+            discovered: Some(snap),
+        });
+        ws.pending_confirmation = Some(PendingWorkspaceConfirmation {
+            action_kind: "mcp_upgrade".into(),
+            target_id: "prov-1".into(),
+            title: "Upgrade MCP".into(),
+            detail: "Confirm upgrade".into(),
+            payload_json: "{}".into(),
+            intent_id: "i-1".into(),
+            captured_session_epoch: 1,
+            captured_request_generation: 2,
+            summary_rows: vec![("Provider".into(), "prov-1".into())],
+            intent: Some(WorkspaceOperationIntent::McpRevoke {
+                provider_id: "prov-1".into(),
+                record_version: 2,
+                reason: Some("test".into()),
+            }),
+            payload_sha256: "abc".into(),
+        });
+
+        let prev_req_gen = ws.active_request_generation;
+        let prev_disc_gen = ws.mcp_discovery_generation;
+
+        ws.purge_for_session_change();
+
+        assert!(ws.skill_history_by_installation.is_empty());
+        assert!(ws.staged_releases_by_id.is_empty());
+        assert!(ws.skill_update_picker_installation_id.is_none());
+        assert!(ws.mcp_discovery_by_provider.is_empty());
+        assert!(ws.mcp_adhoc_discovery.is_none());
+        assert!(ws.mcp_upgrade_draft.is_none());
+        assert!(ws.pending_confirmation.is_none());
+        assert_eq!(ws.active_request_generation, prev_req_gen + 1);
+        assert_eq!(ws.mcp_discovery_generation, prev_disc_gen + 1);
+    }
+}

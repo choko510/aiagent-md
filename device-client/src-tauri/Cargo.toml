@@ -12,6 +12,9 @@ path = "src/lib.rs"
 [dependencies]
 tauri = { version = "2" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+url = "2"
 aiagent-device-core = { path = "../crates/device-core" }
 aiagent-device-drivers = { path = "../crates/device-drivers" }
 

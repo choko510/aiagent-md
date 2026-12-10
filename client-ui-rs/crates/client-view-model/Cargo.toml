@@ -1,0 +1,11 @@
+[package]
+name = "client-view-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+client-theme = { path = "../client-theme" }
+client-ui-model = { path = "../client-ui-model" }
+serde.workspace = true
+serde_json.workspace = true

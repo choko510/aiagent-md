@@ -1,0 +1,481 @@
+name: Rust-first / Mobile Client CI
+
+on:
+  pull_request:
+    paths:
+      - "client-ui-rs/**"
+      - "backend/packages/api/src/aiagent_api/app.py"
+      - "backend/tests/test_rust_web_route.py"
+      - "backend/tests/test_rust_web_pg_e2e.py"
+      - "backend/tests/test_rust_web_v2_pg_e2e.py"
+      - "backend/tests/test_r11_final_api_contracts.py"
+      - "backend/tests/test_r11_product_parity_pg_e2e.py"
+      - "backend/tests/test_r11_idempotency_lock_e2e.py"
+      - "backend/tests/test_r12_consent_receipt_and_unresolved_ops.py"
+      - "backend/tests/test_r12_final_unified_safety_e2e.py"
+      - "backend/packages/api/src/aiagent_api/idempotency_receipt_routes.py"
+      - "backend/packages/api/src/aiagent_api/ui_customization_v2_routes.py"
+      - "backend/packages/core/src/aiagent_core/ui_customization_v2.py"
+      - "backend/tests/test_r11_legacy_regression_recovery_pg_e2e.py"
+      - "backend/tests/r11_required_flows.json"
+      - "scripts/verify_pr169_docker_integration.sh"
+      - "deploy/docker/Dockerfile"
+      - "deploy/docker/Dockerfile.rust-web"
+      - "backend/tests/test_rust_web_scale_and_soak_pg.py"
+      - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
+      - ".github/workflows/rust-mobile-client-ci.yml"
+  push:
+    branches:
+      - "integration/rust-mobile-*"
+    paths:
+      - "client-ui-rs/**"
+      - "backend/packages/api/src/aiagent_api/app.py"
+      - "backend/tests/test_rust_web_route.py"
+      - "backend/tests/test_rust_web_pg_e2e.py"
+      - "backend/tests/test_rust_web_v2_pg_e2e.py"
+      - "backend/tests/test_r11_final_api_contracts.py"
+      - "backend/tests/test_r11_product_parity_pg_e2e.py"
+      - "backend/tests/test_r11_idempotency_lock_e2e.py"
+      - "backend/tests/test_r12_consent_receipt_and_unresolved_ops.py"
+      - "backend/tests/test_r12_final_unified_safety_e2e.py"
+      - "backend/packages/api/src/aiagent_api/idempotency_receipt_routes.py"
+      - "backend/packages/api/src/aiagent_api/ui_customization_v2_routes.py"
+      - "backend/packages/core/src/aiagent_core/ui_customization_v2.py"
+      - "backend/tests/test_r11_legacy_regression_recovery_pg_e2e.py"
+      - "backend/tests/r11_required_flows.json"
+      - "scripts/verify_pr169_docker_integration.sh"
+      - "deploy/docker/Dockerfile"
+      - "deploy/docker/Dockerfile.rust-web"
+      - "backend/tests/test_rust_web_scale_and_soak_pg.py"
+      - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
+      - ".github/workflows/rust-mobile-client-ci.yml"
+  workflow_dispatch:
+    inputs:
+      run_windows_and_ios:
+        description: "Run Windows release packaging and macOS iOS simulator build"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-mobile-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-core-linux:
+    name: Rust Core & Desktop Linux Tests / Clippy / Release Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client-ui-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Verify zero React product code (R10 guard)
+        working-directory: .
+        run: python3 audit/cross-contract/check_no_react_product.py
+      - name: Run workspace tests (default strict HTTPS features)
+        run: cargo test --workspace --locked
+      - name: Run workspace tests (loopback-http live transport tests)
+        run: cargo test --workspace --locked --features client-app-desktop/allow-loopback-http,client-runtime/allow-loopback-http,client-app-android/allow-loopback-http,client-app-ios/allow-loopback-http
+      - name: Clippy (strict -D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Release check (strict HTTPS fail-closed across desktop/runtime/mobile)
+        run: cargo check --release --locked -p client-runtime -p client-app-desktop -p client-app-android -p client-app-ios
+
+  rust-web-wasm:
+    name: Web Rust/WASM Build, Real PG15+Chromium Full-UI E2E & CUI-T18 Audit
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pw
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
+        run: |
+          curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C /tmp
+          sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+      - name: Clippy & Runnable WASM Bundle Build
+        working-directory: client-ui-rs
+        run: |
+          cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --locked -- -D warnings
+          bash -n scripts/build-web-wasm.sh
+          ./scripts/build-web-wasm.sh --out-dir dist/rust-web
+          test -f dist/rust-web/pkg/client_app_web.js
+          test -f dist/rust-web/pkg/client_app_web_bg.wasm
+      - name: Backend /rust-web Route, CUI-T18 Structured Audit & Fail-Closed PG15+Chromium Full-UI E2E
+        working-directory: backend
+        env:
+          CI: "true"
+          AIAGENT_TEST_PG_URL: "postgresql://postgres:pw@127.0.0.1:5432/postgres"
+          AIAGENT_RUST_WEB_DIST_DIR: "../client-ui-rs/dist/rust-web"
+          AIAGENT_R8_E2E_OUT: "/tmp/r8-web-full-e2e.json"
+          AIAGENT_R8_PERF_OUT: "/tmp/r8-web-performance.json"
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv sync --frozen
+          uv run pytest tests/test_rust_web_route.py -v
+          uv run pytest tests/test_ui_wave4_mobile_and_policy_e2e.py -k "test_cui_t18_structured_dependency_audit_regressions" -v
+          uv run playwright install chromium --with-deps
+          uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
+          uv run pytest tests/test_rust_web_v2_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-v2-pg-e2e.xml
+          uv run pytest tests/test_idempotency_receipt_api.py tests/test_r11_final_api_contracts.py tests/test_r11_idempotency_lock_e2e.py tests/test_r11_product_parity_pg_e2e.py tests/test_r11_legacy_regression_recovery_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
+          uv run pytest tests/test_r12_consent_receipt_and_unresolved_ops.py tests/test_r12_final_unified_safety_e2e.py -v -rs --junitxml=/tmp/r12-final-e2e.xml
+          uv run python - << 'PYEOF'
+          import json
+          import pathlib
+          import xml.etree.ElementTree as ET
+          from tests.test_rust_web_pg_e2e import REQUIRED_R8_FLOW_IDS
+
+          for xml_path, min_tests in (("/tmp/rust-web-pg-e2e.xml", 1), ("/tmp/rust-web-v2-pg-e2e.xml", 1), ("/tmp/r11-e2e.xml", 20), ("/tmp/r12-final-e2e.xml", 15)):
+              root = ET.parse(xml_path).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+              total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+              skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+              errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+              assert total >= min_tests, f"Fail-closed gate ({xml_path}): expected >= {min_tests} tests, got {total}"
+              assert skipped == 0, f"Fail-closed gate ({xml_path}): skipped tests forbidden ({skipped})"
+              assert failures == 0 and errors == 0, f"Fail-closed gate ({xml_path}): failures={failures}, errors={errors}"
+
+          e2e_path = pathlib.Path("/tmp/r8-web-full-e2e.json")
+          assert e2e_path.is_file(), f"Fail-closed gate: missing {e2e_path}"
+          report = json.loads(e2e_path.read_text(encoding="utf-8"))
+          flows = report.get("flows", {})
+          missing = [fid for fid in REQUIRED_R8_FLOW_IDS if fid not in flows]
+          not_passed = [fid for fid in REQUIRED_R8_FLOW_IDS if flows.get(fid) != "PASSED"]
+          assert not missing, f"Fail-closed gate: missing required flow IDs: {missing}"
+          assert not not_passed, f"Fail-closed gate: required flow IDs not PASSED: {not_passed}"
+          assert report.get("allFlowsPassed") is True, "Fail-closed gate: allFlowsPassed is not True"
+          assert report.get("pageErrorCount", 1) == 0, f"Fail-closed gate: pageErrorCount={report.get('pageErrorCount')}"
+          print(
+              f"RUST_WEB_PG_E2E_FAIL_CLOSED_PASS tests={total} skipped={skipped} "
+              f"flows={len(REQUIRED_R8_FLOW_IDS)}/{len(REQUIRED_R8_FLOW_IDS)}"
+          )
+          PYEOF
+
+  rust-android-debug:
+    name: Android JNI (cargo-ndk) & Gradle Debug APK Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Android JNI libraries & Gradle Debug APK
+        working-directory: client-ui-rs
+        run: |
+          bash -n scripts/build-android-apk.sh
+          cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --locked -p client-app-android
+          cd android
+          ./gradlew assembleDebug --no-daemon
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          unzip -l "$APK" | grep "lib/arm64-v8a/libclient_app_android.so"
+          unzip -l "$APK" | grep "lib/x86_64/libclient_app_android.so"
+          ls -lh "$APK"
+
+  docker-rust-web-smoke:
+    name: Docker WASM Builder Artifact Check (Dockerfile.rust-web)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Rust/WASM production bundle via Dockerfile.rust-web
+        run: |
+          mkdir -p /tmp/docker-rust-web-out
+          DOCKER_BUILDKIT=1 docker build \
+            -f deploy/docker/Dockerfile.rust-web \
+            --target rust-web-dist \
+            --output type=local,dest=/tmp/docker-rust-web-out \
+            .
+          DIST="/tmp/docker-rust-web-out/opt/aiagent/rust-web-dist"
+          ls -la "$DIST" "$DIST/pkg"
+          test -f "$DIST/index.html"
+          test -f "$DIST/bootstrap.mjs"
+          test -f "$DIST/app.css"
+          test -f "$DIST/pkg/client_app_web.js"
+          test -f "$DIST/pkg/client_app_web_bg.wasm"
+          ! grep -qi "react-dom" "$DIST/index.html"
+          ! grep -q "/assets/index-" "$DIST/index.html"
+          gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c
+
+  docker-selfhosting-smoke:
+    name: Clean Self-hosting Docker Smoke (PG15 + Backend Container + Rust/WASM + Restart Persistence)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Rust/WASM dist & backend container images
+        run: |
+          mkdir -p /tmp/docker-selfhost-wasm
+          DOCKER_BUILDKIT=1 docker build \
+            -f deploy/docker/Dockerfile.rust-web \
+            --target rust-web-dist \
+            --output type=local,dest=/tmp/docker-selfhost-wasm \
+            .
+          test -f /tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist/pkg/client_app_web_bg.wasm
+          DOCKER_BUILDKIT=1 docker build \
+            -f deploy/docker/Dockerfile \
+            --target runtime-base \
+            --build-arg PACKAGES="aiagent-api aiagent-core aiagent-browser aiagent-gateways aiagent-mcp-adapter aiagent-memory" \
+            -t aiagent/api:ci-smoke \
+            .
+      - name: Start fresh PG15, run migrations, launch backend container & verify restart persistence
+        run: |
+          set -euo pipefail
+          docker network create aiagent-smoke-net
+
+          docker run -d \
+            --name aiagent-smoke-pg \
+            --network aiagent-smoke-net \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=smoke_pg_pw \
+            -e POSTGRES_DB=aiagent \
+            pgvector/pgvector:pg15
+
+          for i in $(seq 1 30); do
+            if docker exec aiagent-smoke-pg pg_isready -U postgres -d aiagent >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec aiagent-smoke-pg pg_isready -U postgres -d aiagent
+
+          OWNER_DSN="postgresql://postgres:smoke_pg_pw@aiagent-smoke-pg:5432/aiagent"
+          API_PW="smoke_api_login_pw"
+          API_DSN="postgresql://aiagent_login_api:${API_PW}@aiagent-smoke-pg:5432/aiagent"
+
+          docker run --rm \
+            --network aiagent-smoke-net \
+            -e AIAGENT_PROFILE=development \
+            -e AIAGENT_MIGRATE_DSN="${OWNER_DSN}" \
+            -e AIAGENT_LOGIN_API_PASSWORD="${API_PW}" \
+            aiagent/api:ci-smoke \
+            sh -c "python -m aiagent_core.migrate up && python -m aiagent_core.admin logins"
+
+          TENANT_OUT="$(docker run --rm \
+            --network aiagent-smoke-net \
+            -e AIAGENT_PROFILE=development \
+            -e AIAGENT_MIGRATE_DSN="${OWNER_DSN}" \
+            aiagent/api:ci-smoke \
+            python -m aiagent_core.admin tenant)"
+          SMOKE_TOKEN="$(printf '%s\n' "${TENANT_OUT}" | sed -n 's/^token=\([^[:space:]]*\).*/\1/p')"
+          test -n "${SMOKE_TOKEN}"
+
+          docker run -d \
+            --name aiagent-smoke-api \
+            --network aiagent-smoke-net \
+            -p 127.0.0.1:18080:8080 \
+            -v /tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist:/opt/aiagent/rust-web-dist:ro \
+            -e AIAGENT_PROFILE=development \
+            -e AIAGENT_API_DSN="${API_DSN}" \
+            -e AIAGENT_API_HOST=0.0.0.0 \
+            -e AIAGENT_API_PORT=8080 \
+            -e AIAGENT_RUST_WEB_DIST_DIR=/opt/aiagent/rust-web-dist \
+            aiagent/api:ci-smoke \
+            python -m aiagent_api.app
+
+          SMOKE_TOKEN="${SMOKE_TOKEN}" python3 - << 'PYEOF'
+          import http.cookiejar
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.error
+          import urllib.request
+
+          BASE = "http://127.0.0.1:18080"
+          TOKEN = os.environ["SMOKE_TOKEN"]
+          PROBE_TEXT = "HF-08 clean Docker self-hosting restart persistence probe"
+
+          def wait_ready(timeout_s: float = 30.0) -> None:
+              deadline = time.time() + timeout_s
+              while time.time() < deadline:
+                  try:
+                      with urllib.request.urlopen(f"{BASE}/readyz", timeout=3) as resp:
+                          if resp.status == 200:
+                              return
+                  except Exception:
+                      pass
+                  time.sleep(0.5)
+              raise RuntimeError("Backend container did not become ready on /readyz")
+
+          def verify_root_rust_wasm_and_csp() -> None:
+              with urllib.request.urlopen(f"{BASE}/", timeout=10) as resp:
+                  assert resp.status == 200, f"GET / returned {resp.status}"
+                  html = resp.read().decode("utf-8", errors="replace")
+                  csp = resp.headers.get("Content-Security-Policy", "")
+                  assert "bootstrap.mjs" in html, "GET / missing Rust/WASM bootstrap.mjs"
+                  assert "react-dom" not in html.lower(), "GET / leaked react-dom"
+                  assert "/assets/index-" not in html, "GET / leaked React Vite bundle"
+                  assert "'wasm-unsafe-eval'" in csp, f"Strict CSP missing wasm-unsafe-eval: {csp}"
+                  assert "'unsafe-eval'" not in csp, f"CSP unexpectedly allows unsafe-eval: {csp}"
+              with urllib.request.urlopen(f"{BASE}/pkg/client_app_web_bg.wasm", timeout=10) as wresp:
+                  assert wresp.status == 200
+                  assert len(wresp.read()) > 1024
+
+          wait_ready()
+          verify_root_rust_wasm_and_csp()
+
+          # Unauthenticated /v1/auth/session must return 401
+          try:
+              urllib.request.urlopen(f"{BASE}/v1/auth/session", timeout=5)
+              raise AssertionError("Expected 401 for unauthenticated /v1/auth/session")
+          except urllib.error.HTTPError as err:
+              assert err.code == 401, f"Expected 401, got {err.code}"
+
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+          def req_json(method: str, path: str, payload: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              hdrs = {"Content-Type": "application/json"}
+              if headers:
+                  hdrs.update(headers)
+              r = urllib.request.Request(f"{BASE}{path}", data=data, headers=hdrs, method=method)
+              with opener.open(r, timeout=15) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+
+          status, sess = req_json("POST", "/v1/auth/session", {"token": TOKEN})
+          assert status in (200, 201), f"POST /v1/auth/session failed: {status}"
+          csrf = sess.get("csrfToken") or ""
+          if not csrf:
+              for c in jar:
+                  if c.name == "aiagent_csrf":
+                      csrf = c.value
+                      break
+          assert csrf, "Missing CSRF token from /v1/auth/session"
+
+          status, sess_check = req_json("GET", "/v1/auth/session")
+          assert status == 200 and sess_check.get("authenticated") is not False
+
+          status, chat_res = req_json("POST", "/v1/ui/chats", {"title": "HF-08 Docker Smoke Chat"}, {"X-CSRF-Token": csrf})
+          assert status == 201, f"POST /v1/ui/chats failed: {status}"
+          chat_obj = chat_res.get("chat") or chat_res
+          channel_id = chat_obj.get("defaultChannelId")
+          assert channel_id, f"Missing defaultChannelId in chat response: {chat_res}"
+
+          status, msg_res = req_json(
+              "POST",
+              f"/v1/ui/channels/{channel_id}/messages",
+              {"content": PROBE_TEXT},
+              {"X-CSRF-Token": csrf},
+          )
+          assert status == 201, f"POST message failed: {status}"
+
+          status, before_msgs = req_json("GET", f"/v1/ui/channels/{channel_id}/messages")
+          assert status == 200 and PROBE_TEXT in json.dumps(before_msgs), "Message not found before restart"
+
+          # Restart backend container and verify persistence survives restart
+          subprocess.run(["docker", "restart", "aiagent-smoke-api"], check=True)
+          wait_ready()
+          verify_root_rust_wasm_and_csp()
+
+          status, sess_after = req_json("GET", "/v1/auth/session")
+          assert status == 200, f"Session did not survive container restart: {status}"
+
+          status, after_msgs = req_json("GET", f"/v1/ui/channels/{channel_id}/messages")
+          assert status == 200 and PROBE_TEXT in json.dumps(after_msgs), "Chat message did not survive container restart"
+
+          print(f"DOCKER_SELFHOSTING_SMOKE_PASS channel_id={channel_id} restart_persisted=true")
+          PYEOF
+      - name: Cleanup Docker smoke containers & network
+        if: always()
+        run: |
+          docker logs --tail 50 aiagent-smoke-api || true
+          docker rm -f aiagent-smoke-api aiagent-smoke-pg || true
+          docker network rm aiagent-smoke-net || true
+
+  docker-pr169-integration:
+    name: "Isolated PR #168 + PR #169 Real-Docker Integration"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: "Run isolated PR #168 + PR #169 real-Docker integration"
+        run: |
+          bash scripts/verify_pr169_docker_integration.sh \
+            --pr169-sha 2cf93109a749af98617a3e654f336300b7f21670 \
+            --out /tmp/pr169-docker-integration-report.json
+      - name: "Upload PR #169 Docker integration JSON report"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr169-docker-integration-report
+          path: /tmp/pr169-docker-integration-report.json
+          if-no-files-found: warn
+
+  rust-windows-release:
+    name: Windows Release Build & Unsigned Packaging (Opt-in / Dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_windows_and_ios == true
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Build & package unsigned Windows portable zip + SBOM
+        shell: pwsh
+        run: ./client-ui-rs/scripts/package-windows.ps1
+
+  rust-ios-sim:
+    name: iOS C-FFI Check & Unsigned XCFramework / Simulator Build (Opt-in / Dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_windows_and_ios == true
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Build XCFramework & Unsigned iOS Simulator App
+        working-directory: client-ui-rs
+        run: |
+          bash -n scripts/build-ios-xcframework.sh
+          ./scripts/build-ios-xcframework.sh

@@ -57,7 +57,7 @@ from aiagent_domain.generated import (
 from aiagent_domain.rpcwire import RpcError
 from aiagent_multimodal.pipeline import ParserExecutor
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
 
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
@@ -66,6 +66,9 @@ from aiagent_api.intelligence_routes import build_intelligence_router
 from aiagent_api.model_routes import build_model_router, fetch_model_catalog, query_task_usage, validate_requested_model
 from aiagent_api.multimodal_api import build_router, production_gate
 from aiagent_api.system_status import build_system_status
+from aiagent_api.ui_customization_routes import build_ui_customization_router
+from aiagent_api.ui_customization_v2_routes import build_ui_customization_v2_router
+from aiagent_api.ui_spaces_routes import build_ui_spaces_router
 
 from .browser_observe_routes import (
     BrowserObserveHub,
@@ -467,6 +470,74 @@ def _strict_optional_bool(body: dict[str, Any], key: str, *, default: bool = Fal
     return val
 
 
+_RUST_WEB_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' 'wasm-unsafe-eval'; "
+        "style-src 'self'; "
+        "img-src 'self' blob: data:; "
+        "connect-src 'self' wss: https:; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+_RUST_WEB_MEDIA_TYPES: dict[str, str] = {
+    ".wasm": "application/wasm",
+    ".mjs": "application/javascript",
+    ".js": "application/javascript",
+    ".css": "text/css",
+}
+
+
+_STATIC_RECOVERY_HTML = """<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Agent MD — Static Recovery</title>
+</head>
+<body>
+  <main role="main">
+    <h1>AI Agent MD — 静的リカバリページ</h1>
+    <p>Rust/WASM クライアントが起動できない場合のリカバリ手順です（React UI は廃止済みです）。</p>
+    <ul>
+      <li><a href="/?safe_mode=1">Safe-Start で Rust/WASM クライアントを再起動する</a></li>
+      <li><a href="/healthz">API ヘルスチェック (/healthz)</a></li>
+      <li><a href="/readyz">API レディネス確認 (/readyz)</a></li>
+    </ul>
+    <p>改善しない場合はブラウザの localStorage 内の <code>aiagent.v8.*</code> キーを削除して再読み込みしてください。</p>
+  </main>
+</body>
+</html>
+"""
+
+
+def _rust_web_enabled_default(explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    return True
+
+
+def _resolve_rust_web_dist_dir(
+    rust_web_dist_dir: Path | None,
+    legacy_web_dist_dir: Path | None,
+) -> Path | None:
+    if rust_web_dist_dir is not None:
+        return Path(rust_web_dist_dir)
+    env_rust = os.environ.get("AIAGENT_RUST_WEB_DIST_DIR", "").strip()
+    if env_rust:
+        return Path(env_rust)
+    if legacy_web_dist_dir is not None:
+        return Path(legacy_web_dist_dir)
+    default_repo_dist = Path(__file__).resolve().parents[5] / "client-ui-rs" / "dist" / "rust-web"
+    if (default_repo_dist / "index.html").is_file():
+        return default_repo_dist
+    return None
+
+
 def create_app(
     db: Database | None = None,
     *,
@@ -487,6 +558,8 @@ def create_app(
     dev_debug_probe_fn: Any = None,
     tool_gateway: Any = None,
     web_dist_dir: Path | None = None,
+    rust_web_dist_dir: Path | None = None,
+    rust_web_enabled: bool | None = None,
     multimodal_blob_root: Path | None = None,
     multimodal_executor: ParserExecutor | None = None,
     browser_observe_hub: BrowserObserveHub | None = None,
@@ -503,6 +576,10 @@ def create_app(
     allow_marketplace_loopback_for_tests: bool = False,
     resource_governor: ResourceGovernor | None = None,
     model_catalog_provider: Any = None,
+    ui_spaces_store: Any = None,
+    ui_customization_store: Any = None,
+    ui_task_dispatcher: Any = None,
+    model_studio_invoker: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
@@ -609,6 +686,7 @@ def create_app(
             row = await asyncio.to_thread(get_db().one, "SELECT * FROM agent.resolve_api_token(%s)", (h,))
             if row is None:
                 raise HTTPException(401, "unauthenticated")
+            request.state.auth_session_binding = sha256_bytes(f"bearer:{h}".encode())
             return Scope(row["tenant_id"], row["user_id"], row["workspace_id"])
 
         raw_cookie = request.cookies.get(_SESSION_COOKIE)
@@ -625,15 +703,18 @@ def create_app(
             expected_csrf = str(row["csrf_token"])
             if not csrf_hdr or not hmac.compare_digest(csrf_hdr, expected_csrf):
                 raise HTTPException(403, detail={"error": "CSRF_INVALID"})
+        request.state.auth_session_binding = sha256_bytes(f"session:{s_hash}".encode())
         return Scope(row["tenant_id"], row["user_id"], row["workspace_id"])
 
     S = Annotated[Scope, Depends(scope)]
 
     from .completion_routes import build_completion_router
     from .device_routes import build_device_router
+    from .idempotency_receipt_routes import build_idempotency_receipt_router
 
     app.include_router(build_device_router(get_db, scope))
     app.include_router(build_completion_router(get_db, scope))
+    app.include_router(build_idempotency_receipt_router(get_db, scope))
 
     app.include_router(
         build_router(
@@ -684,6 +765,45 @@ def create_app(
             get_db,
             scope,
             model_catalog_provider=model_catalog_provider,
+        )
+    )
+    app.include_router(
+        build_ui_spaces_router(
+            get_db,
+            scope,
+            store=ui_spaces_store,
+            model_catalog_provider=model_catalog_provider,
+            task_dispatcher=ui_task_dispatcher,
+        )
+    )
+    app.include_router(
+        build_ui_customization_router(
+            get_db,
+            scope,
+            store=ui_customization_store,
+            model_catalog_provider=model_catalog_provider,
+            model_studio_invoker=model_studio_invoker,
+        )
+    )
+    from aiagent_core.ui_customization import resolve_studio_invoker
+    from aiagent_core.ui_customization_v2 import build_production_capability_services
+
+    v2_studio_invoker = resolve_studio_invoker(
+        model_catalog_provider=model_catalog_provider,
+        model_studio_invoker=model_studio_invoker,
+    )
+    v2_capability_services = build_production_capability_services(
+        get_db,
+        ui_spaces_store=ui_spaces_store,
+        task_dispatcher=ui_task_dispatcher,
+        model_studio_invoker=v2_studio_invoker,
+    )
+    app.include_router(
+        build_ui_customization_v2_router(
+            get_db,
+            scope,
+            capability_services=v2_capability_services,
+            studio_invoker=v2_studio_invoker,
         )
     )
 
@@ -930,9 +1050,7 @@ def create_app(
     @app.get("/v1/system/status")
     async def system_status(_scope: S) -> dict[str, Any]:
         """Authenticated, secret-free settings/health projection for Web UI (UX-05)."""
-        dist_path = web_dist_dir or (
-            Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
-        )
+        dist_path = _resolve_rust_web_dist_dir(rust_web_dist_dir, web_dist_dir)
         status = await build_system_status(
             get_db(),
             governor,
@@ -991,6 +1109,7 @@ def create_app(
                 ).fetchall()
                 approvals = c.execute(
                     "SELECT a.id, a.tool_key, a.safe_summary, a.request_sha256, a.decision_code,"
+                    " a.decided_by_json,"
                     " a.record_version, a.goal_revision, a.expires_at, (a.expires_at < now()) AS expired,"
                     " a.requested_at, a.decided_at, i.risk_class, i.safe_arguments_json,"
                     " CASE WHEN a.tool_key='ntlint.scan' THEN i.safe_arguments_json ELSE NULL END AS disclosure_args"
@@ -1049,6 +1168,9 @@ def create_app(
                         "summary": redact_secrets(str(a["safe_summary"] or "")),
                         "requestSha256": a["request_sha256"],
                         "decision": a["decision_code"],
+                        "decidedBy": (
+                            a["decided_by_json"].get("id") if isinstance(a.get("decided_by_json"), dict) else None
+                        ),
                         "recordVersion": str(a["record_version"]),
                         "goalRevision": str(a["goal_revision"]),
                         "expiresAt": a["expires_at"].isoformat() if a["expires_at"] is not None else None,
@@ -3163,25 +3285,75 @@ def create_app(
         allow_loopback_for_tests=allow_marketplace_loopback_for_tests,
     )
 
-    # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)
-    resolved_dist = web_dist_dir or (
-        Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
-    )
-    if resolved_dist is not None:
-        dist_root = resolved_dist.resolve()
-        if (dist_root / "index.html").is_file():
+    # Always expose React-free static recovery page (/recovery)
+    @app.get("/recovery", include_in_schema=False)
+    async def static_recovery_page() -> HTMLResponse:
+        return HTMLResponse(
+            content=_STATIC_RECOVERY_HTML,
+            media_type="text/html; charset=utf-8",
+            headers={**_RUST_WEB_SECURITY_HEADERS, "Cache-Control": "no-store"},
+        )
 
-            @app.get("/", include_in_schema=False)
-            async def web_index() -> FileResponse:
-                return FileResponse(dist_root / "index.html")
+    # Default Rust/WASM Web UI serving on / (React UI retired in R10)
+    if _rust_web_enabled_default(rust_web_enabled):
+        resolved_rust_dist = _resolve_rust_web_dist_dir(rust_web_dist_dir, web_dist_dir)
+        if resolved_rust_dist is not None:
+            rust_dist_root = resolved_rust_dist.resolve()
+            if (rust_dist_root / "index.html").is_file():
+                html_headers = {**_RUST_WEB_SECURITY_HEADERS, "Cache-Control": "no-cache"}
+                asset_headers = {**_RUST_WEB_SECURITY_HEADERS, "Cache-Control": "public, max-age=3600"}
 
-            @app.get("/assets/{asset_path:path}", include_in_schema=False)
-            async def web_assets(asset_path: str) -> FileResponse:
-                candidate = (dist_root / "assets" / asset_path).resolve()
-                assets_dir = (dist_root / "assets").resolve()
-                if not candidate.is_relative_to(assets_dir) or not candidate.is_file():
-                    raise HTTPException(404)
-                return FileResponse(candidate)
+                def _serve_rust_asset(rel_path: str) -> FileResponse:
+                    if not rel_path or "\x00" in rel_path or ".." in Path(rel_path).parts:
+                        raise HTTPException(404)
+                    candidate = (rust_dist_root / rel_path).resolve()
+                    if not candidate.is_relative_to(rust_dist_root) or not candidate.is_file():
+                        raise HTTPException(404)
+                    media_type = _RUST_WEB_MEDIA_TYPES.get(candidate.suffix.lower())
+                    return FileResponse(
+                        candidate,
+                        media_type=media_type,
+                        headers=asset_headers,
+                    )
+
+                @app.get("/", include_in_schema=False)
+                async def rust_web_root_index() -> FileResponse:
+                    return FileResponse(
+                        rust_dist_root / "index.html",
+                        media_type="text/html; charset=utf-8",
+                        headers=html_headers,
+                    )
+
+                @app.get("/app.css", include_in_schema=False)
+                async def rust_web_root_css() -> FileResponse:
+                    return _serve_rust_asset("app.css")
+
+                @app.get("/bootstrap.mjs", include_in_schema=False)
+                async def rust_web_root_bootstrap() -> FileResponse:
+                    return _serve_rust_asset("bootstrap.mjs")
+
+                @app.get("/fallback-nomodule.js", include_in_schema=False)
+                async def rust_web_root_nomodule() -> FileResponse:
+                    return _serve_rust_asset("fallback-nomodule.js")
+
+                @app.get("/pkg/{asset_path:path}", include_in_schema=False)
+                async def rust_web_root_pkg(asset_path: str) -> FileResponse:
+                    return _serve_rust_asset(f"pkg/{asset_path}")
+
+                @app.get("/rust-web", include_in_schema=False)
+                @app.get("/rust-web/", include_in_schema=False)
+                async def rust_web_legacy_redirect(request: Request) -> RedirectResponse:
+                    qs = request.url.query
+                    target = f"/?{qs}" if qs else "/"
+                    return RedirectResponse(
+                        url=target,
+                        status_code=307,
+                        headers=html_headers,
+                    )
+
+                @app.get("/rust-web/{asset_path:path}", include_in_schema=False)
+                async def rust_web_legacy_assets(asset_path: str) -> FileResponse:
+                    return _serve_rust_asset(asset_path)
 
     return app
 
