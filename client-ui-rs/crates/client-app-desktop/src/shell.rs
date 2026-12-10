@@ -1,7 +1,7 @@
 use crate::cli::{EXPERIMENTAL_BADGE_TEXT, READ_ONLY_APPROVAL_NOTICE};
 use client_core::{
-    CompatibilityEngine, CompositionContext, CompositionPlan, ExtensionCandidate,
-    all_reference_extension_candidates,
+    CompatibilityEngine, CompositionContext, CompositionPlan, DeclarativeFormStore,
+    ExtensionCandidate, all_reference_extension_candidates,
 };
 use client_render_egui::{
     ProtectedShellV2Events, SlotStripItem, SurfaceV2RenderState, TrustedShellChrome,
@@ -9,8 +9,8 @@ use client_render_egui::{
     render_protected_shell_v2_chrome, to_color32,
 };
 use client_theme::{
-    EffectiveColorScheme, ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog,
-    FrameTelemetryGuard, GlobalWatchdogBudget, ProtectedShellInvariants, ResolvedThemeV2,
+    EffectiveColorScheme, ExtensionQuota, ExtensionRenderPhaseTiming, ExtensionUsageSample,
+    ExtensionWatchdog, GlobalWatchdogBudget, ProtectedShellInvariants, ResolvedThemeV2,
     SemanticTokensV2, TelemetryContextFlags, TelemetrySampleOutcome, ThemeLayerPatchV2,
     WatchdogState, WatchdogTelemetrySampler, WholeConfigSafeStart, resolve_theme_v2,
 };
@@ -116,6 +116,8 @@ pub struct DesktopPlatformV2ShellState {
     pub safe_start: WholeConfigSafeStart,
     pub safe_mode_reason: Option<String>,
     pub surface_state: SurfaceV2RenderState,
+    pub scoped_surface_states: std::collections::BTreeMap<String, SurfaceV2RenderState>,
+    pub form_store: DeclarativeFormStore,
     pub active_slot_order: Vec<SlotId>,
     pub viewport_width_px: u32,
     pub host_mutations: Vec<DesktopHostMutation>,
@@ -166,6 +168,8 @@ impl DesktopPlatformV2ShellState {
             safe_start: WholeConfigSafeStart::default(),
             safe_mode_reason: None,
             surface_state: SurfaceV2RenderState::default(),
+            scoped_surface_states: std::collections::BTreeMap::new(),
+            form_store: DeclarativeFormStore::default(),
             active_slot_order: SlotId::ALL.to_vec(),
             viewport_width_px: 1280,
             host_mutations: Vec::new(),
@@ -381,6 +385,13 @@ pub struct DesktopSlotRenderResult {
     pub rendered_nodes: usize,
     pub rendered_extension_ids: Vec<String>,
     pub triggered_actions: Vec<(String, String)>,
+    /// Enriched triggered actions carrying `(extension_id, surface_id, action_or_capability_id, scoped_form_inputs)` (R12-02).
+    pub triggered_action_contexts: Vec<(
+        String,
+        String,
+        String,
+        std::collections::BTreeMap<String, serde_json::Value>,
+    )>,
 }
 
 impl DesktopPlatformV2ShellState {
@@ -442,6 +453,82 @@ impl DesktopPlatformV2ShellState {
             }
         }
         outcome
+    }
+
+    /// Records per-extension phase-accurate render telemetry (`ir_or_html_ms`, `dom_apply_ms`,
+    /// `frame_ms`) into `ExtensionWatchdog` without equal-split cross-blame (R12-05).
+    pub fn record_extension_phase_telemetry(
+        &mut self,
+        ext_id: &str,
+        timing: ExtensionRenderPhaseTiming,
+        now_ms: u64,
+        nodes: usize,
+    ) -> TelemetrySampleOutcome {
+        let flags = TelemetryContextFlags {
+            is_background: self.is_background,
+            is_low_power: self.is_low_power,
+            is_os_stall: self.is_os_stall,
+        };
+        let outcome = self
+            .telemetry_sampler
+            .record_extension_phase_sample_with_counts(
+                &mut self.watchdog,
+                ext_id,
+                now_ms,
+                timing,
+                nodes,
+                nodes.saturating_mul(2),
+                flags,
+            );
+        if outcome == TelemetrySampleOutcome::Recorded(WatchdogState::Quarantined) {
+            let mut changed = false;
+            for c in &mut self.candidates {
+                if c.manifest.extension_id == ext_id && c.enabled {
+                    c.enabled = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.recompose();
+            }
+        }
+        outcome
+    }
+
+    /// Sets a declarative form input value scoped by `(surface_id, extension_id, node_id, message_scope)` (R12-02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_declarative_form_input(
+        &mut self,
+        surface_id: &str,
+        extension_id: &str,
+        node_id: &str,
+        field_name: &str,
+        action_id: Option<&str>,
+        message_scope: Option<&str>,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        self.form_store.set_field(
+            surface_id,
+            extension_id,
+            node_id,
+            field_name,
+            message_scope,
+            action_id,
+            value,
+        )
+    }
+
+    /// Collects all scoped declarative form inputs for a triggered action (R12-02).
+    #[must_use]
+    pub fn collect_scoped_form_inputs(
+        &self,
+        surface_id: &str,
+        extension_id: &str,
+        action_id: Option<&str>,
+        message_scope: Option<&str>,
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        self.form_store
+            .collect_form_inputs(surface_id, extension_id, action_id, message_scope)
     }
 
     /// Recovers and re-enables a single quarantined extension cleanly.
@@ -525,10 +612,136 @@ fn is_protected_desktop_anchor(anchor: &str) -> bool {
 /// Applies non-protected `host_mutations` (`append`, `insert`, `move`, `hide`, `replace`)
 /// while keeping protected chrome immutable. Returns empty telemetry when Safe Mode is active
 /// or the anchor is hidden.
+/// Synchronizes `SurfaceV2RenderState` widget values into `DeclarativeFormStore` using
+/// `(surface_id, extension_id, node_id, message_scope)` scoping so two actions sharing the same
+/// capability on the same surface never cross-talk (R12-02).
+fn sync_surface_state_to_form_store(
+    surface: &client_ui_model::SurfaceV2,
+    extension_id: &str,
+    message_scope: Option<&str>,
+    render_state: &SurfaceV2RenderState,
+    form_store: &mut DeclarativeFormStore,
+) {
+    let mut node_action_map: HashMap<String, String> = HashMap::new();
+    for node in &surface.nodes {
+        let own_action = node.props.as_ref().and_then(|p| {
+            p.get("submitActionId")
+                .or_else(|| p.get("actionId"))
+                .or_else(|| p.get("action"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        if let Some(ref act_id) = own_action {
+            node_action_map.insert(node.id.clone(), act_id.clone());
+            if let Some(children) = &node.children {
+                for child_id in children {
+                    node_action_map
+                        .entry(child_id.clone())
+                        .or_insert_with(|| act_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut node_field_name: HashMap<&str, &str> = HashMap::new();
+    for node in &surface.nodes {
+        let fname = node
+            .props
+            .as_ref()
+            .and_then(|p| {
+                p.get("name")
+                    .or_else(|| p.get("field"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(node.id.as_str());
+        node_field_name.insert(node.id.as_str(), fname);
+    }
+
+    for (node_id, val) in &render_state.text_values {
+        let fname = node_field_name
+            .get(node_id.as_str())
+            .copied()
+            .unwrap_or(node_id.as_str());
+        let bound = node_action_map.get(node_id).map(String::as_str);
+        let _ = form_store.set_field(
+            &surface.surface_id,
+            extension_id,
+            node_id,
+            fname,
+            message_scope,
+            bound,
+            serde_json::Value::String(val.clone()),
+        );
+    }
+    for (node_id, val) in &render_state.bool_values {
+        let fname = node_field_name
+            .get(node_id.as_str())
+            .copied()
+            .unwrap_or(node_id.as_str());
+        let bound = node_action_map.get(node_id).map(String::as_str);
+        let _ = form_store.set_field(
+            &surface.surface_id,
+            extension_id,
+            node_id,
+            fname,
+            message_scope,
+            bound,
+            serde_json::Value::Bool(*val),
+        );
+    }
+    for (node_id, val) in &render_state.number_values {
+        if let Some(num) = serde_json::Number::from_f64(*val) {
+            let fname = node_field_name
+                .get(node_id.as_str())
+                .copied()
+                .unwrap_or(node_id.as_str());
+            let bound = node_action_map.get(node_id).map(String::as_str);
+            let _ = form_store.set_field(
+                &surface.surface_id,
+                extension_id,
+                node_id,
+                fname,
+                message_scope,
+                bound,
+                serde_json::Value::Number(num),
+            );
+        }
+    }
+    for (node_id, val) in &render_state.choice_values {
+        let fname = node_field_name
+            .get(node_id.as_str())
+            .copied()
+            .unwrap_or(node_id.as_str());
+        let bound = node_action_map.get(node_id).map(String::as_str);
+        let _ = form_store.set_field(
+            &surface.surface_id,
+            extension_id,
+            node_id,
+            fname,
+            message_scope,
+            bound,
+            serde_json::Value::String(val.clone()),
+        );
+    }
+}
+
 pub fn render_desktop_slot(
     ui: &mut egui::Ui,
     state: &mut DesktopPlatformV2ShellState,
     slot: SlotId,
+) -> DesktopSlotRenderResult {
+    render_desktop_slot_with_scope(ui, state, slot, None)
+}
+
+pub fn render_desktop_slot_with_scope(
+    ui: &mut egui::Ui,
+    state: &mut DesktopPlatformV2ShellState,
+    slot: SlotId,
+    message_scope: Option<&str>,
 ) -> DesktopSlotRenderResult {
     if state.safe_start.in_safe_mode {
         return DesktopSlotRenderResult::default();
@@ -565,6 +778,7 @@ pub fn render_desktop_slot(
                 rendered_nodes: 1,
                 rendered_extension_ids: vec![last_mut.extension_id.clone()],
                 triggered_actions: Vec::new(),
+                triggered_action_contexts: Vec::new(),
             };
         }
     }
@@ -641,37 +855,143 @@ pub fn render_desktop_slot(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            let flags = TelemetryContextFlags {
-                is_background: state.is_background,
-                is_low_power: state.is_low_power,
-                is_os_stall: state.is_os_stall,
-            };
-            let guard = FrameTelemetryGuard::start(strip_items[0].extension_id, now_ms, flags);
-            let strip_out = render_extension_slot_strip(
-                ui,
-                slot,
-                &strip_items,
-                &state.theme_v2,
-                &mut state.surface_state,
-            );
-            let elapsed_ms = guard.elapsed_ms(now_ms);
-            let ext_ids: Vec<String> = strip_items
-                .iter()
-                .map(|item| item.extension_id.to_string())
+            // Clone owned metadata so we can mutably access `state` for per-extension timing
+            // and `DeclarativeFormStore` synchronization without borrowing conflicts (R12-02 + R12-05).
+            let owned_items: Vec<(String, String, client_ui_model::SurfaceV2)> = strip_items
+                .into_iter()
+                .map(|item| {
+                    (
+                        item.extension_id.to_string(),
+                        item.display_name.to_string(),
+                        item.surface.clone(),
+                    )
+                })
                 .collect();
-            let nodes_per_ext = (strip_out.total_rendered_nodes / ext_ids.len().max(1)).max(1);
-            let ms_per_ext = elapsed_ms / (ext_ids.len().max(1) as f64);
-            result.rendered_nodes += strip_out.total_rendered_nodes;
-            result.triggered_actions.extend(strip_out.triggered_actions);
-            for ext_id in ext_ids {
+
+            for (ext_id, display_name, surface) in owned_items {
+                let scope_key = format!(
+                    "{}:{}:{}",
+                    surface.surface_id,
+                    ext_id,
+                    message_scope.unwrap_or_default()
+                );
+                let mut scoped_state = state
+                    .scoped_surface_states
+                    .remove(&scope_key)
+                    .unwrap_or_default();
+                // Pre-populate scoped_state from DeclarativeFormStore if already set programmatically.
+                let existing_inputs = state.collect_scoped_form_inputs(
+                    &surface.surface_id,
+                    &ext_id,
+                    None,
+                    message_scope,
+                );
+                for (node_id, val) in &existing_inputs {
+                    match val {
+                        serde_json::Value::String(s) => {
+                            scoped_state
+                                .text_values
+                                .entry(node_id.clone())
+                                .or_insert_with(|| s.clone());
+                            scoped_state
+                                .choice_values
+                                .entry(node_id.clone())
+                                .or_insert_with(|| s.clone());
+                        }
+                        serde_json::Value::Bool(b) => {
+                            scoped_state
+                                .bool_values
+                                .entry(node_id.clone())
+                                .or_insert(*b);
+                        }
+                        serde_json::Value::Number(n) => {
+                            if let Some(f) = n.as_f64() {
+                                scoped_state
+                                    .number_values
+                                    .entry(node_id.clone())
+                                    .or_insert(f);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let single_item = SlotStripItem {
+                    extension_id: ext_id.as_str(),
+                    display_name: display_name.as_str(),
+                    surface: &surface,
+                };
+                let started = std::time::Instant::now();
+                let item_out = render_extension_slot_strip(
+                    ui,
+                    slot,
+                    std::slice::from_ref(&single_item),
+                    &state.theme_v2,
+                    &mut scoped_state,
+                );
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+                sync_surface_state_to_form_store(
+                    &surface,
+                    &ext_id,
+                    message_scope,
+                    &scoped_state,
+                    &mut state.form_store,
+                );
+                // Mirror into legacy surface_state for backwards compatibility.
+                for (k, v) in &scoped_state.text_values {
+                    state.surface_state.text_values.insert(k.clone(), v.clone());
+                }
+                for (k, v) in &scoped_state.bool_values {
+                    state.surface_state.bool_values.insert(k.clone(), *v);
+                }
+                for (k, v) in &scoped_state.number_values {
+                    state.surface_state.number_values.insert(k.clone(), *v);
+                }
+                for (k, v) in &scoped_state.choice_values {
+                    state
+                        .surface_state
+                        .choice_values
+                        .insert(k.clone(), v.clone());
+                }
+                state.scoped_surface_states.insert(scope_key, scoped_state);
+
+                let nodes_rendered = item_out.total_rendered_nodes.max(1);
+                result.rendered_nodes += item_out.total_rendered_nodes;
+                for (triggered_ext, action_or_cap) in item_out.triggered_actions {
+                    let matched_action_id = surface
+                        .actions
+                        .iter()
+                        .find(|a| {
+                            a.id == action_or_cap
+                                || a.capability.as_deref() == Some(action_or_cap.as_str())
+                        })
+                        .map(|a| a.id.as_str());
+                    let form_inputs = state.collect_scoped_form_inputs(
+                        &surface.surface_id,
+                        &triggered_ext,
+                        matched_action_id,
+                        message_scope,
+                    );
+                    result.triggered_action_contexts.push((
+                        triggered_ext.clone(),
+                        surface.surface_id.clone(),
+                        action_or_cap.clone(),
+                        form_inputs,
+                    ));
+                    result
+                        .triggered_actions
+                        .push((triggered_ext, action_or_cap));
+                }
                 if !result.rendered_extension_ids.iter().any(|id| id == &ext_id) {
                     result.rendered_extension_ids.push(ext_id.clone());
                 }
-                let _ = state.record_extension_render_telemetry(
+                // R12-05: real per-extension timing (zero equal-split across extensions)
+                let _ = state.record_extension_phase_telemetry(
                     &ext_id,
-                    ms_per_ext,
+                    ExtensionRenderPhaseTiming::new(elapsed_ms, 0.0, 0.0),
                     now_ms,
-                    nodes_per_ext,
+                    nodes_rendered,
                 );
             }
         }
@@ -741,8 +1061,13 @@ pub fn render_desktop_message_slots(
 
     ui.push_id(scope_key.canonical_id(), |ui| {
         // 1. chat.message.actions
-        let actions_res = render_desktop_slot(ui, state, SlotId::ChatMessageActions);
-        for (ext_id, cap_id) in actions_res.triggered_actions {
+        let actions_res = render_desktop_slot_with_scope(
+            ui,
+            state,
+            SlotId::ChatMessageActions,
+            Some(msg.message_id),
+        );
+        for (ext_id, _surface_id, cap_id, form_inputs) in actions_res.triggered_action_contexts {
             let ctx = client_ui_model::ActionExecutionContext {
                 chat_id: Some(msg.chat_id.to_string()),
                 channel_id: Some(msg.channel_id.to_string()),
@@ -750,7 +1075,7 @@ pub fn render_desktop_message_slots(
                 message_text: Some(msg.message_text.to_string()),
                 message_role: Some(msg.message_role.to_string()),
                 composer_text: None,
-                form_inputs: std::collections::BTreeMap::new(),
+                form_inputs,
                 extension_local_state: std::collections::BTreeMap::new(),
             };
             triggered.push(DesktopTriggeredSlotAction {
@@ -806,8 +1131,13 @@ pub fn render_desktop_message_slots(
             }
         }
         if !rendered_scoped_footer {
-            let footer_res = render_desktop_slot(ui, state, SlotId::ChatMessageFooter);
-            for (ext_id, cap_id) in footer_res.triggered_actions {
+            let footer_res = render_desktop_slot_with_scope(
+                ui,
+                state,
+                SlotId::ChatMessageFooter,
+                Some(msg.message_id),
+            );
+            for (ext_id, _surface_id, cap_id, form_inputs) in footer_res.triggered_action_contexts {
                 let ctx = client_ui_model::ActionExecutionContext {
                     chat_id: Some(msg.chat_id.to_string()),
                     channel_id: Some(msg.channel_id.to_string()),
@@ -815,7 +1145,7 @@ pub fn render_desktop_message_slots(
                     message_text: Some(msg.message_text.to_string()),
                     message_role: Some(msg.message_role.to_string()),
                     composer_text: None,
-                    form_inputs: std::collections::BTreeMap::new(),
+                    form_inputs,
                     extension_local_state: std::collections::BTreeMap::new(),
                 };
                 triggered.push(DesktopTriggeredSlotAction {
@@ -850,22 +1180,60 @@ pub fn render_desktop_capability_confirm_modal(
     };
     let mut decision = DesktopConfirmModalDecision::None;
     let ch = &item.challenge;
+    let preview = item.resolved_preview();
     egui::Window::new("Trusted Shell: Confirm Extension Action")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.label(RichText::new("An extension requested a state-mutating capability.").strong());
+            ui.label(RichText::new(&preview.action_title).strong().size(15.0));
+            ui.add_space(4.0);
+            let summary_text = if !preview.summary.trim().is_empty() {
+                preview.summary.as_str()
+            } else {
+                ch.summary.as_str()
+            };
+            ui.label(summary_text);
             ui.add_space(6.0);
-            ui.label(format!("Extension ID: {}", ch.extension_id));
-            ui.label(format!("Capability ID: {}", ch.capability_id));
-            ui.label(format!("Summary: {}", ch.summary));
-            ui.label(format!("Payload Digest (SHA-256): {}", ch.payload_sha256));
-            ui.label(format!("Release Digest (SHA-256): {}", ch.artifact_sha256));
-            ui.label(format!("Expires At: {}", ch.expires_at));
+            if !preview.target.trim().is_empty() {
+                ui.label(format!("Target: {}", preview.target));
+            }
+            if !preview.destination.trim().is_empty() {
+                ui.label(format!("Destination: {}", preview.destination));
+            }
+            if !preview.risk_level.trim().is_empty() {
+                ui.label(format!("Risk Level: {}", preview.risk_level));
+            }
+            for field in &preview.structured_fields {
+                ui.label(format!("{}: {}", field.label, field.value));
+            }
+            if !preview.side_effects.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Side Effects:").strong());
+                for effect in &preview.side_effects {
+                    ui.label(format!("• {effect}"));
+                }
+            }
+            ui.add_space(6.0);
+            ui.collapsing("Technical Verification", |ui| {
+                ui.label(format!("Extension ID: {}", ch.extension_id));
+                ui.label(format!("Capability ID: {}", ch.capability_id));
+                ui.label(format!("Operation ID: {}", item.stable_operation_id()));
+                ui.label(format!("Payload Digest (SHA-256): {}", ch.payload_sha256));
+                ui.label(format!("Release Digest (SHA-256): {}", ch.artifact_sha256));
+                ui.label(format!("Expires At: {}", ch.expires_at));
+            });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Confirm").clicked() {
+                let confirm_label = if item.in_flight {
+                    "Confirming..."
+                } else {
+                    "Confirm"
+                };
+                if ui
+                    .add_enabled(!item.in_flight, egui::Button::new(confirm_label))
+                    .clicked()
+                {
                     decision = DesktopConfirmModalDecision::Confirmed(Box::new(item.clone()));
                 }
                 if ui.button("Cancel").clicked() {

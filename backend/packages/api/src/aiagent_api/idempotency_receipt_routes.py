@@ -27,6 +27,7 @@ SUPPORTED_OPERATION_NAMES: frozenset[str] = frozenset(
         "multimodal.job",
         "artifact.job",
         "approval.decision",
+        "ui.v2.capability",
     }
 )
 
@@ -70,6 +71,7 @@ def _receipt_payload(
     expires_at: datetime | None = None,
     approval: dict[str, Any] | None = None,
     job_status: str | None = None,
+    reconciliation_status: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "status": status,
@@ -79,12 +81,15 @@ def _receipt_payload(
         "resourceId": resource_id,
         "completedAt": _iso(completed_at),
         "expiresAt": _iso(expires_at),
-        "authoritativeProof": status in ("COMMITTED", "IN_PROGRESS", "EXPIRED"),
+        "authoritativeProof": status
+        in ("COMMITTED", "IN_PROGRESS", "OUTCOME_UNKNOWN", "EXPIRED", "RECONCILED_NOT_EXECUTED"),
         "absenceProvesNotExecuted": False,
         "approval": approval,
     }
     if job_status is not None:
         payload["jobStatus"] = job_status
+    if reconciliation_status is not None:
+        payload["reconciliationStatus"] = reconciliation_status
     return payload
 
 
@@ -485,6 +490,119 @@ def _lookup_approval_decision(
     )
 
 
+def _safe_ui_v2_resource_id(rec: dict[str, Any]) -> str | None:
+    """Extract only a safe scalar resource ID from a ui_capability_runtime_guard payload."""
+    ref = rec.get("downstreamRef")
+    if isinstance(ref, str):
+        trimmed = ref.strip()
+        if 1 <= len(trimmed) <= _SAFE_RESOURCE_ID_MAX_LEN:
+            return trimmed
+    env = rec.get("envelope")
+    result = env.get("result") if isinstance(env, dict) else None
+    if isinstance(result, dict):
+        for key in ("messageId", "summaryMessageId", "taskId", "id", "channelId"):
+            raw = result.get(key)
+            if isinstance(raw, str):
+                trimmed = raw.strip()
+                if 1 <= len(trimmed) <= _SAFE_RESOURCE_ID_MAX_LEN:
+                    return trimmed
+    return None
+
+
+def _lookup_ui_v2_capability(
+    c: Any,
+    s: Scope,
+    operation_name: str,
+    operation_key: str,
+    *,
+    extension_id: str | None = None,
+) -> dict[str, Any]:
+    ext = extension_id.strip() if isinstance(extension_id, str) and extension_id.strip() else None
+    if ext is not None:
+        guard_key = f"{ext}:{operation_key}"[:256]
+        row = c.execute(
+            "SELECT guard_key, payload_json, updated_at, expires_at, (expires_at <= now()) AS is_expired"
+            " FROM agent.ui_capability_runtime_guard"
+            " WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s"
+            "   AND guard_kind = 'idempotency' AND guard_key = %s"
+            "   AND guard_key NOT LIKE '__confirm_%%'"
+            " LIMIT 1",
+            (s.tenant_id, s.user_id, s.workspace_id, guard_key),
+        ).fetchone()
+    else:
+        row = c.execute(
+            "SELECT guard_key, payload_json, updated_at, expires_at, (expires_at <= now()) AS is_expired"
+            " FROM agent.ui_capability_runtime_guard"
+            " WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s"
+            "   AND guard_kind = 'idempotency'"
+            "   AND guard_key NOT LIKE '__confirm_%%'"
+            "   AND ("
+            "     guard_key = %s"
+            "     OR payload_json->>'operationId' = %s"
+            "     OR substring(guard_key from position(':' in guard_key) + 1) = %s"
+            "   )"
+            " ORDER BY updated_at DESC"
+            " LIMIT 1",
+            (s.tenant_id, s.user_id, s.workspace_id, operation_key, operation_key, operation_key),
+        ).fetchone()
+
+    if row is None or not isinstance(row.get("payload_json"), dict):
+        return _not_found(operation_name, operation_key)
+
+    rec = dict(row["payload_json"])
+    state = str(rec.get("state") or "COMPLETED")
+    recon_status = str(rec.get("reconciliationStatus")) if rec.get("reconciliationStatus") is not None else None
+    res_id = _safe_ui_v2_resource_id(rec)
+
+    if state == "IN_PROGRESS":
+        return _receipt_payload(
+            status="IN_PROGRESS",
+            operation_name=operation_name,
+            operation_key=operation_key,
+            resource_id=res_id,
+            reconciliation_status=recon_status or "PENDING",
+        )
+    if state == "OUTCOME_UNKNOWN":
+        return _receipt_payload(
+            status="OUTCOME_UNKNOWN",
+            operation_name=operation_name,
+            operation_key=operation_key,
+            resource_id=res_id,
+            reconciliation_status=recon_status or "PENDING",
+        )
+    if state == "RECONCILED_NOT_EXECUTED":
+        return _receipt_payload(
+            status="RECONCILED_NOT_EXECUTED",
+            operation_name=operation_name,
+            operation_key=operation_key,
+            http_status=409,
+            resource_id=res_id,
+            completed_at=row["updated_at"],
+            expires_at=row["expires_at"],
+            reconciliation_status=recon_status or "RECONCILED_NOT_EXECUTED",
+        )
+    if bool(row["is_expired"]):
+        return _receipt_payload(
+            status="EXPIRED",
+            operation_name=operation_name,
+            operation_key=operation_key,
+            resource_id=res_id,
+            completed_at=row["updated_at"],
+            expires_at=row["expires_at"],
+            reconciliation_status=recon_status or "NONE",
+        )
+    return _receipt_payload(
+        status="COMMITTED",
+        operation_name=operation_name,
+        operation_key=operation_key,
+        http_status=200,
+        resource_id=res_id,
+        completed_at=row["updated_at"],
+        expires_at=row["expires_at"],
+        reconciliation_status=recon_status or "NONE",
+    )
+
+
 def build_idempotency_receipt_router(
     get_db: Callable[[], Any],
     scope_dep: Callable[..., Any],
@@ -497,6 +615,7 @@ def build_idempotency_receipt_router(
         operation_key: str,
         s: S,
         operationName: str = Query(..., min_length=1, max_length=128),
+        extensionId: str | None = Query(default=None, max_length=128),
     ) -> dict[str, Any]:
         op_name = operationName.strip()
         if op_name not in SUPPORTED_OPERATION_NAMES:
@@ -527,6 +646,8 @@ def build_idempotency_receipt_router(
                     return _lookup_artifact_job(c, s, op_name, key)
                 if op_name == "approval.decision":
                     return _lookup_approval_decision(c, s, op_name, key)
+                if op_name == "ui.v2.capability":
+                    return _lookup_ui_v2_capability(c, s, op_name, key, extension_id=extensionId)
                 return _not_found(op_name, key)
 
         return await asyncio.to_thread(_query)

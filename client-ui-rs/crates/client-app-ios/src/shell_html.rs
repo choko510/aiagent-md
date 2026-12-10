@@ -21,8 +21,8 @@ use crate::session::{IosSession, MIN_TOUCH_TARGET_PT};
 use client_mobile_shell::MobilePlatform;
 pub use client_mobile_shell::customization_v2::{
     ALL_16_STABLE_SLOTS, MobileCustomizationV2State, render_mobile_customization_v2_html,
-    render_mobile_slot_anchor_html, theme_v2_cssom_json, theme_v2_cssom_properties,
-    theme_v2_root_css_vars,
+    render_mobile_slot_anchor_html, render_mobile_slot_anchor_html_timed, theme_v2_cssom_json,
+    theme_v2_cssom_properties, theme_v2_root_css_vars,
 };
 use client_view_model::{
     ChannelDrawerEdge, DEFAULT_SAFARI_IME_GUARD_MS, IME_PROCESS_KEY_CODE, SpaceRailOrientation,
@@ -374,6 +374,36 @@ pub fn render_ios_shell_js() -> String {
     }});
   }}
 
+  function handleDeclarativeInput(ev) {{
+    var el = ev.target;
+    if (!el || !el.closest) return;
+    var scopeRoot = el.closest('[data-v2-surface-id]');
+    if (!scopeRoot) return;
+    var tag = (el.tagName || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
+    var surfaceId = el.getAttribute('data-v2-surface-id') || scopeRoot.getAttribute('data-v2-surface-id') || '';
+    var extId = el.getAttribute('data-v2-extension-id') || scopeRoot.getAttribute('data-v2-extension-id') || scopeRoot.getAttribute('data-v2-ext') || '';
+    var nodeId = el.getAttribute('data-v2-node-id') || el.getAttribute('data-node-id') || el.name || el.id || '';
+    if (!surfaceId || !extId || !nodeId) return;
+    var formEl = el.closest('form');
+    var actionId = el.getAttribute('data-v2-action-id') || (formEl && formEl.getAttribute('data-v2-action-id')) || undefined;
+    var messageId = el.getAttribute('data-v2-message-id') || scopeRoot.getAttribute('data-v2-message-id') || undefined;
+    var fieldName = el.getAttribute('name') || nodeId;
+    var val = el.type === 'checkbox' ? !!el.checked : (el.type === 'range' || el.type === 'number' ? Number(el.value) : el.value);
+    window.aiagentDispatch({{
+      type: 'set_declarative_form_input_v2',
+      surface_id: surfaceId,
+      extension_id: extId,
+      node_id: nodeId,
+      field_name: fieldName,
+      action_id: actionId,
+      message_id: messageId,
+      value_json: JSON.stringify(val)
+    }});
+  }}
+  document.addEventListener('input', handleDeclarativeInput);
+  document.addEventListener('change', handleDeclarativeInput);
+
   document.addEventListener('submit', function(ev) {{
     var form = ev.target;
     if (form && form.id === 'v8-composer') {{
@@ -388,6 +418,28 @@ pub fn render_ios_shell_js() -> String {
       var baseRel = form.getAttribute('data-v2-release-id');
       if (baseRel) payload.base_release_id = baseRel;
       window.aiagentDispatch(payload);
+      return;
+    }}
+    if (form && form.classList && form.classList.contains('cui-form')) {{
+      ev.preventDefault();
+      var scopeRoot = form.closest('[data-v2-surface-id]') || form;
+      var extId = form.getAttribute('data-v2-extension-id') || scopeRoot.getAttribute('data-v2-extension-id') || scopeRoot.getAttribute('data-v2-ext') || '';
+      var cap = form.getAttribute('data-v2-capability') || form.getAttribute('data-capability') || '';
+      var surfaceId = form.getAttribute('data-v2-surface-id') || scopeRoot.getAttribute('data-v2-surface-id') || '';
+      var actionId = form.getAttribute('data-v2-action-id') || '';
+      var messageId = form.getAttribute('data-v2-message-id') || scopeRoot.getAttribute('data-v2-message-id') || undefined;
+      if (extId && cap) {{
+        var meta = {{}};
+        if (surfaceId) meta.surfaceId = surfaceId;
+        if (actionId) meta.actionId = actionId;
+        window.aiagentDispatch({{
+          type: 'capability_v2_execute',
+          extension_id: extId,
+          capability: cap,
+          message_id: messageId,
+          payload_json: JSON.stringify(meta)
+        }});
+      }}
     }}
   }});
 
@@ -396,6 +448,7 @@ pub fn render_ios_shell_js() -> String {
     if (v2Btn) {{
       var v2Act = v2Btn.getAttribute('data-v2-action') || '';
       if (v2Act) {{
+        var scopeRoot = v2Btn.closest('[data-v2-surface-id]');
         var promptEl = document.getElementById('v8-studio-prompt');
         var payload = {{ type: v2Act }};
         if (promptEl && promptEl.value) payload.prompt = promptEl.value;
@@ -406,10 +459,22 @@ pub fn render_ios_shell_js() -> String {
         }}
         var draftId = v2Btn.getAttribute('data-v2-draft-id') || relId;
         if (draftId) payload.draft_id = draftId;
-        var extId = v2Btn.getAttribute('data-v2-extension-id') || v2Btn.getAttribute('data-extension-id');
+        var extId = v2Btn.getAttribute('data-v2-extension-id') || v2Btn.getAttribute('data-extension-id') || (scopeRoot && (scopeRoot.getAttribute('data-v2-extension-id') || scopeRoot.getAttribute('data-v2-ext')));
         if (extId) payload.extension_id = extId;
         var cap = v2Btn.getAttribute('data-v2-capability') || v2Btn.getAttribute('data-capability');
         if (cap) payload.capability = cap;
+        var challengeId = v2Btn.getAttribute('data-challenge-id');
+        if (challengeId) payload.challenge_id = challengeId;
+        var msgId = v2Btn.getAttribute('data-v2-message-id') || (scopeRoot && scopeRoot.getAttribute('data-v2-message-id'));
+        if (msgId) payload.message_id = msgId;
+        var surfId = v2Btn.getAttribute('data-v2-surface-id') || (scopeRoot && scopeRoot.getAttribute('data-v2-surface-id'));
+        var actId = v2Btn.getAttribute('data-v2-action-id');
+        if (v2Act === 'capability_v2_execute' && (surfId || actId)) {{
+          var pMeta = {{}};
+          if (surfId) pMeta.surfaceId = surfId;
+          if (actId) pMeta.actionId = actId;
+          payload.payload_json = JSON.stringify(pMeta);
+        }}
         if (v2Btn.hasAttribute('data-v2-enabled')) {{
           payload.enabled = v2Btn.getAttribute('data-v2-enabled') === 'true';
         }}
@@ -613,6 +678,87 @@ pub fn render_ios_shell_html_with_customization_v2(
     let bottom_nav_slot = format!(
         "<nav class=\"v8-slot-anchor-group v8-mobile-bottom-nav\" data-anchor=\"bottom-navigation\" aria-label=\"Mobile Bottom Navigation\">{}</nav>",
         render_mobile_slot_anchor_html(v2_state, "mobile.bottom_navigation"),
+    );
+
+    html.replace(
+        "  </header>\n",
+        &format!("  </header>\n  {header_strip_slots}\n"),
+    )
+    .replace(
+        "    </aside>\n    <main class=\"main-pane\"",
+        &format!("      {drawer_slots}\n    </aside>\n    <main class=\"main-pane\""),
+    )
+    .replace(
+        "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>",
+        &format!(
+            "{workspace_slots}<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\" data-theme-v2-cssom=\"{cssom_esc}\">{v2_html}</div>"
+        ),
+    )
+    .replace(
+        "      </section>\n      <div id=\"v8-attachment-drafts\"",
+        &format!("      </section>\n      {feed_slots}\n      <div id=\"v8-attachment-drafts\""),
+    )
+    .replace(
+        "      <form id=\"v8-composer\" class=\"composer\">\n",
+        &format!("      {composer_slots}\n      <form id=\"v8-composer\" class=\"composer\">\n"),
+    )
+    .replace(
+        "  </div>\n</div>\n<script src=\"aiagent-app://shell/app.js\" defer></script>",
+        &format!("  </div>\n  {bottom_nav_slot}\n</div>\n<script src=\"aiagent-app://shell/app.js\" defer></script>"),
+    )
+}
+
+/// Renders the iOS WKWebView HTML5 document with Platform 2.0 slots while measuring real
+/// per-extension HTML render time (`ir_or_html_ms`) individually into `ExtensionWatchdog` (R12-05).
+#[must_use]
+pub fn render_ios_shell_html_with_customization_v2_timed(
+    session: &IosSession,
+    v2_state: &mut MobileCustomizationV2State,
+    now_ms: u64,
+    flags: client_theme::TelemetryContextFlags,
+) -> String {
+    let html = render_ios_shell_html(session);
+    let cssom_json = render_ios_theme_v2_cssom_json(v2_state);
+    let cssom_esc = escape_html(&cssom_json);
+    let v2_html = render_ios_extensions_html(v2_state);
+
+    let header_strip_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"chat-header\">{}{}{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "chat.header.widgets", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "chat.header.actions", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "notifications.items", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "command.palette", now_ms, flags),
+    );
+    let drawer_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"navigation-drawer\">{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "navigation.items", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "settings.sections", now_ms, flags),
+    );
+    let workspace_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"workspace-main\">{}{}{}{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "workspace.panels", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "workspace.dashboard", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "home.layout", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "home.widgets", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "app.routes", now_ms, flags),
+    );
+    let feed_slots = if session.app.chat.messages.is_empty() {
+        format!(
+            "<div class=\"v8-slot-anchor-group\" data-anchor=\"message-feed\">{}{}</div>",
+            render_mobile_slot_anchor_html_timed(v2_state, "chat.message.actions", now_ms, flags),
+            render_mobile_slot_anchor_html_timed(v2_state, "chat.message.footer", now_ms, flags),
+        )
+    } else {
+        String::new()
+    };
+    let composer_slots = format!(
+        "<div class=\"v8-slot-anchor-group\" data-anchor=\"composer-bar\">{}{}</div>",
+        render_mobile_slot_anchor_html_timed(v2_state, "composer.actions", now_ms, flags),
+        render_mobile_slot_anchor_html_timed(v2_state, "composer.shortcuts", now_ms, flags),
+    );
+    let bottom_nav_slot = format!(
+        "<nav class=\"v8-slot-anchor-group v8-mobile-bottom-nav\" data-anchor=\"bottom-navigation\" aria-label=\"Mobile Bottom Navigation\">{}</nav>",
+        render_mobile_slot_anchor_html_timed(v2_state, "mobile.bottom_navigation", now_ms, flags),
     );
 
     html.replace(

@@ -419,6 +419,21 @@ pub enum IosAction {
         challenge_id: String,
     },
     CancelCapabilityConfirmV2,
+    SetDeclarativeFormInputV2 {
+        surface_id: String,
+        extension_id: String,
+        node_id: String,
+        #[serde(default)]
+        field_name: String,
+        #[serde(default)]
+        action_id: Option<String>,
+        #[serde(default)]
+        message_id: Option<String>,
+        value_json: String,
+    },
+    FetchCapabilityReceiptV2 {
+        operation_key: String,
+    },
 }
 
 /// Security and UX invariants exposed in every snapshot for automated verification.
@@ -628,6 +643,8 @@ pub struct IosSession {
         serde_json::Value,
         Option<client_ui_model::MessageExtensionScopeKey>,
     )>,
+    last_capability_operation_id: Option<String>,
+    next_capability_op_seq: u64,
     draft_identity: String,
     dom_patch_tracker: MobileDomPatchTracker,
     logged_out: bool,
@@ -702,6 +719,8 @@ impl IosSession {
             parity: parity_ctrl,
             customization_v2: MobileCustomizationV2State::default_for_platform(MobilePlatform::Ios),
             last_capability_request: None,
+            last_capability_operation_id: None,
+            next_capability_op_seq: 1,
             draft_identity: next_draft_identity(),
             dom_patch_tracker: MobileDomPatchTracker::default(),
             logged_out: false,
@@ -738,6 +757,48 @@ impl IosSession {
             "quarantined": self.customization_v2.watchdog.is_extension_quarantined(extension_id),
             "safeMode": self.customization_v2.watchdog.is_global_safe_mode()
                 || self.customization_v2.safe_mode.active,
+        })
+    }
+
+    /// Records per-extension phase-accurate render telemetry (`ir_or_html_ms`, `dom_apply_ms`,
+    /// `frame_ms`) into `ExtensionWatchdog` without equal-split cross-blame (R12-05).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_render_phase_telemetry(
+        &mut self,
+        extension_id: &str,
+        ir_or_html_ms: f32,
+        dom_apply_ms: f32,
+        frame_ms: f32,
+        is_background: bool,
+        is_low_power: bool,
+        is_os_stall: bool,
+        now_ms: u64,
+    ) -> serde_json::Value {
+        let timing = client_theme::ExtensionRenderPhaseTiming::new(
+            f64::from(ir_or_html_ms),
+            f64::from(dom_apply_ms),
+            f64::from(frame_ms),
+        );
+        let outcome = self.customization_v2.record_render_phase_telemetry(
+            extension_id,
+            timing,
+            now_ms,
+            is_background,
+            is_low_power,
+            is_os_stall,
+        );
+        let quarantined = self
+            .customization_v2
+            .watchdog
+            .is_extension_quarantined(extension_id);
+        let safe_mode = self.customization_v2.watchdog.is_global_safe_mode()
+            || self.customization_v2.safe_mode.active;
+        serde_json::json!({
+            "ok": true,
+            "extension_id": extension_id,
+            "outcome": outcome,
+            "quarantined": quarantined,
+            "safe_mode": safe_mode,
         })
     }
 
@@ -1045,7 +1106,38 @@ impl IosSession {
                     .unwrap_or(self.app.session.scope.session_epoch);
                 let chat_id = message_scope_key.as_ref().map(|s| s.chat_id.clone());
                 let message_id = message_scope_key.as_ref().map(|s| s.message_id.clone());
-                self.customization_v2.pending_confirmation = Some(
+                let preview = challenge.confirmation_preview.as_ref().map(|p| {
+                    client_core::ConfirmationPreview {
+                        action_title: p.action_title.clone(),
+                        summary: p.summary.clone(),
+                        target: p.target.clone(),
+                        destination: p.destination.clone(),
+                        side_effects: p.side_effects.clone(),
+                        risk_level: p.risk_level.clone(),
+                        structured_fields: p
+                            .structured_fields
+                            .iter()
+                            .map(|f| client_core::ConfirmationPreviewField {
+                                label: f.label.clone(),
+                                value: f.value.clone(),
+                            })
+                            .collect(),
+                        capability_id: p.capability_id.clone(),
+                        extension_id: p.extension_id.clone(),
+                        payload_sha256: p.payload_sha256.clone(),
+                    }
+                });
+                let stable_op_id = challenge
+                    .operation_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| self.last_capability_operation_id.clone())
+                    .unwrap_or_else(|| {
+                        let seq = self.next_capability_op_seq;
+                        self.next_capability_op_seq = self.next_capability_op_seq.saturating_add(1);
+                        format!("ios-cap-op-{}-{seq}", self.app.session.scope.session_epoch)
+                    });
+                let pending =
                     client_mobile_shell::customization_v2::MobilePendingCapabilityConfirmation {
                         challenge_id: challenge.challenge_id.clone(),
                         extension_id: challenge.extension_id.clone(),
@@ -1058,21 +1150,39 @@ impl IosSession {
                         expires_at: challenge.expires_at.clone(),
                         summary: challenge.summary.clone(),
                         original_payload_json: payload.to_string(),
-                        idempotency_key: format!(
-                            "ios-cap-confirm-{}-{}",
-                            self.app.session.scope.session_epoch,
-                            self.customization_v2.config_revision
-                        ),
+                        idempotency_key: stable_op_id.clone(),
                         session_epoch,
                         chat_id,
                         message_id,
-                    },
-                );
-                self.customization_v2.studio.status_message = format!(
-                    "Trusted confirmation required for {}::{}",
-                    challenge.extension_id, challenge.capability_id
-                );
+                        confirmation_preview: preview,
+                        auth_session_binding: challenge.auth_session_binding.clone(),
+                        operation_id: Some(stable_op_id),
+                        confirmation_generation: 0,
+                    };
+                match self.customization_v2.open_pending_confirmation(pending) {
+                    Ok(_) => {
+                        self.customization_v2.studio.status_message = format!(
+                            "Trusted confirmation required for {}::{}",
+                            challenge.extension_id, challenge.capability_id
+                        );
+                    }
+                    Err(err) => {
+                        self.customization_v2.studio.status_message = format!(
+                            "Ignored concurrent confirmation for {}::{}: {err}",
+                            challenge.extension_id, challenge.capability_id
+                        );
+                    }
+                }
                 return true;
+            }
+            if op == "capability_v2_confirm"
+                && self.customization_v2.confirmation_guard.is_in_flight()
+            {
+                let gen_now = self.customization_v2.confirmation_guard.generation();
+                let _ = self
+                    .customization_v2
+                    .confirmation_guard
+                    .fail_in_flight(gen_now);
             }
             self.customization_v2.studio.status_message =
                 format!("Server rejected {op} (HTTP {status})");
@@ -1282,16 +1392,21 @@ impl IosSession {
                     format!("Server promoted LKG release: {rel}");
             }
             "capability_v2_confirm" => {
+                let gen_now = self.customization_v2.confirmation_guard.generation();
                 if let Some(token) = parsed
                     .get("confirmationToken")
                     .or_else(|| parsed.get("confirmation_token"))
                     .and_then(serde_json::Value::as_str)
-                    && let Some(pending) = self.customization_v2.pending_confirmation.take()
+                    && let Ok(pending) =
+                        self.customization_v2.complete_pending_confirmation(gen_now)
                 {
-                    let idempotency_key = format!(
-                        "ios-cap-confirm-{}-{}",
-                        self.app.session.scope.session_epoch, self.customization_v2.config_revision
-                    );
+                    let stable_op_id = parsed
+                        .get("operationId")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| pending.stable_operation_id().to_owned());
+                    self.last_capability_operation_id = Some(stable_op_id.clone());
                     let retry_payload: serde_json::Value =
                         serde_json::from_str(&pending.original_payload_json)
                             .unwrap_or_else(|_| serde_json::json!({}));
@@ -1304,7 +1419,7 @@ impl IosSession {
                         "revocationEpoch": pending.revocation_epoch,
                         "payload": retry_payload,
                         "confirmationToken": token,
-                        "idempotencyKey": idempotency_key,
+                        "idempotencyKey": stable_op_id,
                     })
                     .to_string();
                     let scope_opt = pending.message_id.clone().map(|mid| {
@@ -1336,7 +1451,17 @@ impl IosSession {
                     );
                 }
             }
+            "capability_v2_receipt" => {
+                let receipt_status = parsed
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                self.customization_v2.studio.status_message =
+                    format!("Capability receipt status: {receipt_status}");
+            }
             "capability_v2_execute" => {
+                let gen_now = self.customization_v2.confirmation_guard.generation();
+                let _ = self.customization_v2.complete_pending_confirmation(gen_now);
                 let cap = parsed
                     .get("capabilityId")
                     .or_else(|| parsed.get("capability"))
@@ -2952,11 +3077,29 @@ impl IosSession {
                 if ext_id.is_empty() || cap_id.is_empty() {
                     error = Some("capability_v2_args_required".to_owned());
                 } else {
-                    let mut form_inputs = BTreeMap::new();
-                    if let Ok(serde_json::Value::Object(map)) =
-                        serde_json::from_str::<serde_json::Value>(&payload_json)
-                    {
-                        for (k, v) in map {
+                    let parsed_map = serde_json::from_str::<serde_json::Value>(&payload_json)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    let surface_id = parsed_map
+                        .get("surfaceId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let action_id = parsed_map
+                        .get("actionId")
+                        .and_then(serde_json::Value::as_str);
+                    let mut form_inputs = if !surface_id.is_empty() {
+                        self.customization_v2.collect_declarative_form_inputs(
+                            surface_id,
+                            ext_id,
+                            action_id,
+                            message_id.as_deref(),
+                        )
+                    } else {
+                        BTreeMap::new()
+                    };
+                    for (k, v) in parsed_map {
+                        if !matches!(k.as_str(), "surfaceId" | "actionId") {
                             form_inputs.insert(k, v);
                         }
                     }
@@ -3026,10 +3169,12 @@ impl IosSession {
                                 .and_then(|e| e.artifact_sha256.clone())
                                 .or_else(|| self.customization_v2.studio.artifact_sha256.clone())
                                 .unwrap_or_default();
+                            let op_seq = self.next_capability_op_seq;
+                            self.next_capability_op_seq =
+                                self.next_capability_op_seq.saturating_add(1);
                             let idempotency_key = format!(
-                                "ios-cap-{}-{}",
-                                self.app.session.scope.session_epoch,
-                                self.customization_v2.config_revision
+                                "ios-cap-op-{}-{op_seq}",
+                                self.app.session.scope.session_epoch
                             );
                             let body = serde_json::json!({
                                 "extensionId": ext_id,
@@ -3042,6 +3187,7 @@ impl IosSession {
                                 "idempotencyKey": idempotency_key,
                             })
                             .to_string();
+                            self.last_capability_operation_id = Some(idempotency_key);
                             self.last_capability_request =
                                 Some((ext_id.to_owned(), capability_id, payload, scope_key));
                             if let Err(err) = self.enqueue_v2_http_request(
@@ -3065,44 +3211,101 @@ impl IosSession {
                 }
             }
             IosAction::ConfirmCapabilityV2 { challenge_id } => {
-                let pending_match = self
+                match self
                     .customization_v2
-                    .pending_confirmation
-                    .as_ref()
-                    .filter(|p| p.challenge_id == challenge_id)
-                    .cloned();
-                if let Some(pending) = pending_match {
-                    let body = serde_json::json!({
-                        "challengeId": pending.challenge_id,
-                        "extensionId": pending.extension_id,
-                        "capabilityId": pending.capability_id,
-                        "artifactSha256": pending.artifact_sha256,
-                        "payloadSha256": pending.payload_sha256,
-                        "configRevision": pending.config_revision,
-                        "revocationEpoch": pending.revocation_epoch,
-                    })
-                    .to_string();
+                    .begin_confirm_capability(challenge_id.trim())
+                {
+                    Ok(pending) => {
+                        let stable_op_id = pending.stable_operation_id().to_owned();
+                        let body = serde_json::json!({
+                            "challengeId": pending.challenge_id,
+                            "extensionId": pending.extension_id,
+                            "capabilityId": pending.capability_id,
+                            "artifactSha256": pending.artifact_sha256,
+                            "payloadSha256": pending.payload_sha256,
+                            "configRevision": pending.config_revision,
+                            "revocationEpoch": pending.revocation_epoch,
+                            "operationId": stable_op_id,
+                        })
+                        .to_string();
+                        if let Err(err) = self.enqueue_v2_http_request(
+                            "capability_v2_confirm",
+                            "POST",
+                            client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_CONFIRM
+                                .to_owned(),
+                            Some(body),
+                        ) {
+                            let gen_now = self.customization_v2.confirmation_guard.generation();
+                            let _ = self
+                                .customization_v2
+                                .confirmation_guard
+                                .fail_in_flight(gen_now);
+                            error = Some(err);
+                        } else {
+                            self.customization_v2.studio.status_message =
+                                "Pending server response: POST /v1/ui/v2/capabilities/confirm"
+                                    .to_owned();
+                        }
+                    }
+                    Err(err) => {
+                        error = Some(err);
+                    }
+                }
+            }
+            IosAction::CancelCapabilityConfirmV2 => {
+                let _ = self.customization_v2.cancel_pending_confirmation();
+                self.customization_v2.studio.status_message =
+                    "Capability confirmation cancelled by user".to_owned();
+            }
+            IosAction::SetDeclarativeFormInputV2 {
+                surface_id,
+                extension_id,
+                node_id,
+                field_name,
+                action_id,
+                message_id,
+                value_json,
+            } => {
+                let val: serde_json::Value = serde_json::from_str(&value_json)
+                    .unwrap_or_else(|_| serde_json::Value::String(value_json.clone()));
+                let fname = if field_name.trim().is_empty() {
+                    node_id.as_str()
+                } else {
+                    field_name.as_str()
+                };
+                if let Err(err) = self.customization_v2.set_declarative_form_input(
+                    &surface_id,
+                    &extension_id,
+                    &node_id,
+                    fname,
+                    message_id.as_deref(),
+                    action_id.as_deref(),
+                    val,
+                ) {
+                    error = Some(format!("declarative_form_input_rejected:{err}"));
+                }
+            }
+            IosAction::FetchCapabilityReceiptV2 { operation_key } => {
+                let key = operation_key.trim();
+                if key.is_empty() {
+                    error = Some("capability_receipt_operation_key_required".to_owned());
+                } else {
+                    let path =
+                        client_transport::customization_v2::route_capability_idempotency_receipt(
+                            key,
+                        );
                     if let Err(err) = self.enqueue_v2_http_request(
-                        "capability_v2_confirm",
-                        "POST",
-                        client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_CONFIRM
-                            .to_owned(),
-                        Some(body),
+                        "capability_v2_receipt",
+                        "GET",
+                        path.clone(),
+                        None,
                     ) {
                         error = Some(err);
                     } else {
                         self.customization_v2.studio.status_message =
-                            "Pending server response: POST /v1/ui/v2/capabilities/confirm"
-                                .to_owned();
+                            format!("Pending server response: GET {path}");
                     }
-                } else {
-                    error = Some("capability_v2_confirm_challenge_mismatch".to_owned());
                 }
-            }
-            IosAction::CancelCapabilityConfirmV2 => {
-                self.customization_v2.pending_confirmation = None;
-                self.customization_v2.studio.status_message =
-                    "Capability confirmation cancelled by user".to_owned();
             }
         }
 

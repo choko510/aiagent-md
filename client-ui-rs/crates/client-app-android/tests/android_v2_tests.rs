@@ -663,3 +663,201 @@ fn r10_remediation_android_jni_kotlin_drain_and_canonical_v2_wire_contracts() {
 
     destroy_session(handle);
 }
+
+#[test]
+fn r12_android_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchdog() {
+    use client_app_android::{
+        create_session, deliver_v2_response_json, destroy_session, dispatch_json,
+        poll_v2_requests_json, record_render_phase_telemetry_json,
+    };
+
+    let handle = create_session();
+    assert!(handle > 0);
+
+    let set_resp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "set_declarative_form_input_v2",
+            "surface_id": "surf-translate",
+            "extension_id": "ext.message-translator",
+            "node_id": "lang_select",
+            "field_name": "targetLang",
+            "action_id": "translate_btn",
+            "message_id": "msg-42",
+            "value_json": "\"ja\""
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(set_resp["ok"], true);
+
+    let exec_resp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "capability_v2_execute",
+            "extension_id": "ext.message-translator",
+            "capability": "chat.message.translate",
+            "payload_json": r#"{"surfaceId":"surf-translate","actionId":"translate_btn","messageId":"msg-42","messageText":"Hello"}"#
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(exec_resp["ok"], true);
+
+    let reqs: serde_json::Value = serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    let req0 = &reqs[0];
+    let req_id = req0["requestId"].as_str().unwrap();
+    let body0: serde_json::Value =
+        serde_json::from_str(req0["bodyJson"].as_str().unwrap()).unwrap();
+    assert_eq!(body0["payload"]["targetLang"], "ja");
+    let initial_op_id = body0["idempotencyKey"].as_str().unwrap().to_owned();
+    assert!(!initial_op_id.is_empty());
+
+    let ch_body = serde_json::json!({
+        "error": "USER_CONFIRMATION_REQUIRED",
+        "confirmationChallenge": {
+            "challengeId": "chg-and-r12-1",
+            "extensionId": "ext.message-translator",
+            "capabilityId": "chat.message.translate",
+            "artifactSha256": "a".repeat(64),
+            "payloadSha256": "b".repeat(64),
+            "expiresAt": "2026-12-09T23:00:00Z",
+            "summary": "Translate message",
+            "operationId": initial_op_id,
+            "confirmationPreview": {
+                "actionTitle": "Translate Message to Japanese",
+                "summary": "Sends message msg-42 to translation service",
+                "target": "msg-42",
+                "destination": "Translation API",
+                "sideEffects": ["Sends message text for translation"],
+                "riskLevel": "low"
+            }
+        }
+    });
+    let deliv: serde_json::Value = serde_json::from_str(&deliver_v2_response_json(
+        handle,
+        &serde_json::json!({
+            "requestId": req_id,
+            "status": 409,
+            "bodyJson": ch_body.to_string()
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(deliv["ok"], true);
+
+    let conf1: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "confirm_capability_v2",
+            "challenge_id": "chg-and-r12-1"
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(conf1["ok"], true);
+    let conf2: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "confirm_capability_v2",
+            "challenge_id": "chg-and-r12-1"
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(conf2["ok"], false);
+
+    let reqs_c: serde_json::Value = serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    let conf_req_id = reqs_c[0]["requestId"].as_str().unwrap();
+    let _ = deliver_v2_response_json(
+        handle,
+        &serde_json::json!({
+            "requestId": conf_req_id,
+            "status": 200,
+            "bodyJson": serde_json::json!({
+                "confirmationToken": "tok-and-single-use",
+                "operationId": initial_op_id
+            }).to_string()
+        })
+        .to_string(),
+    );
+    let reqs_retry: serde_json::Value =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    let retry_body: serde_json::Value =
+        serde_json::from_str(reqs_retry[0]["bodyJson"].as_str().unwrap()).unwrap();
+    assert_eq!(retry_body["idempotencyKey"], initial_op_id);
+    assert_eq!(retry_body["confirmationToken"], "tok-and-single-use");
+
+    let rcpt_cmd: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "fetch_capability_receipt_v2",
+            "operation_key": initial_op_id
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(rcpt_cmd["ok"], true);
+    let rcpt_reqs: serde_json::Value =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(
+        rcpt_reqs[0]["path"],
+        format!("/v1/idempotency/receipts/{initial_op_id}?operationName=ui.v2.capability")
+    );
+
+    for step in 0..8u64 {
+        let ts = 3000 + step * 250;
+        let _ = record_render_phase_telemetry_json(
+            handle,
+            "ext.heavy",
+            96.0,
+            4.0,
+            108.0,
+            ts,
+            false,
+            false,
+            false,
+        );
+        let _ = record_render_phase_telemetry_json(
+            handle,
+            "ext.healthy",
+            1.2,
+            0.3,
+            108.0,
+            ts,
+            false,
+            false,
+            false,
+        );
+    }
+    let heavy_status: serde_json::Value =
+        serde_json::from_str(&record_render_phase_telemetry_json(
+            handle,
+            "ext.heavy",
+            96.0,
+            4.0,
+            108.0,
+            6000,
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
+    let healthy_status: serde_json::Value =
+        serde_json::from_str(&record_render_phase_telemetry_json(
+            handle,
+            "ext.healthy",
+            1.2,
+            0.3,
+            108.0,
+            6000,
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
+    assert_eq!(heavy_status["quarantined"], true);
+    assert_eq!(healthy_status["quarantined"], false);
+
+    destroy_session(handle);
+}

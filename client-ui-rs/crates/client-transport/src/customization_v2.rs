@@ -27,6 +27,8 @@ pub const ROUTE_UI_V2_MARKETPLACE_PUBLISH: &str = "/v1/ui/v2/marketplace/publish
 pub const ROUTE_UI_V2_MARKETPLACE_PACKAGES: &str = "/v1/ui/v2/marketplace/packages";
 pub const ROUTE_UI_V2_CAPABILITIES_EXECUTE: &str = "/v1/ui/v2/capabilities/execute";
 pub const ROUTE_UI_V2_CAPABILITIES_CONFIRM: &str = "/v1/ui/v2/capabilities/confirm";
+pub const ROUTE_IDEMPOTENCY_RECEIPT_PREFIX: &str = "/v1/idempotency/receipts";
+pub const CAPABILITY_RECEIPT_OPERATION_NAME: &str = "ui.v2.capability";
 
 #[must_use]
 pub fn route_ui_v2_release_approve(release_id: &str) -> String {
@@ -86,6 +88,13 @@ pub fn route_ui_v2_extension_storage_key(ext_id: &str, key: &str) -> String {
 #[must_use]
 pub fn route_ui_v2_marketplace_install(package_id: &str) -> String {
     format!("/v1/ui/v2/marketplace/packages/{package_id}/install")
+}
+
+#[must_use]
+pub fn route_capability_idempotency_receipt(operation_key: &str) -> String {
+    format!(
+        "{ROUTE_IDEMPOTENCY_RECEIPT_PREFIX}/{operation_key}?operationName={CAPABILITY_RECEIPT_OPERATION_NAME}"
+    )
 }
 
 // ============================================================================
@@ -421,6 +430,30 @@ pub struct CapabilityExecuteV2Response {
     pub retry_allowed: bool,
 }
 
+/// Single structured field rendered inside a Trusted Shell human-readable confirmation preview (R12-01).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConfirmationPreviewField {
+    pub label: String,
+    pub value: String,
+}
+
+/// Human-readable consent preview shown in Trusted Shell confirmation dialogs (R12-01).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConfirmationPreview {
+    pub action_title: String,
+    pub summary: String,
+    pub target: String,
+    pub destination: String,
+    pub side_effects: Vec<String>,
+    pub risk_level: String,
+    pub structured_fields: Vec<ConfirmationPreviewField>,
+    pub capability_id: String,
+    pub extension_id: String,
+    pub payload_sha256: String,
+}
+
 /// Server-issued challenge returned with HTTP 409 `USER_CONFIRMATION_REQUIRED` when a
 /// mutating capability requires explicit Trusted Shell user confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +473,12 @@ pub struct CapabilityConfirmChallenge {
     pub expires_at: String,
     #[serde(default)]
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_preview: Option<ConfirmationPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_session_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 /// Request sent to `POST /v1/ui/v2/capabilities/confirm` only after the user explicitly
@@ -458,6 +497,8 @@ pub struct CapabilityConfirmRequest {
     pub config_revision: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 impl From<&CapabilityConfirmChallenge> for CapabilityConfirmRequest {
@@ -471,6 +512,7 @@ impl From<&CapabilityConfirmChallenge> for CapabilityConfirmRequest {
             payload_sha256: ch.payload_sha256.clone(),
             config_revision: ch.config_revision,
             revocation_epoch: ch.revocation_epoch,
+            operation_id: ch.operation_id.clone(),
         }
     }
 }
@@ -482,10 +524,17 @@ pub struct CapabilityConfirmResponse {
     pub confirmation_token: String,
     pub challenge_id: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_preview: Option<ConfirmationPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_session_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 /// Typed result of `POST /v1/ui/v2/capabilities/execute`, cleanly separating completed
 /// executions from HTTP 409 `USER_CONFIRMATION_REQUIRED` challenges.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CapabilityExecuteOutcome {
@@ -532,6 +581,28 @@ pub fn build_confirm_capability_request(
         path: ROUTE_UI_V2_CAPABILITIES_CONFIRM.to_string(),
         headers,
         body_json,
+    })
+}
+
+/// Builds a `GET /v1/idempotency/receipts/{operation_key}?operationName=ui.v2.capability`
+/// HTTP request descriptor for reconciling an uncertain capability execution outcome (R12-03).
+pub fn build_capability_receipt_request(
+    operation_key: &str,
+) -> Result<CapabilityConfirmHttpRequest, String> {
+    let key = operation_key.trim();
+    if key.is_empty() {
+        return Err("operation_key is required".to_string());
+    }
+    if key.contains('/') || key.contains('?') || key.contains('#') || key.contains("..") {
+        return Err("operation_key contains invalid path characters".to_string());
+    }
+    let mut headers = BTreeMap::new();
+    headers.insert("Accept".to_string(), "application/json".to_string());
+    Ok(CapabilityConfirmHttpRequest {
+        method: "GET".to_string(),
+        path: route_capability_idempotency_receipt(key),
+        headers,
+        body_json: String::new(),
     })
 }
 
@@ -906,6 +977,12 @@ pub mod native_client {
                 Some(req),
                 idempotency_key,
             )
+        }
+
+        pub fn get_capability_receipt(&self, operation_key: &str) -> Result<Value, TransportError> {
+            let req = build_capability_receipt_request(operation_key)
+                .map_err(TransportError::Protocol)?;
+            self.request_json::<(), Value>(Method::GET, &req.path, None, None)
         }
     }
 }

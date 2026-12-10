@@ -1548,14 +1548,31 @@ impl DesktopAppState {
                         .candidates
                         .iter()
                         .find(|c| c.manifest.extension_id == ext_id);
-                    let action_def = cand.and_then(|c| {
-                        c.manifest
-                            .surfaces
-                            .iter()
-                            .flat_map(|s| s.actions.iter())
-                            .find(|a| a.capability.as_deref() == Some(capability_id.as_str()))
-                            .cloned()
+                    let matched_surface_and_action = cand.and_then(|c| {
+                        c.manifest.surfaces.iter().find_map(|s| {
+                            s.actions
+                                .iter()
+                                .find(|a| {
+                                    a.capability.as_deref() == Some(capability_id.as_str())
+                                        || a.id == capability_id
+                                })
+                                .map(|a| (s.surface_id.as_str(), a.clone()))
+                        })
                     });
+                    let matched_surface_id = matched_surface_and_action
+                        .as_ref()
+                        .map(|(sid, _)| *sid)
+                        .unwrap_or_default();
+                    let action_def = matched_surface_and_action.map(|(_, a)| a);
+                    let matched_action_id = action_def.as_ref().map(|a| a.id.as_str());
+                    let scoped_form_inputs = self.platform_v2_shell.collect_scoped_form_inputs(
+                        matched_surface_id,
+                        &ext_id,
+                        matched_action_id,
+                        act.message_scope_key
+                            .as_ref()
+                            .map(|k| k.message_id.as_str()),
+                    );
                     let mut action_ctx = act.message_context.unwrap_or_else(|| {
                         client_ui_model::ActionExecutionContext {
                             chat_id: self.core.chat.channel_id.clone(),
@@ -1564,7 +1581,7 @@ impl DesktopAppState {
                             message_text: None,
                             message_role: None,
                             composer_text: Some(self.core.chat.draft_text.clone()),
-                            form_inputs: std::collections::BTreeMap::new(),
+                            form_inputs: scoped_form_inputs.clone(),
                             extension_local_state: self
                                 .studio_v2
                                 .extension_data_models
@@ -1573,6 +1590,9 @@ impl DesktopAppState {
                                 .unwrap_or_default(),
                         }
                     });
+                    if action_ctx.form_inputs.is_empty() && !scoped_form_inputs.is_empty() {
+                        action_ctx.form_inputs = scoped_form_inputs;
+                    }
                     if action_ctx.composer_text.is_none() && !self.core.chat.draft_text.is_empty() {
                         action_ctx.composer_text = Some(self.core.chat.draft_text.clone());
                     }
@@ -1657,23 +1677,28 @@ impl DesktopAppState {
             &self.studio_v2.pending_capability_confirmation,
         ) {
             crate::shell::DesktopConfirmModalDecision::Confirmed(pending) => {
-                self.studio_v2.pending_capability_confirmation = None;
-                let confirm_idem = self.studio_v2.next_idempotency_key("capability-confirm");
-                if self.is_live_mode {
-                    self.bridge.send(BridgeCommand::ExecuteStudioV2 {
-                        session_epoch: self.core.session.scope.session_epoch,
-                        command: crate::studio_panel::StudioV2Command::ConfirmCapability {
-                            challenge: pending.challenge,
-                            original_payload: pending.original_payload,
-                            original_idempotency_key: pending.original_idempotency_key,
-                            confirm_idempotency_key: confirm_idem,
-                            message_scope_key: pending.message_scope_key,
-                        },
-                    });
+                if let Ok(confirmed) = self
+                    .studio_v2
+                    .begin_confirm_pending_capability(pending.confirmation_generation)
+                {
+                    let stable_op_id = confirmed.stable_operation_id().to_string();
+                    let confirm_idem = self.studio_v2.next_idempotency_key("capability-confirm");
+                    if self.is_live_mode {
+                        self.bridge.send(BridgeCommand::ExecuteStudioV2 {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            command: crate::studio_panel::StudioV2Command::ConfirmCapability {
+                                challenge: confirmed.challenge,
+                                original_payload: confirmed.original_payload,
+                                original_idempotency_key: stable_op_id,
+                                confirm_idempotency_key: confirm_idem,
+                                message_scope_key: confirmed.message_scope_key,
+                            },
+                        });
+                    }
                 }
             }
             crate::shell::DesktopConfirmModalDecision::Cancelled => {
-                self.studio_v2.pending_capability_confirmation = None;
+                let _ = self.studio_v2.cancel_pending_confirmation();
                 self.status_notice = "Extension capability action cancelled.".to_string();
             }
             crate::shell::DesktopConfirmModalDecision::None => {}

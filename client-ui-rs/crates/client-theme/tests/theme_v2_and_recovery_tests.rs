@@ -1181,3 +1181,65 @@ fn r11_04_foreground_overload_quarantines_single_extension_and_recovers_without_
     assert_eq!(wd.evaluate_global_cascade(3, 0), WatchdogState::SafeMode);
     assert!(wd.is_global_safe_mode());
 }
+
+#[test]
+fn r12_05_multi_extension_phase_timing_quarantines_only_heavy_extension_and_excludes_os_stalls() {
+    use client_theme::{
+        ExtensionQuota, ExtensionRenderPhaseTiming, ExtensionWatchdog, GlobalWatchdogBudget,
+        TelemetryContextFlags, TelemetrySampleOutcome, WatchdogState, WatchdogTelemetrySampler,
+    };
+
+    let mut wd = ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
+    let mut sampler = WatchdogTelemetrySampler::default();
+    let fg = TelemetryContextFlags::default();
+
+    for step in 0..8u64 {
+        let now_ms = 1000 + step * 250;
+        let _ = sampler.record_extension_phase_sample(
+            &mut wd,
+            "ext.heavy",
+            now_ms,
+            ExtensionRenderPhaseTiming::new(92.0, 4.0, 110.0),
+            fg,
+        );
+        let _ = sampler.record_extension_phase_sample(
+            &mut wd,
+            "ext.healthy",
+            now_ms,
+            ExtensionRenderPhaseTiming::new(1.0, 0.5, 110.0),
+            fg,
+        );
+    }
+
+    assert!(
+        wd.is_extension_quarantined("ext.heavy"),
+        "slow extension must be quarantined"
+    );
+    assert!(
+        !wd.is_extension_quarantined("ext.healthy"),
+        "healthy sibling extension sharing the same frame must NEVER be quarantined"
+    );
+    assert!(!wd.is_global_safe_mode());
+
+    let mut wd_os =
+        ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
+    let mut sampler_os = WatchdogTelemetrySampler::default();
+    let os_stall = TelemetryContextFlags {
+        is_background: false,
+        is_low_power: false,
+        is_os_stall: true,
+    };
+    for step in 0..8u64 {
+        let out = sampler_os.record_extension_phase_sample(
+            &mut wd_os,
+            "ext.victim",
+            5000 + step * 250,
+            ExtensionRenderPhaseTiming::new(220.0, 30.0, 250.0),
+            os_stall,
+        );
+        assert_eq!(out, TelemetrySampleOutcome::SkippedNonForegroundOrStall);
+    }
+    assert!(!wd_os.is_extension_quarantined("ext.victim"));
+    assert!(!wd_os.is_global_safe_mode());
+    let _ = WatchdogState::Healthy;
+}

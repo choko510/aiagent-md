@@ -531,6 +531,20 @@ pub const BRIDGE_ACTION_CONTRACTS: &[WebBridgeActionContract] = &[
         requires_scope: false,
     },
     WebBridgeActionContract {
+        action_type: "set_declarative_form_input_v2",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{surfaceId: string, extensionId: string, nodeId: string, fieldName?: string, actionId?: string, messageId?: string, valueJson: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "fetch_capability_receipt_v2",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{operationKey: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
         action_type: "logout",
         privilege: BridgeActionPrivilege::NativeOnly,
         input_schema: "{}",

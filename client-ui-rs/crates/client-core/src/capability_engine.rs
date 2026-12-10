@@ -1804,6 +1804,31 @@ pub fn build_typed_capability_payload(
         }
     }
 
+    // R12-02: Preserve additional safe declarative form inputs and resolved template/default fields
+    // without overriding canonical host-bound keys or allowing sensitive/internal keys.
+    const PROTECTED_HOST_KEYS: &[&str] =
+        &["chatId", "channelId", "messageId", "messageRole", "scope"];
+    for (k, v) in &base {
+        if !out.contains_key(k)
+            && !PROTECTED_HOST_KEYS.contains(&k.as_str())
+            && !is_forbidden_payload_key(k)
+            && !v.is_null()
+        {
+            validate_json_keys_recursive(v)?;
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &ctx.form_inputs {
+        if !out.contains_key(k)
+            && !PROTECTED_HOST_KEYS.contains(&k.as_str())
+            && !is_forbidden_payload_key(k)
+            && !v.is_null()
+        {
+            validate_json_keys_recursive(v)?;
+            out.insert(k.clone(), v.clone());
+        }
+    }
+
     let result = serde_json::Value::Object(out);
     validate_json_keys_recursive(&result)?;
     Ok(result)
@@ -1987,4 +2012,839 @@ pub fn apply_capability_result_to_bindings(
     }
 
     Ok(updated_keys)
+}
+
+// =============================================================================
+// 6. R12-01 Human-Readable Trusted Consent Preview & Concurrency Guard
+// =============================================================================
+
+/// Single structured field shown in a Trusted Shell human-readable confirmation preview (R12-01).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConfirmationPreviewField {
+    pub label: String,
+    pub value: String,
+}
+
+/// Human-readable consent preview shown in Trusted Shell confirmation modals across
+/// Desktop, Web, Android, and iOS (R12-01).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConfirmationPreview {
+    pub action_title: String,
+    pub summary: String,
+    pub target: String,
+    pub destination: String,
+    pub side_effects: Vec<String>,
+    pub risk_level: String,
+    pub structured_fields: Vec<ConfirmationPreviewField>,
+    pub capability_id: String,
+    pub extension_id: String,
+    pub payload_sha256: String,
+}
+
+fn truncate_preview_value(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn preview_field_label(key: &str) -> String {
+    match key {
+        "text" | "prompt" => "Message / Text".to_string(),
+        "title" => "Title".to_string(),
+        "description" => "Description".to_string(),
+        "chatId" => "Chat ID".to_string(),
+        "channelId" => "Channel ID".to_string(),
+        "messageId" => "Message ID".to_string(),
+        "strategy" => "Compaction Strategy".to_string(),
+        "targetLanguage" => "Target Language".to_string(),
+        "key" => "Storage Key".to_string(),
+        "value" => "Storage Value".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_preview_json_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => truncate_preview_value(s, 140),
+        serde_json::Value::Bool(b) => {
+            if *b {
+                "Yes".to_string()
+            } else {
+                "No".to_string()
+            }
+        }
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Null => "None".to_string(),
+        other => truncate_preview_value(&other.to_string(), 140),
+    }
+}
+
+/// Pure-Rust fallback confirmation preview generator (R12-01).
+///
+/// Guarantees that even if a server omits `confirmationPreview`, Trusted Shell dialogs
+/// always show a human-readable action title, summary, target, destination, side effects,
+/// and structured payload fields — never a bare SHA-256 hash alone.
+#[must_use]
+pub fn build_fallback_confirmation_preview(
+    capability_id: &str,
+    extension_id: &str,
+    payload: &serde_json::Value,
+    payload_sha256: &str,
+) -> ConfirmationPreview {
+    let cap = capability_id.trim();
+    let ext = extension_id.trim();
+    let obj = payload.as_object();
+    let chat_target = obj
+        .and_then(|m| m.get("chatId").or_else(|| m.get("channelId")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (action_title, summary, target, destination, side_effects, risk_level) = match cap {
+        "chat.messages.send" | "chat.composer.send" => {
+            let preview_text = obj
+                .and_then(|m| m.get("text"))
+                .and_then(serde_json::Value::as_str)
+                .map(|s| truncate_preview_value(s, 120))
+                .unwrap_or_else(|| "(message payload)".to_string());
+            let dest = chat_target
+                .map(|id| format!("Conversation {id}"))
+                .unwrap_or_else(|| "Active conversation".to_string());
+            (
+                "Send Chat Message".to_string(),
+                format!("Extension '{ext}' will send a message: \"{preview_text}\""),
+                dest.clone(),
+                dest,
+                vec![
+                    "Posts a new message visible to participants in the target conversation."
+                        .to_string(),
+                    "May trigger an agent response and consume workspace tokens.".to_string(),
+                ],
+                "high".to_string(),
+            )
+        }
+        "context.compact.run" | "chat.context.compact" => {
+            let strategy = obj
+                .and_then(|m| m.get("strategy"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("auto");
+            let dest = chat_target
+                .map(|id| format!("Conversation {id}"))
+                .unwrap_or_else(|| "Active conversation context".to_string());
+            (
+                "Compact Conversation Context".to_string(),
+                format!(
+                    "Extension '{ext}' will compact the active conversation context using '{strategy}' strategy."
+                ),
+                dest.clone(),
+                dest,
+                vec![
+                    "Summarizes older messages in the active context window.".to_string(),
+                    "Modifies conversation memory state for subsequent turns.".to_string(),
+                ],
+                "medium".to_string(),
+            )
+        }
+        "agent.task.create" => {
+            let title = obj
+                .and_then(|m| m.get("title"))
+                .and_then(serde_json::Value::as_str)
+                .map(|s| truncate_preview_value(s, 100))
+                .unwrap_or_else(|| "Untitled task".to_string());
+            let dest = chat_target
+                .map(|id| format!("Workspace task queue (chat {id})"))
+                .unwrap_or_else(|| "Active workspace task queue".to_string());
+            (
+                "Create Agent Task".to_string(),
+                format!("Extension '{ext}' will create a new agent task titled \"{title}\"."),
+                title,
+                dest,
+                vec![
+                    "Creates a persisted agent task in the active workspace.".to_string(),
+                    "May start background execution and consume model quota.".to_string(),
+                ],
+                "high".to_string(),
+            )
+        }
+        "storage.kv.set" => {
+            let key = obj
+                .and_then(|m| m.get("key"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("(key)");
+            (
+                "Write Extension Storage".to_string(),
+                format!("Extension '{ext}' will write key '{key}' in its namespaced storage."),
+                key.to_string(),
+                format!("Extension '{ext}' KV store"),
+                vec!["Overwrites the stored value for this key in extension storage.".to_string()],
+                "low".to_string(),
+            )
+        }
+        _ => {
+            let dest = chat_target
+                .map(|id| format!("Workspace / Chat {id}"))
+                .unwrap_or_else(|| "Active workspace".to_string());
+            (
+                format!("Run Extension Capability ({cap})"),
+                format!("Extension '{ext}' requested mutating capability '{cap}'."),
+                cap.to_string(),
+                dest,
+                vec!["Executes a state-mutating capability on your behalf.".to_string()],
+                "medium".to_string(),
+            )
+        }
+    };
+
+    let mut structured_fields = Vec::new();
+    if let Some(map) = obj {
+        for (k, v) in map {
+            if is_forbidden_payload_key(k) || v.is_null() {
+                continue;
+            }
+            structured_fields.push(ConfirmationPreviewField {
+                label: preview_field_label(k),
+                value: format_preview_json_value(v),
+            });
+            if structured_fields.len() >= 8 {
+                break;
+            }
+        }
+    }
+
+    ConfirmationPreview {
+        action_title,
+        summary,
+        target,
+        destination,
+        side_effects,
+        risk_level,
+        structured_fields,
+        capability_id: cap.to_string(),
+        extension_id: ext.to_string(),
+        payload_sha256: payload_sha256.trim().to_string(),
+    }
+}
+
+/// Errors returned by [`PendingConfirmationState`] concurrency and generation guards (R12-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfirmationGuardError {
+    AlreadyPending { active_generation: u64 },
+    ConfirmAlreadyInFlight { active_generation: u64 },
+    NoPendingConfirmation,
+    StaleGeneration { expected: u64, got: u64 },
+}
+
+impl fmt::Display for ConfirmationGuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyPending { active_generation } => write!(
+                f,
+                "a confirmation dialog is already active (generation {active_generation}); resolve or cancel it first"
+            ),
+            Self::ConfirmAlreadyInFlight { active_generation } => write!(
+                f,
+                "confirmation (generation {active_generation}) is already in flight; duplicate confirm ignored"
+            ),
+            Self::NoPendingConfirmation => write!(f, "no pending confirmation dialog is active"),
+            Self::StaleGeneration { expected, got } => write!(
+                f,
+                "stale confirmation response rejected (expected generation {expected}, got {got})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfirmationGuardError {}
+
+/// Monotonic generation + in-flight concurrency guard for Trusted Shell confirmation dialogs (R12-01).
+///
+/// Guarantees:
+/// 1. A second action cannot overwrite an active confirmation dialog (`AlreadyPending`).
+/// 2. Double-confirm clicks while a confirmation is in flight are blocked (`ConfirmAlreadyInFlight`).
+/// 3. Stale async responses from cancelled/superseded dialogs are rejected (`StaleGeneration`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingConfirmationState<T> {
+    pub confirmation_generation: u64,
+    pub in_flight: bool,
+    pub active: Option<T>,
+}
+
+impl<T> Default for PendingConfirmationState<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> PendingConfirmationState<T> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            confirmation_generation: 0,
+            in_flight: false,
+            active: None,
+        }
+    }
+
+    #[must_use]
+    pub fn active(&self) -> Option<&T> {
+        self.active.as_ref()
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.confirmation_generation
+    }
+
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.active.is_some()
+    }
+
+    #[must_use]
+    pub const fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Opens a new pending confirmation dialog, rejecting any overwrite if one is already active.
+    pub fn open(&mut self, pending: T) -> Result<u64, ConfirmationGuardError> {
+        if self.active.is_some() {
+            return Err(ConfirmationGuardError::AlreadyPending {
+                active_generation: self.confirmation_generation,
+            });
+        }
+        self.confirmation_generation = self.confirmation_generation.saturating_add(1);
+        self.in_flight = false;
+        self.active = Some(pending);
+        Ok(self.confirmation_generation)
+    }
+
+    /// Marks the active confirmation as in-flight after verifying generation and blocking double clicks.
+    pub fn begin_confirm(
+        &mut self,
+        expected_generation: u64,
+    ) -> Result<&T, ConfirmationGuardError> {
+        if self.active.is_none() {
+            return Err(ConfirmationGuardError::NoPendingConfirmation);
+        }
+        if expected_generation != self.confirmation_generation {
+            return Err(ConfirmationGuardError::StaleGeneration {
+                expected: self.confirmation_generation,
+                got: expected_generation,
+            });
+        }
+        if self.in_flight {
+            return Err(ConfirmationGuardError::ConfirmAlreadyInFlight {
+                active_generation: self.confirmation_generation,
+            });
+        }
+        self.in_flight = true;
+        self.active
+            .as_ref()
+            .ok_or(ConfirmationGuardError::NoPendingConfirmation)
+    }
+
+    /// Verifies that an async response matches the current active confirmation generation.
+    pub fn verify_generation(&self, generation: u64) -> Result<(), ConfirmationGuardError> {
+        if self.active.is_none() {
+            return Err(ConfirmationGuardError::NoPendingConfirmation);
+        }
+        if generation != self.confirmation_generation {
+            return Err(ConfirmationGuardError::StaleGeneration {
+                expected: self.confirmation_generation,
+                got: generation,
+            });
+        }
+        Ok(())
+    }
+
+    /// Completes and clears the active confirmation if `generation` matches.
+    pub fn complete(&mut self, generation: u64) -> Result<T, ConfirmationGuardError> {
+        self.verify_generation(generation)?;
+        self.in_flight = false;
+        self.active
+            .take()
+            .ok_or(ConfirmationGuardError::NoPendingConfirmation)
+    }
+
+    /// Releases the in-flight lock after a transient failure so the user can retry or cancel.
+    pub fn fail_in_flight(&mut self, generation: u64) -> Result<(), ConfirmationGuardError> {
+        self.verify_generation(generation)?;
+        self.in_flight = false;
+        Ok(())
+    }
+
+    /// Cancels the active confirmation and advances the monotonic generation so any in-flight
+    /// async response from the cancelled dialog is rejected as stale.
+    pub fn cancel(&mut self) -> Option<T> {
+        self.confirmation_generation = self.confirmation_generation.saturating_add(1);
+        self.in_flight = false;
+        self.active.take()
+    }
+
+    /// Purges any active confirmation on logout / account switch and advances the generation.
+    pub fn purge_on_logout(&mut self) {
+        self.confirmation_generation = self.confirmation_generation.saturating_add(1);
+        self.in_flight = false;
+        self.active = None;
+    }
+}
+
+// =============================================================================
+// 7. R12-02 Scoped Declarative Form Input Store
+// =============================================================================
+
+/// Field key strictly scoped by `(surface_id, extension_id, node_id, message_scope)` (R12-02).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarativeFormFieldKey {
+    pub surface_id: String,
+    pub extension_id: String,
+    pub node_id: String,
+    pub message_scope: Option<String>,
+}
+
+/// Action scope key strictly scoped by `(surface_id, extension_id, action_id, message_scope)` (R12-02).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarativeActionScopeKey {
+    pub surface_id: String,
+    pub extension_id: String,
+    pub action_id: String,
+    pub message_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeclarativeFormFieldEntry {
+    field_name: String,
+    bound_action_id: Option<String>,
+    value: serde_json::Value,
+}
+
+/// Structured declarative form input store preventing cross-talk between extensions, surfaces,
+/// message rows, and multiple actions sharing the same capability on the same page (R12-02).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarativeFormStore {
+    fields: BTreeMap<DeclarativeFormFieldKey, DeclarativeFormFieldEntry>,
+    action_fields: BTreeMap<DeclarativeActionScopeKey, BTreeMap<String, serde_json::Value>>,
+}
+
+impl DeclarativeFormStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.action_fields.is_empty()
+    }
+
+    /// Writes a declarative input value for `(surface_id, extension_id, node_id, message_scope)`
+    /// and optional `action_id` scope, rejecting forbidden/sensitive keys fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_field(
+        &mut self,
+        surface_id: &str,
+        extension_id: &str,
+        node_id: &str,
+        field_name: &str,
+        message_scope: Option<&str>,
+        action_id: Option<&str>,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        let surf = surface_id.trim();
+        let ext = extension_id.trim();
+        let node = node_id.trim();
+        let fname = field_name.trim();
+        if surf.is_empty() || ext.is_empty() || node.is_empty() || fname.is_empty() {
+            return Err(
+                "surface_id, extension_id, node_id, and field_name must be non-empty".to_string(),
+            );
+        }
+        if is_forbidden_payload_key(fname) {
+            return Err(format!("forbidden form input key rejected: '{fname}'"));
+        }
+        validate_json_keys_recursive(&value)?;
+
+        let normalized_scope = message_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let normalized_action = action_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let key = DeclarativeFormFieldKey {
+            surface_id: surf.to_string(),
+            extension_id: ext.to_string(),
+            node_id: node.to_string(),
+            message_scope: normalized_scope.clone(),
+        };
+        self.fields.insert(
+            key,
+            DeclarativeFormFieldEntry {
+                field_name: fname.to_string(),
+                bound_action_id: normalized_action.clone(),
+                value: value.clone(),
+            },
+        );
+
+        if let Some(aid) = normalized_action {
+            let act_key = DeclarativeActionScopeKey {
+                surface_id: surf.to_string(),
+                extension_id: ext.to_string(),
+                action_id: aid,
+                message_scope: normalized_scope,
+            };
+            self.action_fields
+                .entry(act_key)
+                .or_default()
+                .insert(fname.to_string(), value);
+        }
+        Ok(())
+    }
+
+    /// Reads the stored value for a specific declarative node in its exact scope.
+    #[must_use]
+    pub fn get_field(
+        &self,
+        surface_id: &str,
+        extension_id: &str,
+        node_id: &str,
+        message_scope: Option<&str>,
+    ) -> Option<&serde_json::Value> {
+        let key = DeclarativeFormFieldKey {
+            surface_id: surface_id.trim().to_string(),
+            extension_id: extension_id.trim().to_string(),
+            node_id: node_id.trim().to_string(),
+            message_scope: message_scope
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+        };
+        self.fields.get(&key).map(|entry| &entry.value)
+    }
+
+    /// Collects all form inputs visible to `(surface_id, extension_id, action_id, message_scope)`.
+    ///
+    /// Fields bound to a DIFFERENT `action_id` on the same surface are strictly excluded so
+    /// multiple actions using the same capability on the same page/surface never cross-talk.
+    #[must_use]
+    pub fn collect_form_inputs(
+        &self,
+        surface_id: &str,
+        extension_id: &str,
+        action_id: Option<&str>,
+        message_scope: Option<&str>,
+    ) -> BTreeMap<String, serde_json::Value> {
+        let surf = surface_id.trim();
+        let ext = extension_id.trim();
+        let norm_scope = message_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let norm_action = action_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut out = BTreeMap::new();
+        for (k, entry) in &self.fields {
+            if k.surface_id != surf || k.extension_id != ext || k.message_scope != norm_scope {
+                continue;
+            }
+            if entry.bound_action_id.is_none() {
+                out.insert(entry.field_name.clone(), entry.value.clone());
+            }
+        }
+        if let Some(aid) = norm_action {
+            let act_key = DeclarativeActionScopeKey {
+                surface_id: surf.to_string(),
+                extension_id: ext.to_string(),
+                action_id: aid.to_string(),
+                message_scope: norm_scope,
+            };
+            if let Some(scoped) = self.action_fields.get(&act_key) {
+                for (k, v) in scoped {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Clears all stored inputs for a given `(surface_id, extension_id, message_scope)`.
+    pub fn clear_scope(
+        &mut self,
+        surface_id: &str,
+        extension_id: &str,
+        message_scope: Option<&str>,
+    ) {
+        let surf = surface_id.trim();
+        let ext = extension_id.trim();
+        let norm_scope = message_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        self.fields.retain(|k, _| {
+            !(k.surface_id == surf && k.extension_id == ext && k.message_scope == norm_scope)
+        });
+        self.action_fields.retain(|k, _| {
+            !(k.surface_id == surf && k.extension_id == ext && k.message_scope == norm_scope)
+        });
+    }
+
+    /// Retains only entries whose `message_scope` is either unscoped (`None`) or matches `active_epoch`.
+    pub fn retain_session_epoch(&mut self, active_epoch: u64) {
+        let prefix = format!("{active_epoch}:");
+        self.fields.retain(|k, _| {
+            k.message_scope
+                .as_deref()
+                .is_none_or(|s| s.starts_with(&prefix))
+        });
+        self.action_fields.retain(|k, _| {
+            k.message_scope
+                .as_deref()
+                .is_none_or(|s| s.starts_with(&prefix))
+        });
+    }
+
+    /// Clears all stored declarative form inputs (e.g. on logout or account switch).
+    pub fn clear(&mut self) {
+        self.fields.clear();
+        self.action_fields.clear();
+    }
+}
+
+// =============================================================================
+// 8. R12-03 Stable Operation Identity Separation
+// =============================================================================
+
+/// Separates a logical capability operation's stable `operation_id` (`Idempotency-Key`)
+/// from single-use `confirmation_token` values across initial `/execute` -> 409 -> `/confirm`
+/// (including token re-issue) -> retry `/execute` -> receipt lookup (R12-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityOperationIdentity {
+    pub operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_token: Option<String>,
+}
+
+impl CapabilityOperationIdentity {
+    pub fn new(operation_id: impl Into<String>) -> Result<Self, String> {
+        let id = operation_id.into().trim().to_string();
+        if id.is_empty() {
+            return Err("operation_id must be non-empty".to_string());
+        }
+        Ok(Self {
+            operation_id: id,
+            confirmation_token: None,
+        })
+    }
+
+    /// Attaches or replaces a single-use `confirmation_token` while preserving the immutable
+    /// logical `operation_id`.
+    pub fn with_confirmation_token(&self, token: impl Into<String>) -> Result<Self, String> {
+        let tok = token.into().trim().to_string();
+        if tok.is_empty() {
+            return Err("confirmation_token must be non-empty".to_string());
+        }
+        if tok == self.operation_id {
+            return Err("confirmation_token must be distinct from operation_id".to_string());
+        }
+        Ok(Self {
+            operation_id: self.operation_id.clone(),
+            confirmation_token: Some(tok),
+        })
+    }
+
+    /// Validates that `operation_id` is non-empty and never conflated with `confirmation_token`.
+    pub fn validate_distinct(&self) -> Result<(), String> {
+        if self.operation_id.trim().is_empty() {
+            return Err("operation_id must be non-empty".to_string());
+        }
+        if let Some(tok) = self.confirmation_token.as_deref() {
+            if tok.trim().is_empty() {
+                return Err("confirmation_token must not be empty when present".to_string());
+            }
+            if tok.trim() == self.operation_id.trim() {
+                return Err("confirmation_token must be distinct from operation_id".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod r12_core_tests {
+    use super::*;
+
+    #[test]
+    fn r12_01_fallback_preview_and_pending_confirmation_concurrency_guard() {
+        let preview = build_fallback_confirmation_preview(
+            "chat.context.compact",
+            "ext.context-meter",
+            &serde_json::json!({"chatId": "chat-42", "targetTokens": 4000}),
+            &"c".repeat(64),
+        );
+        assert!(!preview.action_title.is_empty());
+        assert!(!preview.summary.is_empty());
+        assert!(!preview.side_effects.is_empty());
+        assert!(preview.target.contains("chat-42"));
+
+        let mut guard: PendingConfirmationState<String> = PendingConfirmationState::default();
+        let gen1 = guard.open("challenge-1".to_string()).expect("open first");
+        assert_eq!(gen1, 1);
+
+        assert!(matches!(
+            guard.open("challenge-2".to_string()),
+            Err(ConfirmationGuardError::AlreadyPending {
+                active_generation: 1
+            })
+        ));
+
+        assert_eq!(guard.begin_confirm(gen1).expect("begin"), &"challenge-1");
+        assert!(matches!(
+            guard.begin_confirm(gen1),
+            Err(ConfirmationGuardError::ConfirmAlreadyInFlight {
+                active_generation: 1
+            })
+        ));
+
+        assert!(matches!(
+            guard.verify_generation(0),
+            Err(ConfirmationGuardError::StaleGeneration {
+                expected: 1,
+                got: 0
+            })
+        ));
+
+        guard.fail_in_flight(gen1).expect("release in_flight");
+        assert!(!guard.is_in_flight());
+        let _ = guard.begin_confirm(gen1).expect("retry confirm");
+        let completed = guard.complete(gen1).expect("complete");
+        assert_eq!(completed, "challenge-1");
+        assert!(guard.active().is_none());
+    }
+
+    #[test]
+    fn r12_02_declarative_form_store_isolates_same_capability_actions_and_feeds_payload() {
+        let mut store = DeclarativeFormStore::new();
+        store
+            .set_field(
+                "surf-multi",
+                "ext.forms",
+                "note_title_a",
+                "title",
+                None,
+                Some("action_create_a"),
+                serde_json::json!("Draft A"),
+            )
+            .expect("set a");
+        store
+            .set_field(
+                "surf-multi",
+                "ext.forms",
+                "note_title_b",
+                "title",
+                None,
+                Some("action_create_b"),
+                serde_json::json!("Draft B"),
+            )
+            .expect("set b");
+        store
+            .set_field(
+                "surf-msg",
+                "ext.translator",
+                "lang_select",
+                "targetLang",
+                Some("msg-1"),
+                None,
+                serde_json::json!("ja"),
+            )
+            .expect("set msg-1");
+        store
+            .set_field(
+                "surf-msg",
+                "ext.translator",
+                "lang_select",
+                "targetLang",
+                Some("msg-2"),
+                None,
+                serde_json::json!("fr"),
+            )
+            .expect("set msg-2");
+        assert!(
+            store
+                .set_field(
+                    "surf-multi",
+                    "ext.forms",
+                    "bad",
+                    "authorization",
+                    None,
+                    None,
+                    serde_json::json!("Bearer secret"),
+                )
+                .is_err()
+        );
+
+        let inputs_a =
+            store.collect_form_inputs("surf-multi", "ext.forms", Some("action_create_a"), None);
+        let inputs_b =
+            store.collect_form_inputs("surf-multi", "ext.forms", Some("action_create_b"), None);
+        assert_eq!(inputs_a.get("title"), Some(&serde_json::json!("Draft A")));
+        assert_eq!(inputs_b.get("title"), Some(&serde_json::json!("Draft B")));
+
+        let inputs_m1 =
+            store.collect_form_inputs("surf-msg", "ext.translator", None, Some("msg-1"));
+        let inputs_m2 =
+            store.collect_form_inputs("surf-msg", "ext.translator", None, Some("msg-2"));
+        assert_eq!(inputs_m1.get("targetLang"), Some(&serde_json::json!("ja")));
+        assert_eq!(inputs_m2.get("targetLang"), Some(&serde_json::json!("fr")));
+
+        let ctx = client_ui_model::ActionExecutionContext {
+            chat_id: Some("chat-1".to_string()),
+            channel_id: Some("chat-1".to_string()),
+            message_id: Some("msg-1".to_string()),
+            message_text: Some("Hello world".to_string()),
+            message_role: Some("user".to_string()),
+            composer_text: None,
+            form_inputs: inputs_m1,
+            extension_local_state: std::collections::BTreeMap::new(),
+        };
+        let payload =
+            build_typed_capability_payload("chat.message.translate", None, &ctx).expect("payload");
+        assert_eq!(payload.get("targetLang"), Some(&serde_json::json!("ja")));
+        assert_eq!(payload.get("messageId"), Some(&serde_json::json!("msg-1")));
+    }
+
+    #[test]
+    fn r12_03_capability_operation_identity_separates_operation_id_from_token() {
+        let op = CapabilityOperationIdentity::new("op-stable-777").expect("valid op");
+        let with_tok1 = op.with_confirmation_token("tok-1").expect("tok-1");
+        assert_eq!(with_tok1.operation_id, "op-stable-777");
+        assert_eq!(with_tok1.confirmation_token.as_deref(), Some("tok-1"));
+        assert!(with_tok1.validate_distinct().is_ok());
+
+        let with_tok2 = with_tok1.with_confirmation_token("tok-2").expect("tok-2");
+        assert_eq!(with_tok2.operation_id, "op-stable-777");
+        assert_eq!(with_tok2.confirmation_token.as_deref(), Some("tok-2"));
+
+        assert!(op.with_confirmation_token("op-stable-777").is_err());
+    }
 }

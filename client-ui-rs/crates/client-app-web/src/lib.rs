@@ -500,6 +500,7 @@ impl WebAppController {
         self.last_synced_draft_key = None;
         self.target_drafts.clear();
         self.state.workspace.purge_for_session_change();
+        self.customization_v2.purge_on_logout();
         urls
     }
 
@@ -2372,8 +2373,15 @@ impl WebAppController {
             use client_theme::TelemetryContextFlags;
             use client_transport::client_ui_model::SlotId;
             let now_ms = crate::customization_v2_ui::monotonic_now_ms().max(0.0) as u64;
+            #[cfg(target_arch = "wasm32")]
+            let doc_hidden = web_sys::window()
+                .and_then(|w| w.document())
+                .map(|d| d.visibility_state() != web_sys::VisibilityState::Visible)
+                .unwrap_or(false);
+            #[cfg(not(target_arch = "wasm32"))]
+            let doc_hidden = false;
             let flags = TelemetryContextFlags {
-                is_background: !self.customization_v2.watchdog.app_visible,
+                is_background: !self.customization_v2.watchdog.app_visible || doc_hidden,
                 is_low_power: false,
                 is_os_stall: false,
             };
@@ -2544,7 +2552,7 @@ impl WebAppController {
             login_busy: self.login_busy,
             new_space_form_open: self.new_space_form_open,
             new_channel_form_open: self.new_channel_form_open,
-            v2_confirm_modal_open: self.customization_v2.pending_confirmation.is_some(),
+            v2_confirm_modal_open: self.customization_v2.has_pending_confirmation(),
         };
 
         DomShellSnapshot { regions, attrs }
@@ -3115,14 +3123,70 @@ mod wasm_entry {
                     }
                     None
                 });
+            let patch_frame_t0 = crate::customization_v2_ui::monotonic_now_ms();
+            let mut slot_dom_apply_samples: Vec<(client_transport::client_ui_model::SlotId, f64)> =
+                Vec::new();
             for (region, content) in plan.changed_regions {
                 if let Some(el) = doc.get_element_by_id(region.element_id()) {
                     if region.is_text_only() {
                         el.set_text_content(Some(&content));
+                    } else if let Some(slot_id) = region.v2_slot_id() {
+                        let dom_t0 = crate::customization_v2_ui::monotonic_now_ms();
+                        el.set_inner_html(&content);
+                        let dom_apply_ms =
+                            (crate::customization_v2_ui::monotonic_now_ms() - dom_t0).max(0.0);
+                        slot_dom_apply_samples.push((slot_id, dom_apply_ms));
                     } else {
                         el.set_inner_html(&content);
                     }
                 }
+            }
+            if !slot_dom_apply_samples.is_empty() {
+                let frame_ms =
+                    (crate::customization_v2_ui::monotonic_now_ms() - patch_frame_t0).max(0.0);
+                let now_ms = crate::customization_v2_ui::monotonic_now_ms().max(0.0) as u64;
+                let doc_hidden = doc.visibility_state() != VisibilityState::Visible;
+                CONTROLLER.with(|c| {
+                    let mut ctrl = c.borrow_mut();
+                    let flags = client_theme::TelemetryContextFlags {
+                        is_background: !ctrl.customization_v2.watchdog.app_visible || doc_hidden,
+                        is_low_power: false,
+                        is_os_stall: false,
+                    };
+                    for (slot_id, dom_apply_ms) in slot_dom_apply_samples {
+                        let visible_exts: Vec<String> = ctrl
+                            .customization_v2
+                            .composition_plan
+                            .slot_plans
+                            .get(&slot_id)
+                            .map(|sp| {
+                                sp.visible
+                                    .iter()
+                                    .filter(|contrib| {
+                                        !ctrl
+                                            .customization_v2
+                                            .watchdog
+                                            .is_extension_quarantined(&contrib.extension_id)
+                                    })
+                                    .map(|contrib| contrib.extension_id.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        // R12-05: Never equal-split DOM apply time across multiple extensions.
+                        // Attribute dom_apply_ms directly only when a single extension owns the slot.
+                        if visible_exts.len() == 1 {
+                            let ext_id = &visible_exts[0];
+                            let timing = client_theme::ExtensionRenderPhaseTiming::new(
+                                0.0,
+                                dom_apply_ms,
+                                frame_ms,
+                            );
+                            let _ = ctrl
+                                .customization_v2
+                                .record_extension_phase_sample(ext_id, now_ms, timing, 1, 0, flags);
+                        }
+                    }
+                });
             }
             if let Some((ref inp_id, ref inp_val, sel_start, sel_end)) = focused_ws_input
                 && let Some(el) = doc.get_element_by_id(inp_id)
@@ -3260,7 +3324,7 @@ mod wasm_entry {
             return;
         };
         let Some(btn) = target
-            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-confirm-approve], [data-v2-confirm-cancel], [data-v2-watchdog-recover], [data-v2-action], [data-v2-capability], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
+            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-confirm-approve], [data-v2-confirm-cancel], [data-v2-watchdog-recover], [data-v2-action], [data-v2-action-id], [data-v2-capability], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
             .ok()
             .flatten()
         else {
@@ -4048,7 +4112,14 @@ mod wasm_entry {
             return;
         }
         if btn.get_attribute("data-v2-confirm-approve").is_some() {
-            wasm_net::spawn_v2_capability_confirm_and_execute(with_controller, patch_dom);
+            let expected_gen = btn
+                .get_attribute("data-confirmation-generation")
+                .and_then(|s| s.parse::<u64>().ok());
+            wasm_net::spawn_v2_capability_confirm_and_execute(
+                expected_gen,
+                with_controller,
+                patch_dom,
+            );
             return;
         }
         if btn.get_attribute("data-v2-confirm-cancel").is_some() {
@@ -4071,13 +4142,15 @@ mod wasm_entry {
             return;
         }
         if let Some(cap_action) = btn
-            .get_attribute("data-v2-ext-action")
+            .get_attribute("data-v2-action-id")
+            .or_else(|| btn.get_attribute("data-v2-ext-action"))
             .or_else(|| btn.get_attribute("data-v2-slot-action"))
             .or_else(|| btn.get_attribute("data-v2-action"))
             .or_else(|| btn.get_attribute("data-v2-capability"))
             .or_else(|| {
                 if btn.get_attribute("data-ext-id").is_some()
                     || btn.get_attribute("data-v2-ext").is_some()
+                    || btn.get_attribute("data-v2-extension-id").is_some()
                 {
                     btn.get_attribute("data-action")
                 } else {
@@ -4085,148 +4158,23 @@ mod wasm_entry {
                 }
             })
         {
-            let ext_id = btn
-                .get_attribute("data-v2-ext")
-                .or_else(|| btn.get_attribute("data-ext-id"))
-                .or_else(|| {
-                    btn.closest("[data-v2-ext], [data-ext-id]")
-                        .ok()
-                        .flatten()
-                        .and_then(|el| {
-                            el.get_attribute("data-v2-ext")
-                                .or_else(|| el.get_attribute("data-ext-id"))
-                        })
-                })
-                .unwrap_or_else(|| "extension.unknown".to_owned());
-            let rel_id_opt = btn
-                .get_attribute("data-release-id")
-                .filter(|s| !s.is_empty());
-            let msg_id_opt = btn
-                .get_attribute("data-v2-message-id")
-                .or_else(|| {
-                    btn.closest("[data-v2-message-id], [data-message-id], [data-msg-id]")
-                        .ok()
-                        .flatten()
-                        .and_then(|el| {
-                            el.get_attribute("data-v2-message-id")
-                                .or_else(|| el.get_attribute("data-message-id"))
-                                .or_else(|| el.get_attribute("data-msg-id"))
-                        })
-                })
-                .filter(|s| !s.is_empty());
-
-            // Sync live composer input value so ActionExecutionContext has fresh composer_text
-            if let Some(input_el) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id("v8-input"))
-                .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
+            // Ignore clicks on declarative input/select/textarea controls (handled by input/change)
+            // and let `<button type="submit">` inside a declarative `<form>` route once via submit.
+            let tag = btn.tag_name().to_ascii_lowercase();
+            if matches!(tag.as_str(), "input" | "select" | "textarea" | "form") {
+                return;
+            }
+            if tag == "button"
+                && btn.get_attribute("type").as_deref() == Some("submit")
+                && btn
+                    .closest("form.cui-form, form[data-v2-surface-id]")
+                    .ok()
+                    .flatten()
+                    .is_some()
             {
-                let live_val = input_el.value();
-                CONTROLLER.with(|c| {
-                    let mut ctrl = c.borrow_mut();
-                    if ctrl.state.chat.draft_text != live_val {
-                        let _ = ctrl.dispatch(Action::UpdateDraft { text: live_val });
-                    }
-                });
+                return;
             }
-
-            let resolved = CONTROLLER.with(|c| {
-                let ctrl = c.borrow();
-                let ctx = ctrl.build_action_execution_context(
-                    &ext_id,
-                    msg_id_opt.as_deref(),
-                    BTreeMap::new(),
-                );
-                let target_res =
-                    ctrl.customization_v2
-                        .resolve_action_for_extension(&ext_id, &cap_action, &ctx);
-                let sha = ctrl
-                    .customization_v2
-                    .resolve_extension_artifact_sha256(&ext_id, rel_id_opt.as_deref());
-                let cfg_rev = ctrl
-                    .customization_v2
-                    .manager
-                    .head
-                    .as_ref()
-                    .map(|h| h.config_revision as i64);
-                let rev_epoch = ctrl
-                    .customization_v2
-                    .manager
-                    .head
-                    .as_ref()
-                    .map_or(1, |h| h.revocation_epoch);
-                let scope_key = msg_id_opt.as_deref().map(|mid| {
-                    let chat_id = ctrl
-                        .state
-                        .chat
-                        .channel_id
-                        .clone()
-                        .or_else(|| match &ctrl.state.navigation.section {
-                            PrimarySection::PersonalChat { chat_id, .. } => Some(chat_id.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "default-chat".to_owned());
-                    client_transport::client_ui_model::MessageExtensionScopeKey::new(
-                        ctrl.state.session.scope.session_epoch,
-                        chat_id,
-                        mid,
-                    )
-                });
-                (target_res, sha, cfg_rev, rev_epoch, scope_key)
-            });
-
-            match resolved.0 {
-                Ok(client_core::CapabilityExecutionTarget::LocalUiAction(effect)) => {
-                    let is_insert = matches!(
-                        effect,
-                        client_core::LocalUiActionEffect::InsertComposerText { .. }
-                    );
-                    let updated_val =
-                        CONTROLLER.with(|c| c.borrow_mut().execute_local_ui_effect(effect));
-                    if is_insert
-                        && let Some(input_el) = web_sys::window()
-                            .and_then(|w| w.document())
-                            .and_then(|d| d.get_element_by_id("v8-input"))
-                            .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
-                    {
-                        input_el.set_value(&updated_val);
-                    }
-                    patch_dom();
-                }
-                Ok(client_core::CapabilityExecutionTarget::ServerCapability {
-                    capability_id,
-                    payload,
-                    ..
-                }) => {
-                    if let Some(sha) = resolved.1 {
-                        wasm_net::spawn_v2_capability_execute(
-                            ext_id,
-                            sha,
-                            capability_id,
-                            resolved.2,
-                            resolved.3,
-                            payload,
-                            None,
-                            resolved.4,
-                            with_controller,
-                            patch_dom,
-                        );
-                    } else {
-                        CONTROLLER.with(|c| {
-                            c.borrow_mut().customization_v2.fail_pending(&format!(
-                                "Blocked capability '{capability_id}' for '{ext_id}': no verified installed release digest"
-                            ));
-                        });
-                        patch_dom();
-                    }
-                }
-                Err(err) => {
-                    CONTROLLER.with(|c| {
-                        c.borrow_mut().customization_v2.fail_pending(&err);
-                    });
-                    patch_dom();
-                }
-            }
+            dispatch_v2_declarative_action(&btn, &cap_action);
             return;
         }
         if let Some(action) = btn.get_attribute("data-studio-action")
@@ -5404,10 +5352,404 @@ mod wasm_entry {
         }
     }
 
+    /// Extracts a typed JSON value (`String`, `bool`, or `Number`) from a live declarative form control (R12-02).
+    fn extract_v2_control_typed_value(el: &Element) -> Option<serde_json::Value> {
+        if let Some(inp) = el.dyn_ref::<HtmlInputElement>() {
+            let kind = inp.type_().to_ascii_lowercase();
+            return match kind.as_str() {
+                "checkbox" => Some(serde_json::Value::Bool(inp.checked())),
+                "radio" => {
+                    if inp.checked() {
+                        Some(serde_json::Value::String(inp.value()))
+                    } else {
+                        None
+                    }
+                }
+                "range" | "number" => {
+                    let raw = inp.value();
+                    if let Ok(i) = raw.trim().parse::<i64>() {
+                        Some(serde_json::Value::from(i))
+                    } else if let Ok(f) = raw.trim().parse::<f64>()
+                        && f.is_finite()
+                    {
+                        serde_json::Number::from_f64(f).map(serde_json::Value::Number)
+                    } else {
+                        Some(serde_json::Value::String(raw))
+                    }
+                }
+                _ => Some(serde_json::Value::String(inp.value())),
+            };
+        }
+        if let Some(ta) = el.dyn_ref::<HtmlTextAreaElement>() {
+            return Some(serde_json::Value::String(ta.value()));
+        }
+        if el.tag_name().eq_ignore_ascii_case("select")
+            && let Ok(val) = js_sys::Reflect::get(el, &JsValue::from_str("value"))
+            && let Some(s) = val.as_string()
+        {
+            return Some(serde_json::Value::String(s));
+        }
+        None
+    }
+
+    fn resolve_v2_attr_with_ancestor(
+        el: &Element,
+        primary: &str,
+        fallbacks: &[&str],
+    ) -> Option<String> {
+        if let Some(v) = el.get_attribute(primary).filter(|s| !s.trim().is_empty()) {
+            return Some(v);
+        }
+        for fb in fallbacks {
+            if let Some(v) = el.get_attribute(fb).filter(|s| !s.trim().is_empty()) {
+                return Some(v);
+            }
+        }
+        let mut selectors = vec![format!("[{primary}]")];
+        for fb in fallbacks {
+            selectors.push(format!("[{fb}]"));
+        }
+        let sel = selectors.join(", ");
+        el.closest(&sel).ok().flatten().and_then(|anc| {
+            anc.get_attribute(primary)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    fallbacks
+                        .iter()
+                        .find_map(|fb| anc.get_attribute(fb).filter(|s| !s.trim().is_empty()))
+                })
+        })
+    }
+
+    /// Captures a real DOM `input` or `change` event from a declarative extension control into
+    /// `DeclarativeFormStore` keyed by `(surface_id, extension_id, node_id, message_scope)` / `action_id` (R12-02).
+    fn capture_v2_declarative_control(el: &Element) -> bool {
+        let Some(field_name) = el
+            .get_attribute("data-v2-field-name")
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return false;
+        };
+        let Some(value) = extract_v2_control_typed_value(el) else {
+            return true;
+        };
+        let surface_id = resolve_v2_attr_with_ancestor(
+            el,
+            "data-v2-surface-id",
+            &["data-v2-surface", "data-surface-id"],
+        )
+        .unwrap_or_else(|| "default-surface".to_owned());
+        let ext_id = resolve_v2_attr_with_ancestor(
+            el,
+            "data-v2-extension-id",
+            &["data-v2-ext", "data-ext-id"],
+        )
+        .unwrap_or_else(|| "extension.unknown".to_owned());
+        let node_id = el
+            .get_attribute("data-v2-node-id")
+            .or_else(|| el.get_attribute("data-node-id"))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| field_name.clone());
+        let action_id = resolve_v2_attr_with_ancestor(
+            el,
+            "data-v2-action-id",
+            &["data-v2-ext-action", "data-action"],
+        );
+        let msg_scope = resolve_v2_attr_with_ancestor(
+            el,
+            "data-v2-scope-key",
+            &["data-v2-message-id", "data-message-id", "data-msg-id"],
+        );
+        CONTROLLER.with(|c| {
+            let _ = c.borrow_mut().customization_v2.set_declarative_form_input(
+                &surface_id,
+                &ext_id,
+                &node_id,
+                &field_name,
+                msg_scope.as_deref(),
+                action_id.as_deref(),
+                value,
+            );
+        });
+        true
+    }
+
+    /// Synchronizes live DOM form controls within the enclosing declarative `<form>` or surface
+    /// into `DeclarativeFormStore`, strictly excluding controls bound to a DIFFERENT `action_id` (R12-02).
+    fn sync_v2_dom_controls_in_scope(
+        trigger_el: &Element,
+        surface_id: &str,
+        ext_id: &str,
+        action_id: &str,
+        msg_scope: Option<&str>,
+    ) {
+        let container_opt = if trigger_el.tag_name().eq_ignore_ascii_case("form") {
+            Some(trigger_el.clone())
+        } else {
+            trigger_el
+                .closest("form.cui-form, form[data-v2-surface-id]")
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    trigger_el
+                        .closest("[data-v2-surface-id], [data-v2-surface]")
+                        .ok()
+                        .flatten()
+                })
+        };
+        let Some(container) = container_opt else {
+            return;
+        };
+        let Ok(qsa_val) = js_sys::Reflect::get(&container, &JsValue::from_str("querySelectorAll"))
+        else {
+            return;
+        };
+        let Ok(qsa_fn) = qsa_val.dyn_into::<js_sys::Function>() else {
+            return;
+        };
+        let Ok(list_val) = qsa_fn.call1(&container, &JsValue::from_str("[data-v2-field-name]"))
+        else {
+            return;
+        };
+        let len = js_sys::Reflect::get(&list_val, &JsValue::from_str("length"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as u32;
+        for idx in 0..len {
+            let Ok(item) = js_sys::Reflect::get(&list_val, &JsValue::from_f64(f64::from(idx)))
+            else {
+                continue;
+            };
+            let Ok(ctrl_el) = item.dyn_into::<Element>() else {
+                continue;
+            };
+            let ctrl_action = ctrl_el
+                .get_attribute("data-v2-action-id")
+                .or_else(|| ctrl_el.get_attribute("data-v2-ext-action"))
+                .filter(|s| !s.trim().is_empty());
+            if let Some(ref ca) = ctrl_action
+                && ca != action_id
+            {
+                continue;
+            }
+            let Some(field_name) = ctrl_el
+                .get_attribute("data-v2-field-name")
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let Some(val) = extract_v2_control_typed_value(&ctrl_el) else {
+                continue;
+            };
+            let node_id = ctrl_el
+                .get_attribute("data-v2-node-id")
+                .or_else(|| ctrl_el.get_attribute("data-node-id"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| field_name.clone());
+            CONTROLLER.with(|c| {
+                let _ = c.borrow_mut().customization_v2.set_declarative_form_input(
+                    surface_id,
+                    ext_id,
+                    &node_id,
+                    &field_name,
+                    msg_scope,
+                    ctrl_action.as_deref(),
+                    val,
+                );
+            });
+        }
+    }
+
+    /// Executes a declarative Platform 2.0 extension action (from button click or `<form>` submit)
+    /// using scoped `DeclarativeFormStore` inputs and a stable `CapabilityOperationIdentity` (R12-02 / R12-03).
+    fn dispatch_v2_declarative_action(trigger_el: &Element, cap_action: &str) {
+        let ext_id = resolve_v2_attr_with_ancestor(
+            trigger_el,
+            "data-v2-extension-id",
+            &["data-v2-ext", "data-ext-id"],
+        )
+        .unwrap_or_else(|| "extension.unknown".to_owned());
+        let rel_id_opt = trigger_el
+            .get_attribute("data-release-id")
+            .filter(|s| !s.is_empty());
+        let msg_id_opt = resolve_v2_attr_with_ancestor(
+            trigger_el,
+            "data-v2-message-id",
+            &["data-message-id", "data-msg-id"],
+        );
+        let msg_scope_attr = resolve_v2_attr_with_ancestor(
+            trigger_el,
+            "data-v2-scope-key",
+            &["data-v2-message-id", "data-message-id", "data-msg-id"],
+        );
+        let surface_id = resolve_v2_attr_with_ancestor(
+            trigger_el,
+            "data-v2-surface-id",
+            &["data-v2-surface", "data-surface-id"],
+        )
+        .or_else(|| {
+            CONTROLLER.with(|c| {
+                c.borrow()
+                    .customization_v2
+                    .find_action_surface_id(&ext_id, cap_action)
+            })
+        })
+        .unwrap_or_else(|| "default-surface".to_owned());
+
+        // Sync live composer input value so ActionExecutionContext has fresh composer_text
+        if let Some(input_el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("v8-input"))
+            .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
+        {
+            let live_val = input_el.value();
+            CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                if ctrl.state.chat.draft_text != live_val {
+                    let _ = ctrl.dispatch(Action::UpdateDraft { text: live_val });
+                }
+            });
+        }
+
+        // Sync live DOM controls inside this action's form/surface scope into DeclarativeFormStore (R12-02)
+        sync_v2_dom_controls_in_scope(
+            trigger_el,
+            &surface_id,
+            &ext_id,
+            cap_action,
+            msg_scope_attr.as_deref(),
+        );
+
+        let resolved = CONTROLLER.with(|c| {
+            let ctrl = c.borrow();
+            let scoped_inputs = ctrl.customization_v2.collect_declarative_form_inputs(
+                &surface_id,
+                &ext_id,
+                Some(cap_action),
+                msg_scope_attr.as_deref(),
+            );
+            let ctx =
+                ctrl.build_action_execution_context(&ext_id, msg_id_opt.as_deref(), scoped_inputs);
+            let target_res = ctrl
+                .customization_v2
+                .resolve_action_for_extension(&ext_id, cap_action, &ctx);
+            let sha = ctrl
+                .customization_v2
+                .resolve_extension_artifact_sha256(&ext_id, rel_id_opt.as_deref());
+            let cfg_rev = ctrl
+                .customization_v2
+                .manager
+                .head
+                .as_ref()
+                .map(|h| h.config_revision as i64);
+            let rev_epoch = ctrl
+                .customization_v2
+                .manager
+                .head
+                .as_ref()
+                .map_or(1, |h| h.revocation_epoch);
+            let scope_key = msg_id_opt.as_deref().map(|mid| {
+                let chat_id = ctrl
+                    .state
+                    .chat
+                    .channel_id
+                    .clone()
+                    .or_else(|| match &ctrl.state.navigation.section {
+                        PrimarySection::PersonalChat { chat_id, .. } => Some(chat_id.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "default-chat".to_owned());
+                client_transport::client_ui_model::MessageExtensionScopeKey::new(
+                    ctrl.state.session.scope.session_epoch,
+                    chat_id,
+                    mid,
+                )
+            });
+            (target_res, sha, cfg_rev, rev_epoch, scope_key)
+        });
+
+        match resolved.0 {
+            Ok(client_core::CapabilityExecutionTarget::LocalUiAction(effect)) => {
+                let is_insert = matches!(
+                    effect,
+                    client_core::LocalUiActionEffect::InsertComposerText { .. }
+                );
+                let updated_val =
+                    CONTROLLER.with(|c| c.borrow_mut().execute_local_ui_effect(effect));
+                if is_insert
+                    && let Some(input_el) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_element_by_id("v8-input"))
+                        .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
+                {
+                    input_el.set_value(&updated_val);
+                }
+                patch_dom();
+            }
+            Ok(client_core::CapabilityExecutionTarget::ServerCapability {
+                capability_id,
+                payload,
+                ..
+            }) => {
+                if let Some(sha) = resolved.1 {
+                    let op_identity = wasm_net::create_v2_operation_identity(
+                        &ext_id,
+                        &capability_id,
+                        &sha,
+                        &payload,
+                    );
+                    wasm_net::spawn_v2_capability_execute(
+                        ext_id,
+                        sha,
+                        capability_id,
+                        resolved.2,
+                        resolved.3,
+                        payload,
+                        op_identity,
+                        resolved.4,
+                        with_controller,
+                        patch_dom,
+                    );
+                } else {
+                    CONTROLLER.with(|c| {
+                        c.borrow_mut().customization_v2.fail_pending(&format!(
+                            "Blocked capability '{capability_id}' for '{ext_id}': no verified installed release digest"
+                        ));
+                    });
+                    patch_dom();
+                }
+            }
+            Err(err) => {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().customization_v2.fail_pending(&err);
+                });
+                patch_dom();
+            }
+        }
+    }
+
     fn handle_delegated_submit(ev: SubmitEvent) {
         let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
             return;
         };
+        if let Some(cap_action) = target
+            .get_attribute("data-v2-action-id")
+            .or_else(|| target.get_attribute("data-v2-ext-action"))
+            .or_else(|| {
+                if target.get_attribute("data-v2-extension-id").is_some()
+                    || target.get_attribute("data-v2-ext").is_some()
+                    || target.get_attribute("data-ext-id").is_some()
+                {
+                    target.get_attribute("data-action")
+                } else {
+                    None
+                }
+            })
+        {
+            ev.prevent_default();
+            dispatch_v2_declarative_action(&target, &cap_action);
+            return;
+        }
         let id = target.id();
         if id == "v8-login-form" {
             ev.prevent_default();
@@ -6725,6 +7067,9 @@ mod wasm_entry {
         let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
             return;
         };
+        if capture_v2_declarative_control(&target) {
+            return;
+        }
         if target.id() == "v8-notify-binding-select" || target.id() == "v8-notify-send-binding" {
             if let Ok(val) = js_sys::Reflect::get(&target, &JsValue::from_str("value"))
                 && let Some(bid) = val.as_string()
@@ -6898,6 +7243,9 @@ mod wasm_entry {
                 let Some(el) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
                     return;
                 };
+                if capture_v2_declarative_control(&el) {
+                    return;
+                }
                 let eid = el.id();
                 if eid == "v8-input"
                     && let Some(ta) = el.dyn_ref::<HtmlTextAreaElement>()

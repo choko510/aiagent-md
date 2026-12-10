@@ -1041,6 +1041,7 @@ pub struct StudioV2Draft {
 /// Non-blocking Platform 2.0 backend command dispatched from the Desktop egui UI thread
 /// onto the background `ProductBridge` worker thread (`mpsc` channel).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum StudioV2Command {
     FetchState,
     Generate {
@@ -1122,15 +1123,103 @@ pub enum StudioV2Command {
         confirm_idempotency_key: String,
         message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
     },
+    FetchCapabilityReceipt {
+        operation_key: String,
+    },
 }
 
-/// Pending capability confirmation awaiting explicit user approval in Desktop Trusted Shell.
+/// Pending capability confirmation awaiting explicit user approval in Desktop Trusted Shell (R11-01 + R12-01/03).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesktopPendingCapabilityConfirmation {
     pub challenge: client_transport::customization_v2::CapabilityConfirmChallenge,
     pub original_payload: serde_json::Value,
     pub original_idempotency_key: String,
     pub message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
+    pub operation_id: String,
+    pub confirmation_generation: u64,
+    pub in_flight: bool,
+}
+
+impl DesktopPendingCapabilityConfirmation {
+    /// Returns the human-readable confirmation preview from the server challenge, or builds a
+    /// safe pure-Rust fallback preview so the user never sees a bare SHA-256 digest alone (R12-01).
+    #[must_use]
+    pub fn resolved_preview(&self) -> client_core::ConfirmationPreview {
+        if let Some(p) = &self.challenge.confirmation_preview {
+            let mut preview = client_core::ConfirmationPreview {
+                action_title: p.action_title.clone(),
+                summary: p.summary.clone(),
+                target: p.target.clone(),
+                destination: p.destination.clone(),
+                side_effects: p.side_effects.clone(),
+                risk_level: p.risk_level.clone(),
+                structured_fields: p
+                    .structured_fields
+                    .iter()
+                    .map(|f| client_core::ConfirmationPreviewField {
+                        label: f.label.clone(),
+                        value: f.value.clone(),
+                    })
+                    .collect(),
+                capability_id: if p.capability_id.trim().is_empty() {
+                    self.challenge.capability_id.clone()
+                } else {
+                    p.capability_id.clone()
+                },
+                extension_id: if p.extension_id.trim().is_empty() {
+                    self.challenge.extension_id.clone()
+                } else {
+                    p.extension_id.clone()
+                },
+                payload_sha256: if p.payload_sha256.trim().is_empty() {
+                    self.challenge.payload_sha256.clone()
+                } else {
+                    p.payload_sha256.clone()
+                },
+            };
+            if preview.action_title.trim().is_empty() || preview.summary.trim().is_empty() {
+                let fallback = client_core::build_fallback_confirmation_preview(
+                    &self.challenge.capability_id,
+                    &self.challenge.extension_id,
+                    &self.original_payload,
+                    &self.challenge.payload_sha256,
+                );
+                if preview.action_title.trim().is_empty() {
+                    preview.action_title = fallback.action_title;
+                }
+                if preview.summary.trim().is_empty() {
+                    preview.summary = fallback.summary;
+                }
+                if preview.side_effects.is_empty() {
+                    preview.side_effects = fallback.side_effects;
+                }
+            }
+            return preview;
+        }
+        client_core::build_fallback_confirmation_preview(
+            &self.challenge.capability_id,
+            &self.challenge.extension_id,
+            &self.original_payload,
+            &self.challenge.payload_sha256,
+        )
+    }
+
+    /// Returns the stable logical operation ID (`Idempotency-Key`) for this capability operation (R12-03).
+    #[must_use]
+    pub fn stable_operation_id(&self) -> &str {
+        if !self.operation_id.trim().is_empty() {
+            &self.operation_id
+        } else if let Some(op) = self
+            .challenge
+            .operation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            op
+        } else {
+            &self.original_idempotency_key
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1422,10 +1511,25 @@ pub fn execute_studio_v2_command(
             confirm_idempotency_key,
             message_scope_key,
         } => {
-            let confirm_req = CapabilityConfirmRequest::from(challenge);
+            let stable_op_id = challenge
+                .operation_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(original_idempotency_key.as_str())
+                .to_string();
+            let mut confirm_req = CapabilityConfirmRequest::from(challenge);
+            if confirm_req.operation_id.is_none() && !stable_op_id.is_empty() {
+                confirm_req.operation_id = Some(stable_op_id.clone());
+            }
             let confirm_resp = client
                 .confirm_capability(&confirm_req, Some(confirm_idempotency_key.as_str()))
                 .map_err(|e| e.to_string())?;
+            let retry_op_id = confirm_resp
+                .operation_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(stable_op_id.as_str())
+                .to_string();
             let retry_req = CapabilityExecuteV2Request {
                 extension_id: challenge.extension_id.clone(),
                 release_sha256: challenge.artifact_sha256.clone(),
@@ -1435,11 +1539,11 @@ pub fn execute_studio_v2_command(
                 artifact_sha256: Some(challenge.artifact_sha256.clone()),
                 config_revision: challenge.config_revision,
                 revocation_epoch: challenge.revocation_epoch,
-                idempotency_key: Some(original_idempotency_key.clone()),
+                idempotency_key: Some(retry_op_id.clone()),
                 approval_binding_sha256: None,
             };
             let exec_resp = client
-                .execute_capability(&retry_req, Some(original_idempotency_key.as_str()))
+                .execute_capability(&retry_req, Some(retry_op_id.as_str()))
                 .map_err(|e| e.to_string())?;
             Ok(StudioV2CommandOutcome {
                 operation: "capability.execute".to_string(),
@@ -1447,6 +1551,7 @@ pub fn execute_studio_v2_command(
                     "status": exec_resp.status,
                     "extensionId": challenge.extension_id,
                     "capabilityId": challenge.capability_id,
+                    "operationId": retry_op_id,
                     "output": exec_resp.output,
                     "error": exec_resp.error,
                     "retryAllowed": exec_resp.retry_allowed,
@@ -1454,6 +1559,13 @@ pub fn execute_studio_v2_command(
                 }),
             })
         }
+        StudioV2Command::FetchCapabilityReceipt { operation_key } => client
+            .get_capability_receipt(operation_key)
+            .map(|payload| StudioV2CommandOutcome {
+                operation: "capability.receipt".to_string(),
+                payload,
+            })
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -1495,6 +1607,8 @@ pub struct DesktopStudioV2Controller {
     pub interactive_bisect_step: Option<BisectSessionStep>,
     pub last_ddmin_outcome: Option<DdminOutcome>,
     pub pending_capability_confirmation: Option<DesktopPendingCapabilityConfirmation>,
+    pub confirmation_guard:
+        client_core::PendingConfirmationState<DesktopPendingCapabilityConfirmation>,
     pub extension_data_models: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     pub message_scoped_bindings: BTreeMap<
         String,
@@ -1550,6 +1664,7 @@ impl DesktopStudioV2Controller {
             interactive_bisect_step: None,
             last_ddmin_outcome: None,
             pending_capability_confirmation: None,
+            confirmation_guard: client_core::PendingConfirmationState::default(),
             extension_data_models: BTreeMap::new(),
             message_scoped_bindings: BTreeMap::new(),
         };
@@ -2027,24 +2142,45 @@ impl DesktopStudioV2Controller {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let operation_id = challenge
+                    .operation_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(original_idempotency_key.as_str())
+                    .to_string();
                 let message_scope_key = payload.get("messageScopeKey").and_then(|v| {
                     serde_json::from_value::<client_ui_model::MessageExtensionScopeKey>(v.clone())
                         .ok()
                 });
-                self.status_message = Some(format!(
-                    "Confirmation required for {} ({})",
-                    challenge.capability_id, challenge.extension_id
-                ));
-                self.pending_capability_confirmation = Some(DesktopPendingCapabilityConfirmation {
-                    challenge,
+                let pending = DesktopPendingCapabilityConfirmation {
+                    challenge: challenge.clone(),
                     original_payload,
                     original_idempotency_key,
                     message_scope_key,
-                });
+                    operation_id,
+                    confirmation_generation: 0,
+                    in_flight: false,
+                };
+                match self.open_pending_confirmation(pending) {
+                    Ok(_) => {
+                        self.status_message = Some(format!(
+                            "Confirmation required for {} ({})",
+                            challenge.capability_id, challenge.extension_id
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!(
+                            "Ignored concurrent confirmation for {} ({}): {err}",
+                            challenge.capability_id, challenge.extension_id
+                        ));
+                    }
+                }
             }
             return;
         }
         if outcome.operation == "capability.execute" {
+            let gen_now = self.confirmation_guard.generation();
+            let _ = self.confirmation_guard.complete(gen_now);
             self.pending_capability_confirmation = None;
             let ext_id = payload
                 .get("extensionId")
@@ -2292,8 +2428,51 @@ impl DesktopStudioV2Controller {
         ));
     }
 
+    /// Opens a new pending capability confirmation under the monotonic generation guard (R12-01).
+    /// Rejects overwriting an already active confirmation dialog.
+    pub fn open_pending_confirmation(
+        &mut self,
+        mut pending: DesktopPendingCapabilityConfirmation,
+    ) -> Result<u64, client_core::ConfirmationGuardError> {
+        let next_gen = self.confirmation_guard.generation().saturating_add(1);
+        pending.confirmation_generation = next_gen;
+        pending.in_flight = false;
+        let generation = self.confirmation_guard.open(pending.clone())?;
+        self.pending_capability_confirmation = Some(pending);
+        Ok(generation)
+    }
+
+    /// Marks the active confirmation as in-flight, preventing double-confirm clicks (R12-01).
+    pub fn begin_confirm_pending_capability(
+        &mut self,
+        expected_generation: u64,
+    ) -> Result<DesktopPendingCapabilityConfirmation, client_core::ConfirmationGuardError> {
+        let mut confirmed = self
+            .confirmation_guard
+            .begin_confirm(expected_generation)?
+            .clone();
+        confirmed.in_flight = true;
+        if let Some(active) = self.pending_capability_confirmation.as_mut() {
+            active.in_flight = true;
+        }
+        Ok(confirmed)
+    }
+
+    /// Cancels and clears the active confirmation dialog cleanly (R12-01).
+    pub fn cancel_pending_confirmation(&mut self) -> Option<DesktopPendingCapabilityConfirmation> {
+        self.pending_capability_confirmation = None;
+        self.confirmation_guard.cancel()
+    }
+
     pub fn apply_server_error(&mut self, error_message: &str) {
         self.pending_operation = None;
+        if self.confirmation_guard.is_in_flight() {
+            let gen_now = self.confirmation_guard.generation();
+            let _ = self.confirmation_guard.fail_in_flight(gen_now);
+            if let Some(active) = self.pending_capability_confirmation.as_mut() {
+                active.in_flight = false;
+            }
+        }
         self.status_message = Some(format!("Platform 2.0 request failed: {error_message}"));
     }
 

@@ -315,6 +315,42 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRecordRenderTele
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRecordRenderPhaseTelemetry<
+    'caller,
+>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    ext_id: JString<'caller>,
+    ir_or_html_ms: jni::sys::jdouble,
+    dom_apply_ms: jni::sys::jdouble,
+    frame_ms: jni::sys::jdouble,
+    now_ms: jlong,
+    is_background: jni::sys::jboolean,
+    is_low_power: jni::sys::jboolean,
+    is_os_stall: jni::sys::jboolean,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let ext: String = ext_id.try_to_string(env)?;
+            let out = crate::record_render_phase_telemetry_json(
+                decode_handle(handle),
+                &ext,
+                ir_or_html_ms,
+                dom_apply_ms,
+                frame_ms,
+                now_ms.max(0) as u64,
+                is_background == JNI_TRUE,
+                is_low_power == JNI_TRUE,
+                is_os_stall == JNI_TRUE,
+            );
+            JString::from_str(env, out)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::decode_handle;

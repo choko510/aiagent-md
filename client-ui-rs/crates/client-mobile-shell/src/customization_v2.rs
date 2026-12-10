@@ -19,12 +19,15 @@ use crate::navigation::{
     MIN_ANDROID_TAP_TARGET_DP, MIN_IOS_TAP_TARGET_PT, MIN_MOBILE_WEB_TAP_TARGET_PX, MobilePlatform,
     SafeAreaInsets,
 };
-use client_core::{ExtensionHost, all_reference_extensions};
+use client_core::{
+    ConfirmationGuardError, ConfirmationPreview, DeclarativeFormStore, ExtensionHost,
+    PendingConfirmationState, all_reference_extensions, build_fallback_confirmation_preview,
+};
 use client_theme::{
-    ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog, GlobalWatchdogBudget,
-    ProtectedShellTokens, ResolvedThemeV2, SemanticTokensV2, TelemetryContextFlags,
-    TelemetrySampleOutcome, ThemeLayerPatchV2, WatchdogState, WatchdogTelemetrySampler,
-    resolve_theme_v2, to_cssom_properties,
+    ExtensionQuota, ExtensionRenderPhaseTiming, ExtensionUsageSample, ExtensionWatchdog,
+    GlobalWatchdogBudget, ProtectedShellTokens, ResolvedThemeV2, SemanticTokensV2,
+    TelemetryContextFlags, TelemetrySampleOutcome, ThemeLayerPatchV2, WatchdogState,
+    WatchdogTelemetrySampler, resolve_theme_v2, to_cssom_properties,
 };
 use client_view_model::escape_html;
 use client_view_model::html_surface::{
@@ -269,6 +272,44 @@ pub struct MobilePendingCapabilityConfirmation {
     pub chat_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_preview: Option<ConfirmationPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_session_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub confirmation_generation: u64,
+}
+
+impl MobilePendingCapabilityConfirmation {
+    /// Returns the server-supplied human-readable confirmation preview or synthesizes a
+    /// pure-Rust fallback preview so Trusted Shell dialogs never show a bare SHA-256 hash alone.
+    #[must_use]
+    pub fn resolved_preview(&self) -> ConfirmationPreview {
+        if let Some(preview) = &self.confirmation_preview
+            && !preview.action_title.trim().is_empty()
+        {
+            return preview.clone();
+        }
+        let payload = serde_json::from_str::<serde_json::Value>(&self.original_payload_json)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        build_fallback_confirmation_preview(
+            &self.capability_id,
+            &self.extension_id,
+            &payload,
+            &self.payload_sha256,
+        )
+    }
+
+    /// Returns the stable logical `operation_id` (`Idempotency-Key`) for this confirmation flow.
+    #[must_use]
+    pub fn stable_operation_id(&self) -> &str {
+        self.operation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.idempotency_key.as_str())
+    }
 }
 
 /// Permitted read-only message context passed when rendering per-message slots
@@ -306,6 +347,10 @@ pub struct MobileCustomizationV2State {
     #[serde(skip)]
     pub message_scoped_bindings:
         BTreeMap<String, BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
+    #[serde(skip)]
+    pub confirmation_guard: PendingConfirmationState<MobilePendingCapabilityConfirmation>,
+    #[serde(skip)]
+    pub form_store: DeclarativeFormStore,
     #[serde(skip)]
     pub watchdog: ExtensionWatchdog,
     #[serde(skip)]
@@ -388,6 +433,8 @@ impl MobileCustomizationV2State {
             rendered_surfaces: BTreeMap::new(),
             extension_data_models: BTreeMap::new(),
             message_scoped_bindings: BTreeMap::new(),
+            confirmation_guard: PendingConfirmationState::new(),
+            form_store: DeclarativeFormStore::new(),
             watchdog: ExtensionWatchdog::new(
                 ExtensionQuota::default(),
                 GlobalWatchdogBudget::default(),
@@ -449,7 +496,16 @@ impl MobileCustomizationV2State {
                         Some(contrib.slot),
                     );
                     let key = format!("{}::{}", manifest.extension_id, contrib.id);
-                    rendered_surfaces.insert(key, render_shared_surface_v2_html(surf, &render_ctx));
+                    let raw_html = render_shared_surface_v2_html(surf, &render_ctx);
+                    rendered_surfaces.insert(
+                        key,
+                        annotate_declarative_surface_html(
+                            &raw_html,
+                            &surf.surface_id,
+                            &manifest.extension_id,
+                            None,
+                        ),
+                    );
                 }
 
                 contributions.push(MobileExtensionContribution {
@@ -566,6 +622,149 @@ impl MobileCustomizationV2State {
             }
         }
         outcome
+    }
+
+    /// Records per-extension real phase timing (`ir_or_html_ms`, `dom_apply_ms`, `frame_ms`)
+    /// into `ExtensionWatchdog` without equal-split attribution across extensions (R12-05).
+    pub fn record_render_phase_telemetry(
+        &mut self,
+        ext_id: &str,
+        timing: ExtensionRenderPhaseTiming,
+        now_ms: u64,
+        is_background: bool,
+        is_low_power: bool,
+        is_os_stall: bool,
+    ) -> TelemetrySampleOutcome {
+        let flags = TelemetryContextFlags {
+            is_background,
+            is_low_power,
+            is_os_stall,
+        };
+        let outcome = self.telemetry_sampler.record_extension_phase_sample(
+            &mut self.watchdog,
+            ext_id,
+            now_ms,
+            timing,
+            flags,
+        );
+        if outcome == TelemetrySampleOutcome::Recorded(WatchdogState::Quarantined) {
+            for ext in &mut self.extensions {
+                if ext.extension_id == ext_id {
+                    ext.quarantined = true;
+                    ext.enabled = false;
+                }
+            }
+            for contrib in &mut self.contributions {
+                if contrib.extension_id == ext_id {
+                    contrib.enabled = false;
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Opens a pending capability confirmation guarded by monotonic generation + active-dialog lock (R12-01).
+    pub fn open_pending_confirmation(
+        &mut self,
+        mut pending: MobilePendingCapabilityConfirmation,
+    ) -> Result<u64, ConfirmationGuardError> {
+        // Keep guard synchronized if legacy callers set `pending_confirmation` directly.
+        if self.confirmation_guard.active().is_none()
+            && let Some(existing) = self.pending_confirmation.clone()
+        {
+            let _ = self.confirmation_guard.open(existing);
+        }
+        let next_gen = self.confirmation_guard.generation().saturating_add(1);
+        pending.confirmation_generation = next_gen;
+        let generation = self.confirmation_guard.open(pending.clone())?;
+        self.pending_confirmation = Some(pending);
+        Ok(generation)
+    }
+
+    /// Marks the active pending confirmation as in-flight, rejecting double-confirm clicks and
+    /// mismatched challenge IDs or stale generations (R12-01).
+    pub fn begin_confirm_capability(
+        &mut self,
+        challenge_id: &str,
+    ) -> Result<MobilePendingCapabilityConfirmation, String> {
+        if self.confirmation_guard.active().is_none()
+            && let Some(existing) = self.pending_confirmation.clone()
+        {
+            let _ = self.confirmation_guard.open(existing);
+        }
+        let expected_gen = self.confirmation_guard.generation();
+        let active = self
+            .confirmation_guard
+            .active()
+            .ok_or_else(|| "no_pending_capability_confirmation".to_string())?;
+        if challenge_id.trim().is_empty() || active.challenge_id != challenge_id.trim() {
+            return Err("capability_challenge_id_mismatch".to_string());
+        }
+        let confirmed = self
+            .confirmation_guard
+            .begin_confirm(expected_gen)
+            .map_err(|e| match e {
+                ConfirmationGuardError::ConfirmAlreadyInFlight { .. } => {
+                    "capability_confirm_already_in_flight".to_string()
+                }
+                other => other.to_string(),
+            })?
+            .clone();
+        self.pending_confirmation = Some(confirmed.clone());
+        Ok(confirmed)
+    }
+
+    /// Completes the pending confirmation if `generation` matches the active dialog.
+    pub fn complete_pending_confirmation(
+        &mut self,
+        generation: u64,
+    ) -> Result<MobilePendingCapabilityConfirmation, ConfirmationGuardError> {
+        let item = self.confirmation_guard.complete(generation)?;
+        self.pending_confirmation = None;
+        Ok(item)
+    }
+
+    /// Cancels the active confirmation and advances generation so stale async responses are rejected.
+    pub fn cancel_pending_confirmation(&mut self) -> Option<MobilePendingCapabilityConfirmation> {
+        let taken = self.confirmation_guard.cancel();
+        let legacy = self.pending_confirmation.take();
+        taken.or(legacy)
+    }
+
+    /// Writes a scoped declarative form input value into `self.form_store` (R12-02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_declarative_form_input(
+        &mut self,
+        surface_id: &str,
+        extension_id: &str,
+        node_id: &str,
+        field_name: &str,
+        message_scope: Option<&str>,
+        action_id: Option<&str>,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        self.form_store.set_field(
+            surface_id,
+            extension_id,
+            node_id,
+            field_name,
+            message_scope,
+            action_id,
+            value,
+        )
+    }
+
+    /// Collects scoped declarative form inputs for `(surface_id, extension_id, action_id, message_scope)` (R12-02).
+    #[must_use]
+    pub fn collect_declarative_form_inputs(
+        &self,
+        surface_id: &str,
+        extension_id: &str,
+        action_id: Option<&str>,
+        message_scope: Option<&str>,
+    ) -> BTreeMap<String, serde_json::Value> {
+        self.form_store
+            .collect_form_inputs(surface_id, extension_id, action_id, message_scope)
     }
 
     /// Recovers and re-enables a single quarantined extension cleanly.
@@ -1042,8 +1241,10 @@ fn render_extension_card(
     let overflow_attr = if in_overflow { "true" } else { "false" };
     let _ = writeln!(
         html,
-        "      <article class=\"ext-card\" data-extension-id=\"{}\" data-contribution-id=\"{}\" data-slot-id=\"{}\" data-adaptive-mode=\"{}\" data-overflow=\"{overflow_attr}\" role=\"article\" aria-label=\"{}\">",
+        "      <article class=\"ext-card\" data-extension-id=\"{}\" data-v2-extension-id=\"{}\" data-v2-surface-id=\"{}\" data-contribution-id=\"{}\" data-slot-id=\"{}\" data-adaptive-mode=\"{}\" data-overflow=\"{overflow_attr}\" role=\"article\" aria-label=\"{}\">",
         escape_html(&contrib.extension_id),
+        escape_html(&contrib.extension_id),
+        escape_html(&contrib.contribution_id),
         escape_html(&contrib.contribution_id),
         escape_html(&contrib.slot),
         mode.as_str(),
@@ -1079,9 +1280,10 @@ fn render_extension_card(
         let act_id = contrib.action_id.as_deref().unwrap_or("invoke");
         let _ = writeln!(
             html,
-            "        <button type=\"button\" class=\"touch-target ext-action-btn\" data-action=\"invoke_extension_action\" data-v2-action=\"capability_v2_execute\" data-extension-id=\"{}\" data-v2-extension-id=\"{}\" data-action-id=\"{}\" data-v2-action-id=\"{}\" data-capability=\"{}\" data-v2-capability=\"{}\" data-requires-confirmation=\"{confirm_attr}\" aria-label=\"{}\">{}</button>",
+            "        <button type=\"button\" class=\"touch-target ext-action-btn\" data-action=\"invoke_extension_action\" data-v2-action=\"capability_v2_execute\" data-extension-id=\"{}\" data-v2-extension-id=\"{}\" data-v2-surface-id=\"{}\" data-action-id=\"{}\" data-v2-action-id=\"{}\" data-capability=\"{}\" data-v2-capability=\"{}\" data-requires-confirmation=\"{confirm_attr}\" aria-label=\"{}\">{}</button>",
             escape_html(&contrib.extension_id),
             escape_html(&contrib.extension_id),
+            escape_html(&contrib.contribution_id),
             escape_html(act_id),
             escape_html(act_id),
             escape_html(cap_attr),
@@ -1210,26 +1412,178 @@ pub fn render_mobile_slot_anchor_html(state: &MobileCustomizationV2State, slot: 
     html
 }
 
+/// Enriches rendered declarative UI IR surface HTML with `data-v2-surface-id`,
+/// `data-v2-extension-id`, `data-v2-node-id`, `data-v2-action-id`, and optional
+/// `data-v2-message-id` attributes so mobile WebView bridges bind all form inputs
+/// cleanly without reference-extension hardcoding (R12-02).
+#[must_use]
+pub fn annotate_declarative_surface_html(
+    surface_html: &str,
+    surface_id: &str,
+    extension_id: &str,
+    message_id: Option<&str>,
+) -> String {
+    let surf_esc = escape_html(surface_id);
+    let ext_esc = escape_html(extension_id);
+    let msg_attr = message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!(r#" data-v2-message-id="{}""#, escape_html(m)))
+        .unwrap_or_default();
+    let scope_attrs = format!(
+        r#"data-v2-ext="{ext_esc}" data-v2-extension-id="{ext_esc}" data-v2-surface-id="{surf_esc}"{msg_attr}"#
+    );
+    surface_html
+        .replace(&format!(r#"data-v2-ext="{ext_esc}""#), &scope_attrs)
+        .replace(r#"data-node-id=""#, r#"data-v2-node-id=""#)
+        .replace(r#"data-v2-ext-action=""#, r#"data-v2-action-id=""#)
+}
+
+/// Renders a single mobile slot anchor container while measuring real per-extension HTML render
+/// time (`ir_or_html_ms`) individually — zero equal-split attribution (R12-05).
+pub fn render_mobile_slot_anchor_html_timed(
+    state: &mut MobileCustomizationV2State,
+    slot: &str,
+    now_ms: u64,
+    flags: TelemetryContextFlags,
+) -> String {
+    let mode = adaptive_mode_for_slot(slot);
+    let role = mode.aria_role();
+    let slot_esc = escape_html(slot);
+    let mut html = String::with_capacity(256);
+    let _ = writeln!(
+        html,
+        r#"<div class="mobile-slot-anchor" data-slot-anchor="{slot_esc}" data-adaptive-mode="{}" role="{role}" aria-label="Anchor {slot_esc}">"#,
+        mode.as_str()
+    );
+    if !state.safe_mode.active {
+        let contribs: Vec<MobileExtensionContribution> = state
+            .contributions
+            .iter()
+            .filter(|c| {
+                c.enabled
+                    && c.slot == slot
+                    && !state.watchdog.is_extension_quarantined(&c.extension_id)
+            })
+            .take(MOBILE_MAX_VISIBLE_CONTRIBUTIONS)
+            .cloned()
+            .collect();
+        let mut timings: Vec<(String, f64)> = Vec::with_capacity(contribs.len());
+        for contrib in &contribs {
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = std::time::Instant::now();
+            render_extension_card(&mut html, contrib, mode, false, &state.rendered_surfaces);
+            #[cfg(not(target_arch = "wasm32"))]
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(target_arch = "wasm32")]
+            let elapsed_ms = 0.0;
+            timings.push((contrib.extension_id.clone(), elapsed_ms));
+        }
+        for (ext_id, ir_or_html_ms) in timings {
+            let _ = state.record_render_phase_telemetry(
+                &ext_id,
+                ExtensionRenderPhaseTiming::new(ir_or_html_ms, 0.0, 0.0),
+                now_ms,
+                flags.is_background,
+                flags.is_low_power,
+                flags.is_os_stall,
+            );
+        }
+    }
+    html.push_str("</div>");
+    html
+}
+
 /// Renders the Trusted Shell capability confirmation dialog when `state.pending_confirmation`
-/// is set (R11-01). Marked `data-protected-shell="true"` so extensions can never override it.
+/// is set (R11-01 + R12-01). Marked `data-protected-shell="true"` so extensions can never override it.
 #[must_use]
 pub fn render_mobile_capability_confirm_modal_html(state: &MobileCustomizationV2State) -> String {
     let Some(ch) = &state.pending_confirmation else {
         return String::new();
     };
-    let mut html = String::with_capacity(512);
+    let preview = ch.resolved_preview();
+    let in_flight = state.confirmation_guard.is_in_flight();
+    let disabled_attr = if in_flight { " disabled" } else { "" };
+    let confirm_btn_text = if in_flight {
+        "Confirming..."
+    } else {
+        "Confirm"
+    };
+    let generation = ch
+        .confirmation_generation
+        .max(state.confirmation_guard.generation());
+
+    let mut html = String::with_capacity(1024);
     let _ = writeln!(
         html,
-        r#"  <section id="v8-capability-confirm-modal" class="protected-confirm-modal" role="alertdialog" aria-modal="true" aria-label="Confirm Extension Capability" data-protected-shell="true" data-capability-confirm-modal="true" data-challenge-id="{}">"#,
-        escape_html(&ch.challenge_id)
+        r#"  <section id="v8-capability-confirm-modal" class="protected-confirm-modal" role="alertdialog" aria-modal="true" aria-label="Confirm Extension Capability" data-protected-shell="true" data-capability-confirm-modal="true" data-challenge-id="{}" data-confirm-generation="{generation}" data-confirm-in-flight="{in_flight}" data-risk-level="{}">"#,
+        escape_html(&ch.challenge_id),
+        escape_html(&preview.risk_level),
     );
-    let _ = writeln!(html, "    <h2>Confirm Extension Action</h2>");
+    let _ = writeln!(
+        html,
+        r#"    <h2 class="confirm-action-title">{}</h2>"#,
+        escape_html(&preview.action_title)
+    );
+    let summary_text = if !preview.summary.trim().is_empty() {
+        preview.summary.as_str()
+    } else {
+        ch.summary.as_str()
+    };
     let _ = writeln!(
         html,
         r#"    <p class="confirm-summary">{}</p>"#,
-        escape_html(&ch.summary)
+        escape_html(summary_text)
     );
-    let _ = writeln!(html, r#"    <dl class="confirm-meta">"#);
+    let _ = writeln!(html, r#"    <dl class="confirm-preview-meta">"#);
+    if !preview.target.trim().is_empty() {
+        let _ = writeln!(
+            html,
+            r#"      <dt>Target</dt><dd data-confirm-target="true">{}</dd>"#,
+            escape_html(&preview.target)
+        );
+    }
+    if !preview.destination.trim().is_empty() {
+        let _ = writeln!(
+            html,
+            r#"      <dt>Destination</dt><dd data-confirm-destination="true">{}</dd>"#,
+            escape_html(&preview.destination)
+        );
+    }
+    if !preview.risk_level.trim().is_empty() {
+        let _ = writeln!(
+            html,
+            r#"      <dt>Risk Level</dt><dd data-confirm-risk-level="{}">{}</dd>"#,
+            escape_html(&preview.risk_level),
+            escape_html(&preview.risk_level)
+        );
+    }
+    for field in &preview.structured_fields {
+        let _ = writeln!(
+            html,
+            r#"      <dt>{}</dt><dd data-confirm-field="{}">{}</dd>"#,
+            escape_html(&field.label),
+            escape_html(&field.label),
+            escape_html(&field.value)
+        );
+    }
+    let _ = writeln!(html, "    </dl>");
+
+    if !preview.side_effects.is_empty() {
+        let _ = writeln!(
+            html,
+            r#"    <div class="confirm-side-effects"><strong>Side Effects</strong><ul role="list">"#
+        );
+        for effect in &preview.side_effects {
+            let _ = writeln!(html, r#"      <li>{}</li>"#, escape_html(effect));
+        }
+        let _ = writeln!(html, "    </ul></div>");
+    }
+
+    let _ = writeln!(
+        html,
+        r#"    <details class="confirm-technical-ref"><summary>Technical Verification</summary><dl class="confirm-meta">"#
+    );
     let _ = writeln!(
         html,
         r#"      <dt>Extension</dt><dd data-confirm-extension-id="{}">{}</dd>"#,
@@ -1254,10 +1608,10 @@ pub fn render_mobile_capability_confirm_modal_html(state: &MobileCustomizationV2
         escape_html(&ch.artifact_sha256),
         escape_html(&ch.artifact_sha256)
     );
-    let _ = writeln!(html, "    </dl>");
+    let _ = writeln!(html, "    </dl></details>");
     let _ = writeln!(
         html,
-        r#"    <div class="confirm-actions"><button type="button" class="touch-target confirm-approve-btn" data-v2-action="confirm_capability_v2" data-challenge-id="{}" aria-label="Confirm capability">Confirm</button><button type="button" class="touch-target confirm-cancel-btn" data-v2-action="cancel_capability_confirm_v2" data-challenge-id="{}" aria-label="Cancel capability">Cancel</button></div>"#,
+        r#"    <div class="confirm-actions"><button type="button" class="touch-target confirm-approve-btn" data-v2-action="confirm_capability_v2" data-challenge-id="{}" data-confirm-generation="{generation}" aria-label="Confirm capability"{disabled_attr}>{confirm_btn_text}</button><button type="button" class="touch-target confirm-cancel-btn" data-v2-action="cancel_capability_confirm_v2" data-challenge-id="{}" data-confirm-generation="{generation}" aria-label="Cancel capability">Cancel</button></div>"#,
         escape_html(&ch.challenge_id),
         escape_html(&ch.challenge_id)
     );

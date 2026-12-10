@@ -686,6 +686,7 @@ def create_app(
             row = await asyncio.to_thread(get_db().one, "SELECT * FROM agent.resolve_api_token(%s)", (h,))
             if row is None:
                 raise HTTPException(401, "unauthenticated")
+            request.state.auth_session_binding = sha256_bytes(f"bearer:{h}".encode())
             return Scope(row["tenant_id"], row["user_id"], row["workspace_id"])
 
         raw_cookie = request.cookies.get(_SESSION_COOKIE)
@@ -702,6 +703,7 @@ def create_app(
             expected_csrf = str(row["csrf_token"])
             if not csrf_hdr or not hmac.compare_digest(csrf_hdr, expected_csrf):
                 raise HTTPException(403, detail={"error": "CSRF_INVALID"})
+        request.state.auth_session_binding = sha256_bytes(f"session:{s_hash}".encode())
         return Scope(row["tenant_id"], row["user_id"], row["workspace_id"])
 
     S = Annotated[Scope, Depends(scope)]

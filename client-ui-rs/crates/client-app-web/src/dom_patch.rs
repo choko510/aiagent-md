@@ -184,6 +184,31 @@ impl DomPatchRegion {
                 | Self::TakeoverBadge
         )
     }
+
+    /// Maps Platform 2.0 slot regions to their canonical [`client_transport::client_ui_model::SlotId`].
+    #[must_use]
+    pub const fn v2_slot_id(self) -> Option<client_transport::client_ui_model::SlotId> {
+        use client_transport::client_ui_model::SlotId;
+        match self {
+            Self::SlotNavigationItems => Some(SlotId::NavigationItems),
+            Self::SlotChatHeaderActions => Some(SlotId::ChatHeaderActions),
+            Self::SlotChatHeaderWidgets => Some(SlotId::ChatHeaderWidgets),
+            Self::SlotChatMessageActions => Some(SlotId::ChatMessageActions),
+            Self::SlotChatMessageFooter => Some(SlotId::ChatMessageFooter),
+            Self::SlotComposerActions => Some(SlotId::ComposerActions),
+            Self::SlotComposerShortcuts => Some(SlotId::ComposerShortcuts),
+            Self::SlotWorkspacePanels => Some(SlotId::WorkspacePanels),
+            Self::SlotWorkspaceDashboard => Some(SlotId::WorkspaceDashboard),
+            Self::SlotHomeWidgets => Some(SlotId::HomeWidgets),
+            Self::SlotHomeLayout => Some(SlotId::HomeLayout),
+            Self::SlotSettingsSections => Some(SlotId::SettingsSections),
+            Self::SlotMobileBottomNavigation => Some(SlotId::MobileBottomNavigation),
+            Self::SlotAppRoutes => Some(SlotId::AppRoutes),
+            Self::SlotCommandPalette => Some(SlotId::CommandPalette),
+            Self::SlotNotificationsItems => Some(SlotId::NotificationsItems),
+            _ => None,
+        }
+    }
 }
 
 /// Element visibility (`hidden` attribute) and data-attribute patch state.

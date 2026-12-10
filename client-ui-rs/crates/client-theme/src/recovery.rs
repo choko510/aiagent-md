@@ -641,6 +641,47 @@ pub struct ExtensionUsageSample {
     pub is_foreground: bool,
 }
 
+/// Per-extension real render timing split by execution phase (R12-05).
+///
+/// Eliminates equal-split (`total_ms / n_extensions`) attribution across extensions
+/// sharing a slot or frame: when `ir_or_html_ms + dom_apply_ms > 0.0`, only this
+/// extension's own measured work is attributed, never another extension's stall in `frame_ms`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtensionRenderPhaseTiming {
+    pub ir_or_html_ms: f64,
+    pub dom_apply_ms: f64,
+    pub frame_ms: f64,
+}
+
+impl ExtensionRenderPhaseTiming {
+    #[must_use]
+    pub const fn new(ir_or_html_ms: f64, dom_apply_ms: f64, frame_ms: f64) -> Self {
+        Self {
+            ir_or_html_ms,
+            dom_apply_ms,
+            frame_ms,
+        }
+    }
+
+    /// Computes the real render time attributed strictly to this extension.
+    #[must_use]
+    pub fn effective_render_ms(&self) -> f64 {
+        if !self.ir_or_html_ms.is_finite()
+            || !self.dom_apply_ms.is_finite()
+            || !self.frame_ms.is_finite()
+        {
+            return f64::MAX;
+        }
+        let own_phase_ms = self.ir_or_html_ms.max(0.0) + self.dom_apply_ms.max(0.0);
+        if own_phase_ms > 0.0 {
+            own_phase_ms
+        } else {
+            self.frame_ms.max(0.0)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionHealthRecord {
@@ -651,6 +692,8 @@ pub struct ExtensionHealthRecord {
     pub last_render_ms: f64,
     pub last_events_per_sec: u32,
     pub background_suspended: bool,
+    #[serde(default)]
+    pub last_phase_timing: ExtensionRenderPhaseTiming,
 }
 
 impl Default for ExtensionHealthRecord {
@@ -663,6 +706,7 @@ impl Default for ExtensionHealthRecord {
             last_render_ms: 0.0,
             last_events_per_sec: 0,
             background_suspended: false,
+            last_phase_timing: ExtensionRenderPhaseTiming::default(),
         }
     }
 }
@@ -856,6 +900,40 @@ impl ExtensionWatchdog {
         self.record_sample(ext_id, sample)
     }
 
+    /// Records a per-extension real phase timing sample (`ir_or_html_ms`, `dom_apply_ms`, `frame_ms`)
+    /// into the watchdog while excluding background, low-power, and OS-stall frames from blame (R12-05).
+    pub fn record_extension_phase_sample(
+        &mut self,
+        ext_id: &str,
+        timing: ExtensionRenderPhaseTiming,
+        flags: TelemetryContextFlags,
+    ) -> WatchdogState {
+        self.record_extension_phase_sample_with_counts(ext_id, timing, 1, 0, flags)
+    }
+
+    /// Records a per-extension real phase timing sample along with actual rendered node and
+    /// expression-op counts for that specific extension (R12-05).
+    pub fn record_extension_phase_sample_with_counts(
+        &mut self,
+        ext_id: &str,
+        timing: ExtensionRenderPhaseTiming,
+        nodes: usize,
+        expr_ops: usize,
+        flags: TelemetryContextFlags,
+    ) -> WatchdogState {
+        let rec = self.records.entry(ext_id.to_string()).or_default();
+        rec.last_phase_timing = timing;
+        let sample = ExtensionUsageSample {
+            nodes,
+            expr_ops,
+            render_ms: timing.effective_render_ms(),
+            events_per_sec: 0,
+            crashed: false,
+            is_foreground: !flags.is_background,
+        };
+        self.record_sample_with_flags(ext_id, sample, flags)
+    }
+
     /// Returns `true` if `ext_id` is currently quarantined by the watchdog.
     pub fn is_extension_quarantined(&self, ext_id: &str) -> bool {
         self.records
@@ -1037,6 +1115,48 @@ impl WatchdogTelemetrySampler {
         }
         self.total_recorded = self.total_recorded.saturating_add(1);
         let state = watchdog.record_sample_with_flags(ext_id, sample, flags);
+        TelemetrySampleOutcome::Recorded(state)
+    }
+
+    /// Records a throttled per-extension real phase timing sample into `watchdog` (R12-05).
+    pub fn record_extension_phase_sample(
+        &mut self,
+        watchdog: &mut ExtensionWatchdog,
+        ext_id: &str,
+        now_ms: u64,
+        timing: ExtensionRenderPhaseTiming,
+        flags: TelemetryContextFlags,
+    ) -> TelemetrySampleOutcome {
+        self.record_extension_phase_sample_with_counts(
+            watchdog, ext_id, now_ms, timing, 1, 0, flags,
+        )
+    }
+
+    /// Records a throttled per-extension real phase timing sample with explicit node/op counts (R12-05).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_extension_phase_sample_with_counts(
+        &mut self,
+        watchdog: &mut ExtensionWatchdog,
+        ext_id: &str,
+        now_ms: u64,
+        timing: ExtensionRenderPhaseTiming,
+        nodes: usize,
+        expr_ops: usize,
+        flags: TelemetryContextFlags,
+    ) -> TelemetrySampleOutcome {
+        if flags.should_skip_blame() || !watchdog.app_visible {
+            self.total_env_skipped = self.total_env_skipped.saturating_add(1);
+            let _ = watchdog
+                .record_extension_phase_sample_with_counts(ext_id, timing, nodes, expr_ops, flags);
+            return TelemetrySampleOutcome::SkippedNonForegroundOrStall;
+        }
+        if !self.should_sample(ext_id, now_ms) {
+            self.total_throttled_skipped = self.total_throttled_skipped.saturating_add(1);
+            return TelemetrySampleOutcome::ThrottledSkipped;
+        }
+        self.total_recorded = self.total_recorded.saturating_add(1);
+        let state = watchdog
+            .record_extension_phase_sample_with_counts(ext_id, timing, nodes, expr_ops, flags);
         TelemetrySampleOutcome::Recorded(state)
     }
 

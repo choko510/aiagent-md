@@ -27,10 +27,13 @@ pub use browser_observe::{
 };
 pub use capability_engine::{
     ActionDenyReason, ActionEngine, ActionExecutionContext, ActionOutcome, ActionScope, ActionStep,
-    ApprovalIntentBinding, ApprovalTier, BusEvent, CapabilityExecutionTarget, CapabilityRegistryV2,
-    CapabilitySpecV2, EVENT_DEDUP_RING_CAPACITY, EventBusError, EventBusV2, ExtensionKvStore,
-    KvEntry, KvError, LocalUiActionEffect, MAX_EVENTS_PER_SEC_PER_EXT, MultiStepAction,
-    PublishOutcome, StepExecutionResult, apply_capability_result_to_bindings,
+    ApprovalIntentBinding, ApprovalTier, BusEvent, CapabilityExecutionTarget,
+    CapabilityOperationIdentity, CapabilityRegistryV2, CapabilitySpecV2, ConfirmationGuardError,
+    ConfirmationPreview, ConfirmationPreviewField, DeclarativeActionScopeKey,
+    DeclarativeFormFieldKey, DeclarativeFormStore, EVENT_DEDUP_RING_CAPACITY, EventBusError,
+    EventBusV2, ExtensionKvStore, KvEntry, KvError, LocalUiActionEffect,
+    MAX_EVENTS_PER_SEC_PER_EXT, MultiStepAction, PendingConfirmationState, PublishOutcome,
+    StepExecutionResult, apply_capability_result_to_bindings, build_fallback_confirmation_preview,
     build_typed_capability_payload, is_forbidden_payload_key, is_local_ui_capability,
     resolve_capability_execution_target,
 };
@@ -41,6 +44,7 @@ pub use chat::{
     RunStateApplyOutcome, ScrollAnchor, StreamCursor, StreamDeltaInput, StreamingRunBuffer,
     VirtualWindow, VirtualizerState, estimate_message_height,
 };
+pub use client_theme::ExtensionRenderPhaseTiming;
 pub use compatibility::{
     CascadeDisableImpact, CompatibilityDiagnostic, CompatibilityEngine, CompositionContext,
     CompositionPlan, ConflictCategory, DiagnosticSeverity, ExtensionCandidate,

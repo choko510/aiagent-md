@@ -60,6 +60,7 @@ pub fn save_persisted_ui_state(dir: &Path, state: &PersistedDesktopUiState) {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum BridgeCommand {
     ConnectAndSync {
         session_epoch: u64,

@@ -407,6 +407,21 @@ pub enum AndroidCommand {
         challenge_id: String,
     },
     CancelCapabilityConfirmV2,
+    SetDeclarativeFormInputV2 {
+        surface_id: String,
+        extension_id: String,
+        node_id: String,
+        #[serde(default)]
+        field_name: String,
+        #[serde(default)]
+        action_id: Option<String>,
+        #[serde(default)]
+        message_id: Option<String>,
+        value_json: String,
+    },
+    FetchCapabilityReceiptV2 {
+        operation_key: String,
+    },
     Logout,
 }
 
@@ -2183,11 +2198,36 @@ impl AndroidAppSession {
                     .filter(serde_json::Value::is_object)
                     .unwrap_or_else(|| serde_json::json!({}));
                 let input_map = input_val.as_object().cloned().unwrap_or_default();
-                let mut form_inputs = std::collections::BTreeMap::new();
+                let surface_id = input_map
+                    .get("surfaceId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let action_id = input_map
+                    .get("actionId")
+                    .and_then(serde_json::Value::as_str);
+                let msg_id_scope = input_map
+                    .get("messageId")
+                    .and_then(serde_json::Value::as_str);
+                let mut form_inputs = if !surface_id.is_empty() {
+                    self.customization_v2.collect_declarative_form_inputs(
+                        surface_id,
+                        ext_id,
+                        action_id,
+                        msg_id_scope,
+                    )
+                } else {
+                    std::collections::BTreeMap::new()
+                };
                 for (k, v) in &input_map {
                     if !matches!(
                         k.as_str(),
-                        "chatId" | "channelId" | "messageId" | "messageText" | "messageRole"
+                        "chatId"
+                            | "channelId"
+                            | "messageId"
+                            | "messageText"
+                            | "messageRole"
+                            | "surfaceId"
+                            | "actionId"
                     ) {
                         form_inputs.insert(k.clone(), v.clone());
                     }
@@ -2288,12 +2328,11 @@ impl AndroidAppSession {
             }
             AndroidCommand::ConfirmCapabilityV2 { challenge_id } => {
                 let cid = challenge_id.trim();
-                let Some(pending) = self.customization_v2.pending_confirmation.clone() else {
-                    return self.err_response("no_pending_capability_confirmation".to_owned());
+                let pending = match self.customization_v2.begin_confirm_capability(cid) {
+                    Ok(p) => p,
+                    Err(err) => return self.err_response(err),
                 };
-                if cid.is_empty() || pending.challenge_id != cid {
-                    return self.err_response("capability_challenge_id_mismatch".to_owned());
-                }
+                let stable_op_id = pending.stable_operation_id().to_owned();
                 let confirm_req = client_transport::CapabilityConfirmRequest {
                     challenge_id: pending.challenge_id,
                     extension_id: pending.extension_id,
@@ -2303,6 +2342,7 @@ impl AndroidAppSession {
                     payload_sha256: pending.payload_sha256,
                     config_revision: pending.config_revision,
                     revocation_epoch: pending.revocation_epoch,
+                    operation_id: (!stable_op_id.is_empty()).then_some(stable_op_id),
                 };
                 let body = serde_json::to_string(&confirm_req).unwrap_or_else(|_| "{}".to_owned());
                 self.enqueue_v2_request(
@@ -2316,10 +2356,50 @@ impl AndroidAppSession {
                 self.ok_response(true, 1)
             }
             AndroidCommand::CancelCapabilityConfirmV2 => {
-                self.customization_v2.pending_confirmation = None;
+                let _ = self.customization_v2.cancel_pending_confirmation();
                 self.customization_v2.studio.status_message =
                     "Capability confirmation cancelled by user.".to_owned();
                 self.ok_response(true, 0)
+            }
+            AndroidCommand::SetDeclarativeFormInputV2 {
+                surface_id,
+                extension_id,
+                node_id,
+                field_name,
+                action_id,
+                message_id,
+                value_json,
+            } => {
+                let val: serde_json::Value = serde_json::from_str(&value_json)
+                    .unwrap_or_else(|_| serde_json::Value::String(value_json.clone()));
+                let fname = if field_name.trim().is_empty() {
+                    node_id.as_str()
+                } else {
+                    field_name.as_str()
+                };
+                match self.customization_v2.set_declarative_form_input(
+                    &surface_id,
+                    &extension_id,
+                    &node_id,
+                    fname,
+                    message_id.as_deref(),
+                    action_id.as_deref(),
+                    val,
+                ) {
+                    Ok(()) => self.ok_response(false, 0),
+                    Err(err) => self.err_response(format!("declarative_form_input_rejected:{err}")),
+                }
+            }
+            AndroidCommand::FetchCapabilityReceiptV2 { operation_key } => {
+                let key = operation_key.trim();
+                if key.is_empty() {
+                    return self.err_response("capability_receipt_operation_key_required".to_owned());
+                }
+                let path = client_transport::customization_v2::route_capability_idempotency_receipt(key);
+                self.enqueue_v2_request("capability_v2_receipt", "GET", &path, None);
+                self.customization_v2.studio.status_message =
+                    format!("Pending server response: GET {path}");
+                self.ok_response(true, 1)
             }
             AndroidCommand::Logout => {
                 let current_epoch = self.state.session.scope.session_epoch;
@@ -3147,32 +3227,82 @@ impl AndroidAppSession {
                 .get("messageId")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            self.customization_v2.studio.status_message = format!(
-                "Confirmation required: {} ({})",
-                challenge.capability_id, challenge.extension_id
-            );
-            self.customization_v2.pending_confirmation =
-                Some(client_mobile_shell::MobilePendingCapabilityConfirmation {
-                    challenge_id: challenge.challenge_id,
-                    extension_id: challenge.extension_id,
-                    capability_id: challenge.capability_id,
-                    release_id: challenge.release_id,
-                    artifact_sha256: challenge.artifact_sha256,
-                    payload_sha256: challenge.payload_sha256,
-                    config_revision: challenge.config_revision,
-                    revocation_epoch: challenge.revocation_epoch,
-                    expires_at: challenge.expires_at,
-                    summary: challenge.summary,
-                    original_payload_json: orig_payload.to_string(),
-                    idempotency_key: orig_idem,
-                    session_epoch: self.state.session.scope.session_epoch,
-                    chat_id,
-                    message_id,
-                });
+            let preview =
+                challenge
+                    .confirmation_preview
+                    .as_ref()
+                    .map(|p| client_core::ConfirmationPreview {
+                        action_title: p.action_title.clone(),
+                        summary: p.summary.clone(),
+                        target: p.target.clone(),
+                        destination: p.destination.clone(),
+                        side_effects: p.side_effects.clone(),
+                        risk_level: p.risk_level.clone(),
+                        structured_fields: p
+                            .structured_fields
+                            .iter()
+                            .map(|f| client_core::ConfirmationPreviewField {
+                                label: f.label.clone(),
+                                value: f.value.clone(),
+                            })
+                            .collect(),
+                        capability_id: p.capability_id.clone(),
+                        extension_id: p.extension_id.clone(),
+                        payload_sha256: p.payload_sha256.clone(),
+                    });
+            let stable_op_id = challenge
+                .operation_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!orig_idem.is_empty()).then_some(orig_idem.clone()));
+            let pending = client_mobile_shell::MobilePendingCapabilityConfirmation {
+                challenge_id: challenge.challenge_id,
+                extension_id: challenge.extension_id.clone(),
+                capability_id: challenge.capability_id.clone(),
+                release_id: challenge.release_id,
+                artifact_sha256: challenge.artifact_sha256,
+                payload_sha256: challenge.payload_sha256,
+                config_revision: challenge.config_revision,
+                revocation_epoch: challenge.revocation_epoch,
+                expires_at: challenge.expires_at,
+                summary: challenge.summary,
+                original_payload_json: orig_payload.to_string(),
+                idempotency_key: orig_idem,
+                session_epoch: self.state.session.scope.session_epoch,
+                chat_id,
+                message_id,
+                confirmation_preview: preview,
+                auth_session_binding: challenge.auth_session_binding,
+                operation_id: stable_op_id,
+                confirmation_generation: 0,
+            };
+            match self.customization_v2.open_pending_confirmation(pending) {
+                Ok(_) => {
+                    self.customization_v2.studio.status_message = format!(
+                        "Confirmation required: {} ({})",
+                        challenge.capability_id, challenge.extension_id
+                    );
+                }
+                Err(err) => {
+                    self.customization_v2.studio.status_message = format!(
+                        "Ignored concurrent confirmation for {} ({}): {err}",
+                        challenge.capability_id, challenge.extension_id
+                    );
+                }
+            }
             return Ok(());
         }
 
         if !(200..300).contains(&response.status) {
+            if req.operation == "confirm_capability_v2"
+                && self.customization_v2.confirmation_guard.is_in_flight()
+            {
+                let gen_now = self.customization_v2.confirmation_guard.generation();
+                let _ = self
+                    .customization_v2
+                    .confirmation_guard
+                    .fail_in_flight(gen_now);
+            }
             self.customization_v2.studio.status_message =
                 format!("Server rejected {} (HTTP {})", req.path, response.status);
             return Err(format!("server_http_error:{}", response.status));
@@ -3391,9 +3521,17 @@ impl AndroidAppSession {
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| "missing_confirmation_token".to_owned())?
                     .to_owned();
-                let Some(pending) = self.customization_v2.pending_confirmation.take() else {
+                let gen_now = self.customization_v2.confirmation_guard.generation();
+                let Ok(pending) = self.customization_v2.complete_pending_confirmation(gen_now)
+                else {
                     return Err("missing_pending_capability_confirmation".to_owned());
                 };
+                let stable_op_id = parsed
+                    .get("operationId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| pending.stable_operation_id().to_owned());
                 let orig_payload: serde_json::Value =
                     serde_json::from_str(&pending.original_payload_json)
                         .unwrap_or_else(|_| serde_json::json!({}));
@@ -3406,7 +3544,7 @@ impl AndroidAppSession {
                     artifact_sha256: Some(pending.artifact_sha256),
                     config_revision: pending.config_revision,
                     revocation_epoch: pending.revocation_epoch,
-                    idempotency_key: Some(pending.idempotency_key),
+                    idempotency_key: Some(stable_op_id),
                     approval_binding_sha256: None,
                 };
                 let body = serde_json::to_string(&retry_req).unwrap_or_else(|_| "{}".to_owned());
@@ -3419,8 +3557,17 @@ impl AndroidAppSession {
                 self.customization_v2.studio.status_message =
                     "Confirmation accepted; executing capability with single-use token.".to_owned();
             }
+            "capability_v2_receipt" => {
+                let status = parsed
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                self.customization_v2.studio.status_message =
+                    format!("Capability receipt status: {status}");
+            }
             "capability_v2_execute" => {
-                self.customization_v2.pending_confirmation = None;
+                let gen_now = self.customization_v2.confirmation_guard.generation();
+                let _ = self.customization_v2.complete_pending_confirmation(gen_now);
                 let orig_req: serde_json::Value = req
                     .body_json
                     .as_deref()
@@ -3810,6 +3957,48 @@ pub fn record_render_telemetry_json(
         let outcome = session.customization_v2.record_render_telemetry(
             ext_id,
             render_ms,
+            now_ms,
+            is_background,
+            is_low_power,
+            is_os_stall,
+        );
+        let safe_mode = session.customization_v2.watchdog.is_global_safe_mode()
+            || session.customization_v2.safe_mode.active;
+        serde_json::json!({
+            "ok": true,
+            "outcome": outcome,
+            "quarantined": session.customization_v2.watchdog.is_extension_quarantined(ext_id),
+            "safeMode": safe_mode,
+            "globalSafeMode": safe_mode,
+        })
+        .to_string()
+    })
+    .unwrap_or_else(|| {
+        serde_json::json!({"ok": false, "error": "invalid_session_handle"}).to_string()
+    })
+}
+
+/// Records per-extension phase-accurate render telemetry (`ir_or_html_ms`, `dom_apply_ms`,
+/// `frame_ms`) into `ExtensionWatchdog` without equal-split cross-blame (R12-05).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn record_render_phase_telemetry_json(
+    handle: u64,
+    ext_id: &str,
+    ir_or_html_ms: f64,
+    dom_apply_ms: f64,
+    frame_ms: f64,
+    now_ms: u64,
+    is_background: bool,
+    is_low_power: bool,
+    is_os_stall: bool,
+) -> String {
+    with_session(handle, |session| {
+        let timing =
+            client_theme::ExtensionRenderPhaseTiming::new(ir_or_html_ms, dom_apply_ms, frame_ms);
+        let outcome = session.customization_v2.record_render_phase_telemetry(
+            ext_id,
+            timing,
             now_ms,
             is_background,
             is_low_power,

@@ -14,10 +14,11 @@ pub use customization_v2::{
     MOBILE_MIN_TOUCH_TARGET_PX, MobileAdaptiveMode, MobileCustomizationV2State,
     MobileExtensionContribution, MobileExtensionManagerEntry, MobileMessageSlotContext,
     MobilePendingCapabilityConfirmation, MobileSafeModeState, MobileStudioV2State,
-    MobileThemeV2Env, MobileV2ApplySummary, adaptive_mode_for_slot, is_protected_slot_target,
-    min_touch_target_px_for, render_mobile_capability_confirm_modal_html,
-    render_mobile_customization_v2_html, render_mobile_message_slots_html,
-    render_mobile_slot_anchor_html, theme_v2_cssom_json, theme_v2_cssom_properties,
+    MobileThemeV2Env, MobileV2ApplySummary, adaptive_mode_for_slot,
+    annotate_declarative_surface_html, is_protected_slot_target, min_touch_target_px_for,
+    render_mobile_capability_confirm_modal_html, render_mobile_customization_v2_html,
+    render_mobile_message_slots_html, render_mobile_slot_anchor_html,
+    render_mobile_slot_anchor_html_timed, theme_v2_cssom_json, theme_v2_cssom_properties,
     theme_v2_root_css_vars,
 };
 pub use dom_patch::{

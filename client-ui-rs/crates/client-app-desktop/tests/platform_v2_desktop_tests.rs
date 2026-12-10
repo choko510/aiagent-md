@@ -603,3 +603,149 @@ fn r11_desktop_consent_challenge_per_message_scoping_and_watchdog_telemetry() {
     assert!(shell.recover_quarantined_extension("ext.context-meter"));
     assert!(!shell.watchdog.is_extension_quarantined("ext.context-meter"));
 }
+
+#[test]
+fn r12_desktop_confirmation_guard_form_store_and_multi_extension_watchdog() {
+    use client_app_desktop::shell::{
+        DesktopPlatformV2ShellState, render_desktop_capability_confirm_modal,
+    };
+    use client_app_desktop::studio_panel::{DesktopStudioV2Controller, StudioV2CommandOutcome};
+    use client_theme::ExtensionRenderPhaseTiming;
+
+    let mut ctrl = DesktopStudioV2Controller::new_with_reference_extensions();
+
+    let ch1 = serde_json::json!({
+        "status": "confirmation_required",
+        "challenge": {
+            "challengeId": "chg-desk-r12-1",
+            "extensionId": "ext.context-meter",
+            "capabilityId": "chat.context.compact",
+            "artifactSha256": "a".repeat(64),
+            "payloadSha256": "b".repeat(64),
+            "expiresAt": "2026-12-09T23:00:00Z",
+            "summary": "Compact chat",
+            "operationId": "desktop-op-stable-1",
+            "confirmationPreview": {
+                "actionTitle": "Compact Active Chat",
+                "summary": "Summarizes old turns",
+                "target": "chat-1",
+                "destination": "Backend Context Store",
+                "sideEffects": ["Compresses history"],
+                "riskLevel": "medium"
+            }
+        },
+        "originalPayload": {"chatId": "chat-1"},
+        "originalIdempotencyKey": "desktop-op-stable-1"
+    });
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.confirmation_required".to_string(),
+        payload: ch1,
+    });
+    let active = ctrl
+        .pending_capability_confirmation
+        .as_ref()
+        .expect("active confirmation");
+    assert_eq!(active.stable_operation_id(), "desktop-op-stable-1");
+    assert_eq!(
+        active.resolved_preview().action_title,
+        "Compact Active Chat"
+    );
+
+    let ch2 = serde_json::json!({
+        "status": "confirmation_required",
+        "challenge": {
+            "challengeId": "chg-desk-r12-2",
+            "extensionId": "ext.other",
+            "capabilityId": "chat.send",
+            "artifactSha256": "c".repeat(64),
+            "payloadSha256": "d".repeat(64),
+            "expiresAt": "2026-12-09T23:00:00Z",
+            "summary": "Other action"
+        },
+        "originalPayload": {},
+        "originalIdempotencyKey": "desktop-op-2"
+    });
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.confirmation_required".to_string(),
+        payload: ch2,
+    });
+    assert_eq!(
+        ctrl.pending_capability_confirmation
+            .as_ref()
+            .unwrap()
+            .challenge
+            .challenge_id,
+        "chg-desk-r12-1"
+    );
+
+    let gen1 = ctrl
+        .pending_capability_confirmation
+        .as_ref()
+        .unwrap()
+        .confirmation_generation;
+    let _ = ctrl.begin_confirm_pending_capability(gen1).expect("begin");
+    assert!(ctrl.begin_confirm_pending_capability(gen1).is_err());
+
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = render_desktop_capability_confirm_modal(
+            ui.ctx(),
+            &ctrl.pending_capability_confirmation,
+        );
+    });
+    out.textures_delta.clear();
+
+    let mut shell = DesktopPlatformV2ShellState::default();
+    shell
+        .set_declarative_form_input(
+            "surf-1",
+            "ext.forms",
+            "field_a",
+            "query",
+            Some("act_a"),
+            None,
+            serde_json::json!("alpha"),
+        )
+        .expect("set a");
+    shell
+        .set_declarative_form_input(
+            "surf-1",
+            "ext.forms",
+            "field_b",
+            "query",
+            Some("act_b"),
+            None,
+            serde_json::json!("beta"),
+        )
+        .expect("set b");
+    assert_eq!(
+        shell
+            .collect_scoped_form_inputs("surf-1", "ext.forms", Some("act_a"), None)
+            .get("query"),
+        Some(&serde_json::json!("alpha"))
+    );
+    assert_eq!(
+        shell
+            .collect_scoped_form_inputs("surf-1", "ext.forms", Some("act_b"), None)
+            .get("query"),
+        Some(&serde_json::json!("beta"))
+    );
+
+    for step in 0..8u64 {
+        let ts = 2000 + step * 250;
+        let _ = shell.record_extension_phase_telemetry(
+            "ext.context-meter",
+            ExtensionRenderPhaseTiming::new(94.0, 4.0, 102.0),
+            ts,
+            10,
+        );
+        let _ = shell.record_extension_phase_telemetry(
+            "ext.quick-prompts",
+            ExtensionRenderPhaseTiming::new(1.1, 0.3, 102.0),
+            ts,
+            10,
+        );
+    }
+    assert!(shell.watchdog.is_extension_quarantined("ext.context-meter"));
+    assert!(!shell.watchdog.is_extension_quarantined("ext.quick-prompts"));
+}

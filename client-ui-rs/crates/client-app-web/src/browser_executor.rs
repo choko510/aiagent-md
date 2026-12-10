@@ -6578,9 +6578,30 @@ pub mod wasm_net {
         spawn_v2_mutation_and_refresh("install-pkg", path, body, with_ctrl, patch_ui);
     }
 
-    /// Spawns `POST /v1/ui/v2/capabilities/execute` using typed R11-01 confirmationToken flow
-    /// (zero bare `userConfirmed: true`), handling HTTP 409 `USER_CONFIRMATION_REQUIRED` challenges
-    /// by opening the Trusted Shell confirmation modal and reflecting 2xx results into isolated bindings.
+    /// Generates a new logical `CapabilityOperationIdentity` with a stable `operation_id`
+    /// distinct from any future `confirmation_token` (R12-03).
+    #[must_use]
+    pub fn create_v2_operation_identity(
+        extension_id: &str,
+        capability_id: &str,
+        release_sha256: &str,
+        payload: &serde_json::Value,
+    ) -> client_core::CapabilityOperationIdentity {
+        let now_us = (crate::customization_v2_ui::monotonic_now_ms() * 1000.0).max(0.0) as u64;
+        let idem_src =
+            format!("{extension_id}:{capability_id}:{release_sha256}:{payload}:{now_us}");
+        let op_id = format!("v2-op-{}", &sha256_hex(idem_src.as_bytes())[..24]);
+        client_core::CapabilityOperationIdentity::new(op_id).unwrap_or_else(|_| {
+            client_core::CapabilityOperationIdentity {
+                operation_id: format!("v2-op-{now_us}"),
+                confirmation_token: None,
+            }
+        })
+    }
+
+    /// Spawns `POST /v1/ui/v2/capabilities/execute` using ONE stable `operation_id` (`Idempotency-Key`)
+    /// separated from `confirmationToken` (R12-03), opening the concurrency-protected human-readable
+    /// Trusted Shell confirmation modal on HTTP 409 (R12-01), and reflecting 2xx results into isolated bindings.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_v2_capability_execute(
         extension_id: String,
@@ -6589,11 +6610,18 @@ pub mod wasm_net {
         config_revision: Option<i64>,
         revocation_epoch: u64,
         payload: serde_json::Value,
-        confirmation_token: Option<String>,
+        operation_identity: client_core::CapabilityOperationIdentity,
         message_scope: Option<client_transport::client_ui_model::MessageExtensionScopeKey>,
         with_ctrl: ControllerAccessor,
         patch_ui: fn(),
     ) {
+        if let Err(err) = operation_identity.validate_distinct() {
+            with_ctrl(&mut |c| {
+                c.customization_v2.fail_pending(&err);
+            });
+            patch_ui();
+            return;
+        }
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
                 return;
@@ -6603,25 +6631,21 @@ pub mod wasm_net {
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
+                c.customization_v2.last_operation_identity = Some(operation_identity.clone());
             });
 
-            let tok_salt = confirmation_token.as_deref().unwrap_or("unconfirmed");
-            let idem_src = format!(
-                "{extension_id}:{capability_id}:{release_sha256}:{}:{tok_salt}",
-                payload
-            );
-            let idem_key = format!("v2-cap-{}", &sha256_hex(idem_src.as_bytes())[..20]);
+            let stable_op_id = operation_identity.operation_id.clone();
 
             let req_dto = client_transport::CapabilityExecuteV2Request {
                 extension_id: extension_id.clone(),
                 release_sha256: release_sha256.clone(),
                 capability_id: capability_id.clone(),
                 payload: payload.clone(),
-                confirmation_token: confirmation_token.clone(),
+                confirmation_token: operation_identity.confirmation_token.clone(),
                 artifact_sha256: Some(release_sha256.clone()),
                 config_revision,
                 revocation_epoch: Some(revocation_epoch as i64),
-                idempotency_key: Some(idem_key.clone()),
+                idempotency_key: Some(stable_op_id.clone()),
                 approval_binding_sha256: None,
             };
             let Ok(body_json) = serde_json::to_string(&req_dto) else {
@@ -6633,8 +6657,13 @@ pub mod wasm_net {
                 return;
             };
             let path = client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE;
-            match build_v2_post_request(&origin, path, csrf.as_deref(), body_json, Some(&idem_key))
-            {
+            match build_v2_post_request(
+                &origin,
+                path,
+                csrf.as_deref(),
+                body_json,
+                Some(&stable_op_id),
+            ) {
                 Ok(req) => match execute_api_text(&req).await {
                     Ok((status, raw_body)) if (200..300).contains(&status) => {
                         let val = serde_json::from_str::<serde_json::Value>(&raw_body)
@@ -6653,7 +6682,15 @@ pub mod wasm_net {
                             {
                                 return;
                             }
-                            c.customization_v2.pending_confirmation = None;
+                            if let Some(active) =
+                                c.customization_v2.pending_confirmation_state.active()
+                                && active.operation_identity.operation_id == stable_op_id
+                            {
+                                let active_gen =
+                                    c.customization_v2.active_confirmation_generation();
+                                let _ =
+                                    c.customization_v2.complete_pending_confirmation(active_gen);
+                            }
                             if let Err(err) = c.customization_v2.apply_capability_result(
                                 &extension_id,
                                 &capability_id,
@@ -6673,12 +6710,17 @@ pub mod wasm_net {
                                 if c.state.session.scope.session_epoch != epoch {
                                     return;
                                 }
-                                c.customization_v2.set_pending_confirmation(
-                                    challenge.clone(),
-                                    payload.clone(),
-                                    epoch,
-                                    message_scope.clone(),
-                                );
+                                if let Err(guard_err) =
+                                    c.customization_v2.open_pending_confirmation(
+                                        challenge.clone(),
+                                        payload.clone(),
+                                        epoch,
+                                        message_scope.clone(),
+                                        Some(stable_op_id.clone()),
+                                    )
+                                {
+                                    c.customization_v2.fail_pending(&guard_err.to_string());
+                                }
                             });
                             patch_ui();
                         } else {
@@ -6721,25 +6763,30 @@ pub mod wasm_net {
     }
 
     /// Spawns `POST /v1/ui/v2/capabilities/confirm` after explicit user click on `[data-v2-confirm-approve]`
-    /// in the Trusted Shell modal, then immediately re-executes `POST /v1/ui/v2/capabilities/execute`
-    /// with the returned single-use `confirmationToken` (R11-01).
-    pub fn spawn_v2_capability_confirm_and_execute(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+    /// in the Trusted Shell modal using `PendingConfirmationState` generation + in-flight locking (R12-01),
+    /// then re-executes `POST /v1/ui/v2/capabilities/execute` with the EXACT SAME `operation_id` (`Idempotency-Key`)
+    /// and the newly issued single-use `confirmationToken` (R12-03).
+    pub fn spawn_v2_capability_confirm_and_execute(
+        expected_generation: Option<u64>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
                 return;
             };
             let mut csrf = None;
             let mut epoch = 0u64;
+            let mut active_gen = 0u64;
             let mut pending_opt = None;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
-                if let Some(p) = c.customization_v2.pending_confirmation.as_mut()
-                    && !p.in_flight
-                {
-                    p.in_flight = true;
-                    p.error = None;
-                    pending_opt = Some(p.clone());
+                let target_gen = expected_generation
+                    .unwrap_or_else(|| c.customization_v2.active_confirmation_generation());
+                if let Ok(p) = c.customization_v2.begin_confirm_pending(target_gen) {
+                    active_gen = target_gen;
+                    pending_opt = Some(p);
                 }
             });
             let Some(pending) = pending_opt else {
@@ -6747,23 +6794,21 @@ pub mod wasm_net {
             };
             patch_ui();
 
-            let confirm_req = client_transport::CapabilityConfirmRequest::from(&pending.challenge);
-            let idem_key = format!(
-                "v2-cfm-{}",
-                &sha256_hex(pending.challenge.challenge_id.as_bytes())[..20]
-            );
+            let mut confirm_req =
+                client_transport::CapabilityConfirmRequest::from(&pending.challenge);
+            confirm_req.operation_id = Some(pending.operation_identity.operation_id.clone());
+            let confirm_idem_key = pending.operation_identity.operation_id.clone();
             let http_req = match client_transport::build_confirm_capability_request(
                 &confirm_req,
                 csrf.as_deref(),
-                Some(&idem_key),
+                Some(&confirm_idem_key),
             ) {
                 Ok(r) => r,
                 Err(err) => {
                     with_ctrl(&mut |c| {
-                        if let Some(p) = c.customization_v2.pending_confirmation.as_mut() {
-                            p.in_flight = false;
-                            p.error = Some(err.clone());
-                        }
+                        let _ = c
+                            .customization_v2
+                            .fail_pending_confirmation(active_gen, err.clone());
                     });
                     patch_ui();
                     return;
@@ -6775,7 +6820,7 @@ pub mod wasm_net {
                 &http_req.path,
                 csrf.as_deref(),
                 http_req.body_json,
-                Some(&idem_key),
+                Some(&confirm_idem_key),
             ) {
                 Ok(req) => {
                     match execute_api_json::<client_transport::CapabilityConfirmResponse>(&req)
@@ -6793,15 +6838,33 @@ pub mod wasm_net {
                             let cap_id = pending.challenge.capability_id.clone();
                             let payload = pending.payload.clone();
                             let scope = pending.message_scope.clone();
-                            let mut still_same_epoch = false;
+                            let confirmed_identity = match pending
+                                .operation_identity
+                                .with_confirmation_token(resp.confirmation_token)
+                            {
+                                Ok(id) => id,
+                                Err(err) => {
+                                    with_ctrl(&mut |c| {
+                                        let _ = c
+                                            .customization_v2
+                                            .fail_pending_confirmation(active_gen, err.clone());
+                                    });
+                                    patch_ui();
+                                    return;
+                                }
+                            };
+                            let mut approved_same_gen = false;
                             with_ctrl(&mut |c| {
-                                if c.state.session.scope.session_epoch == epoch {
-                                    still_same_epoch = true;
-                                    c.customization_v2.pending_confirmation = None;
+                                if c.state.session.scope.session_epoch == epoch
+                                    && c.customization_v2
+                                        .complete_pending_confirmation(active_gen)
+                                        .is_ok()
+                                {
+                                    approved_same_gen = true;
                                 }
                             });
                             patch_ui();
-                            if still_same_epoch {
+                            if approved_same_gen {
                                 spawn_v2_capability_execute(
                                     ext_id,
                                     sha,
@@ -6809,7 +6872,7 @@ pub mod wasm_net {
                                     cfg_rev,
                                     rev_epoch,
                                     payload,
-                                    Some(resp.confirmation_token),
+                                    confirmed_identity,
                                     scope,
                                     with_ctrl,
                                     patch_ui,
@@ -6817,19 +6880,27 @@ pub mod wasm_net {
                             }
                         }
                         Ok((status, _)) => {
+                            let msg = if status == 409 {
+                                "Confirmation rejected: session mismatch or expired challenge (HTTP 409)"
+                                    .to_string()
+                            } else {
+                                format!("Confirmation failed (HTTP {status})")
+                            };
                             with_ctrl(&mut |c| {
-                                if let Some(p) = c.customization_v2.pending_confirmation.as_mut() {
-                                    p.in_flight = false;
-                                    p.error = Some(format!("Confirmation failed (HTTP {status})"));
+                                if c.state.session.scope.session_epoch == epoch {
+                                    let _ = c
+                                        .customization_v2
+                                        .fail_pending_confirmation(active_gen, msg.clone());
                                 }
                             });
                             patch_ui();
                         }
                         Err(err) => {
                             with_ctrl(&mut |c| {
-                                if let Some(p) = c.customization_v2.pending_confirmation.as_mut() {
-                                    p.in_flight = false;
-                                    p.error = Some(err.clone());
+                                if c.state.session.scope.session_epoch == epoch {
+                                    let _ = c
+                                        .customization_v2
+                                        .fail_pending_confirmation(active_gen, err.clone());
                                 }
                             });
                             patch_ui();
@@ -6838,9 +6909,10 @@ pub mod wasm_net {
                 }
                 Err(err) => {
                     with_ctrl(&mut |c| {
-                        if let Some(p) = c.customization_v2.pending_confirmation.as_mut() {
-                            p.in_flight = false;
-                            p.error = Some(err.to_string());
+                        if c.state.session.scope.session_epoch == epoch {
+                            let _ = c
+                                .customization_v2
+                                .fail_pending_confirmation(active_gen, err.to_string());
                         }
                     });
                     patch_ui();
@@ -6849,9 +6921,45 @@ pub mod wasm_net {
         });
     }
 
+    /// Queries `GET /v1/idempotency/receipts/{operation_key}?operationName=ui.v2.capability`
+    /// using `client_transport::build_capability_receipt_request` to reconcile uncertain outcomes (R12-03).
+    pub fn spawn_v2_capability_receipt_lookup(
+        operation_key: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let Ok(receipt_req) = client_transport::build_capability_receipt_request(&operation_key)
+        else {
+            return;
+        };
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0u64;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let Ok(req) = build_v2_get_request(&origin, &receipt_req.path) else {
+                return;
+            };
+            if let Ok((status, raw_body)) = execute_api_text(&req).await
+                && (200..300).contains(&status)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_body)
+            {
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == epoch {
+                        c.customization_v2.last_capability_receipt = Some(val.clone());
+                    }
+                });
+                patch_ui();
+            }
+        });
+    }
+
     /// Automatically hydrates live read-only server capabilities (`context.usage.read`,
     /// `usage.summary.read`, `agent.task.read`) for active, non-quarantined extensions using
-    /// typed `ActionExecutionContext` payloads (R11-02 / R11-06).
+    /// typed `ActionExecutionContext` payloads populated from `DeclarativeFormStore` (R11-02 / R12-02 / R12-03).
     pub fn spawn_v2_hydrate_readonly_capabilities(with_ctrl: ControllerAccessor, patch_ui: fn()) {
         let mut jobs: Vec<(String, String, String, Option<i64>, u64, serde_json::Value)> =
             Vec::new();
@@ -6910,14 +7018,27 @@ pub mod wasm_net {
                     ) {
                         continue;
                     }
-                    let mut ctx = client_transport::client_ui_model::ActionExecutionContext {
+                    let surface_id = c
+                        .customization_v2
+                        .find_action_surface_id(&ext_id, cap)
+                        .unwrap_or_default();
+                    let mut scoped_inputs = c.customization_v2.collect_declarative_form_inputs(
+                        &surface_id,
+                        &ext_id,
+                        Some(cap),
+                        None,
+                    );
+                    if cap == "usage.summary.read" && !scoped_inputs.contains_key("window") {
+                        scoped_inputs.insert("window".to_string(), serde_json::json!("day"));
+                    }
+                    let ctx = client_transport::client_ui_model::ActionExecutionContext {
                         chat_id: chat_id.clone(),
                         channel_id: channel_id.clone(),
                         message_id: None,
                         message_text: None,
                         message_role: None,
                         composer_text: composer_text.clone(),
-                        form_inputs: BTreeMap::new(),
+                        form_inputs: scoped_inputs,
                         extension_local_state: c
                             .customization_v2
                             .extension_data_models
@@ -6925,10 +7046,6 @@ pub mod wasm_net {
                             .cloned()
                             .unwrap_or_default(),
                     };
-                    if cap == "usage.summary.read" {
-                        ctx.form_inputs
-                            .insert("window".to_string(), serde_json::json!("day"));
-                    }
                     if let Ok(client_core::CapabilityExecutionTarget::ServerCapability {
                         capability_id,
                         payload,
@@ -6951,8 +7068,18 @@ pub mod wasm_net {
         });
 
         for (ext_id, sha, cap_id, cfg_rev, rev_epoch, payload) in jobs {
+            let op_identity = create_v2_operation_identity(&ext_id, &cap_id, &sha, &payload);
             spawn_v2_capability_execute(
-                ext_id, sha, cap_id, cfg_rev, rev_epoch, payload, None, None, with_ctrl, patch_ui,
+                ext_id,
+                sha,
+                cap_id,
+                cfg_rev,
+                rev_epoch,
+                payload,
+                op_identity,
+                None,
+                with_ctrl,
+                patch_ui,
             );
         }
     }

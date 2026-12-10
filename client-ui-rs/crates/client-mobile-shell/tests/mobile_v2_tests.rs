@@ -313,6 +313,10 @@ fn r11_mobile_shell_per_message_slot_scoping_and_confirmation_modal_and_telemetr
         session_epoch: 1,
         chat_id: Some("chat-1".to_owned()),
         message_id: None,
+        confirmation_preview: None,
+        auth_session_binding: None,
+        operation_id: Some("mob-cap-1".to_owned()),
+        confirmation_generation: 0,
     });
     let v2_html = render_mobile_customization_v2_html(&state);
     assert!(v2_html.contains(r#"data-capability-confirm-modal="true""#));
@@ -341,4 +345,112 @@ fn r11_mobile_shell_per_message_slot_scoping_and_confirmation_modal_and_telemetr
     assert!(!state.watchdog.is_global_safe_mode());
     assert!(state.recover_quarantined_extension("ext.context-meter"));
     assert!(!state.watchdog.is_extension_quarantined("ext.context-meter"));
+}
+
+#[test]
+fn r12_mobile_shell_preview_modal_concurrency_form_scoping_and_multi_ext_watchdog() {
+    use client_core::{ConfirmationPreview, ConfirmationPreviewField};
+    use client_mobile_shell::{
+        MobileCustomizationV2State, MobilePendingCapabilityConfirmation, MobilePlatform,
+        annotate_declarative_surface_html, render_mobile_capability_confirm_modal_html,
+    };
+    use client_theme::ExtensionRenderPhaseTiming;
+
+    let mut state = MobileCustomizationV2State::default_for_platform(MobilePlatform::Ios);
+
+    let pending = MobilePendingCapabilityConfirmation {
+        challenge_id: "chg-r12-mob-1".to_owned(),
+        extension_id: "ext.context-meter".to_owned(),
+        capability_id: "chat.context.compact".to_owned(),
+        release_id: Some("rel-1".to_owned()),
+        artifact_sha256: "a".repeat(64),
+        payload_sha256: "b".repeat(64),
+        config_revision: Some(5),
+        revocation_epoch: Some(1),
+        expires_at: "2026-12-09T23:00:00Z".to_owned(),
+        summary: "Compact active context".to_owned(),
+        original_payload_json: r#"{"chatId":"chat-1"}"#.to_owned(),
+        idempotency_key: "op-mob-1".to_owned(),
+        session_epoch: 1,
+        chat_id: Some("chat-1".to_owned()),
+        message_id: None,
+        confirmation_preview: Some(ConfirmationPreview {
+            action_title: "Compact Chat Context".to_owned(),
+            summary: "Compresses older chat turns".to_owned(),
+            target: "chat-1".to_owned(),
+            destination: "Context Compactor".to_owned(),
+            side_effects: vec!["Replaces older messages with a summary".to_owned()],
+            risk_level: "medium".to_owned(),
+            structured_fields: vec![ConfirmationPreviewField {
+                label: "Chat".to_owned(),
+                value: "chat-1".to_owned(),
+            }],
+            capability_id: "chat.context.compact".to_owned(),
+            extension_id: "ext.context-meter".to_owned(),
+            payload_sha256: "b".repeat(64),
+        }),
+        auth_session_binding: Some("sess-1".to_owned()),
+        operation_id: Some("op-mob-1".to_owned()),
+        confirmation_generation: 0,
+    };
+    let gen1 = state
+        .open_pending_confirmation(pending.clone())
+        .expect("open");
+    assert_eq!(gen1, 1);
+    assert!(
+        state.open_pending_confirmation(pending).is_err(),
+        "cannot overwrite active dialog"
+    );
+
+    let modal_html = render_mobile_capability_confirm_modal_html(&state);
+    assert!(modal_html.contains("Compact Chat Context"));
+    assert!(modal_html.contains("Context Compactor"));
+    assert!(modal_html.contains("Replaces older messages with a summary"));
+    assert!(modal_html.contains(r#"data-confirm-generation="1""#));
+    assert!(!modal_html.contains("Confirming..."));
+
+    let _ = state
+        .begin_confirm_capability("chg-r12-mob-1")
+        .expect("begin");
+    assert!(
+        state.begin_confirm_capability("chg-r12-mob-1").is_err(),
+        "double-confirm blocked"
+    );
+    let modal_inflight = render_mobile_capability_confirm_modal_html(&state);
+    assert!(modal_inflight.contains("Confirming..."));
+    assert!(modal_inflight.contains(" disabled"));
+
+    let annotated = annotate_declarative_surface_html(
+        r#"<div data-v2-ext="ext.forms"><input data-node-id="n1" data-v2-ext-action="act1"/></div>"#,
+        "surf-1",
+        "ext.forms",
+        Some("msg-9"),
+    );
+    assert!(annotated.contains(r#"data-v2-surface-id="surf-1""#));
+    assert!(annotated.contains(r#"data-v2-extension-id="ext.forms""#));
+    assert!(annotated.contains(r#"data-v2-node-id="n1""#));
+    assert!(annotated.contains(r#"data-v2-action-id="act1""#));
+    assert!(annotated.contains(r#"data-v2-message-id="msg-9""#));
+
+    for step in 0..8u64 {
+        let ts = 1000 + step * 250;
+        let _ = state.record_render_phase_telemetry(
+            "ext.heavy",
+            ExtensionRenderPhaseTiming::new(95.0, 5.0, 105.0),
+            ts,
+            false,
+            false,
+            false,
+        );
+        let _ = state.record_render_phase_telemetry(
+            "ext.healthy",
+            ExtensionRenderPhaseTiming::new(1.0, 0.2, 105.0),
+            ts,
+            false,
+            false,
+            false,
+        );
+    }
+    assert!(state.watchdog.is_extension_quarantined("ext.heavy"));
+    assert!(!state.watchdog.is_extension_quarantined("ext.healthy"));
 }

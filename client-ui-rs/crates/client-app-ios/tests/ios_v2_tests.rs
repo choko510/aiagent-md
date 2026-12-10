@@ -830,3 +830,218 @@ fn r10_remediation_ios_scheme_csp_and_canonical_v2_wire_contracts() {
 
     unsafe { aiagent_ios_destroy_session(handle) };
 }
+
+#[test]
+fn r12_ios_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchdog() {
+    use client_app_ios::shell_html::render_ios_shell_js;
+    use client_app_ios::{
+        IosAction, IosSession, aiagent_ios_create_session, aiagent_ios_destroy_session,
+        aiagent_ios_free_string, aiagent_ios_record_render_phase_telemetry,
+    };
+    use std::ffi::{CStr, CString};
+
+    let js = render_ios_shell_js();
+    assert!(js.contains("set_declarative_form_input_v2"));
+    assert!(js.contains("data-v2-surface-id"));
+    assert!(js.contains("data-v2-node-id"));
+    assert!(js.contains("data-v2-action-id"));
+    assert!(js.contains("data-v2-message-id"));
+
+    let mut session = IosSession::new("https://spaces.example.com").unwrap();
+    let r_set = session.dispatch_json(
+        &serde_json::to_string(&IosAction::SetDeclarativeFormInputV2 {
+            surface_id: "surf-translate".to_owned(),
+            extension_id: "ext.message-translator".to_owned(),
+            node_id: "lang_select".to_owned(),
+            field_name: "targetLang".to_owned(),
+            action_id: Some("translate_btn".to_owned()),
+            message_id: Some("msg-1".to_owned()),
+            value_json: "\"ja\"".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(r_set.ok);
+
+    let r_exec = session.dispatch_json(
+        &serde_json::to_string(&IosAction::CapabilityV2Execute {
+            extension_id: "ext.message-translator".to_owned(),
+            capability: "chat.message.translate".to_owned(),
+            payload_json:
+                r#"{"surfaceId":"surf-translate","actionId":"translate_btn","messageText":"Hi"}"#
+                    .to_owned(),
+            message_id: Some("msg-1".to_owned()),
+        })
+        .unwrap(),
+    );
+    assert!(r_exec.ok);
+    let poll1 = session.poll_transport_requests();
+    let req1 = poll1.requests.last().expect("queued execute");
+    let body1: serde_json::Value = serde_json::from_str(req1.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body1["payload"]["targetLang"], "ja");
+    let initial_op_id = body1["idempotencyKey"].as_str().unwrap().to_owned();
+    assert!(initial_op_id.starts_with("ios-cap-op-"));
+
+    let ch_body = serde_json::json!({
+        "error": "USER_CONFIRMATION_REQUIRED",
+        "confirmationChallenge": {
+            "challengeId": "chg-ios-r12-1",
+            "extensionId": "ext.message-translator",
+            "capabilityId": "chat.message.translate",
+            "artifactSha256": "a".repeat(64),
+            "payloadSha256": "b".repeat(64),
+            "expiresAt": "2026-12-09T23:00:00Z",
+            "summary": "Translate message",
+            "operationId": initial_op_id,
+            "confirmationPreview": {
+                "actionTitle": "Translate Message",
+                "summary": "Translates msg-1 to Japanese",
+                "target": "msg-1",
+                "destination": "Translation API",
+                "sideEffects": ["Sends message text"],
+                "riskLevel": "low"
+            }
+        }
+    });
+    let _ = session.submit_transport_response(client_app_ios::IosTransportResponse {
+        identity: Some(req1.identity.clone()),
+        generation: req1.generation,
+        session_epoch: Some(req1.session_epoch),
+        request_id: req1.request_id.clone(),
+        status: 409,
+        headers: Default::default(),
+        body: Some(ch_body.to_string()),
+        error: None,
+    });
+    let _ = session.poll_events();
+    assert!(session.customization_v2.pending_confirmation.is_some());
+
+    let c1 = session.dispatch_json(
+        &serde_json::to_string(&IosAction::ConfirmCapabilityV2 {
+            challenge_id: "chg-ios-r12-1".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(c1.ok);
+    let c2 = session.dispatch_json(
+        &serde_json::to_string(&IosAction::ConfirmCapabilityV2 {
+            challenge_id: "chg-ios-r12-1".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(!c2.ok, "double-confirm must be rejected");
+
+    let poll_c = session.poll_transport_requests();
+    let req_c = poll_c.requests.last().expect("queued confirm");
+    let _ = session.submit_transport_response(client_app_ios::IosTransportResponse {
+        identity: Some(req_c.identity.clone()),
+        generation: req_c.generation,
+        session_epoch: Some(req_c.session_epoch),
+        request_id: req_c.request_id.clone(),
+        status: 200,
+        headers: Default::default(),
+        body: Some(
+            serde_json::json!({
+                "confirmationToken": "tok-ios-single-use",
+                "operationId": initial_op_id
+            })
+            .to_string(),
+        ),
+        error: None,
+    });
+    let _ = session.poll_events();
+
+    let poll_retry = session.poll_transport_requests();
+    let req_retry = poll_retry.requests.last().expect("queued retry execute");
+    let retry_body: serde_json::Value =
+        serde_json::from_str(req_retry.body.as_deref().unwrap()).unwrap();
+    assert_eq!(retry_body["idempotencyKey"], initial_op_id);
+    assert_eq!(retry_body["confirmationToken"], "tok-ios-single-use");
+
+    let r_rcpt = session.dispatch_json(
+        &serde_json::to_string(&IosAction::FetchCapabilityReceiptV2 {
+            operation_key: initial_op_id.clone(),
+        })
+        .unwrap(),
+    );
+    assert!(r_rcpt.ok);
+    let poll_rcpt = session.poll_transport_requests();
+    let req_rcpt = poll_rcpt.requests.last().expect("queued receipt");
+    assert_eq!(req_rcpt.method, "GET");
+    assert!(req_rcpt.url.ends_with(&format!(
+        "/v1/idempotency/receipts/{initial_op_id}?operationName=ui.v2.capability"
+    )));
+
+    let origin = CString::new("https://spaces.example.com").unwrap();
+    let ptr = unsafe { aiagent_ios_create_session(origin.as_ptr()) };
+    assert!(!ptr.is_null());
+    let heavy = CString::new("ext.heavy").unwrap();
+    let healthy = CString::new("ext.healthy").unwrap();
+    for step in 0..8u64 {
+        let ts = 2000 + step * 250;
+        let p1 = unsafe {
+            aiagent_ios_record_render_phase_telemetry(
+                ptr,
+                heavy.as_ptr(),
+                95.0,
+                4.0,
+                105.0,
+                false,
+                false,
+                false,
+                ts,
+            )
+        };
+        unsafe { aiagent_ios_free_string(p1) };
+        let p2 = unsafe {
+            aiagent_ios_record_render_phase_telemetry(
+                ptr,
+                healthy.as_ptr(),
+                1.0,
+                0.2,
+                105.0,
+                false,
+                false,
+                false,
+                ts,
+            )
+        };
+        unsafe { aiagent_ios_free_string(p2) };
+    }
+    let heavy_out_ptr = unsafe {
+        aiagent_ios_record_render_phase_telemetry(
+            ptr,
+            heavy.as_ptr(),
+            95.0,
+            4.0,
+            105.0,
+            false,
+            false,
+            false,
+            6000,
+        )
+    };
+    let heavy_json: serde_json::Value =
+        serde_json::from_str(unsafe { CStr::from_ptr(heavy_out_ptr) }.to_str().unwrap()).unwrap();
+    unsafe { aiagent_ios_free_string(heavy_out_ptr) };
+
+    let healthy_out_ptr = unsafe {
+        aiagent_ios_record_render_phase_telemetry(
+            ptr,
+            healthy.as_ptr(),
+            1.0,
+            0.2,
+            105.0,
+            false,
+            false,
+            false,
+            6000,
+        )
+    };
+    let healthy_json: serde_json::Value =
+        serde_json::from_str(unsafe { CStr::from_ptr(healthy_out_ptr) }.to_str().unwrap()).unwrap();
+    unsafe { aiagent_ios_free_string(healthy_out_ptr) };
+
+    assert_eq!(heavy_json["quarantined"], true);
+    assert_eq!(healthy_json["quarantined"], false);
+    unsafe { aiagent_ios_destroy_session(ptr) };
+}

@@ -767,3 +767,522 @@ def test_pg_chromium_rust_wasm_r11_all_6_reference_extensions_e2e(
         assert any(c["status"] == 200 and c["body"].get("capabilityId") == cap_id for c in exec_calls), (
             f"Expected 200 OK execution for {cap_id}, got: {exec_calls}"
         )
+
+
+def test_pg_chromium_rust_wasm_r12_arbitrary_declarative_form_and_trusted_consent_e2e(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+) -> None:
+    """R12 Web E2E: Arbitrary custom declarative form (TextInput, Select, Toggle, Slider, Form submit),
+    human-readable #v8-v2-confirm-modal ConfirmationPreview, stable Idempotency-Key separated from
+    confirmationToken, durable receipt verification via GET /v1/idempotency/receipts/{key}, and zero
+    cross-talk between two actions sharing the same capability (`chat.messages.send`).
+    """
+    fail_closed = bool(os.environ.get("AIAGENT_RUST_WEB_DIST_DIR"))
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as exc:
+        if fail_closed:
+            pytest.fail(f"playwright.async_api is required when AIAGENT_RUST_WEB_DIST_DIR is set: {exc}")
+        pytest.skip(f"playwright.async_api unavailable: {exc}")
+
+    rust_dist = _resolve_rust_web_dist()
+    wasm_path = rust_dist / "pkg" / "client_app_web_bg.wasm"
+    if not (rust_dist / "index.html").is_file() or not wasm_path.is_file():
+        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client-ui-rs/scripts/build-web-wasm.sh"
+        if fail_closed:
+            pytest.fail(msg)
+        pytest.skip(msg)
+
+    prov = admin.provision_tenant(pg.owner)
+    token = prov["token"]
+
+    app = create_app(dbs["api"], rust_web_dist_dir=rust_dist, rust_web_enabled=True)
+    bind_host = os.environ.get("AIAGENT_E2E_BIND_HOST", "127.0.0.1")
+    port, srv, th, sock = _start_uvicorn_thread(app, host=bind_host)
+    url_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+    base_url = f"http://{url_host}:{port}"
+
+    # 1. Seed a real personal chat so channel_id is active in Chromium
+    st_chat, chat_resp = _api_json_request(base_url, "POST", "/v1/ui/chats", token, {"title": "R12 Custom Form Chat"})
+    assert st_chat == 201, chat_resp
+    chat_obj = chat_resp.get("chat") or chat_resp
+    channel_id = str(
+        chat_obj.get("defaultChannelId") or chat_obj.get("channelId") or chat_obj.get("channel_id") or chat_obj["id"]
+    )
+    st_m1, m1_resp = _api_json_request(
+        base_url,
+        "POST",
+        f"/v1/ui/channels/{channel_id}/messages",
+        token,
+        {"content": "Initial R12 channel seed message"},
+    )
+    assert st_m1 == 201, m1_resp
+    seed_msg_id = str((m1_resp.get("message") or m1_resp)["id"])
+
+    # 2. Publish, approve, and activate an ARBITRARY custom extension (NOT one of the 6 reference extensions)
+    custom_ext_id = "ext.r12-custom-dispatch"
+    custom_manifest = {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": custom_ext_id,
+        "publisher": "ext",
+        "name": "r12-custom-dispatch",
+        "displayName": "R12 Custom Dispatch Form",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": ["desktop_egui", "web_wasm_dom", "android", "ios"],
+        "permissions": [
+            "ui.slot.chat_header",
+            "chat.messages.send",
+        ],
+        "contributes": {
+            "slots": [
+                {
+                    "contributionId": "contrib_dispatch_forms",
+                    "slotId": "chat.header.widgets",
+                    "mutation": "append",
+                    "title": "R12 Custom Dispatch",
+                    "surface": {
+                        "schemaVersion": 2,
+                        "surfaceId": "surf_r12_dispatch",
+                        "catalog": "aiagent.rich.v2",
+                        "revision": 1,
+                        "root": "root_col",
+                        "title": "R12 Custom Dispatch Forms",
+                        "fallbackText": "R12 Custom Dispatch Forms",
+                        "nodes": [
+                            {
+                                "id": "root_col",
+                                "kind": "Column",
+                                "children": ["form_primary", "form_secondary"],
+                                "props": {"gap": "sm"},
+                            },
+                            {
+                                "id": "form_primary",
+                                "kind": "Form",
+                                "children": [
+                                    "primary_text",
+                                    "primary_category",
+                                    "primary_urgent",
+                                    "primary_priority",
+                                    "btn_submit_primary",
+                                ],
+                                "props": {"actionId": "act_send_primary", "gap": "sm"},
+                            },
+                            {
+                                "id": "primary_text",
+                                "kind": "TextInput",
+                                "props": {
+                                    "label": "Primary Message",
+                                    "placeholder": "Enter primary dispatch note",
+                                    "bind": "/local/text",
+                                },
+                            },
+                            {
+                                "id": "primary_category",
+                                "kind": "Select",
+                                "props": {
+                                    "label": "Primary Category",
+                                    "bind": "/local/category",
+                                    "options": [
+                                        {"value": "general", "label": "General"},
+                                        {"value": "ops", "label": "Operations"},
+                                        {"value": "billing", "label": "Billing"},
+                                    ],
+                                },
+                            },
+                            {
+                                "id": "primary_urgent",
+                                "kind": "Toggle",
+                                "props": {
+                                    "label": "Mark Urgent",
+                                    "checked": False,
+                                    "bind": "/local/urgent",
+                                },
+                            },
+                            {
+                                "id": "primary_priority",
+                                "kind": "Slider",
+                                "props": {
+                                    "label": "Priority Score",
+                                    "min": 0,
+                                    "max": 100,
+                                    "step": 5,
+                                    "value": 50,
+                                    "bind": "/local/priorityScore",
+                                },
+                            },
+                            {
+                                "id": "btn_submit_primary",
+                                "kind": "Button",
+                                "props": {
+                                    "label": "Send Primary",
+                                    "actionId": "act_send_primary",
+                                    "variant": "primary",
+                                },
+                            },
+                            {
+                                "id": "form_secondary",
+                                "kind": "Form",
+                                "children": [
+                                    "secondary_text",
+                                    "secondary_category",
+                                    "secondary_urgent",
+                                    "secondary_priority",
+                                    "btn_submit_secondary",
+                                ],
+                                "props": {"actionId": "act_send_secondary", "gap": "sm"},
+                            },
+                            {
+                                "id": "secondary_text",
+                                "kind": "TextInput",
+                                "props": {
+                                    "label": "Secondary Message",
+                                    "placeholder": "Enter secondary note",
+                                    "bind": "/local/text",
+                                },
+                            },
+                            {
+                                "id": "secondary_category",
+                                "kind": "Select",
+                                "props": {
+                                    "label": "Secondary Category",
+                                    "bind": "/local/category",
+                                    "options": [
+                                        {"value": "general", "label": "General"},
+                                        {"value": "ops", "label": "Operations"},
+                                        {"value": "billing", "label": "Billing"},
+                                    ],
+                                },
+                            },
+                            {
+                                "id": "secondary_urgent",
+                                "kind": "Toggle",
+                                "props": {
+                                    "label": "Secondary Urgent",
+                                    "checked": False,
+                                    "bind": "/local/urgent",
+                                },
+                            },
+                            {
+                                "id": "secondary_priority",
+                                "kind": "Slider",
+                                "props": {
+                                    "label": "Secondary Priority",
+                                    "min": 0,
+                                    "max": 100,
+                                    "step": 5,
+                                    "value": 10,
+                                    "bind": "/local/priorityScore",
+                                },
+                            },
+                            {
+                                "id": "btn_submit_secondary",
+                                "kind": "Button",
+                                "props": {
+                                    "label": "Send Secondary",
+                                    "actionId": "act_send_secondary",
+                                    "variant": "secondary",
+                                },
+                            },
+                        ],
+                        "actions": [
+                            {
+                                "id": "act_send_primary",
+                                "kind": "SubmitForm",
+                                "label": "Send Primary Dispatch",
+                                "target": "chat.messages.send",
+                            },
+                            {
+                                "id": "act_send_secondary",
+                                "kind": "SubmitForm",
+                                "label": "Send Secondary Dispatch",
+                                "target": "chat.messages.send",
+                            },
+                        ],
+                    },
+                }
+            ]
+        },
+    }
+
+    st_rel, rel_resp = _api_json_request(
+        base_url,
+        "POST",
+        "/v1/ui/v2/releases",
+        token,
+        {
+            "extensionId": custom_ext_id,
+            "version": custom_manifest["version"],
+            "packageKind": "client-ui",
+            "manifest": custom_manifest,
+        },
+    )
+    assert st_rel == 201, rel_resp
+    rel = rel_resp["release"]
+    st_app, app_resp = _api_json_request(
+        base_url,
+        "POST",
+        f"/v1/ui/v2/releases/{rel['releaseId']}/approve",
+        token,
+        {
+            "expectedArtifactSha256": rel["artifactSha256"],
+            "approvedCapabilities": custom_manifest["permissions"],
+        },
+    )
+    assert st_app == 200, app_resp
+    _, state_now = _api_json_request(base_url, "GET", "/v1/ui/v2/state", token)
+    st_act, act_resp = _api_json_request(
+        base_url,
+        "POST",
+        f"/v1/ui/v2/releases/{rel['releaseId']}/activate",
+        token,
+        {
+            "expectedArtifactSha256": rel["artifactSha256"],
+            "expectedConfigRevision": state_now["configRevision"],
+            "expectedRevocationEpoch": state_now["revocationEpoch"],
+        },
+    )
+    assert st_act == 200, act_resp
+
+    async def _drive() -> dict[str, Any]:
+        page_errors: list[str] = []
+        cap_execute_calls: list[dict[str, Any]] = []
+        cap_confirm_calls: list[dict[str, Any]] = []
+        launch_kw: dict[str, Any] = {
+            "headless": True,
+            "args": [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                f"--unsafely-treat-insecure-origin-as-secure={base_url}",
+            ],
+        }
+        exe = _resolve_chromium_executable()
+        if exe and os.environ.get("AIAGENT_USE_SYSTEM_CHROMIUM") == "1":
+            launch_kw["executable_path"] = exe
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(**launch_kw)
+            try:
+                context = await browser.new_context(viewport={"width": 1440, "height": 1100}, locale="en-US")
+                page = await context.new_page()
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                def _on_resp(r: Any) -> None:
+                    if "/v1/ui/v2/capabilities/execute" in r.url:
+                        raw_post = r.request.post_data or "{}"
+                        try:
+                            parsed = json.loads(raw_post)
+                        except json.JSONDecodeError:
+                            parsed = {"_raw": raw_post}
+                        headers = {k.lower(): v for k, v in r.request.headers.items()}
+                        cap_execute_calls.append(
+                            {
+                                "status": r.status,
+                                "body": parsed,
+                                "idempotency_key": headers.get("idempotency-key"),
+                            }
+                        )
+                    elif "/v1/ui/v2/capabilities/confirm" in r.url:
+                        raw_post = r.request.post_data or "{}"
+                        try:
+                            parsed = json.loads(raw_post)
+                        except json.JSONDecodeError:
+                            parsed = {"_raw": raw_post}
+                        headers = {k.lower(): v for k, v in r.request.headers.items()}
+                        cap_confirm_calls.append(
+                            {
+                                "status": r.status,
+                                "body": parsed,
+                                "idempotency_key": headers.get("idempotency-key"),
+                            }
+                        )
+
+                page.on("response", _on_resp)
+
+                # Boot & Login
+                resp = await page.goto(f"{base_url}/", wait_until="networkidle")
+                assert resp is not None and resp.status == 200
+                await page.locator("#v8-login-view:not([hidden])").wait_for(timeout=15000)
+                await page.locator("#v8-login-token").fill(token)
+                await page.locator("#btn-login-submit").click()
+                await page.locator("#v8-shell-view:not([hidden])").wait_for(timeout=15000)
+
+                # Open seeded chat
+                if (
+                    await page.locator(".v8-history-item").count() == 0
+                    or not await page.locator(".v8-history-item").first.is_visible()
+                ):
+                    if await page.locator("#btn-home").count() > 0:
+                        await page.locator("#btn-home").click()
+                chat_btn = page.locator(".v8-history-item").first
+                await chat_btn.wait_for(timeout=15000)
+                await chat_btn.click()
+                await page.locator(f'article[data-message-id="{seed_msg_id}"]').wait_for(timeout=15000)
+
+                # Navigate to Workspace where chat.header.widgets renders (active channel_id stays bound)
+                # chat.header.widgets is visible directly in chat view
+                # Wait for our arbitrary custom extension surface in chat.header.widgets
+                ext_root = page.locator(
+                    f'[data-product-anchor="chat.header.widgets"] [data-v2-ext="{custom_ext_id}"]'
+                ).first
+                await asyncio.sleep(1.5)
+                await ext_root.wait_for(timeout=15000)
+
+                # Fill Form A controls (TextInput, Select, Toggle, Slider)
+                p_text = ext_root.locator('input[data-v2-node-id="primary_text"]')
+                p_cat = ext_root.locator('select[data-v2-node-id="primary_category"]')
+                p_urgent = ext_root.locator('input[data-v2-node-id="primary_urgent"]')
+                p_prio = ext_root.locator('input[data-v2-node-id="primary_priority"]')
+
+                await p_text.fill("R12 Alpha Dispatch Message")
+                await p_cat.select_option("ops")
+                await p_urgent.check()
+                await p_prio.evaluate(
+                    """(el) => {
+                        el.value = '85';
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }"""
+                )
+
+                # Fill Form B controls with distinct values (same capability, different actionId!)
+                s_text = ext_root.locator('input[data-v2-node-id="secondary_text"]')
+                s_cat = ext_root.locator('select[data-v2-node-id="secondary_category"]')
+                s_prio = ext_root.locator('input[data-v2-node-id="secondary_priority"]')
+
+                await s_text.fill("R12 Beta Secondary Note")
+                await s_cat.select_option("billing")
+                await s_prio.evaluate(
+                    """(el) => {
+                        el.value = '25';
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }"""
+                )
+
+                # Submit Form A -> expect HTTP 409 and human-readable #v8-v2-confirm-modal
+                await ext_root.locator('button[data-v2-node-id="btn_submit_primary"]').click()
+                modal = page.locator("#v8-trusted-shell #v8-v2-confirm-modal:not([hidden])")
+                await modal.wait_for(timeout=15000)
+
+                modal_text_a = await modal.text_content() or ""
+                assert "Send Chat Message" in modal_text_a, f"Missing human-readable actionTitle: {modal_text_a}"
+                assert f"Channel {channel_id}" in modal_text_a, f"Missing target/destination: {modal_text_a}"
+                assert "Posts a new user message" in modal_text_a, f"Missing sideEffects: {modal_text_a}"
+                assert "R12 Alpha Dispatch Message" in modal_text_a, f"Missing message preview: {modal_text_a}"
+                assert "R12 Beta Secondary Note" not in modal_text_a, f"Cross-talk in modal A: {modal_text_a}"
+                assert await modal.locator("details.v2-confirm-reference-meta").count() == 1, (
+                    "payloadSha256 must be tucked into secondary reference <details>"
+                )
+
+                # Confirm Form A -> POST /capabilities/confirm -> retry /capabilities/execute -> 200
+                await modal.locator("[data-v2-confirm-approve]").click()
+                await page.wait_for_function(
+                    """() => {
+                        const m = document.getElementById('v8-v2-confirm-modal');
+                        return m && m.hasAttribute('hidden');
+                    }""",
+                    timeout=15000,
+                )
+                # Wait for 200 execute response to be recorded
+                for _ in range(40):
+                    if any(
+                        c["status"] == 200 and c["body"].get("capabilityId") == "chat.messages.send"
+                        for c in cap_execute_calls
+                    ):
+                        break
+                    await asyncio.sleep(0.1)
+
+                # Now submit Form B -> verify zero cross-talk from Form A!
+                await ext_root.locator('button[data-v2-node-id="btn_submit_secondary"]').click()
+                await modal.wait_for(timeout=15000)
+                modal_text_b = await modal.text_content() or ""
+                assert "Send Chat Message" in modal_text_b, modal_text_b
+                assert "R12 Beta Secondary Note" in modal_text_b, modal_text_b
+                assert "R12 Alpha Dispatch Message" not in modal_text_b, (
+                    f"Cross-talk from Form A leaked into Form B modal: {modal_text_b}"
+                )
+                await modal.locator("[data-v2-confirm-cancel]").click()
+                await page.wait_for_function(
+                    """() => {
+                        const m = document.getElementById('v8-v2-confirm-modal');
+                        return m && m.hasAttribute('hidden');
+                    }""",
+                    timeout=15000,
+                )
+
+                return {
+                    "page_errors": page_errors,
+                    "cap_execute_calls": cap_execute_calls,
+                    "cap_confirm_calls": cap_confirm_calls,
+                }
+            finally:
+                await browser.close()
+
+    try:
+        result = asyncio.run(_drive())
+
+        assert result["page_errors"] == [], f"Unexpected browser page errors: {result['page_errors']}"
+
+        exec_calls = [c for c in result["cap_execute_calls"] if c["body"].get("capabilityId") == "chat.messages.send"]
+        confirm_calls = [
+            c for c in result["cap_confirm_calls"] if c["body"].get("capabilityId") == "chat.messages.send"
+        ]
+
+        assert len(exec_calls) >= 3, f"Expected 409(A) + 200(A) + 409(B), got {exec_calls}"
+        call_a_409 = exec_calls[0]
+        call_a_200 = exec_calls[1]
+        call_b_409 = exec_calls[2]
+
+        # Verify Form A typed payload (TextInput, Select, Toggle, Slider)
+        assert call_a_409["status"] == 409, call_a_409
+        assert call_a_200["status"] == 200, call_a_200
+        payload_a = call_a_200["body"]["payload"]
+        assert payload_a["text"] == "R12 Alpha Dispatch Message", payload_a
+        assert payload_a["category"] == "ops", payload_a
+        assert payload_a["urgent"] is True, payload_a
+        assert float(payload_a["priorityScore"]) == 85.0, payload_a
+
+        # R12-03: Stable Idempotency-Key across 409 -> confirm -> 200 retry, distinct from confirmationToken
+        op_key_a = call_a_409["idempotency_key"]
+        assert op_key_a and op_key_a == call_a_200["idempotency_key"], (
+            f"Expected identical Idempotency-Key across 409 and confirmed 200 retry: {call_a_409} vs {call_a_200}"
+        )
+        confirm_tok_a = call_a_200["body"].get("confirmationToken")
+        assert confirm_tok_a and confirm_tok_a != op_key_a, (
+            f"confirmationToken must be distinct from Idempotency-Key: tok={confirm_tok_a}, key={op_key_a}"
+        )
+        assert len(confirm_calls) >= 1 and confirm_calls[0]["status"] == 200, confirm_calls
+        assert confirm_calls[0]["body"].get("operationId") == op_key_a, confirm_calls[0]
+
+        # Verify Form B payload has zero cross-talk from Form A
+        assert call_b_409["status"] == 409, call_b_409
+        payload_b = call_b_409["body"]["payload"]
+        assert payload_b["text"] == "R12 Beta Secondary Note", payload_b
+        assert payload_b["category"] == "billing", payload_b
+        assert payload_b["urgent"] is False, payload_b
+        assert float(payload_b["priorityScore"]) == 25.0, payload_b
+        assert call_b_409["idempotency_key"] != op_key_a, "Form B must have a distinct operation Idempotency-Key"
+
+        # R12-03: Verify durable receipt lookup via GET /v1/idempotency/receipts/{key}?operationName=ui.v2.capability
+        st_rec, rec_resp = _api_json_request(
+            base_url,
+            "GET",
+            f"/v1/idempotency/receipts/{op_key_a}?operationName=ui.v2.capability&extensionId={custom_ext_id}",
+            token,
+        )
+        assert st_rec == 200, f"Expected 200 receipt lookup for {op_key_a}, got {st_rec}: {rec_resp}"
+        receipt_obj = rec_resp.get("receipt") or rec_resp
+        assert (
+            receipt_obj.get("operationKey") == op_key_a
+            or receipt_obj.get("idempotencyKey") == op_key_a
+            or receipt_obj.get("found") is True
+        ), rec_resp
+
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5.0)
+        sock.close()

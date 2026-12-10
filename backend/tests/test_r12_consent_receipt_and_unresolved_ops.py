@@ -1,0 +1,954 @@
+"""R12 Backend Tests — Human-Readable Trusted Consent & Session Binding (R12-01),
+Stable Operation Identity & Receipts (R12-03), and Unresolved Operation Retention,
+Reconciliation, Capacity Limits, & Concurrency (R12-04) across InMemory and live PG15.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import pytest
+from aiagent_api.app import create_app
+from aiagent_core import admin
+from aiagent_core.commands import Scope
+from aiagent_core.db import Database
+from aiagent_core.ui_customization_v2 import (
+    REFERENCE_EXTENSIONS,
+    CapabilityDispatcherV2,
+    InMemoryUiCustomizationV2Store,
+    PostgresUiCustomizationV2Store,
+    ProductionChatService,
+    UiCustomizationV2Error,
+    build_confirmation_preview,
+    canonical_sha256,
+)
+from aiagent_domain import uuid7
+from aiagent_domain.canonical import sha256_bytes
+from conftest import PgEnv
+from fastapi.testclient import TestClient
+
+
+class _StubContextService:
+    def __init__(self) -> None:
+        self.compact_calls: list[dict[str, Any]] = []
+
+    def read_usage(self, scope: Scope, payload: dict[str, Any]) -> dict[str, Any]:
+        del scope, payload
+        return {"usedTokens": 1200, "maxTokens": 128000, "utilizationPct": 0.94}
+
+    def compact(self, scope: Scope, payload: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
+        self.compact_calls.append({"scope": scope, "payload": dict(payload), "idempotencyKey": idempotency_key})
+        return {
+            "compacted": True,
+            "channelId": str(payload.get("channelId") or payload.get("chatId") or "ch-default"),
+            "summaryMessageId": f"sum-{len(self.compact_calls)}",
+            "messagesSummarized": 12,
+        }
+
+
+class _StubChatService:
+    def __init__(self, *, return_bad_output: bool = False, delay_s: float = 0.0) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.return_bad_output = return_bad_output
+        self.delay_s = delay_s
+        self._lock = threading.Lock()
+        self.receipts: dict[str, dict[str, Any]] = {}
+
+    def send_message(
+        self,
+        scope: Scope,
+        *,
+        text: str,
+        payload: dict[str, Any],
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        del scope
+        if self.delay_s > 0:
+            time.sleep(self.delay_s)
+        with self._lock:
+            msg_id = f"msg-{len(self.sent) + 1}"
+            self.sent.append({"text": text, "payload": dict(payload), "idempotencyKey": idempotency_key, "id": msg_id})
+            if idempotency_key:
+                self.receipts[idempotency_key] = {
+                    "found": True,
+                    "resourceId": msg_id,
+                    "messageId": msg_id,
+                    "channelId": str(payload.get("channelId") or payload.get("chatId") or "ch-1"),
+                }
+        if self.return_bad_output:
+            # Simulates downstream side effect committed, but response fails schema validation (forbidden key)
+            return {"sent": True, "messageId": msg_id, "api_key": "leaked-internal-field"}
+        return {
+            "sent": True,
+            "messageId": msg_id,
+            "channelId": str(payload.get("channelId") or payload.get("chatId") or "ch-1"),
+        }
+
+    def lookup_receipt(self, scope: Scope, *, idempotency_key: str) -> dict[str, Any] | None:
+        del scope
+        with self._lock:
+            return copy.deepcopy(self.receipts.get(idempotency_key))
+
+
+def _activate_pg_ext(store: PostgresUiCustomizationV2Store, scope: Scope, ext_id: str) -> dict[str, Any]:
+    manifest = copy.deepcopy(REFERENCE_EXTENSIONS[ext_id])
+    rel = store.create_release(
+        scope,
+        extension_id=ext_id,
+        version="1.0.0",
+        package_kind="client-ui",
+        manifest=manifest,
+    )
+    store.approve_release(
+        scope,
+        release_id=rel["releaseId"],
+        expected_artifact_sha256=rel["artifactSha256"],
+        approved_capabilities=list(manifest.get("permissions", [])),
+    )
+    st = store.get_state(scope)
+    store.activate_release(
+        scope,
+        release_id=rel["releaseId"],
+        expected_artifact_sha256=rel["artifactSha256"],
+        expected_config_revision=int(st["configRevision"]),
+    )
+    return rel
+
+
+def _issue_pg_web_session(api_db: Database, *, bearer_token: str) -> tuple[str, str]:
+    """Create a real web session via agent.create_web_session and return (raw_cookie, csrf_token)."""
+    raw_cookie = secrets.token_urlsafe(32)
+    csrf_tok = secrets.token_urlsafe(32)
+    token_sha = sha256_bytes(bearer_token.encode("utf-8"))
+    s_hash = sha256_bytes(raw_cookie.encode("utf-8"))
+    row = api_db.one(
+        "SELECT * FROM agent.create_web_session(%s, %s, %s, %s, %s)",
+        (token_sha, uuid7(), s_hash, csrf_tok, 3600),
+    )
+    assert row is not None
+    return raw_cookie, csrf_tok
+
+
+def _revoke_pg_web_session(api_db: Database, raw_cookie: str) -> None:
+    s_hash = sha256_bytes(raw_cookie.encode("utf-8"))
+    api_db.one("SELECT agent.revoke_web_session(%s)", (s_hash,))
+
+
+def _seed_pg_channel(owner_db: Database, scope: Scope) -> str:
+    space_id = uuid7()
+    channel_id = uuid7()
+    with owner_db.tx() as c:
+        c.execute(
+            "INSERT INTO agent.ui_spaces (id, tenant_id, owner_user_id, workspace_id, kind, name)"
+            " VALUES (%s, %s, %s, %s, 'personal', 'Personal')",
+            (space_id, scope.tenant_id, scope.user_id, scope.workspace_id),
+        )
+        c.execute(
+            "INSERT INTO agent.ui_channels"
+            " (id, space_id, tenant_id, owner_user_id, workspace_id, kind, name, is_default)"
+            " VALUES (%s, %s, %s, %s, %s, 'main', 'General', true)",
+            (channel_id, space_id, scope.tenant_id, scope.user_id, scope.workspace_id),
+        )
+    return channel_id
+
+
+def _assert_preview_shape(preview: dict[str, Any], *, ext_id: str, cap_id: str, payload_sha: str) -> None:
+    required_keys = {
+        "actionTitle",
+        "summary",
+        "target",
+        "destination",
+        "sideEffects",
+        "riskLevel",
+        "structuredFields",
+        "capabilityId",
+        "extensionId",
+        "payloadSha256",
+    }
+    assert required_keys.issubset(preview.keys())
+    assert isinstance(preview["actionTitle"], str) and len(preview["actionTitle"].strip()) >= 5
+    assert isinstance(preview["summary"], str) and len(preview["summary"].strip()) >= 10
+    assert preview["summary"].strip() != payload_sha
+    assert isinstance(preview["target"], str) and preview["target"].strip()
+    assert isinstance(preview["destination"], str) and preview["destination"].strip()
+    assert isinstance(preview["sideEffects"], list) and len(preview["sideEffects"]) >= 1
+    assert all(isinstance(s, str) and s.strip() for s in preview["sideEffects"])
+    assert preview["riskLevel"] in ("high", "medium", "low")
+    assert isinstance(preview["structuredFields"], list) and len(preview["structuredFields"]) >= 2
+    for field in preview["structuredFields"]:
+        assert isinstance(field, dict)
+        assert isinstance(field.get("label"), str) and field["label"].strip()
+        assert isinstance(field.get("value"), str) and field["value"].strip()
+    assert preview["capabilityId"] == cap_id
+    assert preview["extensionId"] == ext_id
+    assert preview["payloadSha256"] == payload_sha
+
+
+def test_r12_01_human_readable_confirmation_preview_and_session_binding_pg15(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """R12-01 on live PG15:
+    - Human-readable confirmationPreview for context.compact.run, chat.messages.send, and generic fallback.
+    - Secret redaction in confirmationPreview.
+    - Auth session binding: logout/re-login with new session cookie rejects old challenge & token
+      with 409 CONFIRMATION_SESSION_MISMATCH, and raw cookie/token is never persisted.
+    """
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    api_db = pg.db("api", max_size=4)
+    ctx_svc = _StubContextService()
+    chat_svc = _StubChatService()
+    try:
+        pg_store = PostgresUiCustomizationV2Store(api_db)
+        rel_cm = _activate_pg_ext(pg_store, scope, "ext.context-meter")
+        rel_qp = _activate_pg_ext(pg_store, scope, "ext.quick-prompts")
+        st = pg_store.get_state(scope)
+        epoch = int(st["revocationEpoch"])
+
+        app = create_app(api_db)
+        app.state.ui_customization_v2_store = pg_store
+        app.state.ui_v2_capability_services = {"context_service": ctx_svc, "chat_service": chat_svc}
+
+        cookie_1, csrf_1 = _issue_pg_web_session(api_db, bearer_token=tenant["token"])
+        cookie_2, csrf_2 = _issue_pg_web_session(api_db, bearer_token=tenant["token"])
+
+        with TestClient(app) as client:
+            # 1. context.compact.run human-readable confirmationPreview in challenge + confirm response
+            compact_payload = {"channelId": "ch-alpha", "targetRatio": 0.4}
+            compact_sha = canonical_sha256(compact_payload)
+            r_chal_cm = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                cookies={"aiagent_session": cookie_1},
+                headers={"x-csrf-token": csrf_1, "Idempotency-Key": "op-cm-preview-1"},
+                json={
+                    "extensionId": "ext.context-meter",
+                    "capabilityId": "context.compact.run",
+                    "releaseSha256": rel_cm["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": compact_payload,
+                },
+            )
+            assert r_chal_cm.status_code == 409
+            chal_cm = r_chal_cm.json()["detail"]["confirmationChallenge"]
+            assert chal_cm["operationId"] == "op-cm-preview-1"
+            preview_cm = chal_cm["confirmationPreview"]
+            _assert_preview_shape(
+                preview_cm,
+                ext_id="ext.context-meter",
+                cap_id="context.compact.run",
+                payload_sha=compact_sha,
+            )
+            assert preview_cm["actionTitle"] == "Compact Conversation Context"
+            assert preview_cm["riskLevel"] == "medium"
+            assert "ch-alpha" in preview_cm["target"]
+            assert "40%" in preview_cm["summary"]
+
+            # 2. chat.messages.send human-readable confirmationPreview + secret redaction
+            secret_str = "sk-live-secret999999999999"
+            chat_payload = {"channelId": "ch-beta", "threadId": "th-9", "text": f"Deploy key {secret_str} now"}
+            chat_sha = canonical_sha256(chat_payload)
+            r_chal_chat = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                cookies={"aiagent_session": cookie_1},
+                headers={"x-csrf-token": csrf_1, "Idempotency-Key": "op-chat-preview-1"},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": chat_payload,
+                },
+            )
+            assert r_chal_chat.status_code == 409
+            chal_chat = r_chal_chat.json()["detail"]["confirmationChallenge"]
+            preview_chat = chal_chat["confirmationPreview"]
+            _assert_preview_shape(
+                preview_chat,
+                ext_id="ext.quick-prompts",
+                cap_id="chat.messages.send",
+                payload_sha=chat_sha,
+            )
+            assert preview_chat["actionTitle"] == "Send Chat Message"
+            assert preview_chat["riskLevel"] == "high"
+            assert "ch-beta" in preview_chat["destination"]
+            assert "th-9" in preview_chat["destination"]
+            assert secret_str not in json.dumps(preview_chat)
+            assert "[REDACTED]" in preview_chat["summary"]
+
+            # Generic fallback preview check
+            generic_preview = build_confirmation_preview(
+                "custom.privileged.action",
+                "acme.demo",
+                {"target": "workspace-1", "count": 3},
+                canonical_sha256({"target": "workspace-1", "count": 3}),
+            )
+            _assert_preview_shape(
+                generic_preview,
+                ext_id="acme.demo",
+                cap_id="custom.privileged.action",
+                payload_sha=canonical_sha256({"target": "workspace-1", "count": 3}),
+            )
+
+            # 3. Session binding on confirm: trying to confirm session 1's challenge with session 2 -> 409 CONFIRMATION_SESSION_MISMATCH
+            r_wrong_sess_confirm = client.post(
+                "/v1/ui/v2/capabilities/confirm",
+                cookies={"aiagent_session": cookie_2},
+                headers={"x-csrf-token": csrf_2},
+                json={
+                    "challengeId": chal_cm["challengeId"],
+                    "extensionId": chal_cm["extensionId"],
+                    "capabilityId": chal_cm["capabilityId"],
+                    "artifactSha256": chal_cm["artifactSha256"],
+                    "payloadSha256": chal_cm["payloadSha256"],
+                    "configRevision": chal_cm["configRevision"],
+                    "revocationEpoch": chal_cm["revocationEpoch"],
+                },
+            )
+            assert r_wrong_sess_confirm.status_code == 409
+            assert r_wrong_sess_confirm.json()["detail"]["error"] == "CONFIRMATION_SESSION_MISMATCH"
+
+            # Confirm with original session 1 succeeds and returns confirmationPreview
+            r_confirm_ok = client.post(
+                "/v1/ui/v2/capabilities/confirm",
+                cookies={"aiagent_session": cookie_1},
+                headers={"x-csrf-token": csrf_1},
+                json={
+                    "challengeId": chal_cm["challengeId"],
+                    "extensionId": chal_cm["extensionId"],
+                    "capabilityId": chal_cm["capabilityId"],
+                    "artifactSha256": chal_cm["artifactSha256"],
+                    "payloadSha256": chal_cm["payloadSha256"],
+                    "configRevision": chal_cm["configRevision"],
+                    "revocationEpoch": chal_cm["revocationEpoch"],
+                },
+            )
+            assert r_confirm_ok.status_code == 200, r_confirm_ok.text
+            confirm_body = r_confirm_ok.json()
+            tok_s1 = confirm_body["confirmationToken"]
+            assert tok_s1.startswith("v2c_")
+            assert confirm_body["confirmationPreview"] == preview_cm
+            assert confirm_body["operationId"] == "op-cm-preview-1"
+
+            # Verify raw session cookie is NEVER stored in agent.ui_capability_runtime_guard
+            with dbs["owner"].tx() as c:
+                rows = c.execute(
+                    "SELECT payload_json::text AS txt FROM agent.ui_capability_runtime_guard WHERE tenant_id = %s",
+                    (scope.tenant_id,),
+                ).fetchall()
+                joined = "\n".join(str(r["txt"]) for r in rows)
+                assert cookie_1 not in joined
+                assert cookie_2 not in joined
+                assert tok_s1 not in joined
+
+            # 4. Simulate logout of session 1 -> revoked session rejected with 401
+            _revoke_pg_web_session(api_db, cookie_1)
+            r_revoked = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                cookies={"aiagent_session": cookie_1},
+                headers={"x-csrf-token": csrf_1, "Idempotency-Key": "op-cm-preview-1"},
+                json={
+                    "extensionId": "ext.context-meter",
+                    "capabilityId": "context.compact.run",
+                    "releaseSha256": rel_cm["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": compact_payload,
+                    "confirmationToken": tok_s1,
+                },
+            )
+            assert r_revoked.status_code == 401
+
+            # 5. Re-logged in with session 2 -> presenting session 1's confirmationToken MUST fail with 409 CONFIRMATION_SESSION_MISMATCH
+            r_relogin_exec = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                cookies={"aiagent_session": cookie_2},
+                headers={"x-csrf-token": csrf_2, "Idempotency-Key": "op-cm-preview-1"},
+                json={
+                    "extensionId": "ext.context-meter",
+                    "capabilityId": "context.compact.run",
+                    "releaseSha256": rel_cm["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": compact_payload,
+                    "confirmationToken": tok_s1,
+                },
+            )
+            assert r_relogin_exec.status_code == 409
+            assert r_relogin_exec.json()["detail"]["error"] == "CONFIRMATION_SESSION_MISMATCH"
+            assert len(ctx_svc.compact_calls) == 0
+    finally:
+        api_db.close()
+
+
+def test_r12_03_stable_operation_id_reissue_receipt_lookup_and_token_reuse_pg15(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """R12-03 on live PG15:
+    - Token 1 expires -> reissue Token 2 for SAME operationId/Idempotency-Key -> executes once.
+    - Completed operation replay returns stored receipt without needing a fresh confirmation token.
+    - Same Idempotency-Key with different payload/capability/releaseDigest -> 409 IDEMPOTENCY_KEY_CONFLICT.
+    - Different Idempotency-Key reusing already-consumed confirmationToken -> 409 CONFIRMATION_ALREADY_USED.
+    - GET /v1/idempotency/receipts/{key}?operationName=ui.v2.capability and GET /v1/ui/v2/capabilities/receipts/{key}
+      return authoritative, secret-free, tenant+user-isolated receipts.
+    """
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    other_tenant = admin.provision_tenant(pg.owner)
+    api_db = pg.db("api", max_size=4)
+    chat_svc = _StubChatService()
+    try:
+        pg_store = PostgresUiCustomizationV2Store(api_db)
+        rel_qp = _activate_pg_ext(pg_store, scope, "ext.quick-prompts")
+        st = pg_store.get_state(scope)
+        epoch = int(st["revocationEpoch"])
+
+        app = create_app(api_db)
+        app.state.ui_customization_v2_store = pg_store
+        app.state.ui_v2_capability_services = {"chat_service": chat_svc}
+
+        hdr_a = {"Authorization": f"Bearer {tenant['token']}"}
+        hdr_other = {"Authorization": f"Bearer {other_tenant['token']}"}
+        op_key = f"op-stable-{secrets.token_hex(6)}"
+        secret_msg = "SUPER_SECRET_CAPABILITY_TEXT_991122"
+        payload = {"channelId": "ch-receipt", "text": f"Hello {secret_msg}"}
+
+        with TestClient(app) as client:
+            # 1. Issue challenge 1 & confirm -> token 1
+            r1 = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                headers={**hdr_a, "Idempotency-Key": op_key},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": payload,
+                },
+            )
+            assert r1.status_code == 409
+            chal1 = r1.json()["detail"]["confirmationChallenge"]
+            tok1 = client.post(
+                "/v1/ui/v2/capabilities/confirm",
+                headers=hdr_a,
+                json={
+                    "challengeId": chal1["challengeId"],
+                    "extensionId": chal1["extensionId"],
+                    "capabilityId": chal1["capabilityId"],
+                    "artifactSha256": chal1["artifactSha256"],
+                    "payloadSha256": chal1["payloadSha256"],
+                    "configRevision": chal1["configRevision"],
+                    "revocationEpoch": chal1["revocationEpoch"],
+                },
+            ).json()["confirmationToken"]
+
+            # Force token 1 expiry in PG15
+            with dbs["owner"].tx() as c:
+                c.execute(
+                    "UPDATE agent.ui_capability_runtime_guard SET expires_at = now() - interval '5 minutes'"
+                    " WHERE tenant_id = %s AND guard_key LIKE '__confirm_token__%%'",
+                    (scope.tenant_id,),
+                )
+            r_exp = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                headers={**hdr_a, "Idempotency-Key": op_key},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": payload,
+                    "confirmationToken": tok1,
+                },
+            )
+            assert r_exp.status_code == 409
+            assert r_exp.json()["detail"]["error"] == "CONFIRMATION_EXPIRED"
+
+            # 2. Re-issue challenge 2 & confirm -> token 2 for the SAME Idempotency-Key!
+            r2 = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                headers={**hdr_a, "Idempotency-Key": op_key},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": payload,
+                },
+            )
+            assert r2.status_code == 409
+            chal2 = r2.json()["detail"]["confirmationChallenge"]
+            assert chal2["challengeId"] != chal1["challengeId"]
+            assert chal2["operationId"] == op_key
+            tok2 = client.post(
+                "/v1/ui/v2/capabilities/confirm",
+                headers=hdr_a,
+                json={
+                    "challengeId": chal2["challengeId"],
+                    "extensionId": chal2["extensionId"],
+                    "capabilityId": chal2["capabilityId"],
+                    "artifactSha256": chal2["artifactSha256"],
+                    "payloadSha256": chal2["payloadSha256"],
+                    "configRevision": chal2["configRevision"],
+                    "revocationEpoch": chal2["revocationEpoch"],
+                },
+            ).json()["confirmationToken"]
+
+            # Execute with token 2 bound to op_key -> trying a DIFFERENT op key fails closed with CONFIRMATION_BINDING_MISMATCH
+            r_wrong_op = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                headers={**hdr_a, "Idempotency-Key": "op-different-key"},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": payload,
+                    "confirmationToken": tok2,
+                },
+            )
+            assert r_wrong_op.status_code == 409
+            assert r_wrong_op.json()["detail"]["error"] == "CONFIRMATION_BINDING_MISMATCH"
+
+            # Execute with matching op_key -> 200 OK once
+            r_exec = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                headers={**hdr_a, "Idempotency-Key": op_key},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": payload,
+                    "confirmationToken": tok2,
+                },
+            )
+            assert r_exec.status_code == 200, r_exec.text
+            exec_body = r_exec.json()
+            assert exec_body["operationId"] == op_key
+            assert exec_body["result"]["messageId"] == "msg-1"
+            assert len(chat_svc.sent) == 1
+
+            # 3. Completed operation replay with SAME Idempotency-Key & NO confirmationToken -> returns stored receipt cleanly!
+            r_replay_ok = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                headers={**hdr_a, "Idempotency-Key": op_key},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": payload,
+                },
+            )
+            assert r_replay_ok.status_code == 200
+            assert r_replay_ok.json() == exec_body
+            assert len(chat_svc.sent) == 1
+
+            # 4. Same Idempotency-Key with different payload -> 409 IDEMPOTENCY_KEY_CONFLICT
+            r_conflict = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                headers={**hdr_a, "Idempotency-Key": op_key},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": {"channelId": "ch-receipt", "text": "Different text"},
+                },
+            )
+            assert r_conflict.status_code == 409
+            assert r_conflict.json()["detail"]["error"] == "IDEMPOTENCY_KEY_CONFLICT"
+
+            # 5. Different Idempotency-Key reusing already-consumed token 2 -> 409 CONFIRMATION_ALREADY_USED
+            r_tok_reuse = client.post(
+                "/v1/ui/v2/capabilities/execute",
+                headers={**hdr_a, "Idempotency-Key": "op-brand-new-key"},
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "capabilityId": "chat.messages.send",
+                    "releaseSha256": rel_qp["artifactSha256"],
+                    "revocationEpoch": epoch,
+                    "payload": payload,
+                    "confirmationToken": tok2,
+                },
+            )
+            assert r_tok_reuse.status_code == 409
+            assert r_tok_reuse.json()["detail"]["error"] == "CONFIRMATION_ALREADY_USED"
+
+            # 6. Receipt lookup via #168 endpoint GET /v1/idempotency/receipts/{key}?operationName=ui.v2.capability
+            r_rec = client.get(f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability", headers=hdr_a)
+            assert r_rec.status_code == 200, r_rec.text
+            rec_json = r_rec.json()
+            assert rec_json["status"] == "COMMITTED"
+            assert rec_json["operationName"] == "ui.v2.capability"
+            assert rec_json["resourceId"] == "msg-1"
+            assert rec_json["httpStatus"] == 200
+            assert rec_json["completedAt"] is not None
+            assert rec_json["reconciliationStatus"] == "NONE"
+            assert secret_msg not in r_rec.text
+            assert tok2 not in r_rec.text
+
+            # Cross-tenant isolation on #168 receipt endpoint
+            r_rec_other = client.get(
+                f"/v1/idempotency/receipts/{op_key}?operationName=ui.v2.capability", headers=hdr_other
+            )
+            assert r_rec_other.status_code == 200
+            assert r_rec_other.json()["status"] == "NOT_FOUND"
+
+            # 7. Read-only receipt endpoint GET /v1/ui/v2/capabilities/receipts/{key}
+            r_v2_rec = client.get(f"/v1/ui/v2/capabilities/receipts/{op_key}", headers=hdr_a)
+            assert r_v2_rec.status_code == 200
+            v2_rec = r_v2_rec.json()
+            assert v2_rec["status"] == "COMMITTED"
+            assert v2_rec["extensionId"] == "ext.quick-prompts"
+            assert v2_rec["capabilityId"] == "chat.messages.send"
+            assert v2_rec["resourceId"] == "msg-1"
+            assert secret_msg not in r_v2_rec.text
+    finally:
+        api_db.close()
+
+
+def test_r12_04_unresolved_retention_response_validation_reconciliation_gc_and_concurrency_pg15(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """R12-04 on live PG15:
+    1. IN_PROGRESS & OUTCOME_UNKNOWN are NEVER deleted/overwritten/re-executed when expires_at <= now().
+    2. Downstream side-effect commit + response schema validation failure -> OUTCOME_UNKNOWN
+       (failureStage='RESPONSE_VALIDATION', downstreamCommitted=True) -> reconciled to COMPLETED.
+    3. Crash recovery: IN_PROGRESS reconciled against real PG agent.ui_messages -> COMPLETED,
+       and absent downstream side effect -> RECONCILED_NOT_EXECUTED.
+    4. Safe GC evicts ONLY expired COMPLETED records, NEVER IN_PROGRESS/OUTCOME_UNKNOWN.
+    5. Capacity limit: 429 UNRESOLVED_OPERATIONS_LIMIT enforced and relieved upon reconciliation.
+    6. Multi-worker ThreadPoolExecutor concurrency on live PG15.
+    """
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    channel_id = _seed_pg_channel(dbs["owner"], scope)
+    db1 = pg.db("api", max_size=6)
+    db2 = pg.db("api", max_size=6)
+    try:
+        store1 = PostgresUiCustomizationV2Store(db1, max_unresolved_operations=2)
+        store2 = PostgresUiCustomizationV2Store(db2, max_unresolved_operations=2)
+        rel_qp = _activate_pg_ext(store1, scope, "ext.quick-prompts")
+        st = store1.get_state(scope)
+        epoch = int(st["revocationEpoch"])
+        qp_sha = str(rel_qp["artifactSha256"])
+
+        def _mint_token(disp: CapabilityDispatcherV2, payload: dict[str, Any], op_id: str) -> str:
+            with pytest.raises(UiCustomizationV2Error) as exc:
+                disp.execute(
+                    scope,
+                    extension_id="ext.quick-prompts",
+                    capability_id="chat.messages.send",
+                    release_sha256=qp_sha,
+                    revocation_epoch=epoch,
+                    payload=payload,
+                    idempotency_key=op_id,
+                )
+            chal = exc.value.detail["confirmationChallenge"]
+            return str(
+                disp.confirm_challenge(
+                    scope,
+                    challenge_id=chal["challengeId"],
+                    extension_id=chal["extensionId"],
+                    capability_id=chal["capabilityId"],
+                    artifact_sha256=chal["artifactSha256"],
+                    payload_sha256=chal["payloadSha256"],
+                    config_revision=int(chal["configRevision"]),
+                    revocation_epoch=int(chal["revocationEpoch"]),
+                )["confirmationToken"]
+            )
+
+        # --- 1. Downstream commit + response validation failure -> OUTCOME_UNKNOWN (NEVER released!) ---
+        bad_chat = _StubChatService(return_bad_output=True)
+        disp_bad = CapabilityDispatcherV2(store1, chat_service=bad_chat)
+        p_val = {"channelId": channel_id, "text": "Post-commit validation failure test"}
+        op_val = f"op-resp-val-{secrets.token_hex(4)}"
+        tok_val = _mint_token(disp_bad, p_val, op_val)
+        with pytest.raises(UiCustomizationV2Error) as exc_val:
+            disp_bad.execute(
+                scope,
+                extension_id="ext.quick-prompts",
+                capability_id="chat.messages.send",
+                release_sha256=qp_sha,
+                revocation_epoch=epoch,
+                payload=p_val,
+                confirmation_token=tok_val,
+                idempotency_key=op_val,
+            )
+        assert exc_val.value.http_status == 502
+        assert exc_val.value.code == "IDEMPOTENCY_OUTCOME_UNKNOWN"
+        assert exc_val.value.detail["failureStage"] == "RESPONSE_VALIDATION"
+        assert exc_val.value.detail["downstreamCommitted"] is True
+        assert len(bad_chat.sent) == 1
+
+        # Backdate expires_at to 7 days in the past on PG15 -> MUST NOT expire, delete, or re-execute!
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "UPDATE agent.ui_capability_runtime_guard SET expires_at = now() - interval '7 days'"
+                " WHERE tenant_id = %s AND guard_key = %s",
+                (scope.tenant_id, f"ext.quick-prompts:{op_val}"),
+            )
+        gc_res = store1.gc_idempotency_guards(scope)
+        assert gc_res["retainedUnresolved"] == 1
+
+        with pytest.raises(UiCustomizationV2Error) as exc_retry_val:
+            disp_bad.execute(
+                scope,
+                extension_id="ext.quick-prompts",
+                capability_id="chat.messages.send",
+                release_sha256=qp_sha,
+                revocation_epoch=epoch,
+                payload=p_val,
+                idempotency_key=op_val,
+            )
+        assert exc_retry_val.value.code == "IDEMPOTENCY_OUTCOME_UNKNOWN"
+        assert len(bad_chat.sent) == 1  # ZERO re-execution!
+
+        rec_before = disp_bad.get_operation_receipt(scope, operation_key=op_val, extension_id="ext.quick-prompts")
+        assert rec_before["status"] == "OUTCOME_UNKNOWN"
+        assert rec_before["failureStage"] == "RESPONSE_VALIDATION"
+        assert rec_before["downstreamCommitted"] is True
+
+        # --- 2. Simulate worker crash leaving IN_PROGRESS + backdated expires_at ---
+        op_crash = f"op-crash-{secrets.token_hex(4)}"
+        p_crash = {"channelId": channel_id, "text": "Crash recovery message"}
+        p_crash_sha = canonical_sha256(p_crash)
+        status_claim, _ = store1.acquire_idempotency(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_crash,
+            capability_id="chat.messages.send",
+            payload_sha256=p_crash_sha,
+            artifact_sha256=qp_sha,
+        )
+        assert status_claim == "CLAIMED"
+        # Backdate IN_PROGRESS expires_at to 30 days ago -> MUST still block re-execution and survive GC!
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "UPDATE agent.ui_capability_runtime_guard SET expires_at = now() - interval '30 days'"
+                " WHERE tenant_id = %s AND guard_key = %s",
+                (scope.tenant_id, f"ext.quick-prompts:{op_crash}"),
+            )
+        gc_res2 = store1.gc_idempotency_guards(scope)
+        assert gc_res2["retainedUnresolved"] == 2
+
+        # --- 3. Capacity limit (max_unresolved_operations=2): 3rd new operation MUST fail with 429 UNRESOLVED_OPERATIONS_LIMIT ---
+        op_cap = f"op-cap-{secrets.token_hex(4)}"
+        with pytest.raises(UiCustomizationV2Error) as exc_cap:
+            store1.acquire_idempotency(
+                scope,
+                extension_id="ext.quick-prompts",
+                idempotency_key=op_cap,
+                capability_id="chat.messages.send",
+                payload_sha256=p_crash_sha,
+                artifact_sha256=qp_sha,
+            )
+        assert exc_cap.value.http_status == 429
+        assert exc_cap.value.code == "UNRESOLVED_OPERATIONS_LIMIT"
+
+        # --- 4. Reconcile op_val (OUTCOME_UNKNOWN -> COMPLETED) & op_crash against real PG agent.ui_messages ---
+        reconciled_val = disp_bad.reconcile_unresolved_operation(
+            scope, extension_id="ext.quick-prompts", idempotency_key=op_val
+        )
+        assert reconciled_val["status"] == "COMMITTED"
+        assert reconciled_val["reconciliationStatus"] == "RECONCILED_COMMITTED"
+        assert reconciled_val["resourceId"] == "msg-1"
+
+        # Now insert the real downstream row in agent.ui_messages (as if worker committed before crashing)
+        prod_chat = ProductionChatService(lambda: db1)
+        prod_res = prod_chat.send_message(
+            scope, text="Crash recovery message", payload=p_crash, idempotency_key=op_crash
+        )
+        disp_pg = CapabilityDispatcherV2(store2)  # No service hook -> reconciles directly from PG agent.ui_messages!
+        reconciled_crash = disp_pg.reconcile_unresolved_operation(
+            scope, extension_id="ext.quick-prompts", idempotency_key=op_crash
+        )
+        assert reconciled_crash["status"] == "COMMITTED"
+        assert reconciled_crash["reconciliationStatus"] == "RECONCILED_COMMITTED"
+        assert reconciled_crash["resourceId"] == prod_res["messageId"]
+
+        # --- 5. Reconcile an unresolved op proven NOT executed -> RECONCILED_NOT_EXECUTED ---
+        op_absent = f"op-absent-{secrets.token_hex(4)}"
+        store1.acquire_idempotency(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_absent,
+            capability_id="chat.messages.send",
+            payload_sha256=p_crash_sha,
+            artifact_sha256=qp_sha,
+        )
+        rec_absent = disp_pg.reconcile_unresolved_operation(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_absent,
+            mark_not_executed_if_absent=True,
+        )
+        assert rec_absent["status"] == "RECONCILED_NOT_EXECUTED"
+        assert rec_absent["reconciliationStatus"] == "RECONCILED_NOT_EXECUTED"
+
+        # Expired COMPLETED record IS evicted by GC while active unresolved ops are retained
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "UPDATE agent.ui_capability_runtime_guard SET expires_at = now() - interval '1 hour'"
+                " WHERE tenant_id = %s AND guard_key = %s",
+                (scope.tenant_id, f"ext.quick-prompts:{op_val}"),
+            )
+        gc_after = store1.gc_idempotency_guards(scope)
+        assert gc_after["deleted"] >= 1
+        assert gc_after["retainedUnresolved"] == 0
+
+        # --- 6. Multi-worker ThreadPoolExecutor concurrency on live PG15 ---
+        conc_chat = _StubChatService(delay_s=0.05)
+        disp_w1 = CapabilityDispatcherV2(store1, chat_service=conc_chat)
+        disp_w2 = CapabilityDispatcherV2(store2, chat_service=conc_chat)
+        p_conc = {"channelId": channel_id, "text": "Concurrent PG15 R12 test"}
+        op_conc = f"op-conc-{secrets.token_hex(4)}"
+        tok_w1 = _mint_token(disp_w1, p_conc, op_conc)
+        tok_w2 = _mint_token(disp_w2, p_conc, op_conc)
+        barrier = threading.Barrier(2)
+
+        def _worker(disp: CapabilityDispatcherV2, tok: str) -> str:
+            barrier.wait(timeout=5.0)
+            try:
+                res = disp.execute(
+                    scope,
+                    extension_id="ext.quick-prompts",
+                    capability_id="chat.messages.send",
+                    release_sha256=qp_sha,
+                    revocation_epoch=epoch,
+                    payload=p_conc,
+                    confirmation_token=tok,
+                    idempotency_key=op_conc,
+                )
+                return f"OK:{res['result']['messageId']}"
+            except UiCustomizationV2Error as exc:
+                return f"ERR:{exc.http_status}:{exc.code}"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_worker, disp_w1, tok_w1)
+            f2 = pool.submit(_worker, disp_w2, tok_w2)
+            outcomes = sorted([f1.result(timeout=10.0), f2.result(timeout=10.0)])
+
+        assert len(conc_chat.sent) == 1
+        assert outcomes[0] == "ERR:409:IDEMPOTENCY_IN_PROGRESS" or outcomes[0].startswith("OK:msg-1")
+        assert outcomes[1] == "OK:msg-1"
+
+        # --- 7. Verify HTTP receipt + reconcile endpoints on live PG15 ---
+        app = create_app(db1)
+        app.state.ui_customization_v2_store = store1
+        app.state.ui_v2_capability_services = {"chat_service": conc_chat}
+        hdr_a = {"Authorization": f"Bearer {tenant['token']}"}
+        with TestClient(app) as client:
+            r_r = client.get(f"/v1/idempotency/receipts/{op_conc}?operationName=ui.v2.capability", headers=hdr_a)
+            assert r_r.status_code == 200
+            assert r_r.json()["status"] == "COMMITTED"
+
+            # Create an IN_PROGRESS op and reconcile via POST /v1/ui/v2/capabilities/reconcile
+            op_http_rec = f"op-http-rec-{secrets.token_hex(4)}"
+            store1.acquire_idempotency(
+                scope,
+                extension_id="ext.quick-prompts",
+                idempotency_key=op_http_rec,
+                capability_id="chat.messages.send",
+                payload_sha256=p_crash_sha,
+                artifact_sha256=qp_sha,
+            )
+            r_inprog = client.get(
+                f"/v1/idempotency/receipts/{op_http_rec}?operationName=ui.v2.capability", headers=hdr_a
+            )
+            assert r_inprog.status_code == 200
+            assert r_inprog.json()["status"] == "IN_PROGRESS"
+
+            r_reconcile = client.post(
+                "/v1/ui/v2/capabilities/reconcile",
+                headers=hdr_a,
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "operationId": op_http_rec,
+                    "markNotExecutedIfAbsent": True,
+                },
+            )
+            assert r_reconcile.status_code == 200
+            assert r_reconcile.json()["status"] == "RECONCILED_NOT_EXECUTED"
+    finally:
+        db1.close()
+        db2.close()
+
+
+def test_r12_04_in_memory_unresolved_retention_gc_and_capacity_limit() -> None:
+    """Verify InMemoryUiCustomizationV2Store matches PG15 unresolved retention, GC, and capacity limits."""
+    scope = Scope(uuid7(), uuid7(), uuid7())
+    store = InMemoryUiCustomizationV2Store(max_unresolved_operations=1)
+    chat_svc = _StubChatService()
+    disp = CapabilityDispatcherV2(store, chat_service=chat_svc)
+    manifest = copy.deepcopy(REFERENCE_EXTENSIONS["ext.quick-prompts"])
+    rel = store.create_release(
+        scope, extension_id="ext.quick-prompts", version="1.0.0", package_kind="client-ui", manifest=manifest
+    )
+    store.approve_release(
+        scope,
+        release_id=rel["releaseId"],
+        expected_artifact_sha256=rel["artifactSha256"],
+        approved_capabilities=list(manifest.get("permissions", [])),
+    )
+    st = store.get_state(scope)
+    store.activate_release(
+        scope,
+        release_id=rel["releaseId"],
+        expected_artifact_sha256=rel["artifactSha256"],
+        expected_config_revision=int(st["configRevision"]),
+    )
+
+    p_sha = canonical_sha256({"text": "hello"})
+    art_sha = str(rel["artifactSha256"])
+    store.acquire_idempotency(
+        scope,
+        extension_id="ext.quick-prompts",
+        idempotency_key="mem-op-1",
+        capability_id="chat.messages.send",
+        payload_sha256=p_sha,
+        artifact_sha256=art_sha,
+    )
+    # Force past timestamp in memory -> MUST NOT be evicted by GC or overwritten by acquire_idempotency
+    ws = store._ws(scope)
+    rec, _ = ws.idempotency_guards["ext.quick-prompts:mem-op-1"]
+    ws.idempotency_guards["ext.quick-prompts:mem-op-1"] = (rec, time.time() - 3600.0)
+    gc_out = store.gc_idempotency_guards(scope)
+    assert gc_out["retainedUnresolved"] == 1
+    assert "ext.quick-prompts:mem-op-1" in ws.idempotency_guards
+
+    with pytest.raises(UiCustomizationV2Error) as exc_lim:
+        store.acquire_idempotency(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key="mem-op-2",
+            capability_id="chat.messages.send",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+        )
+    assert exc_lim.value.http_status == 429
+    assert exc_lim.value.code == "UNRESOLVED_OPERATIONS_LIMIT"
+
+    rec_res = disp.reconcile_unresolved_operation(
+        scope, extension_id="ext.quick-prompts", idempotency_key="mem-op-1", mark_not_executed_if_absent=True
+    )
+    assert rec_res["status"] == "RECONCILED_NOT_EXECUTED"
+
+    # Now mem-op-2 can be claimed cleanly
+    claimed, _ = store.acquire_idempotency(
+        scope,
+        extension_id="ext.quick-prompts",
+        idempotency_key="mem-op-2",
+        capability_id="chat.messages.send",
+        payload_sha256=p_sha,
+        artifact_sha256=art_sha,
+    )
+    assert claimed == "CLAIMED"

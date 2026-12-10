@@ -24,11 +24,11 @@ pub use recovery::{
     DEFAULT_WATCHDOG_MAX_CRASHES, DEFAULT_WATCHDOG_MAX_EVENTS_PER_SEC,
     DEFAULT_WATCHDOG_MAX_EXPR_OPS, DEFAULT_WATCHDOG_MAX_NODES, DEFAULT_WATCHDOG_MAX_RENDER_MS,
     DdminOutcome, DeltaDebugger, ExtensionBisect, ExtensionCandidate, ExtensionHealthRecord,
-    ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog, FrameTelemetryGuard,
-    GlobalWatchdogBudget, MAX_LKG_RING_SIZE, MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE, ProbeResult,
-    REVOCATION_TOMBSTONES_FILENAME, RecoveryBlockReason, RevocationTombstoneStore,
-    TelemetryContextFlags, TelemetrySampleOutcome, TombstoneScope, WatchdogState,
-    WatchdogTelemetrySampler, WholeConfigSafeStart,
+    ExtensionQuota, ExtensionRenderPhaseTiming, ExtensionUsageSample, ExtensionWatchdog,
+    FrameTelemetryGuard, GlobalWatchdogBudget, MAX_LKG_RING_SIZE,
+    MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE, ProbeResult, REVOCATION_TOMBSTONES_FILENAME,
+    RecoveryBlockReason, RevocationTombstoneStore, TelemetryContextFlags, TelemetrySampleOutcome,
+    TombstoneScope, WatchdogState, WatchdogTelemetrySampler, WholeConfigSafeStart,
 };
 pub use safe_start::{
     ATTEMPT_STORAGE_KEY, LKG_STORAGE_KEY, LkgPointer, QUARANTINE_STORAGE_KEY, QuarantineReason,

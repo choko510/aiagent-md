@@ -1248,3 +1248,575 @@ fn r11_04_watchdog_single_extension_quarantine_recovery_and_background_exclusion
         .render_slot_for_anchor(SlotId::ChatHeaderWidgets);
     assert!(recovered_html.contains("surf_context_meter"));
 }
+
+// =============================================================================
+// R12 Tests: Trusted Consent Concurrency, Declarative Forms, Stable Op Identity,
+// and Accurate Per-Extension Watchdog Phase Telemetry
+// =============================================================================
+
+#[test]
+fn r12_01_human_readable_confirm_modal_preview_and_concurrency_guards() {
+    use client_app_web::customization_v2_ui::parse_confirmation_challenge;
+    use client_core::ConfirmationGuardError;
+
+    let mut ctrl = WebAppController::new();
+    let payload_sha = "c".repeat(64);
+    let artifact_sha = "d".repeat(64);
+    let challenge_json = serde_json::json!({
+        "detail": {
+            "error": "CONFIRMATION_REQUIRED",
+            "confirmationChallenge": {
+                "challengeId": "chal-r12-001",
+                "extensionId": "ext.custom-triage",
+                "capabilityId": "agent.task.create",
+                "artifactSha256": artifact_sha,
+                "payloadSha256": payload_sha,
+                "configRevision": 12,
+                "revocationEpoch": 2,
+                "expiresAt": "2026-12-10T16:30:00Z",
+                "summary": "Create high-priority triage task",
+                "operationId": "v2-op-r12-triage-001",
+                "authSessionBinding": "sess-bind-001",
+                "confirmationPreview": {
+                    "actionTitle": "Create Agent Task",
+                    "summary": "Extension 'ext.custom-triage' will create a new agent task titled \"Investigate latency\".",
+                    "target": "Investigate latency",
+                    "destination": "Workspace task queue (chat ch-r12)",
+                    "sideEffects": [
+                        "Creates a persisted agent task in the active workspace.",
+                        "May start background execution and consume model quota."
+                    ],
+                    "riskLevel": "high",
+                    "structuredFields": [
+                        {"label": "Title", "value": "Investigate latency"},
+                        {"label": "Priority", "value": "urgent"},
+                        {"label": "Auto Notify", "value": "Yes"},
+                        {"label": "Budget Cap", "value": "75"}
+                    ],
+                    "capabilityId": "agent.task.create",
+                    "extensionId": "ext.custom-triage",
+                    "payloadSha256": payload_sha
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let chal = parse_confirmation_challenge(409, &challenge_json)
+        .expect("must parse R12 409 CONFIRMATION_REQUIRED challenge with confirmationPreview");
+    let gen1 = ctrl
+        .customization_v2
+        .open_pending_confirmation(
+            chal.clone(),
+            serde_json::json!({"title": "Investigate latency", "priority": "urgent"}),
+            1,
+            None,
+            Some("v2-op-r12-triage-001".to_string()),
+        )
+        .expect("opening first confirmation succeeds");
+    assert_eq!(gen1, 1);
+
+    // 1. Human-readable modal HTML contains preview fields & secondary reference metadata (strict CSP)
+    let modal_html = ctrl.customization_v2.render_confirm_modal_html();
+    assert!(modal_html.contains(r#"data-confirm-field="actionTitle">Create Agent Task"#));
+    assert!(modal_html.contains(r#"data-confirm-field="riskLevel""#));
+    assert!(modal_html.contains("Risk: high"));
+    assert!(modal_html.contains(r#"data-confirm-field="target">Investigate latency"#));
+    assert!(
+        modal_html
+            .contains(r#"data-confirm-field="destination">Workspace task queue (chat ch-r12)"#)
+    );
+    assert!(modal_html.contains(r#"data-confirm-field="sideEffects""#));
+    assert!(modal_html.contains("Creates a persisted agent task in the active workspace."));
+    assert!(modal_html.contains(r#"data-confirm-field="structuredFields""#));
+    assert!(modal_html.contains("Budget Cap"));
+    assert!(modal_html.contains(r#"<details class="v2-confirm-reference-meta""#));
+    assert!(modal_html.contains("v2-op-r12-triage-001"));
+    assert!(modal_html.contains(&payload_sha));
+    assert!(modal_html.contains(r#"data-confirmation-generation="1""#));
+    assert!(ctrl.cui_t18.audit_strict_csp_html(&modal_html).is_ok());
+
+    // 2. While dialog is open, another action CANNOT silently overwrite it
+    let overwrite_err = ctrl
+        .customization_v2
+        .open_pending_confirmation(
+            chal.clone(),
+            serde_json::json!({"title": "Malicious overwrite"}),
+            1,
+            None,
+            Some("v2-op-overwrite".to_string()),
+        )
+        .expect_err("second action must not overwrite active confirmation");
+    assert_eq!(
+        overwrite_err,
+        ConfirmationGuardError::AlreadyPending {
+            active_generation: 1
+        }
+    );
+    assert!(
+        ctrl.customization_v2
+            .render_confirm_modal_html()
+            .contains("Investigate latency")
+    );
+
+    // 3. Double-confirm while in-flight is blocked
+    let _ = ctrl
+        .customization_v2
+        .begin_confirm_pending(gen1)
+        .expect("first confirm enters in-flight");
+    let double_err = ctrl
+        .customization_v2
+        .begin_confirm_pending(gen1)
+        .expect_err("second confirm while in-flight must be blocked");
+    assert_eq!(
+        double_err,
+        ConfirmationGuardError::ConfirmAlreadyInFlight {
+            active_generation: 1
+        }
+    );
+
+    // 4. Cancel advances monotonic generation; stale async response from gen1 is rejected
+    ctrl.customization_v2.cancel_pending_confirmation();
+    assert!(!ctrl.customization_v2.has_pending_confirmation());
+    assert!(
+        ctrl.customization_v2
+            .complete_pending_confirmation(gen1)
+            .is_err()
+    );
+
+    // 5. Fallback preview works when server omits confirmationPreview
+    let mut chal_no_preview = chal;
+    chal_no_preview.confirmation_preview = None;
+    let gen3 = ctrl
+        .customization_v2
+        .open_pending_confirmation(
+            chal_no_preview,
+            serde_json::json!({"title": "Fallback Task", "chatId": "ch-fb"}),
+            1,
+            None,
+            Some("v2-op-fb".to_string()),
+        )
+        .expect("fallback confirmation opens");
+    assert!(gen3 > gen1);
+    let fb_html = ctrl.customization_v2.render_confirm_modal_html();
+    assert!(fb_html.contains("Create Agent Task"));
+    assert!(fb_html.contains("Fallback Task"));
+    assert!(fb_html.contains("Side Effects"));
+    assert!(
+        ctrl.customization_v2
+            .fail_pending_confirmation(gen1, "stale error")
+            == Err(ConfirmationGuardError::StaleGeneration {
+                expected: gen3,
+                got: gen1,
+            })
+    );
+
+    // 6. Logout purges active pending confirmation
+    let _ = ctrl.purge_ephemeral_ui_state();
+    assert!(!ctrl.customization_v2.has_pending_confirmation());
+    assert!(ctrl.customization_v2.render_confirm_modal_html().is_empty());
+}
+
+#[test]
+fn r12_02_arbitrary_declarative_form_controls_and_zero_action_crosstalk() {
+    use client_core::{
+        CapabilityExecutionTarget, CompatibilityEngine, CompositionContext, ExtensionCandidate,
+    };
+    use client_transport::client_ui_model::{ManifestV2, SlotId};
+
+    let mut ctrl = WebAppController::new();
+    ctrl.state.chat.channel_id = Some("ch-form-r12".to_string());
+
+    // Arbitrary custom extension (NOT one of the 6 reference extensions) with TWO forms targeting
+    // the SAME capability (`agent.task.create`) on the same surface.
+    let manifest: ManifestV2 = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 2,
+        "extensionId": "ext.custom-intake-desk",
+        "publisher": "test-pub",
+        "version": "1.0.0",
+        "tier": 2,
+        "catalogId": "core-v2",
+        "platforms": ["web"],
+        "capabilities": ["agent.task.create"],
+        "contributions": [
+            {
+                "id": "contrib_intake",
+                "slot": "home.widgets",
+                "priority": 10,
+                "surfaceId": "surf_intake",
+                "provenanceDisplayName": "Custom Intake Desk"
+            }
+        ],
+        "surfaces": [
+            {
+                "schemaVersion": 2,
+                "surfaceId": "surf_intake",
+                "catalog": "core-v2",
+                "revision": 1,
+                "fallbackText": "Intake Forms",
+                "title": "Intake Forms",
+                "root": "root_col",
+                "nodes": [
+                    {
+                        "id": "root_col",
+                        "kind": "Column",
+                        "children": ["form_alpha", "form_beta"]
+                    },
+                    {
+                        "id": "form_alpha",
+                        "kind": "Form",
+                        "props": {"actionId": "act_alpha", "submitLabel": "Submit Alpha"},
+                        "children": [
+                            "alpha_title",
+                            "alpha_notes",
+                            "alpha_priority",
+                            "alpha_urgent",
+                            "alpha_budget"
+                        ]
+                    },
+                    {
+                        "id": "alpha_title",
+                        "kind": "TextInput",
+                        "props": {"label": "Title", "name": "title", "placeholder": "Task title"}
+                    },
+                    {
+                        "id": "alpha_notes",
+                        "kind": "TextInput",
+                        "props": {"label": "Description", "name": "description", "multiline": true, "rows": 3}
+                    },
+                    {
+                        "id": "alpha_priority",
+                        "kind": "Select",
+                        "props": {
+                            "label": "Priority",
+                            "name": "priority",
+                            "options": [
+                                {"value": "low", "label": "Low"},
+                                {"value": "high", "label": "High"}
+                            ]
+                        }
+                    },
+                    {
+                        "id": "alpha_urgent",
+                        "kind": "Toggle",
+                        "props": {"label": "Escalate", "name": "escalate", "checked": false}
+                    },
+                    {
+                        "id": "alpha_budget",
+                        "kind": "Slider",
+                        "props": {"label": "Score", "name": "score", "min": 0, "max": 100, "value": 25}
+                    },
+                    {
+                        "id": "form_beta",
+                        "kind": "Form",
+                        "props": {"actionId": "act_beta", "submitLabel": "Submit Beta"},
+                        "children": ["beta_title"]
+                    },
+                    {
+                        "id": "beta_title",
+                        "kind": "TextInput",
+                        "props": {"label": "Beta Title", "name": "title"}
+                    }
+                ],
+                "actions": [
+                    {
+                        "id": "act_alpha",
+                        "label": "Submit Alpha",
+                        "kind": "SubmitForm",
+                        "tier": "Tier3Confirm",
+                        "capability": "agent.task.create"
+                    },
+                    {
+                        "id": "act_beta",
+                        "label": "Submit Beta",
+                        "kind": "SubmitForm",
+                        "tier": "Tier3Confirm",
+                        "capability": "agent.task.create"
+                    }
+                ]
+            }
+        ]
+    }))
+    .expect("arbitrary custom manifest deserializes");
+
+    let cand = ExtensionCandidate {
+        release_id: "rel-intake-1".to_string(),
+        artifact_sha256: "e".repeat(64),
+        manifest,
+        enabled: true,
+        storage_write_namespaces: vec![],
+        raw_slot_targets: vec![],
+        declared_fg_hex: None,
+        declared_bg_hex: None,
+        obscures_host_chrome: false,
+        fixed_width_px: None,
+        min_touch_target_px: None,
+        hover_only_without_touch: false,
+        mandatory_platform_compat: false,
+    };
+    let ctx = CompositionContext {
+        platform: "web".to_string(),
+        ..Default::default()
+    };
+    ctrl.customization_v2.composition_plan = CompatibilityEngine::compose(&[cand.clone()], &ctx);
+    ctrl.customization_v2.candidates = vec![cand];
+
+    // 1. Rendered HTML contains all R12-02 scoped data-v2-* attributes & strict CSP
+    let html = ctrl
+        .customization_v2
+        .render_slot_for_anchor(SlotId::HomeWidgets);
+    assert!(html.contains(r#"data-v2-surface-id="surf_intake""#));
+    assert!(html.contains(r#"data-v2-extension-id="ext.custom-intake-desk""#));
+    assert!(html.contains(r#"data-v2-node-id="alpha_title""#));
+    assert!(html.contains(r#"data-v2-field-name="title""#));
+    assert!(html.contains(r#"data-v2-action-id="act_alpha""#));
+    assert!(html.contains(r#"data-v2-action-id="act_beta""#));
+    assert!(html.contains("<textarea"));
+    assert!(html.contains("<select"));
+    assert!(html.contains(r#"type="checkbox""#));
+    assert!(html.contains(r#"type="range""#));
+    assert!(ctrl.cui_t18.audit_strict_csp_html(&html).is_ok());
+
+    // 2. Populate both actions' inputs in DeclarativeFormStore (typed String, bool, number)
+    ctrl.customization_v2
+        .set_declarative_form_input(
+            "surf_intake",
+            "ext.custom-intake-desk",
+            "alpha_title",
+            "title",
+            None,
+            Some("act_alpha"),
+            serde_json::json!("Alpha Incident"),
+        )
+        .unwrap();
+    ctrl.customization_v2
+        .set_declarative_form_input(
+            "surf_intake",
+            "ext.custom-intake-desk",
+            "alpha_notes",
+            "description",
+            None,
+            Some("act_alpha"),
+            serde_json::json!("Check database pool"),
+        )
+        .unwrap();
+    ctrl.customization_v2
+        .set_declarative_form_input(
+            "surf_intake",
+            "ext.custom-intake-desk",
+            "alpha_priority",
+            "priority",
+            None,
+            Some("act_alpha"),
+            serde_json::json!("high"),
+        )
+        .unwrap();
+    ctrl.customization_v2
+        .set_declarative_form_input(
+            "surf_intake",
+            "ext.custom-intake-desk",
+            "alpha_urgent",
+            "escalate",
+            None,
+            Some("act_alpha"),
+            serde_json::json!(true),
+        )
+        .unwrap();
+    ctrl.customization_v2
+        .set_declarative_form_input(
+            "surf_intake",
+            "ext.custom-intake-desk",
+            "alpha_budget",
+            "score",
+            None,
+            Some("act_alpha"),
+            serde_json::json!(88),
+        )
+        .unwrap();
+    ctrl.customization_v2
+        .set_declarative_form_input(
+            "surf_intake",
+            "ext.custom-intake-desk",
+            "beta_title",
+            "title",
+            None,
+            Some("act_beta"),
+            serde_json::json!("Beta Separate Task"),
+        )
+        .unwrap();
+
+    // 3. Collect and resolve act_alpha -> zero cross-talk from act_beta!
+    let alpha_inputs = ctrl.customization_v2.collect_declarative_form_inputs(
+        "surf_intake",
+        "ext.custom-intake-desk",
+        Some("act_alpha"),
+        None,
+    );
+    let alpha_ctx =
+        ctrl.build_action_execution_context("ext.custom-intake-desk", None, alpha_inputs);
+    let alpha_target = ctrl
+        .customization_v2
+        .resolve_action_for_extension("ext.custom-intake-desk", "act_alpha", &alpha_ctx)
+        .expect("act_alpha resolves");
+    match alpha_target {
+        CapabilityExecutionTarget::ServerCapability {
+            capability_id,
+            payload,
+            ..
+        } => {
+            assert_eq!(capability_id, "agent.task.create");
+            assert_eq!(payload["title"], "Alpha Incident");
+            assert_eq!(payload["description"], "Check database pool");
+            assert_eq!(payload["priority"], "high");
+            assert_eq!(payload["escalate"], true);
+            assert_eq!(payload["score"], 88);
+        }
+        other => panic!("expected ServerCapability, got {other:?}"),
+    }
+
+    // 4. Collect and resolve act_beta -> strictly isolated from act_alpha!
+    let beta_inputs = ctrl.customization_v2.collect_declarative_form_inputs(
+        "surf_intake",
+        "ext.custom-intake-desk",
+        Some("act_beta"),
+        None,
+    );
+    let beta_ctx = ctrl.build_action_execution_context("ext.custom-intake-desk", None, beta_inputs);
+    let beta_target = ctrl
+        .customization_v2
+        .resolve_action_for_extension("ext.custom-intake-desk", "act_beta", &beta_ctx)
+        .expect("act_beta resolves");
+    match beta_target {
+        CapabilityExecutionTarget::ServerCapability { payload, .. } => {
+            assert_eq!(payload["title"], "Beta Separate Task");
+            assert!(payload.get("priority").is_none());
+            assert!(payload.get("escalate").is_none());
+            assert!(payload.get("score").is_none());
+        }
+        other => panic!("expected ServerCapability, got {other:?}"),
+    }
+}
+
+#[test]
+fn r12_03_stable_operation_identity_separated_from_confirmation_token_and_receipt() {
+    use client_core::CapabilityOperationIdentity;
+    use client_transport::{
+        build_capability_receipt_request, route_capability_idempotency_receipt,
+    };
+
+    let op = CapabilityOperationIdentity::new("v2-op-stable-key-001").expect("valid operation_id");
+    assert_eq!(op.operation_id, "v2-op-stable-key-001");
+    assert!(op.confirmation_token.is_none());
+
+    // Reject conflating confirmationToken with operationId / Idempotency-Key
+    assert!(op.with_confirmation_token("v2-op-stable-key-001").is_err());
+
+    // First confirmation token & re-issued token preserve identical operation_id
+    let confirmed1 = op
+        .with_confirmation_token("cfm-tok-first-001")
+        .expect("distinct confirmation token accepted");
+    let confirmed2 = confirmed1
+        .with_confirmation_token("cfm-tok-reissued-002")
+        .expect("reissued confirmation token accepted");
+    assert_eq!(confirmed1.operation_id, "v2-op-stable-key-001");
+    assert_eq!(confirmed2.operation_id, "v2-op-stable-key-001");
+    assert_eq!(
+        confirmed2.confirmation_token.as_deref(),
+        Some("cfm-tok-reissued-002")
+    );
+    assert!(confirmed2.validate_distinct().is_ok());
+
+    // Receipt route & request builder use the stable operation_id
+    let receipt_path = route_capability_idempotency_receipt(&confirmed2.operation_id);
+    assert_eq!(
+        receipt_path,
+        "/v1/idempotency/receipts/v2-op-stable-key-001?operationName=ui.v2.capability"
+    );
+    let receipt_req =
+        build_capability_receipt_request(&confirmed2.operation_id).expect("receipt request builds");
+    assert_eq!(receipt_req.method, "GET");
+    assert_eq!(receipt_req.path, receipt_path);
+}
+
+#[test]
+fn r12_05_per_extension_phase_timing_isolates_only_heavy_extension() {
+    use client_theme::{ExtensionRenderPhaseTiming, TelemetryContextFlags, TelemetrySampleOutcome};
+
+    let mut ctrl = WebAppController::new();
+    ctrl.customization_v2
+        .load_reference_extensions(&ctrl.cui_t18)
+        .expect("reference extensions load");
+    ctrl.customization_v2.watchdog.app_visible = true;
+
+    let fg = TelemetryContextFlags {
+        is_background: false,
+        is_low_power: false,
+        is_os_stall: false,
+    };
+    let bg = TelemetryContextFlags {
+        is_background: true,
+        is_low_power: false,
+        is_os_stall: false,
+    };
+
+    // 1. Background tab skips blame even on heavy timing
+    let bg_outcome = ctrl.customization_v2.record_extension_phase_sample(
+        "ext.context-meter",
+        1_000,
+        ExtensionRenderPhaseTiming::new(150.0, 20.0, 175.0),
+        10,
+        5,
+        bg,
+    );
+    assert_eq!(
+        bg_outcome,
+        TelemetrySampleOutcome::SkippedNonForegroundOrStall
+    );
+    assert!(
+        !ctrl
+            .customization_v2
+            .watchdog
+            .is_extension_quarantined("ext.context-meter")
+    );
+
+    // 2. Shared frame stall (frame_ms = 120ms): heavy extension spends 95ms+15ms while healthy
+    // extension in the SAME slot spends 0.6ms+0.2ms -> ONLY heavy extension is quarantined!
+    for step in 1..=6u64 {
+        let ts = 2_000 + step * 500;
+        let _ = ctrl.customization_v2.record_extension_phase_sample(
+            "ext.context-meter",
+            ts,
+            ExtensionRenderPhaseTiming::new(95.0, 15.0, 120.0),
+            12,
+            4,
+            fg,
+        );
+        let _ = ctrl.customization_v2.record_extension_phase_sample(
+            "ext.cost-tracker",
+            ts,
+            ExtensionRenderPhaseTiming::new(0.6, 0.2, 120.0),
+            6,
+            2,
+            fg,
+        );
+    }
+
+    assert!(
+        ctrl.customization_v2
+            .watchdog
+            .is_extension_quarantined("ext.context-meter"),
+        "heavy extension must be quarantined"
+    );
+    assert!(
+        !ctrl
+            .customization_v2
+            .watchdog
+            .is_extension_quarantined("ext.cost-tracker"),
+        "healthy extension sharing the same slow frame must NEVER be quarantined"
+    );
+    let slot_html = ctrl
+        .customization_v2
+        .render_slot_for_anchor(SlotId::ChatHeaderWidgets);
+    assert!(slot_html.contains(r#"data-v2-watchdog-recover="ext.context-meter""#));
+    assert!(slot_html.contains("surf_cost_tracker"));
+}

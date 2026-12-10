@@ -662,3 +662,69 @@ fn http_rejects_crlf_accept_header_and_disallowed_endpoint_paths() {
         );
     }
 }
+
+#[test]
+fn r12_01_and_03_confirmation_preview_serde_and_idempotency_receipt_request() {
+    use client_transport::{
+        CapabilityConfirmChallenge, CapabilityConfirmRequest, CapabilityConfirmResponse,
+        ROUTE_IDEMPOTENCY_RECEIPT_PREFIX, build_capability_receipt_request,
+    };
+
+    let ch_json = serde_json::json!({
+        "challengeId": "chg-r12-1",
+        "extensionId": "ext.context-meter",
+        "capabilityId": "chat.context.compact",
+        "releaseId": "rel-42",
+        "artifactSha256": "a".repeat(64),
+        "payloadSha256": "b".repeat(64),
+        "configRevision": 7,
+        "revocationEpoch": 2,
+        "expiresAt": "2026-12-09T23:00:00Z",
+        "summary": "Compact chat context",
+        "authSessionBinding": "sess-bind-99",
+        "operationId": "op-stable-123",
+        "confirmationPreview": {
+            "actionTitle": "Compact Active Chat Context",
+            "summary": "Summarizes older messages in chat-1",
+            "target": "chat-1",
+            "destination": "Backend Context Store",
+            "sideEffects": ["Compresses older turns into a summary"],
+            "riskLevel": "medium",
+            "structuredFields": [{"label": "Chat", "value": "chat-1"}],
+            "capabilityId": "chat.context.compact",
+            "extensionId": "ext.context-meter",
+            "payloadSha256": "b".repeat(64)
+        }
+    });
+    let ch: CapabilityConfirmChallenge = serde_json::from_value(ch_json).expect("parse challenge");
+    assert_eq!(ch.operation_id.as_deref(), Some("op-stable-123"));
+    assert_eq!(ch.auth_session_binding.as_deref(), Some("sess-bind-99"));
+    let preview = ch.confirmation_preview.as_ref().expect("preview present");
+    assert_eq!(preview.action_title, "Compact Active Chat Context");
+    assert_eq!(preview.structured_fields.len(), 1);
+
+    let confirm_req = CapabilityConfirmRequest::from(&ch);
+    assert_eq!(confirm_req.operation_id.as_deref(), Some("op-stable-123"));
+
+    let resp_json = serde_json::json!({
+        "confirmationToken": "tok-single-use-1",
+        "challengeId": "chg-r12-1",
+        "expiresAt": "2026-12-09T23:05:00Z",
+        "operationId": "op-stable-123",
+        "authSessionBinding": "sess-bind-99"
+    });
+    let resp: CapabilityConfirmResponse = serde_json::from_value(resp_json).expect("parse resp");
+    assert_eq!(resp.operation_id.as_deref(), Some("op-stable-123"));
+
+    let receipt_req = build_capability_receipt_request("op-stable-123").expect("receipt req");
+    assert_eq!(receipt_req.method, "GET");
+    assert!(
+        receipt_req
+            .path
+            .starts_with(ROUTE_IDEMPOTENCY_RECEIPT_PREFIX)
+    );
+    assert_eq!(
+        receipt_req.path,
+        "/v1/idempotency/receipts/op-stable-123?operationName=ui.v2.capability"
+    );
+}
