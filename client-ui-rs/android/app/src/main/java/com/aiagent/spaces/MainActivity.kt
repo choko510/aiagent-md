@@ -248,7 +248,9 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             isFocusableInTouchMode = true
 
-            addJavascriptInterface(WebAppBridge(), "AiAgentBridge")
+            val webBridge = WebAppBridge()
+            addJavascriptInterface(webBridge, "AiAgentBridge")
+            addJavascriptInterface(webBridge, "AndroidBridge")
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -1071,6 +1073,40 @@ class MainActivity : AppCompatActivity() {
                 return """{"ok":false,"error":"privileged_or_unknown_action_denied_from_webview","requires_reauth":false,"outcome_unknown":false}"""
             }
             return RustBridge.nativeDispatchWebViewJson(handle, actionJson)
+        }
+
+        @JavascriptInterface
+        fun postCommand(commandJson: String): String {
+            val handle = sessionHandle
+            if (handle == 0L) {
+                return """{"ok":false,"error":"session_not_ready","requires_reauth":false,"outcome_unknown":false}"""
+            }
+            if (commandJson.toByteArray(Charsets.UTF_8).size > MAX_WEB_BRIDGE_PAYLOAD_BYTES) {
+                return """{"ok":false,"error":"bridge_payload_too_large","requires_reauth":false,"outcome_unknown":false}"""
+            }
+            val parsedType = try {
+                JSONObject(commandJson).optString("type", "")
+            } catch (_: Exception) {
+                return """{"ok":false,"error":"invalid_json","requires_reauth":false,"outcome_unknown":false}"""
+            }
+            val allowedV2Commands = setOf(
+                "studio_v2_generate",
+                "studio_v2_patch",
+                "studio_v2_approve",
+                "studio_v2_activate",
+                "studio_v2_rollback",
+                "extension_v2_toggle",
+                "extension_v2_revoke",
+                "sync_v2",
+                "lkg_v2_promote",
+                "capability_v2_execute",
+                "enter_safe_mode_v2",
+                "exit_safe_mode_v2",
+            )
+            if (!allowedV2Commands.contains(parsedType)) {
+                return """{"ok":false,"error":"v2_command_denied","requires_reauth":false,"outcome_unknown":false}"""
+            }
+            return RustBridge.nativeDispatchJson(handle, commandJson)
         }
 
         @JavascriptInterface

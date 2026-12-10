@@ -135,13 +135,80 @@
           }
         }
 
+        applyInitialThemeV2Cssom();
         if (messageListUpdated && feed && !userScrolledUp) {
           feed.scrollTop = feed.scrollHeight;
         }
       }
 
+      // CSP-safe Theme v2 CSSOM applicator (blocks --aiagent-protected-* overrides; closes Reviewer B P2-2).
+      window.aiagentApplyThemeV2Cssom = function (payload) {
+        if (!payload || !payload.properties || typeof payload.properties !== "object") return;
+        var docEl = document.documentElement;
+        var props = payload.properties;
+        for (var key in props) {
+          if (!Object.prototype.hasOwnProperty.call(props, key)) continue;
+          if (key.indexOf("--aiagent-") !== 0) continue;
+          if (key.indexOf("--aiagent-protected-") === 0) continue;
+          var val = String(props[key]);
+          if (val.indexOf("javascript:") !== -1 || val.indexOf("url(") !== -1 || val.indexOf("<") !== -1) continue;
+          docEl.style.setProperty(key, val);
+        }
+      };
+
+      function applyInitialThemeV2Cssom() {
+        var host = document.getElementById("v8-customization-v2-host");
+        if (!host) return;
+        var raw = host.getAttribute("data-theme-v2-cssom");
+        if (!raw) return;
+        try {
+          window.aiagentApplyThemeV2Cssom(JSON.parse(raw));
+        } catch (_err) {
+          // Ignore malformed CSSOM payload fail-closed.
+        }
+      }
+
+      function postV2Command(v2Action, fields) {
+        var bridge = window.AndroidBridge || window.AiAgentBridge;
+        if (!bridge || typeof bridge.postCommand !== "function") return null;
+        var payload = {};
+        payload["type"] = v2Action;
+        if (fields && typeof fields === "object") {
+          for (var k in fields) {
+            if (Object.prototype.hasOwnProperty.call(fields, k) && fields[k] !== undefined && fields[k] !== null) {
+              payload[k] = fields[k];
+            }
+          }
+        }
+        var raw = bridge.postCommand(JSON.stringify(payload));
+        var res = inspectBridgeResponse(raw);
+        applyPatch();
+        applyInitialThemeV2Cssom();
+        return res;
+      }
+
       function bindDelegatedEventsOnce() {
         root.addEventListener("click", function (ev) {
+          var v2Target = ev.target && ev.target.closest ? ev.target.closest("[data-v2-action]") : null;
+          if (v2Target) {
+            var v2Action = v2Target.getAttribute("data-v2-action") || "";
+            if (v2Action) {
+              var promptEl = document.getElementById("v8-studio-prompt");
+              var fields = {
+                prompt: promptEl ? promptEl.value : undefined,
+                base_release_id: v2Target.getAttribute("data-v2-release-id") || undefined,
+                release_id: v2Target.getAttribute("data-v2-release-id") || undefined,
+                extension_id: v2Target.getAttribute("data-v2-extension-id") || v2Target.getAttribute("data-extension-id") || undefined,
+                capability: v2Target.getAttribute("data-v2-capability") || v2Target.getAttribute("data-capability") || undefined,
+                action_id: v2Target.getAttribute("data-v2-action-id") || v2Target.getAttribute("data-action-id") || undefined
+              };
+              if (v2Target.hasAttribute("data-v2-enabled")) {
+                fields.enabled = v2Target.getAttribute("data-v2-enabled") === "true";
+              }
+              postV2Command(v2Action, fields);
+              return;
+            }
+          }
           var target = ev.target && ev.target.closest ? ev.target.closest("[data-action]") : null;
           if (!target) return;
           var action = target.getAttribute("data-action");
@@ -189,6 +256,16 @@
 
         root.addEventListener("submit", function (ev) {
           var form = ev.target;
+          if (form && form.hasAttribute && form.hasAttribute("data-v2-form")) {
+            ev.preventDefault();
+            var formAction = form.getAttribute("data-v2-form") || "";
+            var promptEl = document.getElementById("v8-studio-prompt");
+            postV2Command(formAction, {
+              prompt: promptEl ? promptEl.value : "",
+              base_release_id: form.getAttribute("data-v2-release-id") || undefined
+            });
+            return;
+          }
           if (form && form.id === "v8-composer") {
             ev.preventDefault();
             submitComposer();
@@ -252,6 +329,7 @@
         if (mounted || !window.AiAgentBridge || !root) return;
         root.innerHTML = window.AiAgentBridge.renderSkeletonHtml();
         mounted = true;
+        applyInitialThemeV2Cssom();
         bindDelegatedEventsOnce();
         applyPatch();
       }

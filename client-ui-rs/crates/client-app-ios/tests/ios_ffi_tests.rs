@@ -3,7 +3,8 @@ use client_app_ios::{
     IosPollEventsResponse, MIN_TOUCH_TARGET_PT, aiagent_ios_create_session,
     aiagent_ios_destroy_session, aiagent_ios_dispatch_json, aiagent_ios_free_string,
     aiagent_ios_on_background, aiagent_ios_on_resume, aiagent_ios_poll_events_json,
-    aiagent_ios_render_shell_html, is_allowed_webview_navigation, validate_https_origin,
+    aiagent_ios_render_shell_css, aiagent_ios_render_shell_html, is_allowed_webview_navigation,
+    validate_https_origin,
 };
 use client_view_model::{ChannelDrawerEdge, SpaceRailOrientation};
 use std::ffi::{CStr, CString};
@@ -128,12 +129,14 @@ fn discord_left_vertical_space_rail_drawer_and_touch_target_invariants() {
     assert!(!ch_resp.state.mobile_layout.channel_drawer_open);
 
     let html = unsafe { take_c_string(aiagent_ios_render_shell_html(handle)) };
+    let css = unsafe { take_c_string(aiagent_ios_render_shell_css(handle)) };
     assert!(html.contains(r#"data-space-rail-orientation="left-vertical""#));
     assert!(html.contains(r#"data-channel-drawer-edge="left""#));
-    assert!(html.contains("min-width: 44px;"));
-    assert!(html.contains("min-height: 44px;"));
-    assert!(html.contains("env(safe-area-inset-top"));
+    assert!(css.contains("min-width: 44px;"));
+    assert!(css.contains("min-height: 44px;"));
+    assert!(css.contains("env(safe-area-inset-top"));
     assert!(html.contains("Content-Security-Policy"));
+    assert!(!html.contains("'unsafe-inline'"));
     assert!(!html.contains("top-horizontal"));
     assert!(!html.contains("ReactDOM"));
 

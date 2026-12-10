@@ -1078,7 +1078,7 @@ fn composition_scale_100_installed_20_enabled_50_enabled_51_blocked() {
                     payload: "{}".to_string(),
                     chain_id: format!("chain-{count}-{idx}"),
                     hop_count: 1,
-                    timestamp_ms: 10_000 + idx as u64,
+                    timestamp_ms: 10_000 + (idx as u64) * 40,
                 })
                 .unwrap();
             assert!(matches!(outcome, PublishOutcome::Delivered { .. }));
@@ -1144,4 +1144,157 @@ fn composition_scale_100_installed_20_enabled_50_enabled_51_blocked() {
             && d.severity == DiagnosticSeverity::Blocked
             && d.code == "ACTIVE_EXTENSIONS_HARD_CAP_EXCEEDED"
     }));
+}
+
+// =============================================================================
+// 7. R10-06: Live Watchdog in EventBusV2 + Theme/Ext Compat + Real Diagnostic Bisect/ddmin
+// =============================================================================
+
+#[test]
+fn r10_06_event_bus_live_watchdog_enforces_per_ext_quarantine_and_global_30_per_sec_cap() {
+    let mut bus = EventBusV2::new();
+    bus.register_extension_topics("ext.sink", &[], &["bus.tick".to_string()])
+        .unwrap();
+
+    // 1. Global 30/s cap across 4 extensions (each stays <= 10/s, but aggregate hits 31/s)
+    for ext_idx in 0..4 {
+        let ext_id = format!("ext.flood.{ext_idx}");
+        bus.register_extension_topics(&ext_id, &["bus.tick".to_string()], &[])
+            .unwrap();
+    }
+    let mut delivered_count = 0usize;
+    let mut hit_global_cap = false;
+    for i in 0..35 {
+        let ext_id = format!("ext.flood.{}", i % 4);
+        let res = bus.publish(BusEvent {
+            topic: "bus.tick".to_string(),
+            source_extension_id: ext_id,
+            dedup_key: format!("g-{i}"),
+            payload: "{}".to_string(),
+            chain_id: format!("c-g-{i}"),
+            hop_count: 1,
+            timestamp_ms: 50_000 + i as u64,
+        });
+        match res {
+            Ok(PublishOutcome::Delivered { .. }) => delivered_count += 1,
+            Err(EventBusError::GlobalRateLimitExceeded {
+                limit,
+                throttled_extensions,
+                ..
+            }) => {
+                assert_eq!(limit, 30);
+                assert!(!throttled_extensions.is_empty());
+                hit_global_cap = true;
+                break;
+            }
+            other => panic!("unexpected publish result: {other:?}"),
+        }
+    }
+    assert_eq!(delivered_count, 30);
+    assert!(hit_global_cap);
+
+    // 2. Repeated per-extension 10/s violations escalate to WatchdogState::Quarantined
+    let mut bus2 = EventBusV2::new();
+    bus2.register_extension_topics("ext.sink", &[], &["bus.spam".to_string()])
+        .unwrap();
+    bus2.register_extension_topics("ext.spammer", &["bus.spam".to_string()], &[])
+        .unwrap();
+    for i in 0..10 {
+        bus2.publish(BusEvent {
+            topic: "bus.spam".to_string(),
+            source_extension_id: "ext.spammer".to_string(),
+            dedup_key: format!("ok-{i}"),
+            payload: "{}".to_string(),
+            chain_id: format!("c-ok-{i}"),
+            hop_count: 1,
+            timestamp_ms: 60_000 + i as u64,
+        })
+        .unwrap();
+    }
+    let mut saw_quarantined = false;
+    for i in 0..8 {
+        let err = bus2
+            .publish(BusEvent {
+                topic: "bus.spam".to_string(),
+                source_extension_id: "ext.spammer".to_string(),
+                dedup_key: format!("over-{i}"),
+                payload: "{}".to_string(),
+                chain_id: format!("c-over-{i}"),
+                hop_count: 1,
+                timestamp_ms: 60_100 + i as u64,
+            })
+            .unwrap_err();
+        if matches!(err, EventBusError::ExtensionQuarantined { .. }) {
+            saw_quarantined = true;
+            break;
+        }
+    }
+    assert!(saw_quarantined);
+    assert_eq!(
+        bus2.watchdog().records["ext.spammer"].state,
+        WatchdogState::Quarantined
+    );
+}
+
+#[test]
+fn r10_06_theme_change_and_extension_update_compat_plus_real_diagnostic_ddmin() {
+    use client_theme::recovery::{
+        ConfigElement, DdminOutcome, DeltaDebugger, DiagnosticProbeSignals,
+        evaluate_diagnostic_probe,
+    };
+
+    let ctx = CompositionContext::default();
+    let mut a = make_candidate("ext.good.a", "1.0.0", "workspace.panels", true);
+    let mut b = make_candidate("ext.good.b", "1.0.0", "workspace.panels", true);
+    let c = make_candidate("ext.good.c", "1.0.0", "workspace.panels", true);
+
+    // Pairwise route collision introduced by an extension update (a + b collide on /shared)
+    a.manifest.contributions[0].route = Some("/shared".to_string());
+    b.manifest.contributions[0].route = Some("/shared".to_string());
+
+    // Theme change + extension update compatibility re-evaluation detects pairwise BLOCKED
+    let all = vec![a.clone(), b.clone(), c.clone()];
+    let plan = CompatibilityEngine::compose(&all, &ctx);
+    assert!(plan.has_blocked);
+
+    // Real diagnostic ddmin (zero side effects, zero fixed ProbeResult::Pass) isolates exact failing pair {a, b}
+    let elements = vec![
+        ConfigElement::Theme("theme.dark".to_string()),
+        ConfigElement::Extension("ext.good.a".to_string()),
+        ConfigElement::Extension("ext.good.b".to_string()),
+        ConfigElement::Extension("ext.good.c".to_string()),
+    ];
+    let ddmin = DeltaDebugger::default();
+    assert!(ddmin.side_effects_disabled);
+    let outcome = ddmin.minimize(&elements, |subset| {
+        let active_ids: BTreeSet<&str> = subset
+            .iter()
+            .filter_map(|el| match el {
+                ConfigElement::Extension(id) => Some(id.as_str()),
+                ConfigElement::Theme(_) => None,
+            })
+            .collect();
+        let active_candidates: Vec<ExtensionCandidate> = all
+            .iter()
+            .filter(|cand| active_ids.contains(cand.manifest.extension_id.as_str()))
+            .cloned()
+            .collect();
+        let p = CompatibilityEngine::compose(&active_candidates, &ctx);
+        evaluate_diagnostic_probe(&DiagnosticProbeSignals {
+            composition_blocked: p.has_blocked,
+            ..Default::default()
+        })
+    });
+    match outcome {
+        DdminOutcome::MinimalSubset { subset, .. } => {
+            assert_eq!(
+                subset,
+                vec![
+                    ConfigElement::Extension("ext.good.a".to_string()),
+                    ConfigElement::Extension("ext.good.b".to_string()),
+                ]
+            );
+        }
+        other => panic!("expected MinimalSubset([ext.good.a, ext.good.b]), got {other:?}"),
+    }
 }

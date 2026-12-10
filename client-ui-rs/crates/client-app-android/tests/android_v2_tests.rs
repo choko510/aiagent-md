@@ -172,3 +172,136 @@ fn android_live_session_wires_customization_v2_actions_and_skeleton_render() {
     assert!(ext_html.contains("ext.cost-tracker"));
     destroy_session(handle);
 }
+
+#[test]
+fn r10_04_android_html_applies_theme_v2_cssom_and_mounts_all_16_mobile_slot_anchors() {
+    let html_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../android/app/src/main/assets/spaces_v8_mobile.html");
+    let html_asset = std::fs::read_to_string(&html_path).expect("read spaces_v8_mobile.html");
+
+    // Automatic Theme v2 CSSOM applicator + protected token block (Reviewer B P2-2)
+    assert!(html_asset.contains("window.aiagentApplyThemeV2Cssom"));
+    assert!(html_asset.contains("applyInitialThemeV2Cssom"));
+    assert!(html_asset.contains("--aiagent-protected-"));
+    // Delegated v2 event routing to AndroidBridge.postCommand
+    assert!(html_asset.contains("window.AndroidBridge"));
+    assert!(html_asset.contains("bridge.postCommand"));
+    assert!(html_asset.contains("data-v2-action"));
+    assert!(html_asset.contains("data-v2-form"));
+
+    // All 16 stable ADR-044 slots mounted at their real mobile UI anchors
+    let session = AndroidAppSession::new();
+    let v2_state = android_reference_extensions_state();
+    let full_html = render_skeleton_with_customization_v2(&session, &v2_state);
+    for slot in client_app_android::render::ALL_16_STABLE_SLOTS {
+        assert!(
+            full_html.contains(&format!("data-slot-anchor=\"{slot}\"")),
+            "Android skeleton missing mounted mobile slot anchor: {slot}"
+        );
+    }
+    for anchor in [
+        "data-anchor=\"chat-header\"",
+        "data-anchor=\"navigation-drawer\"",
+        "data-anchor=\"workspace-main\"",
+        "data-anchor=\"message-feed\"",
+        "data-anchor=\"composer-bar\"",
+        "data-anchor=\"bottom-navigation\"",
+    ] {
+        assert!(
+            full_html.contains(anchor),
+            "Android skeleton missing product anchor: {anchor}"
+        );
+    }
+}
+
+#[test]
+fn r10_04_android_v2_commands_queue_real_http_requests_and_reconcile_only_on_2xx() {
+    use client_app_android::{
+        AndroidCommand, AndroidV2TransportResponse, create_session, deliver_v2_response_json,
+        destroy_session, dispatch_json, poll_v2_requests_json,
+    };
+
+    // 1. Direct session test: enter safe mode, dispatch rollback -> MUST stay in safe mode until 2xx
+    let mut session = AndroidAppSession::new();
+    session.customization_v2 = android_reference_extensions_state();
+    session.customization_v2.enter_safe_mode("crash-loop");
+    assert!(session.customization_v2.safe_mode.active);
+
+    let rb_resp = session.execute_command(AndroidCommand::StudioV2Rollback);
+    assert!(rb_resp.ok);
+    // Fail-closed: safe_mode MUST NOT be cleared locally before server 2xx!
+    assert!(
+        session.customization_v2.safe_mode.active,
+        "StudioV2Rollback must not fake local success before server 2xx"
+    );
+
+    let reqs = session.poll_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].path, "/v1/ui/v2/recovery/rollback");
+
+    // Non-2xx response must fail closed and keep safe_mode = true
+    let err = session
+        .deliver_response(AndroidV2TransportResponse {
+            request_id: reqs[0].request_id.clone(),
+            status: 500,
+            body_json: r#"{"error":"internal"}"#.to_owned(),
+        })
+        .unwrap_err();
+    assert!(err.contains("server_http_error:500"));
+    assert!(session.customization_v2.safe_mode.active);
+
+    // Retry rollback and deliver 200 OK -> now reconciles authoritatively
+    let _ = session.execute_command(AndroidCommand::StudioV2Rollback);
+    let reqs2 = session.poll_requests();
+    session
+        .deliver_response(AndroidV2TransportResponse {
+            request_id: reqs2[0].request_id.clone(),
+            status: 200,
+            body_json: r#"{"release_id":"rel-lkg-9","config_revision":9}"#.to_owned(),
+        })
+        .expect("200 OK rollback must reconcile");
+    assert!(!session.customization_v2.safe_mode.active);
+    assert_eq!(session.customization_v2.config_revision, 9);
+
+    // 2. Full FFI JSON roundtrip across all 10 /v1/ui/v2/* operations
+    let handle = create_session();
+    let ops = [
+        (r#"{"type":"studio_v2_generate","prompt":"Add cost badge"}"#, "POST", "/v1/ui/v2/studio/generate", r#"{"draft_id":"draft-1","config_revision":2}"#),
+        (r#"{"type":"studio_v2_patch","base_release_id":"rel-1","prompt":"Compact"}"#, "POST", "/v1/ui/v2/studio/patch", r#"{"release_id":"rel-2","config_revision":3}"#),
+        (r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#, "POST", "/v1/ui/v2/studio/drafts/draft-1/approve", r#"{"draft_id":"draft-1","config_revision":4}"#),
+        (r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/studio/releases/rel-2/activate", r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#),
+        (r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#, "POST", "/v1/ui/v2/extensions/ext.cost-tracker/toggle", r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#),
+        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/extensions/ext.custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
+        (r#"{"type":"sync_v2","since_revision":7}"#, "GET", "/v1/ui/v2/sync?since_revision=7", r#"{"config_revision":8}"#),
+        (r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/recovery/lkg/promote", r#"{"release_id":"rel-2","config_revision":9}"#),
+        (r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#, "POST", "/v1/ui/v2/capabilities/execute", r#"{"capability":"read_context","config_revision":10}"#),
+        (r#"{"type":"studio_v2_rollback"}"#, "POST", "/v1/ui/v2/recovery/rollback", r#"{"release_id":"rel-2","config_revision":11}"#),
+    ];
+
+    for (cmd_json, expected_method, expected_path, server_body) in ops {
+        let disp: serde_json::Value =
+            serde_json::from_str(&dispatch_json(handle, cmd_json)).expect("dispatch json");
+        assert_eq!(disp["ok"], true, "dispatch failed for {cmd_json}: {disp}");
+
+        let polled: Vec<serde_json::Value> =
+            serde_json::from_str(&poll_v2_requests_json(handle)).expect("polled json");
+        assert_eq!(polled.len(), 1, "expected 1 queued request for {cmd_json}");
+        assert_eq!(polled[0]["method"], expected_method);
+        assert_eq!(polled[0]["path"], expected_path);
+
+        let req_id = polled[0]["requestId"].as_str().expect("requestId");
+        let deliv_json = serde_json::json!({
+            "requestId": req_id,
+            "status": 200,
+            "bodyJson": server_body,
+        })
+        .to_string();
+        let deliv: serde_json::Value =
+            serde_json::from_str(&deliver_v2_response_json(handle, &deliv_json))
+                .expect("deliver json");
+        assert_eq!(deliv["ok"], true, "deliver failed for {expected_path}: {deliv}");
+    }
+
+    destroy_session(handle);
+}

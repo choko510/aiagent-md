@@ -2,6 +2,9 @@
 //! Bounded Causal Event Bus v2, and Namespaced Extension KV Store.
 
 use crate::compatibility::find_directed_cycle;
+use client_theme::{
+    ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog, GlobalWatchdogBudget, WatchdogState,
+};
 use client_ui_model::{
     MAX_CHAIN_EVENTS, MAX_EVENT_HOPS, MAX_EVENT_SUBSCRIPTIONS_GLOBAL,
     MAX_EVENT_SUBSCRIPTIONS_PER_EXT, MAX_KV_KEYS_PER_EXT, MAX_KV_STORAGE_BYTES_PER_EXT,
@@ -555,6 +558,12 @@ pub enum EventBusError {
     MaxHopsExceeded { hops: usize, max: usize },
     MaxChainEventsExceeded { chain_id: String, max: usize },
     RateLimitExceeded { extension_id: String, limit: usize },
+    GlobalRateLimitExceeded {
+        global_rate: u32,
+        limit: u32,
+        throttled_extensions: Vec<String>,
+    },
+    ExtensionQuarantined { extension_id: String },
 }
 
 impl fmt::Display for EventBusError {
@@ -578,6 +587,23 @@ impl fmt::Display for EventBusError {
             }
             Self::RateLimitExceeded { extension_id, limit } => {
                 write!(f, "extension '{extension_id}' exceeded {limit} events/sec rate limit")
+            }
+            Self::GlobalRateLimitExceeded {
+                global_rate,
+                limit,
+                throttled_extensions,
+            } => {
+                write!(
+                    f,
+                    "global event rate {global_rate}/s exceeded {limit}/s cap (throttled: {})",
+                    throttled_extensions.join(", ")
+                )
+            }
+            Self::ExtensionQuarantined { extension_id } => {
+                write!(
+                    f,
+                    "extension '{extension_id}' is quarantined by watchdog and cannot publish events"
+                )
             }
         }
     }
@@ -612,6 +638,8 @@ pub struct EventBusV2 {
     coalesced_buffer: BTreeMap<(String, String), BusEvent>,
     /// Delivered queue for consumer polling.
     delivered_queue: VecDeque<(String, BusEvent)>,
+    /// Live runtime watchdog enforcing per-extension 10/s and global 30/s fairness caps.
+    watchdog: ExtensionWatchdog,
 }
 
 impl Default for EventBusV2 {
@@ -633,7 +661,19 @@ impl EventBusV2 {
             visible: true,
             coalesced_buffer: BTreeMap::new(),
             delivered_queue: VecDeque::new(),
+            watchdog: ExtensionWatchdog::new(
+                ExtensionQuota::default(),
+                GlobalWatchdogBudget::default(),
+            ),
         }
+    }
+
+    pub fn watchdog(&self) -> &ExtensionWatchdog {
+        &self.watchdog
+    }
+
+    pub fn watchdog_mut(&mut self) -> &mut ExtensionWatchdog {
+        &mut self.watchdog
     }
 
     pub fn total_subscriptions(&self) -> usize {
@@ -728,6 +768,7 @@ impl EventBusV2 {
     /// Sets viewport/tab visibility. Returning to visible flushes coalesced events.
     pub fn set_visible(&mut self, visible: bool) -> Vec<(String, BusEvent)> {
         self.visible = visible;
+        self.watchdog.set_app_visibility(visible);
         if !visible {
             return Vec::new();
         }
@@ -760,22 +801,70 @@ impl EventBusV2 {
             });
         }
 
-        // Sliding 1000ms rate limit (10 events/sec per extension).
-        let window = self
-            .rate_windows
-            .entry(event.source_extension_id.clone())
-            .or_default();
-        while let Some(&front) = window.front() {
-            if event.timestamp_ms.saturating_sub(front) >= 1000 {
-                window.pop_front();
-            } else {
-                break;
+        // Fail closed if source extension is already quarantined by the live watchdog.
+        if self
+            .watchdog
+            .records
+            .get(&event.source_extension_id)
+            .is_some_and(|r| r.state == WatchdogState::Quarantined)
+        {
+            return Err(EventBusError::ExtensionQuarantined {
+                extension_id: event.source_extension_id,
+            });
+        }
+
+        // Prune all 1000ms sliding windows and compute both per-extension and global rates.
+        let mut global_rate: u32 = 0;
+        for (ext_id, win) in &mut self.rate_windows {
+            while let Some(&front) = win.front() {
+                if event.timestamp_ms.saturating_sub(front) >= 1000 {
+                    win.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let r = win.len() as u32;
+            global_rate = global_rate.saturating_add(r);
+            if let Some(rec) = self.watchdog.records.get_mut(ext_id) {
+                rec.last_events_per_sec = r;
             }
         }
-        if window.len() >= MAX_EVENTS_PER_SEC_PER_EXT {
+
+        let ext_rate = self
+            .rate_windows
+            .get(&event.source_extension_id)
+            .map_or(0, VecDeque::len);
+        if ext_rate >= MAX_EVENTS_PER_SEC_PER_EXT {
+            let attempted_rate = (ext_rate + 1) as u32;
+            self.watchdog.record_sample(
+                &event.source_extension_id,
+                ExtensionUsageSample {
+                    events_per_sec: attempted_rate,
+                    is_foreground: self.visible,
+                    ..Default::default()
+                },
+            );
             return Err(EventBusError::RateLimitExceeded {
                 extension_id: event.source_extension_id,
                 limit: MAX_EVENTS_PER_SEC_PER_EXT,
+            });
+        }
+
+        let global_cap = self.watchdog.global_budget.max_global_updates_per_sec;
+        if global_rate >= global_cap {
+            self.watchdog.record_sample(
+                &event.source_extension_id,
+                ExtensionUsageSample {
+                    events_per_sec: (ext_rate + 1) as u32,
+                    is_foreground: self.visible,
+                    ..Default::default()
+                },
+            );
+            let throttled = self.watchdog.enforce_global_fairness();
+            return Err(EventBusError::GlobalRateLimitExceeded {
+                global_rate: global_rate + 1,
+                limit: global_cap,
+                throttled_extensions: throttled,
             });
         }
 
@@ -794,8 +883,24 @@ impl EventBusV2 {
             return Ok(PublishOutcome::Deduplicated);
         }
 
-        // Commit rate + chain + dedup ring.
-        window.push_back(event.timestamp_ms);
+        // Commit rate + watchdog sample + chain + dedup ring.
+        let new_ext_rate = {
+            let window = self
+                .rate_windows
+                .entry(event.source_extension_id.clone())
+                .or_default();
+            window.push_back(event.timestamp_ms);
+            window.len() as u32
+        };
+        self.watchdog.record_sample(
+            &event.source_extension_id,
+            ExtensionUsageSample {
+                events_per_sec: new_ext_rate,
+                is_foreground: self.visible,
+                ..Default::default()
+            },
+        );
+        self.watchdog.enforce_global_fairness();
         *chain_count += 1;
         if self.dedup_ring.len() >= EVENT_DEDUP_RING_CAPACITY
             && let Some(evicted) = self.dedup_ring.pop_front()
@@ -843,6 +948,10 @@ impl EventBusV2 {
         self.dedup_set.clear();
         self.coalesced_buffer.clear();
         self.delivered_queue.clear();
+        self.watchdog = ExtensionWatchdog::new(
+            ExtensionQuota::default(),
+            GlobalWatchdogBudget::default(),
+        );
         count
     }
 }

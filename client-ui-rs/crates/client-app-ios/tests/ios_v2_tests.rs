@@ -8,7 +8,8 @@ use client_app_ios::ffi::{
 };
 use client_app_ios::session::IosSession;
 use client_app_ios::shell_html::{
-    ios_reference_extensions_state, render_ios_shell_html_with_customization_v2,
+    ALL_16_STABLE_SLOTS, ios_reference_extensions_state, render_ios_shell_css,
+    render_ios_shell_html_with_customization_v2, render_ios_shell_js,
 };
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
@@ -147,12 +148,23 @@ fn ios_shell_html_wires_protected_header_tokens_and_theme_v2_cssom_applicator() 
     let v2_state = ios_reference_extensions_state();
     let doc = render_ios_shell_html_with_customization_v2(&session, &v2_state);
 
+    let css = render_ios_shell_css(&session);
+    let js = render_ios_shell_js();
+    // Hardened CSP: zero 'unsafe-inline', zero inline <style>, zero inline <script>, zero onsubmit=
+    assert!(doc.contains("style-src aiagent-app:; script-src aiagent-app:;"));
+    assert!(!doc.contains("'unsafe-inline'"));
+    assert!(!doc.contains("<style"));
+    assert!(!doc.contains("onsubmit="));
+    assert!(doc.contains(r#"<link rel="stylesheet" href="aiagent-app://shell/app.css" />"#));
+    assert!(doc.contains(r#"<script src="aiagent-app://shell/app.js" defer></script>"#));
     // Protected header uses immutable --aiagent-protected-bg / --aiagent-protected-fg
-    assert!(doc.contains("background: var(--aiagent-protected-bg, #0B0F19);"));
-    assert!(doc.contains("color: var(--aiagent-protected-fg, #FFFFFF);"));
+    assert!(css.contains("background: var(--aiagent-protected-bg, #0B0F19);"));
+    assert!(css.contains("color: var(--aiagent-protected-fg, #FFFFFF);"));
     // CSP-safe CSSOM applicator present and refuses --aiagent-protected-* overrides
-    assert!(doc.contains("window.aiagentApplyThemeV2Cssom"));
-    assert!(doc.contains("--aiagent-protected-"));
+    assert!(js.contains("window.aiagentApplyThemeV2Cssom"));
+    assert!(js.contains("--aiagent-protected-"));
+    assert!(js.contains("data-v2-action"));
+    assert!(js.contains("data-v2-form"));
     // Mounted extensions & theme v2 tokens present
     assert!(!doc.contains("id=\"rust-theme-v2-tokens\""), "initial mount must not inject inline <style id=rust-theme-v2-tokens>");
     assert!(doc.contains("data-theme-v2-cssom="), "initial Theme v2 tokens must be delivered via CSSOM data attribute");
@@ -195,4 +207,185 @@ fn ios_live_render_shell_html_mounts_customization_v2_and_header_declares_ffi() 
     assert!(header.contains("aiagent_ios_apply_customization_v2_json"));
     assert!(header.contains("aiagent_ios_render_extensions_html"));
     assert!(header.contains("aiagent_ios_enter_safe_mode"));
+}
+
+#[test]
+fn r10_04_ios_mounts_all_16_mobile_slot_anchors_and_hardens_swift_scheme_and_webview() {
+    let session = IosSession::new("https://spaces.example.com").expect("valid iOS session");
+    let v2_state = ios_reference_extensions_state();
+    let doc = render_ios_shell_html_with_customization_v2(&session, &v2_state);
+
+    for slot in ALL_16_STABLE_SLOTS {
+        assert!(
+            doc.contains(&format!("data-slot-anchor=\"{slot}\"")),
+            "iOS shell HTML missing mounted mobile slot anchor: {slot}"
+        );
+    }
+    for anchor in [
+        "data-anchor=\"chat-header\"",
+        "data-anchor=\"navigation-drawer\"",
+        "data-anchor=\"workspace-main\"",
+        "data-anchor=\"message-feed\"",
+        "data-anchor=\"composer-bar\"",
+        "data-anchor=\"bottom-navigation\"",
+    ] {
+        assert!(doc.contains(anchor), "iOS shell missing anchor {anchor}");
+    }
+
+    let header = include_str!("../include/client_app_ios.h");
+    assert!(header.contains("aiagent_ios_render_shell_css"));
+    assert!(header.contains("aiagent_ios_render_shell_js"));
+
+    let scheme_swift = include_str!("../../../ios/AiAgentSpaces/LocalSchemeHandler.swift");
+    assert!(scheme_swift.contains("/app.css"));
+    assert!(scheme_swift.contains("/app.js"));
+    assert!(scheme_swift.contains("text/css"));
+    assert!(scheme_swift.contains("application/javascript"));
+
+    let webview_swift = include_str!("../../../ios/AiAgentSpaces/SpacesWebView.swift");
+    for act in [
+        "studio_v2_generate",
+        "studio_v2_patch",
+        "studio_v2_approve",
+        "studio_v2_activate",
+        "studio_v2_rollback",
+        "extension_v2_toggle",
+        "extension_v2_revoke",
+        "sync_v2",
+        "lkg_v2_promote",
+        "capability_v2_execute",
+    ] {
+        assert!(
+            webview_swift.contains(act),
+            "SpacesWebView.swift missing allowlisted v2 action {act}"
+        );
+    }
+}
+
+#[test]
+fn r10_04_ios_v2_actions_queue_real_urlsession_http_requests_and_reconcile_strictly_on_2xx() {
+    use client_app_ios::ffi::{
+        aiagent_ios_dispatch_json, aiagent_ios_poll_events_json,
+        aiagent_ios_poll_transport_requests_json, aiagent_ios_submit_transport_response_json,
+    };
+
+    let base_url = CString::new("https://spaces.example.com").unwrap();
+    let handle = unsafe { aiagent_ios_create_session(base_url.as_ptr()) };
+    assert!(!handle.is_null());
+
+    // Enter Safe Mode first
+    let reason = CString::new("ios-crash-loop").unwrap();
+    let _ = unsafe { take_c_string(aiagent_ios_enter_safe_mode(handle, reason.as_ptr())) };
+
+    // Dispatch studio_v2_rollback: MUST queue POST /v1/ui/v2/recovery/rollback and NOT exit Safe Mode locally!
+    let rb_cmd = CString::new(r#"{"type":"studio_v2_rollback"}"#).unwrap();
+    let rb_disp = unsafe { take_c_string(aiagent_ios_dispatch_json(handle, rb_cmd.as_ptr())) };
+    let rb_disp_json: serde_json::Value = serde_json::from_str(&rb_disp).unwrap();
+    assert_eq!(rb_disp_json["ok"], true);
+
+    let html_before = unsafe { take_c_string(aiagent_ios_render_extensions_html(handle)) };
+    assert!(
+        html_before.contains("data-safe-mode=\"true\""),
+        "iOS studio_v2_rollback must NOT clear Safe Mode before real 2xx server response"
+    );
+
+    // Poll transport requests (the exact JSON consumed by IosTransportAdapter.swift URLSession)
+    let polled_raw = unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) };
+    let polled: serde_json::Value = serde_json::from_str(&polled_raw).unwrap();
+    let reqs = polled["requests"].as_array().expect("requests array");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["method"], "POST");
+    assert_eq!(reqs[0]["url"], "https://spaces.example.com/v1/ui/v2/recovery/rollback");
+
+    // Deliver 500 Internal Server Error -> MUST fail closed and keep safe_mode = true
+    let fail_resp = CString::new(
+        serde_json::json!({
+            "request_id": reqs[0]["request_id"],
+            "generation": reqs[0]["generation"],
+            "session_epoch": reqs[0]["session_epoch"],
+            "identity": reqs[0]["identity"],
+            "status": 403,
+            "headers": {},
+            "body": r#"{"error":"boom"}"#,
+            "network_error": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = unsafe {
+        take_c_string(aiagent_ios_submit_transport_response_json(
+            handle,
+            fail_resp.as_ptr(),
+        ))
+    };
+    let _ = unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) };
+    let html_after_500 = unsafe { take_c_string(aiagent_ios_render_extensions_html(handle)) };
+    assert!(
+        html_after_500.contains("data-safe-mode=\"true\""),
+        "HTTP 403 rollback response must fail closed and keep Safe Mode active"
+    );
+
+    // Now test all 10 /v1/ui/v2/* endpoints end-to-end with 200 OK reconciliation
+    let ops = [
+        (r#"{"type":"studio_v2_generate","prompt":"Add cost badge"}"#, "POST", "/v1/ui/v2/studio/generate", r#"{"draft_id":"draft-1","config_revision":2}"#),
+        (r#"{"type":"studio_v2_patch","base_release_id":"rel-1","prompt":"Compact"}"#, "POST", "/v1/ui/v2/studio/patch", r#"{"release_id":"rel-2","config_revision":3}"#),
+        (r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#, "POST", "/v1/ui/v2/studio/drafts/draft-1/approve", r#"{"draft_id":"draft-1","config_revision":4}"#),
+        (r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/studio/releases/rel-2/activate", r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#),
+        (r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#, "POST", "/v1/ui/v2/extensions/ext.cost-tracker/toggle", r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#),
+        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/extensions/ext.custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
+        (r#"{"type":"sync_v2","since_revision":7}"#, "GET", "/v1/ui/v2/sync?since_revision=7", r#"{"config_revision":8}"#),
+        (r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/recovery/lkg/promote", r#"{"release_id":"rel-2","config_revision":9}"#),
+        (r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#, "POST", "/v1/ui/v2/capabilities/execute", r#"{"capability":"read_context","config_revision":10}"#),
+        (r#"{"type":"studio_v2_rollback"}"#, "POST", "/v1/ui/v2/recovery/rollback", r#"{"release_id":"rel-2","config_revision":11}"#),
+    ];
+
+    for (cmd_str, expected_method, expected_path, body_str) in ops {
+        let cmd_c = CString::new(cmd_str).unwrap();
+        let disp = unsafe { take_c_string(aiagent_ios_dispatch_json(handle, cmd_c.as_ptr())) };
+        let disp_json: serde_json::Value = serde_json::from_str(&disp).unwrap();
+        assert_eq!(disp_json["ok"], true, "dispatch failed: {cmd_str} -> {disp}");
+
+        let p_raw = unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) };
+        let p_json: serde_json::Value = serde_json::from_str(&p_raw).unwrap();
+        let list = p_json["requests"].as_array().unwrap();
+        assert_eq!(list.len(), 1, "expected 1 request for {cmd_str}");
+        assert_eq!(list[0]["method"], expected_method);
+        assert_eq!(
+            list[0]["url"],
+            format!("https://spaces.example.com{expected_path}")
+        );
+
+        let ok_resp = CString::new(
+            serde_json::json!({
+                "request_id": list[0]["request_id"],
+                "generation": list[0]["generation"],
+                "session_epoch": list[0]["session_epoch"],
+                "identity": list[0]["identity"],
+                "status": 200,
+                "headers": {},
+                "body": body_str,
+                "network_error": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = unsafe {
+            take_c_string(aiagent_ios_submit_transport_response_json(
+                handle,
+                ok_resp.as_ptr(),
+            ))
+        };
+        let ev_raw = unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) };
+        let ev_json: serde_json::Value = serde_json::from_str(&ev_raw).unwrap();
+        assert!(
+            ev_json.to_string().contains("customization_v2_reconciled"),
+            "expected reconciliation event for {expected_path}: {ev_raw}"
+        );
+    }
+
+    // After 200 OK rollback, Safe Mode is now cleared
+    let html_after_200 = unsafe { take_c_string(aiagent_ios_render_extensions_html(handle)) };
+    assert!(html_after_200.contains("data-safe-mode=\"false\""));
+
+    unsafe { aiagent_ios_destroy_session(handle) };
 }

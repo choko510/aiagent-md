@@ -745,17 +745,25 @@ fn render_safe_mode_bar(html: &mut String, safe_mode: &MobileSafeModeState) {
     if safe_mode.active {
         let _ = writeln!(
             html,
-            "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"exit_safe_mode\" aria-label=\"Exit Safe Mode\">Exit Safe Mode</button>"
+            "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"exit_safe_mode\" data-v2-action=\"exit_safe_mode_v2\" aria-label=\"Exit Safe Mode\">Exit Safe Mode</button>"
         );
     } else {
         let _ = writeln!(
             html,
-            "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"enter_safe_mode\" aria-label=\"Enter Safe Mode\">Safe Mode</button>"
+            "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"enter_safe_mode\" data-v2-action=\"enter_safe_mode_v2\" aria-label=\"Enter Safe Mode\">Safe Mode</button>"
         );
     }
     let _ = writeln!(
         html,
-        "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"restore_lkg_config\" aria-label=\"Restore Last Known Good Configuration\">Restore LKG</button>"
+        "      <button type=\"button\" class=\"touch-target recovery-btn\" data-action=\"restore_lkg_config\" data-v2-action=\"studio_v2_rollback\" aria-label=\"Restore Last Known Good Configuration\">Restore LKG</button>"
+    );
+    let _ = writeln!(
+        html,
+        "      <button type=\"button\" class=\"touch-target recovery-btn\" data-v2-action=\"lkg_v2_promote\" aria-label=\"Promote Last Known Good Configuration\">Promote LKG</button>"
+    );
+    let _ = writeln!(
+        html,
+        "      <button type=\"button\" class=\"touch-target recovery-btn\" data-v2-action=\"sync_v2\" aria-label=\"Sync Customization\">Sync</button>"
     );
     let _ = writeln!(html, "    </div>");
     let _ = writeln!(html, "  </section>");
@@ -867,9 +875,12 @@ fn render_extension_card(
         let act_id = contrib.action_id.as_deref().unwrap_or("invoke");
         let _ = writeln!(
             html,
-            "        <button type=\"button\" class=\"touch-target ext-action-btn\" data-action=\"invoke_extension_action\" data-extension-id=\"{}\" data-action-id=\"{}\" data-capability=\"{}\" data-requires-confirmation=\"{confirm_attr}\" aria-label=\"{}\">{}</button>",
+            "        <button type=\"button\" class=\"touch-target ext-action-btn\" data-action=\"invoke_extension_action\" data-v2-action=\"capability_v2_execute\" data-extension-id=\"{}\" data-v2-extension-id=\"{}\" data-action-id=\"{}\" data-v2-action-id=\"{}\" data-capability=\"{}\" data-v2-capability=\"{}\" data-requires-confirmation=\"{confirm_attr}\" aria-label=\"{}\">{}</button>",
+            escape_html(&contrib.extension_id),
             escape_html(&contrib.extension_id),
             escape_html(act_id),
+            escape_html(act_id),
+            escape_html(cap_attr),
             escape_html(cap_attr),
             escape_html(action_label),
             escape_html(action_label)
@@ -910,9 +921,10 @@ fn render_studio_v2_sheet(html: &mut String, studio: &MobileStudioV2State) {
             escape_html(&studio.status_message)
         );
     }
+    let base_rel_esc = escape_html(studio.base_release_id.as_deref().unwrap_or(""));
     let _ = writeln!(
         html,
-        "    <div class=\"studio-actions\"><button type=\"button\" class=\"touch-target studio-generate-btn\" data-action=\"studio_v2_generate\" aria-label=\"Generate customization\">Generate</button><button type=\"button\" class=\"touch-target studio-rollback-btn\" data-action=\"studio_v2_rollback\" aria-label=\"Rollback customization\">Rollback</button></div>"
+        "    <form id=\"v8-studio-v2-form\" class=\"studio-actions\" data-v2-form=\"studio_v2_generate\" data-v2-release-id=\"{base_rel_esc}\"><button type=\"submit\" class=\"touch-target studio-generate-btn\" data-action=\"studio_v2_generate\" data-v2-action=\"studio_v2_generate\" aria-label=\"Generate customization\">Generate</button><button type=\"button\" class=\"touch-target studio-patch-btn\" data-v2-action=\"studio_v2_patch\" data-v2-release-id=\"{base_rel_esc}\" aria-label=\"Patch customization\">Patch</button><button type=\"button\" class=\"touch-target studio-approve-btn\" data-v2-action=\"studio_v2_approve\" data-v2-release-id=\"{base_rel_esc}\" aria-label=\"Approve customization\">Approve</button><button type=\"button\" class=\"touch-target studio-activate-btn\" data-v2-action=\"studio_v2_activate\" data-v2-release-id=\"{base_rel_esc}\" aria-label=\"Activate customization\">Activate</button><button type=\"button\" class=\"touch-target studio-rollback-btn\" data-action=\"studio_v2_rollback\" data-v2-action=\"studio_v2_rollback\" aria-label=\"Rollback customization\">Rollback</button></form>"
     );
     let _ = writeln!(html, "  </section>");
 }
@@ -945,19 +957,51 @@ fn render_extension_manager(
             } else {
                 "Disabled"
             };
+            let next_enabled = if ext.enabled { "false" } else { "true" };
             let _ = writeln!(
                 html,
-                "      <li class=\"ext-manager-item\" data-extension-id=\"{}\"><span class=\"ext-provenance-badge\">[Extension: {}]</span> <span class=\"ext-version\">v{}</span> <span class=\"ext-status\">{}</span><button type=\"button\" class=\"touch-target ext-toggle-btn\" data-action=\"toggle_extension\" data-extension-id=\"{}\" aria-label=\"Toggle {}\">{}</button></li>",
+                "      <li class=\"ext-manager-item\" data-extension-id=\"{}\"><span class=\"ext-provenance-badge\">[Extension: {}]</span> <span class=\"ext-version\">v{}</span> <span class=\"ext-status\">{}</span><button type=\"button\" class=\"touch-target ext-toggle-btn\" data-action=\"toggle_extension\" data-v2-action=\"extension_v2_toggle\" data-extension-id=\"{}\" data-v2-extension-id=\"{}\" data-v2-enabled=\"{next_enabled}\" aria-label=\"Toggle {}\">{}</button><button type=\"button\" class=\"touch-target ext-revoke-btn\" data-v2-action=\"extension_v2_revoke\" data-v2-extension-id=\"{}\" aria-label=\"Revoke {}\">Revoke</button></li>",
                 escape_html(&ext.extension_id),
                 escape_html(&ext.display_name),
                 escape_html(&ext.version),
                 status_label,
                 escape_html(&ext.extension_id),
+                escape_html(&ext.extension_id),
                 escape_html(&ext.display_name),
-                if ext.enabled { "Disable" } else { "Enable" }
+                if ext.enabled { "Disable" } else { "Enable" },
+                escape_html(&ext.extension_id),
+                escape_html(&ext.display_name),
             );
         }
         let _ = writeln!(html, "    </ul>");
     }
     let _ = writeln!(html, "  </section>");
+}
+
+/// Renders a single mobile slot anchor container for mounting directly inside a real mobile
+/// product UI region (drawer, header, timeline, composer, bottom nav, workspace, settings).
+/// Returns an empty anchor container when Safe Mode is active or no contributions target `slot`.
+#[must_use]
+pub fn render_mobile_slot_anchor_html(state: &MobileCustomizationV2State, slot: &str) -> String {
+    let mode = adaptive_mode_for_slot(slot);
+    let role = mode.aria_role();
+    let slot_esc = escape_html(slot);
+    let mut html = String::with_capacity(256);
+    let _ = writeln!(
+        html,
+        "<div class=\"mobile-slot-anchor\" data-slot-anchor=\"{slot_esc}\" data-adaptive-mode=\"{}\" role=\"{role}\" aria-label=\"Anchor {slot_esc}\">",
+        mode.as_str()
+    );
+    if !state.safe_mode.active {
+        for contrib in state
+            .contributions
+            .iter()
+            .filter(|c| c.enabled && c.slot == slot)
+            .take(MOBILE_MAX_VISIBLE_CONTRIBUTIONS)
+        {
+            render_extension_card(&mut html, contrib, mode, false, &state.rendered_surfaces);
+        }
+    }
+    html.push_str("</div>");
+    html
 }

@@ -483,6 +483,39 @@ pub unsafe extern "C" fn aiagent_ios_render_shell_html(
     result.unwrap_or(ptr::null_mut())
 }
 
+/// Renders the static local-scheme stylesheet (`aiagent-app://shell/app.css`) for hardened CSP.
+///
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_render_shell_css(
+    session: *mut AiAgentIosSession,
+) -> *mut c_char {
+    if session.is_null() {
+        return ptr::null_mut();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        match with_live_session(session, |inner, _| inner.render_shell_css()) {
+            Ok(css) => to_c_string_ptr(css),
+            Err(_) => ptr::null_mut(),
+        }
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Renders the static local-scheme script (`aiagent-app://shell/app.js`) for hardened CSP.
+///
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+#[unsafe(no_mangle)]
+pub extern "C" fn aiagent_ios_render_shell_js() -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        to_c_string_ptr(IosSession::render_shell_js())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
 /// Computes and returns a minimal incremental [`crate::dom_patch::MobileDomPatch`] JSON payload
 /// for `window.aiagentApplyDomPatch(...)` in iOS WKWebView without full WebView reload.
 ///
