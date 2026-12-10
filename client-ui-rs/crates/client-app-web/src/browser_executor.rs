@@ -4178,10 +4178,14 @@ pub mod wasm_net {
                     && c.state.chat.messages.is_empty()
                     && let Some(first_chat) = c.state.navigation.personal_chats.first().cloned()
                 {
+                    let was_history_open = c.state.navigation.history_overlay.is_open;
                     restore_effects = c.dispatch(Action::SelectPersonalChat {
                         chat_id: first_chat.chat_id,
                         channel_id: first_chat.channel_id,
                     });
+                    if was_history_open {
+                        c.state.navigation.history_overlay.is_open = true;
+                    }
                 }
             });
         }

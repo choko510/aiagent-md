@@ -531,7 +531,7 @@ def _is_strict_int(v: Any) -> TypeGuard[int]:
     return type(v) is int
 
 
-def _is_finite_num(v: Any) -> bool:
+def _is_finite_num(v: Any) -> TypeGuard[int | float]:
     return (type(v) is int or type(v) is float) and math.isfinite(float(v))
 
 

@@ -8,7 +8,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import Callable, Mapping
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from aiagent_core.commands import Scope
 from aiagent_core.db import Database
@@ -99,7 +99,7 @@ def build_ui_customization_v2_router(
             return store
         app_store = getattr(request.app.state, "ui_customization_v2_store", None)
         if app_store is not None:
-            return app_store
+            return cast(UiCustomizationV2Store, app_store)
         pg_store = PostgresUiCustomizationV2Store(get_db())
         request.app.state.ui_customization_v2_store = pg_store
         return pg_store

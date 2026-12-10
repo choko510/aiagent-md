@@ -25,7 +25,7 @@ from typing import Any, Protocol
 
 from aiagent_domain import uuid7
 from aiagent_domain.semver import SemVerError, compare_semver, matches_req, parse_semver
-from aiagent_domain.ui_ir import contrast_ratio
+from aiagent_domain.ui_ir import MAX_NODES, contrast_ratio
 from aiagent_domain.ui_ir_v2 import (
     CANONICAL_CAPABILITY_IDS,
     EXCLUSIVE_SLOT_IDS,
@@ -38,7 +38,6 @@ from aiagent_domain.ui_ir_v2 import (
     MAX_KV_BYTES_PER_EXT,
     MAX_KV_BYTES_PER_KEY,
     MAX_KV_KEYS_PER_EXT,
-    MAX_NODES,
     MAX_REPEAT_ITEMS_PER_NODE,
     PROTECTED_SLOT_PREFIXES,
     RESERVED_NAMESPACE_PREFIXES,
@@ -2595,7 +2594,9 @@ class PostgresUiCustomizationV2Store:
                     json.dumps(perms),
                 ),
             )
-            rel = self._row_to_release(cur.fetchone())
+            created_row = cur.fetchone()
+            assert created_row is not None
+            rel = self._row_to_release(created_row)
             rel["installSource"] = install_source
             rel["events"] = copy.deepcopy(events) if events else None
 
@@ -2681,7 +2682,9 @@ class PostgresUiCustomizationV2Store:
                 """,
                 (json.dumps(sorted(req_caps)), scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
             )
-            return self._row_to_release(cur.fetchone())
+            approved_row = cur.fetchone()
+            assert approved_row is not None
+            return self._row_to_release(approved_row)
 
     def activate_release(
         self,
@@ -2805,7 +2808,9 @@ class PostgresUiCustomizationV2Store:
                 """,
                 (scope.tenant_id, scope.user_id, scope.workspace_id, ext_id, release_id, pkg_kind),
             )
-            inst = self._row_to_installation(cur.fetchone())
+            inst_row = cur.fetchone()
+            assert inst_row is not None
+            inst = self._row_to_installation(inst_row)
 
             cur.execute(
                 """
@@ -3251,6 +3256,7 @@ class PostgresUiCustomizationV2Store:
                 ),
             )
             drow = cur.fetchone()
+            assert drow is not None
             desired_snap = self._fetch_snapshot(cur, scope, head["active_snapshot_id"])
             rec = {
                 "deviceId": str(drow["device_id"]),
@@ -3361,6 +3367,7 @@ class PostgresUiCustomizationV2Store:
                 (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, key, val_json_str, new_rev),
             )
             row = cur.fetchone()
+            assert row is not None
             return {
                 "extensionId": str(row["extension_id"]),
                 "key": str(row["storage_key"]),
@@ -3477,6 +3484,7 @@ class PostgresUiCustomizationV2Store:
                 ),
             )
             prow = cur.fetchone()
+            assert prow is not None
             return {
                 "id": str(prow["id"]),
                 "extensionId": str(prow["extension_id"]),
@@ -3639,9 +3647,12 @@ class PostgresUiCustomizationV2Store:
                 (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key),
             )
             row = cur.fetchone()
-            if row is None or not isinstance(row.get("payload_json"), dict):
+            if row is None:
                 return None
-            return copy.deepcopy(row["payload_json"])
+            payload = row.get("payload_json")
+            if not isinstance(payload, dict):
+                return None
+            return copy.deepcopy(payload)
 
     def put_idempotent(
         self,
@@ -3695,7 +3706,7 @@ class PostgresUiCustomizationV2Store:
 def _run_invoker_sync(invoker: Any, **kwargs: Any) -> dict[str, Any] | None:
     try:
         res = invoker.studio_complete(**kwargs)
-        if inspect.isawaitable(res):
+        if inspect.iscoroutine(res):
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -3703,6 +3714,7 @@ def _run_invoker_sync(invoker: Any, **kwargs: Any) -> dict[str, Any] | None:
             if loop is None:
                 res = asyncio.run(res)
             else:
+                res.close()
                 return None
         return res if isinstance(res, dict) else None
     except Exception:
@@ -3712,8 +3724,9 @@ def _run_invoker_sync(invoker: Any, **kwargs: Any) -> dict[str, Any] | None:
 def _extract_manifest_from_llm_response(resp: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(resp, Mapping):
         return None
-    if isinstance(resp.get("manifest"), dict):
-        return copy.deepcopy(resp["manifest"])
+    manifest = resp.get("manifest")
+    if isinstance(manifest, dict):
+        return copy.deepcopy(manifest)
     text = resp.get("text") or resp.get("content")
     if isinstance(text, str) and text.strip():
         try:
@@ -4265,7 +4278,8 @@ class CapabilityDispatcherV2:
     def _get_idempotent(self, scope: Scope, extension_id: str, idempotency_key: str) -> dict[str, Any] | None:
         fn = getattr(self._store, "get_idempotent", None)
         if callable(fn):
-            return fn(scope, extension_id=extension_id, idempotency_key=idempotency_key)
+            cached = fn(scope, extension_id=extension_id, idempotency_key=idempotency_key)
+            return cached if isinstance(cached, dict) else None
         idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
         return self._tracker.get_idempotent(idem_k)
 
