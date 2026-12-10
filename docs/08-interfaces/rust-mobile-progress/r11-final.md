@@ -13,6 +13,7 @@
 | R11 完了時 HEAD | `61b53ecfdc52387872747facd51b7b557815a959` |
 | R11-Final Hotfix 完了時 HEAD | `07f88d9a32986d589752060e628a95b694826060` |
 | Last Safety Hotfix レビュー基準 HEAD | `0ce5aa03b26d19ae953c745922ba6288863174be` |
+| Last Safety Hotfix 製品コード確定 HEAD | `d3757ced865a92857d89c18fb35d223b60e90d5d` |
 | 並行開発 PR `#169` (最新統合検証固定 HEAD) | `2cf93109a749af98617a3e654f336300b7f21670` (Schema 62、無断変更なし) |
 
 ## 2. 主要 API 契約・実行系是正 (R11-Final Round 1 -> Hotfix)
@@ -36,7 +37,7 @@
 1. **P1 緊急停止の安全性修正 (`product_workspace.rs`, `browser_executor.rs`, `console.rs`, `web_app_tests.rs`)**
    - `spawn_device_emergency_stop()` を通常 Mutation の `IdempotencyTracker` / ストレージ障害 fail-closed 経路から独立させ、ストレージ破損や 256 件容量上限時でも緊急停止が常に送出可能となる独立安全経路 (`prepare_device_emergency_stop` / `build_device_emergency_stop_request` / `parse_device_emergency_stop_confirmed` / `apply_device_emergency_stop_results`) を実装（通常 Mutation の fail-closed 方針は維持）。
    - Backend 契約 (`POST /v1/devices/{id}/emergency-stop`、自然冪等・`Idempotency-Key` 不要) に沿いつつ、認証・認可・CSRF・全 `.await` 跨ぎの `session_epoch` フェンスを維持。
-   - `EmergencyStopStatus` (`Idle` / `Requesting` / `Confirmed` / `Failed` / `Unknown`) と UI バッジ (`#v8-device-estop-status`) を導入し、Backend が `device.emergencyStopped == true` を確認するまで停止確認済み表示を行わないことを保証。ストレージ破損・容量上限・通信切断の回帰テストを追加。
+   - `EmergencyStopStatus` (`Idle` / `Requesting` / `Confirmed` / `Failed` / `Unknown`) と UI バッジ (`#v8-device-estop-status`) を導入し、Backend が `device.emergencyStopped == true` を確認するまで停止確認済み表示を行わないことを保証。ストレージ破損・容量上限・通信切断の回帰テスト (`hotfix1_emergency_stop_independent_under_storage_fault_and_256_cap_and_confirms_only_on_backend`) を追加。
 2. **P2 `completedGen` 永続化容量管理 (`idempotency.rs`, `browser_executor.rs`, `web_app_tests.rs`)**
    - `PersistedIdempotencyState` v2 に `completed_gen_updated_at_ms` を追加し、Backend の冪等性保持契約に沿った保持期限（Chat `web-msg-*` は 30 日 = `2,592,000,000 ms`、その他は 24 時間 = `86,400,000 ms`）および上限 (`MAX_PERSISTED_COMPLETED_GEN_ENTRIES = 512`) による安全な期限切れ・容量刈り込みを実装。
    - 未解決操作および未解決操作が存在するプレフィックスの `completedGen` は絶対に削除せず、世代番号の巻き戻りおよび冪等性ロックの迂回を防止。Reload・Multi-tab・長時間利用の回帰テストを追加。
@@ -52,17 +53,19 @@
 6. **最終 60 分 Soak Test (`SKIPPED_BY_USER_REQUEST`)**
    - ユーザー明示指示により最終 HEAD での 60 分連続 Soak 本番実行は **`SKIPPED_BY_USER_REQUEST`** を維持（再実行せず、既存履歴証跡 `r11-final-soak-60m.json` / `r11-hf07-soak-verify.json` を改変せず保全）。
 7. **最新 PR `#169` (`2cf93109a749af98617a3e654f336300b7f21670`) との統合確認 (`scripts/verify_pr169_docker_integration.sh`, `.github/workflows/rust-mobile-client-ci.yml`, `evidence/r11-hf08-pr169-integration.json`)**
-   - 参照先を旧 HEAD `731b594c` から最新 HEAD `2cf93109a749af98617a3e654f336300b7f21670` へ更新し、CI 上の実 Docker 統合ジョブ (`docker-pr169-integration`) を再実行して検証対象 SHA・実行結果・CI 設定・証跡 JSON を一致させる。
+   - 参照先を旧 HEAD `731b594c` から最新 HEAD `2cf93109a749af98617a3e654f336300b7f21670` へ更新し、無料 `ubuntu-latest` CI 上の実 Docker 統合ジョブ (`docker-pr169-integration`, Run `48448331410` / Job `148817752964`) を再実行し **`REAL_DOCKER_PR168_PR169_INTEGRATION_PASS`**（Schema 65, Compose 7 profile, `sentinel`/`runtime`/`relay`/`cell` 再起動前後 healthy, `wasmBytes = 2,830,857`, 失効時 fail-closed 拒否）を確認。
 
 ## 4. 最終検証結果サマリ
 
 - **Rust Clippy (`--workspace --all-targets --locked -- -D warnings` & `wasm32-unknown-unknown`)**: PASS (0 warnings)
 - **Rust Workspace Tests (`cargo test --workspace --locked`)**: **283 passed, 0 failed, 0 ignored**
 - **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,830,857` B / gzip `677,246` B / SHA-256 `0b226ef62d57435361750fecd5e5f319485de35f23ede9116130fac5a9a2fa06`
-- **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: CI 実行で確認（下限 `min_tests = 20`, 全 21 件）
+- **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: **21 passed, 0 failed, 0 skipped** (`RUST_WEB_PG_E2E_FAIL_CLOSED_PASS tests=21 skipped=0 flows=16/16`, CI Run `48448331410` / Job `148817752973`)
+- **PR `#168` + PR `#169` (`2cf93109a749af98617a3e654f336300b7f21670`) 実 Docker 統合試験**: **PASS** (`REAL_DOCKER_PR168_PR169_INTEGRATION_PASS`, CI Run `48448331410` / Job `148817752964`, Artifact `16355489470`)
+- **全必須 GitHub Actions CI**: **8/8 SUCCESS**（iOS / Windows 有料ランナーは `skipped`）
 - **Zero-React 監査 (`audit/cross-contract/check_no_react_product.py`)**: PASS
 - **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`
-- **レビュー区分**:
-  - 既実施 Round 4: Reviewer A/B は独立レビュー実施済み、Reviewer C 相当はメインセッション代替確認（独立レビューと明確に区別）。
-  - 今回 Last Safety Hotfix: push・全 CI 緑化後に独立レビューを実施。
+- **独立レビュー区分**:
+  - 既実施 Round 4: Reviewer A/B は独立レビュー PASS、Reviewer C 相当はメインセッション代替確認（独立レビューと明確に区別）。
+  - 今回 Last Safety Hotfix (`d3757ced`): 独立読み取り専用レビュー **`PASS`**（P0: 0 / P1: 0 / P2: 0）。
 - **Guardrails**: `Cargo.toml` / `Cargo.lock` / `backend/migrations/0001..0062` / React 不在 / PR `#169` 無変更 / `main` 無変更 / 有料 OS ランナー不発火すべて遵守。
