@@ -13,6 +13,8 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -175,6 +177,24 @@ class HandoffBinding:
     user_consent_attested: bool = True
     created_at: str | None = None
     pending_credential_ref: str | None = None
+    claim_token: str | None = None
+    claim_generation: int = 0
+    claim_expires_at: str | None = None
+
+
+@dataclass(frozen=True)
+class HandoffClaim:
+    """Atomic worker ownership claim acquired on PostgreSQL before handoff verification (R19-02)."""
+
+    handoff_id: str
+    claim_token: str
+    claim_generation: int
+    claim_expires_at: str
+    provider_id: XProviderId
+    browser_session_id: str
+
+
+DEFAULT_HANDOFF_CLAIM_TTL_S: float = 120.0
 
 
 class PostgresBrowserHandoffBridge:
@@ -186,13 +206,16 @@ class PostgresBrowserHandoffBridge:
         db: Any,
         storage_keyring: Any | None = None,
         handoff_ttl_s: float = DEFAULT_BRIDGE_HANDOFF_TTL_S,
+        claim_ttl_s: float = DEFAULT_HANDOFF_CLAIM_TTL_S,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._db = db
         self._storage_keyring = storage_keyring
         self._handoff_ttl_s = handoff_ttl_s
+        self._claim_ttl_s = claim_ttl_s
         self._clock = clock
         self._bindings: dict[str, HandoffBinding] = {}
+        self._local_lock = threading.RLock()
 
     @staticmethod
     def _binding_provider_key(handoff_id: str) -> str:
@@ -221,6 +244,12 @@ class PostgresBrowserHandoffBridge:
             scopes.append(f"expected_account_id={binding.expected_account_id}")
         if binding.pending_credential_ref:
             scopes.append(f"credential_ref={binding.pending_credential_ref}")
+        if binding.claim_token:
+            scopes.append(f"claim_token={binding.claim_token}")
+        if binding.claim_generation > 0:
+            scopes.append(f"claim_generation={binding.claim_generation}")
+        if binding.claim_expires_at:
+            scopes.append(f"claim_expires_at={binding.claim_expires_at}")
         return scopes
 
     @staticmethod
@@ -258,6 +287,9 @@ class PostgresBrowserHandoffBridge:
             user_consent_attested=(kv.get("user_consent_attested", "1") == "1"),
             created_at=kv.get("created_at") or None,
             pending_credential_ref=kv.get("credential_ref") or None,
+            claim_token=kv.get("claim_token") or None,
+            claim_generation=int(kv["claim_generation"]) if kv.get("claim_generation", "").isdigit() else 0,
+            claim_expires_at=kv.get("claim_expires_at") or None,
         )
 
     def _persist_binding_in_tx(self, c: Any, binding: HandoffBinding) -> None:
@@ -583,10 +615,12 @@ class PostgresBrowserHandoffBridge:
         owner_id: str,
         browser_session_id: str | None = None,
         workspace_id: str | None = None,
-    ) -> dict[str, Any]:
+        return_claim: bool = False,
+    ) -> Any:
         deferred_error: XProviderError | None = None
         mark_consumed_local = False
         mark_verifying_local = False
+        acquired_claim: HandoffClaim | None = None
         nonce = b""
         ciphertext = b""
         key_id = ""
@@ -652,8 +686,18 @@ class PostgresBrowserHandoffBridge:
                         provider_id=binding.provider_id,
                     )
                 else:
-                    # R18-03: Enter explicit verifying phase under FOR UPDATE while keeping status='active'
-                    # so Sentinel authorizes user_session_verify and concurrent/replay attempts fail closed.
+                    # R18-03 / R19-02: Atomically claim handoff ownership under FOR UPDATE while keeping
+                    # status='active' so Sentinel authorizes user_session_verify and concurrent/duplicate
+                    # requests are rejected without altering the winner's state.
+                    now_dt = self._clock()
+                    claim_exp_dt = min(exp_dt, now_dt + timedelta(seconds=self._claim_ttl_s))
+                    claim_tok = secrets.token_urlsafe(18)
+                    claim_gen = binding.claim_generation + 1
+                    claim_exp_iso = _iso_utc(claim_exp_dt)
+                    binding.verifying = True
+                    binding.claim_token = claim_tok
+                    binding.claim_generation = claim_gen
+                    binding.claim_expires_at = claim_exp_iso
                     verifying_scopes = self._encode_binding_scopes(binding, phase="verifying")
                     c.execute(
                         "UPDATE agent.connector_connections"
@@ -661,16 +705,44 @@ class PostgresBrowserHandoffBridge:
                         " WHERE tenant_id=%s AND id=%s",
                         (verifying_scopes, tenant_id, pg_row_id),
                     )
+                    acquired_claim = HandoffClaim(
+                        handoff_id=binding.handoff_id,
+                        claim_token=claim_tok,
+                        claim_generation=claim_gen,
+                        claim_expires_at=claim_exp_iso,
+                        provider_id=binding.provider_id,
+                        browser_session_id=binding.browser_session_id,
+                    )
                     mark_verifying_local = True
             else:
-                binding = self._get_verified_binding(
-                    handoff_id,
-                    tenant_id=tenant_id,
-                    owner_id=owner_id,
-                    browser_session_id=browser_session_id,
-                    workspace_id=workspace_id,
-                )
-                mark_verifying_local = True
+                with self._local_lock:
+                    binding = self._get_verified_binding(
+                        handoff_id,
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        browser_session_id=browser_session_id,
+                        workspace_id=workspace_id,
+                    )
+                    exp_dt_local = parse_utc_iso(binding.expires_at) or (
+                        self._clock() + timedelta(seconds=self._claim_ttl_s)
+                    )
+                    claim_exp_dt = min(exp_dt_local, self._clock() + timedelta(seconds=self._claim_ttl_s))
+                    claim_tok = secrets.token_urlsafe(18)
+                    claim_gen = binding.claim_generation + 1
+                    claim_exp_iso = _iso_utc(claim_exp_dt)
+                    binding.verifying = True
+                    binding.claim_token = claim_tok
+                    binding.claim_generation = claim_gen
+                    binding.claim_expires_at = claim_exp_iso
+                    acquired_claim = HandoffClaim(
+                        handoff_id=binding.handoff_id,
+                        claim_token=claim_tok,
+                        claim_generation=claim_gen,
+                        claim_expires_at=claim_exp_iso,
+                        provider_id=binding.provider_id,
+                        browser_session_id=binding.browser_session_id,
+                    )
+                    mark_verifying_local = True
 
             if deferred_error is None:
                 assert binding is not None
@@ -730,16 +802,21 @@ class PostgresBrowserHandoffBridge:
                 self._bindings[handoff_id].consumed = True
                 self._bindings[handoff_id].verifying = False
         elif mark_verifying_local:
-            if binding is not None:
-                binding.verifying = True
-            if handoff_id in self._bindings:
-                self._bindings[handoff_id].verifying = True
+            with self._local_lock:
+                if binding is not None:
+                    binding.verifying = True
+                if handoff_id in self._bindings and acquired_claim is not None:
+                    self._bindings[handoff_id].verifying = True
+                    self._bindings[handoff_id].claim_token = acquired_claim.claim_token
+                    self._bindings[handoff_id].claim_generation = acquired_claim.claim_generation
+                    self._bindings[handoff_id].claim_expires_at = acquired_claim.claim_expires_at
         if deferred_error is not None:
             raise deferred_error
         assert binding is not None
+        assert acquired_claim is not None
 
         try:
-            return decrypt_browser_storage_state(
+            decrypted = decrypt_browser_storage_state(
                 nonce=nonce,
                 ciphertext=ciphertext,
                 key_id=key_id,
@@ -757,8 +834,34 @@ class PostgresBrowserHandoffBridge:
                 owner_id=owner_id,
                 workspace_id=workspace_id,
                 succeeded=False,
+                claim_token=acquired_claim.claim_token,
+                claim_generation=acquired_claim.claim_generation,
             )
             raise
+        if return_claim:
+            return acquired_claim, decrypted
+        return decrypted
+
+    async def claim_and_fetch_storage_state(
+        self,
+        handoff_id: str,
+        tenant_id: str,
+        owner_id: str,
+        browser_session_id: str | None = None,
+        *,
+        workspace_id: str | None = None,
+    ) -> tuple[HandoffClaim, dict[str, Any]]:
+        """Atomically claim handoff processing ownership on PG and fetch encrypted storage_state (R19-02)."""
+        result = await asyncio.to_thread(
+            self._fetch_and_complete_sync,
+            handoff_id,
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            browser_session_id=browser_session_id,
+            workspace_id=workspace_id,
+            return_claim=True,
+        )
+        return result
 
     async def storage_state_fetcher(
         self,
@@ -770,14 +873,47 @@ class PostgresBrowserHandoffBridge:
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Async fetcher compatible with `XBrowserHandoffService` and `XAccountLifecycleManager`."""
-        return await asyncio.to_thread(
+        result: dict[str, Any] = await asyncio.to_thread(
             self._fetch_and_complete_sync,
             handoff_id,
             tenant_id=tenant_id,
             owner_id=owner_id,
             browser_session_id=browser_session_id,
             workspace_id=workspace_id,
+            return_claim=False,
         )
+        return result
+
+    def _assert_claim_owner(
+        self,
+        binding: HandoffBinding,
+        *,
+        claim_token: str | None,
+        claim_generation: int | None,
+        check_expiry: bool = True,
+    ) -> None:
+        """Enforce that caller holds the active, unexpired handoff claim (R19-02)."""
+        if binding.claim_token is not None:
+            if not claim_token or claim_token != binding.claim_token:
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    f"Caller does not hold active handoff claim for {binding.handoff_id!r}",
+                    provider_id=binding.provider_id,
+                )
+            if claim_generation is not None and binding.claim_generation != claim_generation:
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    f"Stale handoff claim generation for {binding.handoff_id!r}",
+                    provider_id=binding.provider_id,
+                )
+            if check_expiry and binding.claim_expires_at is not None:
+                claim_exp = parse_utc_iso(binding.claim_expires_at)
+                if claim_exp is None or self._clock() >= claim_exp:
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff claim for {binding.handoff_id!r} has expired",
+                        provider_id=binding.provider_id,
+                    )
 
     def bind_pending_credential(
         self,
@@ -787,6 +923,8 @@ class PostgresBrowserHandoffBridge:
         owner_id: str,
         workspace_id: str | None = None,
         credential_ref: str,
+        claim_token: str | None = None,
+        claim_generation: int | None = None,
     ) -> None:
         """Bind a pending_verify credential_ref to an active phase=verifying handoff row (R18-03)."""
         with self._db.tx(tenant=tenant_id) as c:
@@ -812,12 +950,13 @@ class PostgresBrowserHandoffBridge:
                     "Cannot bind credential to handoff belonging to another tenant, owner, or workspace",
                     provider_id=binding.provider_id,
                 )
-            if binding.consumed:
+            if binding.consumed or not binding.verifying:
                 raise XProviderError(
                     XErrorCode.AUTH_EXPIRED,
-                    f"Browser handoff {handoff_id!r} has already been consumed or aborted",
+                    f"Browser handoff {handoff_id!r} has already been consumed, aborted, or not claimed",
                     provider_id=binding.provider_id,
                 )
+            self._assert_claim_owner(binding, claim_token=claim_token, claim_generation=claim_generation)
             binding.pending_credential_ref = credential_ref
             binding.verifying = True
             if handoff_id in self._bindings:
@@ -840,6 +979,8 @@ class PostgresBrowserHandoffBridge:
         owner_id: str,
         workspace_id: str | None = None,
         succeeded: bool,
+        claim_token: str | None = None,
+        claim_generation: int | None = None,
     ) -> bool:
         """Atomically finalize a verifying handoff as completed ('disconnected') or failed ('revoked') (R18-03)."""
         target_status = "disconnected" if succeeded else "revoked"
@@ -867,6 +1008,15 @@ class PostgresBrowserHandoffBridge:
                     "Cannot finalize browser handoff belonging to another tenant, owner, or workspace",
                     provider_id=binding.provider_id,
                 )
+            if binding.claim_token is not None:
+                # R19-02: Only the active claim holder may finalize OR fail a claimed handoff.
+                # Duplicate requests without the matching claim are rejected without modifying state.
+                self._assert_claim_owner(
+                    binding,
+                    claim_token=claim_token,
+                    claim_generation=claim_generation,
+                    check_expiry=succeeded,
+                )
             if succeeded:
                 exp_dt = parse_utc_iso(binding.expires_at)
                 if binding.consumed or not binding.verifying or exp_dt is None or self._clock() >= exp_dt:
@@ -875,6 +1025,8 @@ class PostgresBrowserHandoffBridge:
                         f"Browser handoff {handoff_id!r} cannot be finalized after abort, expiry, or non-verifying state",
                         provider_id=binding.provider_id,
                     )
+            elif binding.consumed:
+                return False
             binding.consumed = True
             binding.verifying = False
             if handoff_id in self._bindings:

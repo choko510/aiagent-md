@@ -44,6 +44,7 @@ from aiagent_connectors.x_v2.contracts import (
     XProviderError,
     XProviderId,
 )
+from aiagent_connectors.x_v2.pg_credential_store import decode_x_connection_metadata
 from aiagent_connectors.x_v2.port import XProviderPort
 
 if TYPE_CHECKING:
@@ -763,20 +764,62 @@ class XAccountLifecycleManager:
             state = XConnectionState.DISCONNECTED
             read_ok = False
             write_ok = False
+        # R19-01: Restore verified X account identity & separate credential_version (cr.secret_version) from conn.version.
+        conn_meta = decode_x_connection_metadata(conn.granted_scopes)
+        restored_account_id = conn_meta["connected_account_id"] if conn.credential_ref else None
+        restored_username = conn_meta["connected_username"] if conn.credential_ref else None
+        restored_mode_raw = conn_meta["session_mode"]
+        restored_session_mode: XSessionMode = (
+            "separated_per_provider"
+            if restored_mode_raw == "separated_per_provider"
+            else (
+                "shared_serialized"
+                if restored_mode_raw == "shared_serialized"
+                else evaluate_session_compatibility((provider_id,))
+            )
+        )
+        restored_purpose = conn_meta["purpose"] or "x_research"
+        restored_cred_version = 0
+        if conn.credential_ref:
+            cred_meta = (
+                self._credential_broker.get_credential_metadata(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    credential_ref=conn.credential_ref,
+                )
+                if hasattr(self._credential_broker, "get_credential_metadata")
+                else None
+            )
+            if cred_meta is not None:
+                restored_cred_version = int(cred_meta.secret_version)
+                if cred_meta.state == "REVOKED" or cred_meta.revoked_at is not None:
+                    state = XConnectionState.REVOKED
+                    read_ok = False
+                    write_ok = False
+                elif cred_meta.state != "ACTIVE" and state in {
+                    XConnectionState.CONNECTED_READ_ONLY,
+                    XConnectionState.CONNECTED_READ_WRITE,
+                }:
+                    state = XConnectionState.NEEDS_REAUTH
+                    read_ok = False
+                    write_ok = False
         rec = _AccountConnectionRecord(
             tenant_id=tenant_id,
             owner_id=owner_id,
             workspace_id=workspace_id,
             provider_id=provider_id,
             state=state,
-            connected_account_id=conn.id if conn.credential_ref else None,
+            connected_account_id=restored_account_id,
+            connected_username=restored_username,
             credential_ref=conn.credential_ref,
-            credential_version=conn.version,
-            session_mode=evaluate_session_compatibility((provider_id,)),
+            credential_version=restored_cred_version,
+            session_mode=restored_session_mode,
             read_enabled=read_ok,
             write_enabled=write_ok,
             last_validated_at=conn.last_health_at,
             reason_code=conn.last_error_code,
+            purpose=restored_purpose,
         )
         self._records[self._record_key(tenant_id, owner_id, workspace_id, provider_id)] = rec
         return rec
@@ -1161,15 +1204,25 @@ class XAccountLifecycleManager:
                 ):
                     had_healthy_conn = True
 
+        handoff_claim: Any | None = None
+
         def _finalize_bridge(succeeded: bool) -> None:
             if self._browser_handoff_bridge is not None and hasattr(self._browser_handoff_bridge, "finalize_handoff"):
-                self._browser_handoff_bridge.finalize_handoff(
-                    handoff_id=handoff_id,
-                    tenant_id=tenant_id,
-                    owner_id=owner_id,
-                    workspace_id=workspace_id,
-                    succeeded=succeeded,
-                )
+                kw: dict[str, Any] = {
+                    "handoff_id": handoff_id,
+                    "tenant_id": tenant_id,
+                    "owner_id": owner_id,
+                    "workspace_id": workspace_id,
+                    "succeeded": succeeded,
+                }
+                if handoff_claim is not None:
+                    kw["claim_token"] = handoff_claim.claim_token
+                    kw["claim_generation"] = handoff_claim.claim_generation
+                try:
+                    self._browser_handoff_bridge.finalize_handoff(**kw)
+                except XProviderError:
+                    if succeeded:
+                        raise
 
         def _abort_bridge() -> None:
             if self._browser_handoff_bridge is not None and hasattr(self._browser_handoff_bridge, "abort_handoff"):
@@ -1207,21 +1260,39 @@ class XAccountLifecycleManager:
         resolved_storage_state = storage_state
         if resolved_storage_state is None and self._browser_handoff_bridge is not None:
             try:
-                resolved_storage_state = await self._browser_handoff_bridge.storage_state_fetcher(
-                    handoff_id,
-                    tenant_id,
-                    owner_id,
-                    peek_session.browser_session_id,
-                    workspace_id=workspace_id,
-                )
-            except BaseException:
-                _finalize_bridge(False)
-                self.handoff_service.consume_handoff(handoff_id)
-                if not had_healthy_conn:
-                    record.read_enabled = False
-                    record.write_enabled = False
-                    if record.state == XConnectionState.WAITING_USER_LOGIN:
-                        self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code="handoff_fetch_failed")
+                if hasattr(self._browser_handoff_bridge, "claim_and_fetch_storage_state"):
+                    (
+                        handoff_claim,
+                        resolved_storage_state,
+                    ) = await self._browser_handoff_bridge.claim_and_fetch_storage_state(
+                        handoff_id,
+                        tenant_id,
+                        owner_id,
+                        peek_session.browser_session_id,
+                        workspace_id=workspace_id,
+                    )
+                else:
+                    resolved_storage_state = await self._browser_handoff_bridge.storage_state_fetcher(
+                        handoff_id,
+                        tenant_id,
+                        owner_id,
+                        peek_session.browser_session_id,
+                        workspace_id=workspace_id,
+                    )
+            except BaseException as exc:
+                # R19-02: Duplicate/losing request that failed to acquire the PG handoff claim MUST NOT
+                # revoke, finalize, or mutate the winner's in-flight verification or handoff state!
+                if handoff_claim is not None:
+                    _finalize_bridge(False)
+                    self.handoff_service.consume_handoff(handoff_id)
+                elif isinstance(exc, XProviderError) and exc.code == XErrorCode.AUTH_EXPIRED:
+                    # Handoff expired before any worker claimed it: transition WAITING_USER_LOGIN -> NEEDS_REAUTH
+                    # so the user can start a fresh handoff, while preserving any existing healthy connection.
+                    self.handoff_service.consume_handoff(handoff_id)
+                    if not had_healthy_conn and record.state == XConnectionState.WAITING_USER_LOGIN:
+                        record.read_enabled = False
+                        record.write_enabled = False
+                        self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code="handoff_expired")
                 raise
 
         active_credential_ref: str | None = None
@@ -1310,13 +1381,17 @@ class XAccountLifecycleManager:
             if self._browser_handoff_bridge is not None and hasattr(
                 self._browser_handoff_bridge, "bind_pending_credential"
             ):
-                self._browser_handoff_bridge.bind_pending_credential(
-                    handoff_id=handoff_id,
-                    tenant_id=tenant_id,
-                    owner_id=owner_id,
-                    workspace_id=workspace_id,
-                    credential_ref=active_credential_ref,
-                )
+                bind_kw: dict[str, Any] = {
+                    "handoff_id": handoff_id,
+                    "tenant_id": tenant_id,
+                    "owner_id": owner_id,
+                    "workspace_id": workspace_id,
+                    "credential_ref": active_credential_ref,
+                }
+                if handoff_claim is not None:
+                    bind_kw["claim_token"] = handoff_claim.claim_token
+                    bind_kw["claim_generation"] = handoff_claim.claim_generation
+                self._browser_handoff_bridge.bind_pending_credential(**bind_kw)
 
             # Bind pending credential ref only if no healthy connection is currently active;
             # on re-login, verify_ctx carries active_credential_ref without disturbing live healthy reads.
@@ -1375,20 +1450,81 @@ class XAccountLifecycleManager:
                     provider_id=session.provider_id,
                 )
 
-            # Finalize handoff BEFORE promoting live connection so aborted/expired handoffs fail closed (P1-3).
-            _finalize_bridge(True)
+            # R19-03: Execute handoff finalization, pending_verify promotion, connection update,
+            # verified account persistence, shared peer reflection, and old credential revocation atomically.
+            shared_peer_pid: XProviderId | None = None
+            shared_peer_scopes: tuple[str, ...] = ("read",)
+            if (
+                session.session_mode == "shared_serialized"
+                and session.provider_id in UNOFFICIAL_X_PROVIDERS
+                and not record.ct0_conflict_detected
+            ):
+                for cand_peer in UNOFFICIAL_X_PROVIDERS:
+                    if cand_peer == session.provider_id:
+                        continue
+                    peer_rec_chk = self._get_or_create_record(tenant_id, owner_id, workspace_id, cand_peer)
+                    if not peer_rec_chk.ct0_conflict_detected:
+                        shared_peer_pid = cand_peer
+                        peer_w = False if cand_peer == "twscrape" else grant_write
+                        shared_peer_scopes = ("read", "write") if peer_w else ("read",)
+                        break
 
-            # R18-03: Atomically promote unverified credential to verified scopes only after verify_session succeeds.
-            if self._credential_broker is not None:
-                promoted_meta, _ = self._credential_broker.promote_verified_credential(
-                    tenant_id=tenant_id,
-                    owner_id=owner_id,
-                    workspace_id=workspace_id,
-                    provider_id=session.provider_id,
-                    credential_ref=active_credential_ref,
-                    granted_scopes=target_granted_scopes,
-                )
-                active_secret_version = promoted_meta.secret_version
+            used_atomic_pg_commit = False
+            if self._credential_broker is not None and hasattr(
+                self._credential_broker, "commit_verified_handoff_atomic"
+            ):
+                has_pg_db = getattr(self._credential_broker.store, "db", None) is not None
+                if has_pg_db:
+                    promoted_meta, _ = self._credential_broker.commit_verified_handoff_atomic(
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        provider_id=session.provider_id,
+                        credential_ref=active_credential_ref,
+                        expected_secret_version=active_secret_version,
+                        granted_scopes=target_granted_scopes,
+                        connected_account_id=verified_account_id,
+                        connected_username=verified_status.connected_username,
+                        session_mode=session.session_mode,
+                        purpose=eff_purpose,
+                        handoff_id=handoff_id if self._browser_handoff_bridge is not None else None,
+                        claim_token=handoff_claim.claim_token if handoff_claim is not None else None,
+                        claim_generation=handoff_claim.claim_generation if handoff_claim is not None else None,
+                        expected_policy_revision=perm_revision,
+                        require_permission_check=(
+                            self._permission_authority is not None and session.provider_id in UNOFFICIAL_X_PROVIDERS
+                        ),
+                        shared_peer_provider_id=shared_peer_pid,
+                        shared_peer_scopes=shared_peer_scopes,
+                        old_credential_ref=prev_credential_ref,
+                    )
+                    active_secret_version = promoted_meta.secret_version
+                    used_atomic_pg_commit = True
+                    # Sync bridge local cache after PG commit succeeded
+                    if (
+                        self._browser_handoff_bridge is not None
+                        and hasattr(self._browser_handoff_bridge, "_bindings")
+                        and handoff_id in self._browser_handoff_bridge._bindings
+                    ):
+                        self._browser_handoff_bridge._bindings[handoff_id].consumed = True
+                        self._browser_handoff_bridge._bindings[handoff_id].verifying = False
+
+            if not used_atomic_pg_commit:
+                _finalize_bridge(True)
+                if self._credential_broker is not None:
+                    promoted_meta, _ = self._credential_broker.promote_verified_credential(
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        provider_id=session.provider_id,
+                        credential_ref=active_credential_ref,
+                        granted_scopes=target_granted_scopes,
+                        connected_account_id=verified_account_id,
+                        connected_username=verified_status.connected_username,
+                        session_mode=session.session_mode,
+                        purpose=eff_purpose,
+                    )
+                    active_secret_version = promoted_meta.secret_version
         except XProviderError as exc:
             fail_state = (
                 XConnectionState.BLOCKED_POLICY
@@ -1404,9 +1540,9 @@ class XAccountLifecycleManager:
         target_state = XConnectionState.CONNECTED_READ_WRITE if grant_write else XConnectionState.CONNECTED_READ_ONLY
         validated_at = verified_status.last_validated_at or _iso_utc(self._clock())
 
-        # Clean up any previous credential_ref replaced by this re-login.
+        # Clean up any previous credential_ref replaced by this re-login (already done atomically on PG).
         old_ref = prev_credential_ref
-        if old_ref and old_ref != active_credential_ref:
+        if old_ref and old_ref != active_credential_ref and not used_atomic_pg_commit:
             if self._credential_broker is not None:
                 self._credential_broker.store.revoke_credential_ref(
                     ConnectorScope(tenant_id=tenant_id, owner_user_id=owner_id, workspace_id=workspace_id),
@@ -1458,7 +1594,7 @@ class XAccountLifecycleManager:
                 peer.purpose = eff_purpose
                 peer.state = peer_state
                 peer.reason_code = None
-                if self._credential_broker is not None:
+                if self._credential_broker is not None and not used_atomic_pg_commit:
                     self._credential_broker.bind_shared_connection(
                         tenant_id=tenant_id,
                         owner_id=owner_id,
@@ -1466,6 +1602,10 @@ class XAccountLifecycleManager:
                         provider_id=peer_pid,
                         credential_ref=active_credential_ref,
                         granted_scopes=("read", "write") if peer_write_enabled else ("read",),
+                        connected_account_id=verified_account_id,
+                        connected_username=verified_status.connected_username,
+                        session_mode="shared_serialized",
+                        purpose=eff_purpose,
                     )
 
         self.handoff_service.consume_handoff(handoff_id)
@@ -1477,6 +1617,7 @@ class XAccountLifecycleManager:
         *,
         purpose: str | None = None,
         ctx: Any | None = None,
+        host: str | None = None,
     ) -> None:
         """Re-verify lease liveness, credential version/revocation, permission authority, and run fence before send."""
         if ctx is not None:
@@ -1503,6 +1644,7 @@ class XAccountLifecycleManager:
                 provider_id=lease.provider_id,
                 purpose=purpose or "chat",
                 require_write=(lease.scope in ("write", "read_write")),
+                host=host,
             )
         # Re-verify credential version & non-revocation in durable broker or session store
         if self._credential_broker is not None:
@@ -2045,6 +2187,24 @@ class XAccountLifecycleManager:
             statuses.append(self.get_ui_status(tenant_id, owner_id, rec.provider_id, workspace_id=workspace_id))
 
         return tuple(statuses)
+
+    def sweep_orphaned_pending_credentials(
+        self,
+        *,
+        tenant_id: str | None = None,
+        stale_grace_s: float = 30.0,
+    ) -> int:
+        """Reclaim orphaned pending_verify credentials on restart or periodic schedule (R19-05)."""
+        if self._credential_broker is not None and hasattr(
+            self._credential_broker, "sweep_orphaned_pending_credentials"
+        ):
+            return int(
+                self._credential_broker.sweep_orphaned_pending_credentials(
+                    tenant_id=tenant_id,
+                    stale_grace_s=stale_grace_s,
+                )
+            )
+        return 0
 
     def get_ui_status(
         self,

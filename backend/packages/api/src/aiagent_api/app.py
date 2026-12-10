@@ -669,9 +669,32 @@ def create_app(
 
             notify_worker_task = asyncio.create_task(_notify_loop())
 
+        x_sweep_stop = asyncio.Event()
+        x_sweep_task: asyncio.Task[None] | None = None
+        _x_bundle_startup = getattr(app.state, "x_connector_bundle", None)
+        if _x_bundle_startup is not None and hasattr(_x_bundle_startup.lifecycle, "sweep_orphaned_pending_credentials"):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_x_bundle_startup.lifecycle.sweep_orphaned_pending_credentials)
+
+            async def _x_pending_cred_sweep_loop() -> None:
+                while not x_sweep_stop.is_set():
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(x_sweep_stop.wait(), timeout=60.0)
+                    if x_sweep_stop.is_set():
+                        break
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(_x_bundle_startup.lifecycle.sweep_orphaned_pending_credentials)
+
+            if not core_2g_suppressed:
+                x_sweep_task = asyncio.create_task(_x_pending_cred_sweep_loop())
+
         try:
             yield
         finally:
+            if x_sweep_task is not None:
+                x_sweep_stop.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(x_sweep_task, timeout=5.0)
             if notify_worker_task is not None:
                 notify_stop.set()
                 with contextlib.suppress(Exception):

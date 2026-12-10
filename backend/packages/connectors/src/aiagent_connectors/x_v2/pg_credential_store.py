@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 from datetime import UTC, datetime
+from typing import Any, cast
 
 from aiagent_core import config
 from aiagent_domain import uuid7
@@ -32,6 +33,73 @@ X_OFFICIAL_API_ORIGIN = "https://api.x.com"
 UNOFFICIAL_X_PROVIDERS: frozenset[str] = frozenset({"twifork", "twscrape"})
 SHARED_SESSION_PROVIDER_SCOPE = "x_unofficial_shared"
 SHARED_SESSION_PROVIDERS: frozenset[str] = frozenset({"twifork", "twscrape", "x_unofficial_shared"})
+
+_META_PREFIX_ACCT_ID = "x_acct_id:"
+_META_PREFIX_ACCT_USER = "x_acct_user:"
+_META_PREFIX_SESS_MODE = "x_sess_mode:"
+_META_PREFIX_PURPOSE = "x_purpose:"
+
+
+def _sanitize_meta_value(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = "".join(ch for ch in str(value).strip() if ch not in "\r\n\t ")
+    return cleaned or None
+
+
+def encode_x_connection_scopes(
+    base_scopes: tuple[str, ...],
+    *,
+    connected_account_id: str | None = None,
+    connected_username: str | None = None,
+    session_mode: str | None = None,
+    purpose: str | None = None,
+) -> tuple[str, ...]:
+    """Attach non-sensitive verified X account metadata tags to connection granted_scopes (R19-01)."""
+    out: list[str] = [
+        s
+        for s in base_scopes
+        if not s.startswith(
+            (_META_PREFIX_ACCT_ID, _META_PREFIX_ACCT_USER, _META_PREFIX_SESS_MODE, _META_PREFIX_PURPOSE)
+        )
+    ]
+    aid = _sanitize_meta_value(connected_account_id)
+    if aid:
+        out.append(f"{_META_PREFIX_ACCT_ID}{aid}")
+    uname = _sanitize_meta_value(connected_username)
+    if uname:
+        out.append(f"{_META_PREFIX_ACCT_USER}{uname}")
+    smode = _sanitize_meta_value(session_mode)
+    if smode:
+        out.append(f"{_META_PREFIX_SESS_MODE}{smode}")
+    purp = _sanitize_meta_value(purpose)
+    if purp:
+        out.append(f"{_META_PREFIX_PURPOSE}{purp}")
+    return tuple(out)
+
+
+def decode_x_connection_metadata(granted_scopes: tuple[str, ...] | list[str]) -> dict[str, str | None]:
+    """Extract verified X account metadata tags from connection granted_scopes (R19-01)."""
+    meta: dict[str, str | None] = {
+        "connected_account_id": None,
+        "connected_username": None,
+        "session_mode": None,
+        "purpose": None,
+    }
+    for s in granted_scopes:
+        if not isinstance(s, str):
+            continue
+        if s.startswith(_META_PREFIX_ACCT_ID):
+            meta["connected_account_id"] = s[len(_META_PREFIX_ACCT_ID) :] or None
+        elif s.startswith(_META_PREFIX_ACCT_USER):
+            meta["connected_username"] = s[len(_META_PREFIX_ACCT_USER) :] or None
+        elif s.startswith(_META_PREFIX_SESS_MODE):
+            meta["session_mode"] = s[len(_META_PREFIX_SESS_MODE) :] or None
+        elif s.startswith(_META_PREFIX_PURPOSE):
+            meta["purpose"] = s[len(_META_PREFIX_PURPOSE) :] or None
+    return meta
+
+
 OFFICIAL_API_PROVIDERS: frozenset[str] = frozenset({"official_x_api"})
 
 
@@ -169,6 +237,10 @@ class PostgresXCredentialBrokerAdapter:
         credential_ref: str | None = None,
         expected_version: int | None = None,
         expires_at: str | None = None,
+        connected_account_id: str | None = None,
+        connected_username: str | None = None,
+        session_mode: str | None = None,
+        purpose: str | None = None,
     ) -> tuple[CredentialRefMetadata, ConnectionRecord]:
         """Seal `SecretMaterial(credential_type='session_ref')` into Vault & upsert connection."""
         if material.credential_type != "session_ref":
@@ -288,7 +360,13 @@ class PostgresXCredentialBrokerAdapter:
             credential_ref=stored_meta.credential_ref,
             credential_type="session_ref",
             bound_origin=X_CREDENTIAL_ORIGIN,
-            granted_scopes=granted_scopes,
+            granted_scopes=encode_x_connection_scopes(
+                granted_scopes,
+                connected_account_id=connected_account_id,
+                connected_username=connected_username,
+                session_mode=session_mode,
+                purpose=purpose,
+            ),
             status="active",
             enabled=True,
             last_error_code=None,
@@ -311,6 +389,10 @@ class PostgresXCredentialBrokerAdapter:
         provider_id: XProviderId,
         credential_ref: str,
         granted_scopes: tuple[str, ...] = ("read",),
+        connected_account_id: str | None = None,
+        connected_username: str | None = None,
+        session_mode: str | None = None,
+        purpose: str | None = None,
     ) -> tuple[CredentialRefMetadata, ConnectionRecord]:
         """Atomically promote an unverified ('pending_verify') credential to active verified scopes (R18-03)."""
         if "pending_verify" in granted_scopes or set(granted_scopes) not in ({"read"}, {"read", "write"}):
@@ -344,6 +426,10 @@ class PostgresXCredentialBrokerAdapter:
             credential_ref=credential_ref,
             expected_version=meta.secret_version,
             expires_at=meta.expires_at,
+            connected_account_id=connected_account_id,
+            connected_username=connected_username,
+            session_mode=session_mode,
+            purpose=purpose,
         )
 
     def bind_shared_connection(
@@ -355,6 +441,10 @@ class PostgresXCredentialBrokerAdapter:
         provider_id: XProviderId,
         credential_ref: str,
         granted_scopes: tuple[str, ...] = ("read",),
+        connected_account_id: str | None = None,
+        connected_username: str | None = None,
+        session_mode: str | None = None,
+        purpose: str | None = None,
     ) -> ConnectionRecord:
         """Bind a peer unofficial provider (e.g. `twscrape`) to an existing shared `credential_ref`."""
         if provider_id not in SHARED_SESSION_PROVIDERS:
@@ -376,7 +466,13 @@ class PostgresXCredentialBrokerAdapter:
             credential_ref=credential_ref,
             credential_type="session_ref",
             bound_origin=X_CREDENTIAL_ORIGIN,
-            granted_scopes=granted_scopes,
+            granted_scopes=encode_x_connection_scopes(
+                granted_scopes,
+                connected_account_id=connected_account_id,
+                connected_username=connected_username,
+                session_mode=session_mode,
+                purpose=purpose,
+            ),
             status="active",
             enabled=True,
             last_error_code=None,
@@ -858,3 +954,557 @@ class PostgresXCredentialBrokerAdapter:
             return None
         _, _, ciphertext = loaded
         return ciphertext
+
+    def get_credential_metadata(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        credential_ref: str,
+    ) -> CredentialRefMetadata | None:
+        """Read durable credential metadata (including secret_version) without exposing plaintext (R19-01)."""
+        scope = self._scope(tenant_id, owner_id, workspace_id)
+        loaded = self._store.get_sealed_credential(scope, credential_ref)
+        if loaded is None:
+            return None
+        return loaded[0]
+
+    def commit_verified_handoff_atomic(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_id: XProviderId,
+        credential_ref: str,
+        expected_secret_version: int,
+        granted_scopes: tuple[str, ...],
+        connected_account_id: str,
+        connected_username: str | None = None,
+        session_mode: str = "shared_serialized",
+        purpose: str = "x_research",
+        handoff_id: str | None = None,
+        claim_token: str | None = None,
+        claim_generation: int | None = None,
+        expected_policy_revision: int | None = None,
+        require_permission_check: bool = False,
+        shared_peer_provider_id: XProviderId | None = None,
+        shared_peer_scopes: tuple[str, ...] = ("read",),
+        old_credential_ref: str | None = None,
+        _fail_after_step: str | None = None,
+    ) -> tuple[CredentialRefMetadata, ConnectionRecord]:
+        """Atomically finalize handoff, promote pending_verify credential, persist account identity,
+        reflect shared peer, and revoke old credential in a single PostgreSQL transaction (R19-01/R19-03).
+        """
+        if "pending_verify" in granted_scopes or set(granted_scopes) not in ({"read"}, {"read", "write"}):
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                f"Invalid promoted scopes {granted_scopes!r} for verified X credential",
+                provider_id=provider_id,
+            )
+        if not connected_account_id or not connected_account_id.strip():
+            raise XProviderError(
+                XErrorCode.NEEDS_REAUTH,
+                "Verified connected_account_id is required for atomic commit",
+                provider_id=provider_id,
+            )
+
+        db = getattr(self._store, "db", None)
+        if db is None:
+            promoted_meta, stored_conn = self.promote_verified_credential(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id=provider_id,
+                credential_ref=credential_ref,
+                granted_scopes=granted_scopes,
+                connected_account_id=connected_account_id,
+                connected_username=connected_username,
+                session_mode=session_mode,
+                purpose=purpose,
+            )
+            if shared_peer_provider_id is not None:
+                self.bind_shared_connection(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=shared_peer_provider_id,
+                    credential_ref=credential_ref,
+                    granted_scopes=shared_peer_scopes,
+                    connected_account_id=connected_account_id,
+                    connected_username=connected_username,
+                    session_mode=session_mode,
+                    purpose=purpose,
+                )
+            if old_credential_ref and old_credential_ref != credential_ref:
+                self._store.revoke_credential_ref(self._scope(tenant_id, owner_id, workspace_id), old_credential_ref)
+            return promoted_meta, stored_conn
+
+        import hashlib as _hashlib
+
+        scope = self._scope(tenant_id, owner_id, workspace_id)
+        now_iso = utc_now_iso()
+        grant_write = "write" in granted_scopes or "read_write" in granted_scopes
+
+        with db.tx(tenant=tenant_id) as c:
+            # Step 1: Lock & re-verify Handoff ownership claim, expiry, and non-revoked status.
+            handoff_row_id: str | None = None
+            handoff_final_scopes: list[str] | None = None
+            if handoff_id is not None:
+                hkey = f"x-handoff-{_hashlib.sha256(handoff_id.encode('utf-8')).hexdigest()[:24]}"
+                hrow = c.execute(
+                    "SELECT id, owner_user_id, workspace_id, granted_scopes, status, enabled, revoked_at,"
+                    "       clock_timestamp() AS now_ts"
+                    " FROM agent.connector_connections"
+                    " WHERE tenant_id=%s AND provider_id=%s FOR UPDATE",
+                    (tenant_id, hkey),
+                ).fetchone()
+                if hrow is None:
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff {handoff_id!r} not found before atomic commit",
+                        provider_id=provider_id,
+                    )
+                if (
+                    str(hrow["owner_user_id"]) != owner_id
+                    or str(hrow["workspace_id"]) != workspace_id
+                    or str(hrow["status"]) != "active"
+                    or not bool(hrow["enabled"])
+                    or hrow["revoked_at"] is not None
+                ):
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff {handoff_id!r} was aborted or revoked before commit",
+                        provider_id=provider_id,
+                    )
+                raw_hscopes = list(hrow.get("granted_scopes") or ())
+                hkv: dict[str, str] = {}
+                for item in raw_hscopes:
+                    if isinstance(item, str) and "=" in item:
+                        k, v = item.split("=", 1)
+                        hkv[k] = v
+                if hkv.get("handoff_id") != handoff_id or hkv.get("phase") != "verifying":
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff {handoff_id!r} is not in active verifying phase",
+                        provider_id=provider_id,
+                    )
+                if hkv.get("credential_ref") not in (None, credential_ref):
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff {handoff_id!r} credential_ref mismatch before commit",
+                        provider_id=provider_id,
+                    )
+                stored_tok = hkv.get("claim_token")
+                if stored_tok is not None:
+                    if not claim_token or claim_token != stored_tok:
+                        raise XProviderError(
+                            XErrorCode.AUTH_EXPIRED,
+                            f"Handoff {handoff_id!r} claim token mismatch before commit",
+                            provider_id=provider_id,
+                        )
+                    stored_gen = int(hkv["claim_generation"]) if hkv.get("claim_generation", "").isdigit() else 0
+                    if claim_generation is not None and stored_gen != claim_generation:
+                        raise XProviderError(
+                            XErrorCode.AUTH_EXPIRED,
+                            f"Handoff {handoff_id!r} claim generation mismatch before commit",
+                            provider_id=provider_id,
+                        )
+                now_ts = hrow["now_ts"]
+                now_utc = now_ts.astimezone(UTC) if now_ts.tzinfo is not None else now_ts.replace(tzinfo=UTC)
+                for ts_key in ("expires_at", "claim_expires_at"):
+                    ts_val = hkv.get(ts_key)
+                    if ts_val:
+                        try:
+                            dt = datetime.fromisoformat(ts_val.replace("Z", "+00:00"))
+                            dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+                        except ValueError:
+                            raise XProviderError(
+                                XErrorCode.AUTH_EXPIRED,
+                                f"Handoff {handoff_id!r} has malformed {ts_key}",
+                                provider_id=provider_id,
+                            ) from None
+                        if dt <= now_utc:
+                            raise XProviderError(
+                                XErrorCode.AUTH_EXPIRED,
+                                f"Handoff {handoff_id!r} {ts_key} expired before commit",
+                                provider_id=provider_id,
+                            )
+                handoff_row_id = str(hrow["id"])
+                handoff_final_scopes = [
+                    "phase=completed" if (isinstance(s, str) and s.startswith("phase=")) else s for s in raw_hscopes
+                ]
+
+            if _fail_after_step == "handoff_verified":
+                raise RuntimeError("simulated_crash_after_handoff_verified")
+
+            # Step 2: Re-verify Permission Record revision & status in the same transaction.
+            if require_permission_check and provider_id in ("twifork", "twscrape"):
+                prow = c.execute(
+                    "SELECT stage, tos_approved, (compliance_expires_at > clock_timestamp()) AS compliance_fresh,"
+                    "       activation_revision, manifest_json"
+                    " FROM agent.connector_manifests"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s"
+                    " ORDER BY activation_revision DESC, created_at DESC LIMIT 1",
+                    (tenant_id, owner_id, workspace_id, f"x_perm_{provider_id}"),
+                ).fetchone()
+                if (
+                    prow is None
+                    or str(prow["stage"]) != "published"
+                    or not bool(prow["tos_approved"])
+                    or not bool(prow["compliance_fresh"])
+                ):
+                    raise XProviderError(
+                        XErrorCode.BLOCKED_POLICY,
+                        f"XPermissionRecord for {provider_id!r} is missing, revoked, or expired at commit",
+                        provider_id=provider_id,
+                    )
+                if expected_policy_revision is not None and int(prow["activation_revision"]) != int(
+                    expected_policy_revision
+                ):
+                    raise XProviderError(
+                        XErrorCode.BLOCKED_POLICY,
+                        f"XPermissionRecord revision changed before commit "
+                        f"(expected={expected_policy_revision}, current={prow['activation_revision']})",
+                        provider_id=provider_id,
+                    )
+                mj = prow.get("manifest_json")
+                prec = mj.get("x_permission_record") if isinstance(mj, dict) else None
+                if not isinstance(prec, dict) or not bool(prec.get("read_allowed", True)):
+                    raise XProviderError(
+                        XErrorCode.BLOCKED_POLICY,
+                        f"XPermissionRecord does not allow read for {provider_id!r} at commit",
+                        provider_id=provider_id,
+                    )
+                if grant_write and not bool(prec.get("write_allowed")):
+                    raise XProviderError(
+                        XErrorCode.BLOCKED_POLICY,
+                        f"XPermissionRecord does not allow write for {provider_id!r} at commit",
+                        provider_id=provider_id,
+                    )
+
+            if _fail_after_step == "permission_verified":
+                raise RuntimeError("simulated_crash_after_permission_verified")
+
+            # Step 3: Lock & promote pending_verify credential in agent.connector_credential_refs.
+            crow = c.execute(
+                "SELECT * FROM agent.connector_credential_refs"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND credential_ref=%s"
+                " FOR UPDATE",
+                (tenant_id, owner_id, workspace_id, credential_ref),
+            ).fetchone()
+            if crow is None:
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    f"Pending credential {credential_ref!r} not found at commit",
+                    provider_id=provider_id,
+                )
+            cred_scopes = tuple(crow.get("granted_scopes") or ())
+            if (
+                str(crow["state"]) != "ACTIVE"
+                or crow["revoked_at"] is not None
+                or "pending_verify" not in cred_scopes
+                or int(crow["secret_version"]) != int(expected_secret_version)
+                or crow["sealed_nonce"] is None
+                or crow["sealed_ciphertext"] is None
+            ):
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    f"Pending credential {credential_ref!r} is revoked, stale, or not pending_verify",
+                    provider_id=provider_id,
+                )
+            old_aad = self._crypto.aad_for_credential(
+                scope,
+                str(crow["credential_ref"]),
+                str(crow["provider_id"]),
+                str(crow["bound_origin"]),
+                str(crow["key_version"]),
+                int(crow["secret_version"]),
+            )
+            plaintext = self._crypto.unseal(
+                str(crow["key_version"]),
+                bytes(crow["sealed_nonce"]),
+                bytes(crow["sealed_ciphertext"]),
+                old_aad,
+            )
+            next_secret_version = int(crow["secret_version"]) + 1
+            key_version = self._crypto.active_key_id
+            new_aad = self._crypto.aad_for_credential(
+                scope,
+                str(crow["credential_ref"]),
+                str(crow["provider_id"]),
+                str(crow["bound_origin"]),
+                key_version,
+                next_secret_version,
+            )
+            sealed_kv, new_nonce, new_ciphertext = self._crypto.seal(plaintext, new_aad, key_version=key_version)
+            updated_cred = c.execute(
+                "UPDATE agent.connector_credential_refs"
+                " SET granted_scopes=%s, secret_version=%s, key_version=%s, state='ACTIVE',"
+                "     sealed_nonce=%s, sealed_ciphertext=%s, updated_at=clock_timestamp(), revoked_at=NULL"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND credential_ref=%s"
+                "   AND secret_version=%s RETURNING *",
+                (
+                    list(granted_scopes),
+                    next_secret_version,
+                    sealed_kv,
+                    new_nonce,
+                    new_ciphertext,
+                    tenant_id,
+                    owner_id,
+                    workspace_id,
+                    credential_ref,
+                    int(expected_secret_version),
+                ),
+            ).fetchone()
+            if updated_cred is None:
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    f"CAS conflict promoting credential {credential_ref!r}",
+                    provider_id=provider_id,
+                )
+
+            if _fail_after_step == "credential_promoted":
+                raise RuntimeError("simulated_crash_after_credential_promoted")
+
+            # Step 4: Upsert primary connector_connections row with verified account metadata.
+            def _upsert_conn_in_tx(pid: XProviderId, base_scopes: tuple[str, ...]) -> ConnectionRecord:
+                existing = c.execute(
+                    "SELECT id, version, created_at FROM agent.connector_connections"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s"
+                    " FOR UPDATE",
+                    (tenant_id, owner_id, workspace_id, pid),
+                ).fetchone()
+                conn_id = str(existing["id"]) if existing is not None else str(uuid7())
+                next_ver = (int(existing["version"]) + 1) if existing is not None else 1
+                enc_scopes = encode_x_connection_scopes(
+                    base_scopes,
+                    connected_account_id=connected_account_id,
+                    connected_username=connected_username,
+                    session_mode=session_mode,
+                    purpose=purpose,
+                )
+                row_out = c.execute(
+                    "INSERT INTO agent.connector_connections("
+                    " tenant_id, id, owner_user_id, workspace_id, provider_id,"
+                    " credential_ref, credential_type, bound_origin, granted_scopes,"
+                    " status, enabled, last_error_code, last_health_at, last_observed_at, version"
+                    ") VALUES (%s,%s,%s,%s,%s,%s,'session_ref',%s,%s,'active',TRUE,NULL,"
+                    " clock_timestamp(),clock_timestamp(),%s)"
+                    " ON CONFLICT (tenant_id, owner_user_id, workspace_id, provider_id) DO UPDATE SET"
+                    " credential_ref=EXCLUDED.credential_ref, credential_type=EXCLUDED.credential_type,"
+                    " bound_origin=EXCLUDED.bound_origin, granted_scopes=EXCLUDED.granted_scopes,"
+                    " status='active', enabled=TRUE, last_error_code=NULL,"
+                    " last_health_at=clock_timestamp(), last_observed_at=clock_timestamp(),"
+                    " version=agent.connector_connections.version + 1, updated_at=clock_timestamp(), revoked_at=NULL"
+                    " RETURNING *",
+                    (
+                        tenant_id,
+                        conn_id,
+                        owner_id,
+                        workspace_id,
+                        pid,
+                        credential_ref,
+                        X_CREDENTIAL_ORIGIN,
+                        list(enc_scopes),
+                        next_ver,
+                    ),
+                ).fetchone()
+                assert row_out is not None
+                return ConnectionRecord(
+                    id=str(row_out["id"]),
+                    tenant_id=str(row_out["tenant_id"]),
+                    owner_user_id=str(row_out["owner_user_id"]),
+                    workspace_id=str(row_out["workspace_id"]),
+                    provider_id=str(row_out["provider_id"]),
+                    credential_ref=str(row_out["credential_ref"]) if row_out["credential_ref"] else None,
+                    credential_type=cast(Any, str(row_out["credential_type"])),
+                    bound_origin=str(row_out["bound_origin"]),
+                    granted_scopes=tuple(row_out["granted_scopes"] or ()),
+                    status=cast(Any, str(row_out["status"])),
+                    enabled=bool(row_out["enabled"]),
+                    last_error_code=row_out["last_error_code"],
+                    last_health_at=now_iso,
+                    last_observed_at=now_iso,
+                    version=int(row_out["version"]),
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                    revoked_at=None,
+                )
+
+            stored_conn = _upsert_conn_in_tx(provider_id, granted_scopes)
+
+            if _fail_after_step == "primary_connection_updated":
+                raise RuntimeError("simulated_crash_after_primary_connection_updated")
+
+            # Step 5: Reflect shared peer connection in the exact same transaction.
+            if shared_peer_provider_id is not None and shared_peer_provider_id in SHARED_SESSION_PROVIDERS:
+                _upsert_conn_in_tx(shared_peer_provider_id, shared_peer_scopes)
+
+            if _fail_after_step == "shared_peer_updated":
+                raise RuntimeError("simulated_crash_after_shared_peer_updated")
+
+            # Step 6: Revoke & wipe old credential_ref in the exact same transaction.
+            if old_credential_ref and old_credential_ref != credential_ref:
+                c.execute(
+                    "UPDATE agent.connector_credential_refs"
+                    " SET state='REVOKED', revoked_at=clock_timestamp(),"
+                    "     sealed_nonce=NULL, sealed_ciphertext=NULL,"
+                    "     secret_version=secret_version+1, updated_at=clock_timestamp()"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND credential_ref=%s",
+                    (tenant_id, owner_id, workspace_id, old_credential_ref),
+                )
+
+            if _fail_after_step == "old_credential_revoked":
+                raise RuntimeError("simulated_crash_after_old_credential_revoked")
+
+            # Step 7: Finalize handoff row in the exact same transaction.
+            if handoff_row_id is not None and handoff_final_scopes is not None:
+                cur = c.execute(
+                    "UPDATE agent.connector_connections"
+                    " SET status='disconnected', enabled=FALSE, granted_scopes=%s,"
+                    "     updated_at=clock_timestamp(), version=version+1"
+                    " WHERE tenant_id=%s AND id=%s AND status='active'",
+                    (handoff_final_scopes, tenant_id, handoff_row_id),
+                )
+                if getattr(cur, "rowcount", 1) == 0:
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Handoff {handoff_id!r} lost active status during atomic commit",
+                        provider_id=provider_id,
+                    )
+
+            promoted_meta = CredentialRefMetadata(
+                credential_ref=str(updated_cred["credential_ref"]),
+                tenant_id=str(updated_cred["tenant_id"]),
+                owner_user_id=str(updated_cred["owner_user_id"]),
+                workspace_id=str(updated_cred["workspace_id"]),
+                provider_id=str(updated_cred["provider_id"]),
+                credential_type=cast(Any, str(updated_cred["credential_type"])),
+                bound_origin=str(updated_cred["bound_origin"]),
+                granted_scopes=tuple(updated_cred["granted_scopes"] or ()),
+                secret_version=int(updated_cred["secret_version"]),
+                key_version=str(updated_cred["key_version"]),
+                state="ACTIVE",
+                expires_at=updated_cred["expires_at"].isoformat() if updated_cred.get("expires_at") else None,
+                created_at=now_iso,
+                updated_at=now_iso,
+                revoked_at=None,
+            )
+
+        with self._lock:
+            self._ref_owners[promoted_meta.credential_ref] = (tenant_id, owner_id, workspace_id)
+        return promoted_meta, stored_conn
+
+    def sweep_orphaned_pending_credentials(
+        self,
+        *,
+        tenant_id: str | None = None,
+        stale_grace_s: float = 30.0,
+    ) -> int:
+        """Safely revoke & wipe orphaned pending_verify credentials without racing live verifications (R19-05)."""
+        db = getattr(self._store, "db", None)
+        if db is None:
+            return 0
+
+        swept = 0
+        tenant_ids: list[str] = []
+        if tenant_id is not None:
+            tenant_ids = [tenant_id]
+        else:
+            with db.tx() as c:
+                rows = c.execute("SELECT id FROM agent.tenants WHERE disabled_at IS NULL").fetchall()
+                tenant_ids = [str(r["id"]) for r in rows]
+
+        for tid in tenant_ids:
+            with db.tx(tenant=tid) as c:
+                # 1. Expire stale active handoff rows whose expires_at or claim_expires_at has passed.
+                hrows = c.execute(
+                    "SELECT id, owner_user_id, workspace_id, granted_scopes, clock_timestamp() AS now_ts"
+                    " FROM agent.connector_connections"
+                    " WHERE tenant_id=%s AND provider_id LIKE 'x-handoff-%%' AND status='active'"
+                    " FOR UPDATE SKIP LOCKED",
+                    (tid,),
+                ).fetchall()
+                active_verifying_refs: set[tuple[str, str, str]] = set()
+                for hr in hrows:
+                    scopes = list(hr.get("granted_scopes") or ())
+                    hkv: dict[str, str] = {}
+                    for item in scopes:
+                        if isinstance(item, str) and "=" in item:
+                            k, v = item.split("=", 1)
+                            hkv[k] = v
+                    now_ts = hr["now_ts"]
+                    now_utc = now_ts.astimezone(UTC) if now_ts.tzinfo is not None else now_ts.replace(tzinfo=UTC)
+                    expired = False
+                    for ts_key in ("expires_at", "claim_expires_at"):
+                        ts_val = hkv.get(ts_key)
+                        if ts_val:
+                            try:
+                                dt = datetime.fromisoformat(ts_val.replace("Z", "+00:00"))
+                                dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+                                if dt <= now_utc:
+                                    expired = True
+                            except ValueError:
+                                expired = True
+                    if expired:
+                        exp_scopes = [
+                            "phase=expired" if (isinstance(s, str) and s.startswith("phase=")) else s for s in scopes
+                        ]
+                        c.execute(
+                            "UPDATE agent.connector_connections"
+                            " SET status='revoked', enabled=FALSE, revoked_at=COALESCE(revoked_at, clock_timestamp()),"
+                            "     granted_scopes=%s, updated_at=clock_timestamp(), version=version+1"
+                            " WHERE tenant_id=%s AND id=%s AND status='active'",
+                            (exp_scopes, tid, hr["id"]),
+                        )
+                    elif hkv.get("phase") == "verifying" and hkv.get("credential_ref"):
+                        active_verifying_refs.add(
+                            (str(hr["owner_user_id"]), str(hr["workspace_id"]), str(hkv["credential_ref"]))
+                        )
+
+                # 2. Sweep pending_verify credentials not bound to any active unexpired verifying handoff.
+                crows = c.execute(
+                    "SELECT credential_ref, owner_user_id, workspace_id, created_at, clock_timestamp() AS now_ts"
+                    " FROM agent.connector_credential_refs"
+                    " WHERE tenant_id=%s AND state='ACTIVE' AND revoked_at IS NULL"
+                    "   AND credential_type='session_ref' AND bound_origin=%s"
+                    "   AND 'pending_verify' = ANY(granted_scopes)"
+                    " FOR UPDATE SKIP LOCKED",
+                    (tid, X_CREDENTIAL_ORIGIN),
+                ).fetchall()
+                for cr in crows:
+                    cref = str(cr["credential_ref"])
+                    owner = str(cr["owner_user_id"])
+                    ws = str(cr["workspace_id"])
+                    if (owner, ws, cref) in active_verifying_refs:
+                        continue
+                    created_ts = cr["created_at"]
+                    now_ts = cr["now_ts"]
+                    c_utc = (
+                        created_ts.astimezone(UTC) if created_ts.tzinfo is not None else created_ts.replace(tzinfo=UTC)
+                    )
+                    n_utc = now_ts.astimezone(UTC) if now_ts.tzinfo is not None else now_ts.replace(tzinfo=UTC)
+                    age_s = (n_utc - c_utc).total_seconds()
+                    terminal_ref = c.execute(
+                        "SELECT 1 FROM agent.connector_connections"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        "   AND provider_id LIKE 'x-handoff-%%' AND status != 'active'"
+                        "   AND %s = ANY(granted_scopes) LIMIT 1",
+                        (tid, owner, ws, f"credential_ref={cref}"),
+                    ).fetchone()
+                    if terminal_ref is not None or age_s >= stale_grace_s:
+                        cur = c.execute(
+                            "UPDATE agent.connector_credential_refs"
+                            " SET state='REVOKED', revoked_at=clock_timestamp(),"
+                            "     sealed_nonce=NULL, sealed_ciphertext=NULL,"
+                            "     secret_version=secret_version+1, updated_at=clock_timestamp()"
+                            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                            "   AND credential_ref=%s AND state='ACTIVE'"
+                            "   AND 'pending_verify' = ANY(granted_scopes)",
+                            (tid, owner, ws, cref),
+                        )
+                        if getattr(cur, "rowcount", 0) > 0:
+                            swept += 1
+        return swept

@@ -1149,6 +1149,16 @@ class TwscrapeProvider:
         self._api_factory = api_factory
         self._version = version
 
+    def _call_lease_validator(self, lease: Any, purpose: str, ctx: XExecutionContext, req: Any) -> None:
+        validator: Any = self._lease_validator
+        if validator is None:
+            return
+        req_host = (getattr(getattr(req, "url", None), "host", None) or "").lower() or None
+        try:
+            validator(lease, purpose, ctx, host=req_host)
+        except TypeError:
+            validator(lease, purpose, ctx)
+
     @property
     def provider_id(self) -> XProviderId:
         return TWSCRAPE_PROVIDER_ID
@@ -1366,7 +1376,7 @@ class TwscrapeProvider:
                                 capability=XCapability.SESSION_VERIFY,
                             )
                         if self._lease_validator is not None:
-                            self._lease_validator(active_lease, ctx.purpose or "chat", ctx)
+                            self._call_lease_validator(active_lease, ctx.purpose or "chat", ctx, _req)
                         elif (
                             getattr(active_lease, "is_released", False)
                             or getattr(active_lease, "is_revoked", False)
@@ -1782,7 +1792,7 @@ class TwscrapeProvider:
                             capability=query.capability,
                         )
                     if self._lease_validator is not None:
-                        self._lease_validator(active_lease, query.purpose, ctx)
+                        self._call_lease_validator(active_lease, query.purpose, ctx, _req)
                     elif (
                         getattr(active_lease, "is_released", False)
                         or getattr(active_lease, "is_revoked", False)

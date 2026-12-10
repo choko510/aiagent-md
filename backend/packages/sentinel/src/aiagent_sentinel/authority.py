@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -1458,6 +1459,26 @@ class Sentinel:
                 prec = mj.get("x_permission_record") if isinstance(mj, dict) else None
                 if not isinstance(prec, dict) or not bool(prec.get("read_allowed", True)):
                     raise auth_err
+                # R19-04: Enforce per-record allowed_hosts on both permit issuance and consumption (fail-closed).
+                raw_perm_hosts = prec.get("allowed_hosts")
+                if not isinstance(raw_perm_hosts, (list, tuple)) or not raw_perm_hosts:
+                    raise auth_err
+                perm_allowed_hosts: set[str] = set()
+                for raw_h in raw_perm_hosts:
+                    if not isinstance(raw_h, str):
+                        raise auth_err
+                    norm_h = raw_h.strip().lower()
+                    if not norm_h or not _PG_PERMIT_HOST.fullmatch(norm_h):
+                        raise auth_err
+                    try:
+                        ipaddress.ip_address(norm_h)
+                    except ValueError:
+                        pass
+                    else:
+                        raise auth_err
+                    perm_allowed_hosts.add(norm_h)
+                if host not in perm_allowed_hosts:
+                    raise auth_err
                 allowed_purpose = prec.get("purpose")
                 if (
                     isinstance(allowed_purpose, str)
@@ -1608,6 +1629,17 @@ class Sentinel:
                 now_utc = now_ts.astimezone(UTC) if now_ts.tzinfo is not None else now_ts.replace(tzinfo=UTC)
                 if exp_dt <= now_utc:
                     raise auth_err
+                claim_exp_raw = kv.get("claim_expires_at")
+                if claim_exp_raw:
+                    try:
+                        claim_exp_dt = datetime.fromisoformat(claim_exp_raw.replace("Z", "+00:00"))
+                        if claim_exp_dt.tzinfo is None:
+                            claim_exp_dt = claim_exp_dt.replace(tzinfo=UTC)
+                        claim_exp_dt = claim_exp_dt.astimezone(UTC)
+                    except ValueError:
+                        raise auth_err from None
+                    if claim_exp_dt <= now_utc:
+                        raise auth_err
             else:
                 raise auth_err
 

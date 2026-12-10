@@ -525,8 +525,8 @@ def build_x_connector_bundle(
             purpose=ctx.purpose,
         )
 
-    def _lease_validator(lease: Any, purpose: str, ctx: XExecutionContext) -> None:
-        eff_lifecycle.validate_active_lease(lease, purpose=purpose, ctx=ctx)
+    def _lease_validator(lease: Any, purpose: str, ctx: XExecutionContext, host: str | None = None) -> None:
+        eff_lifecycle.validate_active_lease(lease, purpose=purpose, ctx=ctx, host=host)
 
     twifork_provider = TwiForkProvider(
         cookie_provider=_twifork_cookie_provider,

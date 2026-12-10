@@ -291,6 +291,10 @@ class XPermissionAuthority:
             self._admin_verifier = lambda _tid, _uid: False
         self._clock = clock
 
+    @property
+    def store(self) -> XPermissionStore:
+        return self._store
+
     def _require_admin(self, tenant_id: str, actor_user_id: str, provider_id: XProviderId) -> None:
         if not self._admin_verifier(tenant_id, actor_user_id):
             raise XProviderError(
@@ -342,13 +346,20 @@ class XPermissionAuthority:
         next_rev = (
             policy_revision if policy_revision is not None else ((existing.policy_revision + 1) if existing else 1)
         )
+        norm_hosts = tuple(h.strip().lower() for h in allowed_hosts if isinstance(h, str) and h.strip())
+        if not norm_hosts or any(any(ch in h for ch in ("/", ":", " ", "@", "*", "?", "#")) for h in norm_hosts):
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                "XPermissionRecord allowed_hosts must contain at least one valid hostname",
+                provider_id=provider_id,
+            )
         record = XPermissionRecord(
             permission_id=str(uuid7()),
             tenant_id=tenant_id,
             owner_id=owner_id,
             workspace_id=workspace_id,
             provider_id=provider_id,
-            allowed_hosts=tuple(h.strip().lower() for h in allowed_hosts if h.strip()),
+            allowed_hosts=norm_hosts,
             purpose=purpose.strip(),
             read_allowed=read_allowed,
             write_allowed=write_allowed,
@@ -391,6 +402,7 @@ class XPermissionAuthority:
         workspace_id: str = "default",
         require_write: bool = False,
         expected_policy_revision: int | None = None,
+        host: str | None = None,
     ) -> XPermissionRecord:
         """Fail-closed check requiring a valid, unexpired, unrevoked admin `XPermissionRecord`."""
         record = self._store.get_permission(tenant_id, owner_id, workspace_id, provider_id)
@@ -450,4 +462,13 @@ class XPermissionAuthority:
                 f"(current={record.policy_revision}, expected={expected_policy_revision})",
                 provider_id=provider_id,
             )
+        if host is not None:
+            norm_req_host = host.strip().lower()
+            allowed_set = {h.strip().lower() for h in record.allowed_hosts if isinstance(h, str) and h.strip()}
+            if not allowed_set or not norm_req_host or norm_req_host not in allowed_set:
+                raise XProviderError(
+                    XErrorCode.SENTINEL_DENIED,
+                    f"Host {host!r} is not permitted by XPermissionRecord {record.permission_id} allowed_hosts",
+                    provider_id=provider_id,
+                )
         return record

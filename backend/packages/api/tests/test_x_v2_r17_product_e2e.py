@@ -516,6 +516,8 @@ def _run_r17_06_e2e(monkeypatch: pytest.MonkeyPatch, db: DB, sentinel: Authority
             credential_type="session_ref",
             _cookies={"auth_token": "tok_e2e_tf", "ct0": "ct0_e2e_tf"},
         ),
+        connected_account_id="90001001",
+        connected_username="r17_e2e_user",
     )
     oauth_ref, _ = pg_store.store_oauth_credential(
         tenant_id=tenant_id,

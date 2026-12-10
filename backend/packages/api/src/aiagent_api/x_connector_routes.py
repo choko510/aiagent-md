@@ -522,6 +522,28 @@ def create_x_connector_router(
                 for k, v in registry.circuit_breaker.health_map(typed_pid, caps, tenant_id=auth_tenant).items()
             }
             p_diag = diag_provs.get(typed_pid, {})
+            perm_summary: dict[str, Any] = {
+                "status": "not_required" if typed_pid == "official_x_api" else "missing",
+                "read_allowed": typed_pid == "official_x_api",
+                "write_allowed": False,
+                "purpose": None,
+                "policy_revision": None,
+                "allowed_hosts": [],
+                "expires_at": None,
+            }
+            if eff_perm_auth is not None and typed_pid in {"twifork", "twscrape"}:
+                prec = eff_perm_auth.store.get_permission(auth_tenant, auth_owner, workspace_id or "default", typed_pid)
+                if prec is not None:
+                    perm_status = "revoked" if prec.revoked_at is not None else "active"
+                    perm_summary = {
+                        "status": perm_status,
+                        "read_allowed": bool(prec.read_allowed),
+                        "write_allowed": bool(prec.write_allowed),
+                        "purpose": prec.purpose,
+                        "policy_revision": int(prec.policy_revision),
+                        "allowed_hosts": list(prec.allowed_hosts),
+                        "expires_at": prec.expires_at,
+                    }
             providers_payload.append(
                 {
                     "provider_id": typed_pid,
@@ -530,6 +552,7 @@ def create_x_connector_router(
                     "missing_dependencies": list(p_diag.get("missing_dependencies", [])),
                     "enabled": registry.is_enabled(auth_tenant, typed_pid),
                     "connection": ui_status.model_dump(mode="json"),
+                    "permission": perm_summary,
                     "capability_health": cap_health,
                     "usage": registry.rate_budget.usage_snapshot(auth_tenant, typed_pid),
                 }

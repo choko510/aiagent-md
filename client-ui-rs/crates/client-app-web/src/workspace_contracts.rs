@@ -2067,6 +2067,184 @@ pub fn build_connector_oauth_start_request(redirect_uri: &str) -> Result<Value, 
     Ok(json!({ "redirectUri": uri }))
 }
 
+/// Validates that `provider_id` is one of the 3 canonical X Connector v2 providers.
+fn validate_x_provider_id(op: &'static str, provider_id: &str) -> Result<String, ContractError> {
+    let pid = provider_id.trim();
+    match pid {
+        "twifork" | "twscrape" | "official_x_api" => Ok(pid.to_owned()),
+        _ => Err(ContractError::InvalidContractValue {
+            operation: op,
+            field: "provider_id",
+            reason: "must be one of twifork, twscrape, official_x_api".to_owned(),
+        }),
+    }
+}
+
+/// Builds `POST /v1/connectors/x/providers/{provider_id}/toggle` payload.
+pub fn build_x_provider_toggle_request(enabled: bool) -> Value {
+    json!({ "enabled": enabled })
+}
+
+/// Builds `POST /v1/connectors/x/handoff/start` payload (strictly no manual cookies).
+pub fn build_x_handoff_start_request(
+    provider_id: &str,
+    user_consent_attested: bool,
+    purpose: &str,
+    read_scope: bool,
+    write_scope: bool,
+) -> Result<Value, ContractError> {
+    let pid = validate_x_provider_id("x_handoff_start", provider_id)?;
+    let purp = require_non_empty("x_handoff_start", "purpose", purpose)?;
+    Ok(json!({
+        "provider_id": pid,
+        "user_consent_attested": user_consent_attested,
+        "purpose": purp,
+        "read_scope": read_scope,
+        "write_scope": write_scope,
+    }))
+}
+
+/// Builds `POST /v1/connectors/x/handoff/complete` payload (strictly via handoff_id/browser_session_id).
+pub fn build_x_handoff_complete_request(
+    handoff_id: &str,
+    browser_session_id: Option<&str>,
+    provider_id: &str,
+    write_scope_granted: bool,
+) -> Result<Value, ContractError> {
+    let hid = require_non_empty("x_handoff_complete", "handoff_id", handoff_id)?;
+    let pid = validate_x_provider_id("x_handoff_complete", provider_id)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("handoff_id".to_owned(), json!(hid));
+    obj.insert("provider_id".to_owned(), json!(pid));
+    obj.insert("write_scope_granted".to_owned(), json!(write_scope_granted));
+    if let Some(bsid) = browser_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("browser_session_id".to_owned(), json!(bsid));
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Builds `POST /v1/connectors/x/handoff/abort` payload.
+pub fn build_x_handoff_abort_request(
+    handoff_id: &str,
+    provider_id: &str,
+) -> Result<Value, ContractError> {
+    let hid = require_non_empty("x_handoff_abort", "handoff_id", handoff_id)?;
+    let pid = validate_x_provider_id("x_handoff_abort", provider_id)?;
+    Ok(json!({
+        "handoff_id": hid,
+        "provider_id": pid,
+    }))
+}
+
+/// Builds `POST /v1/connectors/x/disconnect` payload.
+pub fn build_x_disconnect_request(provider_id: Option<&str>) -> Result<Value, ContractError> {
+    match provider_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            let pid = validate_x_provider_id("x_disconnect", raw)?;
+            Ok(json!({ "provider_id": pid }))
+        }
+        _ => Ok(json!({})),
+    }
+}
+
+/// Builds `POST /v1/connectors/x/monitors` payload.
+pub fn build_x_monitor_create_request(
+    transport: &str,
+    monitor_kind: &str,
+    query: &str,
+    interval_s: f64,
+    user_consent_attested: bool,
+) -> Result<Value, ContractError> {
+    let tr = match transport.trim() {
+        "x_twifork_poll" | "x_twscrape_poll" | "x_official_poll" => transport.trim(),
+        _ => {
+            return Err(ContractError::InvalidContractValue {
+                operation: "x_monitor_create",
+                field: "transport",
+                reason: "must be x_twifork_poll, x_twscrape_poll, or x_official_poll".to_owned(),
+            });
+        }
+    };
+    let mk = match monitor_kind.trim() {
+        "keyword_watch" | "account_watch" | "reply_watch" => monitor_kind.trim(),
+        _ => {
+            return Err(ContractError::InvalidContractValue {
+                operation: "x_monitor_create",
+                field: "monitor_kind",
+                reason: "must be keyword_watch, account_watch, or reply_watch".to_owned(),
+            });
+        }
+    };
+    let q = require_non_empty("x_monitor_create", "query", query)?;
+    let clamped_interval = if interval_s.is_finite() {
+        interval_s.clamp(10.0, 86400.0)
+    } else {
+        60.0
+    };
+    Ok(json!({
+        "transport": tr,
+        "monitor_kind": mk,
+        "query": q,
+        "purpose": "monitoring",
+        "interval_s": clamped_interval,
+        "user_consent_attested": user_consent_attested,
+    }))
+}
+
+/// Parses `POST /v1/connectors/x/handoff/start` response into `XHandoffActiveState`.
+pub fn parse_x_handoff_start_response(
+    raw: &str,
+) -> Result<client_core::product_workspace::XHandoffActiveState, ContractError> {
+    let root: Value = serde_json::from_str(raw).map_err(|e| ContractError::InvalidJson {
+        operation: "x_handoff_start",
+        detail: e.to_string(),
+    })?;
+    let handoff_id = root
+        .get("handoff_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ContractError::MissingRequiredField {
+            operation: "x_handoff_start",
+            field: "handoff_id",
+        })?
+        .to_owned();
+    let provider_id = root
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("twifork")
+        .to_owned();
+    let login_url = root
+        .get("login_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://x.com/i/flow/login")
+        .to_owned();
+    let browser_session_id = root
+        .get("browser_session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let state = root
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("waiting_user_login")
+        .to_owned();
+    let expires_at = root
+        .get("expires_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    Ok(client_core::product_workspace::XHandoffActiveState {
+        handoff_id,
+        provider_id,
+        login_url,
+        browser_session_id,
+        state,
+        expires_at,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2600,5 +2778,60 @@ mod tests {
         );
         assert_eq!(added, vec!["fetch_page".to_owned()]);
         assert_eq!(removed, vec!["legacy_list".to_owned()]);
+    }
+
+    #[test]
+    fn x_connector_v2_request_builders_and_handoff_parser_enforce_contracts() {
+        let toggle = build_x_provider_toggle_request(true);
+        assert_eq!(toggle["enabled"], true);
+
+        let start = build_x_handoff_start_request("twifork", true, "chat", true, false)
+            .expect("valid handoff start");
+        assert_eq!(start["provider_id"], "twifork");
+        assert_eq!(start["user_consent_attested"], true);
+        assert!(start.get("cookies").is_none());
+        assert!(
+            build_x_handoff_start_request("unknown_provider", true, "chat", true, false).is_err()
+        );
+
+        let complete = build_x_handoff_complete_request("xhnd_1", Some("bs_1"), "twscrape", false)
+            .expect("valid handoff complete");
+        assert_eq!(complete["handoff_id"], "xhnd_1");
+        assert_eq!(complete["browser_session_id"], "bs_1");
+        assert_eq!(complete["provider_id"], "twscrape");
+        assert!(complete.get("cookies").is_none());
+        assert!(build_x_handoff_complete_request("", None, "twifork", false).is_err());
+
+        let abort = build_x_handoff_abort_request("xhnd_1", "twifork").expect("valid abort");
+        assert_eq!(abort["handoff_id"], "xhnd_1");
+
+        let disc = build_x_disconnect_request(Some("official_x_api")).expect("valid disconnect");
+        assert_eq!(disc["provider_id"], "official_x_api");
+        assert!(build_x_disconnect_request(Some("bad")).is_err());
+
+        let mon = build_x_monitor_create_request(
+            "x_twifork_poll",
+            "keyword_watch",
+            "rust wasm",
+            45.0,
+            true,
+        )
+        .expect("valid monitor");
+        assert_eq!(mon["transport"], "x_twifork_poll");
+        assert_eq!(mon["monitor_kind"], "keyword_watch");
+        assert_eq!(mon["query"], "rust wasm");
+        assert_eq!(mon["interval_s"], 45.0);
+        assert!(
+            build_x_monitor_create_request("invalid", "keyword_watch", "q", 60.0, true).is_err()
+        );
+
+        let parsed = parse_x_handoff_start_response(
+            r#"{"handoff_id":"xhnd_abc","provider_id":"twifork","login_url":"https://x.com/i/flow/login","browser_session_id":"bs_99","state":"waiting_user_login","expires_at":"2026-12-10T18:00:00Z"}"#,
+        )
+        .expect("valid handoff start response");
+        assert_eq!(parsed.handoff_id, "xhnd_abc");
+        assert_eq!(parsed.provider_id, "twifork");
+        assert_eq!(parsed.browser_session_id.as_deref(), Some("bs_99"));
+        assert!(parse_x_handoff_start_response("{}").is_err());
     }
 }

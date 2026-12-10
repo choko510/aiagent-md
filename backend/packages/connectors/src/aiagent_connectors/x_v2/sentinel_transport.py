@@ -718,6 +718,10 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
                     provider_id=self._provider_id,
                     tenant_id=self._tenant_id,
                 )
+                if self._pre_send_validator is not None:
+                    redir_verdict = self._pre_send_validator(httpx.Request(redirect_method, target))
+                    if hasattr(redir_verdict, "__await__"):
+                        await redir_verdict
 
         if len(proxy_resp.body) > self._policy.max_response_bytes:
             self._policy._record(
@@ -801,6 +805,10 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
                         provider_id=self._provider_id,
                         tenant_id=self._tenant_id,
                     )
+                    if self._pre_send_validator is not None:
+                        redir_verdict = self._pre_send_validator(httpx.Request(redirect_method, target))
+                        if hasattr(redir_verdict, "__await__"):
+                            await redir_verdict
                 except BaseException:
                     await response.aclose()
                     raise
