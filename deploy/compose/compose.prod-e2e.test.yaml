@@ -30,6 +30,8 @@ services:
   model-gateway:
     environment:
       AIAGENT_ANTHROPIC_URL: https://e2e-world:8443/v1/messages
+      AIAGENT_MODEL_CONSENT: "*:anthropic"
+      AIAGENT_MODEL_RATES_JSON: '{"claude-sonnet-5-5":{"inputMicroUsdPer1M":3000000,"outputMicroUsdPer1M":15000000}}'
     volumes:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones:ro

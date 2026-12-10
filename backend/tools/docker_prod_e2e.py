@@ -1737,6 +1737,7 @@ class ProdComposeE2EHarness:
             body=json.dumps(
                 {
                     "schemaVersion": "1.0",
+                    "model": "claude-sonnet-5-5",
                     "goal": "R3 live revocation cancellation probe [BENCH_DELAY_MS:5000] [BENCH_TOOL:sandbox_exec]",
                 }
             ).encode("utf-8"),
@@ -1999,7 +2000,9 @@ class ProdComposeE2EHarness:
             f"{self.base_url}/v1/tasks",
             method="POST",
             headers=auth_json,
-            body=json.dumps({"schemaVersion": "1.0", "goal": "R3 recovery task check"}).encode("utf-8"),
+            body=json.dumps(
+                {"schemaVersion": "1.0", "model": "claude-sonnet-5-5", "goal": "R3 recovery task check"}
+            ).encode("utf-8"),
         )
         if rec_code not in (200, 201):
             raise RuntimeError(
