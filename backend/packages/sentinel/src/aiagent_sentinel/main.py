@@ -154,10 +154,12 @@ def build_server(keys: dict[str, bytes], endpoint: str, s: Sentinel) -> RpcServe
                 str(body["method"]),
                 str(body.get("targetPath", "/")),
                 str(body.get("bodySha256") if body.get("bodySha256") is not None else _EMPTY_BODY_SHA256),
-                str(body["xRuntimeBinding"]) if body.get("xRuntimeBinding") is not None else None,
             )
+            x_rb = str(body["xRuntimeBinding"]) if body.get("xRuntimeBinding") is not None else None
         except Exception:
             raise RpcError("BAD_REQUEST") from None
+        if x_rb is not None:
+            return {"permit": await asyncio.to_thread(s.authorize_connector_control, *args, x_runtime_binding=x_rb)}
         return {"permit": await asyncio.to_thread(s.authorize_connector_control, *args)}
 
     async def authorize_marketplace_read(caller: str, body: dict[str, Any]) -> dict[str, Any]:
