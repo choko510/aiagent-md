@@ -216,3 +216,39 @@ Two parallel independent subagent audits reviewed all R7 changes:
 - **External Gates (Explicitly Unverified / Fail-Closed)**:
   1. **Physical Windows Host (`BLOCKED_HOST_UNAVAILABLE`)**: GitHub Actions `windows-2022` CI verifies compilation, clippy, and automated Windows tests (including `src-tauri`), while physical Windows 11 host validation (real NTFS junction/reparse stress, live Tauri WebView desktop UI, antivirus/Defender interaction, and physical CP932/UTF-16 process execution) remains an explicit external pre-merge gate.
   2. **Non-Linux Unix Pinned Binary Execution (`NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE`)**: macOS/BSD lacks Linux `memfd_create` + `F_ADD_SEALS` immutable fd sealing; pinned binary execution fails closed on non-Linux Unix until an OS-specific immutable execution mechanism is designed and validated on real macOS hardware.
+
+---
+
+## 11. R8 — Production Connection Finalization
+
+### 11.1 Summary of R8 Changes
+
+- **Resident Authenticated WSS Loop (`device-client/crates/device-transport`, `device-core`, `device-drivers/src/wss_runtime.rs`)**:
+  - `ServerVerifiedSocket::receive_text_with_timeout`: Cancel-safe idle-timeout receive (borrows `self.stream.as_mut()`, preserving the live socket across `tokio::select!` and idle ticks while still dropping fail-closed on protocol error or close).
+  - `DeviceSession` (`device-core/src/session.rs`): Added `receive_inbound_with_timeout`, `send_capability_update`, `send_control`, `InboundSessionMessage::CapabilityAck`, `InboundSessionMessage::Control`, and aligned `MAX_DISPATCH_FRAME = 64 * 1024` with transport/Gateway limits.
+  - `GatewayWssRuntime` (`device-drivers/src/wss_runtime.rs`): Resident authenticated WSS loop reusing `DeviceSession::connect` / `PairingSession` (`WssPairingClient`) and existing Windows DPAPI `IdentityStore` (`DpapiIdentityProvider`, with debug-only `integration-fixture` provider gated off in release builds). Handles `DISPATCH`, `RECEIPT_QUERY`, live `CAPABILITY_UPDATE` / `CAPABILITY_ACK`, `CONTROL` (`STOP`/`REVOKE`/`PAUSE`), heartbeat liveness independent of inbound traffic, bounded exponential reconnect backoff, user-pause preservation across reconnects, and clean shutdown/abort on exit.
+- **Tauri Startup, Pairing & Lifecycle Integration (`device-client/src-tauri/src/lib.rs`)**:
+  - Added non-secret `PersistedEnrollment` metadata (private keys remain strictly in DPAPI `IdentityStore`), `AppState` WSS lifecycle (`start_wss_connection_with_provider`, `connect_enrolled_dpapi`, `try_autostart_enrolled_wss`, `shutdown_wss_runtime`), monotonic `active_wss_epoch` stale-event fencing, async Tauri commands `start_device_pairing` / `complete_device_pairing` / `connect_gateway`, live capability push on state transitions, bounded `CONTROL` flush before shutdown, and exit cleanup (`RunEvent::ExitRequested | RunEvent::Exit` and `Drop`).
+- **Device Gateway WSS & RPC Extensions (`backend/device_gateway/{wss,server,relay_rpc}.py`)**:
+  - Added strict validation for `CAPABILITY_UPDATE` and `CONTROL` frames (exact key sets, `MAX_BYTES` size bound, canonical ASCII revision integer, allowlisted capabilities/actions).
+  - Hardened `GatewayDeviceRegistry`: `register()` closes superseded prior channels and resets capabilities; `update_capabilities()` and `handle_device_control()` verify active `sender` identity under lock; `send_control()` reports actual delivery status and unregisters dead channels; bounded `_last_control` LRU map and full cleanup in `close_all()`.
+  - Added HMAC-authenticated RPC methods `device.capabilities` (`tool_gateway`, `api`, `ops`) and `device.control` (`api`, `ops`).
+- **Real Cross-Process Python ↔ Rust E2E (`device-drivers/examples/device_wss_client.rs`, `backend/device_gateway/tests/test_r8_rust_gateway_e2e.py`, `device-client/ci/verify.sh`)**:
+  - `device_wss_client` runs the production Rust stack (`WssPairingClient` → `GatewayWssRuntime` → `DeviceSession` → `GatewayDispatchHandler` → `RealDriverContext` → `LocalJournalFence` → `aiagent-device-exec`) against real Python `DeviceGatewayServer` (TLS 1.2+ WSS + HMAC RPC).
+  - Covers pairing, authenticated connect/heartbeat, live capability updates (initial, local pause/resume), `native_read_file` with Ed25519 receipt verification, live WSS `RECEIPT_QUERY`, 4 rejection paths (`INTENT_CONFLICT`, `ARGS_DIGEST_MISMATCH`, `BAD_AUTHORITY_SIGNATURE`, `WORKSPACE_ID_MISMATCH`), disconnect + auto-reconnect (generation 2) + stale generation 1 rejection (`CONNECTION_GENERATION_MISMATCH`), local `STOP`, and remote `REVOKE` clean exit (`rc=0`).
+  - `device-client/ci/verify.sh` builds `device_wss_client` with `--features integration-fixture --locked` so `linux-core` CI executes cross-process E2E with zero skips.
+
+### 11.2 Independent Code & Security Audit Results (R8)
+
+Two parallel independent audits reviewed all R8 changes (**0 P0 findings**; all P1 & P2 findings resolved):
+- **Rust Production WSS & Tauri Audit (0 P0, 4 P1, 7 P2 — ALL resolved)**:
+  - **P1**: Enforced `authorize_ipc` before `live_control` mutations in `pause_local`/`stop_local`/`revoke_local`/`disconnect_local`/`unpair_local`; deferred `online` transition until `WssRuntimeEvent::Connected`; tracked `user_paused` separately from transient disconnect and synced `driver_ctx.cancel_token` on reconnect; gated `IdentityProvider` import in `device_wss_client.rs` for Windows clippy `-D warnings`.
+  - **P2**: Verified `active_wss_epoch` under `wss_runtime` lock before storing handle; added 300ms `shutdown_after_control` flush grace window; aborted timed-out task in `WssConnectionHandle::shutdown`; moved heartbeat deadline check to top of inner loop; converted `start_device_pairing`/`complete_device_pairing` to `async fn`; aligned `MAX_DISPATCH_FRAME = 64 * 1024`; restricted `DpapiIdentityProvider::load_or_create_for_pairing` fallback to `IDENTITY_NOT_FOUND`.
+- **Python Gateway & E2E Audit (0 P0, 2 P1, 3 P2 — ALL resolved)**:
+  - **P1**: Enforced active `sender` check in `update_capabilities`/`handle_device_control` (blocking superseded connections from overwriting active state); made `send_control` return actual delivery `bool` and unregister dead channels on failure.
+  - **P2**: Enforced exact key sets, `MAX_BYTES` bound, and canonical ASCII digit validation on `CAPABILITY_UPDATE`/`CONTROL`; bounded `_last_control` as LRU `OrderedDict` and cleared `_capabilities` in `close_all()`; asserted distinct error codes on all E2E rejection paths and added HMAC RBAC (`FORBIDDEN_METHOD` / `BAD_REQUEST`) and stale-sender unit tests.
+
+### 11.3 Remaining External Gates
+
+- **Physical Windows Host (`BLOCKED_HOST_UNAVAILABLE`)**: GitHub Actions `windows-2022` CI verifies full workspace compilation (including `src-tauri`), `clippy --all-targets -- -D warnings`, and Windows automated tests; physical Windows 11 host validation (live DPAPI key protection on user profile, Tauri WebView desktop UI, NTFS junction/reparse stress, Defender interaction) remains an explicit external pre-merge gate.
+- **Non-Linux Unix Pinned Binary Execution (`NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE`)**: Remains fail-closed on macOS/BSD.

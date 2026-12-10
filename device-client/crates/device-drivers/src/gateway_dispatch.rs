@@ -70,6 +70,7 @@ pub struct GatewayControlHandle {
     revoked: Arc<AtomicBool>,
     online: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    user_paused: Arc<AtomicBool>,
 }
 
 impl GatewayControlHandle {
@@ -81,6 +82,7 @@ impl GatewayControlHandle {
             revoked: Arc::new(AtomicBool::new(status.revoked)),
             online: Arc::new(AtomicBool::new(status.online)),
             paused: Arc::new(AtomicBool::new(status.paused)),
+            user_paused: Arc::new(AtomicBool::new(status.paused)),
         }
     }
 
@@ -130,6 +132,7 @@ impl GatewayControlHandle {
     /// revoked, or offline.
     pub fn set_paused(&self, paused: bool) {
         if paused {
+            self.user_paused.store(true, Ordering::SeqCst);
             self.paused.store(true, Ordering::SeqCst);
             if let Ok(tok) = self.live_cancel.lock() {
                 tok.cancel();
@@ -138,6 +141,7 @@ impl GatewayControlHandle {
                 cache.invalidate_all();
             }
         } else if let Ok(_guard) = self.live_cancel.lock() {
+            self.user_paused.store(false, Ordering::SeqCst);
             if self.online.load(Ordering::SeqCst)
                 && !self.stopped.load(Ordering::SeqCst)
                 && !self.revoked.load(Ordering::SeqCst)
@@ -160,11 +164,27 @@ impl GatewayControlHandle {
                 return false;
             }
             *guard = token;
+            self.user_paused.store(false, Ordering::SeqCst);
             self.paused.store(false, Ordering::SeqCst);
             true
         } else {
             false
         }
+    }
+
+    pub fn is_user_paused(&self) -> bool {
+        self.user_paused.load(Ordering::SeqCst)
+    }
+
+    pub fn live_cancel_token(&self) -> CancelToken {
+        self.live_cancel
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_else(|_| {
+                let c = CancelToken::new();
+                c.cancel();
+                c
+            })
     }
 
     /// Returns true only when the authenticated gateway link is online and not paused,
@@ -187,6 +207,26 @@ impl GatewayControlHandle {
             .lock()
             .map(|t| t.is_cancelled())
             .unwrap_or(true)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::SeqCst)
+    }
+
+    pub fn is_stopped_or_revoked(&self) -> bool {
+        self.is_stopped() || self.is_revoked()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.online.load(Ordering::SeqCst)
     }
 
     fn swap_cache(&self, cache: Arc<ScopedWorkspaceCache>) {
@@ -290,6 +330,31 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
 
     pub fn update_connection_generation(&mut self, generation: u64) {
         self.status.active_scope.connection_generation = Epoch(generation);
+    }
+
+    /// Marks the runtime online for a newly authenticated WSS session `generation`.
+    /// Never resurrects a stopped or revoked device (fail-closed).
+    /// When `clear_transient_pause` is true and the device is not stopped/revoked,
+    /// restores a fresh `CancelToken` and clears transient disconnect pause.
+    pub fn mark_reconnected(&mut self, generation: u64, clear_transient_pause: bool) -> bool {
+        self.sync_live_status();
+        if self.status.stopped || self.status.revoked || self.status.emergency_stopped {
+            return false;
+        }
+        self.status.active_scope.connection_generation = Epoch(generation);
+        self.status.online = true;
+        self.control.online.store(true, Ordering::SeqCst);
+        if clear_transient_pause && !self.control.is_user_paused() {
+            let fresh = CancelToken::new();
+            if self.control.try_resume_with_token(fresh.clone()) {
+                self.context.cancel_token = fresh;
+                self.status.paused = false;
+            } else {
+                self.sync_live_status();
+                return false;
+            }
+        }
+        true
     }
 
     /// Enforces immediate Local Stop: marks runtime stopped, cancels in-flight native work,

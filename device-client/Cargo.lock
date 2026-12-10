@@ -77,8 +77,11 @@ dependencies = [
  "aiagent-device-core",
  "aiagent-device-drivers",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
+ "url",
 ]
 
 [[package]]

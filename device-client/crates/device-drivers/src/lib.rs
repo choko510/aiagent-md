@@ -9,6 +9,7 @@ pub mod job_object;
 pub mod project_adb;
 pub mod runtime;
 pub mod win32_driver;
+pub mod wss_runtime;
 
 use aiagent_device_exec::NativeExecConfig;
 

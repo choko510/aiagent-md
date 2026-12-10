@@ -9,3 +9,5 @@ cargo clippy -p aiagent-device-core -p aiagent-device-exec -p aiagent-device-dri
 cargo test -p aiagent-device-core -p aiagent-device-exec -p aiagent-device-drivers -p aiagent-device-transport --locked
 # Clippy checks all targets and cargo test builds the same package set;
 # a separate cargo check with identical features and lockfile adds no target coverage.
+# Build the integration-fixture WSS client example so Python <-> Rust cross-process E2E runs in CI.
+cargo build -p aiagent-device-drivers --example device_wss_client --features integration-fixture --locked

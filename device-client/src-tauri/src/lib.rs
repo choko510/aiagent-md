@@ -5,7 +5,8 @@
 //! confirmation for UNKNOWN operations (never auto-retried).
 
 use aiagent_device_core::journal::EffectState;
-use aiagent_device_core::protocol::hex_digest;
+use aiagent_device_core::pairing_session::{PairingBootstrap, PairingSession};
+use aiagent_device_core::protocol::{hex_digest, Epoch};
 use aiagent_device_core::security::random_bytes;
 use aiagent_device_core::{
     ActionRequest, Agent, CloudGrant, CloudPairingConfig, ConnectionPhase, ControlRecord, Decision,
@@ -19,9 +20,15 @@ use aiagent_device_drivers::gateway_dispatch::{
 };
 use aiagent_device_drivers::project_adb::TrustedProjectRoot;
 use aiagent_device_drivers::runtime::RealDriverContext;
-use serde::Serialize;
+use aiagent_device_drivers::wss_runtime::{
+    next_connection_epoch, DpapiIdentityProvider, GatewayWssRuntime, IdentityProvider,
+    WssConnectionHandle, WssEndpointConfig, WssPairingClient, WssRuntimeEvent,
+};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
+use tauri::Manager;
 
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -761,6 +768,23 @@ impl UiState {
         active_scope: DriverScopeBinding,
         real_drivers_enabled: bool,
     ) -> Result<(SharedGatewayHandler, GatewayControlHandle), String> {
+        self.attach_gateway_runtime_with_online(
+            server_endpoint,
+            server_verifying_key,
+            active_scope,
+            real_drivers_enabled,
+            true,
+        )
+    }
+
+    fn attach_gateway_runtime_with_online(
+        &mut self,
+        server_endpoint: String,
+        server_verifying_key: [u8; 32],
+        active_scope: DriverScopeBinding,
+        real_drivers_enabled: bool,
+        initial_online: bool,
+    ) -> Result<(SharedGatewayHandler, GatewayControlHandle), String> {
         if self.stopped || self.revoked || self.init_error.is_some() {
             return Err("LOCAL_STOP_OR_REVOKED".into());
         }
@@ -813,7 +837,7 @@ impl UiState {
 
         let status = DriverRuntimeStatus {
             real_drivers_enabled,
-            online: true,
+            online: initial_online,
             paused: self.paused,
             stopped: self.stopped,
             emergency_stopped: false,
@@ -1119,19 +1143,129 @@ impl UiState {
     }
 }
 
+/// Non-secret device enrollment metadata persisted alongside `journal.db`.
+/// Private keys are NEVER stored here; they remain strictly in the OS DPAPI `IdentityStore`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedEnrollment {
+    pub connect_url: String,
+    pub server_origin: String,
+    pub tenant_id: String,
+    pub owner_user_id: String,
+    pub device_identity_id: String,
+    pub device_id: String,
+    pub workspace_id: String,
+    pub task_id: String,
+    pub server_verifying_key_hex: String,
+    pub revocation_generation: u64,
+    pub real_drivers_enabled: bool,
+    pub identity_store_root: PathBuf,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UiPairingChallenge {
+    verification_code: String,
+    snapshot: UiSnapshot,
+}
+
+struct PendingPairingState {
+    session: PairingSession,
+    enrollment: PersistedEnrollment,
+}
+
+fn decode_hex_exact<const N: usize>(hex_str: &str) -> Result<[u8; N], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != N * 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("INVALID_HEX_ENCODING".into());
+    }
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "INVALID_HEX_ENCODING".to_string())?;
+    }
+    Ok(out)
+}
+
+fn derive_https_origin(wss_url: &str) -> Result<String, String> {
+    let mut parsed =
+        url::Url::parse(wss_url.trim()).map_err(|_| "INVALID_WSS_ENDPOINT".to_string())?;
+    if parsed.scheme() != "wss" || parsed.host_str().is_none() {
+        return Err("INVALID_WSS_ENDPOINT".into());
+    }
+    parsed
+        .set_scheme("https")
+        .map_err(|_| "INVALID_WSS_ENDPOINT".to_string())?;
+    Ok(parsed.origin().ascii_serialization())
+}
+
+fn enrollment_file_path(journal_path: &Path) -> PathBuf {
+    if let Some(explicit) = std::env::var_os("AIAGENT_DEVICE_ENROLLMENT_PATH") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    journal_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("enrollment.json")
+}
+
+fn default_identity_store_root(journal_path: &Path) -> PathBuf {
+    journal_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn build_scope_from_enrollment(enr: &PersistedEnrollment, os_user: String) -> DriverScopeBinding {
+    DriverScopeBinding {
+        device_id: enr.device_id.clone(),
+        user_id: enr.owner_user_id.clone(),
+        tenant_id: enr.tenant_id.clone(),
+        workspace_id: enr.workspace_id.clone(),
+        device_identity_id: enr.device_identity_id.clone(),
+        os_user,
+        run_id: "pending".into(),
+        task_id: enr.task_id.clone(),
+        attempt_id: "pending".into(),
+        device_claim_epoch: Epoch(1),
+        lease_epoch: Epoch(1),
+        goal_revision: Epoch(1),
+        restore_incarnation: Epoch(0),
+        connection_generation: Epoch(1),
+        policy_revision: Epoch(1),
+        revocation_generation: Epoch(enr.revocation_generation),
+    }
+}
+
 /// Managed desktop application state separating the UI state mutex from the lock-free
-/// gateway control handle so emergency `Local Stop`, `Revoke`, `Disconnect`, and `Pause`
-/// can abort in-flight native work without ever blocking on dispatch execution.
+/// gateway control handle and the resident authenticated WSS connection runtime so
+/// emergency `Local Stop`, `Revoke`, `Disconnect`, and `Pause` abort in-flight native
+/// work and close the live WSS link without blocking on dispatch execution.
 pub struct AppState {
-    ui: Mutex<UiState>,
-    live_control: RwLock<Option<GatewayControlHandle>>,
+    ui: Arc<Mutex<UiState>>,
+    live_control: Arc<RwLock<Option<GatewayControlHandle>>>,
+    wss_runtime: Arc<Mutex<Option<WssConnectionHandle>>>,
+    active_wss_epoch: Arc<AtomicU64>,
+    pending_pairing: Mutex<Option<PendingPairingState>>,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
 }
 
 impl AppState {
     fn new(ui: UiState) -> Self {
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to initialize desktop async runtime");
         Self {
-            ui: Mutex::new(ui),
-            live_control: RwLock::new(None),
+            ui: Arc::new(Mutex::new(ui)),
+            live_control: Arc::new(RwLock::new(None)),
+            wss_runtime: Arc::new(Mutex::new(None)),
+            active_wss_epoch: Arc::new(AtomicU64::new(0)),
+            pending_pairing: Mutex::new(None),
+            tokio_rt: Arc::new(tokio_rt),
         }
     }
 
@@ -1155,6 +1289,253 @@ impl AppState {
             *slot = Some(control);
         }
         Ok(handler)
+    }
+
+    /// Starts (or replaces) the resident authenticated WSS connection loop using the
+    /// provided `IdentityProvider` (DPAPI in production), invalidating any previous WSS
+    /// connection before spawning the new one.
+    pub fn start_wss_connection_with_provider<P: IdentityProvider + 'static>(
+        &self,
+        endpoint: WssEndpointConfig,
+        server_verifying_key: [u8; 32],
+        active_scope: DriverScopeBinding,
+        real_drivers_enabled: bool,
+        identity_provider: Arc<P>,
+    ) -> Result<u64, String> {
+        // Invalidate and shut down any prior WSS connection before starting the new one.
+        let epoch = next_connection_epoch();
+        self.active_wss_epoch.store(epoch, Ordering::SeqCst);
+        if let Ok(mut slot) = self.wss_runtime.lock() {
+            if let Some(mut old) = slot.take() {
+                old.shutdown_now();
+            }
+        }
+
+        let (handler, control, initial_cap_rev) = {
+            let mut guard = self.ui.lock().map_err(|_| "STATE_LOCKED".to_string())?;
+            let (h, c) = guard.attach_gateway_runtime_with_online(
+                endpoint.connect_url.clone(),
+                server_verifying_key,
+                active_scope,
+                real_drivers_enabled,
+                false,
+            )?;
+            if !guard.revoked {
+                guard.phase = ConnectionPhase::PairedOffline;
+            }
+            guard.sync_capabilities();
+            let rev = guard.capability_revision;
+            (h, c, rev)
+        };
+        if let Ok(mut slot) = self.live_control.write() {
+            *slot = Some(control.clone());
+        }
+
+        let ui_obs = Arc::clone(&self.ui);
+        let live_ctrl_obs = Arc::clone(&self.live_control);
+        let epoch_obs = Arc::clone(&self.active_wss_epoch);
+        let control_obs = control.clone();
+
+        let wss_handle = GatewayWssRuntime::spawn(
+            self.tokio_rt.handle(),
+            epoch,
+            endpoint,
+            identity_provider,
+            handler,
+            control,
+            initial_cap_rev,
+            move |event| {
+                // Fence out stale events from superseded connections.
+                if epoch_obs.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                match event {
+                    WssRuntimeEvent::Connected { generation, .. } => {
+                        if let Ok(mut guard) = ui_obs.lock() {
+                            if !guard.stopped && !guard.revoked {
+                                let keep_paused =
+                                    control_obs.is_user_paused() || guard.has_unresolved_unknown();
+                                guard.paused = keep_paused;
+                                guard.driver_ctx.cancel_token = control_obs.live_cancel_token();
+                                guard.phase = ConnectionPhase::OnlineMock;
+                                guard.sync_capabilities();
+                                guard.audit.push(format!(
+                                    "WSS_CONNECTED: generation={generation} epoch={epoch}"
+                                ));
+                                let _ = guard.persist_control();
+                            }
+                        }
+                    }
+                    WssRuntimeEvent::Disconnected { reason, .. } => {
+                        if let Ok(mut guard) = ui_obs.lock() {
+                            guard.paused = true;
+                            if !guard.revoked {
+                                guard.phase = ConnectionPhase::PairedOffline;
+                            }
+                            guard.sync_capabilities();
+                            guard
+                                .audit
+                                .push(format!("WSS_DISCONNECTED: reason={reason}"));
+                            let _ = guard.persist_control();
+                        }
+                    }
+                    WssRuntimeEvent::RemoteControl { action, .. } => {
+                        if let Ok(mut guard) = ui_obs.lock() {
+                            match action.as_str() {
+                                "REVOKE" => {
+                                    let _ = guard.revoke_local_device();
+                                }
+                                "STOP" => {
+                                    let _ = guard.stop_local_emergency();
+                                }
+                                "PAUSE" => {
+                                    let _ = guard.pause_local();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    WssRuntimeEvent::DispatchProcessed { .. } => {
+                        if let Ok(mut guard) = ui_obs.lock() {
+                            guard.refresh_journal_history();
+                            guard.sync_capabilities();
+                        }
+                    }
+                    WssRuntimeEvent::Stopped { reason, .. } => {
+                        if epoch_obs.load(Ordering::SeqCst) == epoch {
+                            if let Ok(mut slot) = live_ctrl_obs.write() {
+                                *slot = None;
+                            }
+                            if let Ok(mut guard) = ui_obs.lock() {
+                                guard.sync_capabilities();
+                                guard
+                                    .audit
+                                    .push(format!("WSS_RUNTIME_STOPPED: reason={reason}"));
+                                let _ = guard.persist_control();
+                            }
+                        }
+                    }
+                    WssRuntimeEvent::Reconnecting { .. }
+                    | WssRuntimeEvent::CapabilityAcked { .. } => {}
+                }
+            },
+        );
+
+        if let Ok(mut slot) = self.wss_runtime.lock() {
+            if self.active_wss_epoch.load(Ordering::SeqCst) != epoch {
+                let mut stale = wss_handle;
+                stale.shutdown_now();
+                return Err("WSS_CONNECTION_SUPERSEDED".into());
+            }
+            *slot = Some(wss_handle);
+        }
+        Ok(epoch)
+    }
+
+    /// Connects using a `PersistedEnrollment` and the production Windows DPAPI `IdentityStore`.
+    pub fn connect_enrolled_dpapi(&self, enr: &PersistedEnrollment) -> Result<u64, String> {
+        let server_verifying_key = decode_hex_exact::<32>(&enr.server_verifying_key_hex)?;
+        let endpoint =
+            WssEndpointConfig::production(enr.connect_url.clone()).map_err(str::to_string)?;
+        let provider = Arc::new(DpapiIdentityProvider {
+            store_root: enr.identity_store_root.clone(),
+            tenant_id: enr.tenant_id.clone(),
+            owner_user_id: enr.owner_user_id.clone(),
+            device_identity_id: enr.device_identity_id.clone(),
+            device_id: enr.device_id.clone(),
+            server_origin: enr.server_origin.clone(),
+            revocation_generation: enr.revocation_generation,
+        });
+        // Verify DPAPI identity is loadable (fail-closed on non-Windows or missing key).
+        let id = provider.load_identity()?;
+        let scope = build_scope_from_enrollment(enr, id.os_user_sid().to_owned());
+        self.start_wss_connection_with_provider(
+            endpoint,
+            server_verifying_key,
+            scope,
+            enr.real_drivers_enabled,
+            provider,
+        )
+    }
+
+    /// Startup hook: automatically resumes the resident WSS connection when a valid
+    /// non-secret `enrollment.json` exists and the device is not stopped/revoked.
+    pub fn try_autostart_enrolled_wss(&self) {
+        let journal_path = {
+            let Ok(guard) = self.ui.lock() else {
+                return;
+            };
+            if guard.stopped
+                || guard.revoked
+                || guard.init_error.is_some()
+                || guard.has_unresolved_unknown()
+            {
+                return;
+            }
+            guard.journal_path.clone()
+        };
+        if journal_path.as_os_str().is_empty() {
+            return;
+        }
+        let enr_path = enrollment_file_path(&journal_path);
+        let Ok(raw) = std::fs::read_to_string(&enr_path) else {
+            return;
+        };
+        let Ok(enr) = serde_json::from_str::<PersistedEnrollment>(&raw) else {
+            if let Ok(mut guard) = self.ui.lock() {
+                guard
+                    .audit
+                    .push("ENROLLMENT_METADATA_INVALID: fail-closed offline".into());
+            }
+            return;
+        };
+        if let Err(err) = self.connect_enrolled_dpapi(&enr) {
+            if let Ok(mut guard) = self.ui.lock() {
+                guard.audit.push(format!("WSS_AUTOSTART_SKIPPED: {err}"));
+            }
+        }
+    }
+
+    fn push_live_capabilities_to_wss(&self, ui: &UiState) {
+        if let Ok(slot) = self.wss_runtime.lock() {
+            if let Some(handle) = slot.as_ref() {
+                handle.push_capabilities(ui.capability_revision, ui.capabilities());
+            }
+        }
+    }
+
+    fn signal_wss_control_and_shutdown(&self, action: &'static str) {
+        self.active_wss_epoch.fetch_add(1, Ordering::SeqCst);
+        let maybe_handle = self
+            .wss_runtime
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(handle) = maybe_handle {
+            self.tokio_rt.spawn(async move {
+                handle
+                    .shutdown_after_control(action, std::time::Duration::from_millis(300))
+                    .await;
+            });
+        }
+    }
+
+    /// Cleanly shuts down the resident WSS runtime, cancels in-flight work, and clears
+    /// pending pairing sessions (invoked on Tauri app exit and `Drop`).
+    pub fn shutdown_wss_runtime(&self) {
+        self.active_wss_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(ctrl) = self.live_control_handle() {
+            ctrl.trigger_disconnect();
+        }
+        self.clear_live_control();
+        if let Ok(mut pairing) = self.pending_pairing.lock() {
+            *pairing = None;
+        }
+        if let Ok(mut slot) = self.wss_runtime.lock() {
+            if let Some(mut handle) = slot.take() {
+                handle.shutdown_now();
+            }
+        }
     }
 
     /// Executes an authenticated `DISPATCH` JSON frame on the attached `GatewayDispatchHandler`
@@ -1211,6 +1592,12 @@ impl AppState {
     }
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.shutdown_wss_runtime();
+    }
+}
+
 #[tauri::command]
 fn init_ui_session(
     window: tauri::WebviewWindow,
@@ -1242,12 +1629,13 @@ fn pause_local(
     state: tauri::State<'_, AppState>,
     ipc_token: String,
 ) -> Result<UiSnapshot, String> {
+    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
     if let Some(ctrl) = state.live_control_handle() {
         ctrl.set_paused(true);
     }
-    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
-    guard.authorize_ipc(window.label(), &ipc_token)?;
     guard.pause_local()?;
+    state.push_live_capabilities_to_wss(&guard);
     Ok(guard.snapshot())
 }
 
@@ -1260,6 +1648,7 @@ fn resume_local(
     let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
     guard.authorize_ipc(window.label(), &ipc_token)?;
     guard.resume_local()?;
+    state.push_live_capabilities_to_wss(&guard);
     Ok(guard.snapshot())
 }
 
@@ -1269,12 +1658,14 @@ fn stop_local(
     state: tauri::State<'_, AppState>,
     ipc_token: String,
 ) -> Result<UiSnapshot, String> {
+    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
     if let Some(ctrl) = state.live_control_handle() {
         ctrl.trigger_local_stop();
     }
-    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
-    guard.authorize_ipc(window.label(), &ipc_token)?;
     guard.stop_local_emergency()?;
+    state.signal_wss_control_and_shutdown("STOP");
+    state.clear_live_control();
     Ok(guard.snapshot())
 }
 
@@ -1284,12 +1675,16 @@ fn revoke_local(
     state: tauri::State<'_, AppState>,
     ipc_token: String,
 ) -> Result<UiSnapshot, String> {
+    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
     if let Some(ctrl) = state.live_control_handle() {
         ctrl.trigger_revoke();
     }
-    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
-    guard.authorize_ipc(window.label(), &ipc_token)?;
     guard.revoke_local_device()?;
+    let enr_path = enrollment_file_path(&guard.journal_path);
+    let _ = std::fs::remove_file(enr_path);
+    state.signal_wss_control_and_shutdown("REVOKE");
+    state.clear_live_control();
     Ok(guard.snapshot())
 }
 
@@ -1304,6 +1699,7 @@ fn confirm_unknown_intent(
     let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
     guard.authorize_ipc(window.label(), &ipc_token)?;
     guard.confirm_unknown_intent(&intent_id, confirmed_applied)?;
+    state.push_live_capabilities_to_wss(&guard);
     Ok(guard.snapshot())
 }
 
@@ -1434,6 +1830,7 @@ fn configure_local_policy(
         allow_mock_build,
         allow_mock_android,
     )?;
+    state.push_live_capabilities_to_wss(&guard);
     Ok(guard.snapshot())
 }
 
@@ -1458,6 +1855,7 @@ fn configure_native_exec(
         cache_enabled,
         max_cache_bytes,
     )?;
+    state.push_live_capabilities_to_wss(&guard);
     Ok(guard.snapshot())
 }
 
@@ -1467,12 +1865,13 @@ fn disconnect_local(
     state: tauri::State<'_, AppState>,
     ipc_token: String,
 ) -> Result<UiSnapshot, String> {
+    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
     if let Some(ctrl) = state.live_control_handle() {
         ctrl.trigger_disconnect();
     }
-    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
-    guard.authorize_ipc(window.label(), &ipc_token)?;
     guard.disconnect_local()?;
+    state.signal_wss_control_and_shutdown("DISCONNECT");
     state.clear_live_control();
     Ok(guard.snapshot())
 }
@@ -1483,19 +1882,184 @@ fn unpair_local(
     state: tauri::State<'_, AppState>,
     ipc_token: String,
 ) -> Result<UiSnapshot, String> {
+    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
     if let Some(ctrl) = state.live_control_handle() {
         ctrl.trigger_disconnect();
     }
-    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
-    guard.authorize_ipc(window.label(), &ipc_token)?;
     guard.unpair_local()?;
+    let enr_path = enrollment_file_path(&guard.journal_path);
+    let _ = std::fs::remove_file(enr_path);
+    state.signal_wss_control_and_shutdown("DISCONNECT");
     state.clear_live_control();
     Ok(guard.snapshot())
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn start_device_pairing(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    ipc_token: String,
+    pair_url: String,
+    connect_url: String,
+    tenant_id: String,
+    owner_user_id: String,
+    device_identity_id: String,
+    device_id: String,
+    workspace_id: String,
+    task_id: String,
+    server_verifying_key_hex: String,
+    pairing_id_hex: String,
+    nonce_hex: String,
+    issued_ms: u64,
+    expires_ms: u64,
+    token_hex: String,
+    real_drivers_enabled: bool,
+) -> Result<UiPairingChallenge, String> {
+    let journal_path = {
+        let guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+        guard.authorize_ipc(window.label(), &ipc_token)?;
+        if guard.stopped || guard.revoked || guard.init_error.is_some() {
+            return Err("LOCAL_STOP_OR_REVOKED".into());
+        }
+        guard.journal_path.clone()
+    };
+
+    let _ = decode_hex_exact::<32>(&server_verifying_key_hex)?;
+    let server_origin = derive_https_origin(&connect_url)?;
+    let endpoint = WssEndpointConfig::production(connect_url.clone())
+        .map_err(str::to_string)?
+        .with_pair_url(pair_url)
+        .map_err(str::to_string)?;
+    let bootstrap = PairingBootstrap::new(
+        decode_hex_exact::<16>(&pairing_id_hex)?,
+        decode_hex_exact::<32>(&nonce_hex)?,
+        issued_ms,
+        expires_ms,
+        decode_hex_exact::<32>(&token_hex)?,
+    )
+    .map_err(|e| format!("INVALID_PAIRING_BOOTSTRAP:{e:?}"))?;
+
+    let store_root = default_identity_store_root(&journal_path);
+    let dpapi = DpapiIdentityProvider {
+        store_root: store_root.clone(),
+        tenant_id: tenant_id.clone(),
+        owner_user_id: owner_user_id.clone(),
+        device_identity_id: device_identity_id.clone(),
+        device_id: device_id.clone(),
+        server_origin: server_origin.clone(),
+        revocation_generation: 0,
+    };
+    let identity = dpapi.load_or_create_for_pairing()?;
+    let session = WssPairingClient::start_pairing(&endpoint, identity, bootstrap).await?;
+    let verification_code = session.verification_code().to_owned();
+
+    let enrollment = PersistedEnrollment {
+        connect_url: endpoint.connect_url,
+        server_origin,
+        tenant_id,
+        owner_user_id,
+        device_identity_id,
+        device_id,
+        workspace_id,
+        task_id,
+        server_verifying_key_hex,
+        revocation_generation: 0,
+        real_drivers_enabled,
+        identity_store_root: store_root,
+    };
+    {
+        let mut slot = state
+            .pending_pairing
+            .lock()
+            .map_err(|_| "PAIRING_STATE_LOCKED".to_string())?;
+        *slot = Some(PendingPairingState {
+            session,
+            enrollment,
+        });
+    }
+    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+    guard
+        .audit
+        .push("DEVICE_PAIRING_ATTACHED: オーナー承認コードを発行".into());
+    let _ = guard.persist_control();
+    Ok(UiPairingChallenge {
+        verification_code,
+        snapshot: guard.snapshot(),
+    })
+}
+
+#[tauri::command]
+async fn complete_device_pairing(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let journal_path = {
+        let guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+        guard.authorize_ipc(window.label(), &ipc_token)?;
+        if guard.stopped || guard.revoked || guard.init_error.is_some() {
+            return Err("LOCAL_STOP_OR_REVOKED".into());
+        }
+        guard.journal_path.clone()
+    };
+
+    let pending = {
+        let mut slot = state
+            .pending_pairing
+            .lock()
+            .map_err(|_| "PAIRING_STATE_LOCKED".to_string())?;
+        slot.take()
+            .ok_or_else(|| "NO_PENDING_PAIRING_SESSION".to_string())?
+    };
+
+    let _identity = WssPairingClient::complete_pairing(pending.session).await?;
+    let enr_path = enrollment_file_path(&journal_path);
+    let serialized = serde_json::to_string_pretty(&pending.enrollment)
+        .map_err(|_| "ENROLLMENT_SERIALIZE_FAILED".to_string())?;
+    std::fs::write(&enr_path, serialized).map_err(|_| "ENROLLMENT_PERSIST_FAILED".to_string())?;
+    state.connect_enrolled_dpapi(&pending.enrollment)?;
+
+    let mut guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+    guard
+        .audit
+        .push("DEVICE_PAIRING_COMPLETED: 実WSS常駐接続を開始".into());
+    let _ = guard.persist_control();
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn connect_gateway(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let journal_path = {
+        let guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+        guard.authorize_ipc(window.label(), &ipc_token)?;
+        if guard.stopped || guard.revoked || guard.init_error.is_some() {
+            return Err("LOCAL_STOP_OR_REVOKED".into());
+        }
+        guard.journal_path.clone()
+    };
+    let enr_path = enrollment_file_path(&journal_path);
+    let raw = std::fs::read_to_string(&enr_path)
+        .map_err(|_| "DEVICE_ENROLLMENT_NOT_FOUND".to_string())?;
+    let enr: PersistedEnrollment =
+        serde_json::from_str(&raw).map_err(|_| "ENROLLMENT_METADATA_INVALID".to_string())?;
+    state.connect_enrolled_dpapi(&enr)?;
+    let guard = state.ui.lock().map_err(|_| "STATE_LOCKED")?;
+    Ok(guard.snapshot())
+}
+
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(AppState::new(UiState::open_default()))
+        .setup(|app| {
+            app.state::<AppState>().try_autostart_enrolled_wss();
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             init_ui_session,
             snapshot,
@@ -1511,10 +2075,22 @@ pub fn run() {
             disconnect_local,
             unpair_local,
             pair_cloud,
-            perform_local_action
+            perform_local_action,
+            start_device_pairing,
+            complete_device_pairing,
+            connect_gateway
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to start desktop UI");
+        .build(tauri::generate_context!())
+        .expect("failed to build desktop UI");
+
+    app.run(|app_handle, event| {
+        if matches!(
+            event,
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+        ) {
+            app_handle.state::<AppState>().shutdown_wss_runtime();
+        }
+    });
 }
 
 #[cfg(test)]

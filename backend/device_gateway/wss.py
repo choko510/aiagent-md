@@ -104,11 +104,50 @@ def decode_dispatch_frame(raw: str | bytes) -> dict[str, Any]:
         return decode_frame(raw, "HEARTBEAT")
     if "publicKey" in data or "publicKeyHex" in data:
         raise InvalidFrame()
-    if data.get("version") != "1.2" or kind not in ("DISPATCH_RESULT", "RECEIPT_RESULT"):
+    if data.get("version") != "1.2" or kind not in (
+        "DISPATCH_RESULT",
+        "RECEIPT_RESULT",
+        "CAPABILITY_UPDATE",
+        "CONTROL",
+    ):
         raise InvalidFrame()
     for val in data.values():
         if isinstance(val, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
             raise InvalidFrame()
+    if kind == "CAPABILITY_UPDATE":
+        if len(raw.encode("utf-8")) > MAX_BYTES:
+            raise InvalidFrame()
+        if set(data.keys()) != {"version", "kind", "revision", "capabilities"}:
+            raise InvalidFrame()
+        rev_raw = data.get("revision")
+        if (
+            not isinstance(rev_raw, str)
+            or not 1 <= len(rev_raw) <= 20
+            or not rev_raw.isascii()
+            or not rev_raw.isdigit()
+            or (rev_raw != "0" and rev_raw.startswith("0"))
+            or int(rev_raw) > 2**63 - 1
+        ):
+            raise InvalidFrame()
+        caps = data.get("capabilities")
+        if not isinstance(caps, list) or len(caps) > 32:
+            raise InvalidFrame()
+        for cap in caps:
+            if (
+                not isinstance(cap, str)
+                or not 1 <= len(cap) <= 64
+                or any(not (ch.isascii() and (ch.isalnum() or ch in " _.-")) for ch in cap)
+            ):
+                raise InvalidFrame()
+        return data
+    if kind == "CONTROL":
+        if len(raw.encode("utf-8")) > MAX_BYTES:
+            raise InvalidFrame()
+        if set(data.keys()) != {"version", "kind", "action"}:
+            raise InvalidFrame()
+        if data.get("action") not in ("STOP", "REVOKE", "PAUSE", "DISCONNECT"):
+            raise InvalidFrame()
+        return data
     if "receiptPayload" in data and (not isinstance(data["receiptPayload"], str) or len(data["receiptPayload"]) > 8192):
         raise InvalidFrame()
     if "receiptSignatureHex" in data:
@@ -266,6 +305,38 @@ class DeviceWssChannel:
         for receipt_fut in self._pending_receipt.values():
             if not receipt_fut.done():
                 receipt_fut.set_result(None)
+
+    async def send_capability_ack(self, revision: str) -> None:
+        if self._closed:
+            return
+        frame = {"version": "1.2", "kind": "CAPABILITY_ACK", "revision": revision}
+        encoded = json.dumps(frame, separators=(",", ":"))
+        async with self._send_lock:
+            if not self._closed:
+                await asyncio.wait_for(self._socket.send(encoded), timeout=5)
+
+    async def send_control(self, action: str) -> bool:
+        if action not in ("STOP", "REVOKE", "PAUSE"):
+            raise ValueError("invalid control action")
+        if self._closed:
+            return False
+        frame = {"version": "1.2", "kind": "CONTROL", "action": action}
+        encoded = json.dumps(frame, separators=(",", ":"))
+        sent = False
+        async with self._send_lock:
+            if self._closed:
+                return False
+            try:
+                await asyncio.wait_for(self._socket.send(encoded), timeout=5)
+                sent = True
+            except (ConnectionClosed, TimeoutError, OSError):
+                sent = False
+        if not sent:
+            await self.close("DEVICE_CONTROL_SEND_FAILED")
+            return False
+        if action in ("STOP", "REVOKE"):
+            await self.close(f"DEVICE_{action}")
+        return True
 
     async def close(self, reason: str = "DEVICE_STOPPED_OR_REVOKED") -> None:
         self.abort_pending(ConnectionError(reason))
@@ -464,6 +535,41 @@ class DeviceWss:
                                     "sequence": str(sequence),
                                 },
                             )
+                    elif kind == "CAPABILITY_UPDATE":
+                        accepted = True
+                        update_caps_fn = getattr(self._dispatcher, "update_capabilities", None)
+                        if callable(update_caps_fn):
+                            accepted = bool(
+                                await update_caps_fn(
+                                    tenant,
+                                    owner,
+                                    device_id_str,
+                                    revision=int(frame["revision"]),
+                                    capabilities=list(frame["capabilities"]),
+                                    sender=wss_channel,
+                                )
+                            )
+                        if accepted:
+                            await wss_channel.send_capability_ack(str(frame["revision"]))
+                    elif kind == "CONTROL":
+                        action = str(frame["action"])
+                        ctrl_fn = getattr(self._dispatcher, "handle_device_control", None)
+                        if callable(ctrl_fn):
+                            await ctrl_fn(
+                                tenant,
+                                owner,
+                                device_id_str,
+                                action=action,
+                                sender=wss_channel,
+                            )
+                        if action in ("STOP", "REVOKE", "DISCONNECT"):
+                            close_code = 1000 if action == "DISCONNECT" else 1008
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait_for(
+                                    socket.close(code=close_code, reason=f"DEVICE_{action}"[:100]),
+                                    timeout=2.0,
+                                )
+                            break
                     elif kind == "DISPATCH_RESULT":
                         has_sig = "receiptSignatureHex" in frame or "receiptPayload" in frame
                         if frame.get("status") == "COMPLETED" and (self._require_signed_receipt or has_sig):

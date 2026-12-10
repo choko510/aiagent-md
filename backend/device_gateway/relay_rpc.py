@@ -353,8 +353,35 @@ def build_device_relay_server(
         await registry.unregister(tenant_id, owner_user_id, device_id, chan)
         return {"disconnected": True}
 
+    async def get_capabilities(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id = _require_non_empty_str(body, "tenantId")
+        owner_user_id = _require_non_empty_str(body, "ownerUserId")
+        device_id = _require_non_empty_str(body, "deviceId")
+        get_caps = getattr(registry, "get_capabilities", None)
+        if callable(get_caps):
+            return cast(dict[str, Any], await get_caps(tenant_id, owner_user_id, device_id))
+        chan = await registry.get(tenant_id, owner_user_id, device_id)
+        return {"online": chan is not None, "revision": 0, "capabilities": [], "lastControl": None}
+
+    async def control_device(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id = _require_non_empty_str(body, "tenantId")
+        owner_user_id = _require_non_empty_str(body, "ownerUserId")
+        device_id = _require_non_empty_str(body, "deviceId")
+        action = _require_non_empty_str(body, "action", max_len=32)
+        if action not in ("STOP", "REVOKE", "PAUSE"):
+            raise _bad_request("action")
+        send_ctrl = getattr(registry, "send_control", None)
+        if callable(send_ctrl):
+            delivered = bool(await send_ctrl(tenant_id, owner_user_id, device_id, action))
+            return {"delivered": delivered, "action": action}
+        return {"delivered": False, "action": action}
+
     srv.register("device.dispatch", dispatch, {"tool_gateway"})
     srv.register("device.lookup_receipt", lookup_receipt, {"tool_gateway"})
     srv.register("device.is_online", is_online, {"tool_gateway", "api"})
+    srv.register("device.capabilities", get_capabilities, {"tool_gateway", "api", "ops"})
+    srv.register("device.control", control_device, {"api", "ops"})
     srv.register("device.disconnect", disconnect_device, {"api", "ops"})
     return srv
