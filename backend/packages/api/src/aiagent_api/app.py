@@ -3107,6 +3107,8 @@ def create_app(
     try:
         _x_v2_vault = CredentialVaultCrypto.from_env()
     except Exception:
+        _x_v2_vault = None
+    if _x_v2_vault is None:
         _x_v2_vault = CredentialVaultCrypto(keys={"ephemeral": _secrets.token_bytes(32)}, active_key_id="ephemeral")
     _x_v2_lifecycle = XAccountLifecycleManager(crypto=_x_v2_vault)
     register_x_connector_routes(app, registry=_x_v2_registry, lifecycle=_x_v2_lifecycle, scope_dep=scope)
