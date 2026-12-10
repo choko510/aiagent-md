@@ -712,6 +712,7 @@ class TwiForkProvider:
             run_lease_epoch=ctx.run_lease_epoch,
             goal_revision=ctx.goal_revision,
             subscription_id=ctx.subscription_id,
+            handoff_id=ctx.handoff_id,
             credential_version=credential_version,
             permission_revision=ctx.permission_revision,
             approval_id=ctx.approval_id,

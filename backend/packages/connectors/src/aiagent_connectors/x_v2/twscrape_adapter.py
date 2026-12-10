@@ -1575,6 +1575,7 @@ class TwscrapeProvider:
                     run_lease_epoch=ctx.run_lease_epoch,
                     goal_revision=ctx.goal_revision,
                     subscription_id=ctx.subscription_id,
+                    handoff_id=ctx.handoff_id,
                     credential_version=int(getattr(active_lease, "credential_version", 1)),
                     permission_revision=(
                         ctx.permission_revision
@@ -1611,6 +1612,7 @@ class TwscrapeProvider:
             run_lease_epoch=ctx.run_lease_epoch,
             goal_revision=ctx.goal_revision,
             subscription_id=ctx.subscription_id,
+            handoff_id=ctx.handoff_id,
             credential_version=1,
             permission_revision=ctx.permission_revision,
             is_write=False,

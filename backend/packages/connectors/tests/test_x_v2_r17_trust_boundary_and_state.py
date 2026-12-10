@@ -1306,3 +1306,153 @@ def test_r17_round2_audit_remediation_on_real_postgres(pg_db: Database) -> None:
                 "UPDATE agent.browser_sessions SET current_url='https://evil.example/' WHERE id=%s",
                 (sess_id,),
             )
+
+    # P1-1R: Active persisted BrowserHandoffBridge handoff MUST allow user_session_verify
+    # on fixed verify path with hashed x-handoff-<sha256[:24]> key, while denying arbitrary
+    # paths, expired handoffs, and consumed/aborted handoffs.
+    from aiagent_api.x_connector_routes import XHandoffStartRequest
+    from pydantic import ValidationError
+
+    bridge = PostgresBrowserHandoffBridge(db=pg_db)
+    active_sess = bridge.provision_handoff_browser_session(
+        tenant_id=t1, owner_id=u1, workspace_id=ws1, provider_id="twifork"
+    )
+    active_handoff_id = f"xh_{uuid7()}"
+    active_binding = bridge.start_takeover_handoff(
+        handoff_id=active_handoff_id,
+        browser_session_id=active_sess,
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        purpose="chat",
+    )
+    usv_binding_active = encode_x_runtime_binding(
+        SentinelPermitContext(
+            tenant_id=t1,
+            owner_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            principal_kind="user_session_verify",
+            handoff_id=active_binding.handoff_id,
+            credential_version=shared_meta.secret_version,
+            permission_revision=perm_tf.policy_revision,
+        )
+    )
+    ok_res = sentinel.authorize_connector_control(
+        tenant_id=t1,
+        owner_user_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        operation="x_connector_runtime",
+        scheme="https",
+        host="x.com",
+        port=443,
+        method="GET",
+        target_path="/1.1/account/verify_credentials.json",
+        x_runtime_binding=usv_binding_active,
+    )
+    assert isinstance(ok_res, str) and ok_res.startswith("cc.")
+
+    # Even with an active handoff, arbitrary GET paths MUST remain denied.
+    with pytest.raises(RpcError):
+        sentinel.authorize_connector_control(
+            tenant_id=t1,
+            owner_user_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            operation="x_connector_runtime",
+            scheme="https",
+            host="x.com",
+            port=443,
+            method="GET",
+            target_path="/i/api/graphql/SearchTimeline",
+            x_runtime_binding=usv_binding_active,
+        )
+
+    # Expired handoff MUST be denied by Sentinel even if row is still status='active'.
+    sess_exp = bridge.provision_handoff_browser_session(
+        tenant_id=t1, owner_id=u1, workspace_id=ws1, provider_id="twifork"
+    )
+    expired_binding = bridge.start_takeover_handoff(
+        handoff_id=f"xh_{uuid7()}",
+        browser_session_id=sess_exp,
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+        purpose="chat",
+    )
+    expired_key = PostgresBrowserHandoffBridge._binding_provider_key(expired_binding.handoff_id)
+    past_iso = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    with pg_db.tx(tenant=t1) as c:
+        c.execute(
+            "UPDATE agent.connector_connections SET granted_scopes=%s"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (
+                [
+                    f"handoff_id={expired_binding.handoff_id}",
+                    f"browser_session_id={expired_binding.browser_session_id}",
+                    "provider_id=twifork",
+                    "purpose=chat",
+                    f"task_id={expired_binding.task_id}",
+                    f"expires_at={past_iso}",
+                ],
+                t1,
+                u1,
+                ws1,
+                expired_key,
+            ),
+        )
+    usv_binding_expired = encode_x_runtime_binding(
+        SentinelPermitContext(
+            tenant_id=t1,
+            owner_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            principal_kind="user_session_verify",
+            handoff_id=expired_binding.handoff_id,
+            credential_version=shared_meta.secret_version,
+            permission_revision=perm_tf.policy_revision,
+        )
+    )
+    with pytest.raises(RpcError):
+        sentinel.authorize_connector_control(
+            tenant_id=t1,
+            owner_user_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            operation="x_connector_runtime",
+            scheme="https",
+            host="x.com",
+            port=443,
+            method="GET",
+            target_path="/1.1/account/verify_credentials.json",
+            x_runtime_binding=usv_binding_expired,
+        )
+
+    # Aborted/consumed handoff MUST be denied by Sentinel.
+    bridge.abort_handoff(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        handoff_id=active_binding.handoff_id,
+    )
+    with pytest.raises(RpcError):
+        sentinel.authorize_connector_control(
+            tenant_id=t1,
+            owner_user_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            operation="x_connector_runtime",
+            scheme="https",
+            host="x.com",
+            port=443,
+            method="GET",
+            target_path="/1.1/account/verify_credentials.json",
+            x_runtime_binding=usv_binding_active,
+        )
+
+    # P2-1R: XHandoffStartRequest MUST forbid extra raw secret fields (extra="forbid" not shadowed).
+    with pytest.raises(ValidationError):
+        XHandoffStartRequest.model_validate({"provider_id": "twifork", "cookies": {"auth_token": "raw"}})

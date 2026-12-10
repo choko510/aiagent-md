@@ -246,6 +246,7 @@ def _build_official_api_transport_fetch(
                 run_lease_epoch=ctx.run_lease_epoch,
                 goal_revision=ctx.goal_revision,
                 subscription_id=ctx.subscription_id,
+                handoff_id=ctx.handoff_id,
                 credential_version=cred_version,
                 permission_revision=ctx.permission_revision,
                 is_write=False,

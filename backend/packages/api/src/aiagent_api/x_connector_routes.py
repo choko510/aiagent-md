@@ -35,9 +35,7 @@ class XProviderToggleRequest(BaseModel):
 
 
 class XHandoffStartRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     tenant_id: str | None = None
     owner_id: str | None = None

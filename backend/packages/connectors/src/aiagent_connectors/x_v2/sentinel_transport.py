@@ -75,6 +75,7 @@ class SentinelPermitContext:
     run_lease_epoch: int | None = None
     goal_revision: int | None = None
     subscription_id: str | None = None
+    handoff_id: str | None = None
     credential_version: int = 1
     permission_revision: int | None = None
     approval_id: str | None = None
@@ -88,7 +89,7 @@ def encode_x_runtime_binding(ctx: SentinelPermitContext) -> str:
     if ctx.principal_kind == "monitor_subscription":
         ref = ctx.subscription_id
     elif ctx.principal_kind == "user_session_verify":
-        ref = "verify"
+        ref = ctx.handoff_id
     else:
         ref = ctx.run_id
     payload: dict[str, Any] = {

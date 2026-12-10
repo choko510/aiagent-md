@@ -14,6 +14,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -1388,7 +1389,7 @@ class Sentinel:
                 if srow is None:
                     raise auth_err
             elif pk == "user_session_verify":
-                # Strictly bound to an active in-progress browser handoff AND fixed session-verify GET paths only.
+                # Strictly bound to an active, unexpired in-progress browser handoff AND fixed session-verify GET paths only.
                 handoff_id = binding.get("ref")
                 base_path = target_path.split("?", 1)[0]
                 if (
@@ -1399,13 +1400,38 @@ class Sentinel:
                     or not handoff_id
                 ):
                     raise auth_err
+                handoff_key = f"x-handoff-{hashlib.sha256(handoff_id.encode('utf-8')).hexdigest()[:24]}"
                 hrow = c.execute(
-                    "SELECT 1 FROM agent.connector_connections"
+                    "SELECT granted_scopes, clock_timestamp() AS now_ts FROM agent.connector_connections"
                     " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
                     "   AND provider_id=%s AND status='active' AND enabled=TRUE AND revoked_at IS NULL",
-                    (tenant_id, owner_user_id, workspace_id, f"x-handoff-{handoff_id}"),
+                    (tenant_id, owner_user_id, workspace_id, handoff_key),
                 ).fetchone()
                 if hrow is None:
+                    raise auth_err
+                scopes = hrow.get("granted_scopes") if isinstance(hrow, dict) else None
+                now_ts = hrow.get("now_ts") if isinstance(hrow, dict) else None
+                if not isinstance(scopes, (list, tuple)) or not isinstance(now_ts, datetime):
+                    raise auth_err
+                kv: dict[str, str] = {}
+                for item in scopes:
+                    if isinstance(item, str) and "=" in item:
+                        k, v = item.split("=", 1)
+                        kv[k] = v
+                if kv.get("handoff_id") != handoff_id:
+                    raise auth_err
+                exp_raw = kv.get("expires_at")
+                if not exp_raw:
+                    raise auth_err
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=UTC)
+                    exp_dt = exp_dt.astimezone(UTC)
+                except ValueError:
+                    raise auth_err from None
+                now_utc = now_ts.astimezone(UTC) if now_ts.tzinfo is not None else now_ts.replace(tzinfo=UTC)
+                if exp_dt <= now_utc:
                     raise auth_err
             else:
                 raise auth_err

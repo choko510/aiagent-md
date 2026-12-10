@@ -1183,6 +1183,7 @@ class XAccountLifecycleManager:
             owner_id=owner_id,
             workspace_id=workspace_id,
             principal_kind="user_session_verify",
+            handoff_id=session.handoff_id,
             written_permission_attested=session.written_permission_attested,
             user_consent_attested=session.user_consent_attested,
             read_scope_granted=True,
