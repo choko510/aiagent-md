@@ -1087,8 +1087,9 @@ def test_r12_final_v2_capability_response_lost_reload_receipt_chromium_e2e(
                     try {
                         const parsed = JSON.parse(raw);
                         return Array.isArray(parsed.unresolved) && parsed.unresolved.some(
-                            (e) => e.operationName === 'ui.v2.capability'
-                                && e.outcome && e.outcome.kind === 'unknown_needs_reconciliation'
+                            (e) => e.kind === 'customization_v2_capability'
+                                && e.outcome && typeof e.outcome === 'object'
+                                && 'unknown_needs_reconciliation' in e.outcome
                         );
                     } catch {
                         return false;
@@ -1118,7 +1119,7 @@ def test_r12_final_v2_capability_response_lost_reload_receipt_chromium_e2e(
             parsed_storage = json.loads(raw_storage)
             assert parsed_storage.get("version") == 3
             v2_entries = [
-                e for e in (parsed_storage.get("unresolved") or []) if e.get("operationName") == "ui.v2.capability"
+                e for e in (parsed_storage.get("unresolved") or []) if e.get("kind") == "customization_v2_capability"
             ]
             assert len(v2_entries) == 1, parsed_storage
             assert v2_entries[0].get("idempotencyKey") == op_key
