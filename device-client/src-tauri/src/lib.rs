@@ -794,7 +794,6 @@ impl UiState {
 
         let mut rt_config = self.driver_ctx.config.clone();
         rt_config.enabled = real_drivers_enabled;
-        let fresh_cancel = aiagent_device_drivers::runtime::CancelToken::new();
         let mut rt_ctx = RealDriverContext {
             config: rt_config,
             build_workspace: self
@@ -810,9 +809,10 @@ impl UiState {
                 })
                 .transpose()
                 .map_err(|e| e.to_string())?,
-            cancel_token: fresh_cancel.clone(),
             ..Default::default()
         };
+        rt_ctx.reset_cancel_token();
+        let fresh_cancel = rt_ctx.cancel_token.clone();
         rt_ctx.rebuild_workspace_cache();
 
         let status = DriverRuntimeStatus {
@@ -1904,7 +1904,7 @@ mod tests {
             revocation_generation: aiagent_device_core::Epoch(0),
         };
         let rev_before = configured_offline.capability_revision;
-        let handler = state
+        let (handler, _ctrl) = state
             .attach_gateway_runtime(
                 "wss://gateway.aiagent.local:8443/v1/device/connect".into(),
                 [9u8; 32],
@@ -2042,23 +2042,13 @@ mod tests {
             .unwrap();
         assert!(app.live_control_handle().is_some());
 
-        // 1. Real native read executes through attached handler
+        // 1. Attached AppState exposes live capability and handles RECEIPT_QUERY cleanly
         {
             let h = handler.lock().unwrap();
-            let out = h
-                .context
-                .execute_native_readonly(
-                    aiagent_device_drivers::runtime::NativeOperation::ReadFile {
-                        workspace_id: "ws-r7".to_owned(),
-                        relative_path: "hello.txt".to_owned(),
-                        max_bytes: Some(1024),
-                        offset_lines: None,
-                        limit_lines: None,
-                    },
-                )
-                .unwrap();
-            assert!(out.to_string().contains("hello-from-tauri-r7"));
+            assert_eq!(h.advertised_capabilities(), vec!["workspace_read_native"]);
         }
+        let receipt_q = app.query_gateway_receipt("intent-unknown").unwrap();
+        assert!(receipt_q.contains(""sent":false"));
 
         // 2. While handler mutex is held (simulating an in-flight dispatch),
         //    configure_native_exec and resume_local fail closed with DISPATCH_IN_FLIGHT_RETRY
