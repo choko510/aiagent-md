@@ -721,6 +721,20 @@ class XAccountLifecycleManager:
             workspace_id=workspace_id,
             provider_id=provider_id,
         )
+        # R17-02: TwiFork and twscrape may share an active session_ref bound to https://x.com.
+        if conn is None and provider_id == "twscrape":
+            shared = self._credential_broker.get_connection_record(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id="twifork",
+            )
+            if (
+                shared is not None
+                and shared.credential_type == "session_ref"
+                and shared.bound_origin == "https://x.com"
+            ):
+                conn = shared
         if conn is None:
             return None
         if conn.status == "revoked":
@@ -982,21 +996,45 @@ class XAccountLifecycleManager:
                 self._transition(record, XConnectionState.BLOCKED_POLICY, reason_code="policy_gate_blocked")
             raise
 
-        if self._browser_handoff_bridge is not None and browser_session_id is not None:
-            try:
-                self._browser_handoff_bridge.start_takeover_handoff(
-                    handoff_id=session.handoff_id,
-                    browser_session_id=browser_session_id,
-                    tenant_id=tenant_id,
-                    owner_id=owner_id,
-                    workspace_id=workspace_id,
-                    provider_id=provider_id,
-                    purpose=purpose,
-                    expires_at=session.expires_at,
-                )
-            except XProviderError:
-                self.handoff_service.consume_handoff(session.handoff_id)
-                raise
+        if self._browser_handoff_bridge is not None:
+            eff_browser_session_id = browser_session_id
+            if eff_browser_session_id is None and hasattr(
+                self._browser_handoff_bridge, "provision_handoff_browser_session"
+            ):
+                try:
+                    eff_browser_session_id = self._browser_handoff_bridge.provision_handoff_browser_session(
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        provider_id=provider_id,
+                        purpose=purpose,
+                    )
+                    from dataclasses import replace as _dc_replace
+
+                    session = _dc_replace(session, browser_session_id=eff_browser_session_id)
+                    if (
+                        hasattr(self.handoff_service, "_sessions")
+                        and session.handoff_id in self.handoff_service._sessions
+                    ):
+                        self.handoff_service._sessions[session.handoff_id] = session
+                except XProviderError:
+                    self.handoff_service.consume_handoff(session.handoff_id)
+                    raise
+            if eff_browser_session_id is not None:
+                try:
+                    self._browser_handoff_bridge.start_takeover_handoff(
+                        handoff_id=session.handoff_id,
+                        browser_session_id=eff_browser_session_id,
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        provider_id=provider_id,
+                        purpose=purpose,
+                        expires_at=session.expires_at,
+                    )
+                except XProviderError:
+                    self.handoff_service.consume_handoff(session.handoff_id)
+                    raise
 
         self._transition(record, XConnectionState.LOGIN_REQUIRED, reason_code="awaiting_handoff_launch")
         self._transition(record, XConnectionState.WAITING_USER_LOGIN, reason_code="waiting_user_login")
@@ -1144,6 +1182,7 @@ class XAccountLifecycleManager:
             tenant_id=tenant_id,
             owner_id=owner_id,
             workspace_id=workspace_id,
+            principal_kind="user_session_verify",
             written_permission_attested=session.written_permission_attested,
             user_consent_attested=session.user_consent_attested,
             read_scope_granted=True,
@@ -1480,7 +1519,7 @@ class XAccountLifecycleManager:
 
                     if self._credential_broker is not None:
                         allowed_scopes = (
-                            frozenset({provider_id, SHARED_SESSION_PROVIDER_SCOPE})
+                            frozenset(UNOFFICIAL_X_PROVIDERS | {SHARED_SESSION_PROVIDER_SCOPE})
                             if (observed_mode == "shared_serialized" and provider_id in UNOFFICIAL_X_PROVIDERS)
                             else frozenset({provider_id})
                         )

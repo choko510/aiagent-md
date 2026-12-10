@@ -328,6 +328,62 @@ class PostgresBrowserHandoffBridge:
             )
         return binding
 
+    def provision_handoff_browser_session(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_id: XProviderId,
+        purpose: str = "chat",
+        login_url: str = "https://x.com/i/flow/login",
+    ) -> str:
+        """Provision a dedicated PostgreSQL `agent.browser_sessions` row via `agent.browser_session_register` (R17-05).
+
+        Allows users to start X account connection without already holding a `browser_session_id`,
+        strictly through the formal Browser infrastructure (never accepting raw cookies/passwords from UI).
+        """
+        from aiagent_domain import uuid7
+
+        task_id = str(uuid7())
+        run_id = str(uuid7())
+        session_id = str(uuid7())
+        worker_ref = f"x_handoff_provision:{provider_id}"
+        with self._db.tx(tenant=tenant_id) as c:
+            sc = c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()
+            incarnation = int(sc["restore_incarnation"]) if sc is not None else 1
+            c.execute(
+                "INSERT INTO agent.tasks(tenant_id, id, owner_user_id, workspace_id, profile_code, status_code, goal_revision)"
+                " VALUES (%s,%s,%s,%s,'default','RUNNING',1)",
+                (tenant_id, task_id, owner_id, workspace_id),
+            )
+            c.execute(
+                "INSERT INTO agent.task_goal_revisions("
+                " tenant_id, task_id, revision, goal_text, goal_sha256, created_by_user_id)"
+                " VALUES (%s,%s,1,%s,%s,%s)",
+                (tenant_id, task_id, f"x-handoff:{provider_id}", "0" * 64, owner_id),
+            )
+            c.execute(
+                "INSERT INTO agent.runs("
+                " tenant_id, id, task_id, attempt_no, input_goal_revision, status_code,"
+                " lease_epoch, lease_owner_ref, lease_expires_at, restore_incarnation)"
+                " VALUES (%s,%s,%s,1,1,'RUNNING',1,%s,clock_timestamp() + interval '15 minutes',%s)",
+                (tenant_id, run_id, task_id, worker_ref, incarnation),
+            )
+            c.execute(
+                "UPDATE agent.tasks SET active_run_id=%s WHERE tenant_id=%s AND id=%s",
+                (run_id, tenant_id, task_id),
+            )
+            c.execute(
+                "SELECT agent.browser_session_register(%s,%s,%s,%s,%s,%s,%s,%s)",
+                (tenant_id, session_id, owner_id, task_id, run_id, 1, 1, worker_ref),
+            )
+            c.execute(
+                "UPDATE agent.browser_sessions SET current_url=%s WHERE tenant_id=%s AND id=%s",
+                (login_url, tenant_id, session_id),
+            )
+        return session_id
+
     def start_takeover_handoff(
         self,
         *,
@@ -657,6 +713,7 @@ class PostgresBrowserHandoffBridge:
         handoff_id: str,
         tenant_id: str,
         owner_id: str,
+        workspace_id: str | None = None,
     ) -> bool:
         """Abort a pending handoff, immediately wiping storage and closing the browser session."""
         with self._db.tx(tenant=tenant_id) as c:
@@ -670,10 +727,14 @@ class PostgresBrowserHandoffBridge:
                 pg_row_id = None
             if binding is None:
                 return False
-            if binding.tenant_id != tenant_id or binding.owner_id != owner_id:
+            if (
+                binding.tenant_id != tenant_id
+                or binding.owner_id != owner_id
+                or (workspace_id is not None and binding.workspace_id != workspace_id)
+            ):
                 raise XProviderError(
                     XErrorCode.TENANT_ISOLATION_VIOLATION,
-                    "Cannot abort browser handoff belonging to another tenant or owner",
+                    "Cannot abort browser handoff belonging to another tenant, owner, or workspace",
                     provider_id=binding.provider_id,
                 )
             binding.consumed = True

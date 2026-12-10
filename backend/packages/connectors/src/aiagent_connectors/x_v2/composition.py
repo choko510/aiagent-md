@@ -41,9 +41,12 @@ from aiagent_connectors.x_v2.port import (
     XProviderRegistry,
     XProviderRouter,
 )
+from aiagent_connectors.x_v2.provider_config_store import PostgresXProviderConfigStore
+from aiagent_connectors.x_v2.run_fence import PostgresRunFenceAuthority
 from aiagent_connectors.x_v2.sentinel_transport import (
     PermitVerifier,
     SentinelEgressPolicy,
+    SentinelPermitContext,
     adapt_sentinel_permit_issuer,
 )
 from aiagent_connectors.x_v2.twifork_adapter import TwiForkProvider
@@ -129,13 +132,15 @@ def _build_official_api_transport_fetch(
     if transport is None:
         return None
 
-    async def _resolve_bearer_token(ctx: XExecutionContext, capability: Any) -> str:
+    async def _resolve_bearer_token(ctx: XExecutionContext, capability: Any) -> tuple[str, int]:
         # 1. Explicit token resolver (if wired)
         if official_token_resolver is not None:
             raw = official_token_resolver(ctx)
             tok = await raw if hasattr(raw, "__await__") else raw
+            if isinstance(tok, tuple) and len(tok) == 2 and isinstance(tok[0], str) and tok[0].strip():
+                return tok[0].strip(), int(tok[1])
             if isinstance(tok, str) and tok.strip():
-                return tok.strip()
+                return tok.strip(), 1
             raise XProviderError(
                 XErrorCode.LOGIN_REQUIRED,
                 "Official X API OAuth2 access token could not be resolved",
@@ -143,19 +148,19 @@ def _build_official_api_transport_fetch(
                 capability=capability,
             )
 
-        # 2. Durable PostgresXCredentialBrokerAdapter (agent.connector_credential_refs)
+        # 2. Durable PostgresXCredentialBrokerAdapter (strict oauth2 + official_x_api + https://api.x.com)
         if credential_broker is not None and ctx.credential_ref:
-            _, mat = credential_broker.load_session_credential(
+            meta, mat = credential_broker.load_oauth_credential(
                 tenant_id=ctx.tenant_id,
                 owner_id=ctx.owner_id,
                 workspace_id=ctx.workspace_id,
-                provider_id="official_x_api",
                 credential_ref=ctx.credential_ref,
+                required_scope="read",
+                expected_origin="https://api.x.com",
             )
-            payload = json.loads(mat.to_sealed_json().decode("utf-8"))
-            tok = _extract_bearer_token_from_secret(payload)
+            tok = (mat._access_token or "").strip()
             if tok:
-                return tok
+                return tok, int(meta.secret_version)
             raise XProviderError(
                 XErrorCode.LOGIN_REQUIRED,
                 "Official X API credential record does not contain an OAuth2 access_token",
@@ -166,39 +171,22 @@ def _build_official_api_transport_fetch(
         # 3. Direct PostgresConnectorStore + CredentialVaultCrypto via PostgresXCredentialBrokerAdapter
         if connector_store is not None and crypto is not None and ctx.credential_ref:
             adapter = PostgresXCredentialBrokerAdapter(store=connector_store, crypto=crypto)
-            _, mat = adapter.load_session_credential(
+            meta, mat = adapter.load_oauth_credential(
                 tenant_id=ctx.tenant_id,
                 owner_id=ctx.owner_id,
                 workspace_id=ctx.workspace_id,
-                provider_id="official_x_api",
                 credential_ref=ctx.credential_ref,
+                required_scope="read",
+                expected_origin="https://api.x.com",
             )
-            opened = json.loads(mat.to_sealed_json().decode("utf-8"))
-            tok = _extract_bearer_token_from_secret(opened)
+            tok = (mat._access_token or "").strip()
             if tok:
-                return tok
+                return tok, int(meta.secret_version)
 
-        # 4. Lifecycle session lease (e.g. non-PG harness with registered official_x_api session)
-        if lifecycle is not None:
-            try:
-                async with lifecycle.acquire_provider_lease(
-                    ctx.tenant_id,
-                    ctx.owner_id,
-                    "official_x_api",
-                    scope="read",
-                    workspace_id=ctx.workspace_id,
-                    credential_ref=ctx.credential_ref,
-                ) as lease:
-                    tok = _extract_bearer_token_from_secret(lease.get_cookies())
-                    if tok:
-                        return tok
-            except XProviderError:
-                pass
-
-        # Fail closed: NEVER use raw credential_ref as a literal Bearer token
+        # Fail closed: NEVER accept session cookies or raw credential_ref as Official X API Bearer token (R17-02)
         raise XProviderError(
             XErrorCode.LOGIN_REQUIRED,
-            "Official X API OAuth2 access token must be resolved via Credential Broker (raw credential_ref cannot be used as Bearer token)",
+            "Official X API OAuth2 access token must be resolved via Credential Broker (credential_type='oauth2', bound_origin='https://api.x.com')",
             provider_id="official_x_api",
             capability=capability,
         )
@@ -219,7 +207,7 @@ def _build_official_api_transport_fetch(
                 provider_id="official_x_api",
                 capability=query.capability,
             )
-        bearer_token = await _resolve_bearer_token(ctx, query.capability)
+        bearer_token, cred_version = await _resolve_bearer_token(ctx, query.capability)
         register_secret(bearer_token)
 
         params: dict[str, Any] = {
@@ -234,21 +222,41 @@ def _build_official_api_transport_fetch(
         if query.cursor:
             params["next_token"] = query.cursor
 
-        target_url = f"https://api.x.com/2/tweets/search/recent?{urlencode(params)}"
-        host, path = egress_policy.validate_url(
+        qs = urlencode(params)
+        target_path_with_query = f"/2/tweets/search/recent?{qs}" if qs else "/2/tweets/search/recent"
+        target_url = f"https://api.x.com{target_path_with_query}"
+        host, _path = egress_policy.validate_url(
             target_url,
             "GET",
             provider_id="official_x_api",
             tenant_id=ctx.tenant_id,
         )
+        # Re-check RunFence immediately before permit issuance & external send (R17-03)
+        ctx.check_run_fence()
         issued_permit: str | None = None
         if egress_policy.require_permit:
+            permit_ctx = SentinelPermitContext(
+                tenant_id=ctx.tenant_id,
+                owner_id=ctx.owner_id,
+                workspace_id=ctx.workspace_id,
+                provider_id="official_x_api",
+                principal_kind=ctx.principal_kind,
+                run_id=ctx.run_id,
+                task_id=ctx.task_id,
+                run_lease_epoch=ctx.run_lease_epoch,
+                goal_revision=ctx.goal_revision,
+                subscription_id=ctx.subscription_id,
+                credential_version=cred_version,
+                permission_revision=ctx.permission_revision,
+                is_write=False,
+            )
             issued_permit = await egress_policy.issue_permit(
                 tenant_id=ctx.tenant_id,
                 provider_id="official_x_api",
                 method="GET",
                 host=host,
-                path=path,
+                path=target_path_with_query,
+                permit_ctx=permit_ctx,
             )
 
         headers: dict[str, str] = {
@@ -311,6 +319,7 @@ def _build_official_api_transport_fetch(
                 provider_id="official_x_api",
                 capability=query.capability,
             ) from exc
+        ctx.check_run_fence()
         return decoded if isinstance(decoded, dict) else {"data": []}
 
     return _fetch
@@ -347,6 +356,7 @@ class XConnectorRuntimeBundle:
     browser_handoff_bridge: PostgresBrowserHandoffBridge | None = None
     credential_broker: PostgresXCredentialBrokerAdapter | None = None
     approval_bridge: PostgresXApprovalEffectBridge | None = None
+    run_fence_authority: PostgresRunFenceAuthority | None = None
     vault_ephemeral: bool = False
     egress_proxy_url: str | None = None
     official_transport_bound: bool = False
@@ -567,7 +577,8 @@ def build_x_connector_bundle(
     )
     official_provider = OfficialXApiV2Provider(transport_fetch=eff_official_fetch)
 
-    registry = XProviderRegistry()
+    eff_config_store = PostgresXProviderConfigStore(db) if db is not None else None
+    registry = XProviderRegistry(config_store=eff_config_store)
     registry.register(twifork_provider, enabled_by_default=True)
     registry.register(twscrape_provider, enabled_by_default=False)
     registry.register(official_provider, enabled_by_default=True)
@@ -617,6 +628,7 @@ def build_x_connector_bundle(
         egress_policy=eff_policy,
         tool_dispatcher=tool_dispatcher,
         monitor_service=monitor_service,
+        run_fence_authority=PostgresRunFenceAuthority(db) if db is not None else None,
         write_controller=write_controller,
         permission_authority=eff_perm_auth,
         browser_handoff_bridge=eff_browser_bridge,

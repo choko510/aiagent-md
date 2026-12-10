@@ -42,6 +42,7 @@ from aiagent_connectors.x_v2.contracts import (
 from aiagent_connectors.x_v2.sentinel_transport import (
     SentinelEgressPolicy,
     SentinelHttpxTransport,
+    SentinelPermitContext,
 )
 
 TWIFORK_VERSION = "2.5.0"
@@ -693,12 +694,38 @@ class TwiForkProvider:
         register_secret(cookies["ct0"])
         return cookies
 
+    @staticmethod
+    def _make_permit_ctx(
+        ctx: XExecutionContext,
+        *,
+        credential_version: int = 1,
+        is_write: bool = False,
+    ) -> SentinelPermitContext:
+        return SentinelPermitContext(
+            tenant_id=ctx.tenant_id,
+            owner_id=ctx.owner_id,
+            workspace_id=ctx.workspace_id,
+            provider_id="twifork",
+            principal_kind=ctx.principal_kind,
+            run_id=ctx.run_id,
+            task_id=ctx.task_id,
+            run_lease_epoch=ctx.run_lease_epoch,
+            goal_revision=ctx.goal_revision,
+            subscription_id=ctx.subscription_id,
+            credential_version=credential_version,
+            permission_revision=ctx.permission_revision,
+            approval_id=ctx.approval_id,
+            approved_payload_sha256=ctx.approved_payload_sha256,
+            is_write=is_write,
+        )
+
     def _build_client(
         self,
         ctx: XExecutionContext,
         cookies: dict[str, str],
         *,
         pre_send_validator: Callable[[httpx.Request], Any] | None = None,
+        permit_ctx: SentinelPermitContext | None = None,
     ) -> twikit.Client:
         """Create a Sentinel-bound twikit.Client with in-memory cookies and forbidden features disabled."""
         inner_transport = self._inner_transport_factory()
@@ -708,6 +735,7 @@ class TwiForkProvider:
             provider_id="twifork",
             tenant_id=ctx.tenant_id,
             pre_send_validator=pre_send_validator,
+            permit_ctx=permit_ctx,
         )
         client = twikit.Client(
             language=self._language,
@@ -1055,7 +1083,15 @@ class TwiForkProvider:
                             capability=query.capability,
                         )
 
-                client = self._build_client(ctx, cookies, pre_send_validator=_pre_send)
+                cred_ver = int(getattr(active_lease, "credential_version", 1)) if active_lease is not None else 1
+                p_ctx = self._make_permit_ctx(ctx, credential_version=cred_ver, is_write=False)
+
+                def _pre_send_with_fence(req: httpx.Request) -> None:
+                    ctx.check_run_fence()
+                    if _pre_send is not None:
+                        _pre_send(req)
+
+                client = self._build_client(ctx, cookies, pre_send_validator=_pre_send_with_fence, permit_ctx=p_ctx)
                 try:
                     return await self._dispatch_read(client, query, ctx, cookies)
                 except XProviderError:
@@ -1704,7 +1740,17 @@ class TwiForkProvider:
                             capability=capability,
                         )
 
-                client = self._build_client(ctx, cookies, pre_send_validator=_pre_send)
+                cred_ver = int(getattr(active_lease, "credential_version", 1)) if active_lease is not None else 1
+                p_ctx = self._make_permit_ctx(ctx, credential_version=cred_ver, is_write=True)
+
+                def _pre_send_write_with_fence(req: httpx.Request) -> None:
+                    ctx.check_run_fence()
+                    if _pre_send is not None:
+                        _pre_send(req)
+
+                client = self._build_client(
+                    ctx, cookies, pre_send_validator=_pre_send_write_with_fence, permit_ctx=p_ctx
+                )
                 return await self._execute_write_with_client(client, capability, payload, cookies)
         cookies = await self._load_cookies(ctx, capability=capability)
         client = self._build_client(ctx, cookies)

@@ -196,10 +196,12 @@ class XProviderRegistry:
         *,
         circuit_breaker: CapabilityCircuitBreaker | None = None,
         rate_budget: XRateLimitBudget | None = None,
+        config_store: Any = None,
     ) -> None:
         self._providers: dict[XProviderId, XProviderPort] = {}
         self._enabled_by_tenant: dict[str, set[XProviderId]] = {}
         self._default_enabled: set[XProviderId] = {"twifork", "official_x_api"}
+        self._config_store = config_store
         self.circuit_breaker = circuit_breaker or CapabilityCircuitBreaker()
         self.rate_budget = rate_budget or XRateLimitBudget()
 
@@ -216,16 +218,47 @@ class XProviderRegistry:
     def list_providers(self) -> tuple[XProviderId, ...]:
         return tuple(self._providers.keys())
 
-    def set_tenant_provider_enabled(self, tenant_id: str, provider_id: XProviderId, enabled: bool) -> None:
+    def set_tenant_provider_enabled(
+        self,
+        tenant_id: str,
+        provider_id: XProviderId,
+        enabled: bool,
+        *,
+        actor_user_id: str | None = None,
+        workspace_id: str | None = None,
+        expected_version: int | None = None,
+    ) -> int:
+        if self._config_store is not None:
+            state = self._config_store.set_provider_enabled(
+                tenant_id,
+                provider_id,
+                enabled,
+                actor_user_id=actor_user_id,
+                workspace_id=workspace_id,
+                expected_version=expected_version,
+            )
+            return int(state.version)
         current = self._enabled_by_tenant.setdefault(tenant_id, set(self._default_enabled))
         if enabled:
             current.add(provider_id)
         else:
             current.discard(provider_id)
+        return 1
+
+    def get_tenant_provider_config_version(self, tenant_id: str, provider_id: XProviderId) -> int:
+        if self._config_store is not None:
+            st = self._config_store.get_provider_enabled(tenant_id, provider_id)
+            return int(st.version) if st is not None else 0
+        return 0
 
     def is_enabled(self, tenant_id: str, provider_id: XProviderId) -> bool:
         if provider_id not in self._providers:
             return False
+        if self._config_store is not None:
+            st = self._config_store.get_provider_enabled(tenant_id, provider_id)
+            if st is not None:
+                return bool(st.enabled)
+            return provider_id in self._default_enabled
         enabled_set = self._enabled_by_tenant.get(tenant_id, self._default_enabled)
         return provider_id in enabled_set
 
@@ -269,7 +302,7 @@ class XProviderRouter:
         provider: XProviderPort,
         query: XResearchQuery,
         ctx: XExecutionContext,
-    ) -> None:
+    ) -> int | None:
         ctx.check_run_fence()
         if ctx.is_cancelled():
             raise XProviderError(
@@ -284,16 +317,19 @@ class XProviderRouter:
                 capability=query.capability,
             )
 
+        perm_rev: int | None = ctx.permission_revision
         if provider.requires_written_permission:
             if self._permission_authority is not None:
                 # X-P03: Never trust caller-supplied written_permission_attested; verify trusted admin record.
-                self._permission_authority.assert_permitted(
+                perm_rec = self._permission_authority.assert_permitted(
                     tenant_id=ctx.tenant_id,
                     owner_id=ctx.owner_id,
                     workspace_id=ctx.workspace_id,
                     provider_id=provider.provider_id,
                     purpose=query.purpose,
+                    require_write=query.capability in WRITE_CAPABILITIES,
                 )
+                perm_rev = int(getattr(perm_rec, "policy_revision", 1))
             elif not ctx.written_permission_attested:
                 raise XProviderError(
                     XErrorCode.BLOCKED_POLICY,
@@ -325,6 +361,7 @@ class XProviderRouter:
                 provider_id=provider.provider_id,
                 capability=query.capability,
             )
+        return perm_rev
 
     async def execute(self, query: XResearchQuery, ctx: XExecutionContext) -> XQueryResult:
         """Select a permitted provider and execute query with strict no-bypass failover rules."""
@@ -361,7 +398,7 @@ class XProviderRouter:
                     raise last_error
                 continue
 
-            self._assert_policy_gates(provider, query, ctx)
+            perm_rev = self._assert_policy_gates(provider, query, ctx)
 
             if self._registry.circuit_breaker.is_open(pid, query.capability, tenant_id=ctx.tenant_id):
                 last_error = XProviderError(
@@ -377,15 +414,18 @@ class XProviderRouter:
             self._registry.rate_budget.check_and_consume(ctx.tenant_id, pid)
 
             try:
-                eff_ctx = (
-                    ctx.model_copy(update={"written_permission_attested": True})
-                    if (provider.requires_written_permission and self._permission_authority is not None)
-                    else ctx
-                )
+                updates: dict[str, Any] = {}
+                if provider.requires_written_permission and self._permission_authority is not None:
+                    updates["written_permission_attested"] = True
+                if perm_rev is not None and ctx.permission_revision != perm_rev:
+                    updates["permission_revision"] = perm_rev
+                eff_ctx = ctx.model_copy(update=updates) if updates else ctx
                 result = await asyncio.wait_for(
                     provider.execute(query, eff_ctx),
                     timeout=query.budget.timeout_s,
                 )
+                # R17-03: Re-verify RunFence BEFORE returning/committing provider result.
+                eff_ctx.check_run_fence()
             except TimeoutError as exc:
                 self._registry.circuit_breaker.record_failure(
                     pid, query.capability, XErrorCode.TIMEOUT, tenant_id=ctx.tenant_id

@@ -986,7 +986,7 @@ class XAutonomousMonitorService:
             cleaned_query = query.strip()
 
         sub = XMonitorSubscription(
-            subscription_id=subscription_id or f"xmon_{uuid7()}",
+            subscription_id=subscription_id or uuid7(),
             tenant_id=tenant_id,
             owner_id=owner_id,
             workspace_id=workspace_id,

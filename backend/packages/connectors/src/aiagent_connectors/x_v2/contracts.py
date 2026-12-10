@@ -414,9 +414,17 @@ class XExecutionContext(BaseModel):
     tenant_id: str
     owner_id: str
     workspace_id: str = "default"
+    principal_kind: Literal["user_run", "monitor_subscription", "user_session_verify"] = "user_run"
+    task_id: str | None = None
     run_id: str | None = None
     run_lease_epoch: int | None = None
     expected_lease_epoch: int | None = None
+    goal_revision: int | None = None
+    worker_ref: str | None = None
+    subscription_id: str | None = None
+    approval_id: str | None = None
+    approved_payload_sha256: str | None = None
+    permission_revision: int | None = None
     written_permission_attested: bool = False
     written_permission_ref: str | None = None
     user_consent_attested: bool = False
@@ -424,6 +432,7 @@ class XExecutionContext(BaseModel):
     write_scope_granted: bool = False
     credential_ref: str | None = None
     cancel_event: Any = Field(default=None, exclude=True)
+    run_fence_checker: Any = Field(default=None, exclude=True)
 
     def check_run_fence(self) -> None:
         if (
@@ -435,6 +444,8 @@ class XExecutionContext(BaseModel):
                 XErrorCode.STALE_RUN_FENCE,
                 f"Stale run_lease_epoch={self.run_lease_epoch} != expected={self.expected_lease_epoch}",
             )
+        if callable(self.run_fence_checker):
+            self.run_fence_checker(self)
 
     def is_cancelled(self) -> bool:
         ev = self.cancel_event

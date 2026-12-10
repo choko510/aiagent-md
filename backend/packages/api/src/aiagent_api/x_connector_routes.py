@@ -31,6 +31,7 @@ class XProviderToggleRequest(BaseModel):
 
     tenant_id: str | None = None
     enabled: bool
+    expected_version: int | None = None
 
 
 class XHandoffStartRequest(BaseModel):
@@ -503,13 +504,18 @@ def create_x_connector_router(
             )
         return sub
 
-    def _build_status(auth_tenant: str, auth_owner: str) -> dict[str, Any]:
+    def _build_status(auth_tenant: str, auth_owner: str, workspace_id: str | None = None) -> dict[str, Any]:
         providers_payload: list[dict[str, Any]] = []
         diag = diagnostics_fn() if callable(diagnostics_fn) else None
         diag_provs = (diag or {}).get("providers", {}) if isinstance(diag, dict) else {}
         for pid in ("twifork", "twscrape", "official_x_api"):
             typed_pid: XProviderId = pid  # type: ignore[assignment]
-            ui_status = lifecycle.get_ui_status(tenant_id=auth_tenant, owner_id=auth_owner, provider_id=typed_pid)
+            ui_status = lifecycle.get_ui_status(
+                tenant_id=auth_tenant,
+                owner_id=auth_owner,
+                provider_id=typed_pid,
+                workspace_id=workspace_id or "default",
+            )
             caps = registry.discover_capabilities(typed_pid)
             cap_health = {
                 k: v.value
@@ -549,7 +555,7 @@ def create_x_connector_router(
             requested_tenant_id=tenant_id,
             requested_owner_id=owner_id,
         )
-        return _build_status(auth_tenant, auth_owner)
+        return _build_status(auth_tenant, auth_owner, workspace_id=str(caller_scope.workspace_id))
 
     @router.get("/ui-ir/settings")
     async def get_x_settings_ui_ir(
@@ -562,7 +568,9 @@ def create_x_connector_router(
             requested_tenant_id=tenant_id,
             requested_owner_id=owner_id,
         )
-        return build_x_settings_declarative_ir(_build_status(auth_tenant, auth_owner))
+        return build_x_settings_declarative_ir(
+            _build_status(auth_tenant, auth_owner, workspace_id=str(caller_scope.workspace_id))
+        )
 
     @router.post("/permissions")
     async def issue_x_permission(
@@ -621,6 +629,8 @@ def create_x_connector_router(
         caller_scope: Scope = scope_dependency,
     ) -> dict[str, Any]:
         auth_tenant, auth_owner = _resolve_authorized_scope(caller_scope, requested_tenant_id=body.tenant_id)
+        if callable(admin_verifier) or callable(get_db):
+            _assert_admin(auth_tenant, auth_owner)
         if body.enabled and provider_id in {"twifork", "twscrape"} and eff_perm_auth is not None:
             try:
                 eff_perm_auth.assert_permitted(
@@ -635,11 +645,26 @@ def create_x_connector_router(
                     status_code=403,
                     detail={"code": exc.code.value, "message": exc.message},
                 ) from exc
-        registry.set_tenant_provider_enabled(auth_tenant, provider_id, body.enabled)
+        try:
+            ver = registry.set_tenant_provider_enabled(
+                auth_tenant,
+                provider_id,
+                body.enabled,
+                actor_user_id=auth_owner,
+                workspace_id=str(caller_scope.workspace_id),
+                expected_version=body.expected_version,
+            )
+        except XProviderError as exc:
+            status_code = 409 if "VERSION_CONFLICT" in exc.message else 400
+            raise HTTPException(
+                status_code=status_code,
+                detail={"code": exc.code.value, "message": exc.message},
+            ) from exc
         return {
             "tenant_id": auth_tenant,
             "provider_id": provider_id,
             "enabled": registry.is_enabled(auth_tenant, provider_id),
+            "version": ver,
         }
 
     @router.post("/handoff/start")
@@ -728,6 +753,31 @@ def create_x_connector_router(
                 detail={"code": exc.code.value, "message": exc.message},
             ) from exc
         return status.model_dump(mode="json")
+
+    @router.post("/handoff/abort")
+    async def abort_browser_handoff(
+        handoff_id: str,
+        caller_scope: Scope = scope_dependency,
+    ) -> dict[str, Any]:
+        """Cancel/abort an in-progress Browser Handoff across processes (R17-05)."""
+        auth_tenant, auth_owner = _resolve_authorized_scope(caller_scope)
+        bridge = getattr(lifecycle, "_browser_handoff_bridge", None)
+        if bridge is not None and hasattr(bridge, "abort_handoff"):
+            try:
+                bridge.abort_handoff(
+                    handoff_id=handoff_id,
+                    tenant_id=auth_tenant,
+                    owner_id=auth_owner,
+                    workspace_id=str(caller_scope.workspace_id),
+                )
+            except XProviderError as exc:
+                status_code = 403 if exc.code == XErrorCode.TENANT_ISOLATION_VIOLATION else 404
+                raise HTTPException(
+                    status_code=status_code,
+                    detail={"code": exc.code.value, "message": exc.message},
+                ) from exc
+        lifecycle.handoff_service.consume_handoff(handoff_id)
+        return {"handoff_id": handoff_id, "aborted": True}
 
     @router.post("/disconnect")
     async def disconnect_x_account(

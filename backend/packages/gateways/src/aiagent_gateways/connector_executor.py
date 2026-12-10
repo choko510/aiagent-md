@@ -294,21 +294,37 @@ class ConnectorToolExecutor:
         if isinstance(max_items_ovr, int) and "max_posts" not in call_args:
             call_args["max_posts"] = max_items_ovr
 
+        fence_checker = None
+        rfa = getattr(self.x_bundle, "run_fence_authority", None) if self.x_bundle is not None else None
+        if rfa is not None:
+            fence_checker = rfa.as_checker()
+        elif self.db is not None:
+            from aiagent_connectors.x_v2.run_fence import PostgresRunFenceAuthority
+
+            fence_checker = PostgresRunFenceAuthority(self.db).as_checker()
+
         x_ctx = XExecutionContext(
             tenant_id=scope.tenant_id,
             owner_id=scope.owner_user_id,
             workspace_id=scope.workspace_id,
+            principal_kind="user_run",
+            task_id=claim.task_id,
             run_id=claim.run_id,
             run_lease_epoch=claim.lease_epoch,
             expected_lease_epoch=claim.lease_epoch,
+            goal_revision=claim.goal_revision,
+            worker_ref=claim.worker_ref,
             written_permission_attested=written_perm,
             user_consent_attested=user_consent,
             read_scope_granted=True,
             write_scope_granted=False,
             credential_ref=cred_ref,
+            run_fence_checker=fence_checker,
         )
         try:
             x_res = await self.x_tool_dispatcher.invoke(operation_id, call_args, x_ctx)
+            # R17-03: Re-verify live RunFence before committing/returning tool output.
+            x_ctx.check_run_fence()
         except XProviderError as exc:
             raise ExecutorFailed(exc.code.value) from exc
         except ValueError as exc:

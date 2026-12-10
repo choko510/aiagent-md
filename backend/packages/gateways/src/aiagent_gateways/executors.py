@@ -61,6 +61,7 @@ class Destination:
     method: str
     target_path: str | None = None
     body_sha256: str | None = None
+    x_runtime_binding: str | None = None
 
 
 class Executor(Protocol):

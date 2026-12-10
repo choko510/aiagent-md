@@ -140,8 +140,10 @@ def _seed_tenant_and_users(db: Database) -> dict[str, str]:
             (t1, task1, "b" * 64, member1),
         )
         c.execute(
-            "INSERT INTO agent.runs(tenant_id, id, task_id, attempt_no, input_goal_revision, lease_epoch, status_code)"
-            " VALUES (%s, %s, %s, 1, 1, 1, 'RUNNING')",
+            "INSERT INTO agent.runs(tenant_id, id, task_id, attempt_no, input_goal_revision, lease_epoch,"
+            " lease_owner_ref, lease_expires_at, restore_incarnation, status_code)"
+            " VALUES (%s, %s, %s, 1, 1, 1, 'worker-seed', clock_timestamp() + interval '10 minutes',"
+            " (SELECT restore_incarnation FROM agent.schema_control WHERE singleton), 'RUNNING')",
             (t1, run1, task1),
         )
         c.execute(
@@ -709,15 +711,15 @@ def test_r16_pg_browser_handoff_restart_multiprocess_replay_expiry_and_official_
     # Official X API backed by real PostgreSQL Credential Broker + real Sentinel permit
     vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
     broker = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(pg_db), crypto=vault)
-    stored_meta, _ = broker.store_session_credential(
+    stored_meta, _ = broker.store_oauth_credential(
         tenant_id=t1,
         owner_id=u1,
         workspace_id=ws1,
-        provider_id="official_x_api",
         material=SecretMaterial(
-            credential_type="session_ref",
+            credential_type="oauth2",
             _access_token="pg_sealed_oauth2_secret_999",  # noqa: S106
         ),
+        granted_scopes=("tweet.read", "users.read"),
     )
     cred_ref = stored_meta.credential_ref
     seen: list[dict[str, object]] = []
@@ -1048,6 +1050,17 @@ def test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit(
             )
 
     vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
+    broker = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(pg_db), crypto=vault)
+    oauth_meta, _ = broker.store_oauth_credential(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        material=SecretMaterial(
+            credential_type="oauth2",
+            _access_token="real_sentinel_oauth2_token",  # noqa: S106
+        ),
+        granted_scopes=("tweet.read", "users.read"),
+    )
     bundle = build_x_connector_bundle(
         profile="test",
         db=pg_db,
@@ -1055,7 +1068,6 @@ def test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit(
         egress_proxy_url="http://127.0.0.1:8080",
         permit_issuer=real_issuer,
         connector_transport=_VerifyTransport(),
-        official_token_resolver=lambda _c: "real_sentinel_oauth2_token",
     )
     res = asyncio.run(
         bundle.router.execute(
@@ -1064,9 +1076,15 @@ def test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit(
                 tenant_id=t1,
                 owner_id=u1,
                 workspace_id=ws1,
+                principal_kind="user_run",
+                task_id=env["task1"],
+                run_id=env["run1"],
+                run_lease_epoch=1,
+                expected_lease_epoch=1,
+                goal_revision=1,
                 user_consent_attested=True,
                 read_scope_granted=True,
-                credential_ref="ref-sentinel-1",
+                credential_ref=oauth_meta.credential_ref,
             ),
         )
     )
@@ -1074,8 +1092,33 @@ def test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit(
     assert len(seen_permits) == 1
     assert seen_permits[0].startswith("cc.")
 
-    # Verify Case B (raw Sentinel 11-arg unpacked path) also mints a valid cc. permit
+    # Verify Case B (raw Sentinel 12-arg unpacked path): rejects missing permit_ctx (R17-01) and mints valid cc. permit with real SentinelPermitContext
+    from aiagent_connectors.x_v2.sentinel_transport import SentinelPermitContext
+
     raw_adapted = adapt_sentinel_permit_issuer(real_sentinel)
     assert raw_adapted is not None
-    raw_permit = asyncio.run(raw_adapted(t1, "GET", "api.x.com", "/2/tweets/search/recent"))
+    with pytest.raises(XProviderError) as exc_no_ctx:
+        asyncio.run(raw_adapted(t1, "GET", "api.x.com", "/2/tweets/search/recent"))
+    assert exc_no_ctx.value.code == XErrorCode.SENTINEL_DENIED
+
+    raw_permit = asyncio.run(
+        raw_adapted(
+            t1,
+            "GET",
+            "api.x.com",
+            "/2/tweets/search/recent",
+            permit_ctx=SentinelPermitContext(
+                tenant_id=t1,
+                owner_id=u1,
+                workspace_id=ws1,
+                provider_id="official_x_api",
+                principal_kind="user_run",
+                run_id=env["run1"],
+                task_id=env["task1"],
+                run_lease_epoch=1,
+                goal_revision=1,
+                credential_version=1,
+            ),
+        )
+    )
     assert raw_permit.startswith("cc.")

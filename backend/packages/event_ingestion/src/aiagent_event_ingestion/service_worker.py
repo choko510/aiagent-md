@@ -292,11 +292,21 @@ class EventWorkerSupervisor:
                 break
             if getattr(sub, "status", None) != "active":
                 continue
+            fence_checker = None
+            if self._db is not None:
+                from aiagent_connectors.x_v2.run_fence import PostgresRunFenceAuthority
+
+                fence_checker = PostgresRunFenceAuthority(self._db).as_checker()
             ctx = XExecutionContext(
                 tenant_id=sub.tenant_id,
                 owner_id=sub.owner_id,
                 workspace_id=sub.workspace_id,
-                purpose="monitoring",
+                principal_kind="monitor_subscription",
+                subscription_id=sub.subscription_id,
+                user_consent_attested=True,
+                read_scope_granted=True,
+                write_scope_granted=False,
+                run_fence_checker=fence_checker,
             )
             outcome = asyncio.run(
                 x_mon.poll_once(

@@ -67,6 +67,40 @@ _X_CONNECTOR_RUNTIME_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+_X_CONNECTOR_PROVIDERS: frozenset[str] = frozenset({"twifork", "twscrape", "official_x_api"})
+_X_OFFICIAL_API_HOSTS: frozenset[str] = frozenset({"api.x.com", "upload.x.com"})
+_X_RUN_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"CANCELLED", "CANCELLING", "PAUSED", "FAILED", "SUCCEEDED", "PARTIAL", "EXPIRED", "BUDGET_EXHAUSTED"}
+)
+
+
+def _decode_x_runtime_binding(binding_b64: str | None) -> dict[str, Any] | None:
+    if not binding_b64 or not isinstance(binding_b64, str) or len(binding_b64) > 512:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", binding_b64):
+        return None
+    try:
+        pad = "=" * (-len(binding_b64) % 4)
+        raw = base64.urlsafe_b64decode(binding_b64 + pad).decode("utf-8")
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    pk = obj.get("pk")
+    if pk not in ("user_run", "monitor_subscription", "user_session_verify"):
+        return None
+    cv = obj.get("cv")
+    if not isinstance(cv, int) or isinstance(cv, bool) or cv < 1:
+        return None
+    pr = obj.get("pr")
+    if pr is not None and (not isinstance(pr, int) or isinstance(pr, bool) or pr < 1):
+        return None
+    w = obj.get("w", False)
+    if not isinstance(w, bool):
+        return None
+    return obj
+
 
 def _connector_path_matches(pattern: str, req_path: str) -> bool:
     base_pattern = pattern.split("?", 1)[0]
@@ -1168,20 +1202,20 @@ class Sentinel:
         port: int,
         method: str,
         target_path: str,
+        body_sha256: str = _EMPTY_BODY_SHA256,
+        x_runtime_binding: str | None = None,
         scope_err: Exception,
         auth_err: Exception,
     ) -> None:
         if operation == "x_connector_runtime":
-            if scheme != "https" or host not in _X_CONNECTOR_RUNTIME_HOSTS:
+            if scheme != "https" or port != 443 or provider_id not in _X_CONNECTOR_PROVIDERS:
                 raise auth_err
-            if owner_user_id == "system" and workspace_id == "default":
-                tenant_ok = c.execute(
-                    "SELECT 1 FROM agent.tenants WHERE id=%s AND disabled_at IS NULL",
-                    (tenant_id,),
-                ).fetchone()
-                if tenant_ok is None:
-                    raise scope_err
-                return
+            allowed_hosts = _X_OFFICIAL_API_HOSTS if provider_id == "official_x_api" else _X_CONNECTOR_RUNTIME_HOSTS
+            if host not in allowed_hosts:
+                raise auth_err
+            # R17-01: Never allow system/default fallback bypass; require real active principal.
+            if owner_user_id in ("", "system") or workspace_id in ("", "default"):
+                raise scope_err
             active = c.execute(
                 "SELECT 1 FROM agent.tenants tn"
                 " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
@@ -1193,6 +1227,172 @@ class Sentinel:
             ).fetchone()
             if active is None:
                 raise scope_err
+
+            binding = _decode_x_runtime_binding(x_runtime_binding)
+            if binding is None:
+                raise auth_err
+
+            pk = str(binding["pk"])
+            cv = int(binding["cv"])
+            pr = binding.get("pr")
+            is_write = bool(binding.get("w", False))
+
+            # 1. Verify durable active connection + credential version + type + bound origin.
+            if provider_id == "official_x_api":
+                cred_row = c.execute(
+                    "SELECT cr.secret_version FROM agent.connector_connections cc"
+                    " JOIN agent.connector_credential_refs cr"
+                    "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
+                    " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
+                    "   AND cc.provider_id='official_x_api'"
+                    "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
+                    "   AND cc.credential_type='oauth2' AND cc.bound_origin='https://api.x.com'"
+                    "   AND cr.provider_id='official_x_api' AND cr.credential_type='oauth2'"
+                    "   AND cr.bound_origin='https://api.x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
+                    "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
+                    "   AND cr.secret_version=%s LIMIT 1",
+                    (tenant_id, owner_user_id, workspace_id, cv),
+                ).fetchone()
+            elif provider_id == "twscrape":
+                cred_row = c.execute(
+                    "SELECT cr.secret_version FROM agent.connector_connections cc"
+                    " JOIN agent.connector_credential_refs cr"
+                    "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
+                    " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
+                    "   AND cc.provider_id IN ('twscrape', 'twifork')"
+                    "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
+                    "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
+                    "   AND cr.provider_id IN ('twscrape', 'twifork') AND cr.credential_type='session_ref'"
+                    "   AND cr.bound_origin='https://x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
+                    "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
+                    "   AND cr.secret_version=%s LIMIT 1",
+                    (tenant_id, owner_user_id, workspace_id, cv),
+                ).fetchone()
+            else:
+                cred_row = c.execute(
+                    "SELECT cr.secret_version FROM agent.connector_connections cc"
+                    " JOIN agent.connector_credential_refs cr"
+                    "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
+                    " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
+                    "   AND cc.provider_id='twifork'"
+                    "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
+                    "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
+                    "   AND cr.provider_id IN ('twifork', 'twscrape') AND cr.credential_type='session_ref'"
+                    "   AND cr.bound_origin='https://x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
+                    "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
+                    "   AND cr.secret_version=%s LIMIT 1",
+                    (tenant_id, owner_user_id, workspace_id, cv),
+                ).fetchone()
+            if cred_row is None:
+                raise auth_err
+
+            # 2. For unofficial providers, verify active permission manifest & exact policy_revision.
+            if provider_id in ("twifork", "twscrape"):
+                if pr is None:
+                    raise auth_err
+                perm_row = c.execute(
+                    "SELECT stage, tos_approved, (compliance_expires_at > clock_timestamp()) AS compliance_fresh,"
+                    "       activation_revision, manifest_json"
+                    " FROM agent.connector_manifests"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s"
+                    " ORDER BY activation_revision DESC, created_at DESC LIMIT 1",
+                    (tenant_id, owner_user_id, workspace_id, f"x_perm_{provider_id}"),
+                ).fetchone()
+                if (
+                    perm_row is None
+                    or str(perm_row["stage"]) != "published"
+                    or not bool(perm_row["tos_approved"])
+                    or not bool(perm_row["compliance_fresh"])
+                    or int(perm_row["activation_revision"]) != int(pr)
+                ):
+                    raise auth_err
+                if is_write:
+                    mj = perm_row.get("manifest_json")
+                    prec = mj.get("x_permission_record") if isinstance(mj, dict) else None
+                    if not isinstance(prec, dict) or not bool(prec.get("write_allowed")):
+                        raise auth_err
+
+            # 3. Verify principal authority (distinguishing user_run vs monitor_subscription vs session_verify).
+            if pk == "user_run":
+                run_id = binding.get("ref")
+                task_id = binding.get("tid")
+                ep = binding.get("ep")
+                gr = binding.get("gr")
+                if (
+                    not isinstance(run_id, str)
+                    or not run_id
+                    or not isinstance(task_id, str)
+                    or not task_id
+                    or not isinstance(ep, int)
+                    or isinstance(ep, bool)
+                ):
+                    raise auth_err
+                rrow = c.execute(
+                    "SELECT t.owner_user_id, t.workspace_id, t.goal_revision, t.active_run_id,"
+                    "       r.lease_epoch, r.lease_owner_ref,"
+                    "       (r.lease_expires_at > clock_timestamp()) AS lease_alive,"
+                    "       r.restore_incarnation, r.cancel_requested, r.pause_requested, r.status_code,"
+                    "       sc.restore_incarnation AS current_incarnation"
+                    " FROM agent.tasks t"
+                    " JOIN agent.runs r ON r.tenant_id = t.tenant_id AND r.id = %s"
+                    " JOIN agent.schema_control sc ON sc.singleton"
+                    " WHERE t.tenant_id = %s AND t.id = %s AND r.task_id = t.id",
+                    (run_id, tenant_id, task_id),
+                ).fetchone()
+                if (
+                    rrow is None
+                    or str(rrow["owner_user_id"]) != owner_user_id
+                    or str(rrow["workspace_id"]) != workspace_id
+                    or str(rrow["active_run_id"]) != run_id
+                    or int(rrow["lease_epoch"]) != ep
+                    or not rrow["lease_owner_ref"]
+                    or not bool(rrow["lease_alive"])
+                    or int(rrow["restore_incarnation"]) != int(rrow["current_incarnation"])
+                    or bool(rrow["cancel_requested"])
+                    or bool(rrow["pause_requested"])
+                    or str(rrow["status_code"]) in _X_RUN_TERMINAL_STATES
+                    or (gr is not None and int(rrow["goal_revision"]) != int(gr))
+                ):
+                    raise auth_err
+            elif pk == "monitor_subscription":
+                sub_id = binding.get("ref")
+                if is_write or not isinstance(sub_id, str) or not sub_id:
+                    raise auth_err
+                srow = c.execute(
+                    "SELECT 1 FROM agent.event_subscriptions"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND provider='x' AND status='enabled'",
+                    (tenant_id, sub_id, owner_user_id),
+                ).fetchone()
+                if srow is None:
+                    raise auth_err
+            elif pk == "user_session_verify":
+                if is_write or method != "GET":
+                    raise auth_err
+            else:
+                raise auth_err
+
+            # 4. For write operations, require POST + non-empty body digest + active APPROVED approval_record.
+            if is_write:
+                aid = binding.get("aid")
+                if method != "POST" or body_sha256 == _EMPTY_BODY_SHA256 or not isinstance(aid, str) or not aid:
+                    raise auth_err
+                arow = c.execute(
+                    "SELECT request_sha256 FROM agent.approval_records"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
+                    "   AND decision_code='APPROVED'"
+                    "   AND (expires_at IS NULL OR expires_at > clock_timestamp())",
+                    (tenant_id, aid, owner_user_id),
+                ).fetchone()
+                if arow is None:
+                    raise auth_err
+                p_sha = binding.get("p_sha")
+                if not isinstance(p_sha, str) or not _SHA256_HEX_RE.fullmatch(p_sha):
+                    raise auth_err
+                if not hmac.compare_digest(body_sha256, p_sha):
+                    raise auth_err
+                req_sha = arow.get("request_sha256")
+                if not isinstance(req_sha, str) or not req_sha or not hmac.compare_digest(req_sha, body_sha256):
+                    raise auth_err
             return
         active = c.execute(
             "SELECT 1 FROM agent.tenants tn"
@@ -1297,6 +1497,7 @@ class Sentinel:
         method: str,
         target_path: str = "/",
         body_sha256: str = _EMPTY_BODY_SHA256,
+        x_runtime_binding: str | None = None,
     ) -> str:
         """Issue a single-use short-lived permit exclusively for Connector control/OAuth/test traffic."""
         allowed_methods = _CONNECTOR_CONTROL_OPS.get(operation)
@@ -1329,12 +1530,35 @@ class Sentinel:
                 port=port,
                 method=method,
                 target_path=target_path,
+                body_sha256=body_sha256,
+                x_runtime_binding=x_runtime_binding,
                 scope_err=RpcError("SCOPE_REVOKED"),
                 auth_err=RpcError("CONNECTOR_NOT_AUTHORIZED"),
             )
         nonce = secrets.token_hex(12)
         expires = int(time.time()) + PERMIT_TTL_S
         prov_b64 = base64.urlsafe_b64encode(provider_id.encode("utf-8")).decode("ascii").rstrip("=")
+        if operation == "x_connector_runtime":
+            assert x_runtime_binding is not None
+            mac = _mac(
+                self.key,
+                "connector_control",
+                tenant_id,
+                owner_user_id,
+                workspace_id,
+                provider_id,
+                operation,
+                scheme,
+                host,
+                port,
+                method,
+                target_path,
+                body_sha256,
+                expires,
+                nonce,
+                x_runtime_binding,
+            )
+            return f"cc.{tenant_id}.{owner_user_id}.{workspace_id}.{prov_b64}.{operation}.{expires}.{nonce}.{x_runtime_binding}.{mac}"
         mac = _mac(
             self.key,
             "connector_control",
@@ -1366,9 +1590,21 @@ class Sentinel:
     ) -> tuple[str, None]:
         """Verify MAC, destination/path/body/operation binding, DB manifest/connection state, and burn single-use nonce."""
         parts = token.split(".")
-        if len(parts) != 9 or parts[0] != "cc":
+        if parts[0] != "cc":
             raise EgressDenied("PERMIT_MALFORMED")
-        _, tenant_id, owner_user_id, workspace_id, prov_b64, operation, expires_s, nonce, mac = parts
+        x_runtime_binding: str | None = None
+        if len(parts) == 9:
+            _, tenant_id, owner_user_id, workspace_id, prov_b64, operation, expires_s, nonce, mac = parts
+            if operation == "x_connector_runtime":
+                raise EgressDenied("PERMIT_MALFORMED")
+        elif len(parts) == 10:
+            _, tenant_id, owner_user_id, workspace_id, prov_b64, operation, expires_s, nonce, x_runtime_binding, mac = (
+                parts
+            )
+            if operation != "x_connector_runtime":
+                raise EgressDenied("PERMIT_MALFORMED")
+        else:
+            raise EgressDenied("PERMIT_MALFORMED")
         if not re.fullmatch(r"[0-9a-f]{24}", nonce):
             raise EgressDenied("PERMIT_MALFORMED")
         try:
@@ -1382,7 +1618,7 @@ class Sentinel:
         allowed_methods = _CONNECTOR_CONTROL_OPS.get(operation)
         if allowed_methods is None or method not in allowed_methods:
             raise EgressDenied("PERMIT_BINDING")
-        good = _mac(
+        mac_args: tuple[Any, ...] = (
             self.key,
             "connector_control",
             tenant_id,
@@ -1399,6 +1635,9 @@ class Sentinel:
             expires,
             nonce,
         )
+        if x_runtime_binding is not None:
+            mac_args = (*mac_args, x_runtime_binding)
+        good = _mac(*mac_args)
         if not hmac.compare_digest(mac, good):
             raise EgressDenied("PERMIT_BINDING")
         if time.time() >= expires:
@@ -1420,6 +1659,8 @@ class Sentinel:
                 port=port,
                 method=method,
                 target_path=target_path,
+                body_sha256=body_sha256,
+                x_runtime_binding=x_runtime_binding,
                 scope_err=EgressDenied("PERMIT_INVALID_AT_SEND"),
                 auth_err=EgressDenied("PERMIT_INVALID_AT_SEND"),
             )

@@ -134,18 +134,29 @@ class IntelligenceToolExecutor:
             max_posts_per_query=min(max(1, max_cand), 500),
         )
 
+        fence_checker = None
+        if self.db is not None and claim is not None:
+            from aiagent_connectors.x_v2.run_fence import PostgresRunFenceAuthority
+
+            fence_checker = PostgresRunFenceAuthority(self.db).as_checker()
+
         x_ctx = XExecutionContext(
             tenant_id=principal.tenant_id,
             owner_id=principal.owner_user_id,
             workspace_id=principal.workspace_id,
+            principal_kind="user_run",
+            task_id=claim.task_id if claim is not None else None,
             run_id=claim.run_id if claim is not None else None,
             run_lease_epoch=claim.lease_epoch if claim is not None else None,
             expected_lease_epoch=claim.lease_epoch if claim is not None else None,
+            goal_revision=claim.goal_revision if claim is not None else None,
+            worker_ref=claim.worker_ref if claim is not None else None,
             written_permission_attested=False,  # X-P03: enforced by XPermissionAuthority
             user_consent_attested=True,
             read_scope_granted=True,
             write_scope_granted=False,
             credential_ref=str(args["credentialRef"]) if args.get("credentialRef") else None,
+            run_fence_checker=fence_checker,
         )
 
         pipeline = XDeepResearchPipeline(self._x_router, intelligence_service=service)

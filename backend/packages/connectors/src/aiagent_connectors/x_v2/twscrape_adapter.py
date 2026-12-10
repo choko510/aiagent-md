@@ -90,6 +90,7 @@ from aiagent_connectors.x_v2.contracts import (
 from aiagent_connectors.x_v2.sentinel_transport import (
     SentinelEgressPolicy,
     SentinelHttpxTransport,
+    SentinelPermitContext,
 )
 
 TWSCRAPE_PROVIDER_ID: XProviderId = "twscrape"
@@ -270,6 +271,7 @@ class SentinelTwscrapeHttpClient(HttpClient):  # type: ignore[misc]
         timeout_s: float | None = None,
         page_tracker: _PageBudgetTracker | None = None,
         pre_send_validator: Callable[[httpx.Request], Any] | None = None,
+        permit_ctx: SentinelPermitContext | None = None,
     ) -> None:
         self._policy = policy
         self._tenant_id = tenant_id
@@ -293,6 +295,7 @@ class SentinelTwscrapeHttpClient(HttpClient):  # type: ignore[misc]
             provider_id=TWSCRAPE_PROVIDER_ID,
             tenant_id=tenant_id,
             pre_send_validator=pre_send_validator,
+            permit_ctx=permit_ctx,
         )
         effective_timeout = min(timeout_s, policy.max_timeout_s) if timeout_s is not None else policy.max_timeout_s
         self._client = httpx.AsyncClient(
@@ -351,6 +354,7 @@ class SentinelBoundAccount(Account):  # type: ignore[misc]
     timeout_s: float | None = field(default=None, repr=False, compare=False)
     page_tracker: _PageBudgetTracker | None = field(default=None, repr=False, compare=False)
     pre_send_validator: Callable[[httpx.Request], Any] | None = field(default=None, repr=False, compare=False)
+    permit_ctx: SentinelPermitContext | None = field(default=None, repr=False, compare=False)
 
     def __repr__(self) -> str:
         return f"SentinelBoundAccount(username={self.username!r}, active={self.active!r}, tenant_id={self.tenant_id!r})"
@@ -380,6 +384,7 @@ class SentinelBoundAccount(Account):  # type: ignore[misc]
             timeout_s=self.timeout_s,
             page_tracker=self.page_tracker,
             pre_send_validator=self.pre_send_validator,
+            permit_ctx=self.permit_ctx,
         )
 
 
@@ -1177,6 +1182,7 @@ class TwscrapeProvider:
         timeout_s: float,
         page_tracker: _PageBudgetTracker,
         pre_send_validator: Callable[[httpx.Request], Any] | None = None,
+        permit_ctx: SentinelPermitContext | None = None,
     ) -> tuple[InMemorySingleAccountPool, str]:
         username = make_synthetic_username(ctx.tenant_id, ctx.owner_id)
         account = SentinelBoundAccount(
@@ -1194,6 +1200,7 @@ class TwscrapeProvider:
             timeout_s=timeout_s,
             page_tracker=page_tracker,
             pre_send_validator=pre_send_validator,
+            permit_ctx=permit_ctx,
         )
         return InMemorySingleAccountPool(account), username
 
@@ -1557,7 +1564,33 @@ class TwscrapeProvider:
                             capability=query.capability,
                         )
 
-                return await self._execute_with_creds(query, ctx, creds, pre_send_validator=_pre_send)
+                p_ctx = SentinelPermitContext(
+                    tenant_id=ctx.tenant_id,
+                    owner_id=ctx.owner_id,
+                    workspace_id=ctx.workspace_id,
+                    provider_id="twscrape",
+                    principal_kind=ctx.principal_kind,
+                    run_id=ctx.run_id,
+                    task_id=ctx.task_id,
+                    run_lease_epoch=ctx.run_lease_epoch,
+                    goal_revision=ctx.goal_revision,
+                    subscription_id=ctx.subscription_id,
+                    credential_version=int(getattr(active_lease, "credential_version", 1)),
+                    permission_revision=(
+                        ctx.permission_revision
+                        if ctx.permission_revision is not None
+                        else getattr(active_lease, "permission_revision", 1)
+                    ),
+                    is_write=False,
+                )
+
+                def _pre_send_with_fence(req: httpx.Request) -> None:
+                    ctx.check_run_fence()
+                    _pre_send(req)
+
+                return await self._execute_with_creds(
+                    query, ctx, creds, pre_send_validator=_pre_send_with_fence, permit_ctx=p_ctx
+                )
 
         resolved_creds = await self._resolve_credentials(ctx)
         if resolved_creds is None or not has_required_cookies(resolved_creds.cookies):
@@ -1567,7 +1600,24 @@ class TwscrapeProvider:
                 provider_id=TWSCRAPE_PROVIDER_ID,
                 capability=query.capability,
             )
-        return await self._execute_with_creds(query, ctx, resolved_creds, pre_send_validator=None)
+        p_ctx = SentinelPermitContext(
+            tenant_id=ctx.tenant_id,
+            owner_id=ctx.owner_id,
+            workspace_id=ctx.workspace_id,
+            provider_id="twscrape",
+            principal_kind=ctx.principal_kind,
+            run_id=ctx.run_id,
+            task_id=ctx.task_id,
+            run_lease_epoch=ctx.run_lease_epoch,
+            goal_revision=ctx.goal_revision,
+            subscription_id=ctx.subscription_id,
+            credential_version=1,
+            permission_revision=ctx.permission_revision,
+            is_write=False,
+        )
+        return await self._execute_with_creds(
+            query, ctx, resolved_creds, pre_send_validator=lambda _req: ctx.check_run_fence(), permit_ctx=p_ctx
+        )
 
     async def _execute_with_creds(
         self,
@@ -1576,6 +1626,7 @@ class TwscrapeProvider:
         creds: TwscrapeCredentials,
         *,
         pre_send_validator: Callable[[httpx.Request], Any] | None = None,
+        permit_ctx: SentinelPermitContext | None = None,
     ) -> XQueryResult:
         page_tracker = _PageBudgetTracker(max_pages=query.budget.max_pages)
         pool, synthetic_username = self._build_isolated_pool(
@@ -1584,6 +1635,7 @@ class TwscrapeProvider:
             timeout_s=query.budget.timeout_s,
             page_tracker=page_tracker,
             pre_send_validator=pre_send_validator,
+            permit_ctx=permit_ctx,
         )
         api = self._make_api(pool)
         retrieved_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")

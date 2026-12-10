@@ -915,7 +915,7 @@ def test_r16_twifork_execute_write_uses_get_cookies_and_blocks_on_midflight_revo
             return _Tw()
 
     def _patched_build_client(
-        ctx: XExecutionContext, cookies: dict[str, str], *, pre_send_validator: Any = None
+        ctx: XExecutionContext, cookies: dict[str, str], *, pre_send_validator: Any = None, permit_ctx: Any = None
     ) -> Any:
         assert cookies.get("auth_token") == "w" * 40
         assert cookies.get("ct0") == "c" * 32

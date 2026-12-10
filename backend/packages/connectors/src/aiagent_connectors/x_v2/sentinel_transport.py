@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import ipaddress
+import json
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -53,26 +56,82 @@ class SentinelAuditRecord:
 
 
 PermitVerifier = Callable[[str, str, str, str], Awaitable[bool] | bool]
-PermitIssuer = Callable[[str, str, str, str], Awaitable[str] | str]
+PermitIssuer = Callable[..., Awaitable[str] | str]
+
+_EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+@dataclass(frozen=True)
+class SentinelPermitContext:
+    """Trusted per-request execution binding carried into Sentinel cc. permit issuance (R17-01)."""
+
+    tenant_id: str
+    owner_id: str
+    workspace_id: str
+    provider_id: XProviderId
+    principal_kind: str = "user_run"  # "user_run" | "monitor_subscription" | "user_session_verify"
+    run_id: str | None = None
+    task_id: str | None = None
+    run_lease_epoch: int | None = None
+    goal_revision: int | None = None
+    subscription_id: str | None = None
+    credential_version: int = 1
+    permission_revision: int | None = None
+    approval_id: str | None = None
+    approved_payload_sha256: str | None = None
+    is_write: bool = False
+
+
+def encode_x_runtime_binding(ctx: SentinelPermitContext) -> str:
+    """Encode trusted SentinelPermitContext into compact URL-safe base64 JSON for cc. permit MAC binding."""
+    ref: str | None
+    if ctx.principal_kind == "monitor_subscription":
+        ref = ctx.subscription_id
+    elif ctx.principal_kind == "user_session_verify":
+        ref = "verify"
+    else:
+        ref = ctx.run_id
+    payload: dict[str, Any] = {
+        "pk": ctx.principal_kind,
+        "ref": ref,
+        "cv": int(ctx.credential_version),
+        "w": bool(ctx.is_write),
+    }
+    if ctx.task_id is not None:
+        payload["tid"] = ctx.task_id
+    if ctx.run_lease_epoch is not None:
+        payload["ep"] = int(ctx.run_lease_epoch)
+    if ctx.goal_revision is not None:
+        payload["gr"] = int(ctx.goal_revision)
+    if ctx.permission_revision is not None:
+        payload["pr"] = int(ctx.permission_revision)
+    if ctx.approval_id is not None:
+        payload["aid"] = ctx.approval_id
+    if ctx.approved_payload_sha256 is not None:
+        payload["p_sha"] = ctx.approved_payload_sha256
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
 def adapt_sentinel_permit_issuer(
     sentinel_or_issuer: Any,
     *,
-    default_owner_id: str = "system",
-    default_workspace_id: str = "default",
-    provider_id: str = "x_v2",
-) -> Callable[[str, str, str, str], Any] | None:
-    """Adapt SentinelConnectorPermitIssuer or Sentinel/LocalSentinel/SentinelRpcClient to PermitIssuerFn(tenant_id, method, host, path)."""
+    default_owner_id: str | None = None,
+    default_workspace_id: str | None = None,
+    provider_id: str | None = None,
+) -> Callable[..., Any] | None:
+    """Adapt SentinelConnectorPermitIssuer or Sentinel/LocalSentinel/RpcSentinel with strict principal binding (R17-01).
+
+    Never falls back to synthetic 'system'/'default' principals.
+    """
     if sentinel_or_issuer is None:
         return None
-    # Already a 4-arg callable (not a SentinelConnectorPermitIssuer or Sentinel object)
     if (
         callable(sentinel_or_issuer)
         and not hasattr(sentinel_or_issuer, "issue")
         and not hasattr(sentinel_or_issuer, "authorize_connector_control")
     ):
-        fn: Callable[[str, str, str, str], Any] = sentinel_or_issuer
+        fn: Callable[..., Any] = sentinel_or_issuer
         return fn
 
     import asyncio as _asyncio
@@ -91,16 +150,62 @@ def adapt_sentinel_permit_issuer(
         port: int
         method: str
         target_path: str
-        body_sha256: str | None = None
+        body_sha256: str = _EMPTY_BODY_SHA256
+        x_runtime_binding: str | None = None
+
+    def _resolve_binding(
+        tenant_id: str,
+        permit_ctx: SentinelPermitContext | None,
+        body_sha256: str | None,
+    ) -> tuple[str, str, str, str, str]:
+        eff_owner = permit_ctx.owner_id if permit_ctx is not None else (default_owner_id or "")
+        eff_ws = permit_ctx.workspace_id if permit_ctx is not None else (default_workspace_id or "")
+        eff_provider = permit_ctx.provider_id if permit_ctx is not None else (provider_id or "")
+        if not eff_owner or eff_owner == "system" or not eff_ws or eff_ws == "default":
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                "Sentinel x_connector_runtime requires a real authenticated owner_id and workspace_id (system/default forbidden)",
+                provider_id=permit_ctx.provider_id if permit_ctx is not None else None,
+            )
+        if eff_provider not in ("twifork", "twscrape", "official_x_api"):
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                f"Sentinel x_connector_runtime requires a real X provider_id, got {eff_provider!r}",
+            )
+        if permit_ctx is None:
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                "Sentinel x_connector_runtime requires a SentinelPermitContext binding",
+            )
+        if permit_ctx.tenant_id != tenant_id:
+            raise XProviderError(
+                XErrorCode.TENANT_ISOLATION_VIOLATION,
+                "Sentinel permit context tenant_id mismatch",
+                provider_id=permit_ctx.provider_id,
+            )
+        eff_body_sha = body_sha256 if isinstance(body_sha256, str) and len(body_sha256) == 64 else _EMPTY_BODY_SHA256
+        binding_b64 = encode_x_runtime_binding(permit_ctx)
+        return eff_owner, eff_ws, eff_provider, eff_body_sha, binding_b64
 
     # Case A: SentinelConnectorPermitIssuer (has async .issue(scope=, provider_id=, operation=, dest=))
     if hasattr(sentinel_or_issuer, "issue") and callable(sentinel_or_issuer.issue):
 
-        async def _via_issuer(tenant_id: str, method: str, host: str, path: str) -> str:
+        async def _via_issuer(
+            tenant_id: str,
+            method: str,
+            host: str,
+            path: str,
+            *,
+            permit_ctx: SentinelPermitContext | None = None,
+            body_sha256: str | None = None,
+        ) -> str:
+            eff_owner, eff_ws, eff_provider, eff_body_sha, binding_b64 = _resolve_binding(
+                tenant_id, permit_ctx, body_sha256
+            )
             scope = _Scope(
                 tenant_id=tenant_id,
-                owner_user_id=default_owner_id,
-                workspace_id=default_workspace_id,
+                owner_user_id=eff_owner,
+                workspace_id=eff_ws,
             )
             dest = _Dest(
                 scheme="https",
@@ -108,11 +213,13 @@ def adapt_sentinel_permit_issuer(
                 port=443,
                 method=method.upper(),
                 target_path=path or "/",
+                body_sha256=eff_body_sha,
+                x_runtime_binding=binding_b64,
             )
             return str(
                 await sentinel_or_issuer.issue(
                     scope=scope,
-                    provider_id=provider_id,
+                    provider_id=eff_provider,
                     operation="x_connector_runtime",
                     dest=dest,
                 )
@@ -120,7 +227,7 @@ def adapt_sentinel_permit_issuer(
 
         return _via_issuer
 
-    # Case B: LocalSentinel / RpcSentinel (6-arg with dest) or raw Sentinel (11-arg unpacked)
+    # Case B: LocalSentinel / RpcSentinel (6-arg with dest) or raw Sentinel (12-arg unpacked)
     if hasattr(sentinel_or_issuer, "authorize_connector_control") and callable(
         sentinel_or_issuer.authorize_connector_control
     ):
@@ -129,7 +236,18 @@ def adapt_sentinel_permit_issuer(
         sig_params = list(_inspect.signature(sentinel_or_issuer.authorize_connector_control).parameters.values())
         takes_unpacked = len(sig_params) >= 9
 
-        async def _via_sentinel(tenant_id: str, method: str, host: str, path: str) -> str:
+        async def _via_sentinel(
+            tenant_id: str,
+            method: str,
+            host: str,
+            path: str,
+            *,
+            permit_ctx: SentinelPermitContext | None = None,
+            body_sha256: str | None = None,
+        ) -> str:
+            eff_owner, eff_ws, eff_provider, eff_body_sha, binding_b64 = _resolve_binding(
+                tenant_id, permit_ctx, body_sha256
+            )
             eff_path = path or "/"
             eff_method = method.upper()
             if takes_unpacked:
@@ -137,15 +255,17 @@ def adapt_sentinel_permit_issuer(
                     await _asyncio.to_thread(
                         sentinel_or_issuer.authorize_connector_control,
                         tenant_id,
-                        default_owner_id,
-                        default_workspace_id,
-                        provider_id,
+                        eff_owner,
+                        eff_ws,
+                        eff_provider,
                         "x_connector_runtime",
                         "https",
                         host,
                         443,
                         eff_method,
                         eff_path,
+                        eff_body_sha,
+                        binding_b64,
                     )
                 )
             dest = _Dest(
@@ -154,14 +274,16 @@ def adapt_sentinel_permit_issuer(
                 port=443,
                 method=eff_method,
                 target_path=eff_path,
+                body_sha256=eff_body_sha,
+                x_runtime_binding=binding_b64,
             )
             return str(
                 await _asyncio.to_thread(
                     sentinel_or_issuer.authorize_connector_control,
                     tenant_id,
-                    default_owner_id,
-                    default_workspace_id,
-                    provider_id,
+                    eff_owner,
+                    eff_ws,
+                    eff_provider,
                     "x_connector_runtime",
                     dest,
                 )
@@ -303,8 +425,18 @@ class SentinelEgressPolicy:
                 provider_id=provider_id,
             )
 
-    async def issue_permit(self, *, tenant_id: str, provider_id: XProviderId, method: str, host: str, path: str) -> str:
-        """Mint a fresh single-use Sentinel egress permit for one outbound HTTP hop."""
+    async def issue_permit(
+        self,
+        *,
+        tenant_id: str,
+        provider_id: XProviderId,
+        method: str,
+        host: str,
+        path: str,
+        permit_ctx: SentinelPermitContext | None = None,
+        body_sha256: str | None = None,
+    ) -> str:
+        """Mint a fresh single-use Sentinel egress permit bound to principal, provider, method, path, and body."""
         if self.permit_issuer is None:
             self._record(provider_id, tenant_id, method, host, path, None, False, "missing_permit_issuer")
             raise XProviderError(
@@ -312,8 +444,35 @@ class SentinelEgressPolicy:
                 "Sentinel forward proxy permit_issuer is not configured (fail-closed)",
                 provider_id=provider_id,
             )
-        raw_permit = self.permit_issuer(tenant_id, method, host, path)
-        permit = str(await raw_permit) if hasattr(raw_permit, "__await__") else str(raw_permit)
+        import inspect as _inspect
+
+        sig = _inspect.signature(self.permit_issuer)
+        params = sig.parameters
+        accepts_kw = "permit_ctx" in params or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
+        try:
+            if accepts_kw:
+                raw_permit = self.permit_issuer(
+                    tenant_id,
+                    method,
+                    host,
+                    path,
+                    permit_ctx=permit_ctx,
+                    body_sha256=body_sha256,
+                )
+            else:
+                raw_permit = self.permit_issuer(tenant_id, method, host, path)
+            permit = str(await raw_permit) if hasattr(raw_permit, "__await__") else str(raw_permit)
+        except XProviderError:
+            raise
+        except Exception as exc:
+            self._record(
+                provider_id, tenant_id, method, host, path, None, False, f"permit_issuer_denied:{type(exc).__name__}"
+            )
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                f"Sentinel permit issuance denied: {exc}",
+                provider_id=provider_id,
+            ) from exc
         permit = permit.strip()
         if not permit:
             self._record(provider_id, tenant_id, method, host, path, None, False, "empty_permit")
@@ -363,12 +522,14 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
         provider_id: XProviderId,
         tenant_id: str,
         pre_send_validator: Callable[[httpx.Request], Any] | None = None,
+        permit_ctx: SentinelPermitContext | None = None,
     ) -> None:
         self._inner = inner
         self._policy = policy
         self._provider_id = provider_id
         self._tenant_id = tenant_id
         self._pre_send_validator = pre_send_validator
+        self._permit_ctx = permit_ctx
 
     async def _handle_via_forward_proxy(
         self,
@@ -406,16 +567,20 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
                 path=path,
             )
 
+        # Read full request body BEFORE permit issuance so Sentinel binds the exact payload digest.
+        raw_body = await request.aread()
+        body_sha256 = hashlib.sha256(raw_body or b"").hexdigest()
+
+        target_path_with_query = request.url.raw_path.decode("ascii", errors="strict") or path
         permit = await self._policy.issue_permit(
             tenant_id=self._tenant_id,
             provider_id=self._provider_id,
             method=method,
             host=host,
-            path=path,
+            path=target_path_with_query,
+            permit_ctx=self._permit_ctx,
+            body_sha256=body_sha256,
         )
-
-        # Read full request body so send_via_forward_proxy_raw sends explicit Content-Length (never chunked).
-        raw_body = await request.aread()
         fwd_headers: dict[str, str] = {}
         for k, v in request.headers.items():
             if k.lower() in {"host", "proxy-authorization", "connection", "content-length", "transfer-encoding"}:
