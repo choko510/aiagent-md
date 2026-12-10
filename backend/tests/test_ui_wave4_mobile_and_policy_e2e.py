@@ -13,7 +13,7 @@ Covers:
      "確定テキスト" submits cleanly).
    - ARIA landmarks (navigation, main, region, complementary) and :focus-visible outline.
 3. CUI-T18 Dynamic WASM / Guest Exclusion Policy Verification:
-   - Static inspection of built web/dist, web/package.json, and client-ui-rs Cargo configs
+   - Static inspection of built web/dist, web/package.json, and client Cargo configs
      to assert zero WASM guest execution runtime is bundled or configured.
    - GET /v1/ui/studio/state policy.wasmEnabled === false & tier2DisabledReason === "WASM_DISABLED_WAVE5".
    - POST /v1/ui/studio/generate with packageKind "wasm", "mcp-html", "tier2-wasm" -> 403 WASM_DISABLED_WAVE5,
@@ -47,7 +47,7 @@ from fastapi import FastAPI
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WEB_DIR = REPO_ROOT / "web"
 DIST_DIR = WEB_DIR / "dist"
-RUST_DIR = REPO_ROOT / "client-ui-rs"
+RUST_DIR = REPO_ROOT / "client"
 
 
 def _run(coro: Any) -> Any:
@@ -360,11 +360,11 @@ def _run_cargo_metadata(manifest_path: Path) -> dict[str, Any]:
 
 
 def test_cui_t18_static_wasm_guest_exclusion_audit() -> None:
-    """CUI-T18 part 1: Assert React web/ is retired and zero WASM guest execution runtime exists in client-ui-rs."""
+    """CUI-T18 part 1: Assert React web/ is retired and zero WASM guest execution runtime exists in client."""
     # 1) Legacy React web/ directory is completely retired in R10
     assert not WEB_DIR.exists(), f"Legacy React directory must not exist in Rust-only client: {WEB_DIR}"
 
-    # 5) Structured tomllib audit of client-ui-rs Cargo.toml manifests, Cargo.lock, and
+    # 5) Structured tomllib audit of client Cargo.toml manifests, Cargo.lock, and
     # `cargo metadata --locked --format-version 1` full dependency graph.
     trusted_static_web_wasm_crates = frozenset({"crates/client-app-web/Cargo.toml"})
     cargo_files = [RUST_DIR / "Cargo.toml", *sorted(RUST_DIR.glob("crates/*/Cargo.toml"))]
@@ -395,9 +395,9 @@ def test_cui_t18_static_wasm_guest_exclusion_audit() -> None:
     assert "./pkg/client_app_web.js" in bootstrap_text
 
     cargo_lock = RUST_DIR / "Cargo.lock"
-    assert cargo_lock.is_file(), "client-ui-rs/Cargo.lock must exist for structured CUI-T18 audit"
+    assert cargo_lock.is_file(), "client/Cargo.lock must exist for structured CUI-T18 audit"
     lock_data = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
-    lock_violations = _audit_cargo_lock_data(lock_data, "client-ui-rs/Cargo.lock")
+    lock_violations = _audit_cargo_lock_data(lock_data, "client/Cargo.lock")
     assert lock_violations == [], f"Structured Cargo.lock CUI-T18 violations: {lock_violations}"
 
     metadata = _run_cargo_metadata(RUST_DIR / "Cargo.toml")
@@ -500,4 +500,4 @@ def test_cui_t18_structured_dependency_audit_regressions() -> None:
     real_metadata = _run_cargo_metadata(RUST_DIR / "Cargo.toml")
     assert _audit_cargo_metadata_graph(real_metadata) == []
     real_lock = tomllib.loads((RUST_DIR / "Cargo.lock").read_text(encoding="utf-8"))
-    assert _audit_cargo_lock_data(real_lock, "client-ui-rs/Cargo.lock") == []
+    assert _audit_cargo_lock_data(real_lock, "client/Cargo.lock") == []

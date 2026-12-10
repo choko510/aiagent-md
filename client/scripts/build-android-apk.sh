@@ -12,7 +12,7 @@ JNILIBS_DIR="${ANDROID_DIR}/app/src/main/jniLibs"
 
 export ANDROID_HOME="${ANDROID_HOME:-/home/spark/Android/Sdk}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/30.0.16248370}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CLIENT_DIR/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
 export TMPDIR="${TMPDIR:-${HOME}/.tmp}"
 mkdir -p "${TMPDIR}"
 
@@ -65,7 +65,7 @@ fi
 echo "[build-android-apk] Building client-app-android (release) for arm64-v8a and x86_64..."
 echo "[build-android-apk] ANDROID_HOME=${ANDROID_HOME}"
 echo "[build-android-apk] ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
-echo "[build-android-apk] CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CLIENT_DIR/target}"
+echo "[build-android-apk] CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
 
 mkdir -p "${JNILIBS_DIR}"
 

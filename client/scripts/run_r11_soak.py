@@ -2,7 +2,7 @@
 """HF-07 Reproducible R11 Soak Runner (Real FastAPI + PG15 + Rust/WASM + Playwright Chromium).
 
 Usage:
-    backend/.venv/bin/python client-ui-rs/scripts/run_r11_soak.py \
+    backend/.venv/bin/python client/scripts/run_r11_soak.py \
         --duration-seconds 3600 \
         --output-json docs/08-interfaces/rust-mobile-progress/evidence/r11-final-soak-60m.json
 """
@@ -103,7 +103,7 @@ def _resolve_rust_web_dist(cli_dir: str | None) -> Path:
     env_dir = os.environ.get("AIAGENT_RUST_WEB_DIST_DIR")
     if env_dir:
         return Path(env_dir).resolve()
-    return (REPO_ROOT / "client-ui-rs" / "dist" / "rust-web").resolve()
+    return (REPO_ROOT / "client" / "dist" / "rust-web").resolve()
 
 
 def _resolve_chromium_executable() -> str | None:
@@ -616,7 +616,7 @@ def main() -> int:
     parser.add_argument(
         "--rust-web-dist-dir",
         default=None,
-        help="Path to compiled Rust/WASM dist dir (defaults to AIAGENT_RUST_WEB_DIST_DIR or client-ui-rs/dist/rust-web)",
+        help="Path to compiled Rust/WASM dist dir (defaults to AIAGENT_RUST_WEB_DIST_DIR or client/dist/rust-web)",
     )
     args = parser.parse_args()
 

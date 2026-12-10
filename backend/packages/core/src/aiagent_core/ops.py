@@ -794,7 +794,7 @@ class DeployPaths:
                 iso = cand.resolve() if cand.is_absolute() else (compose_dir / cand).resolve()
             else:
                 iso = Path("/etc/aiagent/isolation.json").resolve()
-        dist = (web_dist_dir or (root / "client-ui-rs" / "dist" / "rust-web")).resolve()
+        dist = (web_dist_dir or (root / "client" / "dist" / "rust-web")).resolve()
         audit = (audit_log_file or (compose_dir / ".ops-audit.jsonl")).resolve()
         return cls(
             repo_root=root,
@@ -2878,10 +2878,10 @@ def install(
         bash_bin = shutil.which("bash")
         if not bash_bin:
             raise OpsError("bash is required to build Rust/WASM web dist")
-        build_script = paths.repo_root / "client-ui-rs" / "scripts" / "build-web-wasm.sh"
+        build_script = paths.repo_root / "client" / "scripts" / "build-web-wasm.sh"
         bld_res = _run_cmd(
             [bash_bin, str(build_script), "--out-dir", str(paths.web_dist_dir)],
-            cwd=paths.repo_root / "client-ui-rs",
+            cwd=paths.repo_root / "client",
             timeout=600,
         )
         if bld_res.returncode != 0:

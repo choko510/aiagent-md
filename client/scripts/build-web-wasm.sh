@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build client-app-web for wasm32-unknown-unknown (release), run wasm-bindgen to generate
 # pkg/client_app_web.js and pkg/client_app_web_bg.wasm, stage web-shell assets into OUT_DIR
-# (default: client-ui-rs/dist/rust-web), and report raw/gzip sizes + SHA-256.
+# (default: client/dist/rust-web), and report raw/gzip sizes + SHA-256.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -23,7 +23,7 @@ Usage: $(basename "$0") [OPTIONS] [OUT_DIR]
 
 Options:
   --out-dir DIR       Output bundle directory (default: ${WORKSPACE_ROOT}/dist/rust-web)
-  --web-shell DIR     Path to web-shell directory (default: auto-detect under client-ui-rs)
+  --web-shell DIR     Path to web-shell directory (default: auto-detect under client)
   --skip-build        Skip cargo build and package existing release .wasm artifact
   -h, --help          Show this help message
 EOF

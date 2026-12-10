@@ -75,7 +75,7 @@ def _resolve_harness_bin() -> Path | None:
         if cand.is_file():
             return cand
     repo_root = Path(__file__).resolve().parents[2]
-    cand = repo_root / "client-ui-rs" / "target" / "debug" / "examples" / "native_backend_harness"
+    cand = repo_root / "client" / "target" / "debug" / "examples" / "native_backend_harness"
     return cand if cand.is_file() else None
 
 

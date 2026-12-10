@@ -69,7 +69,7 @@ def _resolve_rust_web_dist() -> Path:
     env_dir = os.environ.get("AIAGENT_RUST_WEB_DIST_DIR")
     if env_dir:
         return Path(env_dir)
-    return REPO_ROOT / "client-ui-rs" / "dist" / "rust-web"
+    return REPO_ROOT / "client" / "dist" / "rust-web"
 
 
 def _require_wasm_and_playwright() -> Any:

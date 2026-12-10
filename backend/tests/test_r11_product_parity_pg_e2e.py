@@ -53,7 +53,7 @@ def _resolve_rust_web_dist() -> Path:
     env_dir = os.environ.get("AIAGENT_RUST_WEB_DIST_DIR")
     if env_dir:
         return Path(env_dir)
-    return Path(__file__).resolve().parents[2] / "client-ui-rs" / "dist" / "rust-web"
+    return Path(__file__).resolve().parents[2] / "client" / "dist" / "rust-web"
 
 
 def _free_port() -> int:

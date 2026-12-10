@@ -47,7 +47,7 @@ def _find_rust_wss_client() -> str | None:
     if os.environ.get("CARGO_TARGET_DIR"):
         candidates.append(Path(os.environ["CARGO_TARGET_DIR"]) / "debug" / "examples" / exe_name)
     repo_root = Path(__file__).resolve().parents[3]
-    candidates.append(repo_root / "device-client" / "target" / "debug" / "examples" / exe_name)
+    candidates.append(repo_root / "client" / "target" / "debug" / "examples" / exe_name)
     for c in candidates:
         if c.is_file():
             return str(c)
