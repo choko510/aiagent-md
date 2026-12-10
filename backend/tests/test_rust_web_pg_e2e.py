@@ -116,12 +116,15 @@ def _model_catalog(_tenant_id: str) -> dict[str, Any]:
     }
 
 
-def _start_uvicorn_thread(app: Any) -> tuple[int, uvicorn.Server, threading.Thread, socket.socket]:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
+def _start_uvicorn_thread(
+    app: Any, host: str = "127.0.0.1"
+) -> tuple[int, uvicorn.Server, threading.Thread, socket.socket]:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.bind((host, 0))
     sock.listen(128)
     port = int(sock.getsockname()[1])
-    cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    cfg = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(cfg)
     th = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True)
     th.start()
@@ -363,8 +366,10 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
         multimodal_executor=InProcessParserExecutor(),
         model_catalog_provider=_model_catalog,
     )
-    port, srv, th, sock = _start_uvicorn_thread(app)
-    base_url = f"http://127.0.0.1:{port}"
+    bind_host = os.environ.get("AIAGENT_E2E_BIND_HOST", "127.0.0.1")
+    port, srv, th, sock = _start_uvicorn_thread(app, host=bind_host)
+    url_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+    base_url = f"http://{url_host}:{port}"
     e2e_out = (
         os.environ.get("AIAGENT_R8_FINAL_E2E_OUT")
         or os.environ.get("AIAGENT_R8_E2E_OUT")

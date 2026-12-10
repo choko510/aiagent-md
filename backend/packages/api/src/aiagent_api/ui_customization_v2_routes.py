@@ -651,6 +651,8 @@ def build_ui_customization_v2_router(
         except UiCustomizationV2Error as exc:
             raise _to_http_exception(exc) from None
         assert norm_op_id is not None
+        # HF-02: preserve markNotExecutedIfAbsent parsing for API compatibility; absence alone
+        # never transitions an unresolved operation to RECONCILED_NOT_EXECUTED.
         mark_not_exec = _strict_bool(body, "markNotExecutedIfAbsent", default=False)
         st = _resolve_store(request)
         disp = _resolve_dispatcher(request, st)

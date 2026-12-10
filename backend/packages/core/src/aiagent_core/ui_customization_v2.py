@@ -243,7 +243,6 @@ CONFIRMATION_CHALLENGE_TTL_S = 120.0
 CONFIRMATION_TOKEN_PREFIX = "v2c_"  # noqa: S105
 MAX_UNRESOLVED_OPERATIONS_PER_WORKSPACE = 64
 MAX_OPERATION_ID_LENGTH = 120
-IN_PROGRESS_RECONCILE_MIN_AGE_S = 30.0
 _UNRESOLVED_EXPIRES_AT_PG = "9999-12-31T00:00:00+00:00"
 _UNRESOLVED_STATES: frozenset[str] = frozenset({"IN_PROGRESS", "OUTCOME_UNKNOWN"})
 
@@ -309,17 +308,21 @@ def validate_operation_id(raw: Any, *, required: bool = False) -> str | None:
     return trimmed
 
 
-def _in_memory_record_age_s(rec: Mapping[str, Any]) -> float:
-    raw_ts = rec.get("updatedAt") or rec.get("createdAt")
-    if not isinstance(raw_ts, str) or not raw_ts.strip():
-        return 0.0
-    try:
-        dt = datetime.fromisoformat(raw_ts.strip())
-    except ValueError:
-        return 0.0
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return max(0.0, (datetime.now(UTC) - dt).total_seconds())
+def _lease_matches(
+    rec: Mapping[str, Any],
+    *,
+    lease_token: str | None,
+    execution_generation: int | None,
+) -> bool:
+    if lease_token is not None:
+        stored_lease = rec.get("leaseToken")
+        if not isinstance(stored_lease, str) or not hmac.compare_digest(stored_lease, lease_token):
+            return False
+    if execution_generation is not None:
+        stored_gen = rec.get("executionGeneration")
+        if not isinstance(stored_gen, int) or stored_gen != int(execution_generation):
+            return False
+    return True
 
 
 def _sanitize_preview_text(text: str, *, max_len: int = 160) -> str:
@@ -526,6 +529,12 @@ def _format_operation_receipt(
         "failureStage": failure_stage,
         "downstreamCommitted": downstream_committed,
     }
+    if isinstance(rec.get("executionGeneration"), int):
+        base["executionGeneration"] = int(rec["executionGeneration"])
+    if isinstance(rec.get("sideEffects"), list):
+        base["sideEffects"] = copy.deepcopy(rec["sideEffects"])
+    if isinstance(rec.get("nonExecutionProof"), Mapping):
+        base["nonExecutionProof"] = copy.deepcopy(dict(rec["nonExecutionProof"]))
     if state == "IN_PROGRESS":
         return {
             **base,
@@ -2914,6 +2923,7 @@ class InMemoryUiCustomizationV2Store:
                     },
                 )
             now_iso = _now_iso()
+            lease_token = uuid7()
             in_prog: dict[str, Any] = {
                 "state": "IN_PROGRESS",
                 "operationId": op_id,
@@ -2921,12 +2931,16 @@ class InMemoryUiCustomizationV2Store:
                 "capabilityId": capability_id,
                 "payloadSha256": payload_sha256,
                 "artifactSha256": artifact_sha256,
+                "leaseToken": lease_token,
+                "executionGeneration": 1,
+                "leaseAcquiredAt": now_iso,
+                "fenced": False,
                 "createdAt": now_iso,
                 "updatedAt": now_iso,
                 "reconciliationStatus": "PENDING",
             }
             ws.idempotency_guards[guard_key] = (in_prog, float("inf"))
-            return ("CLAIMED", None)
+            return ("CLAIMED", {"leaseToken": lease_token, "executionGeneration": 1})
 
     def complete_idempotency(
         self,
@@ -2938,29 +2952,46 @@ class InMemoryUiCustomizationV2Store:
         payload_sha256: str,
         artifact_sha256: str,
         envelope: dict[str, Any],
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
         ttl_s: float = 86400.0,
-    ) -> None:
+    ) -> bool:
         now = time.time()
         now_iso = _now_iso()
         op_id = idempotency_key.strip()
         guard_key = f"{extension_id}:{op_id}"[:256]
         with self._lock:
             ws = self._ws(scope)
-            ws.idempotency_guards[guard_key] = (
-                {
-                    "state": "COMPLETED",
-                    "operationId": op_id,
-                    "extensionId": extension_id,
-                    "capabilityId": capability_id,
-                    "payloadSha256": payload_sha256,
-                    "artifactSha256": artifact_sha256,
-                    "completedAt": now_iso,
-                    "updatedAt": now_iso,
-                    "reconciliationStatus": "NONE",
-                    "envelope": copy.deepcopy(envelope),
-                },
-                now + float(ttl_s),
-            )
+            existing = ws.idempotency_guards.get(guard_key)
+            if existing is None:
+                return False
+            rec = existing[0]
+            if str(rec.get("state") or "") != "IN_PROGRESS":
+                return False
+            if rec.get("fenced") is True:
+                return False
+            if not _lease_matches(rec, lease_token=lease_token, execution_generation=execution_generation):
+                return False
+            completed: dict[str, Any] = {
+                "state": "COMPLETED",
+                "operationId": op_id,
+                "extensionId": extension_id,
+                "capabilityId": capability_id,
+                "payloadSha256": payload_sha256,
+                "artifactSha256": artifact_sha256,
+                "leaseToken": rec.get("leaseToken"),
+                "executionGeneration": rec.get("executionGeneration", 1),
+                "leaseAcquiredAt": rec.get("leaseAcquiredAt"),
+                "createdAt": rec.get("createdAt") or now_iso,
+                "fenced": True,
+                "downstreamCommitted": True,
+                "completedAt": now_iso,
+                "updatedAt": now_iso,
+                "reconciliationStatus": "NONE",
+                "envelope": copy.deepcopy(envelope),
+            }
+            ws.idempotency_guards[guard_key] = (completed, now + float(ttl_s))
+            return True
 
     def mark_idempotency_outcome_unknown(
         self,
@@ -2975,31 +3006,47 @@ class InMemoryUiCustomizationV2Store:
         failure_stage: str | None = None,
         downstream_committed: bool = False,
         downstream_ref: str | None = None,
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
         ttl_s: float = 86400.0,
-    ) -> None:
+    ) -> bool:
         del ttl_s  # R12-04: OUTCOME_UNKNOWN records are retained indefinitely until reconciled
         now_iso = _now_iso()
         op_id = idempotency_key.strip()
         guard_key = f"{extension_id}:{op_id}"[:256]
         with self._lock:
             ws = self._ws(scope)
-            ws.idempotency_guards[guard_key] = (
-                {
-                    "state": "OUTCOME_UNKNOWN",
-                    "operationId": op_id,
-                    "extensionId": extension_id,
-                    "capabilityId": capability_id,
-                    "payloadSha256": payload_sha256,
-                    "artifactSha256": artifact_sha256,
-                    "error": error_detail or "ambiguous_downstream_error",
-                    "failureStage": failure_stage,
-                    "downstreamCommitted": bool(downstream_committed),
-                    "downstreamRef": downstream_ref,
-                    "updatedAt": now_iso,
-                    "reconciliationStatus": "PENDING",
-                },
-                float("inf"),
-            )
+            existing = ws.idempotency_guards.get(guard_key)
+            if existing is None:
+                return False
+            rec = existing[0]
+            if str(rec.get("state") or "") not in _UNRESOLVED_STATES:
+                return False
+            if rec.get("fenced") is True:
+                return False
+            if not _lease_matches(rec, lease_token=lease_token, execution_generation=execution_generation):
+                return False
+            unknown: dict[str, Any] = {
+                "state": "OUTCOME_UNKNOWN",
+                "operationId": op_id,
+                "extensionId": extension_id,
+                "capabilityId": capability_id,
+                "payloadSha256": payload_sha256,
+                "artifactSha256": artifact_sha256,
+                "leaseToken": rec.get("leaseToken"),
+                "executionGeneration": rec.get("executionGeneration", 1),
+                "leaseAcquiredAt": rec.get("leaseAcquiredAt"),
+                "createdAt": rec.get("createdAt") or now_iso,
+                "fenced": False,
+                "error": error_detail or "ambiguous_downstream_error",
+                "failureStage": failure_stage,
+                "downstreamCommitted": bool(downstream_committed),
+                "downstreamRef": downstream_ref,
+                "updatedAt": now_iso,
+                "reconciliationStatus": "PENDING",
+            }
+            ws.idempotency_guards[guard_key] = (unknown, float("inf"))
+            return True
 
     def reconcile_idempotency_record(
         self,
@@ -3010,8 +3057,11 @@ class InMemoryUiCustomizationV2Store:
         outcome: str,
         envelope: dict[str, Any] | None = None,
         downstream_ref: str | None = None,
+        proven_not_executed: bool = False,
+        non_execution_proof: Mapping[str, Any] | None = None,
+        side_effects: list[dict[str, Any]] | None = None,
+        expected_generation: int | None = None,
         ttl_s: float = 86400.0,
-        min_in_progress_age_s: float = IN_PROGRESS_RECONCILE_MIN_AGE_S,
     ) -> dict[str, Any]:
         if outcome not in ("COMPLETED", "RECONCILED_NOT_EXECUTED"):
             raise UiCustomizationV2Error("INVALID_RECONCILIATION_OUTCOME", 422, {"outcome": outcome})
@@ -3041,7 +3091,21 @@ class InMemoryUiCustomizationV2Store:
                     updated_at=str(rec.get("updatedAt") or "") or None,
                     expires_at=orig_exp_iso,
                 )
+            current_gen = int(rec.get("executionGeneration") or 0)
+            if expected_generation is not None and current_gen != int(expected_generation):
+                raise UiCustomizationV2Error(
+                    "STALE_RECONCILIATION_GENERATION",
+                    409,
+                    {
+                        "extensionId": extension_id,
+                        "operationId": op_id,
+                        "expectedGeneration": int(expected_generation),
+                        "actualGeneration": current_gen,
+                    },
+                )
             if outcome == "COMPLETED":
+                rec["executionGeneration"] = current_gen + 1
+                rec["fenced"] = True
                 rec["state"] = "COMPLETED"
                 rec["reconciliationStatus"] = "RECONCILED_COMMITTED"
                 rec["reconciledAt"] = now_iso
@@ -3052,6 +3116,8 @@ class InMemoryUiCustomizationV2Store:
                     rec["downstreamRef"] = downstream_ref
                 if envelope is not None:
                     rec["envelope"] = copy.deepcopy(envelope)
+                if side_effects is not None:
+                    rec["sideEffects"] = copy.deepcopy(side_effects)
                 exp_ts = now + float(ttl_s)
                 ws.idempotency_guards[guard_key] = (rec, exp_ts)
                 return _format_operation_receipt(
@@ -3061,24 +3127,29 @@ class InMemoryUiCustomizationV2Store:
                     updated_at=now_iso,
                     expires_at=datetime.fromtimestamp(exp_ts, tz=UTC).isoformat(),
                 )
-            if current_state == "IN_PROGRESS" and min_in_progress_age_s > 0:
-                age_s = _in_memory_record_age_s(rec)
-                if age_s < float(min_in_progress_age_s):
-                    raise UiCustomizationV2Error(
-                        "OPERATION_STILL_IN_PROGRESS",
-                        409,
-                        {
-                            "extensionId": extension_id,
-                            "operationId": op_id,
-                            "ageSeconds": round(age_s, 3),
-                            "minAgeSeconds": float(min_in_progress_age_s),
-                        },
-                    )
+            has_proof_payload = isinstance(non_execution_proof, Mapping) and len(non_execution_proof) > 0
+            if not proven_not_executed or (current_state == "IN_PROGRESS" and not has_proof_payload):
+                raise UiCustomizationV2Error(
+                    "NON_EXECUTION_PROOF_REQUIRED",
+                    409,
+                    {
+                        "extensionId": extension_id,
+                        "operationId": op_id,
+                        "state": current_state,
+                        "reason": "ABSENCE_IS_NOT_PROOF_OF_NON_EXECUTION",
+                    },
+                )
+            rec["executionGeneration"] = current_gen + 1
+            rec["fenced"] = True
             rec["state"] = "RECONCILED_NOT_EXECUTED"
             rec["reconciliationStatus"] = "RECONCILED_NOT_EXECUTED"
             rec["reconciledAt"] = now_iso
             rec["updatedAt"] = now_iso
             rec["downstreamCommitted"] = False
+            if non_execution_proof is not None:
+                rec["nonExecutionProof"] = copy.deepcopy(dict(non_execution_proof))
+            if side_effects is not None:
+                rec["sideEffects"] = copy.deepcopy(side_effects)
             exp_ts = now + float(ttl_s)
             ws.idempotency_guards[guard_key] = (rec, exp_ts)
             return _format_operation_receipt(
@@ -3095,13 +3166,22 @@ class InMemoryUiCustomizationV2Store:
         *,
         extension_id: str,
         idempotency_key: str,
-    ) -> None:
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
+    ) -> bool:
         guard_key = f"{extension_id}:{idempotency_key.strip()}"[:256]
         with self._lock:
             ws = self._ws(scope)
             existing = ws.idempotency_guards.get(guard_key)
-            if existing is not None and existing[0].get("state") == "IN_PROGRESS":
-                ws.idempotency_guards.pop(guard_key, None)
+            if existing is None:
+                return False
+            rec = existing[0]
+            if str(rec.get("state") or "") != "IN_PROGRESS" or rec.get("fenced") is True:
+                return False
+            if not _lease_matches(rec, lease_token=lease_token, execution_generation=execution_generation):
+                return False
+            ws.idempotency_guards.pop(guard_key, None)
+            return True
 
 
 # ---------------------------------------------------------------------------
@@ -5048,6 +5128,7 @@ class PostgresUiCustomizationV2Store:
         op_id = idempotency_key.strip()
         guard_key = f"{extension_id}:{op_id}"[:256]
         now_iso = _now_iso()
+        lease_token = uuid7()
         in_prog: dict[str, Any] = {
             "state": "IN_PROGRESS",
             "operationId": op_id,
@@ -5055,6 +5136,10 @@ class PostgresUiCustomizationV2Store:
             "capabilityId": capability_id,
             "payloadSha256": payload_sha256,
             "artifactSha256": artifact_sha256,
+            "leaseToken": lease_token,
+            "executionGeneration": 1,
+            "leaseAcquiredAt": now_iso,
+            "fenced": False,
             "createdAt": now_iso,
             "updatedAt": now_iso,
             "reconciliationStatus": "PENDING",
@@ -5142,7 +5227,7 @@ class PostgresUiCustomizationV2Store:
                     ),
                 )
                 if cur.fetchone() is not None:
-                    return ("CLAIMED", None)
+                    return ("CLAIMED", {"leaseToken": lease_token, "executionGeneration": 1})
                 cur.execute(
                     """
                     SELECT payload_json
@@ -5189,25 +5274,53 @@ class PostgresUiCustomizationV2Store:
         payload_sha256: str,
         artifact_sha256: str,
         envelope: dict[str, Any],
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
         ttl_s: float = 86400.0,
-    ) -> None:
+    ) -> bool:
         op_id = idempotency_key.strip()
         guard_key = f"{extension_id}:{op_id}"[:256]
         now_iso = _now_iso()
-        completed: dict[str, Any] = {
-            "state": "COMPLETED",
-            "operationId": op_id,
-            "extensionId": extension_id,
-            "capabilityId": capability_id,
-            "payloadSha256": payload_sha256,
-            "artifactSha256": artifact_sha256,
-            "completedAt": now_iso,
-            "updatedAt": now_iso,
-            "reconciliationStatus": "NONE",
-            "envelope": envelope,
-        }
         with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
             self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT payload_json
+                FROM agent.ui_capability_runtime_guard
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND guard_kind = 'idempotency' AND guard_key = %s
+                FOR UPDATE
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key),
+            )
+            row = cur.fetchone()
+            if row is None or not isinstance(row.get("payload_json"), dict):
+                return False
+            rec = dict(row["payload_json"])
+            if str(rec.get("state") or "") != "IN_PROGRESS":
+                return False
+            if rec.get("fenced") is True:
+                return False
+            if not _lease_matches(rec, lease_token=lease_token, execution_generation=execution_generation):
+                return False
+            completed: dict[str, Any] = {
+                "state": "COMPLETED",
+                "operationId": op_id,
+                "extensionId": extension_id,
+                "capabilityId": capability_id,
+                "payloadSha256": payload_sha256,
+                "artifactSha256": artifact_sha256,
+                "leaseToken": rec.get("leaseToken"),
+                "executionGeneration": rec.get("executionGeneration", 1),
+                "leaseAcquiredAt": rec.get("leaseAcquiredAt"),
+                "createdAt": rec.get("createdAt") or now_iso,
+                "fenced": True,
+                "downstreamCommitted": True,
+                "completedAt": now_iso,
+                "updatedAt": now_iso,
+                "reconciliationStatus": "NONE",
+                "envelope": envelope,
+            }
             cur.execute(
                 """
                 UPDATE agent.ui_capability_runtime_guard
@@ -5226,6 +5339,7 @@ class PostgresUiCustomizationV2Store:
                     guard_key,
                 ),
             )
+            return True
 
     def mark_idempotency_outcome_unknown(
         self,
@@ -5240,28 +5354,55 @@ class PostgresUiCustomizationV2Store:
         failure_stage: str | None = None,
         downstream_committed: bool = False,
         downstream_ref: str | None = None,
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
         ttl_s: float = 86400.0,
-    ) -> None:
+    ) -> bool:
         del ttl_s  # R12-04: OUTCOME_UNKNOWN rows are retained indefinitely until reconciled
         op_id = idempotency_key.strip()
         guard_key = f"{extension_id}:{op_id}"[:256]
         now_iso = _now_iso()
-        unknown: dict[str, Any] = {
-            "state": "OUTCOME_UNKNOWN",
-            "operationId": op_id,
-            "extensionId": extension_id,
-            "capabilityId": capability_id,
-            "payloadSha256": payload_sha256,
-            "artifactSha256": artifact_sha256,
-            "error": error_detail or "ambiguous_downstream_error",
-            "failureStage": failure_stage,
-            "downstreamCommitted": bool(downstream_committed),
-            "downstreamRef": downstream_ref,
-            "updatedAt": now_iso,
-            "reconciliationStatus": "PENDING",
-        }
         with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
             self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT payload_json
+                FROM agent.ui_capability_runtime_guard
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND guard_kind = 'idempotency' AND guard_key = %s
+                FOR UPDATE
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key),
+            )
+            row = cur.fetchone()
+            if row is None or not isinstance(row.get("payload_json"), dict):
+                return False
+            rec = dict(row["payload_json"])
+            if str(rec.get("state") or "") not in _UNRESOLVED_STATES:
+                return False
+            if rec.get("fenced") is True:
+                return False
+            if not _lease_matches(rec, lease_token=lease_token, execution_generation=execution_generation):
+                return False
+            unknown: dict[str, Any] = {
+                "state": "OUTCOME_UNKNOWN",
+                "operationId": op_id,
+                "extensionId": extension_id,
+                "capabilityId": capability_id,
+                "payloadSha256": payload_sha256,
+                "artifactSha256": artifact_sha256,
+                "leaseToken": rec.get("leaseToken"),
+                "executionGeneration": rec.get("executionGeneration", 1),
+                "leaseAcquiredAt": rec.get("leaseAcquiredAt"),
+                "createdAt": rec.get("createdAt") or now_iso,
+                "fenced": False,
+                "error": error_detail or "ambiguous_downstream_error",
+                "failureStage": failure_stage,
+                "downstreamCommitted": bool(downstream_committed),
+                "downstreamRef": downstream_ref,
+                "updatedAt": now_iso,
+                "reconciliationStatus": "PENDING",
+            }
             cur.execute(
                 """
                 UPDATE agent.ui_capability_runtime_guard
@@ -5280,6 +5421,7 @@ class PostgresUiCustomizationV2Store:
                     guard_key,
                 ),
             )
+            return True
 
     def reconcile_idempotency_record(
         self,
@@ -5290,8 +5432,11 @@ class PostgresUiCustomizationV2Store:
         outcome: str,
         envelope: dict[str, Any] | None = None,
         downstream_ref: str | None = None,
+        proven_not_executed: bool = False,
+        non_execution_proof: Mapping[str, Any] | None = None,
+        side_effects: list[dict[str, Any]] | None = None,
+        expected_generation: int | None = None,
         ttl_s: float = 86400.0,
-        min_in_progress_age_s: float = IN_PROGRESS_RECONCILE_MIN_AGE_S,
     ) -> dict[str, Any]:
         if outcome not in ("COMPLETED", "RECONCILED_NOT_EXECUTED"):
             raise UiCustomizationV2Error("INVALID_RECONCILIATION_OUTCOME", 422, {"outcome": outcome})
@@ -5302,8 +5447,7 @@ class PostgresUiCustomizationV2Store:
             self._set_owner_rls(cur, scope)
             cur.execute(
                 """
-                SELECT payload_json, updated_at, expires_at, (expires_at <= now()) AS is_expired,
-                       EXTRACT(EPOCH FROM (now() - updated_at)) AS age_seconds
+                SELECT payload_json, updated_at, expires_at, (expires_at <= now()) AS is_expired
                 FROM agent.ui_capability_runtime_guard
                 WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
                   AND guard_kind = 'idempotency' AND guard_key = %s
@@ -5326,7 +5470,21 @@ class PostgresUiCustomizationV2Store:
                     updated_at=_iso(row.get("updated_at")),
                     expires_at=_iso(row.get("expires_at")),
                 )
+            current_gen = int(rec.get("executionGeneration") or 0)
+            if expected_generation is not None and current_gen != int(expected_generation):
+                raise UiCustomizationV2Error(
+                    "STALE_RECONCILIATION_GENERATION",
+                    409,
+                    {
+                        "extensionId": extension_id,
+                        "operationId": op_id,
+                        "expectedGeneration": int(expected_generation),
+                        "actualGeneration": current_gen,
+                    },
+                )
             if outcome == "COMPLETED":
+                rec["executionGeneration"] = current_gen + 1
+                rec["fenced"] = True
                 rec["state"] = "COMPLETED"
                 rec["reconciliationStatus"] = "RECONCILED_COMMITTED"
                 rec["reconciledAt"] = now_iso
@@ -5337,26 +5495,32 @@ class PostgresUiCustomizationV2Store:
                     rec["downstreamRef"] = downstream_ref
                 if envelope is not None:
                     rec["envelope"] = copy.deepcopy(envelope)
+                if side_effects is not None:
+                    rec["sideEffects"] = copy.deepcopy(side_effects)
             else:
-                if current_state == "IN_PROGRESS" and min_in_progress_age_s > 0:
-                    raw_age = row.get("age_seconds")
-                    age_s = max(0.0, float(raw_age)) if raw_age is not None else 0.0
-                    if age_s < float(min_in_progress_age_s):
-                        raise UiCustomizationV2Error(
-                            "OPERATION_STILL_IN_PROGRESS",
-                            409,
-                            {
-                                "extensionId": extension_id,
-                                "operationId": op_id,
-                                "ageSeconds": round(age_s, 3),
-                                "minAgeSeconds": float(min_in_progress_age_s),
-                            },
-                        )
+                has_proof_payload = isinstance(non_execution_proof, Mapping) and len(non_execution_proof) > 0
+                if not proven_not_executed or (current_state == "IN_PROGRESS" and not has_proof_payload):
+                    raise UiCustomizationV2Error(
+                        "NON_EXECUTION_PROOF_REQUIRED",
+                        409,
+                        {
+                            "extensionId": extension_id,
+                            "operationId": op_id,
+                            "state": current_state,
+                            "reason": "ABSENCE_IS_NOT_PROOF_OF_NON_EXECUTION",
+                        },
+                    )
+                rec["executionGeneration"] = current_gen + 1
+                rec["fenced"] = True
                 rec["state"] = "RECONCILED_NOT_EXECUTED"
                 rec["reconciliationStatus"] = "RECONCILED_NOT_EXECUTED"
                 rec["reconciledAt"] = now_iso
                 rec["updatedAt"] = now_iso
                 rec["downstreamCommitted"] = False
+                if non_execution_proof is not None:
+                    rec["nonExecutionProof"] = copy.deepcopy(dict(non_execution_proof))
+                if side_effects is not None:
+                    rec["sideEffects"] = copy.deepcopy(side_effects)
 
             cur.execute(
                 """
@@ -5437,25 +5601,172 @@ class PostgresUiCustomizationV2Store:
                 "createdAt": _iso(row.get("created_at")),
             }
 
+    def lookup_downstream_side_effects(
+        self,
+        scope: Scope,
+        *,
+        capability_id: str,
+        idempotency_key: str,
+        downstream_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect all authoritative PostgreSQL downstream side effects for a capability (HF-02)."""
+        op_id = idempotency_key.strip()
+        if capability_id == "chat.messages.send":
+            msg = self.lookup_downstream_message_receipt(scope, idempotency_key=op_id, message_id=downstream_ref)
+            if msg is not None and msg.get("found") is True:
+                se: dict[str, Any] = {
+                    "kind": "chat_message",
+                    "status": "COMMITTED",
+                    "resourceId": msg.get("resourceId"),
+                    "channelId": msg.get("channelId"),
+                    "createdAt": msg.get("createdAt"),
+                }
+                return {
+                    "sideEffects": [se],
+                    "allCommitted": True,
+                    "anyCommitted": True,
+                    "anyInProgress": False,
+                    "allProvenNotExecuted": False,
+                    "primaryResourceId": msg.get("resourceId"),
+                    "channelId": msg.get("channelId"),
+                }
+            return {
+                "sideEffects": [{"kind": "chat_message", "status": "ABSENT", "resourceId": None, "channelId": None}],
+                "allCommitted": False,
+                "anyCommitted": False,
+                "anyInProgress": False,
+                "allProvenNotExecuted": False,
+                "primaryResourceId": None,
+                "channelId": None,
+            }
+
+        if capability_id == "context.compact.run":
+            msg = self.lookup_downstream_message_receipt(
+                scope, idempotency_key=f"compact:{op_id}", message_id=downstream_ref
+            )
+            if msg is not None and msg.get("found") is True:
+                msg_effect: dict[str, Any] = {
+                    "kind": "compact_summary_message",
+                    "status": "COMMITTED",
+                    "resourceId": msg.get("resourceId"),
+                    "channelId": msg.get("channelId"),
+                    "createdAt": msg.get("createdAt"),
+                }
+            else:
+                msg_effect = {
+                    "kind": "compact_summary_message",
+                    "status": "ABSENT",
+                    "resourceId": None,
+                    "channelId": None,
+                }
+
+            escaped_op = op_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like_pattern = f"ctx-compact:%:{escaped_op}"
+            with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+                self._set_owner_rls(cur, scope)
+                cur.execute(
+                    """
+                    SELECT operation_name, operation_key, response_http_status, response_json, completed_at, created_at
+                    FROM agent.api_idempotency
+                    WHERE tenant_id = %s AND actor_user_id = %s
+                      AND (operation_key LIKE %s ESCAPE '\' OR operation_key = %s)
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (scope.tenant_id, scope.user_id, like_pattern, op_id),
+                )
+                task_row = cur.fetchone()
+
+            if task_row is not None:
+                resp_json = task_row.get("response_json")
+                task_res_id: str | None = None
+                if isinstance(resp_json, Mapping):
+                    raw_tid = resp_json.get("taskId") or resp_json.get("id")
+                    if isinstance(raw_tid, str) and raw_tid.strip():
+                        task_res_id = raw_tid.strip()
+                if task_res_id is None:
+                    task_res_id = str(task_row["operation_key"])
+                task_status = "COMMITTED" if task_row.get("completed_at") is not None else "IN_PROGRESS"
+                task_effect: dict[str, Any] = {
+                    "kind": "compact_task",
+                    "status": task_status,
+                    "resourceId": task_res_id,
+                    "operationKey": str(task_row["operation_key"]),
+                    "completedAt": _iso(task_row.get("completed_at")),
+                    "createdAt": _iso(task_row.get("created_at")),
+                }
+            else:
+                task_effect = {
+                    "kind": "compact_task",
+                    "status": "ABSENT",
+                    "resourceId": None,
+                    "operationKey": None,
+                }
+
+            side_effects = [msg_effect, task_effect]
+            all_committed = all(item["status"] == "COMMITTED" for item in side_effects)
+            any_committed = any(item["status"] == "COMMITTED" for item in side_effects)
+            any_in_progress = any(item["status"] == "IN_PROGRESS" for item in side_effects)
+            primary_res = msg_effect.get("resourceId") or task_effect.get("resourceId")
+            return {
+                "sideEffects": side_effects,
+                "allCommitted": all_committed,
+                "anyCommitted": any_committed,
+                "anyInProgress": any_in_progress,
+                "allProvenNotExecuted": False,
+                "primaryResourceId": primary_res,
+                "channelId": msg_effect.get("channelId"),
+            }
+
+        return {
+            "sideEffects": [],
+            "allCommitted": False,
+            "anyCommitted": False,
+            "anyInProgress": False,
+            "allProvenNotExecuted": False,
+            "primaryResourceId": None,
+            "channelId": None,
+        }
+
     def release_idempotency(
         self,
         scope: Scope,
         *,
         extension_id: str,
         idempotency_key: str,
-    ) -> None:
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
+    ) -> bool:
         guard_key = f"{extension_id}:{idempotency_key.strip()}"[:256]
         with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
             self._set_owner_rls(cur, scope)
             cur.execute(
                 """
-                DELETE FROM agent.ui_capability_runtime_guard
+                SELECT payload_json
+                FROM agent.ui_capability_runtime_guard
                 WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
                   AND guard_kind = 'idempotency' AND guard_key = %s
-                  AND payload_json->>'state' = 'IN_PROGRESS'
+                FOR UPDATE
                 """,
                 (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key),
             )
+            row = cur.fetchone()
+            if row is None or not isinstance(row.get("payload_json"), dict):
+                return False
+            rec = dict(row["payload_json"])
+            if str(rec.get("state") or "") != "IN_PROGRESS" or rec.get("fenced") is True:
+                return False
+            if not _lease_matches(rec, lease_token=lease_token, execution_generation=execution_generation):
+                return False
+            cur.execute(
+                """
+                DELETE FROM agent.ui_capability_runtime_guard
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND guard_kind = 'idempotency' AND guard_key = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key),
+            )
+            return bool(cur.rowcount)
 
 
 # ---------------------------------------------------------------------------
@@ -6273,10 +6584,12 @@ class CapabilityDispatcherV2:
         payload_sha256: str,
         artifact_sha256: str,
         envelope: dict[str, Any],
-    ) -> None:
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
+    ) -> bool:
         fn = getattr(self._store, "complete_idempotency", None)
         if callable(fn):
-            fn(
+            res = fn(
                 scope,
                 extension_id=extension_id,
                 idempotency_key=idempotency_key,
@@ -6284,10 +6597,13 @@ class CapabilityDispatcherV2:
                 payload_sha256=payload_sha256,
                 artifact_sha256=artifact_sha256,
                 envelope=envelope,
+                lease_token=lease_token,
+                execution_generation=execution_generation,
             )
-            return
+            return bool(res)
         idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
         self._tracker.put_idempotent(idem_k, envelope)
+        return True
 
     def _mark_idempotency_unknown(
         self,
@@ -6302,26 +6618,50 @@ class CapabilityDispatcherV2:
         failure_stage: str | None = None,
         downstream_committed: bool = False,
         downstream_ref: str | None = None,
-    ) -> None:
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
+    ) -> bool:
         fn = getattr(self._store, "mark_idempotency_outcome_unknown", None)
         if callable(fn):
-            fn(
-                scope,
-                extension_id=extension_id,
-                idempotency_key=idempotency_key,
-                capability_id=capability_id,
-                payload_sha256=payload_sha256,
-                artifact_sha256=artifact_sha256,
-                error_detail=error_detail,
-                failure_stage=failure_stage,
-                downstream_committed=downstream_committed,
-                downstream_ref=downstream_ref,
+            return bool(
+                fn(
+                    scope,
+                    extension_id=extension_id,
+                    idempotency_key=idempotency_key,
+                    capability_id=capability_id,
+                    payload_sha256=payload_sha256,
+                    artifact_sha256=artifact_sha256,
+                    error_detail=error_detail,
+                    failure_stage=failure_stage,
+                    downstream_committed=downstream_committed,
+                    downstream_ref=downstream_ref,
+                    lease_token=lease_token,
+                    execution_generation=execution_generation,
+                )
             )
+        return False
 
-    def _release_idempotency(self, scope: Scope, *, extension_id: str, idempotency_key: str) -> None:
+    def _release_idempotency(
+        self,
+        scope: Scope,
+        *,
+        extension_id: str,
+        idempotency_key: str,
+        lease_token: str | None = None,
+        execution_generation: int | None = None,
+    ) -> bool:
         fn = getattr(self._store, "release_idempotency", None)
         if callable(fn):
-            fn(scope, extension_id=extension_id, idempotency_key=idempotency_key)
+            return bool(
+                fn(
+                    scope,
+                    extension_id=extension_id,
+                    idempotency_key=idempotency_key,
+                    lease_token=lease_token,
+                    execution_generation=execution_generation,
+                )
+            )
+        return False
 
     def _get_idempotency_record(
         self,
@@ -6355,9 +6695,9 @@ class CapabilityDispatcherV2:
         extension_id: str,
         idempotency_key: str,
         mark_not_executed_if_absent: bool = False,
-        min_in_progress_age_s: float = IN_PROGRESS_RECONCILE_MIN_AGE_S,
     ) -> dict[str, Any]:
-        """Reconcile an IN_PROGRESS / OUTCOME_UNKNOWN operation against downstream side effects (R12-04)."""
+        """Reconcile an IN_PROGRESS / OUTCOME_UNKNOWN operation against authoritative downstream side effects (HF-02)."""
+        del mark_not_executed_if_absent  # HF-02: absence alone is NEVER proof of non-execution
         op_id = validate_operation_id(idempotency_key, required=True)
         assert op_id is not None
         rec = self._get_idempotency_record(scope, extension_id=extension_id, idempotency_key=op_id)
@@ -6373,10 +6713,17 @@ class CapabilityDispatcherV2:
 
         cap_id = str(rec.get("capabilityId") or "")
         downstream_ref = str(rec["downstreamRef"]) if isinstance(rec.get("downstreamRef"), str) else None
-        reconciled_proof: dict[str, Any] | None = None
-        proven_not_executed = False
+        expected_gen = int(rec["executionGeneration"]) if isinstance(rec.get("executionGeneration"), int) else None
 
-        # 1. Check downstream service receipt hook if implemented
+        side_effects: list[dict[str, Any]] | None = None
+        all_committed = False
+        any_committed = False
+        any_in_progress = False
+        all_proven_not_executed = False
+        non_execution_proof: dict[str, Any] | None = None
+        reconciled_proof: dict[str, Any] | None = None
+
+        # 1. Check downstream service receipt hook if implemented (supports single or multi-side-effect results)
         svc = (
             self._chat_service
             if cap_id == "chat.messages.send"
@@ -6386,22 +6733,86 @@ class CapabilityDispatcherV2:
         if callable(hook):
             hook_res = hook(scope, idempotency_key=op_id)
             if isinstance(hook_res, Mapping):
-                if hook_res.get("found") is True or hook_res.get("committed") is True:
+                raw_se = hook_res.get("sideEffects")
+                if isinstance(raw_se, list) and raw_se:
+                    side_effects = [dict(se) for se in raw_se if isinstance(se, Mapping)]
+                    if side_effects:
+                        all_committed = all(str(se.get("status") or "").upper() == "COMMITTED" for se in side_effects)
+                        any_committed = any(str(se.get("status") or "").upper() == "COMMITTED" for se in side_effects)
+                        any_in_progress = any(
+                            str(se.get("status") or "").upper() == "IN_PROGRESS" for se in side_effects
+                        )
+                        all_proven_not_executed = all(
+                            str(se.get("status") or "").upper() == "PROVEN_NOT_EXECUTED" for se in side_effects
+                        )
+                        if all_committed:
+                            reconciled_proof = dict(hook_res)
+                        elif all_proven_not_executed:
+                            raw_proof = hook_res.get("nonExecutionProof")
+                            non_execution_proof = (
+                                dict(raw_proof)
+                                if isinstance(raw_proof, Mapping) and len(raw_proof) > 0
+                                else {
+                                    "source": "downstream_service_hook",
+                                    "authoritative": True,
+                                    "capabilityId": cap_id,
+                                }
+                            )
+                elif hook_res.get("found") is True or hook_res.get("committed") is True:
+                    all_committed = True
+                    any_committed = True
                     reconciled_proof = dict(hook_res)
+                elif str(hook_res.get("status") or "").upper() == "IN_PROGRESS":
+                    any_in_progress = True
                 elif hook_res.get("provenNotExecuted") is True:
-                    proven_not_executed = True
+                    all_proven_not_executed = True
+                    raw_proof = hook_res.get("nonExecutionProof")
+                    non_execution_proof = (
+                        dict(raw_proof)
+                        if isinstance(raw_proof, Mapping) and len(raw_proof) > 0
+                        else {
+                            "source": "downstream_service_hook",
+                            "authoritative": True,
+                            "capabilityId": cap_id,
+                        }
+                    )
 
-        # 2. Check authoritative PostgreSQL agent.ui_messages when PG store is used
-        if reconciled_proof is None and not proven_not_executed:
-            pg_lookup = getattr(self._store, "lookup_downstream_message_receipt", None)
-            if callable(pg_lookup) and cap_id in ("chat.messages.send", "context.compact.run"):
-                lookup_key = f"compact:{op_id}" if cap_id == "context.compact.run" else op_id
-                pg_res = pg_lookup(scope, idempotency_key=lookup_key, message_id=downstream_ref)
-                if isinstance(pg_res, Mapping) and pg_res.get("found") is True:
-                    reconciled_proof = dict(pg_res)
+        # 2. Check authoritative PostgreSQL side effects when PG store is used
+        if not all_committed and not any_committed and not any_in_progress and not all_proven_not_executed:
+            pg_side_effects_fn = getattr(self._store, "lookup_downstream_side_effects", None)
+            if callable(pg_side_effects_fn) and cap_id in ("chat.messages.send", "context.compact.run"):
+                pg_se = pg_side_effects_fn(
+                    scope,
+                    capability_id=cap_id,
+                    idempotency_key=op_id,
+                    downstream_ref=downstream_ref,
+                )
+                if isinstance(pg_se, Mapping):
+                    raw_pg_se = pg_se.get("sideEffects")
+                    if isinstance(raw_pg_se, list) and raw_pg_se:
+                        side_effects = [dict(se) for se in raw_pg_se if isinstance(se, Mapping)]
+                    all_committed = bool(pg_se.get("allCommitted"))
+                    any_committed = bool(pg_se.get("anyCommitted"))
+                    any_in_progress = bool(pg_se.get("anyInProgress"))
+                    all_proven_not_executed = bool(pg_se.get("allProvenNotExecuted"))
+                    if all_committed:
+                        reconciled_proof = {
+                            "found": True,
+                            "resourceId": pg_se.get("primaryResourceId"),
+                            "channelId": pg_se.get("channelId"),
+                            "sideEffects": side_effects,
+                        }
 
         # 3. Check stored post-commit proof (e.g. RESPONSE_VALIDATION failure after downstream committed)
-        if reconciled_proof is None and rec.get("downstreamCommitted") is True:
+        if (
+            not all_committed
+            and not any_committed
+            and not any_in_progress
+            and not all_proven_not_executed
+            and rec.get("downstreamCommitted") is True
+        ):
+            all_committed = True
+            any_committed = True
             reconciled_proof = {
                 "found": True,
                 "resourceId": downstream_ref,
@@ -6412,7 +6823,7 @@ class CapabilityDispatcherV2:
         if not callable(reconcile_fn):
             raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"reason": "reconciliation_unsupported"})
 
-        if reconciled_proof is not None:
+        if all_committed and reconciled_proof is not None:
             res_id = (
                 str(reconciled_proof["resourceId"])
                 if isinstance(reconciled_proof.get("resourceId"), str)
@@ -6428,6 +6839,11 @@ class CapabilityDispatcherV2:
                     }
                 )
             elif cap_id == "context.compact.run":
+                task_id_val: str | None = None
+                if isinstance(side_effects, list):
+                    for se in side_effects:
+                        if se.get("kind") == "compact_task" and isinstance(se.get("resourceId"), str):
+                            task_id_val = se["resourceId"]
                 result_obj.update(
                     {
                         "compacted": True,
@@ -6435,6 +6851,8 @@ class CapabilityDispatcherV2:
                         "channelId": reconciled_proof.get("channelId"),
                     }
                 )
+                if task_id_val is not None:
+                    result_obj["taskId"] = task_id_val
             elif res_id is not None:
                 result_obj["id"] = res_id
             envelope = {
@@ -6453,22 +6871,43 @@ class CapabilityDispatcherV2:
                     outcome="COMPLETED",
                     envelope=envelope,
                     downstream_ref=res_id,
+                    side_effects=side_effects,
+                    expected_generation=expected_gen,
                 )
             )
 
-        if proven_not_executed or mark_not_executed_if_absent:
+        if (any_committed and not all_committed) or any_in_progress:
+            receipt = self.get_operation_receipt(scope, operation_key=op_id, extension_id=extension_id)
+            receipt["reconciliationStatus"] = "PARTIAL_SIDE_EFFECTS_UNRESOLVED"
+            receipt["sideEffects"] = side_effects or []
+            receipt["nonExecutionProofRequired"] = True
+            return receipt
+
+        if all_proven_not_executed:
+            proof_obj = (
+                non_execution_proof
+                if isinstance(non_execution_proof, Mapping) and len(non_execution_proof) > 0
+                else {"source": "downstream_service_hook", "authoritative": True, "capabilityId": cap_id}
+            )
             return dict(
                 reconcile_fn(
                     scope,
                     extension_id=extension_id,
                     idempotency_key=op_id,
                     outcome="RECONCILED_NOT_EXECUTED",
-                    min_in_progress_age_s=0.0 if proven_not_executed else min_in_progress_age_s,
+                    proven_not_executed=True,
+                    non_execution_proof=proof_obj,
+                    side_effects=side_effects,
+                    expected_generation=expected_gen,
                 )
             )
 
         receipt = self.get_operation_receipt(scope, operation_key=op_id, extension_id=extension_id)
         receipt["reconciliationStatus"] = "STILL_UNRESOLVED"
+        receipt["nonExecutionProofRequired"] = True
+        receipt["reason"] = "ABSENCE_IS_NOT_PROOF_OF_NON_EXECUTION"
+        if side_effects is not None:
+            receipt["sideEffects"] = side_effects
         return receipt
 
     def confirm_challenge(
@@ -6569,6 +7008,8 @@ class CapabilityDispatcherV2:
 
         needs_confirm = _requires_confirmation(capability_id)
         claimed_idempotency = False
+        claim_lease_token: str | None = None
+        claim_generation: int | None = None
 
         if needs_confirm:
             # R12-03: Check existing operation receipt BEFORE confirmation challenge/token consumption.
@@ -6683,6 +7124,13 @@ class CapabilityDispatcherV2:
             )
             if idem_status == "COMPLETED" and cached is not None:
                 return cached
+            if idem_status == "CLAIMED" and isinstance(cached, Mapping):
+                raw_lease = cached.get("leaseToken")
+                if isinstance(raw_lease, str) and raw_lease:
+                    claim_lease_token = raw_lease
+                raw_gen = cached.get("executionGeneration")
+                if isinstance(raw_gen, int):
+                    claim_generation = raw_gen
             claimed_idempotency = True
 
         # R11-05: Re-verify authorization immediately before downstream invocation
@@ -6696,7 +7144,13 @@ class CapabilityDispatcherV2:
             )
         except Exception:
             if claimed_idempotency and effective_op_key:
-                self._release_idempotency(scope, extension_id=extension_id, idempotency_key=effective_op_key)
+                self._release_idempotency(
+                    scope,
+                    extension_id=extension_id,
+                    idempotency_key=effective_op_key,
+                    lease_token=claim_lease_token,
+                    execution_generation=claim_generation,
+                )
             raise
 
         result: dict[str, Any]
@@ -6770,7 +7224,13 @@ class CapabilityDispatcherV2:
         except UiCustomizationV2Error as exc:
             if claimed_idempotency and effective_op_key:
                 if exc.http_status in _DETERMINISTIC_PRE_SIDE_EFFECT_STATUSES:
-                    self._release_idempotency(scope, extension_id=extension_id, idempotency_key=effective_op_key)
+                    self._release_idempotency(
+                        scope,
+                        extension_id=extension_id,
+                        idempotency_key=effective_op_key,
+                        lease_token=claim_lease_token,
+                        execution_generation=claim_generation,
+                    )
                 else:
                     self._mark_idempotency_unknown(
                         scope,
@@ -6782,6 +7242,8 @@ class CapabilityDispatcherV2:
                         error_detail=exc.code,
                         failure_stage="DOWNSTREAM_EXECUTION",
                         downstream_committed=False,
+                        lease_token=claim_lease_token,
+                        execution_generation=claim_generation,
                     )
             raise
         except Exception as exc:
@@ -6796,6 +7258,8 @@ class CapabilityDispatcherV2:
                     error_detail=f"{type(exc).__name__}: {str(exc)[:120]}",
                     failure_stage="DOWNSTREAM_EXECUTION",
                     downstream_committed=False,
+                    lease_token=claim_lease_token,
+                    execution_generation=claim_generation,
                 )
                 raise UiCustomizationV2Error(
                     "IDEMPOTENCY_OUTCOME_UNKNOWN",
@@ -6822,6 +7286,8 @@ class CapabilityDispatcherV2:
                     failure_stage="RESPONSE_VALIDATION",
                     downstream_committed=True,
                     downstream_ref=downstream_ref,
+                    lease_token=claim_lease_token,
+                    execution_generation=claim_generation,
                 )
                 raise UiCustomizationV2Error(
                     "IDEMPOTENCY_OUTCOME_UNKNOWN",
@@ -6846,7 +7312,7 @@ class CapabilityDispatcherV2:
         if effective_op_key is not None:
             envelope["operationId"] = effective_op_key
         if claimed_idempotency and effective_op_key:
-            self._complete_idempotency(
+            committed = self._complete_idempotency(
                 scope,
                 extension_id=extension_id,
                 idempotency_key=effective_op_key,
@@ -6854,7 +7320,33 @@ class CapabilityDispatcherV2:
                 payload_sha256=payload_sha256,
                 artifact_sha256=artifact_sha256,
                 envelope=envelope,
+                lease_token=claim_lease_token,
+                execution_generation=claim_generation,
             )
+            if not committed:
+                auth_rec = self._get_idempotency_record(
+                    scope, extension_id=extension_id, idempotency_key=effective_op_key
+                )
+                if auth_rec is not None:
+                    auth_state = str(auth_rec.get("state") or "")
+                    if auth_state == "COMPLETED" and isinstance(auth_rec.get("envelope"), dict):
+                        return copy.deepcopy(auth_rec["envelope"])
+                    if auth_state == "OUTCOME_UNKNOWN":
+                        raise UiCustomizationV2Error(
+                            "IDEMPOTENCY_OUTCOME_UNKNOWN",
+                            409,
+                            {"capabilityId": capability_id, "idempotencyKey": effective_op_key, "state": auth_state},
+                        )
+                    raise UiCustomizationV2Error(
+                        "STALE_EXECUTION_LEASE",
+                        409,
+                        {"capabilityId": capability_id, "idempotencyKey": effective_op_key, "state": auth_state},
+                    )
+                raise UiCustomizationV2Error(
+                    "STALE_EXECUTION_LEASE",
+                    409,
+                    {"capabilityId": capability_id, "idempotencyKey": effective_op_key},
+                )
         return envelope
 
 

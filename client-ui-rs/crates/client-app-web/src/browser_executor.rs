@@ -1976,6 +1976,38 @@ pub struct ChatSseApplyResult {
     pub needs_authoritative_snapshot: bool,
 }
 
+/// Returns `true` iff the controller is authenticated at `session_epoch` and currently
+/// viewing `channel_id`, so spawning or continuing an SSE stream for `channel_id` is current.
+#[must_use]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn should_spawn_sse_for_channel(
+    ctrl: &WebAppController,
+    session_epoch: u64,
+    channel_id: &str,
+) -> bool {
+    matches!(ctrl.state.session.status, AuthStatus::Authenticated)
+        && ctrl
+            .state
+            .session
+            .scope
+            .matches_session_epoch(session_epoch)
+        && ctrl.state.chat.channel_id.as_deref() == Some(channel_id)
+}
+
+/// Returns `true` iff [`should_spawn_sse_for_channel`] holds and `ctrl.state.chat.stream_epoch`
+/// still matches `expected_stream_epoch`.
+#[must_use]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn is_sse_response_current(
+    ctrl: &WebAppController,
+    session_epoch: u64,
+    channel_id: &str,
+    expected_stream_epoch: u64,
+) -> bool {
+    should_spawn_sse_for_channel(ctrl, session_epoch, channel_id)
+        && ctrl.state.chat.stream_epoch == expected_stream_epoch
+}
+
 /// Applies a live parsed [`ChatSseEvent`] (`MessageDelta`, `RunState`, `MessageFinal`)
 /// into `WebAppController` chat state if `session_epoch` matches.
 pub fn apply_chat_sse_event(
@@ -4963,6 +4995,14 @@ pub mod wasm_net {
         with_ctrl: ControllerAccessor,
         patch_ui: fn(),
     ) {
+        let mut can_spawn = false;
+        with_ctrl(&mut |c| {
+            can_spawn = should_spawn_sse_for_channel(c, session_epoch, &channel_id);
+        });
+        if !can_spawn {
+            return;
+        }
+
         let prev_channel = ACTIVE_SSE.with(|s| s.borrow().channel_id.clone());
         if prev_channel.as_deref() != Some(channel_id.as_str()) {
             with_ctrl(&mut |c| {
@@ -4983,8 +5023,7 @@ pub mod wasm_net {
             loop {
                 let mut should_continue = false;
                 with_ctrl(&mut |c| {
-                    should_continue = matches!(c.state.session.status, AuthStatus::Authenticated)
-                        && c.state.session.scope.matches_session_epoch(session_epoch);
+                    should_continue = should_spawn_sse_for_channel(c, session_epoch, &channel_id);
                 });
                 let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
                 if !still_current || !should_continue || error_attempts >= 60 {
@@ -5002,6 +5041,10 @@ pub mod wasm_net {
                 };
 
                 let Ok(resp) = execute_fetch_raw(&plan, None, None).await else {
+                    let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                    if !still_current {
+                        return;
+                    }
                     error_attempts = error_attempts.saturating_add(1);
                     let err_delay_ms =
                         (500i32.saturating_mul(1i32 << error_attempts.min(3))).min(4000);
@@ -5018,12 +5061,42 @@ pub mod wasm_net {
                     let _ = JsFuture::from(sleep_promise).await;
                     continue;
                 };
+
+                let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                if !still_current {
+                    if let Some(body) = resp.body()
+                        && let Ok(reader) =
+                            body.get_reader().dyn_into::<ReadableStreamDefaultReader>()
+                    {
+                        let _ = reader.cancel();
+                    }
+                    return;
+                }
+
                 let status = resp.status();
+                let mut response_current = false;
                 let mut action = BrowserSseAction::Connected;
                 with_ctrl(&mut |c| {
-                    c.sse_last_status = Some(status);
-                    action = c.sse.on_http_status(status, generation);
+                    response_current = is_sse_response_current(
+                        c,
+                        session_epoch,
+                        &channel_id,
+                        expected_stream_epoch,
+                    );
+                    if response_current {
+                        c.sse_last_status = Some(status);
+                        action = c.sse.on_http_status(status, generation);
+                    }
                 });
+                if !response_current {
+                    if let Some(body) = resp.body()
+                        && let Ok(reader) =
+                            body.get_reader().dyn_into::<ReadableStreamDefaultReader>()
+                    {
+                        let _ = reader.cancel();
+                    }
+                    return;
+                }
 
                 match action {
                     BrowserSseAction::FullResyncRequired => {
@@ -5037,13 +5110,12 @@ pub mod wasm_net {
                             .await;
                         let still_current =
                             ACTIVE_SSE.with(|s| s.borrow().generation == generation);
-                        let mut same_epoch = false;
+                        let mut still_target = false;
                         with_ctrl(&mut |c| {
-                            same_epoch =
-                                matches!(c.state.session.status, AuthStatus::Authenticated)
-                                    && c.state.session.scope.matches_session_epoch(session_epoch);
+                            still_target =
+                                should_spawn_sse_for_channel(c, session_epoch, &channel_id);
                         });
-                        if !still_current || !same_epoch {
+                        if !still_current || !still_target {
                             return;
                         }
                         let query = MessagePageQuery {
@@ -5057,25 +5129,24 @@ pub mod wasm_net {
                         {
                             let still_current =
                                 ACTIVE_SSE.with(|s| s.borrow().generation == generation);
-                            if !still_current {
+                            let mut still_target = false;
+                            with_ctrl(&mut |c| {
+                                still_target =
+                                    should_spawn_sse_for_channel(c, session_epoch, &channel_id);
+                            });
+                            if !still_current || !still_target {
                                 return;
                             }
                             let now = ws_now_ms();
                             let mut applied = false;
                             let mut settled_ops = Vec::new();
                             with_ctrl(&mut |c| {
-                                if matches!(c.state.session.status, AuthStatus::Authenticated)
-                                    && c.state.session.scope.matches_session_epoch(session_epoch)
-                                {
-                                    if c.state.chat.channel_id.as_deref()
-                                        == Some(channel_id.as_str())
-                                    {
-                                        settled_ops = reconcile_unresolved_from_messages_page(
-                                            c,
-                                            &page.items,
-                                            now,
-                                        );
-                                    }
+                                if should_spawn_sse_for_channel(c, session_epoch, &channel_id) {
+                                    settled_ops = reconcile_unresolved_from_messages_page(
+                                        c,
+                                        &page.items,
+                                        now,
+                                    );
                                     applied = apply_messages_page_response(
                                         c,
                                         session_epoch,
@@ -5184,6 +5255,20 @@ pub mod wasm_net {
                     let Ok(chunk_val) = JsFuture::from(reader.read()).await else {
                         break;
                     };
+                    let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                    let mut response_current = false;
+                    with_ctrl(&mut |c| {
+                        response_current = is_sse_response_current(
+                            c,
+                            session_epoch,
+                            &channel_id,
+                            expected_stream_epoch,
+                        );
+                    });
+                    if !still_current || !response_current {
+                        let _ = reader.cancel();
+                        break;
+                    }
                     let done = Reflect::get(&chunk_val, &JsValue::from_str("done"))
                         .ok()
                         .and_then(|v| v.as_bool())
@@ -5231,9 +5316,12 @@ pub mod wasm_net {
                         if needs_authoritative_snapshot {
                             let mut resync_effect: Option<Effect> = None;
                             with_ctrl(&mut |c| {
-                                if c.state.session.scope.matches_session_epoch(session_epoch)
-                                    && c.state.chat.stream_epoch == expected_stream_epoch
-                                    && !c.state.chat.authoritative_resync_pending
+                                if is_sse_response_current(
+                                    c,
+                                    session_epoch,
+                                    &channel_id,
+                                    expected_stream_epoch,
+                                ) && !c.state.chat.authoritative_resync_pending
                                 {
                                     c.state.chat.authoritative_resync_pending = true;
                                     resync_effect = Some(Effect::FetchChannelMessages {
@@ -5253,7 +5341,11 @@ pub mod wasm_net {
                     }
                 }
                 let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
-                if still_current {
+                let mut should_continue = false;
+                with_ctrl(&mut |c| {
+                    should_continue = should_spawn_sse_for_channel(c, session_epoch, &channel_id);
+                });
+                if still_current && should_continue {
                     let query = MessagePageQuery {
                         before: None,
                         after: None,
@@ -5263,29 +5355,45 @@ pub mod wasm_net {
                         && let Ok((200, Some(page))) =
                             execute_api_json::<MessagePageDto>(&req).await
                     {
+                        let still_current =
+                            ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                        let mut still_target = false;
+                        with_ctrl(&mut |c| {
+                            still_target =
+                                should_spawn_sse_for_channel(c, session_epoch, &channel_id);
+                        });
+                        if !still_current || !still_target {
+                            return;
+                        }
                         let now = ws_now_ms();
                         let mut settled_ops = Vec::new();
                         with_ctrl(&mut |c| {
-                            if c.state.session.scope.matches_session_epoch(session_epoch)
-                                && c.state.chat.channel_id.as_deref() == Some(channel_id.as_str())
-                            {
+                            if should_spawn_sse_for_channel(c, session_epoch, &channel_id) {
                                 settled_ops =
                                     reconcile_unresolved_from_messages_page(c, &page.items, now);
+                                let keep_older = c.state.chat.messages.len() > page.items.len();
+                                let _ = apply_messages_page_response(
+                                    c,
+                                    session_epoch,
+                                    &channel_id,
+                                    &page,
+                                    keep_older,
+                                );
                             }
-                            let keep_older = c.state.chat.messages.len() > page.items.len();
-                            let _ = apply_messages_page_response(
-                                c,
-                                session_epoch,
-                                &channel_id,
-                                &page,
-                                keep_older,
-                            );
                         });
                         for op_id in settled_ops {
                             let _ =
                                 persist_unresolved_idempotency_to_storage(with_ctrl, Some(&op_id));
                         }
                         patch_ui();
+                    }
+                    let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                    let mut still_target = false;
+                    with_ctrl(&mut |c| {
+                        still_target = should_spawn_sse_for_channel(c, session_epoch, &channel_id);
+                    });
+                    if !still_current || !still_target {
+                        return;
                     }
                     error_attempts = 0;
                     let idle_delay_ms =
@@ -14859,5 +14967,135 @@ mod r11_remediation_tests {
             "expected EmitNotice lock block, got {:?}",
             effects2[0]
         );
+    }
+
+    #[test]
+    fn hf01_should_spawn_sse_rejects_stale_channel_after_channel_switch() {
+        let mut ctrl = WebAppController::new();
+        auth_controller(&mut ctrl);
+        let session_epoch = ctrl.state.session.scope.session_epoch;
+
+        // No channel selected yet -> must not spawn SSE.
+        assert!(!should_spawn_sse_for_channel(
+            &ctrl,
+            session_epoch,
+            "ch-first"
+        ));
+
+        // User opens Space (first_ch active), then switches to r8-live before first_ch's
+        // FetchChannelMessages resolves.
+        ctrl.state.chat.channel_id = Some("ch-first".to_owned());
+        assert!(should_spawn_sse_for_channel(
+            &ctrl,
+            session_epoch,
+            "ch-first"
+        ));
+
+        ctrl.state.chat.channel_id = Some("ch-r8-live".to_owned());
+        assert!(!should_spawn_sse_for_channel(
+            &ctrl,
+            session_epoch,
+            "ch-first"
+        ));
+        assert!(should_spawn_sse_for_channel(
+            &ctrl,
+            session_epoch,
+            "ch-r8-live"
+        ));
+    }
+
+    #[test]
+    fn hf01_is_sse_response_current_fences_stream_epoch_bump() {
+        let mut ctrl = WebAppController::new();
+        auth_controller(&mut ctrl);
+        let session_epoch = ctrl.state.session.scope.session_epoch;
+        ctrl.state.chat.channel_id = Some("ch-r8-live".to_owned());
+        let initial_stream_epoch = ctrl.state.chat.stream_epoch;
+
+        assert!(is_sse_response_current(
+            &ctrl,
+            session_epoch,
+            "ch-r8-live",
+            initial_stream_epoch
+        ));
+
+        // 410 Gone full snapshot resync increments stream_epoch:
+        // - pre-resync responses become stale (`is_sse_response_current == false`)
+        // - channel remains active for post-resync fetches (`should_spawn_sse_for_channel == true`)
+        ctrl.state.chat.begin_full_snapshot_resync();
+        let bumped_stream_epoch = ctrl.state.chat.stream_epoch;
+        assert_ne!(bumped_stream_epoch, initial_stream_epoch);
+
+        assert!(!is_sse_response_current(
+            &ctrl,
+            session_epoch,
+            "ch-r8-live",
+            initial_stream_epoch
+        ));
+        assert!(should_spawn_sse_for_channel(
+            &ctrl,
+            session_epoch,
+            "ch-r8-live"
+        ));
+        assert!(is_sse_response_current(
+            &ctrl,
+            session_epoch,
+            "ch-r8-live",
+            bumped_stream_epoch
+        ));
+    }
+
+    #[test]
+    fn hf01_sse_fencing_rejects_session_epoch_mismatch_and_logout() {
+        let mut ctrl = WebAppController::new();
+        auth_controller(&mut ctrl);
+        let session_epoch = ctrl.state.session.scope.session_epoch;
+        ctrl.state.chat.channel_id = Some("ch-r8-live".to_owned());
+        let stream_epoch = ctrl.state.chat.stream_epoch;
+
+        // Wrong session_epoch -> both helpers return false.
+        assert!(!should_spawn_sse_for_channel(
+            &ctrl,
+            session_epoch + 1,
+            "ch-r8-live"
+        ));
+        assert!(!is_sse_response_current(
+            &ctrl,
+            session_epoch + 1,
+            "ch-r8-live",
+            stream_epoch
+        ));
+
+        // LogoutAndPurge clears auth status, increments session_epoch, and clears channel_id.
+        let _ = ctrl.dispatch(Action::LogoutAndPurge {
+            reason: Some("test logout".to_owned()),
+        });
+        assert!(!should_spawn_sse_for_channel(
+            &ctrl,
+            session_epoch,
+            "ch-r8-live"
+        ));
+        assert!(!is_sse_response_current(
+            &ctrl,
+            session_epoch,
+            "ch-r8-live",
+            stream_epoch
+        ));
+
+        // Even if channel_id were somehow set while Unauthenticated, both helpers must return false.
+        let post_logout_epoch = ctrl.state.session.scope.session_epoch;
+        ctrl.state.chat.channel_id = Some("ch-r8-live".to_owned());
+        let post_logout_stream_epoch = ctrl.state.chat.stream_epoch;
+        assert!(!should_spawn_sse_for_channel(
+            &ctrl,
+            post_logout_epoch,
+            "ch-r8-live"
+        ));
+        assert!(!is_sse_response_current(
+            &ctrl,
+            post_logout_epoch,
+            "ch-r8-live",
+            post_logout_stream_epoch
+        ));
     }
 }
