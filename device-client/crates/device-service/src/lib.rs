@@ -1,0 +1,37 @@
+//! Tauri-independent Windows Device Service (`aiagent-device-service`).
+//!
+//! Owns the device state machine, pairing orchestration, WSS runtime supervisor,
+//! durable configuration & policy store, SQLite WAL journal ownership, single-instance
+//! lock, lock-free emergency stop, and account/origin scope isolation.
+
+#[cfg(all(feature = "integration-fixture", not(debug_assertions)))]
+compile_error!("integration-fixture must not be enabled in release builds");
+
+#[cfg(all(feature = "simulator-recovery", not(debug_assertions)))]
+compile_error!("simulator-recovery must not be enabled in release builds");
+
+pub mod dto;
+pub mod service;
+pub mod store;
+pub mod supervisor;
+
+pub use dto::{
+    ensure_debug_only_feature_allowed, guard_release_only_feature, AuditQueryFilter,
+    AuditQueryResult, DevicePermissions, DeviceSnapshot, JournalEntryDto, LocalPolicyInput,
+    NativeExecConfigInput, PairingChallengeDto, PairingStartRequest, ScopeBindingKey,
+    ServiceError, SessionBootstrapDto, StartupPreferences, TargetWindowDto,
+};
+pub use service::{default_local_scope, DeviceCoreState, DeviceService, SharedGatewayHandler};
+pub use store::{
+    constant_time_eq, decode_hex_exact, default_identity_store_root, default_journal_path,
+    derive_https_origin, enrollment_file_path, generate_csprng_token, generate_csprng_token_with,
+    load_service_state, purge_device_identity_keys, save_service_state,
+    securely_zeroize_and_delete_file, service_state_file_path, validate_ca_pin_sha256,
+    validate_wss_endpoint, PersistedConnectionConfig, PersistedControlState, PersistedEnrollment,
+    PersistedLocalPolicy, PersistedServiceState, ScopedPersistedState, SingleInstanceGuard,
+    DEFAULT_UNCONNECTED_ENDPOINT,
+};
+pub use supervisor::{
+    build_scope_from_enrollment, scope_binding_key_from_enrollment,
+    sync_policy_to_driver_context, BoundWssEndpoint, EmergencyStopHandle, RuntimeSupervisor,
+};

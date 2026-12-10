@@ -322,10 +322,18 @@ impl ChromeNativeHost {
             .map_err(|e| ChromeDriverError::HostError(e.to_string()))?;
         drop(stdin);
 
-        let _status = guard
+        // RSK-06: Drain bounded stdout concurrently with wait_bounded(timeout) so a host
+        // writing more than the OS pipe buffer (up to MAX_NATIVE_MESSAGE_BYTES) cannot
+        // deadlock waiting on the parent to read before exiting.
+        let reader = std::thread::spawn(move || read_native_message(&mut stdout));
+        let wait_res = guard
             .wait_bounded(timeout)
-            .map_err(|e| ChromeDriverError::HostError(e.to_string()))?;
-        read_native_message(&mut stdout)
+            .map_err(|e| ChromeDriverError::HostError(e.to_string()));
+        let read_res = reader
+            .join()
+            .map_err(|_| ChromeDriverError::HostError("stdout reader thread panicked".into()))?;
+        wait_res?;
+        read_res
     }
 }
 
@@ -445,5 +453,64 @@ mod tests {
             read_native_message(&mut bad_cursor),
             Err(ChromeDriverError::MessageTooLarge)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invoke_typed_reads_large_response_concurrently_without_pipe_deadlock() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "aiagent-chrome-rsk06-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("fake_native_host.sh");
+        // Emit a ~60 KiB valid native-messaging framed JSON response (exceeds typical pipe chunks
+        // and exercises concurrent stdout draining before child exit).
+        let script = r#"#!/bin/sh
+cat >/dev/null
+python3 - << 'PYEOF'
+import json, struct, sys
+body = json.dumps({"ok": True, "payload": "x" * 58000}).encode("utf-8")
+sys.stdout.buffer.write(struct.pack("<I", len(body)) + body)
+sys.stdout.buffer.flush()
+PYEOF
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let digest = hex_digest_bytes(&Sha256::digest(std::fs::read(&script_path).unwrap()));
+        let pin = PinnedBinary {
+            path: script_path.clone(),
+            expected_sha256: digest,
+        };
+        let host = ChromeNativeHost::new(pin);
+        let (policy, binding) = sample_policy_and_binding();
+        let resp = host
+            .invoke_typed(
+                &policy,
+                &binding,
+                &ChromeTypedOp::Read {
+                    selector: "#large".into(),
+                },
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(resp["ok"], Value::Bool(true));
+        assert_eq!(resp["payload"].as_str().unwrap().len(), 58000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn hex_digest_bytes(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
     }
 }

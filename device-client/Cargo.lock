@@ -76,12 +76,11 @@ version = "0.1.0"
 dependencies = [
  "aiagent-device-core",
  "aiagent-device-drivers",
+ "aiagent-device-service",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
- "tokio",
- "url",
 ]
 
 [[package]]
@@ -124,6 +123,24 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "aiagent-device-service"
+version = "0.1.0"
+dependencies = [
+ "aiagent-device-core",
+ "aiagent-device-drivers",
+ "getrandom 0.2.17",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "url",
+ "windows-sys 0.52.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -3863,6 +3880,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4527,6 +4554,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

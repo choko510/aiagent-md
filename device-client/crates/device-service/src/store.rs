@@ -1,0 +1,686 @@
+//! Durable persisted state, CSPRNG token generation (RSK-01), secure identity key
+//! zeroization/deletion (RSK-02), and single-instance locking (RSK-05).
+
+use crate::dto::{ScopeBindingKey, ServiceError, StartupPreferences};
+use aiagent_device_core::protocol::hex_digest;
+use aiagent_device_core::security::restrict_path_owner_only;
+use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use url::Url;
+use zeroize::Zeroize;
+
+pub const DEFAULT_UNCONNECTED_ENDPOINT: &str = "未接続";
+const SERVICE_STATE_VERSION: u32 = 1;
+const IDENTITY_STORE_DIR_NAME: &str = "device-identities-v1";
+
+/// Non-secret device enrollment metadata persisted alongside `journal.db`.
+/// Private keys are NEVER stored here; they remain strictly in the OS DPAPI `IdentityStore`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedEnrollment {
+    pub connect_url: String,
+    pub server_origin: String,
+    pub tenant_id: String,
+    pub owner_user_id: String,
+    pub device_identity_id: String,
+    pub device_id: String,
+    pub workspace_id: String,
+    pub task_id: String,
+    pub server_verifying_key_hex: String,
+    pub revocation_generation: u64,
+    pub real_drivers_enabled: bool,
+    pub identity_store_root: PathBuf,
+    #[serde(default)]
+    pub ca_pin_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedConnectionConfig {
+    pub server_endpoint: String,
+    #[serde(default)]
+    pub ca_pin_sha256: Option<String>,
+}
+
+impl Default for PersistedConnectionConfig {
+    fn default() -> Self {
+        Self {
+            server_endpoint: DEFAULT_UNCONNECTED_ENDPOINT.to_owned(),
+            ca_pin_sha256: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedLocalPolicy {
+    #[serde(default)]
+    pub desktop_apps: Vec<String>,
+    #[serde(default)]
+    pub browser_origins: Vec<String>,
+    #[serde(default)]
+    pub allow_mock_build: bool,
+    #[serde(default)]
+    pub allow_mock_android: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedControlState {
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedPersistedState {
+    pub connection: PersistedConnectionConfig,
+    pub local_policy: PersistedLocalPolicy,
+    pub control: PersistedControlState,
+    #[serde(default)]
+    pub startup_prefs: StartupPreferences,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedServiceState {
+    pub version: u32,
+    pub connection: PersistedConnectionConfig,
+    pub local_policy: PersistedLocalPolicy,
+    pub control: PersistedControlState,
+    #[serde(default)]
+    pub startup_prefs: StartupPreferences,
+    #[serde(default)]
+    pub active_scope: Option<ScopeBindingKey>,
+    #[serde(default)]
+    pub scope_states: BTreeMap<String, ScopedPersistedState>,
+}
+
+impl Default for PersistedServiceState {
+    fn default() -> Self {
+        Self {
+            version: SERVICE_STATE_VERSION,
+            connection: PersistedConnectionConfig::default(),
+            local_policy: PersistedLocalPolicy::default(),
+            control: PersistedControlState::default(),
+            startup_prefs: StartupPreferences::default(),
+            active_scope: None,
+            scope_states: BTreeMap::new(),
+        }
+    }
+}
+
+/// RSK-01: Generate a 256-bit CSPRNG hex token using OS entropy (`getrandom`).
+/// Fails closed if OS CSPRNG is unavailable; NEVER falls back to predictable PID values.
+pub fn generate_csprng_token() -> Result<String, ServiceError> {
+    generate_csprng_token_with(|buf| {
+        getrandom::getrandom(buf).map_err(|e| format!("OS CSPRNG error: {e}"))
+    })
+}
+
+/// Testable helper for RSK-01 fail-closed CSPRNG error handling.
+pub fn generate_csprng_token_with<F>(fill: F) -> Result<String, ServiceError>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), String>,
+{
+    let mut bytes = [0u8; 32];
+    if let Err(err) = fill(&mut bytes) {
+        bytes.zeroize();
+        return Err(ServiceError::fatal(
+            "CSPRNG_UNAVAILABLE",
+            format!("refusing to generate predictable token: {err}"),
+        ));
+    }
+    if bytes.iter().all(|&b| b == 0) {
+        return Err(ServiceError::fatal(
+            "CSPRNG_DEGENERATE_OUTPUT",
+            "CSPRNG returned all-zero buffer",
+        ));
+    }
+    let token = hex_digest(&bytes);
+    bytes.zeroize();
+    Ok(token)
+}
+
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn decode_hex_exact<const N: usize>(hex_str: &str) -> Result<[u8; N], ServiceError> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != N * 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ServiceError::recoverable(
+            "INVALID_HEX_ENCODING",
+            "expected exact-length hexadecimal string",
+        ));
+    }
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+            .map_err(|_| ServiceError::from_code("INVALID_HEX_ENCODING"))?;
+    }
+    Ok(out)
+}
+
+pub fn validate_wss_endpoint(endpoint: &str) -> Result<String, ServiceError> {
+    let ep = endpoint.trim().to_owned();
+    if !ep.starts_with("wss://")
+        || ep.len() <= "wss://".len()
+        || ep.chars().any(char::is_whitespace)
+    {
+        return Err(ServiceError::recoverable(
+            "INVALID_WSS_ENDPOINT",
+            "endpoint must be a valid wss:// URL without whitespace",
+        ));
+    }
+    let parsed = Url::parse(&ep).map_err(|_| {
+        ServiceError::recoverable("INVALID_WSS_ENDPOINT", "endpoint failed URL parsing")
+    })?;
+    if parsed.scheme() != "wss" || parsed.host_str().is_none() {
+        return Err(ServiceError::recoverable(
+            "INVALID_WSS_ENDPOINT",
+            "endpoint must use wss:// with a valid host",
+        ));
+    }
+    Ok(ep)
+}
+
+pub fn validate_ca_pin_sha256(pin: &str) -> Result<Option<String>, ServiceError> {
+    let trimmed = pin.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(trimmed))
+    } else {
+        Err(ServiceError::recoverable(
+            "INVALID_CA_PIN_SHA256",
+            "CA pin must be empty or 64 hexadecimal SHA-256 characters",
+        ))
+    }
+}
+
+pub fn derive_https_origin(wss_url: &str) -> Result<String, ServiceError> {
+    let mut parsed = Url::parse(wss_url.trim())
+        .map_err(|_| ServiceError::recoverable("INVALID_WSS_ENDPOINT", "invalid wss URL"))?;
+    if parsed.scheme() != "wss" || parsed.host_str().is_none() {
+        return Err(ServiceError::recoverable(
+            "INVALID_WSS_ENDPOINT",
+            "URL must use wss:// scheme with a host",
+        ));
+    }
+    parsed
+        .set_scheme("https")
+        .map_err(|_| ServiceError::recoverable("INVALID_WSS_ENDPOINT", "scheme conversion failed"))?;
+    Ok(parsed.origin().ascii_serialization())
+}
+
+pub fn default_journal_path() -> Result<PathBuf, ServiceError> {
+    if let Some(explicit) = std::env::var_os("AIAGENT_DEVICE_JOURNAL_PATH") {
+        if !explicit.is_empty() {
+            return Ok(PathBuf::from(explicit));
+        }
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .ok_or_else(|| {
+            ServiceError::fatal(
+                "JOURNAL_DIR_UNAVAILABLE",
+                "could not resolve local application data directory",
+            )
+        })?;
+    Ok(base.join("aiagent-device-mock").join("journal.db"))
+}
+
+pub fn enrollment_file_path(journal_path: &Path) -> PathBuf {
+    if let Some(explicit) = std::env::var_os("AIAGENT_DEVICE_ENROLLMENT_PATH") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    journal_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("enrollment.json")
+}
+
+pub fn service_state_file_path(journal_path: &Path) -> PathBuf {
+    journal_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("service-state.json")
+}
+
+pub fn default_identity_store_root(journal_path: &Path) -> PathBuf {
+    journal_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+pub fn load_service_state(journal_path: &Path) -> Result<Option<PersistedServiceState>, ServiceError> {
+    let path = service_state_file_path(journal_path);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        ServiceError::fatal(
+            "SERVICE_STATE_READ_FAILED",
+            format!("failed to read persisted service state: {e}"),
+        )
+    })?;
+    let parsed: PersistedServiceState = serde_json::from_str(&raw).map_err(|e| {
+        ServiceError::fatal(
+            "SERVICE_STATE_CORRUPT",
+            format!("persisted service state JSON is invalid: {e}"),
+        )
+    })?;
+    if parsed.version != SERVICE_STATE_VERSION {
+        return Err(ServiceError::fatal(
+            "SERVICE_STATE_VERSION_UNSUPPORTED",
+            format!("unsupported service state version {}", parsed.version),
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+pub fn save_service_state(
+    journal_path: &Path,
+    state: &PersistedServiceState,
+) -> Result<(), ServiceError> {
+    let path = service_state_file_path(journal_path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            ServiceError::fatal(
+                "SERVICE_STATE_WRITE_FAILED",
+                format!("failed to create state directory: {e}"),
+            )
+        })?;
+        let _ = restrict_path_owner_only(parent, true);
+    }
+    let payload = serde_json::to_string_pretty(state).map_err(|e| {
+        ServiceError::fatal(
+            "SERVICE_STATE_SERIALIZE_FAILED",
+            format!("failed to serialize service state: {e}"),
+        )
+    })?;
+
+    let tmp_path = path.with_extension("json.tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                ServiceError::fatal(
+                    "SERVICE_STATE_WRITE_FAILED",
+                    format!("failed to open temp service state file: {e}"),
+                )
+            })?;
+        f.write_all(payload.as_bytes()).map_err(|e| {
+            ServiceError::fatal(
+                "SERVICE_STATE_WRITE_FAILED",
+                format!("failed to write service state: {e}"),
+            )
+        })?;
+        f.sync_all().map_err(|e| {
+            ServiceError::fatal(
+                "SERVICE_STATE_WRITE_FAILED",
+                format!("failed to fsync service state: {e}"),
+            )
+        })?;
+    }
+    let _ = restrict_path_owner_only(&tmp_path, false);
+    fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        ServiceError::fatal(
+            "SERVICE_STATE_WRITE_FAILED",
+            format!("failed to atomically replace service state: {e}"),
+        )
+    })?;
+    let _ = restrict_path_owner_only(&path, false);
+    Ok(())
+}
+
+/// RSK-02: Securely zeroizes a regular file in-place (overwriting all bytes with zeros and
+/// calling `sync_all()`) before deleting it. Rejects symlinks to avoid following link targets.
+pub fn securely_zeroize_and_delete_file(path: &Path) -> Result<bool, ServiceError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(ServiceError::fatal(
+                "SECURE_DELETE_FAILED",
+                format!("failed to inspect {}: {e}", path.display()),
+            ))
+        }
+    };
+    if meta.file_type().is_symlink() {
+        fs::remove_file(path).map_err(|e| {
+            ServiceError::fatal(
+                "SECURE_DELETE_FAILED",
+                format!("failed to unlink symlink {}: {e}", path.display()),
+            )
+        })?;
+        return Ok(true);
+    }
+    if !meta.is_file() {
+        return Err(ServiceError::fatal(
+            "SECURE_DELETE_INVALID_TARGET",
+            format!("refusing to zeroize non-regular path {}", path.display()),
+        ));
+    }
+
+    let file_len = meta.len();
+    if file_len > 0 {
+        let mut f = OpenOptions::new().write(true).open(path).map_err(|e| {
+            ServiceError::fatal(
+                "SECURE_DELETE_FAILED",
+                format!("failed to open {} for zeroization: {e}", path.display()),
+            )
+        })?;
+        f.seek(SeekFrom::Start(0)).map_err(|e| {
+            ServiceError::fatal(
+                "SECURE_DELETE_FAILED",
+                format!("failed to seek {}: {e}", path.display()),
+            )
+        })?;
+        let mut zeros = [0u8; 4096];
+        let mut remaining = file_len;
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
+            f.write_all(&zeros[..chunk]).map_err(|e| {
+                ServiceError::fatal(
+                    "SECURE_DELETE_FAILED",
+                    format!("failed to overwrite {}: {e}", path.display()),
+                )
+            })?;
+            remaining -= chunk as u64;
+        }
+        zeros.zeroize();
+        f.sync_all().map_err(|e| {
+            ServiceError::fatal(
+                "SECURE_DELETE_FAILED",
+                format!("failed to sync zeroized {}: {e}", path.display()),
+            )
+        })?;
+    }
+    fs::remove_file(path).map_err(|e| {
+        ServiceError::fatal(
+            "SECURE_DELETE_FAILED",
+            format!("failed to delete {}: {e}", path.display()),
+        )
+    })?;
+    Ok(true)
+}
+
+/// RSK-02: Securely zeroizes and deletes `device-identities-v1/<digest>.key` files under
+/// the identity store root (and any distinct root referenced by `enrollment`).
+pub fn purge_device_identity_keys(
+    store_root: &Path,
+    enrollment: Option<&PersistedEnrollment>,
+) -> Result<usize, ServiceError> {
+    let mut roots = Vec::new();
+    if !store_root.as_os_str().is_empty() {
+        roots.push(store_root.to_path_buf());
+    }
+    if let Some(enr) = enrollment {
+        if !enr.identity_store_root.as_os_str().is_empty()
+            && !roots.iter().any(|r| r == &enr.identity_store_root)
+        {
+            roots.push(enr.identity_store_root.clone());
+        }
+    }
+
+    let mut purged = 0usize;
+    for root in roots {
+        let id_dir = root.join(IDENTITY_STORE_DIR_NAME);
+        let entries = match fs::read_dir(&id_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(ServiceError::fatal(
+                    "IDENTITY_KEY_PURGE_FAILED",
+                    format!("failed to enumerate {}: {e}", id_dir.display()),
+                ))
+            }
+        };
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                ServiceError::fatal(
+                    "IDENTITY_KEY_PURGE_FAILED",
+                    format!("failed to read identity directory entry: {e}"),
+                )
+            })?;
+            let path = entry.path();
+            let is_key_file = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("key"));
+            if is_key_file && securely_zeroize_and_delete_file(&path)? {
+                purged += 1;
+            }
+        }
+    }
+    Ok(purged)
+}
+
+/// RSK-05: Exclusive single-instance lock rejecting duplicate Agent launch or duplicate
+/// journal open. Uses both an in-process canonical-path registry and OS-level exclusivity
+/// (Windows Named Mutex + exclusive share mode on Windows; `flock(LOCK_EX | LOCK_NB)` on Unix).
+pub struct SingleInstanceGuard {
+    canonical_lock_path: PathBuf,
+    _lock_file: File,
+    #[cfg(windows)]
+    mutex_handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// Safety: `SingleInstanceGuard` owns its OS handles exclusively and releases them once in `Drop`.
+unsafe impl Send for SingleInstanceGuard {}
+unsafe impl Sync for SingleInstanceGuard {}
+
+static IN_PROCESS_LOCKS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn lock_registry() -> &'static Mutex<HashSet<PathBuf>> {
+    IN_PROCESS_LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn instance_lock_path(journal_path: &Path) -> PathBuf {
+    let mut os = journal_path.as_os_str().to_os_string();
+    os.push(".instance.lock");
+    PathBuf::from(os)
+}
+
+#[cfg(windows)]
+fn windows_mutex_name(canonical_lock_path: &Path) -> Vec<u16> {
+    let mut h = Sha256::new();
+    h.update(b"aiagent-device-single-instance-v1");
+    h.update(canonical_lock_path.to_string_lossy().as_bytes());
+    let digest = hex_digest(&h.finalize());
+    let name = format!("Local\\aiagent-device-service-{digest}");
+    name.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+impl SingleInstanceGuard {
+    pub fn acquire(journal_path: &Path) -> Result<Self, ServiceError> {
+        if journal_path.as_os_str().is_empty() || journal_path.is_dir() {
+            return Err(ServiceError::fatal(
+                "INVALID_JOURNAL_PATH",
+                "journal path must be a non-empty file path",
+            ));
+        }
+        if let Some(parent) = journal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                ServiceError::fatal(
+                    "INSTANCE_LOCK_FAILED",
+                    format!("failed to create journal directory: {e}"),
+                )
+            })?;
+            let _ = restrict_path_owner_only(parent, true);
+        }
+
+        let lock_path = instance_lock_path(journal_path);
+        let canonical = lock_path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(|p| p.join(lock_path.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| lock_path.clone());
+
+        {
+            let mut reg = lock_registry().lock().map_err(|_| {
+                ServiceError::fatal("INSTANCE_LOCK_POISONED", "instance lock registry poisoned")
+            })?;
+            if !reg.insert(canonical.clone()) {
+                return Err(ServiceError::fatal(
+                    "INSTANCE_ALREADY_RUNNING",
+                    "another device service instance already owns this journal",
+                ));
+            }
+        }
+
+        match Self::acquire_os_lock(&lock_path, &canonical) {
+            Ok(guard) => Ok(guard),
+            Err(err) => {
+                if let Ok(mut reg) = lock_registry().lock() {
+                    reg.remove(&canonical);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn acquire_os_lock(lock_path: &Path, canonical: &Path) -> Result<Self, ServiceError> {
+        use std::os::unix::io::AsRawFd;
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|e| {
+                ServiceError::fatal(
+                    "INSTANCE_LOCK_FAILED",
+                    format!("failed to open instance lockfile: {e}"),
+                )
+            })?;
+        let _ = restrict_path_owner_only(lock_path, false);
+
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let os_err = std::io::Error::last_os_error();
+            return Err(ServiceError::fatal(
+                "INSTANCE_ALREADY_RUNNING",
+                format!("instance lockfile already held by another process: {os_err}"),
+            ));
+        }
+
+        Ok(Self {
+            canonical_lock_path: canonical.to_path_buf(),
+            _lock_file: file,
+        })
+    }
+
+    #[cfg(windows)]
+    fn acquire_os_lock(lock_path: &Path, canonical: &Path) -> Result<Self, ServiceError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        let wide_name = windows_mutex_name(canonical);
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 1, wide_name.as_ptr()) };
+        if handle == 0 {
+            return Err(ServiceError::fatal(
+                "INSTANCE_LOCK_FAILED",
+                format!(
+                    "CreateMutexW failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(ServiceError::fatal(
+                "INSTANCE_ALREADY_RUNNING",
+                "Windows named mutex indicates another agent instance is already running",
+            ));
+        }
+
+        // Also open the lockfile with share_mode(0) to reject duplicate journal opens.
+        let file = match OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(lock_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(ServiceError::fatal(
+                    "INSTANCE_ALREADY_RUNNING",
+                    format!("exclusive journal lockfile unavailable: {e}"),
+                ));
+            }
+        };
+        let _ = restrict_path_owner_only(lock_path, false);
+
+        Ok(Self {
+            canonical_lock_path: canonical.to_path_buf(),
+            _lock_file: file,
+            mutex_handle: handle,
+        })
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self._lock_file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            unsafe {
+                ReleaseMutex(self.mutex_handle);
+                CloseHandle(self.mutex_handle);
+            }
+        }
+        if let Ok(mut reg) = lock_registry().lock() {
+            reg.remove(&self.canonical_lock_path);
+        }
+    }
+}
