@@ -9,6 +9,7 @@ use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke};
 pub enum NavUiIntent {
     CoreAction(Action),
     SwitchCenterToMessages,
+    SwitchCenterToDevice,
     SwitchCenterToSurfacePreview,
     ToggleRightPanelVisibility(bool),
     RequestThemeSwitch(String),
@@ -161,6 +162,11 @@ pub fn render_left_navigation_sidebar(
         let msg_btn = ui.selectable_label(!is_surface_preview, "Messages");
         if msg_btn.clicked() {
             intents.push(NavUiIntent::SwitchCenterToMessages);
+        }
+        let dev_btn = ui.selectable_label(false, "💻 Device");
+        attach_accesskit_label(&dev_btn, egui::Role::Button, true, "Open Device Panel");
+        if dev_btn.clicked() {
+            intents.push(NavUiIntent::SwitchCenterToDevice);
         }
         let ir_btn = ui.selectable_label(is_surface_preview, "IR Surface");
         if ir_btn.clicked() {

@@ -2,7 +2,11 @@ use crate::studio_panel::{
     StudioCommand, StudioCommandOutcome, StudioV2Command, StudioV2CommandOutcome,
     execute_studio_command, execute_studio_v2_command,
 };
-use client_core::SseIncomingEvent;
+use client_core::{
+    RemoteDeviceActionRequest, RemoteDeviceCapabilities, RemoteDeviceConsent,
+    RemoteDeviceControlAction, RemoteDeviceDetail, RemoteDeviceDispatch,
+    RemoteDevicePairingSession, RemoteDeviceSummary, SseIncomingEvent,
+};
 pub use client_runtime::{
     LiveSyncPayload, chat_sse_to_incoming_event, core_to_dto_message, dto_to_core_activity,
     dto_to_core_channel, dto_to_core_chat, dto_to_core_message, dto_to_core_note,
@@ -23,7 +27,10 @@ use client_transport::{
     DurableSseState, LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto,
     ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseDisconnectReason,
     SseReconnectPolicy, TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest,
-    UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto,
+    DeviceCapabilitiesDto, DeviceConsentDto, DeviceConsentUpdateRequestDto, DeviceDetailResponseDto,
+    DeviceDispatchDto, DevicePairApproveRequestDto, DevicePairStartRequestDto, DeviceSummaryDto,
+    RemoteDeviceTaskSubmitRequestDto, UpdateNoteRequest, UpdatePersonalChatRequest,
+    UpdateSpaceRequest, WatchDto,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -263,6 +270,50 @@ pub enum BridgeCommand {
         session_epoch: u64,
         command: StudioV2Command,
     },
+    FetchRemoteDevices {
+        session_epoch: u64,
+    },
+    FetchRemoteDeviceDetail {
+        session_epoch: u64,
+        device_id: String,
+    },
+    StartRemoteDevicePairing {
+        session_epoch: u64,
+        display_name: String,
+        origin: String,
+        device_id: Option<String>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    ApproveRemoteDevicePairing {
+        session_epoch: u64,
+        pairing_id: String,
+        verification_code: String,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    ControlRemoteDevice {
+        session_epoch: u64,
+        device_id: String,
+        control: RemoteDeviceControlAction,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    UpdateRemoteDeviceConsent {
+        session_epoch: u64,
+        device_id: String,
+        capability_kind: String,
+        granted: bool,
+        target_scope_json: String,
+        ttl_seconds: Option<u64>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    SubmitRemoteDeviceTask {
+        session_epoch: u64,
+        request: RemoteDeviceActionRequest,
+        idempotency_key: String,
+    },
     Shutdown,
 }
 
@@ -442,6 +493,54 @@ pub enum BridgeEvent {
         content_type: Option<String>,
         byte_length: usize,
     },
+    RemoteDevicesLoaded {
+        session_epoch: u64,
+        capabilities: Option<RemoteDeviceCapabilities>,
+        devices: Vec<RemoteDeviceSummary>,
+    },
+    RemoteDeviceDetailLoaded {
+        session_epoch: u64,
+        detail: RemoteDeviceDetail,
+    },
+    RemoteDevicePairingStarted {
+        session_epoch: u64,
+        logical_op_id: String,
+        pairing: RemoteDevicePairingSession,
+    },
+    RemoteDevicePairingApproved {
+        session_epoch: u64,
+        logical_op_id: String,
+        pairing_id: String,
+        device: RemoteDeviceSummary,
+    },
+    RemoteDeviceControlSettled {
+        session_epoch: u64,
+        logical_op_id: String,
+        device: RemoteDeviceSummary,
+    },
+    RemoteDeviceConsentUpdated {
+        session_epoch: u64,
+        logical_op_id: String,
+        device_id: String,
+        consent: RemoteDeviceConsent,
+    },
+    RemoteDeviceTaskAccepted {
+        session_epoch: u64,
+        logical_op_id: String,
+        device_id: String,
+        task_id: String,
+        run_id: Option<String>,
+    },
+    RemoteDeviceOperationOutcomeUnknown {
+        session_epoch: u64,
+        logical_op_id: String,
+        reason: String,
+    },
+    RemoteDeviceRequestFailed {
+        session_epoch: u64,
+        logical_op_id: Option<String>,
+        error: String,
+    },
     LoggedOut {
         session_epoch: u64,
     },
@@ -481,6 +580,15 @@ impl BridgeEvent {
             | Self::WatchesLoaded { session_epoch, .. }
             | Self::WatchCreated { session_epoch, .. }
             | Self::ArtifactDownloaded { session_epoch, .. }
+            | Self::RemoteDevicesLoaded { session_epoch, .. }
+            | Self::RemoteDeviceDetailLoaded { session_epoch, .. }
+            | Self::RemoteDevicePairingStarted { session_epoch, .. }
+            | Self::RemoteDevicePairingApproved { session_epoch, .. }
+            | Self::RemoteDeviceControlSettled { session_epoch, .. }
+            | Self::RemoteDeviceConsentUpdated { session_epoch, .. }
+            | Self::RemoteDeviceTaskAccepted { session_epoch, .. }
+            | Self::RemoteDeviceOperationOutcomeUnknown { session_epoch, .. }
+            | Self::RemoteDeviceRequestFailed { session_epoch, .. }
             | Self::LoggedOut { session_epoch, .. } => *session_epoch,
         }
     }
@@ -1616,6 +1724,285 @@ fn run_worker_loop(
                     ctx.request_repaint();
                 }
             }
+            BridgeCommand::FetchRemoteDevices { session_epoch } => {
+                if let Some(c) = &client {
+                    let caps = c
+                        .get_device_capabilities()
+                        .ok()
+                        .map(dto_to_core_remote_capabilities);
+                    match c.list_devices() {
+                        Ok(list) => {
+                            let devices = list
+                                .devices
+                                .into_iter()
+                                .map(dto_to_core_remote_device)
+                                .collect();
+                            let _ = event_tx.send(BridgeEvent::RemoteDevicesLoaded {
+                                session_epoch,
+                                capabilities: caps,
+                                devices,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: None,
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::FetchRemoteDeviceDetail {
+                session_epoch,
+                device_id,
+            } => {
+                if let Some(c) = &client {
+                    match c.get_device_detail(&device_id) {
+                        Ok(detail) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceDetailLoaded {
+                                session_epoch,
+                                detail: dto_to_core_remote_detail(detail),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: None,
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::StartRemoteDevicePairing {
+                session_epoch,
+                display_name,
+                origin,
+                device_id,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if let Some(c) = &client {
+                    let req = DevicePairStartRequestDto {
+                        device_id,
+                        display_name: display_name.clone(),
+                        origin: origin.clone(),
+                    };
+                    match c.start_device_pairing(&req, Some(&idempotency_key)) {
+                        Ok(resp) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDevicePairingStarted {
+                                session_epoch,
+                                logical_op_id,
+                                pairing: RemoteDevicePairingSession {
+                                    pairing_id: resp.pairing_id,
+                                    identity_id: resp.identity_id,
+                                    device_id: resp.device_id,
+                                    display_name,
+                                    origin,
+                                    pairing_token_hex: resp.pairing_token_hex,
+                                    expires_at: resp.expires_at,
+                                    state: "started".to_string(),
+                                },
+                            });
+                        }
+                        Err(e) if e.is_outcome_unknown() => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id,
+                                reason: e.to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ApproveRemoteDevicePairing {
+                session_epoch,
+                pairing_id,
+                verification_code,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if let Some(c) = &client {
+                    let req = DevicePairApproveRequestDto {
+                        pairing_id: pairing_id.clone(),
+                        verification_code,
+                    };
+                    match c.approve_device_pairing(&req, Some(&idempotency_key)) {
+                        Ok(resp) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDevicePairingApproved {
+                                session_epoch,
+                                logical_op_id,
+                                pairing_id: resp.pairing_id,
+                                device: dto_to_core_remote_device(resp.device),
+                            });
+                        }
+                        Err(e) if e.is_outcome_unknown() => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id,
+                                reason: e.to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ControlRemoteDevice {
+                session_epoch,
+                device_id,
+                control,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if let Some(c) = &client {
+                    let res = match control {
+                        RemoteDeviceControlAction::Pause => {
+                            c.pause_device(&device_id, Some(&idempotency_key))
+                        }
+                        RemoteDeviceControlAction::Resume => {
+                            c.resume_device(&device_id, Some(&idempotency_key))
+                        }
+                        RemoteDeviceControlAction::EmergencyStop => {
+                            c.emergency_stop_device(&device_id, Some(&idempotency_key))
+                        }
+                        RemoteDeviceControlAction::Revoke => {
+                            c.revoke_device(&device_id, Some(&idempotency_key))
+                        }
+                    };
+                    match res {
+                        Ok(env) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceControlSettled {
+                                session_epoch,
+                                logical_op_id,
+                                device: dto_to_core_remote_device(env.device),
+                            });
+                        }
+                        Err(e) if e.is_outcome_unknown() => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id,
+                                reason: e.to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::UpdateRemoteDeviceConsent {
+                session_epoch,
+                device_id,
+                capability_kind,
+                granted,
+                target_scope_json,
+                ttl_seconds,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if let Some(c) = &client {
+                    let target_scope = serde_json::from_str(&target_scope_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let req = DeviceConsentUpdateRequestDto {
+                        capability_kind,
+                        granted,
+                        target_scope,
+                        ttl_seconds,
+                    };
+                    match c.update_device_consent(&device_id, &req, Some(&idempotency_key)) {
+                        Ok(env) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceConsentUpdated {
+                                session_epoch,
+                                logical_op_id,
+                                device_id,
+                                consent: dto_to_core_remote_consent(env.consent),
+                            });
+                        }
+                        Err(e) if e.is_outcome_unknown() => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id,
+                                reason: e.to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(logical_op_id),
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::SubmitRemoteDeviceTask {
+                session_epoch,
+                request,
+                idempotency_key,
+            } => {
+                if let Some(c) = &client {
+                    let req_dto = RemoteDeviceTaskSubmitRequestDto {
+                        schema_version: "task_submit_command.v1".to_string(),
+                        goal: format!(
+                            "[device:{} capability:{}] {}",
+                            request.device_id, request.capability_kind, request.goal
+                        ),
+                        profile: request.profile.clone(),
+                        model: request.model.clone(),
+                        deadline_at: None,
+                    };
+                    match c.submit_remote_device_task(&req_dto, &idempotency_key) {
+                        Ok(resp) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceTaskAccepted {
+                                session_epoch,
+                                logical_op_id: request.logical_op_id,
+                                device_id: request.device_id,
+                                task_id: resp.task_id,
+                                run_id: resp.run_id,
+                            });
+                        }
+                        Err(e) if e.is_outcome_unknown() => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                session_epoch,
+                                logical_op_id: request.logical_op_id,
+                                reason: e.to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
+                                session_epoch,
+                                logical_op_id: Some(request.logical_op_id),
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
             BridgeCommand::Logout { session_epoch } => {
                 if let Some(cancel) = active_sse_cancel.take() {
                     cancel.store(true, Ordering::SeqCst);
@@ -1631,6 +2018,83 @@ fn run_worker_loop(
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+fn dto_to_core_remote_capabilities(dto: DeviceCapabilitiesDto) -> RemoteDeviceCapabilities {
+    RemoteDeviceCapabilities {
+        state: dto.state,
+        enabled: dto.enabled,
+        reason: dto.reason,
+        real_drivers_flag_enabled: dto.real_drivers_flag_enabled,
+        management_available: dto.management_available,
+        profile: dto.profile,
+        real_drivers_default_off: dto.real_drivers_default_off,
+        real_drivers_wired: dto.real_drivers_wired,
+        mode: dto.mode,
+        production_ready: dto.production_ready,
+    }
+}
+
+fn dto_to_core_remote_device(dto: DeviceSummaryDto) -> RemoteDeviceSummary {
+    RemoteDeviceSummary {
+        device_id: dto.device_id,
+        identity_id: dto.identity_id,
+        display_name: dto.display_name,
+        origin: dto.origin,
+        device_claim_epoch: dto.device_claim_epoch,
+        connection_generation: dto.connection_generation,
+        revocation_generation: dto.revocation_generation,
+        online: dto.online,
+        paused: dto.paused,
+        emergency_stopped: dto.emergency_stopped,
+        revoked: dto.revoked,
+        last_seen_at: dto.last_seen_at,
+        updated_at: dto.updated_at,
+    }
+}
+
+fn dto_to_core_remote_consent(dto: DeviceConsentDto) -> RemoteDeviceConsent {
+    RemoteDeviceConsent {
+        capability_kind: dto.capability_kind,
+        granted: dto.granted,
+        target_scope_json: dto.target_scope.to_string(),
+        consent_version: dto.consent_version,
+        expires_at: dto.expires_at,
+        revoked_at: dto.revoked_at,
+        updated_at: dto.updated_at,
+    }
+}
+
+fn dto_to_core_remote_dispatch(dto: DeviceDispatchDto) -> RemoteDeviceDispatch {
+    RemoteDeviceDispatch {
+        dispatch_id: dto.dispatch_id,
+        tool_intent_id: dto.tool_intent_id,
+        operation: dto.operation,
+        status: dto.status,
+        window_identity: dto.window_identity,
+        window_generation: dto.window_generation,
+        receipt_ref: dto.receipt_ref,
+        expires_at: dto.expires_at,
+        created_at: dto.created_at,
+        updated_at: dto.updated_at,
+    }
+}
+
+fn dto_to_core_remote_detail(dto: DeviceDetailResponseDto) -> RemoteDeviceDetail {
+    RemoteDeviceDetail {
+        device: dto_to_core_remote_device(dto.device),
+        consents: dto
+            .consents
+            .into_iter()
+            .map(dto_to_core_remote_consent)
+            .collect(),
+        dispatches: dto
+            .dispatches
+            .into_iter()
+            .map(dto_to_core_remote_dispatch)
+            .collect(),
+        unknown_count: dto.unknown_count,
     }
 }
 

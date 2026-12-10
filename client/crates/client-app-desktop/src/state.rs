@@ -4,6 +4,7 @@ use crate::activity_panel::{
 use crate::artifact_panel::{ArtifactPanelState, render_artifact_panel};
 use crate::chat_view::{ChatUiIntent, ChatViewUiState, render_chat_center_panel};
 use crate::cli::CliConfig;
+use crate::device_panel::{DevicePanelAction, DevicePanelState, render_device_panel};
 use crate::fonts::LoadedFontInfo;
 use crate::ime_clipboard::{
     DesktopImeController, DroppedAttachmentInput, KeyboardNavCommand, collect_dropped_attachments,
@@ -23,7 +24,7 @@ use crate::product_bridge::{
 use crate::sample_data::{build_offline_dataset, sample_preview_surface};
 use crate::shell::{
     DesktopPlatformV2ShellState, DesktopShellRenderTelemetry, render_desktop_platform_v2_shell,
-    render_desktop_slot, render_trusted_desktop_shell_bar,
+    render_desktop_slot, render_trusted_desktop_shell_bar_with_device_stop,
 };
 use crate::studio_panel::{DesktopStudioV2Controller, StudioPanelState};
 use crate::virtualizer::MessageVirtualizer;
@@ -61,6 +62,7 @@ pub enum CenterView {
     Artifacts,
     Studio,
     WorkspaceLinks,
+    Device,
     SurfacePreview,
 }
 
@@ -111,6 +113,7 @@ pub struct DesktopAppState {
     pub observe_panel: ObservePanelState,
     pub artifact_panel: ArtifactPanelState,
     pub workspace_links: WorkspaceLinksState,
+    pub device_panel: DevicePanelState,
     pub studio_panel: StudioPanelState,
     pub platform_v2_shell: DesktopPlatformV2ShellState,
     pub studio_v2: DesktopStudioV2Controller,
@@ -314,6 +317,11 @@ impl DesktopAppState {
                 wl.set_trusted_server_url(effective_server_url.as_deref());
                 wl
             },
+            device_panel: {
+                let mut dp = DevicePanelState::default();
+                dp.sync_ui_identity(None, effective_server_url.clone());
+                dp
+            },
             studio_panel: StudioPanelState::default(),
             platform_v2_shell: DesktopPlatformV2ShellState::default(),
             studio_v2: DesktopStudioV2Controller::default(),
@@ -402,6 +410,10 @@ impl DesktopAppState {
                 self.shell_state.auth_status = AuthStatus::Authenticated {
                     principal_label: payload.auth_label.clone(),
                 };
+                self.device_panel.sync_ui_identity(
+                    Some(payload.auth_label.clone()),
+                    self.active_server_url.clone(),
+                );
                 self.shell_state.pending_approval = derive_pending_approval(&payload.activity);
 
                 self.chats = payload.chats.clone();
@@ -840,8 +852,142 @@ impl DesktopAppState {
                 self.status_notice =
                     format!("Downloaded artifact '{artifact_id}' ({byte_length} bytes).");
             }
+            BridgeEvent::RemoteDevicesLoaded {
+                session_epoch,
+                capabilities,
+                devices,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDevicesLoaded {
+                    session_epoch,
+                    capabilities,
+                    devices,
+                    now_ms,
+                });
+                self.status_notice = "Remote Windows PCs refreshed.".to_string();
+            }
+            BridgeEvent::RemoteDeviceDetailLoaded {
+                session_epoch,
+                detail,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDeviceDetailLoaded {
+                    session_epoch,
+                    detail,
+                    now_ms,
+                });
+            }
+            BridgeEvent::RemoteDevicePairingStarted {
+                session_epoch,
+                logical_op_id,
+                pairing,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDevicePairingStarted {
+                    session_epoch,
+                    logical_op_id,
+                    pairing,
+                    now_ms,
+                });
+                self.status_notice = "Server-side remote device pairing started.".to_string();
+            }
+            BridgeEvent::RemoteDevicePairingApproved {
+                session_epoch,
+                logical_op_id,
+                pairing_id,
+                device,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDevicePairingApproved {
+                    session_epoch,
+                    logical_op_id,
+                    pairing_id,
+                    device,
+                    now_ms,
+                });
+                self.status_notice = "Remote device pairing approved.".to_string();
+            }
+            BridgeEvent::RemoteDeviceControlSettled {
+                session_epoch,
+                logical_op_id,
+                device,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDeviceControlSettled {
+                    session_epoch,
+                    logical_op_id,
+                    device,
+                    now_ms,
+                });
+                self.status_notice = "Remote device control command settled.".to_string();
+            }
+            BridgeEvent::RemoteDeviceConsentUpdated {
+                session_epoch,
+                logical_op_id,
+                device_id,
+                consent,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDeviceConsentUpdated {
+                    session_epoch,
+                    logical_op_id,
+                    device_id,
+                    consent,
+                    now_ms,
+                });
+                self.status_notice = "Remote device consent updated.".to_string();
+            }
+            BridgeEvent::RemoteDeviceTaskAccepted {
+                session_epoch,
+                logical_op_id,
+                device_id,
+                task_id,
+                run_id,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDeviceTaskAccepted {
+                    session_epoch,
+                    logical_op_id,
+                    device_id,
+                    task_id: task_id.clone(),
+                    run_id,
+                    now_ms,
+                });
+                self.status_notice =
+                    format!("Remote device task '{task_id}' submitted via Sentinel/Approval.");
+            }
+            BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                session_epoch,
+                logical_op_id,
+                reason,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDeviceOperationOutcomeUnknown {
+                    session_epoch,
+                    logical_op_id,
+                    reason: reason.clone(),
+                    now_ms,
+                });
+                self.status_notice = format!("Remote device operation outcome unknown: {reason}");
+            }
+            BridgeEvent::RemoteDeviceRequestFailed {
+                session_epoch,
+                logical_op_id,
+                error,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::RemoteDeviceRequestFailed {
+                    session_epoch,
+                    logical_op_id,
+                    error: error.clone(),
+                    now_ms,
+                });
+                self.status_notice = format!("Remote device request failed: {error}");
+            }
             BridgeEvent::LoggedOut { .. } => {
                 self.studio_v2.purge_on_logout();
+        self.device_panel.purge_on_logout();
+                self.device_panel.purge_on_logout();
                 self.platform_v2_shell.form_store.clear();
                 self.platform_v2_shell.scoped_surface_states.clear();
                 self.platform_v2_shell.message_scoped_bindings.clear();
@@ -1032,16 +1178,115 @@ impl DesktopAppState {
                 self.status_notice =
                     "Studio lifecycle effect routed via Studio panel gateway.".to_string();
             }
-            Effect::FetchRemoteDevices { .. }
-            | Effect::FetchRemoteDeviceDetail { .. }
-            | Effect::StartRemoteDevicePairing { .. }
-            | Effect::ApproveRemoteDevicePairing { .. }
-            | Effect::ControlRemoteDevice { .. }
-            | Effect::UpdateRemoteDeviceConsent { .. }
-            | Effect::SubmitRemoteDeviceTask { .. } => {
-                self.status_notice =
-                    "Remote Windows device action routed via server /v1/devices/* gateway."
-                        .to_string();
+            Effect::FetchRemoteDevices { session_epoch } => {
+                if self.is_live_mode {
+                    self.bridge
+                        .send(BridgeCommand::FetchRemoteDevices { session_epoch });
+                } else {
+                    self.status_notice =
+                        "Remote Windows device refresh requires a live backend connection (--server)."
+                            .to_string();
+                }
+            }
+            Effect::FetchRemoteDeviceDetail {
+                session_epoch,
+                device_id,
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::FetchRemoteDeviceDetail {
+                        session_epoch,
+                        device_id,
+                    });
+                }
+            }
+            Effect::StartRemoteDevicePairing {
+                session_epoch,
+                display_name,
+                origin,
+                device_id,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::StartRemoteDevicePairing {
+                        session_epoch,
+                        display_name,
+                        origin,
+                        device_id,
+                        idempotency_key,
+                        logical_op_id,
+                    });
+                }
+            }
+            Effect::ApproveRemoteDevicePairing {
+                session_epoch,
+                pairing_id,
+                verification_code,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::ApproveRemoteDevicePairing {
+                        session_epoch,
+                        pairing_id,
+                        verification_code,
+                        idempotency_key,
+                        logical_op_id,
+                    });
+                }
+            }
+            Effect::ControlRemoteDevice {
+                session_epoch,
+                device_id,
+                control,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::ControlRemoteDevice {
+                        session_epoch,
+                        device_id,
+                        control,
+                        idempotency_key,
+                        logical_op_id,
+                    });
+                }
+            }
+            Effect::UpdateRemoteDeviceConsent {
+                session_epoch,
+                device_id,
+                capability_kind,
+                granted,
+                target_scope_json,
+                ttl_seconds,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::UpdateRemoteDeviceConsent {
+                        session_epoch,
+                        device_id,
+                        capability_kind,
+                        granted,
+                        target_scope_json,
+                        ttl_seconds,
+                        idempotency_key,
+                        logical_op_id,
+                    });
+                }
+            }
+            Effect::SubmitRemoteDeviceTask {
+                session_epoch,
+                request,
+                idempotency_key,
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::SubmitRemoteDeviceTask {
+                        session_epoch,
+                        request,
+                        idempotency_key,
+                    });
+                }
             }
         }
     }
@@ -1106,9 +1351,45 @@ impl DesktopAppState {
         }
     }
 
+    /// Invokes the Trusted Shell Emergency Stop path (fail-closed if local IPC is unreachable).
+    pub fn trigger_trusted_shell_emergency_stop(&mut self, reason: &str) -> crate::device_panel::LocalStopStatus {
+        self.bridge.send(BridgeCommand::CloseChannelSse);
+        let outcome = self.device_panel.trigger_trusted_shell_local_stop(reason);
+        match &outcome {
+            crate::device_panel::LocalStopStatus::Stopped { .. } => {
+                self.shell_state.emergency_stop_active = true;
+                self.status_notice =
+                    "Local Emergency Stop confirmed by local device service.".to_string();
+            }
+            crate::device_panel::LocalStopStatus::Unreachable { reason } => {
+                // Fail-closed: NEVER claim Stopped when IPC is unreachable.
+                self.shell_state.emergency_stop_active = false;
+                self.status_notice = format!(
+                    "{}: {reason}",
+                    self.device_panel.locale.text(
+                        crate::device_panel::UNREACHABLE_STOP_WARNING_EN,
+                        crate::device_panel::UNREACHABLE_STOP_WARNING_JA,
+                    )
+                );
+            }
+            crate::device_panel::LocalStopStatus::OfflineNotRunning => {
+                self.shell_state.emergency_stop_active = !self.shell_state.emergency_stop_active;
+                self.status_notice = if self.shell_state.emergency_stop_active {
+                    "Local Emergency Stop active — live polling halted (Local Agent Off in UiOnly mode)"
+                        .to_string()
+                } else {
+                    "Local Emergency Stop cleared (UiOnly mode)".to_string()
+                };
+            }
+            crate::device_panel::LocalStopStatus::Idle => {}
+        }
+        outcome
+    }
+
     pub fn render_ui(&mut self, ui: &mut egui::Ui) -> FrameTelemetry {
         self.poll_live_sync();
         let ctx = ui.ctx().clone();
+        let _ = self.device_panel.drain_ui_events(&ctx, 16);
         let now_ms = self.now_ms();
         let mut telemetry = FrameTelemetry::default();
 
@@ -1157,24 +1438,16 @@ impl DesktopAppState {
                     .inner_margin(Margin::symmetric(8, 6)),
             )
             .show(ui, |ui| {
-                let shell_tel = render_trusted_desktop_shell_bar(
+                let shell_tel = render_trusted_desktop_shell_bar_with_device_stop(
                     ui,
                     &self.shell_state,
                     &self.invariants,
                     self.trusted_web_url.as_deref(),
+                    Some(&self.device_panel.local_stop_status),
+                    self.device_panel.locale,
                 );
                 if shell_tel.shell_events.stop_clicked {
-                    self.shell_state.emergency_stop_active =
-                        !self.shell_state.emergency_stop_active;
-                    if self.shell_state.emergency_stop_active {
-                        self.bridge.send(BridgeCommand::CloseChannelSse);
-                        self.status_notice =
-                            "Local Emergency Stop active — live polling halted (Web approval/stop remains authoritative)"
-                                .to_string();
-                    } else {
-                        self.status_notice =
-                            "Local Emergency Stop cleared (read-only preview)".to_string();
-                    }
+                    let _ = self.trigger_trusted_shell_emergency_stop("trusted_shell_bar_click");
                 }
                 if shell_tel.shell_events.approve_clicked.is_some()
                     || shell_tel.shell_events.reject_clicked.is_some()
@@ -1268,6 +1541,7 @@ impl DesktopAppState {
                         ("Artifacts", CenterView::Artifacts),
                         ("Studio", CenterView::Studio),
                         ("Workspace", CenterView::WorkspaceLinks),
+                        ("Device", CenterView::Device),
                         ("Preview", CenterView::SurfacePreview),
                     ] {
                         if ui.selectable_label(self.center_view == target, label).clicked() {
@@ -1522,6 +1796,105 @@ impl DesktopAppState {
                             }
                         }
                     }
+                    CenterView::Device => {
+                        let dev_tel = render_device_panel(
+                            ui,
+                            &mut self.device_panel,
+                            &self.core.remote_devices,
+                            &self.theme,
+                            &self.invariants,
+                        );
+                        for act in dev_tel.actions {
+                            match act {
+                                DevicePanelAction::RemoteRefreshDevices => {
+                                    self.dispatch_core_action(Action::RemoteDevicesRefreshRequested);
+                                }
+                                DevicePanelAction::RemoteSelectDevice { device_id } => {
+                                    self.dispatch_core_action(Action::RemoteDeviceDetailRequested {
+                                        device_id,
+                                    });
+                                }
+                                DevicePanelAction::RemoteStartPairing {
+                                    display_name,
+                                    origin,
+                                } => {
+                                    let op_id = self.next_logical_op_id("rdev-pair-start");
+                                    self.dispatch_core_action(
+                                        Action::RemoteDeviceStartPairingRequested {
+                                            display_name,
+                                            origin,
+                                            device_id: None,
+                                            logical_op_id: op_id,
+                                            now_ms,
+                                        },
+                                    );
+                                }
+                                DevicePanelAction::RemoteApprovePairing {
+                                    pairing_id,
+                                    verification_code,
+                                } => {
+                                    let op_id = self.next_logical_op_id("rdev-pair-approve");
+                                    self.dispatch_core_action(
+                                        Action::RemoteDeviceApprovePairingRequested {
+                                            pairing_id,
+                                            verification_code,
+                                            logical_op_id: op_id,
+                                            now_ms,
+                                        },
+                                    );
+                                }
+                                DevicePanelAction::RemoteControlDevice { device_id, control } => {
+                                    let op_id = self.next_logical_op_id("rdev-ctrl");
+                                    self.dispatch_core_action(
+                                        Action::RemoteDeviceControlRequested {
+                                            device_id,
+                                            control,
+                                            logical_op_id: op_id,
+                                            now_ms,
+                                        },
+                                    );
+                                }
+                                DevicePanelAction::RemoteUpdateConsent {
+                                    device_id,
+                                    capability_kind,
+                                    granted,
+                                    target_scope_json,
+                                } => {
+                                    let op_id = self.next_logical_op_id("rdev-consent");
+                                    self.dispatch_core_action(
+                                        Action::RemoteDeviceConsentUpdateRequested {
+                                            device_id,
+                                            capability_kind,
+                                            granted,
+                                            target_scope_json,
+                                            ttl_seconds: None,
+                                            logical_op_id: op_id,
+                                            now_ms,
+                                        },
+                                    );
+                                }
+                                DevicePanelAction::RemoteSubmitTask { mut request } => {
+                                    request.logical_op_id =
+                                        self.next_logical_op_id("rdev-task");
+                                    request.require_server_approval = true;
+                                    self.dispatch_core_action(Action::RemoteDeviceTaskSubmitted {
+                                        request,
+                                        now_ms,
+                                    });
+                                }
+                                local_act => {
+                                    if let Err(err) = self.device_panel.apply_local_action(local_act)
+                                    {
+                                        self.status_notice = err;
+                                    } else if let Some(msg) =
+                                        &self.device_panel.inline_status_message
+                                    {
+                                        self.status_notice = msg.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     CenterView::SurfacePreview => {
                         ScrollArea::vertical().show(ui, |ui| {
                             let out = SurfaceRenderer::render_or_fallback(
@@ -1769,6 +2142,7 @@ impl DesktopAppState {
                     self.sync_messages_from_core();
                 }
                 NavUiIntent::SwitchCenterToMessages => self.center_view = CenterView::Messages,
+                NavUiIntent::SwitchCenterToDevice => self.center_view = CenterView::Device,
                 NavUiIntent::SwitchCenterToSurfacePreview => {
                     self.center_view = CenterView::SurfacePreview;
                 }
@@ -1980,6 +2354,8 @@ impl DesktopAppState {
                 }
                 ChatUiIntent::LoginWithServerAndToken { server_url, token } => {
                     self.active_server_url = Some(server_url.clone());
+                    self.device_panel
+                        .sync_ui_identity(None, Some(server_url.clone()));
                     self.last_bearer_token = Some(token.clone());
                     self.trusted_web_url = OriginConfig::parse(&server_url)
                         .ok()
