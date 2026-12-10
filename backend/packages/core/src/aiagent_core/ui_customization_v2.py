@@ -3128,7 +3128,7 @@ class InMemoryUiCustomizationV2Store:
                     expires_at=datetime.fromtimestamp(exp_ts, tz=UTC).isoformat(),
                 )
             has_proof_payload = isinstance(non_execution_proof, Mapping) and len(non_execution_proof) > 0
-            if not proven_not_executed or (current_state == "IN_PROGRESS" and not has_proof_payload):
+            if not proven_not_executed or not has_proof_payload:
                 raise UiCustomizationV2Error(
                     "NON_EXECUTION_PROOF_REQUIRED",
                     409,
@@ -5499,7 +5499,7 @@ class PostgresUiCustomizationV2Store:
                     rec["sideEffects"] = copy.deepcopy(side_effects)
             else:
                 has_proof_payload = isinstance(non_execution_proof, Mapping) and len(non_execution_proof) > 0
-                if not proven_not_executed or (current_state == "IN_PROGRESS" and not has_proof_payload):
+                if not proven_not_executed or not has_proof_payload:
                     raise UiCustomizationV2Error(
                         "NON_EXECUTION_PROOF_REQUIRED",
                         409,
@@ -5660,7 +5660,7 @@ class PostgresUiCustomizationV2Store:
                     "channelId": None,
                 }
 
-            escaped_op = op_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            escaped_op = op_id.replace("!", "!!").replace("%", "!%").replace("_", "!_")
             like_pattern = f"ctx-compact:%:{escaped_op}"
             with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
                 self._set_owner_rls(cur, scope)
@@ -5669,11 +5669,12 @@ class PostgresUiCustomizationV2Store:
                     SELECT operation_name, operation_key, response_http_status, response_json, completed_at, created_at
                     FROM agent.api_idempotency
                     WHERE tenant_id = %s AND actor_user_id = %s
-                      AND (operation_key LIKE %s ESCAPE '\' OR operation_key = %s)
+                      AND operation_name = 'task.submit'
+                      AND operation_key LIKE %s ESCAPE '!'
                     ORDER BY created_at DESC
                     LIMIT 1
                     """,
-                    (scope.tenant_id, scope.user_id, like_pattern, op_id),
+                    (scope.tenant_id, scope.user_id, like_pattern),
                 )
                 task_row = cur.fetchone()
 

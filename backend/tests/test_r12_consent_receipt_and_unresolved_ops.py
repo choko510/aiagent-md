@@ -1048,8 +1048,8 @@ def test_r12_p1_1_reconcile_never_overwrites_completed_and_guards_active_in_prog
     """[P1-1] Regression test (InMemory + live PG15):
     - Calling reconcile_idempotency_record(..., outcome="RECONCILED_NOT_EXECUTED") after a row
       has transitioned to COMPLETED MUST NEVER overwrite COMPLETED (preserves envelope & downstreamCommitted).
-    - Active IN_PROGRESS rows (< IN_PROGRESS_RECONCILE_MIN_AGE_S) cannot be prematurely marked
-      RECONCILED_NOT_EXECUTED (409 OPERATION_STILL_IN_PROGRESS).
+    - Active IN_PROGRESS and OUTCOME_UNKNOWN rows cannot be marked RECONCILED_NOT_EXECUTED
+      without authoritative non-execution proof (409 NON_EXECUTION_PROOF_REQUIRED).
     """
     scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
     p_sha = canonical_sha256({"text": "hello"})
@@ -1184,6 +1184,18 @@ def test_r12_p1_1_reconcile_never_overwrites_completed_and_guards_active_in_prog
             )
         assert exc_unk_proof.value.http_status == 409
         assert exc_unk_proof.value.code == "NON_EXECUTION_PROOF_REQUIRED"
+
+        with pytest.raises(UiCustomizationV2Error) as exc_unk_no_payload:
+            pg_store.reconcile_idempotency_record(
+                scope,
+                extension_id="ext.quick-prompts",
+                idempotency_key=op_unk,
+                outcome="RECONCILED_NOT_EXECUTED",
+                proven_not_executed=True,
+                non_execution_proof=None,
+            )
+        assert exc_unk_no_payload.value.http_status == 409
+        assert exc_unk_no_payload.value.code == "NON_EXECUTION_PROOF_REQUIRED"
 
         unk_rec = pg_store.reconcile_idempotency_record(
             scope,
@@ -1873,7 +1885,7 @@ def test_hf02_multi_side_effect_context_compact_reconciliation_pg15(
                     tenant_id, actor_user_id, operation_name, operation_key, request_sha256,
                     response_http_status, response_json, completed_at, expires_at
                 )
-                VALUES (%s, %s, 'tasks.create', %s, %s, 200, %s::jsonb, now(), now() + interval '1 day')
+                VALUES (%s, %s, 'task.submit', %s, %s, 200, %s::jsonb, now(), now() + interval '1 day')
                 """,
                 (
                     scope.tenant_id,
@@ -1899,7 +1911,7 @@ def test_hf02_multi_side_effect_context_compact_reconciliation_pg15(
         assert se_by_kind["compact_summary_message"]["status"] == "ABSENT"
 
         # --- 2. Full commit: BOTH task in agent.api_idempotency AND summary message in agent.ui_messages ---
-        op_full = f"op-hf02-full-{secrets.token_hex(4)}"
+        op_full = f"op_hf02_full%100_{secrets.token_hex(4)}"
         pg_store.acquire_idempotency(
             scope,
             extension_id="ext.context-meter",
@@ -1917,7 +1929,7 @@ def test_hf02_multi_side_effect_context_compact_reconciliation_pg15(
                     tenant_id, actor_user_id, operation_name, operation_key, request_sha256,
                     response_http_status, response_json, completed_at, expires_at
                 )
-                VALUES (%s, %s, 'tasks.create', %s, %s, 200, %s::jsonb, now(), now() + interval '1 day')
+                VALUES (%s, %s, 'task.submit', %s, %s, 200, %s::jsonb, now(), now() + interval '1 day')
                 """,
                 (
                     scope.tenant_id,
@@ -1997,5 +2009,72 @@ def test_hf02_multi_side_effect_context_compact_reconciliation_pg15(
         assert rec_none["nonExecutionProof"]["source"] == "compact_coordinator"
         assert len(rec_none["sideEffects"]) == 2
         assert all(se["status"] == "PROVEN_NOT_EXECUTED" for se in rec_none["sideEffects"])
+
+        # --- 4. Reverse partial commit (summary message COMMITTED, compact task ABSENT)
+        #        plus unrelated api_idempotency row with same bare operationId MUST NOT falsely match ---
+        op_rev = f"op_hf02_rev_{secrets.token_hex(4)}"
+        pg_store.acquire_idempotency(
+            scope,
+            extension_id="ext.context-meter",
+            idempotency_key=op_rev,
+            capability_id="context.compact.run",
+            payload_sha256=p_sha,
+            artifact_sha256=cm_sha,
+        )
+        rev_msg_id = uuid7()
+        with dbs["owner"].tx() as c:
+            ch_row = c.execute(
+                "SELECT space_id FROM agent.ui_channels WHERE id = %s",
+                (channel_id,),
+            ).fetchone()
+            assert ch_row is not None
+            c.execute(
+                """
+                INSERT INTO agent.ui_messages (
+                    id, space_id, channel_id, tenant_id, owner_user_id, workspace_id, role, content, idempotency_key
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, 'system', '[Context compacted rev]', %s)
+                """,
+                (
+                    rev_msg_id,
+                    str(ch_row["space_id"]),
+                    channel_id,
+                    scope.tenant_id,
+                    scope.user_id,
+                    scope.workspace_id,
+                    f"compact:{op_rev}",
+                ),
+            )
+            # Unrelated API operation sharing bare operation_key MUST be ignored
+            c.execute(
+                """
+                INSERT INTO agent.api_idempotency (
+                    tenant_id, actor_user_id, operation_name, operation_key, request_sha256,
+                    response_http_status, response_json, completed_at, expires_at
+                )
+                VALUES (%s, %s, 'memory.write', %s, %s, 200, %s::jsonb, now(), now() + interval '1 day')
+                """,
+                (
+                    scope.tenant_id,
+                    scope.user_id,
+                    op_rev,
+                    p_sha,
+                    json.dumps({"taskId": "unrelated-memory-op"}),
+                ),
+            )
+
+        rec_rev = disp_pg.reconcile_unresolved_operation(
+            scope,
+            extension_id="ext.context-meter",
+            idempotency_key=op_rev,
+            mark_not_executed_if_absent=True,
+        )
+        assert rec_rev["status"] == "IN_PROGRESS"
+        assert rec_rev["reconciliationStatus"] == "PARTIAL_SIDE_EFFECTS_UNRESOLVED"
+        assert rec_rev["nonExecutionProofRequired"] is True
+        rev_se = {se["kind"]: se for se in rec_rev["sideEffects"]}
+        assert rev_se["compact_summary_message"]["status"] == "COMMITTED"
+        assert rev_se["compact_summary_message"]["resourceId"] == rev_msg_id
+        assert rev_se["compact_task"]["status"] == "ABSENT"
     finally:
         api_db.close()
