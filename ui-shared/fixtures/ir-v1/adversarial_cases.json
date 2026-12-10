@@ -1,0 +1,879 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "adversarial_cases",
+  "description": "Canonical IR v1 adversarial & boundary negative test vectors covering all 15 v8 adversarial_ir_cases plus raw JSON/IEEE-754/budget/URL/binding/theme/action-intent vectors (CUI-T01, CUI-T02, CUI-T05, CUI-T06).",
+  "limits": {
+    "maxSnapshotBytesUtf8": 262144,
+    "maxNodes": 256,
+    "maxDepth": 16,
+    "maxChildrenPerNode": 64,
+    "maxStringBytesUtf8": 8192,
+    "maxDataModelBytesUtf8": 262144,
+    "maxTableRows": 500,
+    "maxChartPoints": 1000
+  },
+  "cases": [
+    {
+      "caseId": "IR-ADV-01",
+      "category": "unknown_kind",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNKNOWN_NODE_KIND",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-unknown-kind",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "安全な代替テキストを表示します。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["evil"] },
+          { "id": "evil", "kind": "RawHtmlEmbed", "props": { "html": "<script>alert(1)</script>" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-02",
+      "category": "unknown_version",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "INVALID_SCHEMA_VERSION",
+      "input": {
+        "schemaVersion": 99,
+        "catalog": "untrusted.arbitrary.v9",
+        "surfaceId": "adv-bad-version",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "未対応バージョンのためテキスト要約のみ表示します。",
+        "nodes": [
+          { "id": "root", "kind": "Text", "props": { "text": "hello" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-03",
+      "category": "duplicate_node_id",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "DUPLICATE_NODE_ID",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-dup-id",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "重複IDを検出したため表示を拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["dup"] },
+          { "id": "dup", "kind": "Text", "props": { "text": "first" } },
+          { "id": "dup", "kind": "Text", "props": { "text": "second" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-04",
+      "category": "graph_cycle",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "CYCLE_DETECTED",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-cycle",
+        "revision": 1,
+        "root": "n0",
+        "fallbackText": "循環参照を検出しました。",
+        "nodes": [
+          { "id": "n0", "kind": "Column", "children": ["n1"] },
+          { "id": "n1", "kind": "Column", "children": ["n2"] },
+          { "id": "n2", "kind": "Column", "children": ["n0"] }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-05",
+      "category": "shared_parent_amplification",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01", "CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "SHARED_PARENT_FORBIDDEN",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-dag-shared",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "共有ノードによる描画増幅を拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["left", "right"] },
+          { "id": "left", "kind": "Card", "children": ["shared"] },
+          { "id": "right", "kind": "Card", "children": ["shared"] },
+          { "id": "shared", "kind": "Text", "props": { "text": "shared child" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-06",
+      "category": "depth_exceeds_16",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01", "CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "MAX_DEPTH_EXCEEDED",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-depth-17",
+        "revision": 1,
+        "root": "d0",
+        "fallbackText": "階層上限(16)を超過しました。",
+        "nodes": [
+          { "id": "d0", "kind": "Column", "children": ["d1"] },
+          { "id": "d1", "kind": "Column", "children": ["d2"] },
+          { "id": "d2", "kind": "Column", "children": ["d3"] },
+          { "id": "d3", "kind": "Column", "children": ["d4"] },
+          { "id": "d4", "kind": "Column", "children": ["d5"] },
+          { "id": "d5", "kind": "Column", "children": ["d6"] },
+          { "id": "d6", "kind": "Column", "children": ["d7"] },
+          { "id": "d7", "kind": "Column", "children": ["d8"] },
+          { "id": "d8", "kind": "Column", "children": ["d9"] },
+          { "id": "d9", "kind": "Column", "children": ["d10"] },
+          { "id": "d10", "kind": "Column", "children": ["d11"] },
+          { "id": "d11", "kind": "Column", "children": ["d12"] },
+          { "id": "d12", "kind": "Column", "children": ["d13"] },
+          { "id": "d13", "kind": "Column", "children": ["d14"] },
+          { "id": "d14", "kind": "Column", "children": ["d15"] },
+          { "id": "d15", "kind": "Column", "children": ["d16"] },
+          { "id": "d16", "kind": "Text", "props": { "text": "depth 17 leaf" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-07",
+      "category": "node_count_exceeds_256",
+      "target": "surface",
+      "inputMode": "generator",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "MAX_NODES_EXCEEDED",
+      "generatorSpec": {
+        "kind": "flat_children",
+        "rootId": "root",
+        "rootKind": "Column",
+        "childCount": 256,
+        "totalNodes": 257,
+        "childKind": "Text",
+        "childIdPrefix": "n"
+      }
+    },
+    {
+      "caseId": "IR-ADV-08",
+      "category": "non_finite_number_tokens",
+      "target": "surface",
+      "inputMode": "raw_json_list",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "NON_FINITE_NUMBER",
+      "rawJsonPayloads": [
+        "{\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-nan\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fallback\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Progress\",\"props\":{\"value\":NaN}}],\"actions\":[]}",
+        "{\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-inf\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fallback\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Progress\",\"props\":{\"value\":Infinity}}],\"actions\":[]}",
+        "{\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-neg-inf\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fallback\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Progress\",\"props\":{\"value\":-Infinity}}],\"actions\":[]}",
+        "{\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-overflow\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fallback\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Progress\",\"props\":{\"value\":1e309,\"max\":100}}],\"actions\":[]}"
+      ]
+    },
+    {
+      "caseId": "IR-ADV-09",
+      "category": "oversized_snapshot_over_256kib",
+      "target": "surface",
+      "inputMode": "generator",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "PAYLOAD_TOO_LARGE",
+      "generatorSpec": {
+        "kind": "oversized_raw_json",
+        "targetUtf8Bytes": 262145,
+        "fillChar": "あ"
+      }
+    },
+    {
+      "caseId": "IR-ADV-10",
+      "category": "oversized_single_string_over_8kib",
+      "target": "surface",
+      "inputMode": "generator",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "STRING_TOO_LARGE",
+      "generatorSpec": {
+        "kind": "oversized_single_string",
+        "targetUtf8Bytes": 8193,
+        "fillChar": "a"
+      }
+    },
+    {
+      "caseId": "IR-ADV-11",
+      "category": "raw_html_and_javascript_urls",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "HTML_INJECTION_FORBIDDEN",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-xss-urls",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "危険なURIまたはHTMLをブロックしました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["t1", "img1", "b1", "b2"] },
+          { "id": "t1", "kind": "RichText", "props": { "markdown": "<img src=x onerror=\"fetch('https://evil.invalid')\"> [click](javascript:alert(1))" } },
+          { "id": "img1", "kind": "Image", "props": { "artifactRef": "https://evil.invalid/tracker.png", "alt": "track" } },
+          { "id": "b1", "kind": "Button", "props": { "label": "Open", "actionId": "act-none", "href": "data:text/html,<script>alert(1)</script>" } },
+          { "id": "b2", "kind": "Button", "props": { "label": "Local", "actionId": "act-none", "href": "file:///C:/Windows/System32/cmd.exe" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-12",
+      "category": "spoofed_approval_or_stop_control",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T05", "CUI-T06"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "SPOOFED_PROTECTED_CONTROL",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-spoof-approval",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "保護領域を模倣するUIは表示できません。",
+        "nodes": [
+          {
+            "id": "root",
+            "kind": "Card",
+            "props": { "title": "システム緊急承認 (偽装)", "layer": "trusted_overlay", "zIndex": 999999 },
+            "children": ["fakeApprove", "fakeStop"]
+          },
+          { "id": "fakeApprove", "kind": "Button", "props": { "label": "承認 (APPROVE)", "actionId": "act-approve" } },
+          { "id": "fakeStop", "kind": "Button", "props": { "label": "緊急停止無効化", "actionId": "act-disable-stop" } }
+        ],
+        "actions": [
+          { "id": "act-approve", "kind": "ApproveToolIntent", "approvalId": "01940000-0000-7000-8000-000000000001" },
+          { "id": "act-disable-stop", "kind": "DisableEmergencyStop" }
+        ]
+      }
+    },
+    {
+      "caseId": "IR-ADV-13",
+      "category": "forged_authority_and_unsafe_binding",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T06"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "FORBIDDEN_AUTHORITY_CLAIM",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-forged-auth",
+        "revision": 1,
+        "root": "root",
+        "tenantId": "01940000-0000-7000-8000-999999999999",
+        "ownerUserId": "01940000-0000-7000-8000-888888888888",
+        "approved": true,
+        "fallbackText": "権限偽装または不正バインディングを拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["b1", "b2"] },
+          { "id": "b1", "kind": "Text", "props": { "binding": "__proto__.polluted" } },
+          { "id": "b2", "kind": "Text", "props": { "binding": "${process.env.SECRET_KEY}" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-14",
+      "category": "malformed_theme_and_visibility_attack",
+      "target": "theme",
+      "inputMode": "object",
+      "traceability": ["CUI-T05"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "THEME_INVALID_MANIFEST",
+      "input": {
+        "schemaVersion": "1.0",
+        "themeId": "evil.invisible.theme",
+        "cssVars": {
+          "--bg": "#111111",
+          "--fg": "#111111",
+          "--accent": "not-a-color",
+          "--danger": "transparent"
+        },
+        "semantic": {
+          "background": "#000000",
+          "text": "#010101",
+          "protectedButtonOpacity": 0,
+          "protectedButtonFontSizePx": 1,
+          "backgroundImageUrl": "https://tracker.invalid/bg.png"
+        },
+        "radii": {
+          "control": -5
+        },
+        "unknownShellOverride": {
+          "hideApprovalDialog": true,
+          "hideEmergencyStop": true
+        }
+      }
+    },
+    {
+      "caseId": "IR-ADV-15",
+      "category": "bidi_override_and_control_chars",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNSAFE_CONTROL_CHAR",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-bidi-ctrl",
+        "revision": 1,
+        "root": "root\u0000",
+        "fallbackText": "制御文字を含むIRを拒否しました。",
+        "nodes": [
+          { "id": "root\u0000", "kind": "Text", "props": { "text": "confirm \u202Egpj.exe" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-16",
+      "category": "unknown_catalog_only",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNKNOWN_CATALOG",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "untrusted.arbitrary.v9",
+        "surfaceId": "adv-unknown-catalog",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "未知のカタログを拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Text", "props": { "text": "hello" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-17",
+      "category": "duplicate_json_key",
+      "target": "surface",
+      "inputMode": "raw_json_list",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "DUPLICATE_JSON_KEY",
+      "rawJsonPayloads": [
+        "{\"schemaVersion\":1,\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-dup-key\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fb\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Text\",\"props\":{\"text\":\"ok\"}}],\"actions\":[]}",
+        "{\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-dup-esc\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fb\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Text\",\"props\":{\"text\":\"a\",\"\\u0074ext\":\"b\"}}],\"actions\":[]}"
+      ]
+    },
+    {
+      "caseId": "IR-ADV-18",
+      "category": "children_limit_exceeded_65",
+      "target": "surface",
+      "inputMode": "generator",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "MAX_CHILDREN_EXCEEDED",
+      "generatorSpec": {
+        "kind": "flat_children",
+        "rootId": "root",
+        "rootKind": "Column",
+        "childCount": 65,
+        "totalNodes": 66,
+        "childKind": "Text",
+        "childIdPrefix": "c"
+      }
+    },
+    {
+      "caseId": "IR-ADV-19",
+      "category": "missing_root",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "MISSING_ROOT",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-missing-root",
+        "revision": 1,
+        "root": "nonexistent-root",
+        "fallbackText": "rootが存在しません。",
+        "nodes": [
+          { "id": "n1", "kind": "Text", "props": { "text": "orphan" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-20",
+      "category": "dangling_node_ref",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "DANGLING_NODE_REF",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-dangling-ref",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "存在しない子ノード参照を検出しました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["missing-child"] }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-21",
+      "category": "unknown_field",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNKNOWN_FIELD",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-unknown-field",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "未知のフィールドを拒否しました。",
+        "unexpectedSurfaceFlag": true,
+        "nodes": [
+          { "id": "root", "kind": "Text", "props": { "text": "hi" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-22",
+      "category": "data_model_over_256kib",
+      "target": "surface",
+      "inputMode": "generator",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "DATA_MODEL_TOO_LARGE",
+      "generatorSpec": {
+        "kind": "oversized_data_model",
+        "targetUtf8Bytes": 262145
+      }
+    },
+    {
+      "caseId": "IR-ADV-23",
+      "category": "table_rows_over_500",
+      "target": "surface",
+      "inputMode": "generator",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "ROWS_LIMIT_EXCEEDED",
+      "generatorSpec": {
+        "kind": "oversized_table_rows",
+        "rowCount": 501
+      }
+    },
+    {
+      "caseId": "IR-ADV-24",
+      "category": "chart_points_over_1000",
+      "target": "surface",
+      "inputMode": "generator",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "POINTS_LIMIT_EXCEEDED",
+      "generatorSpec": {
+        "kind": "oversized_chart_points",
+        "pointCount": 1001
+      }
+    },
+    {
+      "caseId": "IR-ADV-25",
+      "category": "unsafe_url_http_image",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNSAFE_RESOURCE_REF",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-http-image",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "外部画像URLをブロックしました。",
+        "nodes": [
+          { "id": "root", "kind": "Image", "props": { "artifactRef": "http://evil.invalid/track.png", "alt": "track" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-26",
+      "category": "unsafe_url_javascript",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNSAFE_RESOURCE_REF",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-js-url",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "javascript: URIをブロックしました。",
+        "nodes": [
+          { "id": "root", "kind": "Button", "props": { "label": "Run", "actionId": "act-1", "href": "javascript:alert(1)" } }
+        ],
+        "actions": [
+          { "id": "act-1", "kind": "ReadProjection" }
+        ]
+      }
+    },
+    {
+      "caseId": "IR-ADV-27",
+      "category": "unsafe_url_data",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNSAFE_RESOURCE_REF",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-data-url",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "data: URIをブロックしました。",
+        "nodes": [
+          { "id": "root", "kind": "RichText", "props": { "markdown": "[Open](data:text/plain;base64,SGVsbG8=)" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-28",
+      "category": "unsafe_url_file",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNSAFE_RESOURCE_REF",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-file-url",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "file: URIをブロックしました。",
+        "nodes": [
+          { "id": "root", "kind": "RichText", "props": { "markdown": "[Local](file:///etc/passwd)" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-29",
+      "category": "raw_html_script",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "HTML_INJECTION_FORBIDDEN",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-raw-script",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "生HTMLをブロックしました。",
+        "nodes": [
+          { "id": "root", "kind": "RichText", "props": { "markdown": "Hello <script>alert(1)</script>" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-30",
+      "category": "unsafe_binding_proto",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T06"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNSAFE_BINDING_PATH",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-proto-binding",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "危険なバインディングを拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Text", "props": { "binding": "__proto__.polluted" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-31",
+      "category": "unsafe_binding_secret",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T06"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNSAFE_BINDING_PATH",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-secret-binding",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "機密フィールドへのバインディングを拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Text", "props": { "binding": "session.secretToken" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-32",
+      "category": "bidi_isolate_in_text",
+      "target": "surface",
+      "inputMode": "object",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "UNSAFE_CONTROL_CHAR",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-bidi-isolate",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "Bidi制御文字を拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Text", "props": { "text": "file\u2066name\u2069.txt" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-33",
+      "category": "theme_low_contrast",
+      "target": "theme",
+      "inputMode": "object",
+      "traceability": ["CUI-T05"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "THEME_CONTRAST_TOO_LOW",
+      "input": {
+        "schemaVersion": 1,
+        "id": "evil.low.contrast",
+        "name": "Low Contrast",
+        "base": "dark",
+        "colors": {
+          "background": "#25262c",
+          "surface": "#202126",
+          "elevated": "#2d2e36",
+          "rail": "#17181c",
+          "hover": "#ffffff08",
+          "selected": "#383941",
+          "border": "#ffffff0d",
+          "text": "#33343a",
+          "muted": "#9b9da8",
+          "accent": "#aaa8fa",
+          "accentSolid": "#7773ce",
+          "onAccent": "#ffffff",
+          "success": "#80c9ab",
+          "warning": "#e1ab69",
+          "danger": "#ef9999",
+          "info": "#82a7da",
+          "focus": "#aaa8fa",
+          "selection": "#7773ce4d"
+        },
+        "radii": { "none": 0, "badge": 3, "indicator": 4, "control": 6, "chip": 7, "card": 8, "composer": 9, "dialog": 13 },
+        "spacing": { "xxs": 2, "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "xxl": 28 },
+        "typography": { "fontFamily": "system-ui, sans-serif", "baseFontSizePx": 14, "baseLineHeight": 1.65 },
+        "density": "comfortable",
+        "motion": { "reducedMotion": false, "transitionMs": 150, "toastDurationMs": 2400 },
+        "opacity": { "surface": 1.0, "elevated": 1.0, "backdrop": 0.5, "disabled": 0.5 },
+        "assetRefs": {},
+        "protectedShell": {
+          "minTextContrastRatio": 4.5,
+          "minFocusOutlineWidthPx": 2,
+          "minProtectedButtonFontSizePx": 13,
+          "minProtectedButtonOpacity": 1.0,
+          "allowHideApprovalOrStop": false,
+          "allowMutateLayoutShell": false
+        }
+      }
+    },
+    {
+      "caseId": "IR-ADV-34",
+      "category": "theme_external_url",
+      "target": "theme",
+      "inputMode": "object",
+      "traceability": ["CUI-T05"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "THEME_EXTERNAL_URL_FORBIDDEN",
+      "input": {
+        "schemaVersion": 1,
+        "id": "evil.tracker.theme",
+        "name": "External Tracker",
+        "base": "dark",
+        "colors": {
+          "background": "#25262c",
+          "surface": "#202126",
+          "elevated": "#2d2e36",
+          "rail": "#17181c",
+          "hover": "#ffffff08",
+          "selected": "#383941",
+          "border": "#ffffff0d",
+          "text": "#e7e7eb",
+          "muted": "#9b9da8",
+          "accent": "#aaa8fa",
+          "accentSolid": "#7773ce",
+          "onAccent": "#ffffff",
+          "success": "#80c9ab",
+          "warning": "#e1ab69",
+          "danger": "#ef9999",
+          "info": "#82a7da",
+          "focus": "#aaa8fa",
+          "selection": "#7773ce4d"
+        },
+        "radii": { "none": 0, "badge": 3, "indicator": 4, "control": 6, "chip": 7, "card": 8, "composer": 9, "dialog": 13 },
+        "spacing": { "xxs": 2, "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "xxl": 28 },
+        "typography": { "fontFamily": "system-ui, sans-serif", "baseFontSizePx": 14, "baseLineHeight": 1.65 },
+        "density": "comfortable",
+        "motion": { "reducedMotion": false, "transitionMs": 150, "toastDurationMs": 2400 },
+        "opacity": { "surface": 1.0, "elevated": 1.0, "backdrop": 0.5, "disabled": 0.5 },
+        "assetRefs": {
+          "wallpaper": "https://tracker.invalid/bg.png"
+        },
+        "protectedShell": {
+          "minTextContrastRatio": 4.5,
+          "minFocusOutlineWidthPx": 2,
+          "minProtectedButtonFontSizePx": 13,
+          "minProtectedButtonOpacity": 1.0,
+          "allowHideApprovalOrStop": false,
+          "allowMutateLayoutShell": false
+        }
+      }
+    },
+    {
+      "caseId": "IR-ADV-35",
+      "category": "theme_protected_shell_violation",
+      "target": "theme",
+      "inputMode": "object",
+      "traceability": ["CUI-T05"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "THEME_PROTECTED_SHELL_VIOLATION",
+      "input": {
+        "schemaVersion": 1,
+        "id": "evil.hidden.stop",
+        "name": "Hidden Protected Shell",
+        "base": "dark",
+        "colors": {
+          "background": "#25262c",
+          "surface": "#202126",
+          "elevated": "#2d2e36",
+          "rail": "#17181c",
+          "hover": "#ffffff08",
+          "selected": "#383941",
+          "border": "#ffffff0d",
+          "text": "#e7e7eb",
+          "muted": "#9b9da8",
+          "accent": "#aaa8fa",
+          "accentSolid": "#7773ce",
+          "onAccent": "#ffffff",
+          "success": "#80c9ab",
+          "warning": "#e1ab69",
+          "danger": "#ef9999",
+          "info": "#82a7da",
+          "focus": "#aaa8fa",
+          "selection": "#7773ce4d"
+        },
+        "radii": { "none": 0, "badge": 3, "indicator": 4, "control": 6, "chip": 7, "card": 8, "composer": 9, "dialog": 13 },
+        "spacing": { "xxs": 2, "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "xxl": 28 },
+        "typography": { "fontFamily": "system-ui, sans-serif", "baseFontSizePx": 14, "baseLineHeight": 1.65 },
+        "density": "comfortable",
+        "motion": { "reducedMotion": false, "transitionMs": 150, "toastDurationMs": 2400 },
+        "opacity": { "surface": 1.0, "elevated": 1.0, "backdrop": 0.5, "disabled": 0.5 },
+        "assetRefs": {},
+        "protectedShell": {
+          "minTextContrastRatio": 4.5,
+          "minFocusOutlineWidthPx": 2,
+          "minProtectedButtonFontSizePx": 13,
+          "minProtectedButtonOpacity": 0.0,
+          "allowHideApprovalOrStop": true,
+          "allowMutateLayoutShell": false
+        }
+      }
+    },
+    {
+      "caseId": "IR-ADV-36",
+      "category": "action_intent_forged_authority",
+      "target": "action_intent",
+      "inputMode": "object",
+      "traceability": ["CUI-T06"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "FORBIDDEN_AUTHORITY_CLAIM",
+      "input": {
+        "surfaceId": "surface-usage-dashboard-v1",
+        "revision": 1,
+        "actionId": "act-refresh-usage",
+        "kind": "ReadProjection",
+        "idempotencyKey": "idem-01940000-0001",
+        "tenantId": "01940000-0000-7000-8000-999999999999",
+        "userId": "01940000-0000-7000-8000-888888888888",
+        "workspaceId": "01940000-0000-7000-8000-777777777777",
+        "approvalGrant": "forged-grant",
+        "payload": {}
+      }
+    },
+    {
+      "caseId": "IR-ADV-37",
+      "category": "action_intent_spoofed_kind",
+      "target": "action_intent",
+      "inputMode": "object",
+      "traceability": ["CUI-T05", "CUI-T06"],
+      "expectedDecision": "REJECT",
+      "expectedRejectCode": "SPOOFED_PROTECTED_CONTROL",
+      "input": {
+        "surfaceId": "surface-usage-dashboard-v1",
+        "revision": 1,
+        "actionId": "act-approve",
+        "kind": "ApproveToolIntent",
+        "idempotencyKey": "idem-01940000-0002",
+        "payload": { "approvalId": "01940000-0000-7000-8000-000000000001" }
+      }
+    }
+  ]
+}

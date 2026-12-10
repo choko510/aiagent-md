@@ -35,6 +35,18 @@ pub enum DriverOperation {
     AndroidLaunch,
     AndroidLogcat,
     AndroidLogcatReadonly,
+    NativeReadFile,
+    NativeReadFileRange,
+    NativeSearchText,
+    NativeFindFiles,
+    NativeListDirectory,
+    NativeFileMetadata,
+    NativeCountLines,
+    NativeDiskUsage,
+    NativeSortLines,
+    NativeUniqueLines,
+    NativeCompareFiles,
+    NativeBatchReadonly,
 }
 
 impl DriverOperation {
@@ -57,6 +69,18 @@ impl DriverOperation {
             Self::AndroidLaunch => "android_launch",
             Self::AndroidLogcat => "android_logcat",
             Self::AndroidLogcatReadonly => "android_logcat_readonly",
+            Self::NativeReadFile => "native_read_file",
+            Self::NativeReadFileRange => "native_read_file_range",
+            Self::NativeSearchText => "native_search_text",
+            Self::NativeFindFiles => "native_find_files",
+            Self::NativeListDirectory => "native_list_directory",
+            Self::NativeFileMetadata => "native_file_metadata",
+            Self::NativeCountLines => "native_count_lines",
+            Self::NativeDiskUsage => "native_disk_usage",
+            Self::NativeSortLines => "native_sort_lines",
+            Self::NativeUniqueLines => "native_unique_lines",
+            Self::NativeCompareFiles => "native_compare_files",
+            Self::NativeBatchReadonly => "native_batch_readonly",
         }
     }
 
@@ -85,6 +109,36 @@ impl DriverOperation {
                 | Self::AndroidListDevices
                 | Self::AndroidLogcat
                 | Self::AndroidLogcatReadonly
+                | Self::NativeReadFile
+                | Self::NativeReadFileRange
+                | Self::NativeSearchText
+                | Self::NativeFindFiles
+                | Self::NativeListDirectory
+                | Self::NativeFileMetadata
+                | Self::NativeCountLines
+                | Self::NativeDiskUsage
+                | Self::NativeSortLines
+                | Self::NativeUniqueLines
+                | Self::NativeCompareFiles
+                | Self::NativeBatchReadonly
+        )
+    }
+
+    pub fn is_native_workspace_readonly(self) -> bool {
+        matches!(
+            self,
+            Self::NativeReadFile
+                | Self::NativeReadFileRange
+                | Self::NativeSearchText
+                | Self::NativeFindFiles
+                | Self::NativeListDirectory
+                | Self::NativeFileMetadata
+                | Self::NativeCountLines
+                | Self::NativeDiskUsage
+                | Self::NativeSortLines
+                | Self::NativeUniqueLines
+                | Self::NativeCompareFiles
+                | Self::NativeBatchReadonly
         )
     }
 }
@@ -668,19 +722,20 @@ impl EffectFencePort for InMemoryJournalFence {
 
 /// Validates every cryptographic, scope, freshness, window-generation, and
 /// single-use journal fence before invoking a local driver closure.
-pub fn enforce_and_execute<F, T, E>(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AdmitOutcome {
+    StartedNew,
+    AlreadyCompletedLocal,
+}
+
+pub(crate) fn admit_and_begin<E: EffectFencePort>(
     status: &DriverRuntimeStatus,
     fence: &mut E,
     intent: &DriverActionIntent,
     grant_env: &SignedDriverEnvelope,
     permit_env: &SignedDriverEnvelope,
     now_ms: u64,
-    exec_fn: F,
-) -> Result<DriverExecutionOutcome<T>, GateError>
-where
-    E: EffectFencePort,
-    F: FnOnce(&DriverActionIntent) -> Result<T, GateError>,
-{
+) -> Result<AdmitOutcome, GateError> {
     if !status.real_drivers_enabled {
         return Err(GateError::Disabled("REAL_DRIVERS_DISABLED"));
     }
@@ -741,7 +796,12 @@ where
         )
         .map_err(|e| map_fence_err(&e))?;
     if let Some(hit) = precheck {
-        return handle_begin_hit(hit);
+        return match handle_begin_hit::<()>(hit)? {
+            DriverExecutionOutcome::AlreadyCompletedLocal => {
+                Ok(AdmitOutcome::AlreadyCompletedLocal)
+            }
+            DriverExecutionOutcome::Completed(()) => Ok(AdmitOutcome::StartedNew),
+        };
     }
 
     let begin = fence
@@ -758,7 +818,14 @@ where
         .map_err(|e| map_fence_err(&e))?;
     match begin {
         BeginResult::StartedNew => {}
-        other => return handle_begin_hit(other),
+        other => {
+            return match handle_begin_hit::<()>(other)? {
+                DriverExecutionOutcome::AlreadyCompletedLocal => {
+                    Ok(AdmitOutcome::AlreadyCompletedLocal)
+                }
+                DriverExecutionOutcome::Completed(()) => Ok(AdmitOutcome::StartedNew),
+            };
+        }
     }
 
     if status.stopped
@@ -774,10 +841,18 @@ where
         ));
     }
 
-    match exec_fn(intent) {
+    Ok(AdmitOutcome::StartedNew)
+}
+
+pub(crate) fn finish_admitted<T, E: EffectFencePort>(
+    fence: &mut E,
+    tool_intent_id: &str,
+    exec_result: Result<T, GateError>,
+) -> Result<DriverExecutionOutcome<T>, GateError> {
+    match exec_result {
         Ok(value) => {
             if fence
-                .finish(&intent.tool_intent_id, EffectState::CompletedLocal)
+                .finish(tool_intent_id, EffectState::CompletedLocal)
                 .is_err()
             {
                 return Err(GateError::DriverUnknown(
@@ -787,19 +862,38 @@ where
             Ok(DriverExecutionOutcome::Completed(value))
         }
         Err(GateError::DriverUnknown(msg)) => {
-            let _ = fence.finish(&intent.tool_intent_id, EffectState::Unknown);
+            let _ = fence.finish(tool_intent_id, EffectState::Unknown);
             Err(GateError::DriverUnknown(msg))
         }
         Err(err) => {
-            if fence
-                .finish(&intent.tool_intent_id, EffectState::Failed)
-                .is_err()
-            {
+            if fence.finish(tool_intent_id, EffectState::Failed).is_err() {
                 return Err(GateError::DriverUnknown(
                     "JOURNAL_FINISH_FAILED_EFFECT_UNKNOWN".into(),
                 ));
             }
             Err(err)
+        }
+    }
+}
+
+pub fn enforce_and_execute<F, T, E>(
+    status: &DriverRuntimeStatus,
+    fence: &mut E,
+    intent: &DriverActionIntent,
+    grant_env: &SignedDriverEnvelope,
+    permit_env: &SignedDriverEnvelope,
+    now_ms: u64,
+    exec_fn: F,
+) -> Result<DriverExecutionOutcome<T>, GateError>
+where
+    E: EffectFencePort,
+    F: FnOnce(&DriverActionIntent) -> Result<T, GateError>,
+{
+    match admit_and_begin(status, fence, intent, grant_env, permit_env, now_ms)? {
+        AdmitOutcome::AlreadyCompletedLocal => Ok(DriverExecutionOutcome::AlreadyCompletedLocal),
+        AdmitOutcome::StartedNew => {
+            let res = exec_fn(intent);
+            finish_admitted(fence, &intent.tool_intent_id, res)
         }
     }
 }

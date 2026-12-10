@@ -11,7 +11,7 @@ use std::{
 };
 
 const MAX_FRAME: usize = 8192;
-const MAX_DISPATCH_FRAME: usize = 65536 + 4096;
+const MAX_DISPATCH_FRAME: usize = 64 * 1024;
 const SCHEMA: &str = include_str!("../../../contracts/device-connection-v1.schema.json");
 static VALIDATOR: OnceLock<Result<jsonschema::Validator, ()>> = OnceLock::new();
 
@@ -139,6 +139,8 @@ pub enum InboundSessionMessage {
     HeartbeatAck { sequence: u64 },
     Dispatch(Value),
     ReceiptQuery { tool_intent_id: String },
+    CapabilityAck { revision: u64 },
+    Control { action: String },
 }
 
 pub struct DeviceSession {
@@ -160,6 +162,14 @@ impl DeviceSession {
 
     pub fn identity(&self) -> &DeviceIdentity {
         &self.identity
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.socket.is_some()
+    }
+
+    pub fn expires_ms(&self) -> u64 {
+        self.expires_ms
     }
 
     pub async fn connect(
@@ -258,11 +268,36 @@ impl DeviceSession {
                 }
             }
         };
+        self.parse_inbound_frame(&raw)
+    }
+
+    /// Waits up to `wait` for an inbound frame without dropping the socket on idle timeout.
+    pub async fn receive_inbound_with_timeout(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<InboundSessionMessage>, SessionError> {
+        let maybe_raw = {
+            let socket = self.socket.as_mut().ok_or(SessionError::Offline)?;
+            match socket.receive_text_with_timeout(wait).await {
+                Ok(opt) => opt,
+                Err(_) => {
+                    self.socket = None;
+                    return Err(SessionError::Offline);
+                }
+            }
+        };
+        match maybe_raw {
+            Some(raw) => self.parse_inbound_frame(&raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn parse_inbound_frame(&mut self, raw: &str) -> Result<InboundSessionMessage, SessionError> {
         if raw.len() > MAX_DISPATCH_FRAME {
             self.socket = None;
             return Err(SessionError::InvalidFrame);
         }
-        let val: Value = match serde_json::from_str(&raw) {
+        let val: Value = match serde_json::from_str(raw) {
             Ok(v) => v,
             Err(_) => {
                 self.socket = None;
@@ -278,7 +313,7 @@ impl DeviceSession {
         };
         match kind {
             "HEARTBEAT_ACK" => {
-                let ack = decode(&raw, "HEARTBEAT_ACK").inspect_err(|_| {
+                let ack = decode(raw, "HEARTBEAT_ACK").inspect_err(|_| {
                     self.socket = None;
                 })?;
                 let expected = self.pending_sequence.take().ok_or_else(|| {
@@ -332,11 +367,97 @@ impl DeviceSession {
                     tool_intent_id: intent_id,
                 })
             }
+            "CAPABILITY_ACK" => {
+                if val.get("version").and_then(Value::as_str) != Some("1.2") {
+                    self.socket = None;
+                    return Err(SessionError::InvalidFrame);
+                }
+                let rev = val
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|n| *n <= i64::MAX as u64)
+                    .ok_or_else(|| {
+                        self.socket = None;
+                        SessionError::InvalidFrame
+                    })?;
+                Ok(InboundSessionMessage::CapabilityAck { revision: rev })
+            }
+            "CONTROL" => {
+                if val.get("version").and_then(Value::as_str) != Some("1.2") {
+                    self.socket = None;
+                    return Err(SessionError::InvalidFrame);
+                }
+                let action = match val.get("action").and_then(Value::as_str) {
+                    Some(a @ ("STOP" | "REVOKE" | "PAUSE")) => a.to_owned(),
+                    _ => {
+                        self.socket = None;
+                        return Err(SessionError::InvalidFrame);
+                    }
+                };
+                Ok(InboundSessionMessage::Control { action })
+            }
             _ => {
                 self.socket = None;
                 Err(SessionError::InvalidFrame)
             }
         }
+    }
+
+    pub async fn send_capability_update(
+        &mut self,
+        revision: u64,
+        capabilities: &[&str],
+    ) -> Result<(), SessionError> {
+        if revision > i64::MAX as u64 || capabilities.len() > 32 {
+            return Err(SessionError::InvalidFrame);
+        }
+        for cap in capabilities {
+            if cap.is_empty()
+                || cap.len() > 64
+                || !cap
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'.' | b'-'))
+            {
+                return Err(SessionError::InvalidFrame);
+            }
+        }
+        let mut socket = self.socket.take().ok_or(SessionError::Offline)?;
+        let frame = json!({
+            "version": "1.2",
+            "kind": "CAPABILITY_UPDATE",
+            "revision": revision.to_string(),
+            "capabilities": capabilities,
+        });
+        let raw = serde_json::to_string(&frame).map_err(|_| SessionError::InvalidFrame)?;
+        if raw.len() > MAX_FRAME {
+            return Err(SessionError::InvalidFrame);
+        }
+        socket
+            .send_text(&raw)
+            .await
+            .map_err(|_| SessionError::Offline)?;
+        self.socket = Some(socket);
+        Ok(())
+    }
+
+    pub async fn send_control(&mut self, action: &str) -> Result<(), SessionError> {
+        if !matches!(action, "STOP" | "REVOKE" | "PAUSE" | "DISCONNECT") {
+            return Err(SessionError::InvalidFrame);
+        }
+        let mut socket = self.socket.take().ok_or(SessionError::Offline)?;
+        let frame = json!({
+            "version": "1.2",
+            "kind": "CONTROL",
+            "action": action,
+        });
+        let raw = serde_json::to_string(&frame).map_err(|_| SessionError::InvalidFrame)?;
+        socket
+            .send_text(&raw)
+            .await
+            .map_err(|_| SessionError::Offline)?;
+        self.socket = Some(socket);
+        Ok(())
     }
 
     pub async fn send_dispatch_result(&mut self, frame: &Value) -> Result<(), SessionError> {

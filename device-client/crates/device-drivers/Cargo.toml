@@ -6,14 +6,26 @@ license = "MIT"
 description = "Scoped real local device drivers (Win32, Cua MCP, Chrome Native Messaging, Build/ADB), separate from simulator"
 
 [features]
-integration-fixture = ["aiagent-device-core/integration-fixture", "aiagent-device-transport/test-ca"]
+integration-fixture = [
+    "dep:rustls",
+    "aiagent-device-core/integration-fixture",
+    "aiagent-device-transport/test-ca",
+]
 
 [[example]]
 name = "cross_gateway_dispatch_fixture"
 required-features = ["integration-fixture"]
 
+[[example]]
+name = "device_wss_client"
+required-features = ["integration-fixture"]
+
 [dependencies]
 aiagent-device-core = { path = "../device-core" }
+aiagent-device-exec = { path = "../device-exec" }
+aiagent-device-transport = { path = "../device-transport" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 cap-fs-ext = "=4.0.3"
 cap-std = "=4.0.3"
 ed25519-dalek = "=2.2.0"

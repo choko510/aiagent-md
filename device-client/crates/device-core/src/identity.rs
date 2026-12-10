@@ -1,11 +1,11 @@
 //! Local identity primitives. Enrollment and authenticated account binding are
 //! not implemented; these APIs are not exposed to the Tauri WebView or Agent.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, all(feature = "integration-fixture", debug_assertions)))]
 use crate::protocol::{valid_field, valid_scope_id};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, all(feature = "integration-fixture", debug_assertions)))]
 use url::Url;
 
 /// Owner and tenant values must come from an authenticated server session.
@@ -57,7 +57,7 @@ impl IdentityBinding {
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, all(feature = "integration-fixture", debug_assertions)))]
     fn from_parts(
         sid: &str,
         tenant_id: &str,
@@ -187,6 +187,39 @@ impl DeviceIdentity {
 
     pub fn revocation_generation(&self) -> u64 {
         self.binding.revocation_generation
+    }
+
+    pub fn server_origin(&self) -> &str {
+        &self.binding.server_origin
+    }
+
+    /// Debug-only integration fixture identity constructor for cross-platform
+    /// Python-Gateway <-> Rust-Device-Client WSS E2E tests. Never compiled in release builds.
+    #[cfg(all(feature = "integration-fixture", debug_assertions))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_integration_fixture(
+        os_user_sid: &str,
+        tenant_id: &str,
+        owner_user_id: &str,
+        device_identity_id: &str,
+        device_id: &str,
+        server_origin: &str,
+        revocation_generation: u64,
+        signing_seed: [u8; 32],
+    ) -> Result<Self, &'static str> {
+        let binding = IdentityBinding::from_parts(
+            os_user_sid,
+            tenant_id,
+            owner_user_id,
+            device_identity_id,
+            device_id,
+            server_origin,
+            revocation_generation,
+        )?;
+        Ok(Self {
+            binding,
+            key: SigningKey::from_bytes(&signing_seed),
+        })
     }
 
     /// Sign a canonical dispatch receipt payload with the DPAPI-protected Ed25519 key.

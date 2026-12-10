@@ -41,19 +41,117 @@ class GatewayDeviceRegistry:
 
     def __init__(self, *, max_receipts: int = 2048) -> None:
         self._channels: dict[tuple[str, str, str], Any] = {}
+        self._capabilities: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._last_control: OrderedDict[tuple[str, str, str], str] = OrderedDict()
         self._receipts: OrderedDict[tuple[str, str, str, str], dict[str, Any]] = OrderedDict()
         self._max_receipts = max(64, int(max_receipts))
         self._lock = asyncio.Lock()
 
     async def register(self, tenant_id: str, owner_user_id: str, device_id: str, sender: Any) -> None:
+        key = (tenant_id, owner_user_id, device_id)
         async with self._lock:
-            self._channels[(tenant_id, owner_user_id, device_id)] = sender
+            previous = self._channels.get(key)
+            self._channels[key] = sender
+            self._capabilities.pop(key, None)
+        if previous is not None and previous is not sender:
+            close_fn = getattr(previous, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    await close_fn("SUPERSEDED_BY_NEW_CONNECTION")
+            else:
+                abort_fn = getattr(previous, "abort_pending", None)
+                if callable(abort_fn):
+                    abort_fn(ConnectionError("SUPERSEDED_BY_NEW_CONNECTION"))
 
     async def unregister(self, tenant_id: str, owner_user_id: str, device_id: str, sender: Any | None = None) -> None:
         async with self._lock:
             key = (tenant_id, owner_user_id, device_id)
             if sender is None or self._channels.get(key) is sender:
                 self._channels.pop(key, None)
+                self._capabilities.pop(key, None)
+
+    async def update_capabilities(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        device_id: str,
+        *,
+        revision: int,
+        capabilities: list[str],
+        sender: Any | None = None,
+    ) -> bool:
+        key = (tenant_id, owner_user_id, device_id)
+        async with self._lock:
+            active = self._channels.get(key)
+            if active is None or (sender is not None and active is not sender):
+                return False
+            existing = self._capabilities.get(key)
+            if existing is not None and int(existing["revision"]) > revision:
+                return True
+            self._capabilities[key] = {
+                "revision": int(revision),
+                "capabilities": list(capabilities),
+            }
+            return True
+
+    async def get_capabilities(self, tenant_id: str, owner_user_id: str, device_id: str) -> dict[str, Any]:
+        key = (tenant_id, owner_user_id, device_id)
+        async with self._lock:
+            online = key in self._channels
+            caps = self._capabilities.get(key) if online else None
+            return {
+                "online": online,
+                "revision": int(caps["revision"]) if caps is not None else 0,
+                "capabilities": list(caps["capabilities"]) if caps is not None else [],
+                "lastControl": self._last_control.get(key),
+            }
+
+    async def handle_device_control(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        device_id: str,
+        *,
+        action: str,
+        sender: Any | None = None,
+    ) -> bool:
+        key = (tenant_id, owner_user_id, device_id)
+        async with self._lock:
+            if sender is not None and self._channels.get(key) is not sender:
+                return False
+            self._last_control[key] = action
+            self._last_control.move_to_end(key)
+            while len(self._last_control) > self._max_receipts:
+                self._last_control.popitem(last=False)
+            if action in ("STOP", "REVOKE", "DISCONNECT", "PAUSE"):
+                self._capabilities.pop(key, None)
+            return True
+
+    async def send_control(self, tenant_id: str, owner_user_id: str, device_id: str, action: str) -> bool:
+        chan = await self.get(tenant_id, owner_user_id, device_id)
+        if chan is None:
+            return False
+        delivered = False
+        send_ctrl = getattr(chan, "send_control", None)
+        if callable(send_ctrl):
+            try:
+                res = await send_ctrl(action)
+                delivered = True if res is None else bool(res)
+            except Exception:
+                delivered = False
+        elif action in ("STOP", "REVOKE"):
+            close_fn = getattr(chan, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    await close_fn(f"DEVICE_{action}")
+                    delivered = True
+        if not delivered:
+            await self.unregister(tenant_id, owner_user_id, device_id, chan)
+            return False
+        await self.handle_device_control(tenant_id, owner_user_id, device_id, action=action, sender=chan)
+        if action in ("STOP", "REVOKE"):
+            await self.unregister(tenant_id, owner_user_id, device_id, chan)
+        return True
 
     async def get(self, tenant_id: str, owner_user_id: str, device_id: str) -> Any | None:
         async with self._lock:
@@ -163,6 +261,7 @@ class GatewayDeviceRegistry:
         async with self._lock:
             channels = list(self._channels.values())
             self._channels.clear()
+            self._capabilities.clear()
         for chan in channels:
             close_fn = getattr(chan, "close", None)
             if callable(close_fn):

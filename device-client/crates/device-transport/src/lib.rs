@@ -155,6 +155,36 @@ impl ServerVerifiedSocket {
         }
     }
 
+    /// Waits up to `wait` for the next text frame without dropping the socket on
+    /// an idle timeout (`Ok(None)`) or `tokio::select!` cancellation. Protocol
+    /// errors and close frames still drop the socket (fail-closed).
+    pub async fn receive_text_with_timeout(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<String>, TransportError> {
+        let stream = self.stream.as_mut().ok_or(TransportError::Closed)?;
+        let next = timeout(wait, async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Close(_))) | None => return Err(TransportError::Closed),
+                    Some(Ok(_)) => return Err(TransportError::InvalidFrame),
+                    Some(Err(_)) => return Err(TransportError::Io),
+                }
+            }
+        })
+        .await;
+        match next {
+            Ok(Ok(text)) => Ok(Some(text)),
+            Ok(Err(error)) => {
+                self.stream = None;
+                Err(error)
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
     pub async fn close(&mut self) {
         if let Some(mut stream) = self.stream.take() {
             let _ = timeout(IO_TIMEOUT, stream.close(None)).await;
@@ -361,5 +391,32 @@ mod tests {
         .unwrap();
         assert!(socket.receive_text().await.is_err());
         assert_eq!(socket.send_text("late").await, Err(TransportError::Closed));
+    }
+
+    #[tokio::test]
+    async fn idle_receive_timeout_keeps_socket_open_for_resident_loop() {
+        let (port, cert) = server(0).await;
+        let mut socket = ServerVerifiedSocket::connect_with_roots(
+            &format!("wss://localhost:{port}/device"),
+            roots(cert),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            socket
+                .receive_text_with_timeout(Duration::from_millis(30))
+                .await,
+            Ok(None)
+        );
+        socket.send_text("after-idle").await.unwrap();
+        assert_eq!(
+            socket
+                .receive_text_with_timeout(Duration::from_secs(2))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("after-idle")
+        );
+        socket.close().await;
     }
 }

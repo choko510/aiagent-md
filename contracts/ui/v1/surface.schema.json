@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/choko510/aiagent-md/contracts/ui/v1/surface.schema.json",
+  "title": "CanonicalUiSurfaceV1",
+  "description": "Canonical IR v1 declarative UI surface contract (Provisional v1). Bounded adjacency list strictly forming a single-parent tree of allowed catalog components.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "catalog",
+    "surfaceId",
+    "revision",
+    "root",
+    "fallbackText",
+    "nodes",
+    "actions"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "catalog": {
+      "type": "string",
+      "const": "aiagent.basic.v1"
+    },
+    "surfaceId": {
+      "$ref": "#/$defs/Identifier"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "root": {
+      "$ref": "#/$defs/Identifier"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "fallbackText": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/UiNode"
+      }
+    },
+    "actions": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/UiAction"
+      }
+    },
+    "dataModel": {
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "Identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "ComponentKind": {
+      "type": "string",
+      "enum": [
+        "Text",
+        "RichText",
+        "Column",
+        "Row",
+        "Grid",
+        "Divider",
+        "Card",
+        "Image",
+        "Badge",
+        "Progress",
+        "Table",
+        "Chart",
+        "Button",
+        "Toggle",
+        "Select",
+        "TextInput",
+        "Form",
+        "Tabs",
+        "Error"
+      ]
+    },
+    "ActionKind": {
+      "type": "string",
+      "enum": [
+        "LocalSelect",
+        "LocalToggle",
+        "ReadProjection",
+        "SubmitForm",
+        "ProposeToolIntent"
+      ]
+    },
+    "UiNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "kind": { "$ref": "#/$defs/ComponentKind" },
+        "children": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/Identifier" }
+        },
+        "props": {
+          "type": "object"
+        }
+      }
+    },
+    "UiAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "kind": { "$ref": "#/$defs/ActionKind" },
+        "label": { "type": "string", "maxLength": 256 },
+        "target": { "type": "string", "maxLength": 256 },
+        "toolKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        },
+        "requiresConfirmation": { "type": "boolean" },
+        "defaults": { "type": "object" }
+      }
+    }
+  }
+}
