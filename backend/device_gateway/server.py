@@ -127,9 +127,7 @@ class GatewayDeviceRegistry:
                 self._capabilities.pop(key, None)
             return True
 
-    async def send_control(
-        self, tenant_id: str, owner_user_id: str, device_id: str, action: str
-    ) -> bool:
+    async def send_control(self, tenant_id: str, owner_user_id: str, device_id: str, action: str) -> bool:
         chan = await self.get(tenant_id, owner_user_id, device_id)
         if chan is None:
             return False
@@ -150,9 +148,7 @@ class GatewayDeviceRegistry:
         if not delivered:
             await self.unregister(tenant_id, owner_user_id, device_id, chan)
             return False
-        await self.handle_device_control(
-            tenant_id, owner_user_id, device_id, action=action, sender=chan
-        )
+        await self.handle_device_control(tenant_id, owner_user_id, device_id, action=action, sender=chan)
         if action in ("STOP", "REVOKE"):
             await self.unregister(tenant_id, owner_user_id, device_id, chan)
         return True

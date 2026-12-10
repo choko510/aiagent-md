@@ -254,7 +254,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                 assert ack1["revision"] >= 1
 
                 # Verify live capabilities over HMAC RPC
-                caps_res = await _rpc_call("127.0.0.1", srv.rpc_port, "api", rpc_key, "device.capabilities",
+                caps_res = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.capabilities",
                     {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": str(device_id)},
                 )
                 assert caps_res["online"] is True
@@ -275,7 +280,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                     connection_generation=1,
                     rel_path="hello.txt",
                 )
-                disp1 = await _rpc_call("127.0.0.1", srv.rpc_port, "tool_gateway", rpc_key, "device.dispatch",
+                disp1 = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -291,7 +301,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
 
                 # 4. Live WSS RECEIPT_QUERY reconciliation (clear server cache to force WSS round-trip)
                 srv.registry._receipts.clear()
-                rec_res = await _rpc_call("127.0.0.1", srv.rpc_port, "tool_gateway", rpc_key, "device.lookup_receipt",
+                rec_res = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.lookup_receipt",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -318,7 +333,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                     connection_generation=1,
                     rel_path="hello.txt",
                 )
-                disp_replay = await _rpc_call("127.0.0.1", srv.rpc_port, "tool_gateway", rpc_key, "device.dispatch",
+                disp_replay = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -344,7 +364,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                     rel_path="hello.txt",
                     tamper_args_after_sign=True,
                 )
-                disp_tamper = await _rpc_call("127.0.0.1", srv.rpc_port, "tool_gateway", rpc_key, "device.dispatch",
+                disp_tamper = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -369,7 +394,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                     connection_generation=1,
                     rel_path="hello.txt",
                 )
-                disp_forged = await _rpc_call("127.0.0.1", srv.rpc_port, "tool_gateway", rpc_key, "device.dispatch",
+                disp_forged = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -394,7 +424,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                     connection_generation=1,
                     rel_path="hello.txt",
                 )
-                disp_wrong_ws = await _rpc_call("127.0.0.1", srv.rpc_port, "tool_gateway", rpc_key, "device.dispatch",
+                disp_wrong_ws = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -410,7 +445,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                 await proc.stdin.drain()
                 ack_pause = await _read_event("CAPABILITY_ACKED")
                 assert ack_pause["revision"] > ack1["revision"]
-                caps_paused = await _rpc_call("127.0.0.1", srv.rpc_port, "api", rpc_key, "device.capabilities",
+                caps_paused = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.capabilities",
                     {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": str(device_id)},
                 )
                 assert "workspace_read_native" not in caps_paused["capabilities"]
@@ -419,13 +459,23 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                 await proc.stdin.drain()
                 ack_resume = await _read_event("CAPABILITY_ACKED")
                 assert ack_resume["revision"] > ack_pause["revision"]
-                caps_resumed = await _rpc_call("127.0.0.1", srv.rpc_port, "api", rpc_key, "device.capabilities",
+                caps_resumed = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.capabilities",
                     {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": str(device_id)},
                 )
                 assert "workspace_read_native" in caps_resumed["capabilities"]
 
                 # 7. Disconnect -> automatic reconnect (generation 2) + old-generation grant rejected
-                disc_res = await _rpc_call("127.0.0.1", srv.rpc_port, "api", rpc_key, "device.disconnect",
+                disc_res = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.disconnect",
                     {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": str(device_id)},
                 )
                 assert disc_res["disconnected"] is True
@@ -448,7 +498,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                     connection_generation=1,
                     rel_path="hello.txt",
                 )
-                disp_stale = await _rpc_call("127.0.0.1", srv.rpc_port, "tool_gateway", rpc_key, "device.dispatch",
+                disp_stale = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -473,7 +528,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                     connection_generation=2,
                     rel_path="hello.txt",
                 )
-                disp_gen2 = await _rpc_call("127.0.0.1", srv.rpc_port, "tool_gateway", rpc_key, "device.dispatch",
+                disp_gen2 = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -484,7 +544,12 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                 assert disp_gen2["outcome"] == "COMPLETED"
 
                 # 8. Remote REVOKE over WSS CONTROL -> client stops permanently, exits rc=0, no reconnect
-                revoke_res = await _rpc_call("127.0.0.1", srv.rpc_port, "api", rpc_key, "device.control",
+                revoke_res = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.control",
                     {
                         "tenantId": tenant_id,
                         "ownerUserId": owner_id,
@@ -502,11 +567,21 @@ def test_r8_real_python_gateway_to_rust_wss_client_full_e2e(
                 rc = await asyncio.wait_for(proc.wait(), timeout=10.0)
                 assert rc == 0
 
-                online_after = await _rpc_call("127.0.0.1", srv.rpc_port, "api", rpc_key, "device.is_online",
+                online_after = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.is_online",
                     {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": str(device_id)},
                 )
                 assert online_after["online"] is False
-                caps_after = await _rpc_call("127.0.0.1", srv.rpc_port, "api", rpc_key, "device.capabilities",
+                caps_after = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.capabilities",
                     {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": str(device_id)},
                 )
                 assert caps_after["online"] is False

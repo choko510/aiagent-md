@@ -108,15 +108,11 @@ def test_decode_capability_and_control_frames() -> None:
             )
         )
 
-    ctrl_ok = decode_dispatch_frame(
-        json.dumps({"version": "1.2", "kind": "CONTROL", "action": "STOP"})
-    )
+    ctrl_ok = decode_dispatch_frame(json.dumps({"version": "1.2", "kind": "CONTROL", "action": "STOP"}))
     assert ctrl_ok["action"] == "STOP"
 
     with pytest.raises(InvalidFrame):
-        decode_dispatch_frame(
-            json.dumps({"version": "1.2", "kind": "CONTROL", "action": "SHELL_EXEC"})
-        )
+        decode_dispatch_frame(json.dumps({"version": "1.2", "kind": "CONTROL", "action": "SHELL_EXEC"}))
 
 
 def test_registry_register_invalidates_superseded_connection() -> None:
@@ -190,8 +186,15 @@ def test_r8_audit_hardening_frames_stale_sender_and_rbac() -> None:
         await reg.register("t1", "u1", "d1", second)
 
         # G-P1-1: superseded first channel cannot overwrite second channel's capabilities or control state
-        assert await reg.update_capabilities("t1", "u1", "d1", revision=99, capabilities=["stale"], sender=first) is False
-        assert await reg.update_capabilities("t1", "u1", "d1", revision=1, capabilities=["workspace_read_native"], sender=second) is True
+        assert (
+            await reg.update_capabilities("t1", "u1", "d1", revision=99, capabilities=["stale"], sender=first) is False
+        )
+        assert (
+            await reg.update_capabilities(
+                "t1", "u1", "d1", revision=1, capabilities=["workspace_read_native"], sender=second
+            )
+            is True
+        )
         assert await reg.handle_device_control("t1", "u1", "d1", action="STOP", sender=first) is False
         caps = await reg.get_capabilities("t1", "u1", "d1")
         assert caps["capabilities"] == ["workspace_read_native"]
@@ -219,8 +222,12 @@ def test_r8_audit_hardening_frames_stale_sender_and_rbac() -> None:
                 "method": method,
                 "body": body,
             }
+
             def canon(obj: Any) -> bytes:
-                return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                return json.dumps(
+                    obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+                ).encode("utf-8")
+
             env["mac"] = hmac.new(key_b, canon(env), hashlib.sha256).hexdigest()
             raw = canon(env)
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
