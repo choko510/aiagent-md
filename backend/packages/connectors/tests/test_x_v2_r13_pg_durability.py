@@ -13,6 +13,7 @@ import json
 import os
 import secrets
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from aiagent_connectors.credentials import CredentialVaultCrypto, SecretMaterial
@@ -29,7 +30,8 @@ from aiagent_connectors.x_v2.pg_write_bridge import (
     PostgresXApprovalEffectBridge,
     PostgresXEffectLedger,
 )
-from aiagent_core.db import Database
+from aiagent_core import migrate
+from aiagent_core.db import Database, connect
 from aiagent_domain import uuid7
 from aiagent_event_ingestion.contracts import NormalizedExternalEvent
 from aiagent_event_ingestion.x_v2_monitor import (
@@ -52,9 +54,46 @@ def _make_vault() -> CredentialVaultCrypto:
     return CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
 
 
+def _with_db(url: str, dbname: str) -> str:
+    parsed = urlsplit(url)
+    return urlunsplit((parsed.scheme, parsed.netloc, "/" + dbname, parsed.query, parsed.fragment))
+
+
+@pytest.fixture(scope="module")
+def _migrated_pg_dsn() -> str:
+    """Ensure a migrated PostgreSQL database (APP_SCHEMA_VERSION >= 62) is available.
+
+    When pointed at a fresh disposable CI PostgreSQL server (e.g. ``AIAGENT_TEST_PG_URL``),
+    creates an isolated database, runs ``aiagent_core.migrate.up()``, and drops it on teardown.
+    Falls back to migrating ``_TEST_DSN`` directly if ``CREATE DATABASE`` is unavailable.
+    """
+    created_name: str | None = None
+    target_dsn = _TEST_DSN
+    try:
+        candidate = f"x_v2_dur_{secrets.token_hex(4)}"
+        with connect(_TEST_DSN) as c:
+            c.execute(f'CREATE DATABASE "{candidate}"')
+        created_name = candidate
+        target_dsn = _with_db(_TEST_DSN, candidate)
+    except Exception:
+        created_name = None
+        target_dsn = _TEST_DSN
+
+    migrate.up(target_dsn)
+    try:
+        yield target_dsn
+    finally:
+        if created_name is not None:
+            try:
+                with connect(_TEST_DSN) as c:
+                    c.execute(f'DROP DATABASE IF EXISTS "{created_name}" WITH (FORCE)')
+            except Exception:
+                pass
+
+
 @pytest.fixture
-def pg_db():
-    db = Database(_TEST_DSN)
+def pg_db(_migrated_pg_dsn: str):
+    db = Database(_migrated_pg_dsn)
     try:
         yield db
     finally:
