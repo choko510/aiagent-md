@@ -6534,6 +6534,7 @@ pub mod wasm_net {
     }
 
     /// Spawns `POST /v1/ui/v2/capabilities/execute`.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_v2_capability_execute(
         extension_id: String,
         release_sha256: String,

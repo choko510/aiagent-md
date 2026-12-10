@@ -3576,7 +3576,7 @@ mod wasm_entry {
                 }
                 "toggle" | "disable" => {
                     if let Some(eid) = ext_id {
-                        let currently_enabled = inst_info.as_ref().map_or(true, |(en, _)| *en);
+                        let currently_enabled = inst_info.as_ref().is_none_or(|(en, _)| *en);
                         if currently_enabled || mgr_action == "disable" {
                             wasm_net::spawn_v2_extension_disable(eid, cfg_rev, with_controller, patch_dom);
                         } else if let Some(rid) = rel_id_attr.or_else(|| inst_info.and_then(|(_, r)| r)) {

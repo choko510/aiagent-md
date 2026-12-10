@@ -49,7 +49,9 @@ ALL_16_SLOTS: tuple[str, ...] = (
 )
 
 
-def _start_uvicorn_thread(app: Any, host: str = "127.0.0.1") -> tuple[int, uvicorn.Server, threading.Thread, socket.socket]:
+def _start_uvicorn_thread(
+    app: Any, host: str = "127.0.0.1"
+) -> tuple[int, uvicorn.Server, threading.Thread, socket.socket]:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     sock.bind((host, 0))
@@ -123,7 +125,11 @@ def test_pg_chromium_rust_wasm_platform_v2_studio_lifecycle_and_reload(
         v2_api_trace: list[tuple[str, str, int]] = []
         launch_kw: dict[str, Any] = {
             "headless": True,
-            "args": ["--no-sandbox", "--disable-dev-shm-usage", f"--unsafely-treat-insecure-origin-as-secure={base_url}"],
+            "args": [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                f"--unsafely-treat-insecure-origin-as-secure={base_url}",
+            ],
         }
         exe = _resolve_chromium_executable()
         if exe and os.environ.get("AIAGENT_USE_SYSTEM_CHROMIUM") == "1":
@@ -271,7 +277,9 @@ def test_pg_chromium_rust_wasm_platform_v2_studio_lifecycle_and_reload(
 
     # Verify real HTTP calls hit /v1/ui/v2/* with 2xx status
     methods_paths = [(m, p, s) for (m, p, s) in result["v2_api_trace"]]
-    assert any(m == "POST" and p == "/v1/ui/v2/studio/generate" and s == 201 for m, p, s in methods_paths), methods_paths
+    assert any(m == "POST" and p == "/v1/ui/v2/studio/generate" and s == 201 for m, p, s in methods_paths), (
+        methods_paths
+    )
     assert any(m == "POST" and p.endswith("/approve") and s == 200 for m, p, s in methods_paths), methods_paths
     assert any(m == "POST" and p.endswith("/activate") and s == 200 for m, p, s in methods_paths), methods_paths
     assert any(m == "POST" and p == "/v1/ui/v2/lkg/promote" and s == 200 for m, p, s in methods_paths), methods_paths
@@ -299,8 +307,7 @@ def test_pg_chromium_rust_wasm_platform_v2_studio_lifecycle_and_reload(
         assert any(row["enabled"] is False for row in inst_rows)
 
         sync_rows = conn.execute(
-            "SELECT device_id, platform FROM agent.ui_device_sync_state "
-            "WHERE tenant_id = %s AND owner_user_id = %s",
+            "SELECT device_id, platform FROM agent.ui_device_sync_state WHERE tenant_id = %s AND owner_user_id = %s",
             (tenant["tenantId"], tenant["userId"]),
         ).fetchall()
         assert len(sync_rows) >= 1

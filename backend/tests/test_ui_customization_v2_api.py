@@ -235,7 +235,14 @@ def test_all_6_reference_extensions_simultaneously_active_and_capabilities() -> 
         epoch = state["revocationEpoch"]
 
         # Execute capabilities across all 6 active extensions
-        def exec_cap(ext_id: str, cap_id: str, payload: dict[str, Any] | None = None, *, confirmed: bool = False, idem: str | None = None):
+        def exec_cap(
+            ext_id: str,
+            cap_id: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            confirmed: bool = False,
+            idem: str | None = None,
+        ):
             headers = _hdr(u, **({"Idempotency-Key": idem} if idem else {}))
             return client.post(
                 "/v1/ui/v2/capabilities/execute",
@@ -251,14 +258,31 @@ def test_all_6_reference_extensions_simultaneously_active_and_capabilities() -> 
             )
 
         assert exec_cap("ext.context-meter", "context.usage.read").status_code == 200
-        assert exec_cap("ext.context-meter", "context.compact.run", confirmed=True, idem="idem-compact-1").status_code == 200
+        assert (
+            exec_cap("ext.context-meter", "context.compact.run", confirmed=True, idem="idem-compact-1").status_code
+            == 200
+        )
         assert exec_cap("ext.cost-tracker", "usage.summary.read").status_code == 200
-        tr = exec_cap("ext.message-translator", "chat.message.translate", {"text": "Hello world", "targetLanguage": "ja"})
+        tr = exec_cap(
+            "ext.message-translator", "chat.message.translate", {"text": "Hello world", "targetLanguage": "ja"}
+        )
         assert tr.status_code == 200 and tr.json()["result"]["nonAgentic"] is True
         assert exec_cap("ext.quick-prompts", "ui.composer.insert", {"text": "Summarize this"}).status_code == 200
-        assert exec_cap("ext.quick-prompts", "storage.kv.set", {"key": "default_prompt", "value": {"text": "Hi"}}).status_code == 200
-        assert exec_cap("ext.quick-prompts", "storage.kv.get", {"key": "default_prompt"}).json()["result"]["found"] is True
-        assert exec_cap("ext.quick-prompts", "chat.messages.send", {"text": "Go"}, confirmed=True, idem="idem-send-1").status_code == 200
+        assert (
+            exec_cap(
+                "ext.quick-prompts", "storage.kv.set", {"key": "default_prompt", "value": {"text": "Hi"}}
+            ).status_code
+            == 200
+        )
+        assert (
+            exec_cap("ext.quick-prompts", "storage.kv.get", {"key": "default_prompt"}).json()["result"]["found"] is True
+        )
+        assert (
+            exec_cap(
+                "ext.quick-prompts", "chat.messages.send", {"text": "Go"}, confirmed=True, idem="idem-send-1"
+            ).status_code
+            == 200
+        )
         assert exec_cap("ext.agent-progress", "agent.task.read").status_code == 200
         assert exec_cap("ext.custom-home", "ui.navigation.open", {"route": "/workspace"}).status_code == 200
 
@@ -294,11 +318,14 @@ def test_full_platform_v2_lifecycle_and_revoke_cascade() -> None:
         assert prev.status_code == 200 and prev.json()["canActivate"] is True
 
         # Approve & CAS Activate
-        assert client.post(
-            f"/v1/ui/v2/releases/{rel1['releaseId']}/approve",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": rel1["artifactSha256"], "approvedCapabilities": rel1["permissions"]},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{rel1['releaseId']}/approve",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": rel1["artifactSha256"], "approvedCapabilities": rel1["permissions"]},
+            ).status_code
+            == 200
+        )
 
         st0 = client.get("/v1/ui/v2/state", headers=_hdr(u)).json()
         act1 = client.post(
@@ -342,24 +369,33 @@ def test_full_platform_v2_lifecycle_and_revoke_cascade() -> None:
 
         # Activating patched release before re-approval -> 409 APPROVAL_REQUIRED
         st_cur = client.get("/v1/ui/v2/state", headers=_hdr(u)).json()["configRevision"]
-        assert client.post(
-            f"/v1/ui/v2/releases/{rel2['releaseId']}/activate",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": rel2["artifactSha256"], "expectedConfigRevision": st_cur},
-        ).status_code == 409
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{rel2['releaseId']}/activate",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": rel2["artifactSha256"], "expectedConfigRevision": st_cur},
+            ).status_code
+            == 409
+        )
 
         # Re-approve & activate patched release
-        assert client.post(
-            f"/v1/ui/v2/releases/{rel2['releaseId']}/approve",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": rel2["artifactSha256"], "approvedCapabilities": rel2["permissions"]},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{rel2['releaseId']}/approve",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": rel2["artifactSha256"], "approvedCapabilities": rel2["permissions"]},
+            ).status_code
+            == 200
+        )
         st_cur2 = client.get("/v1/ui/v2/state", headers=_hdr(u)).json()["configRevision"]
-        assert client.post(
-            f"/v1/ui/v2/releases/{rel2['releaseId']}/activate",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": rel2["artifactSha256"], "expectedConfigRevision": st_cur2},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{rel2['releaseId']}/activate",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": rel2["artifactSha256"], "expectedConfigRevision": st_cur2},
+            ).status_code
+            == 200
+        )
 
         # Promote LKG
         lkg = client.post("/v1/ui/v2/lkg/promote", headers=_hdr(u), json={})
@@ -393,22 +429,30 @@ def test_full_platform_v2_lifecycle_and_revoke_cascade() -> None:
             "permissions": ["ui.slot.home_widgets"],
             "dependencies": {"acme.base-kit": "^1.0.0"},
             "contributes": {
-                "slots": [{"contributionId": "child-w", "slotId": "home.widgets", "mutation": "append", "title": "Child"}]
+                "slots": [
+                    {"contributionId": "child-w", "slotId": "home.widgets", "mutation": "append", "title": "Child"}
+                ]
             },
             "integrity": {"catalogId": "aiagent.rich.v2", "wasmAllowed": False, "scriptAllowed": False},
         }
         c_rel = client.post("/v1/ui/v2/releases", headers=_hdr(u), json={"manifest": child_manifest}).json()["release"]
-        assert client.post(
-            f"/v1/ui/v2/releases/{c_rel['releaseId']}/approve",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": c_rel["artifactSha256"], "approvedCapabilities": c_rel["permissions"]},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{c_rel['releaseId']}/approve",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": c_rel["artifactSha256"], "approvedCapabilities": c_rel["permissions"]},
+            ).status_code
+            == 200
+        )
         st_crel = client.get("/v1/ui/v2/state", headers=_hdr(u)).json()["configRevision"]
-        assert client.post(
-            f"/v1/ui/v2/releases/{c_rel['releaseId']}/activate",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": c_rel["artifactSha256"], "expectedConfigRevision": st_crel},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{c_rel['releaseId']}/activate",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": c_rel["artifactSha256"], "expectedConfigRevision": st_crel},
+            ).status_code
+            == 200
+        )
 
         # Revoke base release -> increments revocationEpoch AND cascade-disables acme.child-addon!
         rev = client.post(
@@ -514,16 +558,19 @@ def test_cas_conflict_digest_tamper_cross_tenant_and_device_override_block() -> 
         # Cross-owner (same tenant) and cross-tenant isolation -> 404 / 403
         for other in (ub, uc):
             assert client.get(f"/v1/ui/v2/releases/{rel['releaseId']}/export", headers=_hdr(other)).status_code == 404
-            assert client.post(
-                "/v1/ui/v2/capabilities/execute",
-                headers=_hdr(other),
-                json={
-                    "extensionId": "ext.cost-tracker",
-                    "capabilityId": "usage.summary.read",
-                    "releaseSha256": rel["artifactSha256"],
-                    "revocationEpoch": 1,
-                },
-            ).status_code == 403
+            assert (
+                client.post(
+                    "/v1/ui/v2/capabilities/execute",
+                    headers=_hdr(other),
+                    json={
+                        "extensionId": "ext.cost-tracker",
+                        "capabilityId": "usage.summary.read",
+                        "releaseSha256": rel["artifactSha256"],
+                        "revocationEpoch": 1,
+                    },
+                ).status_code
+                == 403
+            )
 
         # Device override attempting to escalate permissions -> 403 FORBIDDEN_DEVICE_OVERRIDE
         bad_override = client.post(
@@ -634,56 +681,83 @@ def test_threat_t11_translate_and_compact_and_kv_quotas() -> None:
         )
         assert kv2_gen.status_code == 201
         kv2_rel = kv2_gen.json()["release"]
-        assert client.post(
-            f"/v1/ui/v2/releases/{kv2_rel['releaseId']}/approve",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": kv2_rel["artifactSha256"], "approvedCapabilities": kv2_rel["permissions"]},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{kv2_rel['releaseId']}/approve",
+                headers=_hdr(u),
+                json={
+                    "expectedArtifactSha256": kv2_rel["artifactSha256"],
+                    "approvedCapabilities": kv2_rel["permissions"],
+                },
+            ).status_code
+            == 200
+        )
         kv2_rev = client.get("/v1/ui/v2/state", headers=_hdr(u)).json()["configRevision"]
-        assert client.post(
-            f"/v1/ui/v2/releases/{kv2_rel['releaseId']}/activate",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": kv2_rel["artifactSha256"], "expectedConfigRevision": kv2_rev},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{kv2_rel['releaseId']}/activate",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": kv2_rel["artifactSha256"], "expectedConfigRevision": kv2_rev},
+            ).status_code
+            == 200
+        )
 
         # KV caps: >16 KiB single key -> 413; >64 KiB total -> 413; >32 keys -> 413; secret key -> 400
-        assert client.put(
-            "/v1/ui/v2/kv/ext.quick-prompts/api_key_leak",
-            headers=_hdr(u),
-            json={"value": "abc"},
-        ).status_code == 400
+        assert (
+            client.put(
+                "/v1/ui/v2/kv/ext.quick-prompts/api_key_leak",
+                headers=_hdr(u),
+                json={"value": "abc"},
+            ).status_code
+            == 400
+        )
 
-        assert client.put(
-            "/v1/ui/v2/kv/ext.quick-prompts/too_big",
-            headers=_hdr(u),
-            json={"value": "a" * 17_000},
-        ).status_code == 413
+        assert (
+            client.put(
+                "/v1/ui/v2/kv/ext.quick-prompts/too_big",
+                headers=_hdr(u),
+                json={"value": "a" * 17_000},
+            ).status_code
+            == 413
+        )
 
         # 4 keys x 15 KiB = 60 KiB OK, 5th key -> 75 KiB > 64 KiB -> 413
         for i in range(4):
-            assert client.put(
-                f"/v1/ui/v2/kv/ext.quick-prompts/chunk_{i}",
+            assert (
+                client.put(
+                    f"/v1/ui/v2/kv/ext.quick-prompts/chunk_{i}",
+                    headers=_hdr(u),
+                    json={"value": "b" * 15_000},
+                ).status_code
+                == 200
+            )
+        assert (
+            client.put(
+                "/v1/ui/v2/kv/ext.quick-prompts/chunk_4",
                 headers=_hdr(u),
                 json={"value": "b" * 15_000},
-            ).status_code == 200
-        assert client.put(
-            "/v1/ui/v2/kv/ext.quick-prompts/chunk_4",
-            headers=_hdr(u),
-            json={"value": "b" * 15_000},
-        ).status_code == 413
+            ).status_code
+            == 413
+        )
 
         # 32 keys cap on another extension
         for i in range(32):
-            assert client.put(
-                f"/v1/ui/v2/kv/acme.kv-helper/k_{i}",
+            assert (
+                client.put(
+                    f"/v1/ui/v2/kv/acme.kv-helper/k_{i}",
+                    headers=_hdr(u),
+                    json={"value": i},
+                ).status_code
+                == 200
+            )
+        assert (
+            client.put(
+                "/v1/ui/v2/kv/acme.kv-helper/k_32",
                 headers=_hdr(u),
-                json={"value": i},
-            ).status_code == 200
-        assert client.put(
-            "/v1/ui/v2/kv/acme.kv-helper/k_32",
-            headers=_hdr(u),
-            json={"value": 32},
-        ).status_code == 413
+                json={"value": 32},
+            ).status_code
+            == 413
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -692,7 +766,9 @@ def test_threat_t11_translate_and_compact_and_kv_quotas() -> None:
 
 
 def test_compatibility_event_cycle_exclusive_slot_protected_slot_and_pg_lock() -> None:
-    def _mk(ext_id: str, slot_id: str, mutation: str = "append", events: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _mk(
+        ext_id: str, slot_id: str, mutation: str = "append", events: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         return {
             "releaseId": uuid7(),
             "extensionId": ext_id,
@@ -760,7 +836,14 @@ def test_p0_3_unwired_capabilities_return_501_and_navigation_allowlist() -> None
         rels = {ext_id: _activate_ref_extension(client, u, ext_id) for ext_id in sorted(REFERENCE_EXTENSIONS.keys())}
         epoch = client.get("/v1/ui/v2/state", headers=_hdr(u)).json()["revocationEpoch"]
 
-        def exec_cap(ext_id: str, cap_id: str, payload: dict[str, Any] | None = None, *, confirmed: bool = False, idem: str | None = None):
+        def exec_cap(
+            ext_id: str,
+            cap_id: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            confirmed: bool = False,
+            idem: str | None = None,
+        ):
             headers = _hdr(u, **({"Idempotency-Key": idem} if idem else {}))
             return client.post(
                 "/v1/ui/v2/capabilities/execute",
@@ -791,7 +874,10 @@ def test_p0_3_unwired_capabilities_return_501_and_navigation_allowlist() -> None
         # Real KV & UI intents still work without external service hooks
         assert exec_cap("ext.quick-prompts", "storage.kv.set", {"key": "k1", "value": {"a": 1}}).status_code == 200
         assert exec_cap("ext.quick-prompts", "storage.kv.get", {"key": "k1"}).json()["result"]["found"] is True
-        assert exec_cap("ext.quick-prompts", "ui.composer.insert", {"text": "hello"}).json()["result"]["intent"] == "ui.composer.insert"
+        assert (
+            exec_cap("ext.quick-prompts", "ui.composer.insert", {"text": "hello"}).json()["result"]["intent"]
+            == "ui.composer.insert"
+        )
 
         # Strict ui.navigation.open allowlist
         for ok_route in ("/chat", "/workspace", "/settings", "/studio", "/ext/ext.custom-home/main"):
@@ -820,7 +906,12 @@ def test_p0_4_kv_authorization_and_recursive_secret_filtering() -> None:
 
         # Active extension WITH storage.kv.get & storage.kv.set -> allowed for safe values
         _activate_ref_extension(client, u, "ext.quick-prompts")
-        assert client.put("/v1/ui/v2/kv/ext.quick-prompts/safe_k", headers=_hdr(u), json={"value": {"items": [1, 2]}}).status_code == 200
+        assert (
+            client.put(
+                "/v1/ui/v2/kv/ext.quick-prompts/safe_k", headers=_hdr(u), json={"value": {"items": [1, 2]}}
+            ).status_code
+            == 200
+        )
         assert client.get("/v1/ui/v2/kv/ext.quick-prompts/safe_k", headers=_hdr(u)).status_code == 200
 
         # Nested forbidden keys and secret value patterns -> 400 UNSAFE_KV_VALUE
@@ -855,49 +946,97 @@ def test_p1_1_client_theme_strict_validation() -> None:
             "version": "1.0.0",
             "colors": {"background": "#0f172a", "text": "#f8fafc", "primary": "#38bdf8"},
         }
-        assert client.post(
-            "/v1/ui/v2/releases",
-            headers=_hdr(u),
-            json={"extensionId": "acme.solar-theme", "version": "1.0.0", "packageKind": "client-theme", "manifest": ok_theme},
-        ).status_code == 201
+        assert (
+            client.post(
+                "/v1/ui/v2/releases",
+                headers=_hdr(u),
+                json={
+                    "extensionId": "acme.solar-theme",
+                    "version": "1.0.0",
+                    "packageKind": "client-theme",
+                    "manifest": ok_theme,
+                },
+            ).status_code
+            == 201
+        )
 
         # Reserved prefix rejected
         bad_prefix = dict(ok_theme, extensionId="system.evil-theme")
-        assert client.post(
-            "/v1/ui/v2/releases",
-            headers=_hdr(u),
-            json={"extensionId": "system.evil-theme", "version": "1.0.0", "packageKind": "client-theme", "manifest": bad_prefix},
-        ).status_code == 422
+        assert (
+            client.post(
+                "/v1/ui/v2/releases",
+                headers=_hdr(u),
+                json={
+                    "extensionId": "system.evil-theme",
+                    "version": "1.0.0",
+                    "packageKind": "client-theme",
+                    "manifest": bad_prefix,
+                },
+            ).status_code
+            == 422
+        )
 
         # Low contrast rejected (<4.5:1)
         low_contrast = dict(ok_theme, colors={"background": "#ffffff", "text": "#eeeeee"})
-        assert client.post(
-            "/v1/ui/v2/releases",
-            headers=_hdr(u),
-            json={"extensionId": "acme.solar-theme", "version": "1.0.1", "packageKind": "client-theme", "manifest": low_contrast},
-        ).status_code == 422
+        assert (
+            client.post(
+                "/v1/ui/v2/releases",
+                headers=_hdr(u),
+                json={
+                    "extensionId": "acme.solar-theme",
+                    "version": "1.0.1",
+                    "packageKind": "client-theme",
+                    "manifest": low_contrast,
+                },
+            ).status_code
+            == 422
+        )
 
         # Unknown token key rejected
         bad_token = dict(ok_theme, colors={"background": "#0f172a", "text": "#f8fafc", "evilToken": "#ffffff"})
-        assert client.post(
-            "/v1/ui/v2/releases",
-            headers=_hdr(u),
-            json={"extensionId": "acme.solar-theme", "version": "1.0.2", "packageKind": "client-theme", "manifest": bad_token},
-        ).status_code == 422
+        assert (
+            client.post(
+                "/v1/ui/v2/releases",
+                headers=_hdr(u),
+                json={
+                    "extensionId": "acme.solar-theme",
+                    "version": "1.0.2",
+                    "packageKind": "client-theme",
+                    "manifest": bad_token,
+                },
+            ).status_code
+            == 422
+        )
 
         # External URL / HTML injection rejected
         bad_url = dict(ok_theme, description="url(https://evil.example/a.css)")
-        assert client.post(
-            "/v1/ui/v2/releases",
-            headers=_hdr(u),
-            json={"extensionId": "acme.solar-theme", "version": "1.0.3", "packageKind": "client-theme", "manifest": bad_url},
-        ).status_code == 422
+        assert (
+            client.post(
+                "/v1/ui/v2/releases",
+                headers=_hdr(u),
+                json={
+                    "extensionId": "acme.solar-theme",
+                    "version": "1.0.3",
+                    "packageKind": "client-theme",
+                    "manifest": bad_url,
+                },
+            ).status_code
+            == 422
+        )
         bad_xss = dict(ok_theme, displayName="<script>alert(1)</script>")
-        assert client.post(
-            "/v1/ui/v2/releases",
-            headers=_hdr(u),
-            json={"extensionId": "acme.solar-theme", "version": "1.0.4", "packageKind": "client-theme", "manifest": bad_xss},
-        ).status_code == 422
+        assert (
+            client.post(
+                "/v1/ui/v2/releases",
+                headers=_hdr(u),
+                json={
+                    "extensionId": "acme.solar-theme",
+                    "version": "1.0.4",
+                    "packageKind": "client-theme",
+                    "manifest": bad_xss,
+                },
+            ).status_code
+            == 422
+        )
 
 
 def test_p1_3_strict_approval_import_and_marketplace_digests() -> None:
@@ -919,18 +1058,24 @@ def test_p1_3_strict_approval_import_and_marketplace_digests() -> None:
         assert r_bad_caps.status_code == 409
 
         # Exact approvedCapabilities -> 200
-        assert client.post(
-            f"/v1/ui/v2/releases/{rel['releaseId']}/approve",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": rel["artifactSha256"], "approvedCapabilities": rel["permissions"]},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{rel['releaseId']}/approve",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": rel["artifactSha256"], "approvedCapabilities": rel["permissions"]},
+            ).status_code
+            == 200
+        )
 
         # Re-approving an already APPROVED release -> 409 INVALID_RELEASE_STATE
-        assert client.post(
-            f"/v1/ui/v2/releases/{rel['releaseId']}/approve",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": rel["artifactSha256"], "approvedCapabilities": rel["permissions"]},
-        ).status_code == 409
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{rel['releaseId']}/approve",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": rel["artifactSha256"], "approvedCapabilities": rel["permissions"]},
+            ).status_code
+            == 409
+        )
 
         # Import without artifactSha256 -> 422
         exported = client.get(f"/v1/ui/v2/releases/{rel['releaseId']}/export", headers=_hdr(u)).json()
@@ -961,35 +1106,48 @@ def test_p1_4_strict_cas_and_active_only_disable_cascade() -> None:
             headers=_hdr(u),
             json={"prompt": "Base", "extensionId": "acme.base-p14"},
         ).json()["release"]
-        assert client.post(
-            f"/v1/ui/v2/releases/{base['releaseId']}/approve",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": base["artifactSha256"], "approvedCapabilities": base["permissions"]},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{base['releaseId']}/approve",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": base["artifactSha256"], "approvedCapabilities": base["permissions"]},
+            ).status_code
+            == 200
+        )
 
         # Omitting expectedConfigRevision -> 422
-        assert client.post(
-            f"/v1/ui/v2/releases/{base['releaseId']}/activate",
-            headers=_hdr(u),
-            json={"expectedArtifactSha256": base["artifactSha256"]},
-        ).status_code == 422
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{base['releaseId']}/activate",
+                headers=_hdr(u),
+                json={"expectedArtifactSha256": base["artifactSha256"]},
+            ).status_code
+            == 422
+        )
 
         # Stale expectedRevocationEpoch -> 409
-        assert client.post(
-            f"/v1/ui/v2/releases/{base['releaseId']}/activate",
-            headers=_hdr(u),
-            json={
-                "expectedArtifactSha256": base["artifactSha256"],
-                "expectedConfigRevision": 1,
-                "expectedRevocationEpoch": 99,
-            },
-        ).status_code == 409
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{base['releaseId']}/activate",
+                headers=_hdr(u),
+                json={
+                    "expectedArtifactSha256": base["artifactSha256"],
+                    "expectedConfigRevision": 1,
+                    "expectedRevocationEpoch": 99,
+                },
+            ).status_code
+            == 409
+        )
 
         # Valid activate
         act = client.post(
             f"/v1/ui/v2/releases/{base['releaseId']}/activate",
             headers=_hdr(u),
-            json={"expectedArtifactSha256": base["artifactSha256"], "expectedConfigRevision": 1, "expectedRevocationEpoch": 1},
+            json={
+                "expectedArtifactSha256": base["artifactSha256"],
+                "expectedConfigRevision": 1,
+                "expectedRevocationEpoch": 1,
+            },
         )
         assert act.status_code == 200
         snap_sha = act.json()["snapshot"]["snapshotSha256"]
@@ -1008,7 +1166,9 @@ def test_p1_4_strict_cas_and_active_only_disable_cascade() -> None:
             "platforms": ["desktop_egui"],
             "permissions": ["ui.slot.home_widgets"],
             "dependencies": {"acme.base-p14": "^1.0.0"},
-            "contributes": {"slots": [{"contributionId": "c1", "slotId": "home.widgets", "mutation": "append", "title": "C"}]},
+            "contributes": {
+                "slots": [{"contributionId": "c1", "slotId": "home.widgets", "mutation": "append", "title": "C"}]
+            },
             "integrity": {"catalogId": "aiagent.rich.v2", "wasmAllowed": False, "scriptAllowed": False},
         }
         stale_m = dict(child_m, extensionId="acme.inactive-child", name="inactive-child", displayName="Inactive Child")
@@ -1021,28 +1181,36 @@ def test_p1_4_strict_cas_and_active_only_disable_cascade() -> None:
             json={"expectedArtifactSha256": c_rel["artifactSha256"], "approvedCapabilities": c_rel["permissions"]},
         )
         # Wrong expectedSnapshotSha256 -> 409
-        assert client.post(
-            f"/v1/ui/v2/releases/{c_rel['releaseId']}/activate",
-            headers=_hdr(u),
-            json={
-                "expectedArtifactSha256": c_rel["artifactSha256"],
-                "expectedConfigRevision": 2,
-                "expectedSnapshotSha256": "0" * 64,
-            },
-        ).status_code == 409
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{c_rel['releaseId']}/activate",
+                headers=_hdr(u),
+                json={
+                    "expectedArtifactSha256": c_rel["artifactSha256"],
+                    "expectedConfigRevision": 2,
+                    "expectedSnapshotSha256": "0" * 64,
+                },
+            ).status_code
+            == 409
+        )
         # Correct expectedSnapshotSha256 -> 200
-        assert client.post(
-            f"/v1/ui/v2/releases/{c_rel['releaseId']}/activate",
-            headers=_hdr(u),
-            json={
-                "expectedArtifactSha256": c_rel["artifactSha256"],
-                "expectedConfigRevision": 2,
-                "expectedSnapshotSha256": snap_sha,
-            },
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/v1/ui/v2/releases/{c_rel['releaseId']}/activate",
+                headers=_hdr(u),
+                json={
+                    "expectedArtifactSha256": c_rel["artifactSha256"],
+                    "expectedConfigRevision": 2,
+                    "expectedSnapshotSha256": snap_sha,
+                },
+            ).status_code
+            == 200
+        )
 
         # Disable base cascades ONLY to active child (not inactive-child)
-        dis = client.post("/v1/ui/v2/extensions/acme.base-p14/disable", headers=_hdr(u), json={"expectedConfigRevision": 3})
+        dis = client.post(
+            "/v1/ui/v2/extensions/acme.base-p14/disable", headers=_hdr(u), json={"expectedConfigRevision": 3}
+        )
         assert dis.status_code == 200
         assert dis.json()["cascadeDisabled"] == ["acme.active-child"]
 
@@ -1052,7 +1220,9 @@ def test_p1_5_min_host_version_repeat_cap_and_preview_limit() -> None:
     with raw_client as client:
         u = users["a"]
         # /compose/preview rejects >64 releaseIds
-        r_many = client.post("/v1/ui/v2/compose/preview", headers=_hdr(u), json={"releaseIds": [uuid7() for _ in range(65)]})
+        r_many = client.post(
+            "/v1/ui/v2/compose/preview", headers=_hdr(u), json={"releaseIds": [uuid7() for _ in range(65)]}
+        )
         assert r_many.status_code == 422
         assert r_many.json()["detail"]["error"] == "TOO_MANY_RELEASE_IDS"
 
@@ -1074,7 +1244,9 @@ def test_p1_5_min_host_version_repeat_cap_and_preview_limit() -> None:
             "kind": "ui-extension",
             "platforms": ["desktop_egui"],
             "permissions": ["ui.slot.home_widgets"],
-            "contributes": {"slots": [{"contributionId": "c1", "slotId": "home.widgets", "mutation": "append", "title": "F"}]},
+            "contributes": {
+                "slots": [{"contributionId": "c1", "slotId": "home.widgets", "mutation": "append", "title": "F"}]
+            },
             "integrity": {"catalogId": "aiagent.rich.v2", "wasmAllowed": False, "scriptAllowed": False},
         },
     }
@@ -1235,7 +1407,9 @@ def test_r10_01_p2_2_approved_capabilities_pre_execution_check() -> None:
         expected_artifact_sha256=rel["artifactSha256"],
         approved_capabilities=rel["permissions"],
     )
-    store.activate_release(scope, release_id=rel["releaseId"], expected_artifact_sha256=rel["artifactSha256"], expected_config_revision=1)
+    store.activate_release(
+        scope, release_id=rel["releaseId"], expected_artifact_sha256=rel["artifactSha256"], expected_config_revision=1
+    )
 
     # Tamper approvedCapabilities in-memory to remove storage.kv.set while leaving it in permissions
     ws = store._ws(scope)

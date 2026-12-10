@@ -347,10 +347,7 @@ def matches_req(version: SemVer | str, req: str) -> bool:
 
     if v.is_prerelease():
         has_matching_pre_tuple = any(
-            bool(c.prerelease)
-            and c.major == v.major
-            and (c.minor or 0) == v.minor
-            and (c.patch or 0) == v.patch
+            bool(c.prerelease) and c.major == v.major and (c.minor or 0) == v.minor and (c.patch or 0) == v.patch
             for c in comparators
         )
         if not has_matching_pre_tuple:

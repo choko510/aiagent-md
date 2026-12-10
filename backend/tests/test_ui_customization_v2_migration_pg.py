@@ -357,7 +357,9 @@ def test_migration_0066_forced_rls_all_seven_tables(pg: PgEnv, dbs: dict[str, Da
             row = c.execute(f"SELECT count(*) AS n FROM agent.{tbl}").fetchone()
             assert row is not None and row["n"] == 1, f"Owner should read 1 row from agent.{tbl}"
 
-    def _forbidden_inserts(target_tid: str, target_uid: str, target_wid: str) -> list[tuple[str, str, tuple[object, ...]]]:
+    def _forbidden_inserts(
+        target_tid: str, target_uid: str, target_wid: str
+    ) -> list[tuple[str, str, tuple[object, ...]]]:
         return [
             (
                 "ui_workspace_config_head",
@@ -792,7 +794,9 @@ def test_postgres_ui_customization_v2_store_full_persistence_and_rls(
     assert exc_kv.value.http_status == 413
 
     # 6. Marketplace publish, list, and install persistence
-    pkg = fresh_store.publish_marketplace_package(s1, release_id=c_rel["releaseId"], visibility="workspace", license_name="MIT")
+    pkg = fresh_store.publish_marketplace_package(
+        s1, release_id=c_rel["releaseId"], visibility="workspace", license_name="MIT"
+    )
     assert len(fresh_store.list_marketplace_packages(s1, visibility="workspace")) == 1
     installed = fresh_store.install_marketplace_package(s1, package_id=pkg["id"])
     assert installed["extensionId"] == "acme.pg-child"

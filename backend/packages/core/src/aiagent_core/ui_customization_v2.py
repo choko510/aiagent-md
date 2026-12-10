@@ -523,7 +523,9 @@ def compose_configuration(
     # Category 3: Theme exclusivity & WCAG AA 4.5:1 floor
     theme_sha: str | None = None
     if theme is not None:
-        theme_manifest = theme.get("manifest") if isinstance(theme.get("manifest"), Mapping) else theme.get("artifact", theme)
+        theme_manifest = (
+            theme.get("manifest") if isinstance(theme.get("manifest"), Mapping) else theme.get("artifact", theme)
+        )
         theme_sha = str(theme.get("artifactSha256") or canonical_sha256(theme_manifest))
         if isinstance(theme_manifest, Mapping):
             t_ext_id = str(theme.get("extensionId") or theme_manifest.get("extensionId") or "")
@@ -548,7 +550,9 @@ def compose_configuration(
                                     f"theme text/background contrast {ratio:.2f}:1 below WCAG AA 4.5:1 floor",
                                 )
                         except Exception:
-                            add_diag(DiagnosticSeverity.BLOCKED, 3, "THEME_INVALID_COLORS", "invalid theme color format")
+                            add_diag(
+                                DiagnosticSeverity.BLOCKED, 3, "THEME_INVALID_COLORS", "invalid theme color format"
+                            )
 
     norm_host_ver = _normalize_semver_str(host_policy_version)
 
@@ -570,15 +574,33 @@ def compose_configuration(
         ext_id = str(rel.get("extensionId", ""))
         manifest = rel.get("manifest") if isinstance(rel.get("manifest"), Mapping) else rel.get("artifact", {})
         if not isinstance(manifest, Mapping):
-            add_diag(DiagnosticSeverity.BLOCKED, 8, "INVALID_MANIFEST", f"{ext_id}: manifest must be object", extensionId=ext_id)
+            add_diag(
+                DiagnosticSeverity.BLOCKED,
+                8,
+                "INVALID_MANIFEST",
+                f"{ext_id}: manifest must be object",
+                extensionId=ext_id,
+            )
             continue
 
         # Category 1: Duplicate extensionId & reserved prefixes
         if ext_id in ext_by_id:
-            add_diag(DiagnosticSeverity.BLOCKED, 1, "DUPLICATE_EXTENSION_ID", f"duplicate extensionId: {ext_id}", extensionId=ext_id)
+            add_diag(
+                DiagnosticSeverity.BLOCKED,
+                1,
+                "DUPLICATE_EXTENSION_ID",
+                f"duplicate extensionId: {ext_id}",
+                extensionId=ext_id,
+            )
             continue
         if any(ext_id.lower().startswith(p) for p in RESERVED_NAMESPACE_PREFIXES):
-            add_diag(DiagnosticSeverity.BLOCKED, 1, "RESERVED_NAMESPACE_PREFIX", f"reserved extensionId prefix: {ext_id}", extensionId=ext_id)
+            add_diag(
+                DiagnosticSeverity.BLOCKED,
+                1,
+                "RESERVED_NAMESPACE_PREFIX",
+                f"reserved extensionId prefix: {ext_id}",
+                extensionId=ext_id,
+            )
             continue
         ext_by_id[ext_id] = rel
 
@@ -634,10 +656,22 @@ def compose_configuration(
         for slot in contributes.get("slots", []):
             slot_id = str(slot.get("slotId", ""))
             if any(slot_id.lower().startswith(p) for p in PROTECTED_SLOT_PREFIXES):
-                add_diag(DiagnosticSeverity.BLOCKED, 8, "PROTECTED_SLOT_FORBIDDEN", f"{ext_id} targets protected slot {slot_id}", extensionId=ext_id)
+                add_diag(
+                    DiagnosticSeverity.BLOCKED,
+                    8,
+                    "PROTECTED_SLOT_FORBIDDEN",
+                    f"{ext_id} targets protected slot {slot_id}",
+                    extensionId=ext_id,
+                )
                 continue
             if slot_id not in STABLE_SLOT_IDS:
-                add_diag(DiagnosticSeverity.BLOCKED, 8, "UNKNOWN_SLOT_ID", f"{ext_id} targets unknown slot {slot_id}", extensionId=ext_id)
+                add_diag(
+                    DiagnosticSeverity.BLOCKED,
+                    8,
+                    "UNKNOWN_SLOT_ID",
+                    f"{ext_id} targets unknown slot {slot_id}",
+                    extensionId=ext_id,
+                )
                 continue
 
             if slot_id in EXCLUSIVE_SLOT_IDS:
@@ -648,7 +682,13 @@ def compose_configuration(
             if isinstance(surf, Mapping) and isinstance(surf.get("nodes"), list):
                 raw_count, exp_count = _estimate_expanded_surface_nodes(surf)
                 if raw_count > MAX_NODES:
-                    add_diag(DiagnosticSeverity.BLOCKED, 10, "MAX_NODES_EXCEEDED", f"{ext_id} exceeds {MAX_NODES} nodes", extensionId=ext_id)
+                    add_diag(
+                        DiagnosticSeverity.BLOCKED,
+                        10,
+                        "MAX_NODES_EXCEEDED",
+                        f"{ext_id} exceeds {MAX_NODES} nodes",
+                        extensionId=ext_id,
+                    )
                 if exp_count > MAX_EXPANDED_NODES_PER_SURFACE:
                     add_diag(
                         DiagnosticSeverity.BLOCKED,
@@ -687,14 +727,26 @@ def compose_configuration(
         for cmd in contributes.get("commands", []):
             cid = str(cmd.get("commandId", ""))
             if cid in seen_commands:
-                add_diag(DiagnosticSeverity.BLOCKED, 1, "DUPLICATE_COMMAND_ID", f"duplicate commandId {cid}", extensionId=ext_id)
+                add_diag(
+                    DiagnosticSeverity.BLOCKED,
+                    1,
+                    "DUPLICATE_COMMAND_ID",
+                    f"duplicate commandId {cid}",
+                    extensionId=ext_id,
+                )
             else:
                 seen_commands[cid] = ext_id
             kb = cmd.get("keybinding")
             if isinstance(kb, str) and kb.strip():
                 norm_kb = kb.strip().lower()
                 if norm_kb in HOST_RESERVED_SHORTCUTS:
-                    add_diag(DiagnosticSeverity.BLOCKED, 4, "HOST_SHORTCUT_RESERVED", f"{ext_id} collides with host shortcut {kb}", extensionId=ext_id)
+                    add_diag(
+                        DiagnosticSeverity.BLOCKED,
+                        4,
+                        "HOST_SHORTCUT_RESERVED",
+                        f"{ext_id} collides with host shortcut {kb}",
+                        extensionId=ext_id,
+                    )
                 else:
                     seen_shortcuts.setdefault(norm_kb, []).append(ext_id)
 
@@ -702,7 +754,13 @@ def compose_configuration(
         for route in contributes.get("routes", []):
             rpath = str(route.get("path", ""))
             if rpath in seen_routes:
-                add_diag(DiagnosticSeverity.BLOCKED, 1, "DUPLICATE_ROUTE_PATH", f"duplicate route {rpath}", extensionId=ext_id)
+                add_diag(
+                    DiagnosticSeverity.BLOCKED,
+                    1,
+                    "DUPLICATE_ROUTE_PATH",
+                    f"duplicate route {rpath}",
+                    extensionId=ext_id,
+                )
             else:
                 seen_routes[rpath] = ext_id
 
@@ -711,7 +769,13 @@ def compose_configuration(
         if isinstance(kv_meta, Mapping) and (
             int(kv_meta.get("bytes", 0)) > MAX_KV_BYTES_PER_EXT or int(kv_meta.get("keys", 0)) > MAX_KV_KEYS_PER_EXT
         ):
-                add_diag(DiagnosticSeverity.BLOCKED, 5, "STORAGE_QUOTA_EXCEEDED", f"{ext_id} exceeds 64 KiB / 32 keys KV quota", extensionId=ext_id)
+            add_diag(
+                DiagnosticSeverity.BLOCKED,
+                5,
+                "STORAGE_QUOTA_EXCEEDED",
+                f"{ext_id} exceeds 64 KiB / 32 keys KV quota",
+                extensionId=ext_id,
+            )
 
         # Category 7: Event pub/sub static cycle & subscription caps
         ev_cfg = rel.get("events")
@@ -720,7 +784,13 @@ def compose_configuration(
             subs = ev_cfg.get("subscribes", [])
             if isinstance(subs, list):
                 if len(subs) > MAX_EVENT_SUBS_PER_EXT:
-                    add_diag(DiagnosticSeverity.BLOCKED, 7, "EVENT_SUB_EXT_CAP_EXCEEDED", f"{ext_id} exceeds {MAX_EVENT_SUBS_PER_EXT} event subs", extensionId=ext_id)
+                    add_diag(
+                        DiagnosticSeverity.BLOCKED,
+                        7,
+                        "EVENT_SUB_EXT_CAP_EXCEEDED",
+                        f"{ext_id} exceeds {MAX_EVENT_SUBS_PER_EXT} event subs",
+                        extensionId=ext_id,
+                    )
                 total_event_subs += len(subs)
                 for topic in subs:
                     event_sub_by_topic.setdefault(str(topic), []).append(ext_id)
@@ -739,7 +809,12 @@ def compose_configuration(
 
     # Category 7: Global event subs & static directed cycle check
     if total_event_subs > MAX_GLOBAL_EVENT_SUBS:
-        add_diag(DiagnosticSeverity.BLOCKED, 7, "EVENT_SUB_GLOBAL_CAP_EXCEEDED", f"global event subs {total_event_subs} exceeds {MAX_GLOBAL_EVENT_SUBS}")
+        add_diag(
+            DiagnosticSeverity.BLOCKED,
+            7,
+            "EVENT_SUB_GLOBAL_CAP_EXCEEDED",
+            f"global event subs {total_event_subs} exceeds {MAX_GLOBAL_EVENT_SUBS}",
+        )
 
     event_graph: dict[str, list[str]] = {}
     for topic, publishers in event_pub_by_topic.items():
@@ -773,9 +848,18 @@ def compose_configuration(
                 dep_graph.setdefault(ext_id, []).append(dep_id)
                 if dep_id not in ext_by_id:
                     sev = DiagnosticSeverity.WARNING if optional else DiagnosticSeverity.BLOCKED
-                    add_diag(sev, 6, "MISSING_DEPENDENCY", f"{ext_id} depends on missing {dep_id}", extensionId=ext_id, dependency=dep_id)
+                    add_diag(
+                        sev,
+                        6,
+                        "MISSING_DEPENDENCY",
+                        f"{ext_id} depends on missing {dep_id}",
+                        extensionId=ext_id,
+                        dependency=dep_id,
+                    )
                 else:
-                    dep_ver = str(ext_by_id[dep_id].get("version") or ext_by_id[dep_id].get("manifest", {}).get("version", ""))
+                    dep_ver = str(
+                        ext_by_id[dep_id].get("version") or ext_by_id[dep_id].get("manifest", {}).get("version", "")
+                    )
                     try:
                         if not matches_req(dep_ver, str(req_str)):
                             add_diag(
@@ -793,7 +877,9 @@ def compose_configuration(
         if isinstance(conflicts, Mapping):
             for conf_id, req_str in sorted(conflicts.items()):
                 if conf_id in ext_by_id:
-                    conf_ver = str(ext_by_id[conf_id].get("version") or ext_by_id[conf_id].get("manifest", {}).get("version", ""))
+                    conf_ver = str(
+                        ext_by_id[conf_id].get("version") or ext_by_id[conf_id].get("manifest", {}).get("version", "")
+                    )
                     try:
                         if matches_req(conf_ver, str(req_str)):
                             add_diag(
@@ -805,7 +891,13 @@ def compose_configuration(
                                 conflictWith=conf_id,
                             )
                     except SemVerError:
-                        add_diag(DiagnosticSeverity.BLOCKED, 6, "EXPLICIT_CONFLICT_MATCH", f"{ext_id} conflicts with {conf_id}", extensionId=ext_id)
+                        add_diag(
+                            DiagnosticSeverity.BLOCKED,
+                            6,
+                            "EXPLICIT_CONFLICT_MATCH",
+                            f"{ext_id} conflicts with {conf_id}",
+                            extensionId=ext_id,
+                        )
 
     dep_cycle = _detect_directed_cycle(dep_graph)
     if dep_cycle is not None:
@@ -988,7 +1080,9 @@ def _build_reference_extensions() -> dict[str, dict[str, Any]]:
                     "slotId": "chat.header.widgets",
                     "mutation": "append",
                     "title": "Context Meter",
-                    "surface": _simple_surface("surf-context-meter", "Context Meter", "Progress", {"value": 42, "max": 100, "label": "Context"}),
+                    "surface": _simple_surface(
+                        "surf-context-meter", "Context Meter", "Progress", {"value": 42, "max": 100, "label": "Context"}
+                    ),
                 }
             ],
             [
@@ -1011,7 +1105,9 @@ def _build_reference_extensions() -> dict[str, dict[str, Any]]:
                     "slotId": "chat.header.widgets",
                     "mutation": "append",
                     "title": "Cost Tracker",
-                    "surface": _simple_surface("surf-cost-tracker", "Cost Tracker", "Metric", {"label": "Cost", "value": "0.12", "unit": "USD"}),
+                    "surface": _simple_surface(
+                        "surf-cost-tracker", "Cost Tracker", "Metric", {"label": "Cost", "value": "0.12", "unit": "USD"}
+                    ),
                 }
             ],
         ),
@@ -1032,7 +1128,9 @@ def _build_reference_extensions() -> dict[str, dict[str, Any]]:
                     "slotId": "chat.message.footer",
                     "mutation": "append",
                     "title": "Translation",
-                    "surface": _simple_surface("surf-msg-translate", "Translation", "Text", {"text": "Translated message"}),
+                    "surface": _simple_surface(
+                        "surf-msg-translate", "Translation", "Text", {"text": "Translated message"}
+                    ),
                 },
             ],
             [
@@ -1069,7 +1167,9 @@ def _build_reference_extensions() -> dict[str, dict[str, Any]]:
                     "slotId": "composer.shortcuts",
                     "mutation": "append",
                     "title": "Prompt Shortcuts",
-                    "surface": _simple_surface("surf-quick-prompts", "Quick Prompts", "Text", {"text": "Saved prompt templates"}),
+                    "surface": _simple_surface(
+                        "surf-quick-prompts", "Quick Prompts", "Text", {"text": "Saved prompt templates"}
+                    ),
                 },
             ],
             [
@@ -1099,14 +1199,22 @@ def _build_reference_extensions() -> dict[str, dict[str, Any]]:
                     "slotId": "workspace.panels",
                     "mutation": "append",
                     "title": "Agent Progress",
-                    "surface": _simple_surface("surf-agent-progress", "Agent Progress", "Callout", {"message": "Agent running", "tone": "info"}),
+                    "surface": _simple_surface(
+                        "surf-agent-progress", "Agent Progress", "Callout", {"message": "Agent running", "tone": "info"}
+                    ),
                 }
             ],
         ),
         "ext.custom-home": _make_ext(
             "ext.custom-home",
             "Custom Home",
-            ["ui.slot.home_layout", "ui.slot.home_widgets", "usage.summary.read", "context.usage.read", "ui.navigation.open"],
+            [
+                "ui.slot.home_layout",
+                "ui.slot.home_widgets",
+                "usage.summary.read",
+                "context.usage.read",
+                "ui.navigation.open",
+            ],
             [
                 {
                     "contributionId": "custom-home-layout",
@@ -1120,7 +1228,9 @@ def _build_reference_extensions() -> dict[str, dict[str, Any]]:
                     "slotId": "home.widgets",
                     "mutation": "append",
                     "title": "Home Metrics",
-                    "surface": _simple_surface("surf-custom-home-widgets", "Home Metrics", "Metric", {"label": "Active Tasks", "value": 3}),
+                    "surface": _simple_surface(
+                        "surf-custom-home-widgets", "Home Metrics", "Metric", {"label": "Active Tasks", "value": 3}
+                    ),
                 },
             ],
         ),
@@ -1393,11 +1503,7 @@ class InMemoryUiCustomizationV2Store:
         for inst in ws.installations.values():
             if inst["enabled"] and not inst["quarantined"] and inst["activeReleaseId"]:
                 active_rel_ids.add(inst["activeReleaseId"])
-        return [
-            (ext, dep, opt)
-            for (rel_id, ext, dep, _, opt) in ws.dependencies
-            if rel_id in active_rel_ids
-        ]
+        return [(ext, dep, opt) for (rel_id, ext, dep, _, opt) in ws.dependencies if rel_id in active_rel_ids]
 
     def _commit_snapshot(
         self,
@@ -1449,7 +1555,9 @@ class InMemoryUiCustomizationV2Store:
                 "lkgSnapshotId": ws.lkg_snapshot_id,
                 "activeSnapshot": copy.deepcopy(active_snap),
                 "lkgSnapshot": copy.deepcopy(lkg_snap),
-                "installations": [copy.deepcopy(v) for v in sorted(ws.installations.values(), key=lambda x: x["extensionId"])],
+                "installations": [
+                    copy.deepcopy(v) for v in sorted(ws.installations.values(), key=lambda x: x["extensionId"])
+                ],
                 "policy": {
                     "wasmEnabled": False,
                     "softActiveExtensionsCap": SOFT_ACTIVE_EXTENSIONS_CAP,
@@ -1578,7 +1686,10 @@ class InMemoryUiCustomizationV2Store:
                 raise UiCustomizationV2Error(
                     "REVOCATION_EPOCH_CONFLICT",
                     409,
-                    {"expectedRevocationEpoch": expected_revocation_epoch, "currentRevocationEpoch": ws.revocation_epoch},
+                    {
+                        "expectedRevocationEpoch": expected_revocation_epoch,
+                        "currentRevocationEpoch": ws.revocation_epoch,
+                    },
                 )
             if expected_snapshot_sha256 is not None:
                 cur_snap = ws.snapshots.get(ws.active_snapshot_id) if ws.active_snapshot_id else None
@@ -1621,7 +1732,11 @@ class InMemoryUiCustomizationV2Store:
                 host_policy_version=ws.host_policy_version,
             )
             if not plan["canActivate"]:
-                code = "USER_DECISION_REQUIRED" if plan["status"] == DiagnosticSeverity.USER_DECISION.value else "COMPOSITION_BLOCKED"
+                code = (
+                    "USER_DECISION_REQUIRED"
+                    if plan["status"] == DiagnosticSeverity.USER_DECISION.value
+                    else "COMPOSITION_BLOCKED"
+                )
                 raise UiCustomizationV2Error(code, 409, {"plan": plan})
 
             if pkg_kind == "client-theme":
@@ -1680,7 +1795,11 @@ class InMemoryUiCustomizationV2Store:
             for inst in ws.installations.values():
                 if inst["enabled"] and inst["activeReleaseId"]:
                     inst["lkgReleaseId"] = inst["activeReleaseId"]
-            return {"lkgSnapshotId": ws.lkg_snapshot_id, "configRevision": ws.config_revision, "snapshot": copy.deepcopy(snap)}
+            return {
+                "lkgSnapshotId": ws.lkg_snapshot_id,
+                "configRevision": ws.config_revision,
+                "snapshot": copy.deepcopy(snap),
+            }
 
     def disable_extension(
         self,
@@ -1780,7 +1899,9 @@ class InMemoryUiCustomizationV2Store:
             for ref in target_snap["activeReleases"]:
                 rel = ws.releases.get(ref["releaseId"])
                 if rel is None or rel["status"] == "REVOKED":
-                    raise UiCustomizationV2Error("ROLLBACK_CONTAINS_REVOKED_RELEASE", 410, {"releaseId": ref["releaseId"]})
+                    raise UiCustomizationV2Error(
+                        "ROLLBACK_CONTAINS_REVOKED_RELEASE", 410, {"releaseId": ref["releaseId"]}
+                    )
                 restored_exts.append(rel)
 
             restored_theme: dict[str, Any] | None = None
@@ -1803,7 +1924,9 @@ class InMemoryUiCustomizationV2Store:
                     inst["enabled"] = False
                 inst["revision"] += 1
 
-            plan = compose_configuration(restored_exts, theme=restored_theme, host_policy_version=ws.host_policy_version)
+            plan = compose_configuration(
+                restored_exts, theme=restored_theme, host_policy_version=ws.host_policy_version
+            )
             snap = self._commit_snapshot(
                 ws,
                 plan,
@@ -1968,7 +2091,9 @@ class InMemoryUiCustomizationV2Store:
                 raise UiCustomizationV2Error("KV_QUOTA_EXCEEDED", 413, {"maxKeys": MAX_KV_KEYS_PER_EXT})
             total_bytes = sum(v["bytes"] for k, v in ext_entries if k != key) + val_bytes
             if total_bytes > MAX_KV_BYTES_PER_EXT:
-                raise UiCustomizationV2Error("KV_QUOTA_EXCEEDED", 413, {"totalBytes": total_bytes, "maxBytes": MAX_KV_BYTES_PER_EXT})
+                raise UiCustomizationV2Error(
+                    "KV_QUOTA_EXCEEDED", 413, {"totalBytes": total_bytes, "maxBytes": MAX_KV_BYTES_PER_EXT}
+                )
             new_rev = (existing["revision"] + 1) if existing else 1
             rec = {
                 "extensionId": extension_id,
@@ -2241,7 +2366,9 @@ class PostgresUiCustomizationV2Store:
             """,
             (scope.tenant_id, scope.user_id, scope.workspace_id),
         )
-        return [(str(r["extension_id"]), str(r["depends_on_extension_id"]), bool(r["optional"])) for r in cur.fetchall()]
+        return [
+            (str(r["extension_id"]), str(r["depends_on_extension_id"]), bool(r["optional"])) for r in cur.fetchall()
+        ]
 
     def _commit_snapshot_pg(
         self,
@@ -2576,7 +2703,10 @@ class PostgresUiCustomizationV2Store:
                 raise UiCustomizationV2Error(
                     "REVOCATION_EPOCH_CONFLICT",
                     409,
-                    {"expectedRevocationEpoch": expected_revocation_epoch, "currentRevocationEpoch": head["revocation_epoch"]},
+                    {
+                        "expectedRevocationEpoch": expected_revocation_epoch,
+                        "currentRevocationEpoch": head["revocation_epoch"],
+                    },
                 )
             if expected_snapshot_sha256 is not None:
                 cur_snap = self._fetch_snapshot(cur, scope, head["active_snapshot_id"])
@@ -2630,7 +2760,11 @@ class PostgresUiCustomizationV2Store:
                 host_policy_version=head["host_policy_version"],
             )
             if not plan["canActivate"]:
-                code = "USER_DECISION_REQUIRED" if plan["status"] == DiagnosticSeverity.USER_DECISION.value else "COMPOSITION_BLOCKED"
+                code = (
+                    "USER_DECISION_REQUIRED"
+                    if plan["status"] == DiagnosticSeverity.USER_DECISION.value
+                    else "COMPOSITION_BLOCKED"
+                )
                 raise UiCustomizationV2Error(code, 409, {"plan": plan})
 
             if pkg_kind == "client-theme":
@@ -2762,7 +2896,9 @@ class PostgresUiCustomizationV2Store:
                 (scope.tenant_id, scope.user_id, scope.workspace_id, to_disable),
             )
             active_exts, active_theme = self._fetch_active_releases_pg(cur, scope)
-            plan = compose_configuration(active_exts, theme=active_theme, host_policy_version=head["host_policy_version"])
+            plan = compose_configuration(
+                active_exts, theme=active_theme, host_policy_version=head["host_policy_version"]
+            )
             snap = self._commit_snapshot_pg(
                 cur,
                 scope,
@@ -2822,7 +2958,9 @@ class PostgresUiCustomizationV2Store:
                     (scope.tenant_id, scope.user_id, scope.workspace_id, cascade),
                 )
             active_exts, active_theme = self._fetch_active_releases_pg(cur, scope)
-            plan = compose_configuration(active_exts, theme=active_theme, host_policy_version=head["host_policy_version"])
+            plan = compose_configuration(
+                active_exts, theme=active_theme, host_policy_version=head["host_policy_version"]
+            )
             snap = self._commit_snapshot_pg(
                 cur,
                 scope,
@@ -2883,7 +3021,9 @@ class PostgresUiCustomizationV2Store:
                 )
                 rrow = cur.fetchone()
                 if rrow is None or str(rrow["status"]) == "REVOKED":
-                    raise UiCustomizationV2Error("ROLLBACK_CONTAINS_REVOKED_RELEASE", 410, {"releaseId": ref["releaseId"]})
+                    raise UiCustomizationV2Error(
+                        "ROLLBACK_CONTAINS_REVOKED_RELEASE", 410, {"releaseId": ref["releaseId"]}
+                    )
                 restored_exts.append(self._row_to_release(rrow))
 
             restored_theme: dict[str, Any] | None = None
@@ -2925,7 +3065,9 @@ class PostgresUiCustomizationV2Store:
                     (rel_id, scope.tenant_id, scope.user_id, scope.workspace_id, ext_id),
                 )
 
-            plan = compose_configuration(restored_exts, theme=restored_theme, host_policy_version=head["host_policy_version"])
+            plan = compose_configuration(
+                restored_exts, theme=restored_theme, host_policy_version=head["host_policy_version"]
+            )
             snap = self._commit_snapshot_pg(
                 cur,
                 scope,
@@ -2978,7 +3120,14 @@ class PostgresUiCustomizationV2Store:
                     updated_at = now()
                 WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
                 """,
-                (reason[:500], head["revocation_epoch"], scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
+                (
+                    reason[:500],
+                    head["revocation_epoch"],
+                    scope.tenant_id,
+                    scope.user_id,
+                    scope.workspace_id,
+                    release_id,
+                ),
             )
             cur.execute(
                 """
@@ -3001,7 +3150,9 @@ class PostgresUiCustomizationV2Store:
                 )
 
             active_exts, active_theme = self._fetch_active_releases_pg(cur, scope)
-            plan = compose_configuration(active_exts, theme=active_theme, host_policy_version=head["host_policy_version"])
+            plan = compose_configuration(
+                active_exts, theme=active_theme, host_policy_version=head["host_policy_version"]
+            )
             snap = self._commit_snapshot_pg(
                 cur,
                 scope,
@@ -3621,7 +3772,9 @@ def _synthesize_prompt_driven_manifest(
             {
                 "id": "kv1",
                 "kind": "KeyValue",
-                "props": {"items": [{"key": "Source", "value": "usage.summary.read"}, {"key": "Scope", "value": "Workspace"}]},
+                "props": {
+                    "items": [{"key": "Source", "value": "usage.summary.read"}, {"key": "Scope", "value": "Workspace"}]
+                },
             },
         ]
     elif any(k in low for k in ("translat", "language", "japanese", "spanish", "french", "i18n", "locale")):
@@ -3631,7 +3784,11 @@ def _synthesize_prompt_driven_manifest(
         inferred_caps = ["ui.slot.message_actions", "chat.message.translate"]
         nodes = [
             {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["note", "lang", "btn"]},
-            {"id": "note", "kind": "Callout", "props": {"tone": "info", "title": "Translation Helper", "message": sanitized_prompt[:160]}},
+            {
+                "id": "note",
+                "kind": "Callout",
+                "props": {"tone": "info", "title": "Translation Helper", "message": sanitized_prompt[:160]},
+            },
             {
                 "id": "lang",
                 "kind": "ChoiceGroup",
@@ -3645,7 +3802,11 @@ def _synthesize_prompt_driven_manifest(
                     ],
                 },
             },
-            {"id": "btn", "kind": "Button", "props": {"label": "Translate", "actionId": "act_translate", "variant": "primary"}},
+            {
+                "id": "btn",
+                "kind": "Button",
+                "props": {"label": "Translate", "actionId": "act_translate", "variant": "primary"},
+            },
         ]
         actions = [{"id": "act_translate", "kind": "LocalSetState", "path": "/local/translateRequested", "value": True}]
     elif any(k in low for k in ("context", "compact", "window", "memory")):
@@ -3657,7 +3818,11 @@ def _synthesize_prompt_driven_manifest(
             {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["m_ctx", "prog", "btn_cmp"]},
             {"id": "m_ctx", "kind": "Metric", "props": {"label": "Context Utilization", "value": "Active channel"}},
             {"id": "prog", "kind": "Progress", "props": {"value": 0, "max": 100, "label": sanitized_prompt[:120]}},
-            {"id": "btn_cmp", "kind": "Button", "props": {"label": "Compact Context", "actionId": "act_compact", "variant": "secondary"}},
+            {
+                "id": "btn_cmp",
+                "kind": "Button",
+                "props": {"label": "Compact Context", "actionId": "act_compact", "variant": "secondary"},
+            },
         ]
         actions = [{"id": "act_compact", "kind": "LocalSetState", "path": "/local/compactRequested", "value": True}]
     elif any(k in low for k in ("prompt", "snippet", "template", "quick", "macro")):
@@ -3668,10 +3833,19 @@ def _synthesize_prompt_driven_manifest(
         nodes = [
             {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["intro", "lst", "btn_ins"]},
             {"id": "intro", "kind": "Text", "props": {"text": sanitized_prompt[:160]}},
-            {"id": "lst", "kind": "List", "props": {"gap": "sm", "emptyText": "No prompts"}, "children": ["li1", "li2"]},
+            {
+                "id": "lst",
+                "kind": "List",
+                "props": {"gap": "sm", "emptyText": "No prompts"},
+                "children": ["li1", "li2"],
+            },
             {"id": "li1", "kind": "Text", "props": {"text": "Summarize thread"}},
             {"id": "li2", "kind": "Text", "props": {"text": "Extract action items"}},
-            {"id": "btn_ins", "kind": "Button", "props": {"label": "Insert Snippet", "actionId": "act_insert", "variant": "primary"}},
+            {
+                "id": "btn_ins",
+                "kind": "Button",
+                "props": {"label": "Insert Snippet", "actionId": "act_insert", "variant": "primary"},
+            },
         ]
         actions = [{"id": "act_insert", "kind": "LocalSetState", "path": "/local/insertRequested", "value": True}]
     elif any(k in low for k in ("task", "agent", "run", "queue", "progress", "workflow")):
@@ -3681,11 +3855,17 @@ def _synthesize_prompt_driven_manifest(
         inferred_caps = ["ui.slot.workspace_panels", "agent.task.read"]
         nodes = [
             {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["callout", "kv_tasks"]},
-            {"id": "callout", "kind": "Callout", "props": {"tone": "info", "title": "Active Runs", "message": sanitized_prompt[:160]}},
+            {
+                "id": "callout",
+                "kind": "Callout",
+                "props": {"tone": "info", "title": "Active Runs", "message": sanitized_prompt[:160]},
+            },
             {
                 "id": "kv_tasks",
                 "kind": "KeyValue",
-                "props": {"items": [{"key": "Capability", "value": "agent.task.read"}, {"key": "Mode", "value": "Live"}]},
+                "props": {
+                    "items": [{"key": "Capability", "value": "agent.task.read"}, {"key": "Mode", "value": "Live"}]
+                },
             },
         ]
     elif any(k in low for k in ("code", "diff", "log", "inspect", "json", "debug")):
@@ -3703,11 +3883,17 @@ def _synthesize_prompt_driven_manifest(
         inferred_caps = ["ui.slot.workspace_panels", "storage.kv.get", "storage.kv.set"]
         nodes = [
             {"id": "root", "kind": "Column", "props": {"gap": "sm"}, "children": ["banner", "kv", "note"]},
-            {"id": "banner", "kind": "Callout", "props": {"tone": "info", "title": default_title, "message": sanitized_prompt[:180]}},
+            {
+                "id": "banner",
+                "kind": "Callout",
+                "props": {"tone": "info", "title": default_title, "message": sanitized_prompt[:180]},
+            },
             {
                 "id": "kv",
                 "kind": "KeyValue",
-                "props": {"items": [{"key": "Extension", "value": extension_id}, {"key": "Slot", "value": inferred_slot}]},
+                "props": {
+                    "items": [{"key": "Extension", "value": extension_id}, {"key": "Slot", "value": inferred_slot}]
+                },
             },
             {"id": "note", "kind": "Text", "props": {"text": sanitized_prompt[:200]}},
         ]
@@ -4083,9 +4269,7 @@ class CapabilityDispatcherV2:
         idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
         return self._tracker.get_idempotent(idem_k)
 
-    def _put_idempotent(
-        self, scope: Scope, extension_id: str, idempotency_key: str, envelope: dict[str, Any]
-    ) -> None:
+    def _put_idempotent(self, scope: Scope, extension_id: str, idempotency_key: str, envelope: dict[str, Any]) -> None:
         fn = getattr(self._store, "put_idempotent", None)
         if callable(fn):
             fn(scope, extension_id=extension_id, idempotency_key=idempotency_key, envelope=envelope)
@@ -4200,7 +4384,9 @@ class CapabilityDispatcherV2:
                 raise UiCustomizationV2Error("INVALID_MESSAGE_TEXT", 422)
             if self._chat_service is None:
                 raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
-            result = dict(self._chat_service.send_message(scope, text=msg, payload=body, idempotency_key=idempotency_key))
+            result = dict(
+                self._chat_service.send_message(scope, text=msg, payload=body, idempotency_key=idempotency_key)
+            )
         elif capability_id == "agent.task.read":
             if self._agent_service is None:
                 raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
@@ -4387,8 +4573,7 @@ class ProductionContextService:
             )
         usage = self.read_usage(scope, {"channelId": channel_id})
         summary_text = (
-            f"[Context compacted: {usage['messageCount']} messages, "
-            f"~{usage['estimatedTokens']} estimated tokens]"
+            f"[Context compacted: {usage['messageCount']} messages, ~{usage['estimatedTokens']} estimated tokens]"
         )
         task_id: str | None = None
         if self._task_dispatcher is not None:
@@ -4610,7 +4795,11 @@ class ProductionChatService:
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         channel_id = self._resolve_channel_id(scope, payload)
-        thread_id = str(payload["threadId"]).strip() if isinstance(payload.get("threadId"), str) and payload["threadId"].strip() else None
+        thread_id = (
+            str(payload["threadId"]).strip()
+            if isinstance(payload.get("threadId"), str) and payload["threadId"].strip()
+            else None
+        )
         if self._ui_spaces_store is not None:
             self._ui_spaces_store.ensure_channel_scope(scope, channel_id)
             msg_dto, replayed = self._ui_spaces_store.create_message(
@@ -4716,9 +4905,7 @@ class ProductionAgentService:
         self, scope: Scope, *, goal: str, profile: str = "default", idempotency_key: str | None = None
     ) -> dict[str, Any]:
         if self._task_dispatcher is None:
-            raise UiCustomizationV2Error(
-                "CAPABILITY_UNAVAILABLE", 501, {"reason": "task_dispatcher_not_configured"}
-            )
+            raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"reason": "task_dispatcher_not_configured"})
         res = self._task_dispatcher(scope, goal, profile=profile, idempotency_key=idempotency_key)
         return dict(res) if isinstance(res, Mapping) else {"dispatched": True}
 

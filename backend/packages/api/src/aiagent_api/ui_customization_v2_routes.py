@@ -467,9 +467,7 @@ def build_ui_customization_v2_router(
         st = _resolve_store(request)
         pkg = await asyncio.to_thread(
             _run,
-            lambda: st.publish_marketplace_package(
-                s, release_id=rid, visibility=visibility, license_name=license_name
-            ),
+            lambda: st.publish_marketplace_package(s, release_id=rid, visibility=visibility, license_name=license_name),
         )
         return {"package": pkg}
 
@@ -497,7 +495,12 @@ def build_ui_customization_v2_router(
         cap_id = body.get("capabilityId")
         rel_sha = body.get("releaseSha256")
         rev_epoch = _opt_int(body, "revocationEpoch")
-        if not isinstance(ext_id, str) or not isinstance(cap_id, str) or not isinstance(rel_sha, str) or rev_epoch is None:
+        if (
+            not isinstance(ext_id, str)
+            or not isinstance(cap_id, str)
+            or not isinstance(rel_sha, str)
+            or rev_epoch is None
+        ):
             raise HTTPException(422, detail={"error": "INVALID_CAPABILITY_REQUEST"})
         idem = idempotency_key or (body.get("idempotencyKey") if isinstance(body.get("idempotencyKey"), str) else None)
         st = _resolve_store(request)

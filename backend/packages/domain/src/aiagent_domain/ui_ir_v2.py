@@ -288,9 +288,7 @@ CODE_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"url\s*\(\s*['\"]?\s*https?://", re.IGNORECASE),
 )
 
-PASSWORD_PROP_KEYS: frozenset[str] = frozenset(
-    {"password", "isPassword", "secret", "isSecret", "masked", "sensitive"}
-)
+PASSWORD_PROP_KEYS: frozenset[str] = frozenset({"password", "isPassword", "secret", "isSecret", "masked", "sensitive"})
 PASSWORD_TYPE_VALUES: frozenset[str] = frozenset({"password", "secret", "passphrase", "pin"})
 
 DYNAMIC_REF_KEYS: frozenset[str] = frozenset({"$expr", "$ref", "$item", "$index"})
@@ -325,10 +323,7 @@ CHOICE_MODES: frozenset[str] = frozenset({"single", "multi"})
 ORIENTATION_VALUES: frozenset[str] = frozenset({"vertical", "horizontal"})
 
 ALLOWED_PROPS_BY_KIND_V2: dict[str, frozenset[str]] = {
-    **{
-        k: (v | frozenset({"bind"}) if k in TWO_WAY_INPUT_KINDS_V2 else v)
-        for k, v in ALLOWED_PROPS_BY_KIND_V1.items()
-    },
+    **{k: (v | frozenset({"bind"}) if k in TWO_WAY_INPUT_KINDS_V2 else v) for k, v in ALLOWED_PROPS_BY_KIND_V1.items()},
     "Metric": frozenset({"label", "value", "binding", "unit", "delta", "deltaTone", "caption"}),
     "Callout": frozenset({"message", "tone", "title", "dismissible"}),
     "KeyValue": frozenset({"items", "binding", "layout", "dividers"}),
@@ -338,9 +333,7 @@ ALLOWED_PROPS_BY_KIND_V2: dict[str, frozenset[str]] = {
     "NumberInput": frozenset(
         {"label", "value", "min", "max", "step", "unit", "bind", "binding", "actionId", "disabled"}
     ),
-    "DateTimeInput": frozenset(
-        {"label", "mode", "value", "min", "max", "bind", "binding", "actionId", "disabled"}
-    ),
+    "DateTimeInput": frozenset({"label", "mode", "value", "min", "max", "bind", "binding", "actionId", "disabled"}),
     "ChoiceGroup": frozenset(
         {"label", "mode", "options", "value", "values", "bind", "binding", "actionId", "orientation", "disabled"}
     ),
@@ -410,7 +403,9 @@ MANIFEST_SETTING_KEYS: frozenset[str] = frozenset({"sectionId", "title", "surfac
 MANIFEST_INTEGRITY_KEYS: frozenset[str] = frozenset(
     {"manifestSha256", "bundleSha256", "catalogId", "wasmAllowed", "scriptAllowed"}
 )
-ALLOWED_PLATFORMS: frozenset[str] = frozenset({"desktop_egui", "web_wasm_dom", "android", "ios", "windows", "macos", "linux", "web"})
+ALLOWED_PLATFORMS: frozenset[str] = frozenset(
+    {"desktop_egui", "web_wasm_dom", "android", "ios", "windows", "macos", "linux", "web"}
+)
 ALLOWED_MANIFEST_KINDS: frozenset[str] = frozenset({"ui-extension", "theme"})
 CORE_RESERVED_ROUTES: frozenset[str] = frozenset(
     {"/", "/chat", "/space", "/console", "/settings", "/marketplace", "/studio", "/auth", "/recovery"}
@@ -1266,7 +1261,11 @@ def _validate_node_props_v2(
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Text requires 'text' or 'binding'")
         if "text" in props:
             _validate_dynamic_or_typed(
-                props["text"], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name="Text.text"
+                props["text"],
+                allow_item=allow_item,
+                expr_counter=expr_counter,
+                allow_string=True,
+                prop_name="Text.text",
             )
         if "variant" in props and props["variant"] not in TEXT_VARIANTS:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "invalid Text.variant")
@@ -1330,7 +1329,11 @@ def _validate_node_props_v2(
         for sk in ("title", "subtitle"):
             if sk in props:
                 _validate_dynamic_or_typed(
-                    props[sk], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name=f"Card.{sk}"
+                    props[sk],
+                    allow_item=allow_item,
+                    expr_counter=expr_counter,
+                    allow_string=True,
+                    prop_name=f"Card.{sk}",
                 )
         if "variant" in props and props["variant"] not in CARD_VARIANTS:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "invalid Card.variant")
@@ -1356,7 +1359,11 @@ def _validate_node_props_v2(
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Badge requires 'label' or 'binding'")
         if "label" in props:
             _validate_dynamic_or_typed(
-                props["label"], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name="Badge.label"
+                props["label"],
+                allow_item=allow_item,
+                expr_counter=expr_counter,
+                allow_string=True,
+                prop_name="Badge.label",
             )
         if "tone" in props:
             _validate_dynamic_or_typed(
@@ -1388,7 +1395,11 @@ def _validate_node_props_v2(
                 raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Progress.max must be positive finite number")
         if "label" in props:
             _validate_dynamic_or_typed(
-                props["label"], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name="Progress.label"
+                props["label"],
+                allow_item=allow_item,
+                expr_counter=expr_counter,
+                allow_string=True,
+                prop_name="Progress.label",
             )
         if "indeterminate" in props and type(props["indeterminate"]) is not bool:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Progress.indeterminate must be boolean")
@@ -1398,7 +1409,13 @@ def _validate_node_props_v2(
         if not isinstance(cols_val, list) or len(cols_val) == 0 or len(cols_val) > 32:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Table.columns must be non-empty list (<= 32)")
         for col in cols_val:
-            if not isinstance(col, Mapping) or not isinstance(col.get("key"), str) or not col["key"] or not isinstance(col.get("label"), str) or not col["label"]:
+            if (
+                not isinstance(col, Mapping)
+                or not isinstance(col.get("key"), str)
+                or not col["key"]
+                or not isinstance(col.get("label"), str)
+                or not col["label"]
+            ):
                 raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Table column requires non-empty key and label")
             if "align" in col and col["align"] not in TEXT_ALIGN_VALUES:
                 raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "invalid Table column align")
@@ -1442,7 +1459,11 @@ def _validate_node_props_v2(
         if "label" not in props:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Button requires label")
         _validate_dynamic_or_typed(
-            props["label"], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name="Button.label"
+            props["label"],
+            allow_item=allow_item,
+            expr_counter=expr_counter,
+            allow_string=True,
+            prop_name="Button.label",
         )
         if not isinstance(props.get("actionId"), str):
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Button requires actionId")
@@ -1454,7 +1475,11 @@ def _validate_node_props_v2(
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Toggle requires non-empty label")
         if "checked" in props:
             _validate_dynamic_or_typed(
-                props["checked"], allow_item=allow_item, expr_counter=expr_counter, allow_bool=True, prop_name="Toggle.checked"
+                props["checked"],
+                allow_item=allow_item,
+                expr_counter=expr_counter,
+                allow_bool=True,
+                prop_name="Toggle.checked",
             )
 
     elif kind == "Select":
@@ -1464,7 +1489,11 @@ def _validate_node_props_v2(
         if not isinstance(opts, list) or len(opts) == 0 or len(opts) > 100:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Select.options must be non-empty list (<= 100)")
         for opt in opts:
-            if not isinstance(opt, Mapping) or not isinstance(opt.get("value"), str) or not isinstance(opt.get("label"), str):
+            if (
+                not isinstance(opt, Mapping)
+                or not isinstance(opt.get("value"), str)
+                or not isinstance(opt.get("label"), str)
+            ):
                 raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Select option requires string value and label")
 
     elif kind == "TextInput":
@@ -1499,7 +1528,11 @@ def _validate_node_props_v2(
         if "label" not in props:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Metric requires label")
         _validate_dynamic_or_typed(
-            props["label"], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name="Metric.label"
+            props["label"],
+            allow_item=allow_item,
+            expr_counter=expr_counter,
+            allow_string=True,
+            prop_name="Metric.label",
         )
         if "value" not in props and "binding" not in props:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Metric requires value or binding")
@@ -1523,14 +1556,22 @@ def _validate_node_props_v2(
         for sk in ("unit", "delta", "caption"):
             if sk in props:
                 _validate_dynamic_or_typed(
-                    props[sk], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name=f"Metric.{sk}"
+                    props[sk],
+                    allow_item=allow_item,
+                    expr_counter=expr_counter,
+                    allow_string=True,
+                    prop_name=f"Metric.{sk}",
                 )
 
     elif kind == "Callout":
         if "message" not in props:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Callout requires message")
         _validate_dynamic_or_typed(
-            props["message"], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name="Callout.message"
+            props["message"],
+            allow_item=allow_item,
+            expr_counter=expr_counter,
+            allow_string=True,
+            prop_name="Callout.message",
         )
         if "tone" not in props:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Callout requires tone")
@@ -1543,7 +1584,11 @@ def _validate_node_props_v2(
         )
         if "title" in props:
             _validate_dynamic_or_typed(
-                props["title"], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name="Callout.title"
+                props["title"],
+                allow_item=allow_item,
+                expr_counter=expr_counter,
+                allow_string=True,
+                prop_name="Callout.title",
             )
         if "dismissible" in props and type(props["dismissible"]) is not bool:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Callout.dismissible must be boolean")
@@ -1561,9 +1606,13 @@ def _validate_node_props_v2(
                 if not isinstance(item["key"], str) or not item["key"]:
                     raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "KeyValue item.key must be non-empty string")
                 if _has_html_or_code_injection(item["key"]):
-                    raise _RejectErrorV2(RejectCodeV2.HTML_INJECTION_FORBIDDEN, "HTML injection forbidden in KeyValue.key")
+                    raise _RejectErrorV2(
+                        RejectCodeV2.HTML_INJECTION_FORBIDDEN, "HTML injection forbidden in KeyValue.key"
+                    )
                 if isinstance(item["value"], str) and _has_html_or_code_injection(item["value"]):
-                    raise _RejectErrorV2(RejectCodeV2.HTML_INJECTION_FORBIDDEN, "HTML injection forbidden in KeyValue.value")
+                    raise _RejectErrorV2(
+                        RejectCodeV2.HTML_INJECTION_FORBIDDEN, "HTML injection forbidden in KeyValue.value"
+                    )
                 _validate_dynamic_or_typed(
                     item["value"],
                     allow_item=allow_item,
@@ -1586,10 +1635,18 @@ def _validate_node_props_v2(
         if len(sections) != children_count:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Accordion.sections count must match children count")
         for sec in sections:
-            if not isinstance(sec, Mapping) or not isinstance(sec.get("id"), str) or not sec["id"] or not isinstance(sec.get("title"), str) or not sec["title"]:
+            if (
+                not isinstance(sec, Mapping)
+                or not isinstance(sec.get("id"), str)
+                or not sec["id"]
+                or not isinstance(sec.get("title"), str)
+                or not sec["title"]
+            ):
                 raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Accordion section requires non-empty id and title")
             if _has_html_or_code_injection(sec["title"]):
-                raise _RejectErrorV2(RejectCodeV2.HTML_INJECTION_FORBIDDEN, "HTML injection forbidden in Accordion.title")
+                raise _RejectErrorV2(
+                    RejectCodeV2.HTML_INJECTION_FORBIDDEN, "HTML injection forbidden in Accordion.title"
+                )
             if "defaultOpen" in sec and type(sec["defaultOpen"]) is not bool:
                 raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Accordion section.defaultOpen must be boolean")
         if "allowMultiple" in props and type(props["allowMultiple"]) is not bool:
@@ -1605,7 +1662,9 @@ def _validate_node_props_v2(
         if "maxVisibleItems" in props:
             mvi = props["maxVisibleItems"]
             if not _is_strict_int(mvi) or mvi < 1 or mvi > MAX_COLLECTION_ITEMS:
-                raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, f"List.maxVisibleItems must be int 1..{MAX_COLLECTION_ITEMS}")
+                raise _RejectErrorV2(
+                    RejectCodeV2.INVALID_PROPS, f"List.maxVisibleItems must be int 1..{MAX_COLLECTION_ITEMS}"
+                )
 
     elif kind == "Slider":
         if not isinstance(props.get("label"), str) or not props["label"]:
@@ -1617,7 +1676,11 @@ def _validate_node_props_v2(
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "Slider.step must be positive finite number")
         if "value" in props:
             _validate_dynamic_or_typed(
-                props["value"], allow_item=allow_item, expr_counter=expr_counter, allow_number=True, prop_name="Slider.value"
+                props["value"],
+                allow_item=allow_item,
+                expr_counter=expr_counter,
+                allow_number=True,
+                prop_name="Slider.value",
             )
 
     elif kind == "NumberInput":
@@ -1633,7 +1696,11 @@ def _validate_node_props_v2(
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "NumberInput.step must be positive finite number")
         if "value" in props:
             _validate_dynamic_or_typed(
-                props["value"], allow_item=allow_item, expr_counter=expr_counter, allow_number=True, prop_name="NumberInput.value"
+                props["value"],
+                allow_item=allow_item,
+                expr_counter=expr_counter,
+                allow_number=True,
+                prop_name="NumberInput.value",
             )
 
     elif kind == "DateTimeInput":
@@ -1648,10 +1715,16 @@ def _validate_node_props_v2(
                 dv = props[dk]
                 if _is_dynamic_wrapper(dv):
                     _validate_dynamic_or_typed(
-                        dv, allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name=f"DateTimeInput.{dk}"
+                        dv,
+                        allow_item=allow_item,
+                        expr_counter=expr_counter,
+                        allow_string=True,
+                        prop_name=f"DateTimeInput.{dk}",
                     )
                 elif not isinstance(dv, str) or not mode_re.fullmatch(dv):
-                    raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, f"DateTimeInput.{dk} must be strict ISO-8601 {mode}")
+                    raise _RejectErrorV2(
+                        RejectCodeV2.INVALID_PROPS, f"DateTimeInput.{dk} must be strict ISO-8601 {mode}"
+                    )
 
     elif kind == "ChoiceGroup":
         if not isinstance(props.get("label"), str) or not props["label"]:
@@ -1662,10 +1735,16 @@ def _validate_node_props_v2(
         if not isinstance(opts, list) or len(opts) == 0 or len(opts) > 32:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "ChoiceGroup.options must be 1..32 items")
         for opt in opts:
-            if not isinstance(opt, Mapping) or not isinstance(opt.get("value"), str) or not isinstance(opt.get("label"), str):
+            if (
+                not isinstance(opt, Mapping)
+                or not isinstance(opt.get("value"), str)
+                or not isinstance(opt.get("label"), str)
+            ):
                 raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "ChoiceGroup option requires string value and label")
             if _has_html_or_code_injection(opt["label"]):
-                raise _RejectErrorV2(RejectCodeV2.HTML_INJECTION_FORBIDDEN, "HTML injection forbidden in ChoiceGroup option")
+                raise _RejectErrorV2(
+                    RejectCodeV2.HTML_INJECTION_FORBIDDEN, "HTML injection forbidden in ChoiceGroup option"
+                )
         if "orientation" in props and props["orientation"] not in ORIENTATION_VALUES:
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "invalid ChoiceGroup.orientation")
 
@@ -1674,7 +1753,11 @@ def _validate_node_props_v2(
             raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "CodeBlock requires code or binding")
         if "code" in props:
             _validate_dynamic_or_typed(
-                props["code"], allow_item=allow_item, expr_counter=expr_counter, allow_string=True, prop_name="CodeBlock.code"
+                props["code"],
+                allow_item=allow_item,
+                expr_counter=expr_counter,
+                allow_string=True,
+                prop_name="CodeBlock.code",
             )
         if "language" in props:
             lang = props["language"]
@@ -1719,10 +1802,10 @@ def _scan_nested_cui_t18_and_proto(
             for item in cur:
                 stack.append((item, parent_key))
         elif isinstance(cur, str) and parent_key not in skip_keys and _has_html_or_code_injection(cur):
-                raise _RejectErrorV2(
-                    RejectCodeV2.HTML_INJECTION_FORBIDDEN,
-                    f"HTML/code injection forbidden in {context}",
-                )
+            raise _RejectErrorV2(
+                RejectCodeV2.HTML_INJECTION_FORBIDDEN,
+                f"HTML/code injection forbidden in {context}",
+            )
 
 
 def validate_surface_v2(payload: str | bytes | Mapping[str, Any]) -> ValidationResultV2:
@@ -2158,7 +2241,11 @@ def validate_manifest_v2(payload: str | bytes | Mapping[str, Any]) -> Validation
                 if not isinstance(caps, list):
                     raise _RejectErrorV2(RejectCodeV2.INVALID_CAPABILITY_ID, f"{cap_key} must be a list")
                 for cap in caps:
-                    if not isinstance(cap, str) or not CAPABILITY_ID_RE.fullmatch(cap) or cap not in CANONICAL_CAPABILITY_IDS:
+                    if (
+                        not isinstance(cap, str)
+                        or not CAPABILITY_ID_RE.fullmatch(cap)
+                        or cap not in CANONICAL_CAPABILITY_IDS
+                    ):
                         raise _RejectErrorV2(
                             RejectCodeV2.INVALID_CAPABILITY_ID,
                             f"non-canonical or unknown capability ID: {cap!r}",
@@ -2224,7 +2311,9 @@ def validate_manifest_v2(payload: str | bytes | Mapping[str, Any]) -> Validation
             if integ.get("scriptAllowed") is not False and "scriptAllowed" in integ:
                 raise _RejectErrorV2(RejectCodeV2.CODE_EXECUTION_FORBIDDEN, "integrity.scriptAllowed must be false")
             if "catalogId" in integ and integ["catalogId"] not in ALLOWED_CATALOGS_V2:
-                raise _RejectErrorV2(RejectCodeV2.UNKNOWN_CATALOG, f"unknown integrity.catalogId: {integ['catalogId']!r}")
+                raise _RejectErrorV2(
+                    RejectCodeV2.UNKNOWN_CATALOG, f"unknown integrity.catalogId: {integ['catalogId']!r}"
+                )
             for hkey in ("manifestSha256", "bundleSha256"):
                 if hkey in integ:
                     hv = integ[hkey]
@@ -2302,7 +2391,9 @@ def validate_manifest_v2(payload: str | bytes | Mapping[str, Any]) -> Validation
             if "surface" in slot and slot["surface"] is not None:
                 sres = validate_surface_v2(slot["surface"])
                 if not sres.valid:
-                    raise _RejectErrorV2(sres.reject_code or RejectCodeV2.INVALID_SURFACE_META, sres.message or "invalid surface")
+                    raise _RejectErrorV2(
+                        sres.reject_code or RejectCodeV2.INVALID_SURFACE_META, sres.message or "invalid surface"
+                    )
 
         # 13b. Commands
         commands = contributes.get("commands", [])
@@ -2333,7 +2424,11 @@ def validate_manifest_v2(payload: str | bytes | Mapping[str, Any]) -> Validation
                 raise _RejectErrorV2(RejectCodeV2.INVALID_ACTION_INTENT, f"unsupported command actionKind: {ak!r}")
             if "capabilityId" in cmd:
                 cap = cmd["capabilityId"]
-                if not isinstance(cap, str) or not CAPABILITY_ID_RE.fullmatch(cap) or cap not in CANONICAL_CAPABILITY_IDS:
+                if (
+                    not isinstance(cap, str)
+                    or not CAPABILITY_ID_RE.fullmatch(cap)
+                    or cap not in CANONICAL_CAPABILITY_IDS
+                ):
                     raise _RejectErrorV2(RejectCodeV2.INVALID_CAPABILITY_ID, f"invalid command capabilityId: {cap!r}")
             if "target" in cmd and _is_dynamic_wrapper(cmd["target"]):
                 raise _RejectErrorV2(
@@ -2369,7 +2464,9 @@ def validate_manifest_v2(payload: str | bytes | Mapping[str, Any]) -> Validation
             if "surface" in route and route["surface"] is not None:
                 sres = validate_surface_v2(route["surface"])
                 if not sres.valid:
-                    raise _RejectErrorV2(sres.reject_code or RejectCodeV2.INVALID_SURFACE_META, sres.message or "invalid route surface")
+                    raise _RejectErrorV2(
+                        sres.reject_code or RejectCodeV2.INVALID_SURFACE_META, sres.message or "invalid route surface"
+                    )
 
         # 13d. Settings
         settings = contributes.get("settings", [])
@@ -2393,7 +2490,10 @@ def validate_manifest_v2(payload: str | bytes | Mapping[str, Any]) -> Validation
             if "surface" in sec and sec["surface"] is not None:
                 sres = validate_surface_v2(sec["surface"])
                 if not sres.valid:
-                    raise _RejectErrorV2(sres.reject_code or RejectCodeV2.INVALID_SURFACE_META, sres.message or "invalid settings surface")
+                    raise _RejectErrorV2(
+                        sres.reject_code or RejectCodeV2.INVALID_SURFACE_META,
+                        sres.message or "invalid settings surface",
+                    )
 
         return ValidationResultV2(valid=True, value=copy.deepcopy(obj))
 
