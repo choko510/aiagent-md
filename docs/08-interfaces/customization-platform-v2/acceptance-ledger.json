@@ -8,133 +8,152 @@
     "isDraft": true
   },
   "heads": {
-    "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412",
-    "priorR10EvidenceHead": "8bd4a1f44eacf13c7ce0991dd253e7cf6cb30645",
+    "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac",
+    "r12Round1CodeHead": "955f565b0e63ba5fd1312ffb77e490ec0995756d",
+    "priorR11EvidenceHead": "9c526b89a34b10523b4a36012b5b9d65e938d712",
     "parent168Head": "5d1d5b6e509a7d6e5f3aad34b51d0bad1412a3b3",
     "originMainHead": "9bf0036d8b773752c3c511004e8341acfdc53393",
     "parallel169Head": "2cf93109a749af98617a3e654f336300b7f21670",
     "parallel170Head": "762e95873924e5fce0fe85d079d5c02afc5aead5"
   },
-  "verdict": "R11_CODE_COMPLETE_WITH_EXTERNAL_GATES",
+  "verdict": "R12_CODE_COMPLETE_WITH_EXTERNAL_GATES",
   "auditDate": "2026-12-10",
   "schemaVersion": {
     "appSchemaVersion": 66,
     "migrationAdded": "0066_ui_customization_platform_v2",
-    "priorMigrations0001To0066UntouchedInR11": true
+    "priorMigrations0001To0066UntouchedInR12": true
   },
   "automatedGates": [
     {
       "id": "GATE-RUST-WORKSPACE-TEST",
       "command": "cargo test --workspace --exclude client-app-web --locked && cargo test -p client-app-web --locked",
       "status": "PASS",
-      "summary": "400 passed, 0 failed, 0 ignored across all workspace crates (326 core/desktop/android/ios + 74 web)",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "summary": "421 passed, 0 failed, 0 ignored across all workspace crates (340 core/desktop/android/ios + 81 web)",
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
       "id": "GATE-RUST-CLIPPY",
       "command": "cargo clippy --workspace --all-targets --locked -- -D warnings && cargo clippy --target wasm32-unknown-unknown -p client-app-web --locked -- -D warnings",
       "status": "PASS",
       "summary": "0 warnings on host workspace and wasm32-unknown-unknown",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
-      "id": "GATE-IOS-AARCH64-CHECK",
-      "command": "cargo check --target aarch64-apple-ios -p client-app-ios --locked",
+      "id": "GATE-WINDOWS-SMOKE-CI",
+      "command": "Rust egui Windows release & packaging smoke (GitHub Actions)",
       "status": "PASS",
-      "summary": "iOS aarch64 C-FFI crate compiles cleanly with R11-01..R11-04",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "summary": "CI PASS (run 48505638482 / job 149010683773, 10m11s)",
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
       "id": "GATE-ANDROID-NDK-GRADLE-CI",
       "command": "Android JNI (cargo-ndk) & Gradle Debug APK Build (GitHub Actions)",
       "status": "PASS",
-      "summary": "CI PASS (run 48481602770 / job 148935191428)",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "summary": "CI PASS (run 48505638493 / job 149010684354, 3m22s)",
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
       "id": "GATE-WEB-WASM-PG15-CHROMIUM-E2E-CI",
       "command": "Web Rust/WASM Build, Real PG15+Chromium Full-UI E2E & CUI-T18 Audit (GitHub Actions)",
       "status": "PASS",
-      "summary": "CI PASS (run 48481602770 / job 148935188689) — R11 all 6 reference extensions E2E + R10/legacy parity + CUI-T18 audit",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "summary": "CI PASS (run 48505638493 / job 149010683898, 3m32s) — 3/3 PG15+Chromium E2E including R12 arbitrary custom declarative form + human-readable trusted consent + R11 6 reference extensions + CUI-T18 audit",
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
       "id": "GATE-BACKEND-FULL-MATRIX-CI",
       "command": "Static checks (ruff/mypy) + integration (py3.12/py3.13, core/e2e) + cell-and-compose + compose-isolation + runtime-faults",
       "status": "PASS",
-      "summary": "All 8 backend CI jobs PASS (run 48481602662) including R11 live PG15 consent & concurrency suite",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "summary": "All 8 backend CI jobs PASS (run 48505638609) including R12 live PG15 consent, receipt, unresolved retention & concurrency suite (42 local PG15 tests PASS)",
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
       "id": "GATE-PR169-REAL-DOCKER-INTEGRATION-CI",
       "command": "Isolated PR #168 + PR #169 Real-Docker Integration & Clean Self-hosting Docker Smoke",
       "status": "PASS",
-      "summary": "Both Docker CI jobs PASS (run 48481602770)",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "summary": "Both Docker CI jobs PASS (run 48505638493 / jobs 149010684645 & 149010684335)",
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
       "id": "GATE-PR170-ISOLATED-MERGE-TREE",
       "command": "git merge-tree --write-tree HEAD origin/integration/device-native-exec-fastsh",
       "status": "PASS",
       "summary": "0 conflicts with PR #170 (762e9587)",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
       "id": "GATE-ZERO-REACT-AND-STATIC-CONTRACTS",
       "command": "static-contracts + React-free Guard & Rust WASM Clippy",
       "status": "PASS",
-      "summary": "0 React product code; all contract consistency checks PASS",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "summary": "0 React product code; all contract consistency checks PASS (runs 48505638930 & 48505638482)",
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     },
     {
       "id": "GATE-CARGO-LOCK-INVARIANCE",
       "command": "git diff origin/integration/rust-mobile-r5-final..HEAD -- client-ui-rs/Cargo.toml client-ui-rs/Cargo.lock",
       "status": "PASS",
       "summary": "0 changes to Cargo.toml / Cargo.lock",
-      "codeHead": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412"
+      "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac"
     }
   ],
   "independentReviews": [
     {
-      "reviewer": "R11 3-Agent Independent Review",
-      "r11": {
-        "head": "ba2ebed1fdc82c9ea36c5d0a028d9ce67c309412",
-        "verdict": "SKIPPED_BY_USER_REQUEST",
-        "note": "User explicitly instructed skipping 3-agent review for R11; R10 3-agent PASS baseline preserved and P2-W1 closed by R11-04."
-      }
-    },
-    {
-      "reviewer": "Reviewer A (Security / Backend / CSP / LKG)",
-      "r10": {
-        "head": "2a1a756ef8c36e4f79ed89eb186d8388c023d2b4",
-        "verdict": "PASS",
+      "reviewer": "Reviewer A (Backend Security, Consent, Receipts & Unresolved Operations)",
+      "r12Round1": {
+        "head": "955f565b0e63ba5fd1312ffb77e490ec0995756d",
+        "verdict": "CHANGES_REQUESTED",
+        "p0": 0,
+        "p1": 2,
+        "p2": 1,
+        "p3": 3
+      },
+      "r12Round2": {
+        "head": "06c76980e9c99aae096a7e0725c2b7c8dea69fac",
+        "verdict": "APPROVE",
         "p0": 0,
         "p1": 0,
         "p2": 0,
-        "report": "reviews/r10-reviewer-a.md"
+        "p3": 1,
+        "report": "reviews/r12-reviewer-a.md"
       }
     },
     {
-      "reviewer": "Reviewer B (Web / Desktop / 16 Slots)",
-      "r10": {
-        "head": "2a1a756ef8c36e4f79ed89eb186d8388c023d2b4",
-        "verdict": "PASS",
+      "reviewer": "Reviewer B (Web & Desktop Declarative Forms, Trusted Consent & Watchdog)",
+      "r12Round1": {
+        "head": "955f565b0e63ba5fd1312ffb77e490ec0995756d",
+        "verdict": "CHANGES_REQUESTED",
+        "p0": 0,
+        "p1": 3,
+        "p2": 2,
+        "p3": 2
+      },
+      "r12Round2": {
+        "head": "06c76980e9c99aae096a7e0725c2b7c8dea69fac",
+        "verdict": "APPROVE",
         "p0": 0,
         "p1": 0,
         "p2": 0,
-        "report": "reviews/r10-reviewer-b.md"
+        "p3": 3,
+        "report": "reviews/r12-reviewer-b.md"
       }
     },
     {
-      "reviewer": "Reviewer C (Mobile / Recovery / CI)",
-      "r10": {
-        "head": "2a1a756ef8c36e4f79ed89eb186d8388c023d2b4",
-        "verdict": "PASS",
+      "reviewer": "Reviewer C (Android & iOS Mobile Bridges, Parity, Receipts & Watchdog)",
+      "r12Round1": {
+        "head": "955f565b0e63ba5fd1312ffb77e490ec0995756d",
+        "verdict": "CHANGES_REQUESTED",
+        "p0": 0,
+        "p1": 3,
+        "p2": 4,
+        "p3": 1
+      },
+      "r12Round2": {
+        "head": "06c76980e9c99aae096a7e0725c2b7c8dea69fac",
+        "verdict": "APPROVE",
         "p0": 0,
         "p1": 0,
         "p2": 0,
-        "note": "R10 P2-W1 (live Watchdog render-loop telemetry) resolved in R11-04",
-        "report": "reviews/r10-reviewer-c.md"
+        "p3": 1,
+        "report": "reviews/r12-reviewer-c.md"
       }
     }
   ],
