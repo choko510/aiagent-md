@@ -1506,3 +1506,10 @@ def test_r17_round2_audit_remediation_on_real_postgres(pg_db: Database) -> None:
     # P2-1R: XHandoffStartRequest MUST forbid extra raw secret fields (extra="forbid" not shadowed).
     with pytest.raises(ValidationError):
         XHandoffStartRequest.model_validate({"provider_id": "twifork", "cookies": {"auth_token": "raw"}})
+
+
+@pytest.fixture(autouse=True)
+def _set_dev_profile_for_local_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow LocalSentinel admission in local/CI PG integration tests without prod attestation."""
+    if not os.environ.get("AIAGENT_PROFILE"):
+        monkeypatch.setenv("AIAGENT_PROFILE", "development")

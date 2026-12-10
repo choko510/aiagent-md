@@ -1548,3 +1548,10 @@ def test_r18_03_expired_handoff_relogin_preservation_and_cancellation(
         ).fetchone()
     assert can_row is not None and can_row["status"] == "revoked" and can_row["enabled"] is False
     assert pending_active is not None and int(pending_active["n"]) == 0
+
+
+@pytest.fixture(autouse=True)
+def _set_dev_profile_for_local_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow LocalSentinel admission in local/CI PG integration tests without prod attestation."""
+    if not os.environ.get("AIAGENT_PROFILE"):
+        monkeypatch.setenv("AIAGENT_PROFILE", "development")

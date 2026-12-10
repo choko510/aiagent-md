@@ -1123,3 +1123,10 @@ def test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit(
         )
     )
     assert raw_permit.startswith("cc.")
+
+
+@pytest.fixture(autouse=True)
+def _set_dev_profile_for_local_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow LocalSentinel admission in local/CI PG integration tests without prod attestation."""
+    if not os.environ.get("AIAGENT_PROFILE"):
+        monkeypatch.setenv("AIAGENT_PROFILE", "development")

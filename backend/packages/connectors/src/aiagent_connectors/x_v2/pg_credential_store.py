@@ -1161,7 +1161,9 @@ class PostgresXCredentialBrokerAdapter:
                         )
                 handoff_row_id = str(hrow["id"])
                 handoff_final_scopes = [
-                    "phase=completed" if (isinstance(s, str) and s.startswith("phase=")) else s for s in raw_hscopes
+                    "phase=completed" if (isinstance(s, str) and s.startswith("phase=")) else s
+                    for s in raw_hscopes
+                    if not (isinstance(s, str) and s.startswith(("claim_token=", "claim_expires_at=")))
                 ]
 
             if _fail_after_step == "handoff_verified":

@@ -1178,7 +1178,11 @@ class XAccountLifecycleManager:
             self._hydrate_record_from_broker(tenant_id, owner_id, workspace_id, peek_session.provider_id)
         record = self._get_or_create_record(tenant_id, owner_id, workspace_id, peek_session.provider_id)
         eff_purpose = purpose or record.purpose
-        grant_write = bool(write_scope_granted and peek_session.requested_scope == "read_write")
+        grant_write = bool(
+            peek_session.provider_id != "twscrape"
+            and write_scope_granted
+            and peek_session.requested_scope == "read_write"
+        )
 
         # Snapshot pre-handoff healthy state so failed/mismatched re-login never destroys an existing connection (P0-1).
         prev_state = record.state

@@ -1028,6 +1028,8 @@ class PostgresBrowserHandoffBridge:
                 return False
             binding.consumed = True
             binding.verifying = False
+            binding.claim_token = None
+            binding.claim_expires_at = None
             if pg_row_id is not None:
                 final_scopes = self._encode_binding_scopes(binding, phase=target_phase)
                 if succeeded:
@@ -1055,6 +1057,8 @@ class PostgresBrowserHandoffBridge:
             if handoff_id in self._bindings:
                 self._bindings[handoff_id].consumed = True
                 self._bindings[handoff_id].verifying = False
+                self._bindings[handoff_id].claim_token = None
+                self._bindings[handoff_id].claim_expires_at = None
         return True
 
     def abort_handoff(
@@ -1097,6 +1101,8 @@ class PostgresBrowserHandoffBridge:
                 return False
             binding.consumed = True
             binding.verifying = False
+            binding.claim_token = None
+            binding.claim_expires_at = None
             if pg_row_id is not None:
                 abort_scopes = self._encode_binding_scopes(binding, phase="aborted")
                 cur = c.execute(
@@ -1116,4 +1122,6 @@ class PostgresBrowserHandoffBridge:
             if handoff_id in self._bindings:
                 self._bindings[handoff_id].consumed = True
                 self._bindings[handoff_id].verifying = False
+                self._bindings[handoff_id].claim_token = None
+                self._bindings[handoff_id].claim_expires_at = None
         return bool(row and row.get("ok"))

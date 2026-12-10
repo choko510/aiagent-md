@@ -933,3 +933,10 @@ def test_r19_05_orphaned_pending_verify_credential_sweeper_safety(pg_db: DB) -> 
         and row_active["revoked_at"] is None
         and row_active["length"] > 0
     )
+
+
+@pytest.fixture(autouse=True)
+def _set_dev_profile_for_local_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow LocalSentinel admission in local/CI PG integration tests without prod attestation."""
+    if not os.environ.get("AIAGENT_PROFILE"):
+        monkeypatch.setenv("AIAGENT_PROFILE", "development")
