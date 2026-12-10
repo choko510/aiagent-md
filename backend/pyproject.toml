@@ -36,6 +36,7 @@ dev = [
   "jsonschema>=4.25.0",
   "types-jsonschema",
   "types-lxml",
+  "onnxruntime>=1.24.4",
 ]
 
 [tool.uv]
@@ -107,7 +108,7 @@ ignore_missing_imports = true
 follow_imports = "skip"
 
 [[tool.mypy.overrides]]
-module = ["xlsxwriter.*", "openpyxl.*", "reportlab.*"]
+module = ["xlsxwriter.*", "openpyxl.*", "reportlab.*", "onnxruntime.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 

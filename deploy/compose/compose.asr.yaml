@@ -1,0 +1,65 @@
+# Optional Kanaria Native ASR Worker overlay (Wave 7: Docker & Self-hosting).
+# CPU-only ONNX Runtime speech recognition worker on the internal `rpc` network.
+# No GPU, CUDA, PyTorch, or bundled model weights; models persist in `asr_model_cache`.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.asr.yaml up -d
+#
+# Sizing profiles (override via environment or .env):
+#   - Minimum  (2-4 GiB host, tight budget):
+#       AIAGENT_ASR_PRESET=low_resource, AIAGENT_ASR_ENCODER_THREADS=1,
+#       AIAGENT_ASR_MAX_CONCURRENCY=1, AIAGENT_ASR_IDLE_UNLOAD_SECONDS=60,
+#       AIAGENT_ASR_MEM_LIMIT=512m, AIAGENT_ASR_CPU_LIMIT=0.75
+#   - Low      (4 GiB host, overlay default):
+#       AIAGENT_ASR_PRESET=low_resource, AIAGENT_ASR_ENCODER_THREADS=1,
+#       AIAGENT_ASR_MAX_CONCURRENCY=1, AIAGENT_ASR_IDLE_UNLOAD_SECONDS=120,
+#       AIAGENT_ASR_MEM_LIMIT=768m, AIAGENT_ASR_CPU_LIMIT=1.0
+#   - Standard (8 GiB+ host, higher throughput):
+#       AIAGENT_ASR_PRESET=standard, AIAGENT_ASR_ENCODER_THREADS=2,
+#       AIAGENT_ASR_MAX_CONCURRENCY=2, AIAGENT_ASR_IDLE_UNLOAD_SECONDS=300,
+#       AIAGENT_ASR_MEM_LIMIT=1536m, AIAGENT_ASR_CPU_LIMIT=2.0
+
+x-hardening: &hardening
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=64m,mode=1777"]
+  restart: unless-stopped
+  stop_grace_period: 30s
+
+services:
+  asr-worker:
+    <<: *hardening
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/asr:${TAG:-dev}
+    networks: [rpc]
+    environment:
+      AIAGENT_PROFILE: ${AIAGENT_PROFILE:-production}
+      AIAGENT_DEPLOYMENT_MODE: ${AIAGENT_DEPLOYMENT_MODE:-docker}
+      AIAGENT_ASR_HOST: 0.0.0.0
+      AIAGENT_ASR_PORT: "${AIAGENT_ASR_PORT:-9110}"
+      AIAGENT_ASR_MODEL_DIR: /var/lib/aiagent/asr-models
+      AIAGENT_ASR_PRESET: ${AIAGENT_ASR_PRESET:-low_resource}
+      AIAGENT_ASR_ENCODER_THREADS: "${AIAGENT_ASR_ENCODER_THREADS:-1}"
+      AIAGENT_ASR_MAX_CONCURRENCY: "${AIAGENT_ASR_MAX_CONCURRENCY:-1}"
+      AIAGENT_ASR_IDLE_UNLOAD_SECONDS: "${AIAGENT_ASR_IDLE_UNLOAD_SECONDS:-120}"
+      OMP_NUM_THREADS: "${OMP_NUM_THREADS:-1}"
+      OPENBLAS_NUM_THREADS: "${OPENBLAS_NUM_THREADS:-1}"
+    volumes:
+      - asr_model_cache:/var/lib/aiagent/asr-models
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,sys,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:9110/readyz', timeout=3); body=r.read().decode('utf-8','ignore'); data=json.loads(body) if body.strip().startswith('{') else {}; st=data.get('status') or data.get('state'); sys.exit(0 if r.status == 200 and (st is None or st in ('ready', 'model_not_downloaded', 'disabled')) else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "${AIAGENT_ASR_CPU_LIMIT:-1.0}"
+          memory: ${AIAGENT_ASR_MEM_LIMIT:-768m}
+          pids: ${AIAGENT_ASR_PIDS_LIMIT:-128}
+
+volumes:
+  asr_model_cache:
+    name: ${AIAGENT_ASR_MODEL_VOLUME:-aiagent-asr-model-cache}
