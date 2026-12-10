@@ -159,7 +159,7 @@ def compare_semver(a: SemVer | str, b: SemVer | str) -> int:
     if not vb.prerelease:
         return -1
 
-    for id_a, id_b in zip(va.prerelease, vb.prerelease):
+    for id_a, id_b in zip(va.prerelease, vb.prerelease, strict=False):
         num_a = bool(_NUMERIC_RE.fullmatch(id_a))
         num_b = bool(_NUMERIC_RE.fullmatch(id_b))
         if num_a and num_b:
@@ -252,10 +252,7 @@ class _Comparator:
         if self.op == "~":
             if compare_semver(v, lb) < 0:
                 return False
-            if self.minor is None:
-                upper = SemVer(self.major + 1, 0, 0)
-            else:
-                upper = SemVer(self.major, self.minor + 1, 0)
+            upper = SemVer(self.major + 1, 0, 0) if self.minor is None else SemVer(self.major, self.minor + 1, 0)
             return compare_semver(v, upper) < 0
 
         raise SemVerError(f"unsupported comparator operator: {self.op!r}")

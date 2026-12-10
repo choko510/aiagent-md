@@ -1,4 +1,4 @@
--- 0066_ui_customization_platform_v2: AI Customization Platform 2.0 canonical 7-table schema
+-- 0066_ui_customization_platform_v2: AI Customization Platform 2.0 canonical 8-table schema
 -- (single-row per-workspace CAS/revocation head mutex, multi-extension installations,
 -- immutable config snapshots, normalized release dependencies, per-device sync state,
 -- namespaced extension KV storage with 16 KiB per-key cap, and immutable marketplace packages).
@@ -148,6 +148,22 @@ CREATE TABLE agent.ui_extension_marketplace_packages (
 CREATE INDEX ui_extension_marketplace_packages_scope_idx
   ON agent.ui_extension_marketplace_packages (tenant_id, owner_user_id, workspace_id, package_kind, published_at DESC);
 
+CREATE TABLE agent.ui_capability_runtime_guard (
+  tenant_id uuid NOT NULL,
+  owner_user_id uuid NOT NULL,
+  workspace_id uuid NOT NULL,
+  guard_kind text NOT NULL CHECK (guard_kind IN ('rate_limit','idempotency')),
+  guard_key text NOT NULL CHECK (length(guard_key) BETWEEN 1 AND 256),
+  payload_json jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload_json) = 'object' AND octet_length(payload_json::text) <= 65536),
+  expires_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, owner_user_id, workspace_id, guard_kind, guard_key),
+  FOREIGN KEY (tenant_id, owner_user_id, workspace_id)
+    REFERENCES agent.workspaces (tenant_id, owner_user_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX ui_capability_runtime_guard_expires_idx
+  ON agent.ui_capability_runtime_guard (tenant_id, owner_user_id, workspace_id, guard_kind, expires_at);
+
 -- Data preservation & backfill from 0064 legacy installs
 INSERT INTO agent.ui_workspace_config_head (
   tenant_id,
@@ -214,7 +230,8 @@ REVOKE ALL ON
   agent.ui_release_dependencies,
   agent.ui_device_sync_state,
   agent.ui_extension_storage,
-  agent.ui_extension_marketplace_packages
+  agent.ui_extension_marketplace_packages,
+  agent.ui_capability_runtime_guard
 FROM PUBLIC;
 
 DO $$
@@ -227,7 +244,8 @@ BEGIN
     'ui_release_dependencies',
     'ui_device_sync_state',
     'ui_extension_storage',
-    'ui_extension_marketplace_packages'
+    'ui_extension_marketplace_packages',
+    'ui_capability_runtime_guard'
   ] LOOP
     EXECUTE format('ALTER TABLE agent.%I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE agent.%I FORCE ROW LEVEL SECURITY', t);
@@ -255,7 +273,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   agent.ui_release_dependencies,
   agent.ui_device_sync_state,
   agent.ui_extension_storage,
-  agent.ui_extension_marketplace_packages
+  agent.ui_extension_marketplace_packages,
+  agent.ui_capability_runtime_guard
 TO aiagent_api;
 
 GRANT SELECT ON
@@ -265,5 +284,6 @@ GRANT SELECT ON
   agent.ui_release_dependencies,
   agent.ui_device_sync_state,
   agent.ui_extension_storage,
-  agent.ui_extension_marketplace_packages
+  agent.ui_extension_marketplace_packages,
+  agent.ui_capability_runtime_guard
 TO aiagent_ops;

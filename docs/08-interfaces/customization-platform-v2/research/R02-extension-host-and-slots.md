@@ -16,7 +16,7 @@ Key conclusions:
 
 1. **Strong existing security baseline:** `client-ui-rs` already enforces a fail-closed `TrustedShellViewModel` (`TRUSTED_SHELL_Z_INDEX = 10_000`, `GENERATED_SURFACE_MAX_Z_INDEX = 1_000`), immutable `ProtectedPalette::BUILTIN` (WCAG $\ge 4.5:1$), `CuiT18Policy` (zero runtime guest WASM, zero `eval`/inline `<script>`/inline `style=`), bounded `CanonicalUiSurfaceV1` validation (`aiagent.basic.v1`, 19 components, 5 action kinds), and Safe-Start / LKG crash-loop recovery (`MAX_STARTUP_ATTEMPTS_BEFORE_SAFE_MODE = 3`).
 2. **Primary architectural gap:** Current shell navigation (`PrimarySection`, `NavDestination`, `RightPanel`, `WorkspaceTab`, `ConsoleSubTab`) and rendering hosts (`client-render-egui`, `client-app-web`, `client-mobile-shell`) are closed, hardcoded enums with no declarative slot registry, no multi-extension composition/tie-breaking, no exclusive-layout ownership protocol, and no namespace isolation across extensions.
-3. **Recommended synthesis:** Borrow **VS Code's** declarative `contributes` + `activationEvents` + `when`-context model, **Eclipse Theia's** typed shell-area registry (strictly rejecting unrestricted shell disposal/mutation), and **Shopify Remote DOM / Checkout UI Extensions'** target-scoped capabilities + zero-DOM-selector declarative host rendering. Do **not** port JS/TS runtime code or permit arbitrary client-side script/WASM execution (preserving CUI-T18).
+3. **Recommended synthesis:** Borrow **VS Code's** declarative `contributes` + `activationEvents` + `when`-context model, **Eclipse Theia's** typed shell-area registry (strictly rejecting unrestricted shell disposal/mutation), and **Shopify Remote DOM / Checkout UI Extensions'** target-scoped capabilities + zero-DOM-selector declarative host rendering. Do **not** port client-side JS runtime code or permit arbitrary client-side script/WASM execution (preserving CUI-T18).
 4. **Concrete contract:** Standardize **16 stable Slot IDs** partitioned into **Shared**, **Exclusive**, and **Protected** (host-only) classes, with deterministic 6-key tie-breaking, per-platform item caps, strict host mutation verbs (`append`, `insert`, `move`, `hide`, `replace` on non-protected targets only), and full namespace isolation (`extension_id`, node/command/route/state/storage/event IDs) in **Extension Manifest v2**.
 
 ---
@@ -69,10 +69,10 @@ All three upstream architectures were audited as **design-borrowing references o
 | **Adopt (Design-Borrow)** | `<publisher>.<name>` canonical extension ID + namespaced commands | Prevents accidental collisions across marketplace packages and built-ins. |
 | **Adopt (Design-Borrow)** | Explicit `activationEvents` & declarative `when` context predicates | Avoids eager startup overhead and scopes contributions to active contexts (e.g., `section == chat`, `platform == mobile`). |
 | **Adopt (Design-Borrow)** | Strict separation of Core Workbench (Protected Shell) vs Built-in Extensions vs Third-Party Extensions | Aligns with our `Protected` vs `Shared`/`Exclusive` slot tiers. |
-| **Reject** | Arbitrary Node.js Extension Host process & `WebviewPanel` arbitrary HTML/JS | Violates CUI-T18 (`script-src 'self'`, zero arbitrary JS/HTML/guest WASM) and breaks native egui/mobile parity. |
+| **Reject** | Arbitrary JS Extension Host process & `WebviewPanel` arbitrary HTML/JS | Violates CUI-T18 (`script-src 'self'`, zero arbitrary JS/HTML/guest WASM) and breaks native egui/mobile parity. |
 | **Reject** | Unbounded menu/view proliferation without hard per-slot caps | Degrades mobile/desktop ergonomics and enables UI flooding/spoofing. |
 
-- **Integration Mode:** Strictly **design-borrowing** (zero TypeScript/Electron code porting).
+- **Integration Mode:** Strictly **design-borrowing** (zero JS/Electron code porting).
 - **Risks & Mitigations:**
   - *Activation storms* (`*` eager activation) $\rightarrow$ Ban wildcard `*` activation in Manifest v2; require explicit slot/command/route triggers.
   - *`when`-clause injection or complexity DoS* $\rightarrow$ Use a tiny, non-Turing-complete typed predicate AST (max 8 terms, no regex/eval).
@@ -97,7 +97,7 @@ All three upstream architectures were audited as **design-borrowing references o
 | **Reject** | Subclassable `ApplicationShell` allowing extensions to dispose or replace core panels (e.g., removing `rightPanelHandler` or mutating `topPanel`) | Directly breaks `TrustedShellViewModel` invariants (`allow_mutate_layout_shell = false`) and mobile Discord-rail invariants. |
 | **Reject** | Compile-time DI container coupling & Phosphor/Lumino DOM widget hierarchy | Incompatible with dynamic user-installed marketplace extensions and Rust/egui/Web/Mobile multi-target architecture. |
 
-- **Integration Mode:** Strictly **design-borrowing** (EPL-2.0/GPL-2.0 license and TypeScript/DOM architecture prohibit code porting).
+- **Integration Mode:** Strictly **design-borrowing** (EPL-2.0/GPL-2.0 license and JS/DOM architecture prohibit code porting).
 - **Risks & Mitigations:**
   - *Layout corruption on restore* $\rightarrow$ Validate persisted layout references against active, non-quarantined extensions; auto-fallback to builtin layout on mismatch or Safe-Start.
 

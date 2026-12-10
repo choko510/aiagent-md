@@ -296,7 +296,7 @@ Every diagnostic emitted by the Compatibility Engine conforms to `CompatibilityD
 
 ### 5.1 6-Stage Deterministic Composition Pipeline
 
-Given identical `CompositionPlanInput`, both the Python backend (`aiagent_domain.compatibility`) and Rust client (`client_core::extension_host`) MUST produce byte-identical `ResolvedCompositionPlan` JSON and identical `candidateSnapshotSha256`:
+Given identical `CompositionPlanInput`, both the Python backend (`aiagent_domain.compatibility`) and native client (`client_core::extension_host`) MUST produce byte-identical `ResolvedCompositionPlan` JSON and identical `candidateSnapshotSha256`:
 
 1. **Stage 1 — Canonical Input Ingestion & Pre-Parse Guard:** Validate strict JSON (no duplicate keys, no `NaN`/`Infinity`, UTF-8 byte cap), sort `enabledExtensions` by `(extensionId, version, releaseId)`, and compute `planInputSha256 = SHA256(JCS(normalized_input))`.
 2. **Stage 2 — PubGrub SemVer 2.0.0 Resolution & Reverse-Dependency Check:** Resolve exact active version set (max 1 version per `extensionId`), detect cycles/missing/revoked/incompatible dependencies, and compute transitive reverse dependents if `op` is `disable` or `revoke`.

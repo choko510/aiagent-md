@@ -781,7 +781,27 @@ def create_app(
             model_studio_invoker=model_studio_invoker,
         )
     )
-    app.include_router(build_ui_customization_v2_router(get_db, scope))
+    from aiagent_core.ui_customization import resolve_studio_invoker
+    from aiagent_core.ui_customization_v2 import build_production_capability_services
+
+    v2_studio_invoker = resolve_studio_invoker(
+        model_catalog_provider=model_catalog_provider,
+        model_studio_invoker=model_studio_invoker,
+    )
+    v2_capability_services = build_production_capability_services(
+        get_db,
+        ui_spaces_store=ui_spaces_store,
+        task_dispatcher=ui_task_dispatcher,
+        model_studio_invoker=v2_studio_invoker,
+    )
+    app.include_router(
+        build_ui_customization_v2_router(
+            get_db,
+            scope,
+            capability_services=v2_capability_services,
+            studio_invoker=v2_studio_invoker,
+        )
+    )
 
     @app.exception_handler(CommandError)
     async def _cmd(_: Request, e: CommandError) -> JSONResponse:

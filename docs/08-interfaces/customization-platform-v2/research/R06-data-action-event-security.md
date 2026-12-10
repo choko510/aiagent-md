@@ -136,7 +136,7 @@ Every authenticated route in `app.py` depends on `scope` (`app.py:680-705`), whi
 
 ### 3.3 Exact Capability Contract Schema
 
-Every capability registered in the Platform 2.0 Capability Registry MUST conform to this canonical contract schema (validated identically in Python `aiagent_domain` and Rust `client-ui-model` / `client-runtime`):
+Every capability registered in the Platform 2.0 Capability Registry MUST conform to this canonical contract schema (validated identically in Python `aiagent_domain` and native `client-ui-model` / `client-runtime`):
 
 ```json
 {
