@@ -800,3 +800,23 @@ def test_read_client_maps_provider_auth_and_rate_limit_errors_for_poll_adapter()
     assert rate_res.error_code == "RATE_LIMITED"
     assert rate_res.retry_after_seconds == 120
     assert rate_res.coverage == "partial"
+
+
+@pytest.mark.asyncio
+async def test_poll_once_rejects_cross_tenant_context() -> None:
+    """Regression for P2-2: poll_once must reject mismatched tenant_id or owner_id."""
+    router = _make_router(FakeXProvider("twifork"))
+    svc = XAutonomousMonitorService(router=router, store=InMemoryXMonitorStateStore())
+    sub = svc.start_subscription(
+        tenant_id="tenant-a",
+        owner_id="owner-a",
+        transport="x_twifork_poll",
+        monitor_kind="keyword_watch",
+        query="aiagent",
+        purpose="monitoring",
+        interval_s=60.0,
+    )
+    wrong_ctx = _make_ctx(tenant_id="tenant-b", owner_id="owner-a")
+    with pytest.raises(XProviderError) as err:
+        await svc.poll_once(sub.subscription_id, ctx=wrong_ctx, worker_id="w1")
+    assert err.value.code == XErrorCode.TENANT_ISOLATION_VIOLATION

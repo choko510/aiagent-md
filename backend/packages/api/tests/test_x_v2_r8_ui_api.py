@@ -1,4 +1,4 @@
-"""R8 unit tests: Rust-first X Connector UI API routes, settings status, handoff, toggle, disconnect, and chat cards."""
+"""R8 unit tests: Rust-first X Connector UI API routes, auth scope enforcement, settings status, handoff, toggle, disconnect, and chat cards."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ from aiagent_api.x_connector_routes import (
 from aiagent_connectors.credentials import CredentialVaultCrypto
 from aiagent_connectors.x_v2.auth_lifecycle import XAccountLifecycleManager
 from aiagent_connectors.x_v2.contracts import (
+    XCapability,
     XCoverageReport,
+    XErrorCode,
     XExecutionContext,
     XPostObservation,
     XQueryResult,
@@ -25,7 +27,8 @@ from aiagent_connectors.x_v2.write_controller import (
     XWritePolicyConfig,
     XWriteRequest,
 )
-from fastapi import FastAPI
+from aiagent_core.commands import Scope
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 
 
@@ -35,10 +38,17 @@ def _make_app() -> tuple[FastAPI, XProviderRegistry, XAccountLifecycleManager]:
     registry = XProviderRegistry()
     registry.register(OfficialXApiV2Provider(), enabled_by_default=True)
     app = FastAPI()
+
+    def _scope_dep(authorization: str | None = Header(default=None)) -> Scope:
+        if authorization != "Bearer valid-t1-u1":
+            raise HTTPException(status_code=401, detail="unauthenticated")
+        return Scope(tenant_id="t1", user_id="u1", workspace_id="ws1")
+
     register_x_connector_routes(
         app,
         registry=registry,
         lifecycle=lifecycle,
+        scope_dep=_scope_dep,
         monitor_list_fn=lambda t, o: [{"subscription_id": "sub_1", "delivery_mode": "polling", "is_realtime_stream": False}],
         monitor_stop_fn=lambda t, o, sid: sid == "sub_1",
     )
@@ -46,26 +56,57 @@ def _make_app() -> tuple[FastAPI, XProviderRegistry, XAccountLifecycleManager]:
 
 
 def test_settings_status_toggle_handoff_and_disconnect_zero_secrets() -> None:
-    app, _, _ = _make_app()
+    app, registry, _ = _make_app()
     client = TestClient(app)
+    headers = {"Authorization": "Bearer valid-t1-u1"}
 
-    res = client.get("/v1/connectors/x/status", params={"tenant_id": "t1", "owner_id": "u1"})
+    # Unauthenticated requests rejected with 401 across all endpoints
+    assert client.get("/v1/connectors/x/status").status_code == 401
+    assert client.post("/v1/connectors/x/providers/twscrape/toggle", json={"enabled": True}).status_code == 401
+    assert client.post("/v1/connectors/x/handoff/start", json={"provider_id": "twifork"}).status_code == 401
+    assert client.post("/v1/connectors/x/disconnect", json={"provider_id": "twifork"}).status_code == 401
+    assert client.post("/v1/connectors/x/monitors/sub_1/stop").status_code == 401
+
+    # Cross-tenant / cross-owner spoofing rejected with 403
+    spoof_status = client.get("/v1/connectors/x/status", params={"tenant_id": "t2", "owner_id": "u1"}, headers=headers)
+    assert spoof_status.status_code == 403
+    assert spoof_status.json()["detail"]["code"] == "TENANT_ISOLATION_VIOLATION"
+
+    spoof_disc = client.post(
+        "/v1/connectors/x/disconnect",
+        json={"tenant_id": "t1", "owner_id": "victim", "provider_id": "twifork"},
+        headers=headers,
+    )
+    assert spoof_disc.status_code == 403
+    assert spoof_disc.json()["detail"]["code"] == "TENANT_ISOLATION_VIOLATION"
+
+    # Per-tenant circuit breaker health isolation: trip t2, verify t1 remains healthy
+    for _ in range(5):
+        registry.circuit_breaker.record_failure("official_x_api", XCapability.SEARCH_POSTS, XErrorCode.UPSTREAM_ERROR, tenant_id="t2")
+
+    res = client.get("/v1/connectors/x/status", headers=headers)
     assert res.status_code == 200
     body = res.json()
+    assert body["tenant_id"] == "t1"
+    assert body["owner_id"] == "u1"
     assert body["ui_contract_version"] == "x-connector-ui-v2"
     assert len(body["providers"]) == 3
+    official_entry = next(p for p in body["providers"] if p["provider_id"] == "official_x_api")
+    assert official_entry["capability_health"][XCapability.SEARCH_POSTS.value] == "HEALTHY"
     assert "auth_token" not in json.dumps(body)
     assert body["monitors"][0]["is_realtime_stream"] is False
 
     # Toggle twscrape enabled
-    tog = client.post("/v1/connectors/x/providers/twscrape/toggle", json={"tenant_id": "t1", "enabled": True})
+    tog = client.post("/v1/connectors/x/providers/twscrape/toggle", json={"enabled": True}, headers=headers)
     assert tog.status_code == 200
+    assert tog.json()["tenant_id"] == "t1"
     assert tog.json()["enabled"] is False  # not registered yet
 
     # Handoff blocked without written permission
     blocked = client.post(
         "/v1/connectors/x/handoff/start",
-        json={"tenant_id": "t1", "owner_id": "u1", "provider_id": "twifork", "written_permission_attested": False, "user_consent_attested": True},
+        json={"provider_id": "twifork", "written_permission_attested": False, "user_consent_attested": True},
+        headers=headers,
     )
     assert blocked.status_code == 403
     assert blocked.json()["detail"]["code"] == "BLOCKED_POLICY"
@@ -73,19 +114,20 @@ def test_settings_status_toggle_handoff_and_disconnect_zero_secrets() -> None:
     # Handoff succeeds with written permission + user consent
     ok = client.post(
         "/v1/connectors/x/handoff/start",
-        json={"tenant_id": "t1", "owner_id": "u1", "provider_id": "twifork", "written_permission_attested": True, "user_consent_attested": True},
+        json={"provider_id": "twifork", "written_permission_attested": True, "user_consent_attested": True},
+        headers=headers,
     )
     assert ok.status_code == 200
     assert ok.json()["state"] == "WAITING_USER_LOGIN"
     assert ok.json()["manual_cookie_paste_allowed"] is False
 
     # Disconnect
-    disc = client.post("/v1/connectors/x/disconnect", json={"tenant_id": "t1", "owner_id": "u1", "provider_id": "twifork"})
+    disc = client.post("/v1/connectors/x/disconnect", json={"provider_id": "twifork"}, headers=headers)
     assert disc.status_code == 200
     assert disc.json()["state"] == "REVOKED"
 
     # Stop monitor
-    stop = client.post("/v1/connectors/x/monitors/sub_1/stop", params={"tenant_id": "t1", "owner_id": "u1"})
+    stop = client.post("/v1/connectors/x/monitors/sub_1/stop", headers=headers)
     assert stop.status_code == 200
     assert stop.json()["stopped"] is True
 

@@ -1641,37 +1641,68 @@ class TwiForkProvider:
                     media_ids=payload.get("media_ids"),
                 )
                 return {"post_id": str(_safe_attr(tweet, "id") or ""), "capability": capability.value}
+            def _req_field(*keys: str) -> str:
+                for k in keys:
+                    val = payload.get(k)
+                    if val is not None and str(val).strip():
+                        return str(val).strip()
+                raise XProviderError(
+                    XErrorCode.BLOCKED_POLICY,
+                    f"Missing required write payload field (expected one of {', '.join(keys)})",
+                    provider_id="twifork",
+                    capability=capability,
+                )
+
             if capability == XCapability.WRITE_REPLY:
+                reply_to = _req_field("target_post_id", "reply_to_post_id")
                 tweet = await client.create_tweet(
                     text=str(payload.get("text", "")),
-                    reply_to=str(payload["reply_to_post_id"]),
-                    media_ids=payload.get("media_ids"),
+                    reply_to=reply_to,
+                    media_ids=payload.get("media_ids") or None,
                 )
                 return {"post_id": str(_safe_attr(tweet, "id") or ""), "capability": capability.value}
             if capability == XCapability.WRITE_QUOTE:
+                quote_url = _req_field("attachment_url", "quote_url")
                 tweet = await client.create_tweet(
                     text=str(payload.get("text", "")),
-                    attachment_url=str(payload["quote_url"]),
-                    media_ids=payload.get("media_ids"),
+                    attachment_url=quote_url,
+                    media_ids=payload.get("media_ids") or None,
                 )
                 return {"post_id": str(_safe_attr(tweet, "id") or ""), "capability": capability.value}
             if capability == XCapability.WRITE_LIKE:
-                await client.favorite_tweet(str(payload["post_id"]))
-                return {"post_id": str(payload["post_id"]), "capability": capability.value}
+                post_id = _req_field("target_post_id", "post_id")
+                await client.favorite_tweet(post_id)
+                return {"post_id": post_id, "capability": capability.value}
             if capability == XCapability.WRITE_REPOST:
-                await client.retweet(str(payload["post_id"]))
-                return {"post_id": str(payload["post_id"]), "capability": capability.value}
+                post_id = _req_field("target_post_id", "post_id")
+                await client.retweet(post_id)
+                return {"post_id": post_id, "capability": capability.value}
             if capability == XCapability.WRITE_BOOKMARK:
-                await client.bookmark_tweet(str(payload["post_id"]))
-                return {"post_id": str(payload["post_id"]), "capability": capability.value}
+                post_id = _req_field("target_post_id", "post_id")
+                await client.bookmark_tweet(post_id)
+                return {"post_id": post_id, "capability": capability.value}
             if capability == XCapability.WRITE_FOLLOW:
-                user = await client.follow_user(str(payload["user_id"]))
-                return {"user_id": str(_safe_attr(user, "id") or payload["user_id"]), "capability": capability.value}
+                user_id = _req_field("target_user_id", "user_id")
+                if bool(payload.get("unfollow")):
+                    user = await client.unfollow_user(user_id)
+                    return {
+                        "user_id": str(_safe_attr(user, "id") or user_id),
+                        "capability": capability.value,
+                        "action": "unfollow",
+                    }
+                user = await client.follow_user(user_id)
+                return {
+                    "user_id": str(_safe_attr(user, "id") or user_id),
+                    "capability": capability.value,
+                    "action": "follow",
+                }
             if capability == XCapability.WRITE_DELETE_POST:
-                await client.delete_tweet(str(payload["post_id"]))
-                return {"post_id": str(payload["post_id"]), "capability": capability.value}
+                post_id = _req_field("target_post_id", "post_id")
+                await client.delete_tweet(post_id)
+                return {"post_id": post_id, "capability": capability.value}
             if capability == XCapability.WRITE_SEND_DM:
-                msg = await client.send_dm(str(payload["user_id"]), str(payload["text"]))
+                user_id = _req_field("target_user_id", "user_id")
+                msg = await client.send_dm(user_id, str(payload.get("text", "")))
                 return {"message_id": str(_safe_attr(msg, "id") or ""), "capability": capability.value}
             raise XProviderError(
                 XErrorCode.UNSUPPORTED_CAPABILITY,

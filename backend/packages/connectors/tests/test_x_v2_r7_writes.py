@@ -179,3 +179,105 @@ async def test_unknown_effect_blocks_auto_resend_and_reconciles() -> None:
 
 async def _async_return(val: dict[str, Any] | None) -> dict[str, Any] | None:
     return val
+
+
+@pytest.mark.asyncio
+async def test_write_controller_to_twifork_adapter_payload_alignment_and_unfollow() -> None:
+    """Regression for P1-1: verify all write actions align payload keys and UNFOLLOW calls unfollow_user()."""
+    from types import SimpleNamespace
+
+    from aiagent_connectors.x_v2.sentinel_transport import SentinelEgressPolicy
+    from aiagent_connectors.x_v2.twifork_adapter import TwiForkProvider
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _noop_close() -> None:
+        return None
+
+    class _FakeTwiForkClient:
+        http = SimpleNamespace(aclose=_noop_close)
+
+        async def create_tweet(
+            self,
+            *,
+            text: str,
+            reply_to: str | None = None,
+            attachment_url: str | None = None,
+            media_ids: Any = None,
+        ) -> Any:
+            calls.append(("create_tweet", {"text": text, "reply_to": reply_to, "attachment_url": attachment_url}))
+            return SimpleNamespace(id="1900000000000000999")
+
+        async def favorite_tweet(self, post_id: str) -> None:
+            calls.append(("favorite_tweet", {"post_id": post_id}))
+
+        async def retweet(self, post_id: str) -> None:
+            calls.append(("retweet", {"post_id": post_id}))
+
+        async def bookmark_tweet(self, post_id: str) -> None:
+            calls.append(("bookmark_tweet", {"post_id": post_id}))
+
+        async def follow_user(self, user_id: str) -> Any:
+            calls.append(("follow_user", {"user_id": user_id}))
+            return SimpleNamespace(id=user_id)
+
+        async def unfollow_user(self, user_id: str) -> Any:
+            calls.append(("unfollow_user", {"user_id": user_id}))
+            return SimpleNamespace(id=user_id)
+
+        async def delete_tweet(self, post_id: str) -> None:
+            calls.append(("delete_tweet", {"post_id": post_id}))
+
+        async def send_dm(self, user_id: str, text: str) -> Any:
+            calls.append(("send_dm", {"user_id": user_id, "text": text}))
+            return SimpleNamespace(id="dm_999")
+
+    async def _cookie_provider(ctx: XExecutionContext) -> dict[str, str]:
+        return {"auth_token": "tok_test", "ct0": "ct0_test"}
+
+    provider = TwiForkProvider(
+        cookie_provider=_cookie_provider,
+        egress_policy=SentinelEgressPolicy(permit_verifier=lambda t, m, h, p: True),
+        enable_write_capabilities=True,
+    )
+    provider._build_client = lambda ctx, cookies: _FakeTwiForkClient()  # type: ignore[method-assign]
+
+    all_actions = frozenset(XWriteAction)
+    ctrl = XControlledWriteController(
+        policy=XWritePolicyConfig(writes_enabled=True, owner_approved_operations=all_actions)
+    )
+    ctx = _ctx()
+
+    cases = [
+        XWriteRequest(action=XWriteAction.REPLY, idempotency_key="align_reply", text="Hi", target_post_id="1900000000000000010"),
+        XWriteRequest(action=XWriteAction.QUOTE, idempotency_key="align_quote", text="Quoting", attachment_url="https://x.com/a/status/1900000000000000010"),
+        XWriteRequest(action=XWriteAction.LIKE, idempotency_key="align_like", target_post_id="1900000000000000010"),
+        XWriteRequest(action=XWriteAction.REPOST, idempotency_key="align_repost", target_post_id="1900000000000000010"),
+        XWriteRequest(action=XWriteAction.BOOKMARK, idempotency_key="align_bmk", target_post_id="1900000000000000010"),
+        XWriteRequest(action=XWriteAction.FOLLOW, idempotency_key="align_follow", target_user_id="9007199254740993"),
+        XWriteRequest(action=XWriteAction.UNFOLLOW, idempotency_key="align_unfollow", target_user_id="9007199254740993"),
+        XWriteRequest(action=XWriteAction.DELETE_POST, idempotency_key="align_del", target_post_id="1900000000000000010"),
+        XWriteRequest(action=XWriteAction.SEND_DM, idempotency_key="align_dm", target_user_id="9007199254740993", text="Hello DM"),
+    ]
+    for req in cases:
+        prev = ctrl.prepare_preview(req, ctx)
+        appr = XWriteApproval(approval_id=f"appr_{req.idempotency_key}", tenant_id="t1", owner_id="u1", approved_by="u1", payload_hash=prev.payload_hash, approved_at="2026-12-10T01:00:00Z", expires_at=prev.expires_at, run_lease_epoch=ctx.run_lease_epoch)
+        res = await ctrl.execute_approved_write(req, appr, ctx, executor=provider.execute_write)
+        assert res.replayed_idempotent is False
+
+    call_names = [name for name, _ in calls]
+    assert call_names == [
+        "create_tweet",
+        "create_tweet",
+        "favorite_tweet",
+        "retweet",
+        "bookmark_tweet",
+        "follow_user",
+        "unfollow_user",
+        "delete_tweet",
+        "send_dm",
+    ]
+    assert calls[0][1]["reply_to"] == "1900000000000000010"
+    assert calls[1][1]["attachment_url"] == "https://x.com/a/status/1900000000000000010"
+    assert calls[5] == ("follow_user", {"user_id": "9007199254740993"})
+    assert calls[6] == ("unfollow_user", {"user_id": "9007199254740993"})

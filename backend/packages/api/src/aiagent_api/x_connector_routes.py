@@ -15,22 +15,23 @@ from aiagent_connectors.x_v2.contracts import (
 )
 from aiagent_connectors.x_v2.port import XProviderRegistry
 from aiagent_connectors.x_v2.write_controller import XWritePreview
-from fastapi import APIRouter, FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from aiagent_core.commands import Scope
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict
 
 
 class XProviderToggleRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    tenant_id: str = Field(min_length=1)
+    tenant_id: str | None = None
     enabled: bool
 
 
 class XHandoffStartRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    tenant_id: str = Field(min_length=1)
-    owner_id: str = Field(min_length=1)
+    tenant_id: str | None = None
+    owner_id: str | None = None
     provider_id: XProviderId = "twifork"
     written_permission_attested: bool = False
     user_consent_attested: bool = False
@@ -42,9 +43,37 @@ class XHandoffStartRequest(BaseModel):
 class XDisconnectRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    tenant_id: str = Field(min_length=1)
-    owner_id: str = Field(min_length=1)
+    tenant_id: str | None = None
+    owner_id: str | None = None
     provider_id: XProviderId | None = None
+
+
+def _resolve_authorized_scope(
+    caller_scope: Scope,
+    *,
+    requested_tenant_id: str | None = None,
+    requested_owner_id: str | None = None,
+) -> tuple[str, str]:
+    """Derive authoritative (tenant_id, owner_id) from authenticated Scope; fail closed on mismatch."""
+    auth_tenant = str(caller_scope.tenant_id)
+    auth_owner = str(caller_scope.user_id)
+    if requested_tenant_id is not None and requested_tenant_id != auth_tenant:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": XErrorCode.TENANT_ISOLATION_VIOLATION.value,
+                "message": "Requested tenant_id does not match authenticated scope",
+            },
+        )
+    if requested_owner_id is not None and requested_owner_id != auth_owner:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": XErrorCode.TENANT_ISOLATION_VIOLATION.value,
+                "message": "Requested owner_id does not match authenticated scope",
+            },
+        )
+    return auth_tenant, auth_owner
 
 
 def build_x_post_card_ir(post: XPostObservation) -> dict[str, Any]:
@@ -124,56 +153,84 @@ def create_x_connector_router(
     *,
     registry: XProviderRegistry,
     lifecycle: XAccountLifecycleManager,
+    scope_dep: Any,
     monitor_list_fn: Any = None,
     monitor_stop_fn: Any = None,
 ) -> APIRouter:
-    """Create the `/v1/connectors/x` APIRouter for Rust-first Settings and Chat UIs."""
+    """Create the authenticated `/v1/connectors/x` APIRouter for Rust-first Settings and Chat UIs."""
+    if scope_dep is None:
+        raise ValueError("scope_dep is required to enforce tenant/owner authentication on X Connector routes")
+
     router = APIRouter(prefix="/v1/connectors/x", tags=["x-connector-v2"])
+    scope_dependency = Depends(scope_dep)
 
     @router.get("/status")
-    async def get_x_settings_status(tenant_id: str, owner_id: str) -> dict[str, Any]:
+    async def get_x_settings_status(
+        tenant_id: str | None = None,
+        owner_id: str | None = None,
+        caller_scope: Scope = scope_dependency,
+    ) -> dict[str, Any]:
+        auth_tenant, auth_owner = _resolve_authorized_scope(
+            caller_scope,
+            requested_tenant_id=tenant_id,
+            requested_owner_id=owner_id,
+        )
         providers_payload: list[dict[str, Any]] = []
         for pid in ("twifork", "twscrape", "official_x_api"):
             typed_pid: XProviderId = pid  # type: ignore[assignment]
-            ui_status = lifecycle.get_ui_status(tenant_id=tenant_id, owner_id=owner_id, provider_id=typed_pid)
+            ui_status = lifecycle.get_ui_status(tenant_id=auth_tenant, owner_id=auth_owner, provider_id=typed_pid)
             caps = registry.discover_capabilities(typed_pid)
             cap_health = {
-                k: v.value for k, v in registry.circuit_breaker.health_map(typed_pid, caps).items()
+                k: v.value
+                for k, v in registry.circuit_breaker.health_map(typed_pid, caps, tenant_id=auth_tenant).items()
             }
             providers_payload.append(
                 {
                     "provider_id": typed_pid,
                     "registered": registry.get(typed_pid) is not None,
-                    "enabled": registry.is_enabled(tenant_id, typed_pid),
+                    "enabled": registry.is_enabled(auth_tenant, typed_pid),
                     "connection": ui_status.model_dump(mode="json"),
                     "capability_health": cap_health,
-                    "usage": registry.rate_budget.usage_snapshot(tenant_id, typed_pid),
+                    "usage": registry.rate_budget.usage_snapshot(auth_tenant, typed_pid),
                 }
             )
-        monitors = monitor_list_fn(tenant_id, owner_id) if callable(monitor_list_fn) else []
+        monitors = monitor_list_fn(auth_tenant, auth_owner) if callable(monitor_list_fn) else []
         return {
-            "tenant_id": tenant_id,
-            "owner_id": owner_id,
+            "tenant_id": auth_tenant,
+            "owner_id": auth_owner,
             "ui_contract_version": "x-connector-ui-v2",
             "providers": providers_payload,
             "monitors": monitors,
         }
 
     @router.post("/providers/{provider_id}/toggle")
-    async def toggle_provider(provider_id: XProviderId, body: XProviderToggleRequest) -> dict[str, Any]:
-        registry.set_tenant_provider_enabled(body.tenant_id, provider_id, body.enabled)
+    async def toggle_provider(
+        provider_id: XProviderId,
+        body: XProviderToggleRequest,
+        caller_scope: Scope = scope_dependency,
+    ) -> dict[str, Any]:
+        auth_tenant, _ = _resolve_authorized_scope(caller_scope, requested_tenant_id=body.tenant_id)
+        registry.set_tenant_provider_enabled(auth_tenant, provider_id, body.enabled)
         return {
-            "tenant_id": body.tenant_id,
+            "tenant_id": auth_tenant,
             "provider_id": provider_id,
-            "enabled": registry.is_enabled(body.tenant_id, provider_id),
+            "enabled": registry.is_enabled(auth_tenant, provider_id),
         }
 
     @router.post("/handoff/start")
-    async def start_browser_handoff(body: XHandoffStartRequest) -> dict[str, Any]:
+    async def start_browser_handoff(
+        body: XHandoffStartRequest,
+        caller_scope: Scope = scope_dependency,
+    ) -> dict[str, Any]:
+        auth_tenant, auth_owner = _resolve_authorized_scope(
+            caller_scope,
+            requested_tenant_id=body.tenant_id,
+            requested_owner_id=body.owner_id,
+        )
         try:
             handoff = lifecycle.begin_handoff(
-                tenant_id=body.tenant_id,
-                owner_id=body.owner_id,
+                tenant_id=auth_tenant,
+                owner_id=auth_owner,
                 provider_id=body.provider_id,
                 written_permission_attested=body.written_permission_attested,
                 user_consent_attested=body.user_consent_attested,
@@ -194,24 +251,42 @@ def create_x_connector_router(
         }
 
     @router.post("/disconnect")
-    async def disconnect_x_account(body: XDisconnectRequest) -> dict[str, Any]:
+    async def disconnect_x_account(
+        body: XDisconnectRequest,
+        caller_scope: Scope = scope_dependency,
+    ) -> dict[str, Any]:
+        auth_tenant, auth_owner = _resolve_authorized_scope(
+            caller_scope,
+            requested_tenant_id=body.tenant_id,
+            requested_owner_id=body.owner_id,
+        )
         await lifecycle.disconnect_and_revoke(
-            tenant_id=body.tenant_id,
-            owner_id=body.owner_id,
+            tenant_id=auth_tenant,
+            owner_id=auth_owner,
             provider_id=body.provider_id,
         )
         return {
-            "tenant_id": body.tenant_id,
-            "owner_id": body.owner_id,
+            "tenant_id": auth_tenant,
+            "owner_id": auth_owner,
             "provider_id": body.provider_id or "all",
             "state": XConnectionState.REVOKED.value,
         }
 
     @router.post("/monitors/{subscription_id}/stop")
-    async def stop_x_monitor(subscription_id: str, tenant_id: str, owner_id: str) -> dict[str, Any]:
+    async def stop_x_monitor(
+        subscription_id: str,
+        tenant_id: str | None = None,
+        owner_id: str | None = None,
+        caller_scope: Scope = scope_dependency,
+    ) -> dict[str, Any]:
+        auth_tenant, auth_owner = _resolve_authorized_scope(
+            caller_scope,
+            requested_tenant_id=tenant_id,
+            requested_owner_id=owner_id,
+        )
         if not callable(monitor_stop_fn):
             raise HTTPException(status_code=501, detail="monitor_stop_fn_not_configured")
-        stopped = monitor_stop_fn(tenant_id, owner_id, subscription_id)
+        stopped = monitor_stop_fn(auth_tenant, auth_owner, subscription_id)
         return {"subscription_id": subscription_id, "stopped": bool(stopped)}
 
     return router
@@ -222,14 +297,16 @@ def register_x_connector_routes(
     *,
     registry: XProviderRegistry,
     lifecycle: XAccountLifecycleManager,
+    scope_dep: Any,
     monitor_list_fn: Any = None,
     monitor_stop_fn: Any = None,
 ) -> None:
-    """Mount X Connector 2.0 UI routes onto the FastAPI application."""
+    """Mount authenticated X Connector 2.0 UI routes onto the FastAPI application."""
     app.include_router(
         create_x_connector_router(
             registry=registry,
             lifecycle=lifecycle,
+            scope_dep=scope_dep,
             monitor_list_fn=monitor_list_fn,
             monitor_stop_fn=monitor_stop_fn,
         )
