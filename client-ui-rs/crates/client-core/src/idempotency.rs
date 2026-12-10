@@ -1241,8 +1241,10 @@ impl IdempotencyTracker {
                 if excess == 0 {
                     break;
                 }
-                to_evict.push(entry.clone());
-                excess -= 1;
+                if !self.has_unresolved_op_for_base(&entry.2) {
+                    to_evict.push(entry.clone());
+                    excess -= 1;
+                }
             }
             for entry in to_evict {
                 self.completed_gen_lru.remove(&entry);
@@ -1252,12 +1254,57 @@ impl IdempotencyTracker {
         true
     }
 
+    /// Returns the backend-aligned retention window for a `completed_gen` base ID:
+    /// 30 days for chat messages (`web-msg-*`), 24 hours for all other operations.
+    #[must_use]
+    pub fn completed_gen_retention_ms(base_id: &str) -> u64 {
+        if base_id.starts_with("web-msg-") {
+            CHAT_MESSAGE_SUCCEEDED_RETENTION_MS
+        } else {
+            DEFAULT_SUCCEEDED_RETENTION_MS
+        }
+    }
+
+    /// Prunes expired `completed_gen` counters whose age meets or exceeds
+    /// [`Self::completed_gen_retention_ms`], NEVER pruning any entry with an
+    /// unresolved operation for that base ID.
+    pub fn prune_expired_completed_generations(&mut self, now_ms: u64) -> usize {
+        let expired: Vec<(u64, u64, String)> = self
+            .completed_gen
+            .iter()
+            .filter_map(|(base_id, entry)| {
+                let ttl = Self::completed_gen_retention_ms(base_id);
+                if now_ms.saturating_sub(entry.last_used_ms) >= ttl
+                    && !self.has_unresolved_op_for_base(base_id)
+                {
+                    Some((entry.last_used_ms, entry.seq, base_id.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in &expired {
+            self.completed_gen_lru.remove(key);
+            self.completed_gen.remove(&key.2);
+        }
+        expired.len()
+    }
+
     /// Exports secret-free `completed_gen` counters for persistence across reloads.
     #[must_use]
     pub fn completed_generations_snapshot(&self) -> BTreeMap<String, u64> {
         self.completed_gen
             .iter()
             .map(|(k, v)| (k.clone(), v.generation))
+            .collect()
+    }
+
+    /// Exports secret-free `completed_gen` counters with their `last_used_ms` timestamps.
+    #[must_use]
+    pub fn completed_generations_with_timestamps(&self) -> BTreeMap<String, (u64, u64)> {
+        self.completed_gen
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.generation, v.last_used_ms)))
             .collect()
     }
 
@@ -1270,6 +1317,28 @@ impl IdempotencyTracker {
         let mut updated = 0usize;
         for (base_id, gen_num) in gens {
             if self.ensure_generation_at_least(&base_id, gen_num, now_ms) {
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Restores persisted `completed_gen` counters while preserving each entry's original
+    /// `last_used_ms` so reloads never reset the expiry clock, merging monotonically with
+    /// `max(existing, restored)`.
+    pub fn restore_completed_generations_with_timestamps(
+        &mut self,
+        entries: BTreeMap<String, (u64, u64)>,
+        now_ms: u64,
+    ) -> usize {
+        let mut updated = 0usize;
+        for (base_id, (gen_num, last_used_ms)) in entries {
+            let effective_ts = if last_used_ms == 0 {
+                now_ms
+            } else {
+                last_used_ms
+            };
+            if self.ensure_generation_at_least(&base_id, gen_num, effective_ts) {
                 updated += 1;
             }
         }
@@ -1307,9 +1376,25 @@ impl IdempotencyTracker {
         snapshots: Vec<UnresolvedOperationSnapshot>,
         now_ms: u64,
     ) -> usize {
+        self.restore_unresolved_snapshots_for_scope(snapshots, None, now_ms)
+    }
+
+    /// Restores unresolved operation snapshots optionally filtered to `expected_scope_fingerprint`
+    /// so cross-account snapshots in shared storage never leak into another authenticated session.
+    pub fn restore_unresolved_snapshots_for_scope(
+        &mut self,
+        snapshots: Vec<UnresolvedOperationSnapshot>,
+        expected_scope_fingerprint: Option<&str>,
+        now_ms: u64,
+    ) -> usize {
         let mut restored = 0usize;
         for snap in snapshots {
             if !snap.outcome.is_unresolved() {
+                continue;
+            }
+            if let Some(expected_fp) = expected_scope_fingerprint
+                && snap.scope_fingerprint != expected_fp
+            {
                 continue;
             }
             if let Some((base_id, gen_str)) = snap.logical_op_id.rsplit_once(":attempt=")
@@ -2328,5 +2413,151 @@ mod r11_ttl_tests {
             );
             assert_eq!(key.len(), expected_prefix.len() + 32);
         }
+    }
+
+    #[test]
+    fn completed_gen_retention_prunes_non_chat_at_24h_and_retains_chat_until_30d() {
+        let mut tracker = IdempotencyTracker::default();
+        let t0 = 1_000_000u64;
+        assert_eq!(
+            IdempotencyTracker::completed_gen_retention_ms("ws:action:foo"),
+            DEFAULT_SUCCEEDED_RETENTION_MS
+        );
+        assert_eq!(
+            IdempotencyTracker::completed_gen_retention_ms("web-msg-ch-1-abc"),
+            CHAT_MESSAGE_SUCCEEDED_RETENTION_MS
+        );
+
+        assert_eq!(tracker.allocate_generation("ws:action:foo", t0), 1);
+        assert_eq!(tracker.allocate_generation("web-msg-ch-1-abc", t0), 1);
+
+        // At 24h - 1ms: neither pruned.
+        assert_eq!(
+            tracker.prune_expired_completed_generations(t0 + DEFAULT_SUCCEEDED_RETENTION_MS - 1),
+            0
+        );
+        assert_eq!(tracker.current_generation("ws:action:foo"), 1);
+        assert_eq!(tracker.current_generation("web-msg-ch-1-abc"), 1);
+
+        // At 24h: non-chat pruned, chat retained.
+        assert_eq!(
+            tracker.prune_expired_completed_generations(t0 + DEFAULT_SUCCEEDED_RETENTION_MS),
+            1
+        );
+        assert_eq!(tracker.current_generation("ws:action:foo"), 0);
+        assert_eq!(tracker.current_generation("web-msg-ch-1-abc"), 1);
+
+        // At 30d - 1ms: chat still retained.
+        assert_eq!(
+            tracker.prune_expired_completed_generations(
+                t0 + CHAT_MESSAGE_SUCCEEDED_RETENTION_MS - 1
+            ),
+            0
+        );
+        assert_eq!(tracker.current_generation("web-msg-ch-1-abc"), 1);
+
+        // At 30d: chat pruned.
+        assert_eq!(
+            tracker.prune_expired_completed_generations(t0 + CHAT_MESSAGE_SUCCEEDED_RETENTION_MS),
+            1
+        );
+        assert_eq!(tracker.current_generation("web-msg-ch-1-abc"), 0);
+    }
+
+    #[test]
+    fn unresolved_ops_protect_completed_gen_during_prune_and_ensure_capacity_eviction() {
+        let mut tracker = IdempotencyTracker::default();
+        let scope = test_scope(1);
+        let t0 = 1_000u64;
+
+        // Create an unresolved op at :attempt=1 and record completed_gen=1 at t0.
+        assert_eq!(tracker.allocate_generation("ws:protected", t0), 1);
+        let _ = tracker
+            .begin_scoped(
+                "ws:protected:attempt=1",
+                OperationKind::TaskControl,
+                b"payload",
+                &scope,
+                t0,
+            )
+            .unwrap();
+        tracker
+            .mark_unknown_needs_reconciliation("ws:protected:attempt=1", "timeout".into(), t0)
+            .unwrap();
+
+        // Even 60 days later, prune_expired_completed_generations MUST NOT prune ws:protected.
+        assert_eq!(
+            tracker.prune_expired_completed_generations(
+                t0 + 2 * CHAT_MESSAGE_SUCCEEDED_RETENTION_MS
+            ),
+            0
+        );
+        assert_eq!(tracker.current_generation("ws:protected"), 1);
+
+        // Flood completed_gen past MAX_COMPLETED_GEN_ENTRIES via ensure_generation_at_least.
+        for i in 0..(MAX_COMPLETED_GEN_ENTRIES + 25) {
+            let base = format!("ws:flood:{i}");
+            assert!(tracker.ensure_generation_at_least(&base, 1, t0 + 10 + i as u64));
+        }
+        assert_eq!(
+            tracker.current_generation("ws:protected"),
+            1,
+            "ensure_generation_at_least capacity eviction must never evict unresolved base_id"
+        );
+    }
+
+    #[test]
+    fn restore_unresolved_snapshots_for_scope_isolates_accounts() {
+        let mut tracker_a = IdempotencyTracker::default();
+        let scope_a = SessionScopeKey {
+            tenant_id: "tenant-1".to_owned(),
+            account_id: "acct-a".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            session_epoch: 0,
+            revocation_epoch: 0,
+        };
+        let scope_b = SessionScopeKey {
+            tenant_id: "tenant-1".to_owned(),
+            account_id: "acct-b".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            session_epoch: 0,
+            revocation_epoch: 0,
+        };
+
+        let _ = tracker_a
+            .begin_scoped(
+                "ws:op-a:attempt=0",
+                OperationKind::TaskControl,
+                b"a",
+                &scope_a,
+                1_000,
+            )
+            .unwrap();
+        tracker_a
+            .mark_unknown_needs_reconciliation("ws:op-a:attempt=0", "drop".into(), 1_010)
+            .unwrap();
+        let snaps = tracker_a.unresolved_snapshots();
+        assert_eq!(snaps.len(), 1);
+
+        // Account B must restore 0 snapshots when filtering by scope_b.
+        let mut tracker_b = IdempotencyTracker::default();
+        let restored_b = tracker_b.restore_unresolved_snapshots_for_scope(
+            snaps.clone(),
+            Some(&scope_b.fingerprint()),
+            2_000,
+        );
+        assert_eq!(restored_b, 0);
+        assert_eq!(tracker_b.unresolved_count(), 0);
+
+        // Account A re-login must restore its own snapshot.
+        let mut tracker_a_relogin = IdempotencyTracker::default();
+        let restored_a = tracker_a_relogin.restore_unresolved_snapshots_for_scope(
+            snaps,
+            Some(&scope_a.fingerprint()),
+            2_000,
+        );
+        assert_eq!(restored_a, 1);
+        assert_eq!(tracker_a_relogin.unresolved_count(), 1);
+        assert!(tracker_a_relogin.is_locked_unknown("ws:op-a:attempt=0"));
     }
 }

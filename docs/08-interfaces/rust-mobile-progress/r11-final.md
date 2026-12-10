@@ -1,4 +1,4 @@
-# R11-Final — Executable Feature Closure, Remaining Issues Closure & Final Acceptance
+# R11-Final — Executable Feature Closure, Remaining Issues Closure & Last Safety Hotfix
 
 ## 1. 基準リビジョン & スキーマ整合
 
@@ -11,8 +11,9 @@
 | 固定比較 HEAD (React削除前) | `fc233984087634fbbaafdb8491576db7b00517ec` |
 | R10 完了時 HEAD | `08c8169ec002080392e91491052452cca2cb8005` |
 | R11 完了時 HEAD | `61b53ecfdc52387872747facd51b7b557815a959` |
-| R11-Final Hotfix 完了時 HEAD (今回基準) | `07f88d9a32986d589752060e628a95b694826060` |
-| 並行開発 PR `#169` (統合検証固定 HEAD) | `731b594cc84a167b69b36a5682377fff854aa37a` (Schema 62、無断変更なし) |
+| R11-Final Hotfix 完了時 HEAD | `07f88d9a32986d589752060e628a95b694826060` |
+| Last Safety Hotfix レビュー基準 HEAD | `0ce5aa03b26d19ae953c745922ba6288863174be` |
+| 並行開発 PR `#169` (最新統合検証固定 HEAD) | `2cf93109a749af98617a3e654f336300b7f21670` (Schema 62、無断変更なし) |
 
 ## 2. 主要 API 契約・実行系是正 (R11-Final Round 1 -> Hotfix)
 
@@ -30,35 +31,38 @@
 5. **機械的クロス言語契約検証 (`test_r11_final_api_contracts.py`)**
    - 厳密 18 件 `EXPECTED_OPERATION_IDS` 一致 + 6 種 Response Envelope 契約 + `BindMcpCredentialRequest` 契約を Rust 実出力 JSON で検証。
 
-## 3. R11-Final Remaining Issues Closure (基準 HEAD `07f88d9a` 以降の残存解消 & Round 1 是正)
+## 3. R11-Final Remaining Issues Closure & Last Safety Hotfix
 
-1. **P1 冪等性ロックの迂回防止 (`browser_executor.rs`, `idempotency.rs`, `reducer.rs`, `lib.rs`, `test_r11_idempotency_lock_e2e.py`)**
-   - 論理操作 ID から `boot_nonce` / `workspace_boot_nonce` / `request_generation` / `session_epoch` / `now_ms()` を完全分離し、純粋な論理 ID ビルダーへ統一（UI 世代管理は非同期フェンス専用に維持）。
-   - `spawn_create_console_task_resilient` や Approval / Thread / Note / Watch / Notification / Development / Browser Takeover を含む全 Mutation を単一の `ws_idem_begin` / `ws_idem_settle` 経路へ統合し、送信前永続化を徹底。
-   - シークレットを含まない未解決操作スナップショットおよび `completed_gen` 世代番号（`PersistedIdempotencyState` v2）を永続化・復元し、起動・ログイン・SSE 再接続・Multi-tab `storage` イベント監視・送信前検証へ接続（ログアウトおよび 401 失効時は `clear_unresolved_storage()` で消去）。
-   - Round 2 および外部レビュー指摘（P1-01 / P1-02）を受け、① Reload 後の `completed_gen` 復元＋プレフィックス単位の未解決ガード、② 未解決 256 件上限到達時の切り捨て廃止（fail-closed で新規変更を拒否）、③ ストレージ読み書き失敗・破損 JSON の fail-closed 遮断、④ ストレージ消失による未解決ロック解除の廃止、⑤ Chat `SubmitDraft`/`PostMessage` および残り 11 件の Mutation ハンドラと `spawn_create_console_task_resilient` のエポックフェンスを完全是正（なお、全 Mutation 横断の汎用 Backend Receipt 照合 API は別バックエンド契約タスクとして切り出し、クライアント側は明示的 `reconcile_outcome` 照合に対応）。
-   - Backend Commit 後の Response Lost、画面遷移、Reload、二重クリック、Multi-tab、および正当な新規操作の継続を実 PG15 + Chromium ブラウザ E2E を含む `backend/tests/test_r11_idempotency_lock_e2e.py`（4 件）および Rust 単体・統合テストで回帰検証。
-2. **旧回帰テスト 9 件の完全回復 (`MISSING_COVERAGE = 0`) (`test_r11_legacy_regression_recovery_pg_e2e.py`, `r11-hf06-legacy-regression-ledger.md`)**
-   - 正本台帳 [`evidence/r11-hf06-legacy-regression-ledger.md`](evidence/r11-hf06-legacy-regression-ledger.md) の `MISSING_COVERAGE` 9 件すべてを、不足していた製品 UI 機能実装とあわせて実 PG15 + Chromium E2E（9 件）で完全回復。
-   - Round 1 レビュー指摘を受け、Campaign SSE の `ReadableStreamDefaultReader` 増分ストリーミング化、Notification/Watch DOM ID 整合、`ACTIVE_TASK_SSE` リーダ解放、`patch_dom()` フォーカス中入力保持、`validate_segment` / `.await` 後エポックフェンス、および `gatewayConnected=false` 時の不要な `selected_model` 送信による 503 防止を修正。
-   - 最終集計: 全 20 件中 `COVERED_BY_RUST_E2E = 12`, `COVERED_BY_BACKEND_TEST = 5`, `COVERED_BY_RUST_UNIT_TEST = 2`, `RETIRED_REACT_INTERNAL_ONLY = 1`, **`MISSING_COVERAGE = 0`**。
-3. **P2 Cursor なし Run イベントの安全性 (`client-core/src/chat.rs`, `client-transport/src/sse_client.rs`, `browser_executor.rs`)**
-   - 終了済み Run 履歴（Layer-2 上限 256 件 FIFO）から押し出しが発生したことを記録する `has_evicted_finalized_runs: bool` および `apply_run_state_with_cursor` / `apply_run_state_with_epoch_and_cursor` を導入し、`ChatSseEvent::RunState` から `cursor` を実際にパース・配線。
-   - Round 2 および外部レビュー指摘（P2-01）を受け、`SseEventKind::RunState` の `cursor` を `client-core`/`client-runtime`/Android/iOS 全経路へ配線し、Layer-2 退避後に未知の Cursor なし `run.state` が到着した場合は `active_streams` へ無条件投入せず（ゾンビ復活を防止したまま）`NeedsAuthoritativeSnapshot` を返して権威的スナップショット再同期を発火させ、新規 `RUNNING` Run の正常表示と履歴 256 件上限を両立することを Rust テストで検証。
-4. **最終 60 分 Soak Test (`SKIPPED_BY_USER_REQUEST`)**
-   - ユーザー明示指示（2026-12-09: `「もうごめん60分soakは飛ばして」`）により、最終 HEAD での 60 分連続 Soak 本番実行は **`SKIPPED_BY_USER_REQUEST`** として実施省略。
-   - 既存の履歴証跡（`evidence/r11-final-soak-60m.json`, `evidence/r11-hf07-soak-verify.json`）は改変せず保全し、20 秒検証を 60 分 Soak 合格の代替としては扱わない。
-5. **PR `#169` (`731b594c`) との統合準備 & 実 Docker 統合試験 (`scripts/verify_pr169_docker_integration.sh`, `.github/workflows/rust-mobile-client-ci.yml`, `evidence/r11-hf08-pr169-integration.json`)**
-   - 最新 PR `#168` + PR `#169` (`731b594cc84a167b69b36a5682377fff854aa37a`) の隔離統合を検証（競合解決、Migration `0001..0062` バイト一致、`0063..0065` PG15 適用、Schema Version `== 62` -> `== 65` 整合、PR `#169` 本体・`main` 無変更）。
-   - Round 1 レビューおよび CI ログに基づき、`aiagent_meta.schema_migrations` 参照修正、`AttestationPhase.FULL_RUNTIME_VERIFIED` 整合、署名鍵パーミッション・Secrets クリーンアップ修正、有効な `POST /v1/tasks` ペイロード + `Idempotency-Key`、NDJSON/配列両対応の `dc ps` 検証、`sentinel/runtime/relay/cell` 稼働確認、および失効時 fail-closed 403/503 プローブを実装。
-   - 無料 `ubuntu-latest` 上で実 Docker Compose + 本番 Compose + Runtime Attestation / Admission Control + Worker / Gateway / SSE + Rust WASM `/` 配信 + コンテナ再起動永続化を検証する CI ジョブ `docker-pr169-integration` を実行。
+1. **P1 緊急停止の安全性修正 (`product_workspace.rs`, `browser_executor.rs`, `console.rs`, `web_app_tests.rs`)**
+   - `spawn_device_emergency_stop()` を通常 Mutation の `IdempotencyTracker` / ストレージ障害 fail-closed 経路から独立させ、ストレージ破損や 256 件容量上限時でも緊急停止が常に送出可能となる独立安全経路 (`prepare_device_emergency_stop` / `build_device_emergency_stop_request` / `parse_device_emergency_stop_confirmed` / `apply_device_emergency_stop_results`) を実装（通常 Mutation の fail-closed 方針は維持）。
+   - Backend 契約 (`POST /v1/devices/{id}/emergency-stop`、自然冪等・`Idempotency-Key` 不要) に沿いつつ、認証・認可・CSRF・全 `.await` 跨ぎの `session_epoch` フェンスを維持。
+   - `EmergencyStopStatus` (`Idle` / `Requesting` / `Confirmed` / `Failed` / `Unknown`) と UI バッジ (`#v8-device-estop-status`) を導入し、Backend が `device.emergencyStopped == true` を確認するまで停止確認済み表示を行わないことを保証。ストレージ破損・容量上限・通信切断の回帰テストを追加。
+2. **P2 `completedGen` 永続化容量管理 (`idempotency.rs`, `browser_executor.rs`, `web_app_tests.rs`)**
+   - `PersistedIdempotencyState` v2 に `completed_gen_updated_at_ms` を追加し、Backend の冪等性保持契約に沿った保持期限（Chat `web-msg-*` は 30 日 = `2,592,000,000 ms`、その他は 24 時間 = `86,400,000 ms`）および上限 (`MAX_PERSISTED_COMPLETED_GEN_ENTRIES = 512`) による安全な期限切れ・容量刈り込みを実装。
+   - 未解決操作および未解決操作が存在するプレフィックスの `completedGen` は絶対に削除せず、世代番号の巻き戻りおよび冪等性ロックの迂回を防止。Reload・Multi-tab・長時間利用の回帰テストを追加。
+3. **P2 未解決操作の照合 & ログアウト/401/同一アカウント再ログイン安全性 (`idempotency.rs`, `browser_executor.rs`, `test_r11_idempotency_lock_e2e.py`)**
+   - 既存 Backend API を用いた権威的状態照合 (`reconcile_unresolved_from_messages_page`: `GET /v1/ui/channels/{id}/messages` の `idempotencyKey`、`reconcile_unresolved_from_task_approvals`: `GET /v1/tasks/{id}` の terminal `approvals`) と安全なロック解除経路を配線。
+   - ログアウトおよび 401 `NeedsReauth` でシークレットを含まない `scope_fingerprint` 付き未解決ロックを削除しない方針へ修正し、同一アカウントへの再ログインで結果不明操作のロックが維持され、別アカウントとは分離されることを Rust テストおよび実 PG15 + Chromium E2E (`test_r11_idempotency_lock_e2e.py`) で検証。
+   - **統合キャンペーン残課題（汎用 Backend Receipt API 契約）**: Chat / Approval 以外の全 Mutation ファミリ横断で権威的照合を行うための汎用 Receipt 照合 API は大規模 Backend 変更を避け、統合キャンペーン残課題として以下契約を記録:
+     - `GET /v1/idempotency/receipts/{operation_key}`（認証・テナント境界必須、`scope = (tenant_id, actor_user_id, operation_name, operation_key)`、返却: `{status: "COMMITTED" | "IN_PROGRESS" | "NOT_FOUND" | "EXPIRED", httpStatus, resourceId, completedAt, expiresAt}`、保持期限は `agent.api_idempotency` の 24h TTL に準拠）。
+4. **旧回帰テスト 9 件の完全回復 (`MISSING_COVERAGE = 0`) (`test_r11_legacy_regression_recovery_pg_e2e.py`, `r11-hf06-legacy-regression-ledger.md`)**
+   - 全 20 件中 `COVERED_BY_RUST_E2E = 12`, `COVERED_BY_BACKEND_TEST = 5`, `COVERED_BY_RUST_UNIT_TEST = 2`, `RETIRED_REACT_INTERNAL_ONLY = 1`, **`MISSING_COVERAGE = 0`**。
+5. **P2 Cursor なし Run イベントの安全性 (`client-core/src/chat.rs`, `client-transport/src/sse_client.rs`, `browser_executor.rs`)**
+   - Layer-2 履歴 256 件上限 + `has_evicted_finalized_runs` + `NeedsAuthoritativeSnapshot` による権威的再同期を全経路で維持。
+6. **最終 60 分 Soak Test (`SKIPPED_BY_USER_REQUEST`)**
+   - ユーザー明示指示により最終 HEAD での 60 分連続 Soak 本番実行は **`SKIPPED_BY_USER_REQUEST`** を維持（再実行せず、既存履歴証跡 `r11-final-soak-60m.json` / `r11-hf07-soak-verify.json` を改変せず保全）。
+7. **最新 PR `#169` (`2cf93109a749af98617a3e654f336300b7f21670`) との統合確認 (`scripts/verify_pr169_docker_integration.sh`, `.github/workflows/rust-mobile-client-ci.yml`, `evidence/r11-hf08-pr169-integration.json`)**
+   - 参照先を旧 HEAD `731b594c` から最新 HEAD `2cf93109a749af98617a3e654f336300b7f21670` へ更新し、CI 上の実 Docker 統合ジョブ (`docker-pr169-integration`) を再実行して検証対象 SHA・実行結果・CI 設定・証跡 JSON を一致させる。
 
 ## 4. 最終検証結果サマリ
 
 - **Rust Clippy (`--workspace --all-targets --locked -- -D warnings` & `wasm32-unknown-unknown`)**: PASS (0 warnings)
-- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **277 passed, 0 failed, 0 ignored**
-- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,752,585` B / gzip `662,113` B / SHA-256 `01fd576faac5ba41fa9a203dbe38a54c71c55f406a4aa408c4cb2c7c75069e0f`
-- **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: **21 passed, 0 failed, 0 skipped**（CI fail-closed 下限 `min_tests = 20`）
+- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **283 passed, 0 failed, 0 ignored**
+- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,830,857` B / gzip `677,246` B / SHA-256 `0b226ef62d57435361750fecd5e5f319485de35f23ede9116130fac5a9a2fa06`
+- **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: CI 実行で確認（下限 `min_tests = 20`, 全 21 件）
 - **Zero-React 監査 (`audit/cross-contract/check_no_react_product.py`)**: PASS
 - **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`
+- **レビュー区分**:
+  - 既実施 Round 4: Reviewer A/B は独立レビュー実施済み、Reviewer C 相当はメインセッション代替確認（独立レビューと明確に区別）。
+  - 今回 Last Safety Hotfix: push・全 CI 緑化後に独立レビューを実施。
 - **Guardrails**: `Cargo.toml` / `Cargo.lock` / `backend/migrations/0001..0062` / React 不在 / PR `#169` 無変更 / `main` 無変更 / 有料 OS ランナー不発火すべて遵守。

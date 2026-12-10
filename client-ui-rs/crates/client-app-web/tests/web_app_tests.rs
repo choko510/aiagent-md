@@ -2965,3 +2965,608 @@ fn r3_web_sse_needs_authoritative_snapshot_and_settle_not_found_no_gen_bump() {
         "NotFound settlement must never allocate_generation"
     );
 }
+
+
+#[test]
+fn hotfix1_emergency_stop_independent_under_storage_fault_and_256_cap_and_confirms_only_on_backend() {
+    use client_app_web::browser_executor::{
+        DeviceEmergencyStopOutcome, apply_device_emergency_stop_results,
+        begin_workspace_idempotent_op, build_device_emergency_stop_request,
+        parse_device_emergency_stop_confirmed, prepare_device_emergency_stop,
+        sync_unresolved_snapshots_from_storage_json, workspace_operation_kind,
+    };
+    use client_app_web::workspace::console::render_console_tab_html;
+    use client_core::{
+        ConsoleSubTab, EmergencyStopStatus, IdempotencyError, MAX_UNRESOLVED_OPERATIONS,
+    };
+
+    // Unauthenticated controller cannot trigger emergency stop.
+    let mut unauth = WebAppController::new();
+    assert!(prepare_device_emergency_stop(&mut unauth).is_err());
+
+    // 1. Corrupt-JSON storage_fault blocks normal mutations, but emergency stop succeeds independently!
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    assert!(sync_unresolved_snapshots_from_storage_json(&mut ctrl, Some("{corrupt"), 1_000).is_err());
+    assert!(ctrl.state.idempotency.storage_fault().is_some());
+    assert!(matches!(
+        begin_workspace_idempotent_op(
+            &mut ctrl,
+            "ws:normal:op",
+            workspace_operation_kind("task_pause"),
+            b"task-1",
+            1_010,
+        ),
+        Err(IdempotencyError::StorageFault { .. })
+    ));
+
+    let (epoch, csrf) =
+        prepare_device_emergency_stop(&mut ctrl).expect("estop must bypass storage_fault");
+    assert_eq!(
+        ctrl.state.workspace.safe_start.emergency_stop_status,
+        EmergencyStopStatus::Requesting
+    );
+    assert!(
+        !ctrl.state.workspace.safe_start.emergency_stopped,
+        "emergency_stopped must NEVER be true before backend confirmation"
+    );
+    ctrl.state.workspace.active_console_sub_tab = ConsoleSubTab::Device;
+    let html_req = render_console_tab_html(&ctrl.state.workspace);
+    assert!(html_req.contains("id=\"v8-device-estop-status\""));
+    assert!(html_req.contains("data-estop-status=\"requesting\""));
+    assert!(html_req.contains("要求中"));
+
+    // Request builder: POST /v1/devices/{id}/emergency-stop, CSRF present, NO Idempotency-Key, body "{}"
+    let req = build_device_emergency_stop_request("https://app.example.com", "dev-1", csrf.as_deref())
+        .expect("build estop request");
+    assert_eq!(req.plan.url, "https://app.example.com/v1/devices/dev-1/emergency-stop");
+    assert_eq!(req.body_json.as_deref(), Some("{}"));
+    assert!(
+        !req.plan.headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("idempotency-key")),
+        "emergency stop must NOT send Idempotency-Key"
+    );
+    assert!(build_device_emergency_stop_request("https://app.example.com", "../bad", csrf.as_deref()).is_err());
+
+    // Response parser: ONLY device.emergencyStopped == true counts as confirmed
+    assert!(parse_device_emergency_stop_confirmed(
+        &serde_json::json!({ "device": { "id": "dev-1", "emergencyStopped": true } })
+    ));
+    assert!(!parse_device_emergency_stop_confirmed(
+        &serde_json::json!({ "device": { "id": "dev-1", "emergencyStopped": false } })
+    ));
+    assert!(!parse_device_emergency_stop_confirmed(
+        &serde_json::json!({ "ok": true })
+    ));
+
+    // Unknown (network disconnect) keeps emergency_stopped == false
+    assert!(apply_device_emergency_stop_results(
+        &mut ctrl,
+        epoch,
+        DeviceEmergencyStopOutcome::Unknown {
+            confirmed_count: 0,
+            unknown_count: 1,
+            reason: "network disconnected".to_owned(),
+        },
+    ));
+    assert!(!ctrl.state.workspace.safe_start.emergency_stopped);
+    assert_eq!(
+        ctrl.state.workspace.safe_start.emergency_stop_status,
+        EmergencyStopStatus::Unknown
+    );
+    let html_unk = render_console_tab_html(&ctrl.state.workspace);
+    assert!(html_unk.contains("data-estop-status=\"unknown\""));
+    assert!(html_unk.contains("結果不明"));
+
+    // Failed keeps emergency_stopped == false
+    assert!(apply_device_emergency_stop_results(
+        &mut ctrl,
+        epoch,
+        DeviceEmergencyStopOutcome::Failed {
+            confirmed_count: 0,
+            failed_count: 1,
+            reason: "HTTP 500".to_owned(),
+        },
+    ));
+    assert!(!ctrl.state.workspace.safe_start.emergency_stopped);
+    assert_eq!(
+        ctrl.state.workspace.safe_start.emergency_stop_status,
+        EmergencyStopStatus::Failed
+    );
+    let html_fail = render_console_tab_html(&ctrl.state.workspace);
+    assert!(html_fail.contains("data-estop-status=\"failed\""));
+    assert!(html_fail.contains("停止失敗"));
+
+    // Confirmed sets emergency_stopped == true ONLY when confirmed_count > 0
+    assert!(apply_device_emergency_stop_results(
+        &mut ctrl,
+        epoch,
+        DeviceEmergencyStopOutcome::Confirmed { confirmed_count: 2 },
+    ));
+    assert!(ctrl.state.workspace.safe_start.emergency_stopped);
+    assert_eq!(
+        ctrl.state.workspace.safe_start.emergency_stop_status,
+        EmergencyStopStatus::Confirmed
+    );
+    let html_ok = render_console_tab_html(&ctrl.state.workspace);
+    assert!(html_ok.contains("data-estop-status=\"confirmed\""));
+    assert!(html_ok.contains("停止確認済み"));
+
+    // Stale session_epoch is rejected without mutating state
+    assert!(!apply_device_emergency_stop_results(
+        &mut ctrl,
+        epoch + 99,
+        DeviceEmergencyStopOutcome::Failed {
+            confirmed_count: 0,
+            failed_count: 1,
+            reason: "stale".to_owned(),
+        },
+    ));
+    assert!(ctrl.state.workspace.safe_start.emergency_stopped);
+    assert_eq!(
+        ctrl.state.workspace.safe_start.emergency_stop_status,
+        EmergencyStopStatus::Confirmed
+    );
+
+    // 2. Under MAX_UNRESOLVED_OPERATIONS (256) cap, normal mutations fail-closed while estop works!
+    let mut capped = authed_controller("tenant-a", "user-1", "ws-1");
+    for i in 0..MAX_UNRESOLVED_OPERATIONS {
+        let base = format!("ws:cap:op-{i}");
+        begin_workspace_idempotent_op(
+            &mut capped,
+            &base,
+            workspace_operation_kind("task_pause"),
+            base.as_bytes(),
+            2_000 + i as u64,
+        )
+        .expect("fill unresolved cap");
+    }
+    assert!(matches!(
+        begin_workspace_idempotent_op(
+            &mut capped,
+            "ws:cap:overflow",
+            workspace_operation_kind("task_pause"),
+            b"overflow",
+            5_000,
+        ),
+        Err(IdempotencyError::UnresolvedCapacityExceeded { .. })
+    ));
+    let (cap_epoch, _) =
+        prepare_device_emergency_stop(&mut capped).expect("estop must bypass 256 unresolved cap");
+    assert_eq!(
+        capped.state.workspace.safe_start.emergency_stop_status,
+        EmergencyStopStatus::Requesting
+    );
+    assert!(!capped.state.workspace.safe_start.emergency_stopped);
+    assert!(apply_device_emergency_stop_results(
+        &mut capped,
+        cap_epoch,
+        DeviceEmergencyStopOutcome::Confirmed { confirmed_count: 1 },
+    ));
+    assert!(capped.state.workspace.safe_start.emergency_stopped);
+}
+
+#[test]
+fn hotfix2_completed_gen_bounded_persistence_expiry_multitab_and_unresolved_protection() {
+    use client_app_web::browser_executor::{
+        MAX_PERSISTED_COMPLETED_GEN_ENTRIES, WorkspaceIdempotencySettlement,
+        begin_workspace_idempotent_op, decode_persisted_idempotency_state_json,
+        merge_and_encode_unresolved_snapshots_at, settle_workspace_idempotent_op,
+        sync_unresolved_snapshots_from_storage_json, workspace_operation_kind,
+    };
+    use client_core::idempotency::{
+        CHAT_MESSAGE_SUCCEEDED_RETENTION_MS, DEFAULT_SUCCEEDED_RETENTION_MS,
+    };
+    use client_core::IdempotencyError;
+
+    let t0 = 10_000_000u64;
+    let mut tab_a = authed_controller("tenant-a", "user-1", "ws-1");
+
+    // 1. Record one non-chat op, one chat op, and one unresolved op (attempt=1)
+    let h_non_chat = begin_workspace_idempotent_op(
+        &mut tab_a,
+        "ws:action:non_chat",
+        workspace_operation_kind("task_pause"),
+        b"nc",
+        t0,
+    )
+    .unwrap();
+    settle_workspace_idempotent_op(
+        &mut tab_a,
+        &h_non_chat,
+        &WorkspaceIdempotencySettlement::Succeeded,
+        t0,
+    );
+
+    let _ = tab_a.state.idempotency.allocate_generation("web-msg-ch1-hello", t0);
+
+    // Unresolved op at attempt=1 whose completed_gen timestamp is t0 (very old!)
+    let h_unres0 = begin_workspace_idempotent_op(
+        &mut tab_a,
+        "ws:action:locked_op",
+        workspace_operation_kind("task_pause"),
+        b"lk",
+        t0,
+    )
+    .unwrap();
+    settle_workspace_idempotent_op(
+        &mut tab_a,
+        &h_unres0,
+        &WorkspaceIdempotencySettlement::Succeeded,
+        t0,
+    );
+    let h_unres1 = begin_workspace_idempotent_op(
+        &mut tab_a,
+        "ws:action:locked_op",
+        workspace_operation_kind("task_pause"),
+        b"lk",
+        t0 + 1,
+    )
+    .unwrap();
+    settle_workspace_idempotent_op(
+        &mut tab_a,
+        &h_unres1,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "drop".to_owned(),
+        },
+        t0 + 2,
+    );
+
+    let persisted_t0 = merge_and_encode_unresolved_snapshots_at(None, &tab_a, None, t0 + 10)
+        .expect("encode")
+        .expect("non-empty");
+
+    // 2. Reload at t0 + 25h: non-chat (24h) is pruned, chat (30d) is retained, unresolved op & its completed_gen are NEVER pruned!
+    let t_25h = t0 + DEFAULT_SUCCEEDED_RETENTION_MS + 3_600_000;
+    let mut reloaded_25h = authed_controller("tenant-a", "user-1", "ws-1");
+    let restored = sync_unresolved_snapshots_from_storage_json(
+        &mut reloaded_25h,
+        Some(&persisted_t0),
+        t_25h,
+    )
+    .expect("sync at 25h");
+    assert_eq!(restored, 1);
+    assert_eq!(
+        reloaded_25h
+            .state
+            .idempotency
+            .current_generation("ws:action:non_chat"),
+        0,
+        "expired non-chat completedGen must be pruned at 25h"
+    );
+    assert_eq!(
+        reloaded_25h
+            .state
+            .idempotency
+            .current_generation("web-msg-ch1-hello"),
+        1,
+        "chat completedGen must be retained at 25h (30d retention)"
+    );
+    assert_eq!(
+        reloaded_25h
+            .state
+            .idempotency
+            .current_generation("ws:action:locked_op"),
+        1,
+        "unresolved op completedGen must NEVER be pruned"
+    );
+    assert!(matches!(
+        begin_workspace_idempotent_op(
+            &mut reloaded_25h,
+            "ws:action:locked_op",
+            workspace_operation_kind("task_pause"),
+            b"lk",
+            t_25h + 1,
+        ),
+        Err(IdempotencyError::LockedUnknown { .. })
+    ));
+
+    // Persist again at 25h -> original timestamp of web-msg-ch1-hello must NOT be reset!
+    let persisted_25h = merge_and_encode_unresolved_snapshots_at(
+        Some(&persisted_t0),
+        &reloaded_25h,
+        None,
+        t_25h,
+    )
+    .expect("encode 25h")
+    .expect("non-empty");
+
+    // 3. Reload at t0 + 30d + 1ms: chat is now pruned (expiry clock was not reset by 25h reload!),
+    //    while unresolved op's completedGen is STILL preserved.
+    let t_30d = t0 + CHAT_MESSAGE_SUCCEEDED_RETENTION_MS + 1;
+    let mut reloaded_30d = authed_controller("tenant-a", "user-1", "ws-1");
+    let _ = sync_unresolved_snapshots_from_storage_json(
+        &mut reloaded_30d,
+        Some(&persisted_25h),
+        t_30d,
+    )
+    .expect("sync at 30d");
+    assert_eq!(
+        reloaded_30d
+            .state
+            .idempotency
+            .current_generation("web-msg-ch1-hello"),
+        0,
+        "chat completedGen must expire at 30d without reload resetting its clock"
+    );
+    assert_eq!(
+        reloaded_30d
+            .state
+            .idempotency
+            .current_generation("ws:action:locked_op"),
+        1
+    );
+
+    // 4. Long-running usage (>512 entries) + multi-tab merge: capped to 512, oldest non-unresolved evicted,
+    //    unresolved entry NEVER evicted, no generation rollback across tabs.
+    let mut tab_b = authed_controller("tenant-a", "user-1", "ws-1");
+    for i in 0..(MAX_PERSISTED_COMPLETED_GEN_ENTRIES + 40) {
+        let base = format!("ws:bulk:{i:04}");
+        let _ = tab_b
+            .state
+            .idempotency
+            .allocate_generation(&base, t_25h + 100 + i as u64);
+    }
+    // Tab B bumps an entry to gen=5 while existing storage has gen=2 -> monotonic max(5, 2) = 5.
+    let _ = tab_b
+        .state
+        .idempotency
+        .ensure_generation_at_least("ws:bulk:0550", 5, t_25h + 9_999);
+
+    let merged_json = merge_and_encode_unresolved_snapshots_at(
+        Some(&persisted_25h),
+        &tab_b,
+        None,
+        t_25h + 10_000,
+    )
+    .expect("merge >512")
+    .expect("non-empty");
+    let decoded = decode_persisted_idempotency_state_json(&merged_json).expect("decode merged");
+    assert_eq!(decoded.completed_gen.len(), MAX_PERSISTED_COMPLETED_GEN_ENTRIES);
+    assert_eq!(decoded.unresolved.len(), 1);
+    assert_eq!(
+        decoded.completed_gen.get("ws:action:locked_op").copied(),
+        Some(1),
+        "unresolved op's completedGen must survive >512 capacity eviction"
+    );
+    assert_eq!(decoded.completed_gen.get("ws:bulk:0550").copied(), Some(5));
+}
+
+#[test]
+fn hotfix3_authoritative_reconciliation_and_logout_relogin_account_isolation() {
+    use client_app_web::browser_executor::{
+        TaskApprovalDto, TaskDetailDto, WorkspaceIdempotencySettlement,
+        apply_messages_page_response, apply_task_approvals_response,
+        begin_workspace_idempotent_op, merge_and_encode_unresolved_snapshots_at,
+        reconcile_unresolved_from_messages_page, reconcile_unresolved_from_task_approvals,
+        settle_workspace_idempotent_op, sync_unresolved_snapshots_from_storage_json,
+    };
+    use client_core::{
+        Action, ApprovalItem, ApprovalStatus, Effect, OperationKind,
+        OperationOutcome,
+    };
+    use client_transport::MessagePageDto;
+
+    // 1. Chat SendMessage unknown lock -> reconciled via GET /v1/ui/channels/{id}/messages (idempotencyKey)
+    let mut ctrl = authed_controller("tenant-a", "acct-1", "ws-1");
+    ctrl.state
+        .navigation
+        .transition_home_to_chat("chat-1".to_owned(), "ch-1".to_owned());
+    ctrl.state.chat.channel_id = Some("ch-1".to_owned());
+    let epoch = ctrl.state.session.scope.session_epoch;
+
+    let (submitted, effects) =
+        ctrl.handle_composer_enter_with_effects("hello world", false, 13, false, 1_000);
+    assert!(submitted);
+    let (msg_op_id, msg_idem_key) = match effects.as_slice() {
+        [
+            Effect::PostMessage {
+                logical_op_id,
+                idempotency_key,
+                ..
+            },
+        ] => (logical_op_id.clone(), idempotency_key.clone()),
+        other => panic!("expected PostMessage, got {other:?}"),
+    };
+    ctrl.state
+        .idempotency
+        .mark_unknown_needs_reconciliation(&msg_op_id, "network drop".to_owned(), 1_100)
+        .unwrap();
+    assert!(ctrl.state.idempotency.is_locked_unknown(&msg_op_id));
+
+    // Persist before logout/401 (storage is NOT cleared on logout/401!)
+    let persisted = merge_and_encode_unresolved_snapshots_at(None, &ctrl, None, 1_100)
+        .expect("encode")
+        .expect("non-empty");
+
+    // Simulate logout / 401 -> in-memory state purged
+    let _ = ctrl.dispatch(Action::LogoutAndPurge {
+        reason: Some("401".to_owned()),
+    });
+    assert_eq!(ctrl.state.idempotency.unresolved_count(), 0);
+
+    // Unauthenticated session MUST restore 0 unresolved ops
+    assert_eq!(
+        sync_unresolved_snapshots_from_storage_json(&mut ctrl, Some(&persisted), 1_200)
+            .expect("sync unauth"),
+        0
+    );
+    assert_eq!(ctrl.state.idempotency.unresolved_count(), 0);
+
+    // Different-account login MUST NOT see acct-1's unresolved lock
+    let mut acct2 = authed_controller("tenant-a", "acct-2", "ws-1");
+    assert_eq!(
+        sync_unresolved_snapshots_from_storage_json(&mut acct2, Some(&persisted), 1_300)
+            .expect("sync acct-2"),
+        0
+    );
+    assert_eq!(acct2.state.idempotency.unresolved_count(), 0);
+
+    // Same-account re-login MUST restore acct-1's unresolved lock!
+    let mut relogin = authed_controller("tenant-a", "acct-1", "ws-1");
+    relogin
+        .state
+        .navigation
+        .transition_home_to_chat("chat-1".to_owned(), "ch-1".to_owned());
+    relogin.state.chat.channel_id = Some("ch-1".to_owned());
+    let relogin_epoch = relogin.state.session.scope.session_epoch;
+    assert_eq!(
+        sync_unresolved_snapshots_from_storage_json(&mut relogin, Some(&persisted), 1_400)
+            .expect("sync acct-1 relogin"),
+        1
+    );
+    assert!(relogin.state.idempotency.is_locked_unknown(&msg_op_id));
+
+    // Reconcile via authoritative messages page carrying idempotencyKey
+    let page: MessagePageDto = serde_json::from_value(serde_json::json!({
+        "items": [{
+            "id": "srv-msg-99",
+            "spaceId": "space-1",
+            "channelId": "ch-1",
+            "role": "user",
+            "content": "hello world",
+            "createdAt": "2026-12-10T00:00:00Z",
+            "idempotencyKey": msg_idem_key,
+        }],
+        "activeRuns": [],
+        "pageInfo": {}
+    }))
+    .expect("construct MessagePageDto");
+    let settled_msgs = reconcile_unresolved_from_messages_page(&mut relogin, &page.items, 1_500);
+    assert_eq!(settled_msgs, vec![msg_op_id.clone()]);
+    assert!(!relogin.state.idempotency.is_locked_unknown(&msg_op_id));
+    assert_eq!(
+        relogin.state.idempotency.get(&msg_op_id).unwrap().outcome,
+        OperationOutcome::Succeeded {
+            receipt_ref: Some("srv-msg-99".to_owned())
+        }
+    );
+    assert!(apply_messages_page_response(
+        &mut relogin,
+        relogin_epoch,
+        "ch-1",
+        &page,
+        false
+    ));
+
+    // After authoritative reconciliation, sending the same text again is unlocked at :attempt=1!
+    let (submitted_next, effects_next) =
+        relogin.handle_composer_enter_with_effects("hello world", false, 13, false, 1_600);
+    assert!(submitted_next);
+    match effects_next.as_slice() {
+        [Effect::PostMessage { logical_op_id, .. }] => {
+            assert!(logical_op_id.ends_with(":attempt=1"));
+        }
+        other => panic!("expected PostMessage attempt=1, got {other:?}"),
+    }
+
+    // 2. ApprovalDecision unknown locks -> reconciled via GET /v1/tasks/{id} approvals
+    let mut appr_ctrl = authed_controller("tenant-a", "acct-1", "ws-1");
+    let appr_epoch = appr_ctrl.state.session.scope.session_epoch;
+    for (aid, status) in [
+        ("ap-approved", ApprovalStatus::Pending),
+        ("ap-expired", ApprovalStatus::Pending),
+        ("ap-still-pending", ApprovalStatus::Pending),
+    ] {
+        appr_ctrl.state.activity.approvals.insert(
+            aid.to_owned(),
+            ApprovalItem {
+                approval_id: aid.to_owned(),
+                task_id: "task-77".to_owned(),
+                summary: aid.to_owned(),
+                request_sha256: "b".repeat(64),
+                record_version: 1,
+                goal_revision: 1,
+                expires_at_ms: Some(9_999_999),
+                status,
+                idempotency_key: None,
+                last_error: None,
+            },
+        );
+        let _ = appr_ctrl.dispatch(Action::SubmitApprovalDecision {
+            approval_id: aid.to_owned(),
+            logical_op_id: format!("appr-{aid}"),
+            approved: true,
+            now_ms: 2_000,
+        });
+        appr_ctrl
+            .state
+            .idempotency
+            .mark_unknown_needs_reconciliation(&format!("appr-{aid}"), "timeout".to_owned(), 2_010)
+            .unwrap();
+    }
+    // Also test workspace :attempt=0 scoped ApprovalDecision
+    let h_ws_appr = begin_workspace_idempotent_op(
+        &mut appr_ctrl,
+        "ws:action:task_approval_decide:ap-approved:sha123",
+        OperationKind::ApprovalDecision,
+        b"approve",
+        2_020,
+    )
+    .unwrap();
+    settle_workspace_idempotent_op(
+        &mut appr_ctrl,
+        &h_ws_appr,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "drop".to_owned(),
+        },
+        2_030,
+    );
+
+    let detail = TaskDetailDto {
+        approvals: vec![
+            TaskApprovalDto {
+                id: "ap-approved".to_owned(),
+                decision: "APPROVED".to_owned(),
+                expired: false,
+                ..Default::default()
+            },
+            TaskApprovalDto {
+                id: "ap-expired".to_owned(),
+                decision: "PENDING".to_owned(),
+                expired: true,
+                ..Default::default()
+            },
+            TaskApprovalDto {
+                id: "ap-still-pending".to_owned(),
+                decision: "PENDING".to_owned(),
+                expired: false,
+                ..Default::default()
+            },
+        ],
+    };
+
+    let settled_apprs =
+        reconcile_unresolved_from_task_approvals(&mut appr_ctrl, &detail.approvals, 2_100);
+    assert!(settled_apprs.contains(&"appr-ap-approved".to_owned()));
+    assert!(settled_apprs.contains(&"appr-ap-expired".to_owned()));
+    assert!(settled_apprs.contains(&h_ws_appr.scoped_op));
+    assert!(!settled_apprs.contains(&"appr-ap-still-pending".to_owned()));
+
+    assert!(matches!(
+        appr_ctrl.state.idempotency.get("appr-ap-approved").unwrap().outcome,
+        OperationOutcome::Succeeded { .. }
+    ));
+    assert!(matches!(
+        appr_ctrl.state.idempotency.get("appr-ap-expired").unwrap().outcome,
+        OperationOutcome::FailedDefinitive { .. }
+    ));
+    assert!(
+        appr_ctrl.state.idempotency.is_locked_unknown("appr-ap-still-pending"),
+        "PENDING approval MUST remain locked"
+    );
+    assert_eq!(
+        appr_ctrl
+            .state
+            .idempotency
+            .current_generation("ws:action:task_approval_decide:ap-approved:sha123"),
+        1
+    );
+    assert!(apply_task_approvals_response(
+        &mut appr_ctrl,
+        appr_epoch,
+        "task-77",
+        &detail
+    ));
+    let _ = epoch;
+}

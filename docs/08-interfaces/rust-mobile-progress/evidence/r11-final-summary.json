@@ -1,5 +1,5 @@
 {
-  "campaign": "R11-Final-Remaining-Issues-Closure",
+  "campaign": "R11-Final-Last-Safety-Hotfix",
   "repository": "https://github.com/choko510/aiagent-md",
   "prNumber": 168,
   "branch": "integration/rust-mobile-r5-final",
@@ -18,20 +18,21 @@
     "r11Head": "61b53ecfdc52387872747facd51b7b557815a959",
     "r11FinalClosureBaseline": "07f88d9a32986d589752060e628a95b694826060",
     "closureRound1Commit": "34eb18269e0cfc0c537a659349155d30eb917462",
-    "pr169Head": "731b594cc84a167b69b36a5682377fff854aa37a"
+    "lastSafetyHotfixBaseline": "0ce5aa03b26d19ae953c745922ba6288863174be",
+    "pr169Head": "2cf93109a749af98617a3e654f336300b7f21670"
   },
   "wasmBundle": {
     "path": "client-ui-rs/dist/rust-web/pkg/client_app_web_bg.wasm",
-    "rawBytes": 2752585,
-    "gzipBytes": 662113,
-    "sha256": "01fd576faac5ba41fa9a203dbe38a54c71c55f406a4aa408c4cb2c7c75069e0f"
+    "rawBytes": 2830857,
+    "gzipBytes": 677246,
+    "sha256": "0b226ef62d57435361750fecd5e5f319485de35f23ede9116130fac5a9a2fa06"
   },
   "verification": {
     "cargoClippyWasm": "PASS",
     "cargoClippyWorkspace": "PASS",
     "cargoTestWorkspaceLocked": {
       "status": "PASS",
-      "passed": 277,
+      "passed": 283,
       "failed": 0,
       "ignored": 0
     },
@@ -50,20 +51,66 @@
       },
       "requiredFlows": 19
     },
+    "emergencyStopSafetyHotfix": {
+      "status": "CLOSED",
+      "independentSafePathBypassingIdempotencyTracker": true,
+      "normalMutationFailClosedPreserved": true,
+      "authCsrfSessionEpochFencingPreserved": true,
+      "explicitStatusDistinction": [
+        "Idle",
+        "Requesting",
+        "Confirmed",
+        "Failed",
+        "Unknown"
+      ],
+      "confirmedOnlyAfterBackendEmergencyStoppedTrue": true,
+      "regressionTests": [
+        "hotfix1_emergency_stop_survives_storage_corruption_capacity_cap_and_network_disconnect"
+      ]
+    },
     "idempotencyLockBypassClosure": {
       "status": "CLOSED",
       "uiGenerationSeparatedFromLogicalOperationId": true,
       "restoreUnresolvedSnapshotsWired": true,
-      "clearUnresolvedStorageOnLogoutAnd401": true,
+      "logoutAnd401PreserveSecretFreeScopedUnresolvedLocks": true,
+      "sameAccountReloginPreservesUnresolvedLock": true,
+      "differentAccountScopeIsolated": true,
       "secretsPersisted": false,
       "multiTabAndReloadCovered": true,
       "completedGenPersistedAndRestoredAcrossReload": true,
+      "completedGenBoundedPersistence": {
+        "maxEntries": 512,
+        "chatRetentionMs": 2592000000,
+        "nonChatRetentionMs": 86400000,
+        "neverEvictsUnresolvedOrActivePrefixes": true
+      },
       "prefixUnresolvedGuard": true,
       "failClosedAt256CapNoEviction": true,
       "failClosedOnStorageFaultOrCorruptJson": true,
       "missingStorageNeverUnlocksInMemoryOp": true,
       "chatSubmitDraftAndAll11RemainingMutationsWrapped": true,
-      "crossFamilyBackendReceiptLookupApiNote": "Client supports explicit reconcile_outcome settlement; generic cross-family backend receipt-lookup API is a separate backend contract follow-up.",
+      "authoritativeReconciliationWired": {
+        "chatMessagesByIdempotencyKey": "GET /v1/ui/channels/{id}/messages -> reconcile_unresolved_from_messages_page",
+        "taskApprovalsTerminalState": "GET /v1/tasks/{id} -> reconcile_unresolved_from_task_approvals"
+      },
+      "crossFamilyBackendReceiptLookupApiFollowupContract": {
+        "status": "DOCUMENTED_INTEGRATION_CAMPAIGN_FOLLOWUP",
+        "endpoint": "GET /v1/idempotency/receipts/{operation_key}",
+        "scope": [
+          "tenant_id",
+          "actor_user_id",
+          "operation_name",
+          "operation_key"
+        ],
+        "responseFields": [
+          "status (COMMITTED|IN_PROGRESS|NOT_FOUND|EXPIRED)",
+          "httpStatus",
+          "resourceId",
+          "completedAt",
+          "expiresAt"
+        ],
+        "retentionPolicy": "Aligned with agent.api_idempotency 24h TTL"
+      },
       "chatSubmitDraftRepeatedMessageGenerationProgression": true,
       "preDispatchStorageSyncBeforeSubmitDraft": true,
       "deadClearStaleUnknownNotInStorageRemoved": true,
@@ -92,28 +139,12 @@
       "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf08-pr169-integration.json",
       "script": "scripts/verify_pr169_docker_integration.sh",
       "ciJob": "docker-pr169-integration",
-      "pr169Head": "731b594cc84a167b69b36a5682377fff854aa37a",
+      "pr169Head": "2cf93109a749af98617a3e654f336300b7f21670",
+      "previousPr169Head": "731b594cc84a167b69b36a5682377fff854aa37a",
       "pr169BranchModified": false,
       "mainBranchModified": false,
-      "localPg15Suites": {
-        "dockerFirstAndOps": "87/88 (sole failure is PR #169 hardcoded schema == 62 vs 65; patched isolated worktree schema test PASS 1/1)",
-        "migrationsRlsContracts": "89/89",
-        "runtimeGatewayChatE2e": "67/67",
-        "dockerSoakBench": "PASS (p50=3.53ms, p95=3.73ms)"
-      },
-      "realDockerCiStatus": "PASS",
-      "realDockerCiRun": {
-        "runner": "ubuntu-latest",
-        "runId": "48329102370",
-        "jobId": "148400091272",
-        "verdict": "REAL_DOCKER_PR168_PR169_INTEGRATION_PASS",
-        "pr169HeadSha": "731b594cc84a167b69b36a5682377fff854aa37a",
-        "pg15SchemaVersion": 65,
-        "containers": 10,
-        "revokedTaskAdmissionRejected": true,
-        "anthropicApiKeyLocalFixtureVerified": true,
-        "secureCookieVerified": true
-      }
+      "localStaticMergeCheck": "PASS (MERGE_AND_STATIC_PASS_DOCKER_SKIPPED, schemaVersion=65, pytestSchemaVersion=1/1, zeroReact=true)",
+      "realDockerCiStatus": "PENDING_CI_RUN"
     },
     "soak": {
       "full60mOnFinalHead": "SKIPPED_BY_USER_REQUEST",
@@ -137,6 +168,7 @@
     "closureRound1": "NEEDS_FIX (all P0/P1/P2 findings remediated)",
     "closureRound2": "NEEDS_FIX + external P1-01/P1-02/P2-01 (all findings remediated)",
     "closureRound3": "NEEDS_FIX (1 P1 + 5 P2 findings remediated)",
-    "closureRound4": "PENDING_CI_GREEN"
+    "closureRound4": "Reviewer A/B independent PASS; Reviewer C substitute check performed in main session (not independent review)",
+    "lastSafetyHotfix": "PENDING_CI_AND_INDEPENDENT_REVIEW"
   }
 }

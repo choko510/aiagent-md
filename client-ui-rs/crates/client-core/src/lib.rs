@@ -62,7 +62,8 @@ pub use studio::{
 pub use product_workspace::{
     CapabilityBadge, ConsoleSubTab, ConsoleTaskSummary, InstalledSkillItem, LegacyUrlRoute,
     MarketplaceCatalogItem, McpDiscoverySnapshot, McpProviderItem, McpUpgradeDraft,
-    MultimodalArtifactSummary, PendingWorkspaceConfirmation, ProductWorkspaceState, SafeStartState,
+    EmergencyStopStatus, MultimodalArtifactSummary, PendingWorkspaceConfirmation,
+    ProductWorkspaceState, SafeStartState,
     SkillReleaseSnapshot, SystemStatusSnapshot, WorkspaceOperationIntent, WorkspaceTab,
     migrate_legacy_safestart_json, parse_legacy_url_query,
 };

@@ -164,7 +164,10 @@ def test_web_executor_separates_logical_operation_ids_from_ui_generation_and_boo
     assert "restore_unresolved_snapshots" in exec_src
     assert "restore_unresolved_idempotency_from_storage" in exec_src
     assert "persist_unresolved_idempotency_to_storage" in exec_src
-    assert "clear_unresolved_storage" in exec_src
+    assert "restore_unresolved_snapshots_for_scope" in exec_src
+    assert "prepare_device_emergency_stop" in exec_src
+    assert "reconcile_unresolved_from_messages_page" in exec_src
+    assert "reconcile_unresolved_from_task_approvals" in exec_src
     assert "restore_unresolved_idempotency_from_storage" in lib_src
     assert '"storage",' in lib_src and "restore_unresolved_idempotency_from_storage" in lib_src
 
@@ -293,7 +296,8 @@ def test_r11_idempotency_lock_real_browser_reload_nav_doubleclick_multitab(
     2. Double-click / repeat submit, tab navigation, full page reload, and a second browser tab
        (`context.new_page()`) all enforce the lock without issuing a fresh Idempotency-Key.
     3. A legitimate new operation (distinct goal) succeeds and commits to PG15.
-    4. Logout clears `localStorage["aiagent.v8.idempotency.unresolved.v1"]`.
+    4. Logout purges authenticated UI while preserving secret-free scope-fingerprinted
+       unresolved locks so same-account re-login CANNOT bypass the idempotency lock.
     """
     pw = _require_wasm_and_playwright()
     base_url, _tid, token, server, th, sock, db = _make_live_server(pg, dbs, tmp_path)
@@ -445,14 +449,31 @@ def test_r11_idempotency_lock_real_browser_reload_nav_doubleclick_multitab(
             assert goals_in_pg.count(goal_a) == 1, f"Expected 1 Goal A in PG15, got {goals_in_pg}"
             assert goals_in_pg.count(goal_b) == 1, f"Expected 1 Goal B in PG15, got {goals_in_pg}"
 
-            # 7. Logout clears unresolved idempotency localStorage.
+            # 7. Logout purges authenticated UI while preserving secret-free scope-fingerprinted
+            #    unresolved locks; same-account re-login MUST restore the lock (no logout bypass).
             page.click("#btn-logout")
             page.wait_for_selector("#v8-login-view:not([hidden])", timeout=10000)
             after_logout = page.evaluate(
                 "(key) => window.localStorage.getItem(key)",
                 UNRESOLVED_STORAGE_KEY,
             )
-            assert after_logout is None, f"Expected unresolved storage cleared on logout, got {after_logout!r}"
+            assert isinstance(after_logout, str) and after_logout, (
+                "Expected secret-free scope-fingerprinted unresolved lock preserved across logout"
+            )
+            assert token not in after_logout
+            assert csrf not in after_logout
+            parsed_after_logout = json.loads(after_logout)
+            assert parsed_after_logout.get("version") == 2
+            assert len(parsed_after_logout.get("unresolved") or []) >= 1
+
+            # Re-login as the SAME account -> Goal A lock must still block duplicate submission.
+            _login_in_page(page, base_url, token)
+            _open_console_tasks(page)
+            page.fill("#v8-console-task-goal", goal_a)
+            page.click('#v8-console-create-task-form button[type="submit"]')
+            page.wait_for_timeout(400)
+            assert len(observed_posts) == 2, f"Logout+relogin bypassed lock: {observed_posts}"
+            assert "ロック中" in page.inner_text('[data-testid="workspace-error"]')
 
             context.close()
             browser.close()

@@ -1402,6 +1402,7 @@ pub fn apply_task_approvals_response(
         }
         ctrl.state.activity.upsert_approval(item);
     }
+    let _ = reconcile_unresolved_from_task_approvals(ctrl, &dto.approvals, 0);
     ctrl.state.activity.recompute_badges();
     true
 }
@@ -1824,6 +1825,7 @@ pub fn apply_messages_page_response(
     for stream_msg in hydrated_stream_msgs {
         ctrl.state.chat.upsert_message(stream_msg);
     }
+    let _ = reconcile_unresolved_from_messages_page(ctrl, &page.items, 0);
     if !preserve_older
         && let Some(cursor) = recommended_cursor
     {
@@ -2493,6 +2495,10 @@ pub fn settle_workspace_idempotent_http_error(
     settle_workspace_idempotent_op(ctrl, handle, &settlement, now_ms);
 }
 
+/// Maximum number of `completed_gen` counters persisted in `localStorage`.
+/// Unresolved operations and their corresponding `completed_gen` entries are NEVER evicted.
+pub const MAX_PERSISTED_COMPLETED_GEN_ENTRIES: usize = 512;
+
 /// Versioned secret-free persistence envelope for unresolved idempotency snapshots
 /// and monotonic `completed_gen` counters.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2503,6 +2509,8 @@ pub struct PersistedIdempotencyState {
     pub unresolved: Vec<client_core::UnresolvedOperationSnapshot>,
     #[serde(default)]
     pub completed_gen: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub completed_gen_updated_at_ms: BTreeMap<String, u64>,
 }
 
 /// Decodes the versioned secret-free persistence envelope (with backwards-compatible
@@ -2520,6 +2528,7 @@ pub fn decode_persisted_idempotency_state_json(
             version: 2,
             unresolved: Vec::new(),
             completed_gen: BTreeMap::new(),
+            completed_gen_updated_at_ms: BTreeMap::new(),
         });
     }
     let mut state = if trimmed.starts_with('[') {
@@ -2531,6 +2540,7 @@ pub fn decode_persisted_idempotency_state_json(
             version: 1,
             unresolved,
             completed_gen: BTreeMap::new(),
+            completed_gen_updated_at_ms: BTreeMap::new(),
         }
     } else {
         serde_json::from_str::<PersistedIdempotencyState>(trimmed)
@@ -2584,8 +2594,10 @@ pub fn restore_unresolved_snapshots_from_json(
 }
 
 /// Synchronizes `ctrl.state.idempotency` with shared storage:
-/// - Restores `completed_gen` monotonically (`max(existing, restored)`) and restores any
-///   unresolved snapshots written by other tabs or before reload.
+/// - Restores `completed_gen` monotonically with original timestamps (`max(existing, restored)`),
+///   pruning expired entries while protecting unresolved operations.
+/// - Restores unresolved snapshots ONLY when `ctrl.state.session.is_authenticated()`, filtered
+///   strictly to `workspace_logical_scope(ctrl).fingerprint()` so cross-account snapshots never leak.
 /// - NEVER treats missing storage records as proof of operation completion (in-memory
 ///   unresolved locks are preserved until explicitly settled or reconciled).
 /// - On corrupt JSON, records fail-closed `storage_fault` and returns `Err(...)`.
@@ -2604,19 +2616,51 @@ pub fn sync_unresolved_snapshots_from_storage_json(
             return Err(reason);
         }
     };
-    if !persisted.completed_gen.is_empty() {
-        ctrl.state
-            .idempotency
-            .restore_completed_generations(persisted.completed_gen, now_ms);
-    }
-    let restored = if persisted.unresolved.is_empty() {
-        0
+    let restored = if ctrl.state.session.is_authenticated() && !persisted.unresolved.is_empty() {
+        let scope_fp = workspace_logical_scope(ctrl).fingerprint();
+        ctrl.state.idempotency.restore_unresolved_snapshots_for_scope(
+            persisted.unresolved,
+            Some(&scope_fp),
+            now_ms,
+        )
     } else {
+        0
+    };
+    if !persisted.completed_gen.is_empty() {
+        let entries: BTreeMap<String, (u64, u64)> = persisted
+            .completed_gen
+            .into_iter()
+            .map(|(base_id, gen_num)| {
+                let ts = persisted
+                    .completed_gen_updated_at_ms
+                    .get(&base_id)
+                    .copied()
+                    .unwrap_or(now_ms);
+                (base_id, (gen_num, ts))
+            })
+            .collect();
         ctrl.state
             .idempotency
-            .restore_unresolved_snapshots(persisted.unresolved, now_ms)
-    };
+            .restore_completed_generations_with_timestamps(entries, now_ms);
+    }
+    if now_ms > 0 {
+        let _ = ctrl
+            .state
+            .idempotency
+            .prune_expired_completed_generations(now_ms);
+    }
     Ok(restored)
+}
+
+fn has_unresolved_in_map(
+    by_id: &BTreeMap<String, client_core::UnresolvedOperationSnapshot>,
+    base_id: &str,
+) -> bool {
+    if by_id.contains_key(base_id) {
+        return true;
+    }
+    let prefix = format!("{base_id}:attempt=");
+    by_id.keys().any(|k| k.starts_with(&prefix))
 }
 
 /// Merges existing persisted snapshots and `completed_gen` counters (e.g. from concurrent tabs)
@@ -2624,22 +2668,44 @@ pub fn sync_unresolved_snapshots_from_storage_json(
 /// `ctrl.state.idempotency` (or named by `settled_logical_op_id`), and encodes the versioned
 /// secret-free JSON envelope ready for `localStorage`.
 ///
+/// When `now_ms > 0`, prunes expired `completed_gen` entries aligned with Backend retention
+/// (24h non-chat, 30d `web-msg-*` chat). Always enforces [`MAX_PERSISTED_COMPLETED_GEN_ENTRIES`]
+/// by evicting the oldest entries without unresolved operations.
+///
 /// Returns `Err(...)` on corrupt existing storage JSON (fail-closed) and NEVER evicts
-/// unresolved operations.
-pub fn merge_and_encode_unresolved_snapshots(
+/// unresolved operations or other accounts' unresolved entries.
+pub fn merge_and_encode_unresolved_snapshots_at(
     existing_raw: Option<&str>,
     ctrl: &WebAppController,
     settled_logical_op_id: Option<&str>,
+    now_ms: u64,
 ) -> Result<Option<String>, String> {
     let mut by_id: BTreeMap<String, client_core::UnresolvedOperationSnapshot> = BTreeMap::new();
     let mut completed_gen: BTreeMap<String, u64> = BTreeMap::new();
+    let mut completed_gen_updated_at_ms: BTreeMap<String, u64> = BTreeMap::new();
     if let Some(raw) = existing_raw {
         let existing = decode_persisted_idempotency_state_json(raw)?;
         for (base_id, gen_num) in existing.completed_gen {
-            completed_gen
-                .entry(base_id)
-                .and_modify(|g| *g = (*g).max(gen_num))
-                .or_insert(gen_num);
+            let ts = existing
+                .completed_gen_updated_at_ms
+                .get(&base_id)
+                .copied()
+                .unwrap_or(now_ms);
+            match completed_gen.get(&base_id).copied() {
+                Some(prev) if prev > gen_num => {}
+                Some(prev) if prev == gen_num => {
+                    completed_gen_updated_at_ms
+                        .entry(base_id)
+                        .and_modify(|t| *t = (*t).max(ts))
+                        .or_insert(ts);
+                }
+                _ => {
+                    completed_gen.insert(base_id.clone(), gen_num);
+                    if ts > 0 {
+                        completed_gen_updated_at_ms.insert(base_id, ts);
+                    }
+                }
+            }
         }
         for snap in existing.unresolved {
             if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
@@ -2647,23 +2713,73 @@ pub fn merge_and_encode_unresolved_snapshots(
             }
             if let Some(local) = ctrl.state.idempotency.get(&snap.logical_op_id)
                 && !local.outcome.is_unresolved()
+                && local.scope_fingerprint == snap.scope_fingerprint
             {
                 continue;
             }
             by_id.insert(snap.logical_op_id.clone(), snap);
         }
     }
-    for (base_id, gen_num) in ctrl.state.idempotency.completed_generations_snapshot() {
-        completed_gen
-            .entry(base_id)
-            .and_modify(|g| *g = (*g).max(gen_num))
-            .or_insert(gen_num);
+    for (base_id, (gen_num, ts)) in ctrl
+        .state
+        .idempotency
+        .completed_generations_with_timestamps()
+    {
+        let effective_ts = if ts == 0 { now_ms } else { ts };
+        match completed_gen.get(&base_id).copied() {
+            Some(prev) if prev > gen_num => {}
+            Some(prev) if prev == gen_num => {
+                if effective_ts > 0 {
+                    completed_gen_updated_at_ms
+                        .entry(base_id)
+                        .and_modify(|t| *t = (*t).max(effective_ts))
+                        .or_insert(effective_ts);
+                }
+            }
+            _ => {
+                completed_gen.insert(base_id.clone(), gen_num);
+                if effective_ts > 0 {
+                    completed_gen_updated_at_ms.insert(base_id, effective_ts);
+                }
+            }
+        }
     }
     for snap in ctrl.state.idempotency.unresolved_snapshots() {
         if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
             continue;
         }
         by_id.insert(snap.logical_op_id.clone(), snap);
+    }
+    if now_ms > 0 {
+        let expired: Vec<String> = completed_gen
+            .keys()
+            .filter(|base_id| {
+                let ts = completed_gen_updated_at_ms.get(*base_id).copied().unwrap_or(0);
+                let ttl = client_core::IdempotencyTracker::completed_gen_retention_ms(base_id);
+                now_ms.saturating_sub(ts) >= ttl && !has_unresolved_in_map(&by_id, base_id)
+            })
+            .cloned()
+            .collect();
+        for key in expired {
+            completed_gen.remove(&key);
+            completed_gen_updated_at_ms.remove(&key);
+        }
+    }
+    if completed_gen.len() > MAX_PERSISTED_COMPLETED_GEN_ENTRIES {
+        let excess = completed_gen.len() - MAX_PERSISTED_COMPLETED_GEN_ENTRIES;
+        let mut evictable: Vec<(u64, String)> = completed_gen
+            .keys()
+            .filter(|base_id| !has_unresolved_in_map(&by_id, base_id))
+            .map(|base_id| {
+                let ts = completed_gen_updated_at_ms.get(base_id).copied().unwrap_or(0);
+                (ts, base_id.clone())
+            })
+            .collect();
+        evictable.sort();
+        for (_, key) in evictable.into_iter().take(excess) {
+            completed_gen.remove(&key);
+            completed_gen_updated_at_ms.remove(&key);
+        }
     }
     if by_id.is_empty() && completed_gen.is_empty() {
         return Ok(None);
@@ -2672,10 +2788,339 @@ pub fn merge_and_encode_unresolved_snapshots(
         version: 2,
         unresolved: by_id.into_values().collect(),
         completed_gen,
+        completed_gen_updated_at_ms,
     };
     serde_json::to_string(&state)
         .map(Some)
         .map_err(|e| format!("failed to serialize idempotency storage state: {e}"))
+}
+
+/// Backward-compatible wrapper around [`merge_and_encode_unresolved_snapshots_at`]
+/// that skips time-based expiry pruning (`now_ms = 0`) while still enforcing capacity bounds.
+pub fn merge_and_encode_unresolved_snapshots(
+    existing_raw: Option<&str>,
+    ctrl: &WebAppController,
+    settled_logical_op_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    merge_and_encode_unresolved_snapshots_at(existing_raw, ctrl, settled_logical_op_id, 0)
+}
+
+// ============================================================================
+// Fix 1 (P1): Safe Independent Path for Device Emergency Stop
+// ============================================================================
+
+/// Outcome of a device emergency-stop fan-out across paired devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceEmergencyStopOutcome {
+    Confirmed {
+        confirmed_count: usize,
+    },
+    NoDevicesConfirmed,
+    Failed {
+        confirmed_count: usize,
+        failed_count: usize,
+        reason: String,
+    },
+    Unknown {
+        confirmed_count: usize,
+        unknown_count: usize,
+        reason: String,
+    },
+}
+
+/// Prepares an emergency-stop request on a safe independent path that bypasses
+/// `ctrl.state.idempotency` (works even under `storage_fault` or the 256 unresolved cap)
+/// while still requiring an authenticated session. NEVER sets `emergency_stopped = true`
+/// prematurely.
+pub fn prepare_device_emergency_stop(
+    ctrl: &mut WebAppController,
+) -> Result<(u64, Option<String>), String> {
+    if !ctrl.state.session.is_authenticated() {
+        return Err("authentication required for device emergency stop".to_owned());
+    }
+    let detail = "デバイス緊急停止を要求中...".to_owned();
+    ctrl.state.workspace.safe_start.emergency_stop_status =
+        client_core::EmergencyStopStatus::Requesting;
+    ctrl.state.workspace.safe_start.emergency_stopped = false;
+    ctrl.state.workspace.safe_start.emergency_stop_detail = Some(detail.clone());
+    ctrl.state.workspace.feedback_banner = Some(detail);
+    ctrl.state.workspace.error_banner = None;
+    Ok((
+        ctrl.state.session.scope.session_epoch,
+        ctrl.csrf_token_str().map(str::to_owned),
+    ))
+}
+
+/// Builds `POST /v1/devices/{device_id}/emergency-stop` with CSRF token, body `"{}"`,
+/// and NO `Idempotency-Key` (matching the naturally idempotent Backend contract).
+pub fn build_device_emergency_stop_request(
+    origin: &str,
+    device_id: &str,
+    csrf_token: Option<&str>,
+) -> Result<WebApiRequest, String> {
+    let clean_id = validate_segment(device_id).map_err(|e| format!("invalid device_id: {e:?}"))?;
+    let stop_path = format!(
+        "{}/{clean_id}/emergency-stop",
+        client_transport::routes::ROUTE_DEVICES
+    );
+    let mut plan = build_same_origin_fetch_plan(origin, &stop_path, HttpMethod::Post, csrf_token)
+        .map_err(|e| format!("fetch plan error: {e:?}"))?;
+    plan.headers
+        .insert("content-type".to_owned(), "application/json".to_owned());
+    Ok(WebApiRequest::from_plan(plan, Some("{}".to_owned())))
+}
+
+/// Returns `true` iff the Backend response explicitly confirms `device.emergencyStopped == true`.
+#[must_use]
+pub fn parse_device_emergency_stop_confirmed(val: &serde_json::Value) -> bool {
+    val.get("device")
+        .and_then(|d| d.get("emergencyStopped"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+/// Applies the final emergency-stop outcome to `ctrl` if `session_epoch` still matches.
+/// Sets `emergency_stopped = true` ONLY when `Confirmed { confirmed_count }` with `confirmed_count > 0`.
+pub fn apply_device_emergency_stop_results(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    outcome: DeviceEmergencyStopOutcome,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    match outcome {
+        DeviceEmergencyStopOutcome::Confirmed { confirmed_count } if confirmed_count > 0 => {
+            let detail = format!(
+                "デバイス緊急停止を確認しました ({confirmed_count} 台停止確認済み)"
+            );
+            ctrl.state.workspace.safe_start.emergency_stopped = true;
+            ctrl.state.workspace.safe_start.emergency_stop_status =
+                client_core::EmergencyStopStatus::Confirmed;
+            ctrl.state.workspace.safe_start.emergency_stop_detail = Some(detail.clone());
+            ctrl.state.workspace.feedback_banner = Some(detail);
+            ctrl.state.workspace.error_banner = None;
+        }
+        DeviceEmergencyStopOutcome::Confirmed { .. }
+        | DeviceEmergencyStopOutcome::NoDevicesConfirmed => {
+            let detail = "停止対象のデバイスはありませんでした".to_owned();
+            ctrl.state.workspace.safe_start.emergency_stopped = false;
+            ctrl.state.workspace.safe_start.emergency_stop_status =
+                client_core::EmergencyStopStatus::Idle;
+            ctrl.state.workspace.safe_start.emergency_stop_detail = Some(detail.clone());
+            ctrl.state.workspace.feedback_banner = Some(detail);
+            ctrl.state.workspace.error_banner = None;
+        }
+        DeviceEmergencyStopOutcome::Failed {
+            confirmed_count,
+            failed_count,
+            reason,
+        } => {
+            let detail = format!(
+                "デバイス緊急停止に失敗しました (確認: {confirmed_count}, 失敗: {failed_count}): {reason}"
+            );
+            ctrl.state.workspace.safe_start.emergency_stopped = false;
+            ctrl.state.workspace.safe_start.emergency_stop_status =
+                client_core::EmergencyStopStatus::Failed;
+            ctrl.state.workspace.safe_start.emergency_stop_detail = Some(detail.clone());
+            ctrl.state.workspace.feedback_banner = None;
+            ctrl.state.workspace.error_banner = Some(detail);
+        }
+        DeviceEmergencyStopOutcome::Unknown {
+            confirmed_count,
+            unknown_count,
+            reason,
+        } => {
+            let detail = format!(
+                "デバイス緊急停止の結果が不明です (確認: {confirmed_count}, 不明: {unknown_count}): {reason}"
+            );
+            ctrl.state.workspace.safe_start.emergency_stopped = false;
+            ctrl.state.workspace.safe_start.emergency_stop_status =
+                client_core::EmergencyStopStatus::Unknown;
+            ctrl.state.workspace.safe_start.emergency_stop_detail = Some(detail.clone());
+            ctrl.state.workspace.feedback_banner = None;
+            ctrl.state.workspace.error_banner = Some(detail);
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Fix 3 (P2): Authoritative Reconciliation via Existing Backend APIs
+// ============================================================================
+
+/// Reconciles unresolved `OperationKind::SendMessage` operations in `ctrl.state.idempotency`
+/// matching the active workspace scope against authoritative `MessageDto::idempotency_key`
+/// values returned by `GET /v1/ui/channels/{id}/messages`.
+pub fn reconcile_unresolved_from_messages_page(
+    ctrl: &mut WebAppController,
+    items: &[MessageDto],
+    now_ms: u64,
+) -> Vec<String> {
+    let mut msg_by_idem_key: BTreeMap<&str, &str> = BTreeMap::new();
+    for msg in items {
+        if let Some(ref key) = msg.idempotency_key
+            && !key.trim().is_empty()
+        {
+            msg_by_idem_key.insert(key.as_str(), msg.id.as_str());
+        }
+    }
+    if msg_by_idem_key.is_empty() {
+        return Vec::new();
+    }
+    let scope_fp = workspace_logical_scope(ctrl).fingerprint();
+    let matches: Vec<(String, String)> = ctrl
+        .state
+        .idempotency
+        .unresolved_snapshots()
+        .into_iter()
+        .filter(|snap| {
+            snap.kind == client_core::OperationKind::SendMessage
+                && snap.scope_fingerprint == scope_fp
+        })
+        .filter_map(|snap| {
+            msg_by_idem_key
+                .get(snap.idempotency_key.as_str())
+                .map(|msg_id| (snap.logical_op_id, (*msg_id).to_owned()))
+        })
+        .collect();
+    let mut settled = Vec::new();
+    for (op_id, msg_id) in matches {
+        if ctrl
+            .state
+            .idempotency
+            .reconcile_outcome(
+                &op_id,
+                client_core::ReconciliationResult::ConfirmedSucceeded {
+                    receipt_ref: Some(msg_id),
+                },
+                now_ms,
+            )
+            .is_ok()
+        {
+            let base_id = op_id
+                .rsplit_once(":attempt=")
+                .map_or(op_id.as_str(), |(base, _)| base);
+            let _ = ctrl.state.idempotency.allocate_generation(base_id, now_ms);
+            settled.push(op_id);
+        }
+    }
+    settled
+}
+
+fn approval_op_targets_id(logical_op_id: &str, approval_id: &str) -> bool {
+    if approval_id.is_empty() {
+        return false;
+    }
+    let base = logical_op_id
+        .rsplit_once(":attempt=")
+        .map_or(logical_op_id, |(b, _)| b);
+    if base == approval_id {
+        return true;
+    }
+    if base.strip_prefix("appr-") == Some(approval_id)
+        || base.strip_prefix("approval:") == Some(approval_id)
+    {
+        return true;
+    }
+    let suffix = format!(":{approval_id}");
+    if base.ends_with(&suffix) {
+        return true;
+    }
+    let middle = format!(":{approval_id}:");
+    base.contains(&middle)
+}
+
+/// Reconciles unresolved `OperationKind::ApprovalDecision` operations in `ctrl.state.idempotency`
+/// matching the active workspace scope against terminal approval statuses returned by
+/// `GET /v1/tasks/{id}`. `PENDING` approvals remain locked.
+pub fn reconcile_unresolved_from_task_approvals(
+    ctrl: &mut WebAppController,
+    approvals: &[TaskApprovalDto],
+    now_ms: u64,
+) -> Vec<String> {
+    if approvals.is_empty() {
+        return Vec::new();
+    }
+    let scope_fp = workspace_logical_scope(ctrl).fingerprint();
+    let unresolved: Vec<client_core::UnresolvedOperationSnapshot> = ctrl
+        .state
+        .idempotency
+        .unresolved_snapshots()
+        .into_iter()
+        .filter(|snap| {
+            snap.kind == client_core::OperationKind::ApprovalDecision
+                && snap.scope_fingerprint == scope_fp
+        })
+        .collect();
+    if unresolved.is_empty() {
+        return Vec::new();
+    }
+    let mut to_reconcile: Vec<(String, bool, client_core::ReconciliationResult)> = Vec::new();
+    for snap in unresolved {
+        for ap in approvals {
+            if !approval_op_targets_id(&snap.logical_op_id, &ap.id) {
+                continue;
+            }
+            let outcome = if ap.expired {
+                Some((
+                    false,
+                    client_core::ReconciliationResult::ConfirmedFailedDefinitive {
+                        http_status: None,
+                        error_code: Some("APPROVAL_EXPIRED".to_owned()),
+                        reason: format!("approval {} expired on server", ap.id),
+                    },
+                ))
+            } else {
+                match ap.decision.to_ascii_uppercase().as_str() {
+                    "APPROVED" | "REJECTED" => Some((
+                        true,
+                        client_core::ReconciliationResult::ConfirmedSucceeded {
+                            receipt_ref: Some(ap.id.clone()),
+                        },
+                    )),
+                    "EXPIRED" | "REVOKED" => Some((
+                        false,
+                        client_core::ReconciliationResult::ConfirmedFailedDefinitive {
+                            http_status: None,
+                            error_code: Some(ap.decision.to_ascii_uppercase()),
+                            reason: format!(
+                                "approval {} terminal status {}",
+                                ap.id, ap.decision
+                            ),
+                        },
+                    )),
+                    _ => None,
+                }
+            };
+            if let Some((is_succeeded, res)) = outcome {
+                to_reconcile.push((snap.logical_op_id.clone(), is_succeeded, res));
+                break;
+            }
+        }
+    }
+    let mut settled = Vec::new();
+    for (op_id, is_succeeded, res) in to_reconcile {
+        if ctrl
+            .state
+            .idempotency
+            .reconcile_outcome(&op_id, res, now_ms)
+            .is_ok()
+        {
+            if is_succeeded
+                && let Some((base_id, _)) = op_id.rsplit_once(":attempt=")
+            {
+                let _ = ctrl.state.idempotency.allocate_generation(base_id, now_ms);
+            }
+            settled.push(op_id);
+        }
+    }
+    settled
 }
 
 // ============================================================================
@@ -3041,7 +3486,6 @@ pub mod wasm_net {
                 c.login_status_message =
                     "ログアウトしました。再度ログインしてください。".to_owned();
             });
-            clear_unresolved_storage();
             if let Some(win) = web_sys::window() {
                 set_programmatic_hash(&win, "");
                 scrub_url_query_params(&win);
@@ -3184,9 +3628,24 @@ pub mod wasm_net {
                         && let Ok((200, Some(tdto))) =
                             execute_api_json::<TaskDetailDto>(&treq).await
                     {
+                        let now = ws_now_ms();
+                        let mut settled_ops = Vec::new();
                         with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                settled_ops = reconcile_unresolved_from_task_approvals(
+                                    c,
+                                    &tdto.approvals,
+                                    now,
+                                );
+                            }
                             let _ = apply_task_approvals_response(c, epoch, &tid, &tdto);
                         });
+                        for op_id in settled_ops {
+                            let _ = persist_unresolved_idempotency_to_storage(
+                                with_ctrl,
+                                Some(&op_id),
+                            );
+                        }
                     }
                 }
                 patch_ui();
@@ -3313,7 +3772,18 @@ pub mod wasm_net {
                             && let Ok((200, Some(page))) =
                                 execute_api_json::<MessagePageDto>(&req).await
                         {
+                            let now = ws_now_ms();
+                            let mut settled_ops = Vec::new();
                             with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(session_epoch)
+                                    && c.state.chat.channel_id.as_deref() == Some(channel_id.as_str())
+                                {
+                                    settled_ops = reconcile_unresolved_from_messages_page(
+                                        c,
+                                        &page.items,
+                                        now,
+                                    );
+                                }
                                 let _ = apply_messages_page_response(
                                     c,
                                     session_epoch,
@@ -3322,6 +3792,12 @@ pub mod wasm_net {
                                     preserve_older,
                                 );
                             });
+                            for op_id in settled_ops {
+                                let _ = persist_unresolved_idempotency_to_storage(
+                                    with_ctrl,
+                                    Some(&op_id),
+                                );
+                            }
                             patch_ui();
                         } else {
                             with_ctrl(&mut |c| {
@@ -3967,11 +4443,21 @@ pub mod wasm_net {
                             if !still_current {
                                 return;
                             }
+                            let now = ws_now_ms();
                             let mut applied = false;
+                            let mut settled_ops = Vec::new();
                             with_ctrl(&mut |c| {
                                 if matches!(c.state.session.status, AuthStatus::Authenticated)
                                     && c.state.session.scope.matches_session_epoch(session_epoch)
                                 {
+                                    if c.state.chat.channel_id.as_deref() == Some(channel_id.as_str())
+                                    {
+                                        settled_ops = reconcile_unresolved_from_messages_page(
+                                            c,
+                                            &page.items,
+                                            now,
+                                        );
+                                    }
                                     applied = apply_messages_page_response(
                                         c,
                                         session_epoch,
@@ -3981,6 +4467,12 @@ pub mod wasm_net {
                                     );
                                 }
                             });
+                            for op_id in settled_ops {
+                                let _ = persist_unresolved_idempotency_to_storage(
+                                    with_ctrl,
+                                    Some(&op_id),
+                                );
+                            }
                             if applied {
                                 patch_ui();
                             }
@@ -4007,7 +4499,6 @@ pub mod wasm_net {
                             return;
                         }
                         close_observe_ws();
-                        clear_unresolved_storage();
                         let mut urls_to_revoke = Vec::new();
                         with_ctrl(&mut |c| {
                             let _ = c.dispatch(Action::LogoutAndPurge {
@@ -4154,7 +4645,18 @@ pub mod wasm_net {
                         && let Ok((200, Some(page))) =
                             execute_api_json::<MessagePageDto>(&req).await
                     {
+                        let now = ws_now_ms();
+                        let mut settled_ops = Vec::new();
                         with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(session_epoch)
+                                && c.state.chat.channel_id.as_deref() == Some(channel_id.as_str())
+                            {
+                                settled_ops = reconcile_unresolved_from_messages_page(
+                                    c,
+                                    &page.items,
+                                    now,
+                                );
+                            }
                             let keep_older = c.state.chat.messages.len() > page.items.len();
                             let _ = apply_messages_page_response(
                                 c,
@@ -4164,6 +4666,12 @@ pub mod wasm_net {
                                 keep_older,
                             );
                         });
+                        for op_id in settled_ops {
+                            let _ = persist_unresolved_idempotency_to_storage(
+                                with_ctrl,
+                                Some(&op_id),
+                            );
+                        }
                         patch_ui();
                     }
                     error_attempts = 0;
@@ -6487,104 +6995,213 @@ pub mod wasm_net {
             let Ok(origin) = app_origin() else {
                 return;
             };
-            let mut csrf = None;
-            let mut epoch = 0u64;
+            let mut prepared: Result<(u64, Option<String>), String> =
+                Err("controller unavailable".to_owned());
             with_ctrl(&mut |c| {
-                csrf = c.csrf_token_str().map(str::to_owned);
-                epoch = c.state.session.scope.session_epoch;
-                c.state.workspace.safe_start.emergency_stopped = true;
+                prepared = prepare_device_emergency_stop(c);
             });
-            if let Ok(list_req) = build_workspace_api_request(
+            let Ok((epoch, csrf)) = prepared else {
+                return;
+            };
+            patch_ui();
+
+            let list_req = match build_workspace_api_request(
                 &origin,
                 HttpMethod::Get,
                 client_transport::routes::ROUTE_DEVICES,
                 None,
                 None,
                 None,
-            ) && let Ok((status, Some(val))) =
-                execute_api_json::<serde_json::Value>(&list_req).await
-                && (200..300).contains(&status)
-            {
-                let devices = val
-                    .get("devices")
-                    .or_else(|| val.get("items"))
-                    .and_then(|v| v.as_array())
-                    .or_else(|| val.as_array());
-                if let Some(arr) = devices {
-                    for dev in arr {
-                        let Some(dev_id) = dev
-                            .get("deviceId")
-                            .or_else(|| dev.get("device_id"))
-                            .or_else(|| dev.get("id"))
-                            .and_then(|v| v.as_str())
-                        else {
-                            continue;
-                        };
-                        if validate_segment(dev_id).is_err() {
-                            continue;
-                        }
-                        let mut still_same_epoch = false;
-                        with_ctrl(&mut |c| {
-                            still_same_epoch = c.state.session.scope.session_epoch == epoch;
-                        });
-                        if !still_same_epoch {
-                            return;
-                        }
-                        let stop_path = format!(
-                            "{}/{dev_id}/emergency-stop",
-                            client_transport::routes::ROUTE_DEVICES
+            ) {
+                Ok(req) => req,
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_device_emergency_stop_results(
+                            c,
+                            epoch,
+                            DeviceEmergencyStopOutcome::Failed {
+                                confirmed_count: 0,
+                                failed_count: 1,
+                                reason: err.clone(),
+                            },
                         );
-                        let Ok(idem) = ws_idem_begin(
-                            with_ctrl,
-                            &build_device_estop_logical_id(dev_id),
-                            client_core::OperationKind::DeviceControl,
-                            b"{}",
-                        ) else {
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
+
+            let list_resp = execute_api_json::<serde_json::Value>(&list_req).await;
+            let mut still_same_epoch = false;
+            with_ctrl(&mut |c| {
+                still_same_epoch = c.state.session.scope.matches_session_epoch(epoch);
+            });
+            if !still_same_epoch {
+                return;
+            }
+
+            let val = match list_resp {
+                Ok((status, Some(val))) if (200..300).contains(&status) => val,
+                Ok((status, None)) if (200..300).contains(&status) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_device_emergency_stop_results(
+                            c,
+                            epoch,
+                            DeviceEmergencyStopOutcome::Unknown {
+                                confirmed_count: 0,
+                                unknown_count: 1,
+                                reason: format!("GET /v1/devices HTTP {status} returned empty body"),
+                            },
+                        );
+                    });
+                    patch_ui();
+                    return;
+                }
+                Ok((status, _)) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_device_emergency_stop_results(
+                            c,
+                            epoch,
+                            DeviceEmergencyStopOutcome::Failed {
+                                confirmed_count: 0,
+                                failed_count: 1,
+                                reason: format!("GET /v1/devices HTTP {status}"),
+                            },
+                        );
+                    });
+                    patch_ui();
+                    return;
+                }
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_device_emergency_stop_results(
+                            c,
+                            epoch,
+                            DeviceEmergencyStopOutcome::Unknown {
+                                confirmed_count: 0,
+                                unknown_count: 1,
+                                reason: format!("GET /v1/devices transport error: {err}"),
+                            },
+                        );
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
+
+            let devices = val
+                .get("devices")
+                .or_else(|| val.get("items"))
+                .and_then(|v| v.as_array())
+                .or_else(|| val.as_array());
+
+            let mut confirmed_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut unknown_count = 0usize;
+            let mut first_failure_reason: Option<String> = None;
+            let mut first_unknown_reason: Option<String> = None;
+
+            if let Some(arr) = devices {
+                for dev in arr {
+                    let Some(dev_id) = dev
+                        .get("deviceId")
+                        .or_else(|| dev.get("device_id"))
+                        .or_else(|| dev.get("id"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    let mut epoch_ok = false;
+                    with_ctrl(&mut |c| {
+                        epoch_ok = c.state.session.scope.matches_session_epoch(epoch);
+                    });
+                    if !epoch_ok {
+                        return;
+                    }
+                    let req = match build_device_emergency_stop_request(
+                        &origin,
+                        dev_id,
+                        csrf.as_deref(),
+                    ) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            failed_count += 1;
+                            if first_failure_reason.is_none() {
+                                first_failure_reason = Some(err);
+                            }
                             continue;
-                        };
-                        if let Ok(req) = build_workspace_api_request(
-                            &origin,
-                            HttpMethod::Post,
-                            &stop_path,
-                            csrf.as_deref(),
-                            Some(idem.key.as_str()),
-                            Some("{}".to_owned()),
-                        ) {
-                            match execute_api_json::<serde_json::Value>(&req).await {
-                                Ok((st, _)) if (200..300).contains(&st) => {
-                                    ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
-                                }
-                                Ok((st, _)) => {
-                                    ws_idem_settle_http_error(
-                                        with_ctrl,
-                                        &idem,
-                                        st,
-                                        "device_estop rejected",
-                                    );
-                                }
-                                Err(err) => {
-                                    ws_idem_settle(
-                                        with_ctrl,
-                                        &idem,
-                                        WsIdemSettlement::Unknown {
-                                            reason: err.to_string(),
-                                        },
-                                    );
+                        }
+                    };
+                    let resp = execute_api_json::<serde_json::Value>(&req).await;
+                    let mut epoch_after = false;
+                    with_ctrl(&mut |c| {
+                        epoch_after = c.state.session.scope.matches_session_epoch(epoch);
+                    });
+                    if !epoch_after {
+                        return;
+                    }
+                    match resp {
+                        Ok((st, Some(body))) if (200..300).contains(&st) => {
+                            if parse_device_emergency_stop_confirmed(&body) {
+                                confirmed_count += 1;
+                            } else {
+                                unknown_count += 1;
+                                if first_unknown_reason.is_none() {
+                                    first_unknown_reason = Some(format!(
+                                        "device {dev_id}: HTTP {st} without emergencyStopped=true"
+                                    ));
                                 }
                             }
-                        } else {
-                            ws_idem_settle(
-                                with_ctrl,
-                                &idem,
-                                WsIdemSettlement::FailedRetryable {
-                                    http_status: None,
-                                    reason: "request build failed".to_owned(),
-                                },
-                            );
+                        }
+                        Ok((st, None)) if (200..300).contains(&st) => {
+                            unknown_count += 1;
+                            if first_unknown_reason.is_none() {
+                                first_unknown_reason = Some(format!(
+                                    "device {dev_id}: HTTP {st} empty response body"
+                                ));
+                            }
+                        }
+                        Ok((st, _)) => {
+                            failed_count += 1;
+                            if first_failure_reason.is_none() {
+                                first_failure_reason =
+                                    Some(format!("device {dev_id}: HTTP {st}"));
+                            }
+                        }
+                        Err(err) => {
+                            unknown_count += 1;
+                            if first_unknown_reason.is_none() {
+                                first_unknown_reason =
+                                    Some(format!("device {dev_id}: transport error: {err}"));
+                            }
                         }
                     }
                 }
             }
+
+            let outcome = if unknown_count > 0 {
+                DeviceEmergencyStopOutcome::Unknown {
+                    confirmed_count,
+                    unknown_count,
+                    reason: first_unknown_reason
+                        .unwrap_or_else(|| "unknown emergency stop response".to_owned()),
+                }
+            } else if failed_count > 0 {
+                DeviceEmergencyStopOutcome::Failed {
+                    confirmed_count,
+                    failed_count,
+                    reason: first_failure_reason
+                        .unwrap_or_else(|| "device emergency stop rejected".to_owned()),
+                }
+            } else if confirmed_count > 0 {
+                DeviceEmergencyStopOutcome::Confirmed { confirmed_count }
+            } else {
+                DeviceEmergencyStopOutcome::NoDevicesConfirmed
+            };
+
+            with_ctrl(&mut |c| {
+                let _ = apply_device_emergency_stop_results(c, epoch, outcome.clone());
+            });
             patch_ui();
         });
     }
@@ -6754,10 +7371,6 @@ pub mod wasm_net {
         }
     }
 
-    fn clear_unresolved_storage() {
-        let _ = write_unresolved_storage_json(None);
-    }
-
     /// Restores secret-free unresolved operation snapshots and `completed_gen` counters from
     /// browser storage into `AppState::idempotency` on startup, reconnect, or cross-tab
     /// `storage` events. Never clears in-memory unresolved locks when storage entries are absent;
@@ -6799,11 +7412,13 @@ pub mod wasm_net {
         };
         let mut encoded_res: Result<Option<String>, String> =
             Err("controller unavailable".to_owned());
+        let now = ws_now_ms();
         with_ctrl(&mut |c| {
-            encoded_res = merge_and_encode_unresolved_snapshots(
+            encoded_res = merge_and_encode_unresolved_snapshots_at(
                 existing_raw.as_deref(),
                 c,
                 settled_logical_op_id,
+                now,
             );
             if let Err(ref reason) = encoded_res {
                 c.state.idempotency.set_storage_fault(reason.clone());
@@ -6861,7 +7476,12 @@ pub mod wasm_net {
             match begin_workspace_idempotent_op(c, base_logical_id, kind.clone(), payload_bytes, now)
             {
                 Ok(handle) => {
-                    match merge_and_encode_unresolved_snapshots(existing_raw.as_deref(), c, None) {
+                    match merge_and_encode_unresolved_snapshots_at(
+                        existing_raw.as_deref(),
+                        c,
+                        None,
+                        now,
+                    ) {
                         Ok(encoded) => {
                             updated_storage = Some(encoded);
                             result = Ok(handle);
@@ -8294,6 +8914,8 @@ pub mod wasm_net {
                         _ => {}
                     }
 
+                    let reconcile_now_ms = ws_now_ms();
+                    let mut task_detail_settled_ops = Vec::new();
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.session_epoch != epoch
                             || c.state.workspace.active_request_generation != req_gen
@@ -8370,6 +8992,12 @@ pub mod wasm_net {
                                 c.state.workspace.selected_task_detail =
                                     crate::workspace_hub::parse_task_detail_json(&raw);
                                 if let Ok(dto) = serde_json::from_str::<TaskDetailDto>(&raw) {
+                                    task_detail_settled_ops =
+                                        reconcile_unresolved_from_task_approvals(
+                                            c,
+                                            &dto.approvals,
+                                            reconcile_now_ms,
+                                        );
                                     let _ = apply_task_approvals_response(c, epoch, &target_id, &dto);
                                 }
                             }
@@ -8495,6 +9123,12 @@ pub mod wasm_net {
                             _ => {}
                         }
                     });
+                    for op_id in task_detail_settled_ops {
+                        let _ = persist_unresolved_idempotency_to_storage(
+                            with_ctrl,
+                            Some(&op_id),
+                        );
+                    }
                     if let Some(ref handle) = idem_handle {
                         if let Some(reason) = protocol_err {
                             ws_idem_settle(

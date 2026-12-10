@@ -5,7 +5,8 @@
 
 use client_core::product_workspace::{
     BrowserSessionItem, CampaignItem, ConnectorItem, ConsoleSubTab,
-    ConsoleTaskSummary, DevCycleItem, DevProjectItem, DeviceSessionItem, EventDeliveryItem,
+    ConsoleTaskSummary, DevCycleItem, DevProjectItem, DeviceSessionItem, EmergencyStopStatus,
+    EventDeliveryItem,
     EventSubscriptionItem, ExtractionRecordItem, GeneratedArtifactItem, IntelligenceReportItem,
     MemoryConsentItem, MemoryItem, NotificationBindingItem, NotificationOutboxItem,
     ProductWorkspaceState, RadarItem, TaskApprovalSummary, TaskDetailSnapshot,
@@ -526,10 +527,26 @@ fn render_device_subtab(ws: &ProductWorkspaceState) -> String {
             ));
         }
     }
+    let (estop_attr, estop_label) = match ws.safe_start.emergency_stop_status {
+        EmergencyStopStatus::Idle => ("idle", "Idle"),
+        EmergencyStopStatus::Requesting => ("requesting", "要求中"),
+        EmergencyStopStatus::Confirmed => ("confirmed", "停止確認済み"),
+        EmergencyStopStatus::Failed => ("failed", "停止失敗"),
+        EmergencyStopStatus::Unknown => ("unknown", "結果不明"),
+    };
+    let estop_detail = ws
+        .safe_start
+        .emergency_stop_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| format!(" — {}", escape_html(d)))
+        .unwrap_or_default();
     format!(
         "<div class=\"v8-panel\" id=\"v8-device-panel\">\
            <div class=\"v8-toolbar\">\
              <button type=\"button\" class=\"v8-emergency-stop\" data-console-device-estop=\"1\">デバイス緊急停止</button>\
+             <span id=\"v8-device-estop-status\" data-estop-status=\"{estop_attr}\">{estop_label}{estop_detail}</span>\
            </div>\
            <form id=\"v8-device-pair-form\" class=\"v8-inline-form\">\
              <input id=\"v8-device-name\" type=\"text\" placeholder=\"デバイス名 (例: MacBook-Pro)\" required />\

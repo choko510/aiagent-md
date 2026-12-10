@@ -240,6 +240,18 @@ pub struct MultimodalArtifactSummary {
     pub citations: Vec<String>,
 }
 
+/// Status of a device emergency-stop request (confirmed ONLY after backend verification).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EmergencyStopStatus {
+    #[default]
+    Idle,
+    Requesting,
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
 /// Safe-Start & Emergency Stop runtime state (Rust-only, no React fallback).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -249,6 +261,10 @@ pub struct SafeStartState {
     pub lkg_theme_id: Option<String>,
     pub quarantined_ids: Vec<String>,
     pub emergency_stopped: bool,
+    #[serde(default)]
+    pub emergency_stop_status: EmergencyStopStatus,
+    #[serde(default)]
+    pub emergency_stop_detail: Option<String>,
     pub last_recovery_reason: Option<String>,
 }
 
@@ -461,6 +477,8 @@ pub fn migrate_legacy_safestart_json(raw_json: &str) -> Option<SafeStartState> {
         lkg_theme_id,
         quarantined_ids,
         emergency_stopped: false,
+        emergency_stop_status: EmergencyStopStatus::Idle,
+        emergency_stop_detail: None,
         last_recovery_reason: None,
     })
 }
