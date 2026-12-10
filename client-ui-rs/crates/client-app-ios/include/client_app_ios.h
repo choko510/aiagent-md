@@ -1,6 +1,7 @@
 #ifndef CLIENT_APP_IOS_H
 #define CLIENT_APP_IOS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -208,6 +209,56 @@ char *aiagent_ios_render_extensions_html(AiAgentIosSession *session);
  * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
  */
 char *aiagent_ios_enter_safe_mode(AiAgentIosSession *session, const char *reason);
+
+/**
+ * Records coarse per-extension render telemetry into ExtensionWatchdog.
+ * Background, low-power, and OS-stall frames are excluded from blaming extensions.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param extension_id NUL-terminated UTF-8 extension identifier.
+ * @param render_ms Render duration in milliseconds.
+ * @param is_background True if the app is backgrounded.
+ * @param is_low_power True if the device is in Low Power Mode.
+ * @param is_os_stall True if an OS-level stall was detected.
+ * @param now_ms Monotonic timestamp in milliseconds.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_record_render_telemetry(
+    AiAgentIosSession *session,
+    const char *extension_id,
+    float render_ms,
+    bool is_background,
+    bool is_low_power,
+    bool is_os_stall,
+    uint64_t now_ms
+);
+
+/**
+ * Records per-extension phase-accurate render telemetry (ir_or_html_ms, dom_apply_ms, frame_ms)
+ * into ExtensionWatchdog without equal-split cross-blame (R12-05).
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param extension_id NUL-terminated UTF-8 extension identifier.
+ * @param ir_or_html_ms Extension IR/HTML build phase duration in milliseconds.
+ * @param dom_apply_ms Extension DOM apply phase duration in milliseconds.
+ * @param frame_ms Overall frame duration in milliseconds.
+ * @param is_background True if the app is backgrounded.
+ * @param is_low_power True if the device is in Low Power Mode.
+ * @param is_os_stall True if an OS-level stall was detected.
+ * @param now_ms Monotonic timestamp in milliseconds.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_record_render_phase_telemetry(
+    AiAgentIosSession *session,
+    const char *extension_id,
+    float ir_or_html_ms,
+    float dom_apply_ms,
+    float frame_ms,
+    bool is_background,
+    bool is_low_power,
+    bool is_os_stall,
+    uint64_t now_ms
+);
 
 void aiagent_ios_destroy_session(AiAgentIosSession *session);
 

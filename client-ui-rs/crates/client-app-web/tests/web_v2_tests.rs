@@ -1558,7 +1558,8 @@ fn r12_02_arbitrary_declarative_form_controls_and_zero_action_crosstalk() {
         platform: "web".to_string(),
         ..Default::default()
     };
-    ctrl.customization_v2.composition_plan = CompatibilityEngine::compose(&[cand.clone()], &ctx);
+    ctrl.customization_v2.composition_plan =
+        CompatibilityEngine::compose(std::slice::from_ref(&cand), &ctx);
     ctrl.customization_v2.candidates = vec![cand];
 
     // 1. Rendered HTML contains all R12-02 scoped data-v2-* attributes & strict CSP
@@ -1819,4 +1820,296 @@ fn r12_05_per_extension_phase_timing_isolates_only_heavy_extension() {
         .render_slot_for_anchor(SlotId::ChatHeaderWidgets);
     assert!(slot_html.contains(r#"data-v2-watchdog-recover="ext.context-meter""#));
     assert!(slot_html.contains("surf_cost_tracker"));
+}
+
+#[test]
+fn r12_fix_p1_3_web_message_scoped_controls_emit_scope_key_and_isolate_across_rerender_and_epoch() {
+    use client_core::{CompatibilityEngine, CompositionContext, ExtensionCandidate};
+    use client_transport::client_ui_model::{ManifestV2, SlotId};
+
+    let mut ctrl = WebAppController::default();
+    let manifest: ManifestV2 = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 2,
+        "extensionId": "ext.msg-annotator",
+        "publisher": "test-pub",
+        "version": "1.0.0",
+        "tier": 2,
+        "catalogId": "core-v2",
+        "platforms": ["web"],
+        "capabilities": ["chat.messages.send"],
+        "contributions": [{
+            "id": "contrib_msg_note",
+            "slot": "chat.message.footer",
+            "priority": 100,
+            "surfaceId": "surf_msg_note",
+            "provenanceDisplayName": "Message Annotator"
+        }],
+        "surfaces": [{
+            "schemaVersion": 2,
+            "surfaceId": "surf_msg_note",
+            "catalog": "core-v2",
+            "revision": 1,
+            "fallbackText": "Message Note",
+            "title": "Message Note",
+            "root": "note_form",
+            "nodes": [
+                {
+                    "id": "note_form",
+                    "kind": "Form",
+                    "props": { "actionId": "act_save_note", "submitLabel": "Save Note" },
+                    "children": ["note_input", "note_btn"]
+                },
+                {
+                    "id": "note_input",
+                    "kind": "TextInput",
+                    "props": { "label": "Note", "name": "text", "value": "default-note" }
+                },
+                {
+                    "id": "note_btn",
+                    "kind": "Button",
+                    "props": { "label": "Quick Save", "actionId": "act_save_note" }
+                }
+            ],
+            "actions": [{
+                "id": "act_save_note",
+                "label": "Save Note",
+                "kind": "SubmitForm",
+                "tier": "Tier3Confirm",
+                "capability": "chat.messages.send"
+            }]
+        }]
+    }))
+    .expect("message-scoped manifest deserializes");
+
+    let cand = ExtensionCandidate::from_manifest(
+        "rel-msg-note-1".to_string(),
+        "b".repeat(64),
+        manifest,
+        true,
+    );
+    let ctx = CompositionContext {
+        platform: "web".to_string(),
+        ..Default::default()
+    };
+    ctrl.customization_v2.composition_plan =
+        CompatibilityEngine::compose(std::slice::from_ref(&cand), &ctx);
+    ctrl.customization_v2.candidates = vec![cand];
+
+    // 1. Rendered HTML emits data-v2-scope-key directly on <form>, <input>, and <button>
+    let html_alpha = ctrl.customization_v2.render_message_slot_html(
+        SlotId::ChatMessageFooter,
+        1,
+        "chat-alpha",
+        "msg-1",
+        "assistant",
+    );
+    assert!(
+        html_alpha.contains(r#"<form class="cui-form""#)
+            && html_alpha.contains(r#"data-v2-scope-key="1:chat-alpha:msg-1""#),
+        "message-scoped controls/forms must emit data-v2-scope-key directly: {html_alpha}"
+    );
+    let input_pos = html_alpha.find("<input ").expect("input rendered");
+    let input_end = html_alpha[input_pos..].find("/>").expect("input closed") + input_pos;
+    let input_tag = &html_alpha[input_pos..input_end];
+    assert!(
+        input_tag.contains(r#"data-v2-scope-key="1:chat-alpha:msg-1""#),
+        "input tag must carry data-v2-scope-key directly: {input_tag}"
+    );
+
+    // 2. Store distinct values for the SAME message_id in two different chats
+    ctrl.customization_v2
+        .set_declarative_form_input(
+            "surf_msg_note",
+            "ext.msg-annotator",
+            "note_input",
+            "text",
+            Some("1:chat-alpha:msg-1"),
+            Some("act_save_note"),
+            serde_json::json!("Alpha secret note"),
+        )
+        .unwrap();
+    ctrl.customization_v2
+        .set_declarative_form_input(
+            "surf_msg_note",
+            "ext.msg-annotator",
+            "note_input",
+            "text",
+            Some("1:chat-beta:msg-1"),
+            Some("act_save_note"),
+            serde_json::json!("Beta isolated note"),
+        )
+        .unwrap();
+
+    // 3. Re-render both chats -> each persists its own value with zero cross-talk
+    let rerender_alpha = ctrl.customization_v2.render_message_slot_html(
+        SlotId::ChatMessageFooter,
+        1,
+        "chat-alpha",
+        "msg-1",
+        "assistant",
+    );
+    let rerender_beta = ctrl.customization_v2.render_message_slot_html(
+        SlotId::ChatMessageFooter,
+        1,
+        "chat-beta",
+        "msg-1",
+        "assistant",
+    );
+    assert!(rerender_alpha.contains("Alpha secret note"));
+    assert!(!rerender_alpha.contains("Beta isolated note"));
+    assert!(rerender_beta.contains("Beta isolated note"));
+    assert!(!rerender_beta.contains("Alpha secret note"));
+
+    // 4. retain_session_epoch(1) preserves epoch-1 entries; retain_session_epoch(2) evicts them
+    ctrl.customization_v2.form_store.retain_session_epoch(1);
+    assert_eq!(
+        ctrl.customization_v2.form_store.get_field(
+            "surf_msg_note",
+            "ext.msg-annotator",
+            "note_input",
+            Some("1:chat-alpha:msg-1"),
+        ),
+        Some(&serde_json::json!("Alpha secret note"))
+    );
+    ctrl.customization_v2.form_store.retain_session_epoch(2);
+    assert!(
+        ctrl.customization_v2
+            .form_store
+            .get_field(
+                "surf_msg_note",
+                "ext.msg-annotator",
+                "note_input",
+                Some("1:chat-alpha:msg-1"),
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn r12_fix_p2_1_web_passive_session_invalidation_and_epoch_rotation_purge_v2_state() {
+    use client_app_web::browser_executor::apply_auth_session_response;
+    use client_core::Capabilities;
+    use client_transport::AuthSessionDto;
+    use client_transport::customization_v2::CapabilityConfirmChallenge;
+
+    let mut ctrl = WebAppController::default();
+    ctrl.set_authenticated_session(
+        "user-1",
+        "acct-1",
+        "ws-1",
+        Capabilities::default(),
+        Some("csrf-1"),
+    );
+
+    let seed_v2_state = |ctrl: &mut WebAppController| {
+        let challenge: CapabilityConfirmChallenge = serde_json::from_value(serde_json::json!({
+            "challengeId": "chg-web-p2-1",
+            "extensionId": "ext.demo",
+            "capabilityId": "chat.messages.send",
+            "releaseId": "rel-1",
+            "artifactSha256": "a".repeat(64),
+            "payloadSha256": "b".repeat(64),
+            "configRevision": 1,
+            "revocationEpoch": 1,
+            "expiresAt": "2026-12-10T23:00:00Z",
+            "summary": "Send message",
+            "operationId": "op-web-1"
+        }))
+        .expect("challenge deserializes");
+        ctrl.customization_v2
+            .open_pending_confirmation(
+                challenge,
+                serde_json::json!({"text": "hi"}),
+                ctrl.state.session.scope.session_epoch,
+                None,
+                Some("op-web-1".to_string()),
+            )
+            .expect("open pending confirmation");
+        ctrl.customization_v2
+            .set_declarative_form_input(
+                "surf_1",
+                "ext.demo",
+                "node_1",
+                "text",
+                None,
+                Some("act_1"),
+                serde_json::json!("unsent secret draft"),
+            )
+            .unwrap();
+    };
+
+    // 1. Passive session invalidation via apply_auth_session_response(!authenticated)
+    seed_v2_state(&mut ctrl);
+    assert!(ctrl.customization_v2.has_pending_confirmation());
+    assert!(!ctrl.customization_v2.form_store.is_empty());
+
+    let unauth_dto = AuthSessionDto {
+        schema_version: None,
+        authenticated: false,
+        user_id: None,
+        tenant_id: None,
+        workspace_id: None,
+        csrf_token: None,
+        auth_mode: None,
+        expires_at: None,
+    };
+    let still_authed = apply_auth_session_response(&mut ctrl, &unauth_dto);
+    assert!(!still_authed);
+    assert!(!ctrl.customization_v2.has_pending_confirmation());
+    assert!(ctrl.customization_v2.form_store.is_empty());
+
+    // 2. Session rotation via set_authenticated_session (rotates session_epoch)
+    ctrl.set_authenticated_session(
+        "user-1",
+        "acct-1",
+        "ws-1",
+        Capabilities::default(),
+        Some("csrf-1"),
+    );
+    seed_v2_state(&mut ctrl);
+    let epoch_before = ctrl.state.session.scope.session_epoch;
+    ctrl.set_authenticated_session(
+        "user-2",
+        "acct-2",
+        "ws-2",
+        Capabilities::default(),
+        Some("csrf-2"),
+    );
+    assert_ne!(ctrl.state.session.scope.session_epoch, epoch_before);
+    assert!(!ctrl.customization_v2.has_pending_confirmation());
+    assert!(ctrl.customization_v2.form_store.is_empty());
+}
+
+#[test]
+fn r12_fix_p2_2_web_slot_mutations_still_record_phase_telemetry() {
+    use client_app_web::customization_v2_ui::{WebHostMutation, WebHostMutationOp};
+    use client_theme::TelemetryContextFlags;
+    use client_transport::client_ui_model::SlotId;
+
+    let mut ctrl = WebAppController::default();
+    ctrl.customization_v2
+        .apply_host_mutation(WebHostMutation {
+            extension_id: "ext.context-meter".to_string(),
+            target_id: SlotId::ChatHeaderWidgets.as_str().to_string(),
+            op: WebHostMutationOp::Append,
+            payload_label: Some("Appended Telemetry Banner".to_string()),
+        })
+        .expect("append mutation applied");
+
+    let before = ctrl.customization_v2.telemetry_sampler.total_recorded;
+    let fg = TelemetryContextFlags {
+        is_background: false,
+        is_low_power: false,
+        is_os_stall: false,
+    };
+    let html = ctrl.customization_v2.render_slot_for_anchor_instrumented(
+        SlotId::ChatHeaderWidgets,
+        5_000,
+        fg,
+    );
+    assert!(html.contains("Appended Telemetry Banner"));
+    assert!(
+        ctrl.customization_v2.telemetry_sampler.total_recorded > before,
+        "render_slot_for_anchor_instrumented must record phase telemetry even when has_slot_mutations is true"
+    );
 }

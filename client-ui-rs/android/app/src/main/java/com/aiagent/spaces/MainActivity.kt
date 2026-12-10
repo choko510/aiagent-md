@@ -1029,6 +1029,11 @@ class MainActivity : AppCompatActivity() {
                     val req = queued.optJSONObject(i) ?: continue
                     val requestId = req.optString("requestId", "")
                     if (requestId.isBlank()) continue
+                    val idempotencyKey = if (req.isNull("idempotencyKey")) {
+                        requestId
+                    } else {
+                        req.optString("idempotencyKey", "").ifBlank { requestId }
+                    }
                     val method = req.optString("method", "POST").uppercase()
                     val path = req.optString("path", "")
                     val rawUrl = req.optString("url", "")
@@ -1056,7 +1061,7 @@ class MainActivity : AppCompatActivity() {
                                 setRequestProperty("Accept", "application/json")
                                 setRequestProperty("Content-Type", "application/json")
                                 if (method != "GET") {
-                                    setRequestProperty("Idempotency-Key", requestId)
+                                    setRequestProperty("Idempotency-Key", idempotencyKey)
                                 }
                                 creds?.sessionCookie?.takeIf { it.isNotBlank() }?.let {
                                     setRequestProperty("Cookie", it)
@@ -1188,6 +1193,10 @@ class MainActivity : AppCompatActivity() {
                 "sync_v2",
                 "lkg_v2_promote",
                 "capability_v2_execute",
+                "confirm_capability_v2",
+                "cancel_capability_confirm_v2",
+                "set_declarative_form_input_v2",
+                "fetch_capability_receipt_v2",
                 "enter_safe_mode_v2",
                 "exit_safe_mode_v2",
             )

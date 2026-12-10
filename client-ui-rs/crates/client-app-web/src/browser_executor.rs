@@ -1617,6 +1617,7 @@ pub fn apply_auth_session_response(ctrl: &mut WebAppController, dto: &AuthSessio
             let _ = ctrl.dispatch(Action::LogoutAndPurge { reason: None });
         } else {
             ctrl.state.session.status = AuthStatus::Unauthenticated;
+            ctrl.customization_v2.purge_on_logout();
         }
         ctrl.login_status_message =
             "認証が必要です。トークンを入力してログインしてください。".to_owned();

@@ -187,22 +187,73 @@
         return res;
       }
 
+      function handleDeclarativeInput(ev) {
+        var el = ev.target;
+        if (!el || !el.closest) return;
+        var scopeRoot = el.closest("[data-v2-surface-id]");
+        if (!scopeRoot) return;
+        var tag = (el.tagName || "").toLowerCase();
+        if (tag !== "input" && tag !== "textarea" && tag !== "select") return;
+        var surfaceId = el.getAttribute("data-v2-surface-id") || scopeRoot.getAttribute("data-v2-surface-id") || "";
+        var extId = el.getAttribute("data-v2-extension-id") || scopeRoot.getAttribute("data-v2-extension-id") || scopeRoot.getAttribute("data-v2-ext") || "";
+        var nodeId = el.getAttribute("data-v2-node-id") || el.getAttribute("data-node-id") || el.name || el.id || "";
+        if (!surfaceId || !extId || !nodeId) return;
+        var formEl = el.closest("form");
+        var actionId = el.getAttribute("data-v2-action-id") || (formEl && formEl.getAttribute("data-v2-action-id")) || undefined;
+        var messageId = el.getAttribute("data-v2-message-id") || scopeRoot.getAttribute("data-v2-message-id") || undefined;
+        var fieldName = el.getAttribute("name") || nodeId;
+        var val = el.type === "checkbox" ? Boolean(el.checked) : (el.type === "range" || el.type === "number" ? Number(el.value) : el.value);
+        postV2Command("set_declarative_form_input_v2", {
+          surface_id: surfaceId,
+          extension_id: extId,
+          node_id: nodeId,
+          field_name: fieldName,
+          action_id: actionId,
+          message_id: messageId,
+          value_json: JSON.stringify(val)
+        });
+      }
+
       function bindDelegatedEventsOnce() {
         root.addEventListener("click", function (ev) {
           var v2Target = ev.target && ev.target.closest ? ev.target.closest("[data-v2-action]") : null;
           if (v2Target) {
             var v2Action = v2Target.getAttribute("data-v2-action") || "";
             if (v2Action) {
+              var scopeRoot = v2Target.closest("[data-v2-surface-id]");
               var promptEl = document.getElementById("v8-studio-prompt");
+              var extId = v2Target.getAttribute("data-v2-extension-id")
+                || v2Target.getAttribute("data-extension-id")
+                || (scopeRoot && (scopeRoot.getAttribute("data-v2-extension-id") || scopeRoot.getAttribute("data-v2-ext")))
+                || undefined;
+              var challengeId = v2Target.getAttribute("data-challenge-id") || undefined;
+              var msgId = v2Target.getAttribute("data-v2-message-id")
+                || (scopeRoot && scopeRoot.getAttribute("data-v2-message-id"))
+                || undefined;
+              var surfId = v2Target.getAttribute("data-v2-surface-id")
+                || (scopeRoot && scopeRoot.getAttribute("data-v2-surface-id"))
+                || undefined;
+              var actId = v2Target.getAttribute("data-v2-action-id")
+                || v2Target.getAttribute("data-action-id")
+                || undefined;
               var fields = {
                 prompt: promptEl ? promptEl.value : undefined,
                 base_release_id: v2Target.getAttribute("data-v2-release-id") || undefined,
                 release_id: v2Target.getAttribute("data-v2-release-id") || undefined,
                 draft_id: v2Target.getAttribute("data-v2-draft-id") || v2Target.getAttribute("data-v2-release-id") || undefined,
-                extension_id: v2Target.getAttribute("data-v2-extension-id") || v2Target.getAttribute("data-extension-id") || undefined,
+                extension_id: extId,
                 capability: v2Target.getAttribute("data-v2-capability") || v2Target.getAttribute("data-capability") || undefined,
-                action_id: v2Target.getAttribute("data-v2-action-id") || v2Target.getAttribute("data-action-id") || undefined
+                challenge_id: challengeId,
+                message_id: msgId,
+                action_id: actId
               };
+              if (v2Action === "capability_v2_execute" && (surfId || actId || msgId)) {
+                var pMeta = {};
+                if (surfId) pMeta.surfaceId = surfId;
+                if (actId) pMeta.actionId = actId;
+                if (msgId) pMeta.messageId = msgId;
+                fields.payload_json = JSON.stringify(pMeta);
+              }
               if (v2Target.hasAttribute("data-v2-enabled")) {
                 fields.enabled = v2Target.getAttribute("data-v2-enabled") === "true";
               }
@@ -267,6 +318,31 @@
             });
             return;
           }
+          if (form && form.classList && form.classList.contains("cui-form")) {
+            ev.preventDefault();
+            var scopeRoot = form.closest("[data-v2-surface-id]") || form;
+            var extId = form.getAttribute("data-v2-extension-id")
+              || scopeRoot.getAttribute("data-v2-extension-id")
+              || scopeRoot.getAttribute("data-v2-ext")
+              || "";
+            var cap = form.getAttribute("data-v2-capability") || form.getAttribute("data-capability") || "";
+            var surfaceId = form.getAttribute("data-v2-surface-id") || scopeRoot.getAttribute("data-v2-surface-id") || "";
+            var actionId = form.getAttribute("data-v2-action-id") || "";
+            var messageId = form.getAttribute("data-v2-message-id") || scopeRoot.getAttribute("data-v2-message-id") || undefined;
+            if (extId && cap) {
+              var meta = {};
+              if (surfaceId) meta.surfaceId = surfaceId;
+              if (actionId) meta.actionId = actionId;
+              if (messageId) meta.messageId = messageId;
+              postV2Command("capability_v2_execute", {
+                extension_id: extId,
+                capability: cap,
+                message_id: messageId,
+                payload_json: JSON.stringify(meta)
+              });
+            }
+            return;
+          }
           if (form && form.id === "v8-composer") {
             ev.preventDefault();
             submitComposer();
@@ -276,8 +352,12 @@
         root.addEventListener("input", function (ev) {
           if (ev.target && ev.target.id === "v8-input") {
             dispatchSilent({ type: "update_draft", text: ev.target.value });
+            return;
           }
+          handleDeclarativeInput(ev);
         });
+
+        root.addEventListener("change", handleDeclarativeInput);
 
         root.addEventListener("compositionstart", function (ev) {
           if (ev.target && ev.target.id === "v8-input") {

@@ -795,10 +795,10 @@ impl IosSession {
             || self.customization_v2.safe_mode.active;
         serde_json::json!({
             "ok": true,
-            "extension_id": extension_id,
+            "extensionId": extension_id,
             "outcome": outcome,
             "quarantined": quarantined,
-            "safe_mode": safe_mode,
+            "safeMode": safe_mode,
         })
     }
 
@@ -1063,6 +1063,7 @@ impl IosSession {
         method: &str,
         path: String,
         body_json: Option<String>,
+        idempotency_key: Option<String>,
     ) -> Result<(), String> {
         let req = crate::parity::IosParityTransportRequest {
             identity: self.identity_envelope(),
@@ -1070,7 +1071,7 @@ impl IosSession {
             method: method.to_owned(),
             path,
             body_json,
-            idempotency_key: None,
+            idempotency_key: idempotency_key.filter(|k| !k.trim().is_empty()),
         };
         self.worker.send(IosWorkerCommand::ParityHttpRequest {
             session_epoch: self.app.session.scope.session_epoch,
@@ -1444,6 +1445,7 @@ impl IosSession {
                         client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE
                             .to_owned(),
                         Some(retry_body),
+                        (!stable_op_id.is_empty()).then_some(stable_op_id),
                     );
                     self.customization_v2.studio.status_message = format!(
                         "Confirmed capability {}; re-executing with single-use token",
@@ -2215,6 +2217,8 @@ impl IosSession {
                 self.logged_out = true;
                 self.customization_v2 =
                     MobileCustomizationV2State::default_for_platform(MobilePlatform::Ios);
+                self.last_capability_request = None;
+                self.last_capability_operation_id = None;
                 self.cancel_all_transport();
                 effects = reduce(&mut self.app, Action::LogoutAndPurge { reason });
                 let next_epoch = self.app.session.scope.session_epoch;
@@ -2789,6 +2793,7 @@ impl IosSession {
                         "POST",
                         client_transport::customization_v2::ROUTE_UI_V2_STUDIO_GENERATE.to_owned(),
                         Some(body),
+                        None,
                     ) {
                         error = Some(err);
                     } else {
@@ -2824,6 +2829,7 @@ impl IosSession {
                         "POST",
                         client_transport::customization_v2::ROUTE_UI_V2_STUDIO_PATCH.to_owned(),
                         Some(body),
+                        None,
                     ) {
                         error = Some(err);
                     } else {
@@ -2855,6 +2861,7 @@ impl IosSession {
                         "POST",
                         path.clone(),
                         Some(body),
+                        None,
                     ) {
                         error = Some(err);
                     } else {
@@ -2887,6 +2894,7 @@ impl IosSession {
                         "POST",
                         path.clone(),
                         Some(body),
+                        None,
                     ) {
                         error = Some(err);
                     } else {
@@ -2907,6 +2915,7 @@ impl IosSession {
                     "POST",
                     client_transport::customization_v2::ROUTE_UI_V2_ROLLBACK.to_owned(),
                     Some(body),
+                    None,
                 ) {
                     error = Some(err);
                 } else {
@@ -2956,6 +2965,7 @@ impl IosSession {
                             "POST",
                             path.clone(),
                             Some(body),
+                            None,
                         ) {
                             error = Some(err);
                         } else {
@@ -2977,6 +2987,7 @@ impl IosSession {
                         "POST",
                         path.clone(),
                         Some(body),
+                        None,
                     ) {
                         error = Some(err);
                     } else {
@@ -3007,6 +3018,7 @@ impl IosSession {
                         "POST",
                         path.clone(),
                         Some(body),
+                        None,
                     ) {
                         error = Some(err);
                     } else {
@@ -3031,6 +3043,7 @@ impl IosSession {
                         "POST",
                         client_transport::customization_v2::ROUTE_UI_V2_DEVICES_SYNC.to_owned(),
                         Some(body),
+                        None,
                     ) {
                         error = Some(err);
                     } else {
@@ -3041,6 +3054,7 @@ impl IosSession {
                     "sync_v2",
                     "GET",
                     client_transport::customization_v2::ROUTE_UI_V2_STATE.to_owned(),
+                    None,
                     None,
                 ) {
                     error = Some(err);
@@ -3059,6 +3073,7 @@ impl IosSession {
                     "POST",
                     client_transport::customization_v2::ROUTE_UI_V2_PROMOTE_LKG.to_owned(),
                     Some(body),
+                    None,
                 ) {
                     error = Some(err);
                 } else {
@@ -3187,7 +3202,7 @@ impl IosSession {
                                 "idempotencyKey": idempotency_key,
                             })
                             .to_string();
-                            self.last_capability_operation_id = Some(idempotency_key);
+                            self.last_capability_operation_id = Some(idempotency_key.clone());
                             self.last_capability_request =
                                 Some((ext_id.to_owned(), capability_id, payload, scope_key));
                             if let Err(err) = self.enqueue_v2_http_request(
@@ -3196,6 +3211,7 @@ impl IosSession {
                                 client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE
                                     .to_owned(),
                                 Some(body),
+                                Some(idempotency_key),
                             ) {
                                 error = Some(err);
                             } else {
@@ -3234,6 +3250,7 @@ impl IosSession {
                             client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_CONFIRM
                                 .to_owned(),
                             Some(body),
+                            (!stable_op_id.is_empty()).then_some(stable_op_id),
                         ) {
                             let gen_now = self.customization_v2.confirmation_guard.generation();
                             let _ = self
@@ -3286,24 +3303,25 @@ impl IosSession {
                 }
             }
             IosAction::FetchCapabilityReceiptV2 { operation_key } => {
-                let key = operation_key.trim();
-                if key.is_empty() {
-                    error = Some("capability_receipt_operation_key_required".to_owned());
-                } else {
-                    let path =
-                        client_transport::customization_v2::route_capability_idempotency_receipt(
-                            key,
-                        );
-                    if let Err(err) = self.enqueue_v2_http_request(
-                        "capability_v2_receipt",
-                        "GET",
-                        path.clone(),
-                        None,
-                    ) {
-                        error = Some(err);
-                    } else {
-                        self.customization_v2.studio.status_message =
-                            format!("Pending server response: GET {path}");
+                match client_transport::customization_v2::build_capability_receipt_request(
+                    &operation_key,
+                ) {
+                    Ok(req) => {
+                        if let Err(err) = self.enqueue_v2_http_request(
+                            "capability_v2_receipt",
+                            &req.method,
+                            req.path.clone(),
+                            None,
+                            None,
+                        ) {
+                            error = Some(err);
+                        } else {
+                            self.customization_v2.studio.status_message =
+                                format!("Pending server response: {} {}", req.method, req.path);
+                        }
+                    }
+                    Err(err) => {
+                        error = Some(format!("capability_receipt_operation_key_invalid:{err}"));
                     }
                 }
             }

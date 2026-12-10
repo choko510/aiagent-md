@@ -1122,6 +1122,8 @@ pub enum StudioV2Command {
         original_idempotency_key: String,
         confirm_idempotency_key: String,
         message_scope_key: Option<client_ui_model::MessageExtensionScopeKey>,
+        confirmation_generation: Option<u64>,
+        operation_id: Option<String>,
     },
     FetchCapabilityReceipt {
         operation_key: String,
@@ -1226,6 +1228,8 @@ impl DesktopPendingCapabilityConfirmation {
 pub struct StudioV2CommandOutcome {
     pub operation: String,
     pub payload: serde_json::Value,
+    pub confirmation_generation: Option<u64>,
+    pub operation_id: Option<String>,
 }
 
 /// Executes a Platform 2.0 command on the background worker thread using `CustomizationV2HttpClient`.
@@ -1246,6 +1250,8 @@ pub fn execute_studio_v2_command(
             .map(|payload| StudioV2CommandOutcome {
                 operation: "state".to_string(),
                 payload,
+                confirmation_generation: None,
+                operation_id: None,
             })
             .map_err(|e| e.to_string()),
         StudioV2Command::Generate {
@@ -1268,6 +1274,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "studio.generate".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1290,6 +1298,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "studio.patch".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1308,6 +1318,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "release.approve".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1328,6 +1340,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "release.activate".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1345,6 +1359,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "extension.disable".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1363,6 +1379,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "extension.quarantine".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1381,6 +1399,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "release.revoke".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1396,6 +1416,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "lkg.promote".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1415,6 +1437,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "rollback".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1438,6 +1462,8 @@ pub fn execute_studio_v2_command(
                 .map(|payload| StudioV2CommandOutcome {
                     operation: "devices.sync".to_string(),
                     payload,
+                    confirmation_generation: None,
+                    operation_id: None,
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1449,6 +1475,8 @@ pub fn execute_studio_v2_command(
             .map(|payload| StudioV2CommandOutcome {
                 operation: "marketplace.install".to_string(),
                 payload,
+                confirmation_generation: None,
+                operation_id: None,
             })
             .map_err(|e| e.to_string()),
         StudioV2Command::ExecuteCapability {
@@ -1484,13 +1512,22 @@ pub fn execute_studio_v2_command(
                         "status": resp.status,
                         "extensionId": extension_id,
                         "capabilityId": capability_id,
+                        "operationId": idempotency_key,
                         "output": resp.output,
                         "error": resp.error,
                         "retryAllowed": resp.retry_allowed,
                         "messageScopeKey": message_scope_key,
                     }),
+                    confirmation_generation: None,
+                    operation_id: Some(idempotency_key.clone()),
                 }),
                 CapabilityExecuteOutcome::ConfirmationRequired(challenge) => {
+                    let op_id = challenge
+                        .operation_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(idempotency_key.as_str())
+                        .to_string();
                     Ok(StudioV2CommandOutcome {
                         operation: "capability.confirmation_required".to_string(),
                         payload: serde_json::json!({
@@ -1500,6 +1537,8 @@ pub fn execute_studio_v2_command(
                             "originalIdempotencyKey": idempotency_key,
                             "messageScopeKey": message_scope_key,
                         }),
+                        confirmation_generation: None,
+                        operation_id: Some(op_id),
                     })
                 }
             }
@@ -1510,20 +1549,40 @@ pub fn execute_studio_v2_command(
             original_idempotency_key,
             confirm_idempotency_key,
             message_scope_key,
+            confirmation_generation,
+            operation_id,
         } => {
-            let stable_op_id = challenge
-                .operation_id
+            let stable_op_id = operation_id
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    challenge
+                        .operation_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                })
                 .unwrap_or(original_idempotency_key.as_str())
                 .to_string();
             let mut confirm_req = CapabilityConfirmRequest::from(challenge);
             if confirm_req.operation_id.is_none() && !stable_op_id.is_empty() {
                 confirm_req.operation_id = Some(stable_op_id.clone());
             }
-            let confirm_resp = client
+            let confirm_resp = match client
                 .confirm_capability(&confirm_req, Some(confirm_idempotency_key.as_str()))
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    return Ok(StudioV2CommandOutcome {
+                        operation: "capability.confirm_error".to_string(),
+                        payload: serde_json::json!({
+                            "error": e.to_string(),
+                            "operationId": stable_op_id,
+                        }),
+                        confirmation_generation: *confirmation_generation,
+                        operation_id: Some(stable_op_id),
+                    });
+                }
+            };
             let retry_op_id = confirm_resp
                 .operation_id
                 .as_deref()
@@ -1542,9 +1601,21 @@ pub fn execute_studio_v2_command(
                 idempotency_key: Some(retry_op_id.clone()),
                 approval_binding_sha256: None,
             };
-            let exec_resp = client
-                .execute_capability(&retry_req, Some(retry_op_id.as_str()))
-                .map_err(|e| e.to_string())?;
+            let exec_resp = match client.execute_capability(&retry_req, Some(retry_op_id.as_str()))
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    return Ok(StudioV2CommandOutcome {
+                        operation: "capability.confirm_error".to_string(),
+                        payload: serde_json::json!({
+                            "error": e.to_string(),
+                            "operationId": retry_op_id,
+                        }),
+                        confirmation_generation: *confirmation_generation,
+                        operation_id: Some(retry_op_id),
+                    });
+                }
+            };
             Ok(StudioV2CommandOutcome {
                 operation: "capability.execute".to_string(),
                 payload: serde_json::json!({
@@ -1557,6 +1628,8 @@ pub fn execute_studio_v2_command(
                     "retryAllowed": exec_resp.retry_allowed,
                     "messageScopeKey": message_scope_key,
                 }),
+                confirmation_generation: *confirmation_generation,
+                operation_id: Some(retry_op_id),
             })
         }
         StudioV2Command::FetchCapabilityReceipt { operation_key } => client
@@ -1564,6 +1637,8 @@ pub fn execute_studio_v2_command(
             .map(|payload| StudioV2CommandOutcome {
                 operation: "capability.receipt".to_string(),
                 payload,
+                confirmation_generation: None,
+                operation_id: None,
             })
             .map_err(|e| e.to_string()),
     }
@@ -2178,10 +2253,46 @@ impl DesktopStudioV2Controller {
             }
             return;
         }
+        if outcome.operation == "capability.confirm_error" {
+            let err_msg = payload
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("capability confirmation failed");
+            let op_id = outcome.operation_id.as_deref().or_else(|| {
+                payload
+                    .get("operationId")
+                    .and_then(serde_json::Value::as_str)
+            });
+            self.apply_server_error_with_context(err_msg, outcome.confirmation_generation, op_id);
+            return;
+        }
         if outcome.operation == "capability.execute" {
-            let gen_now = self.confirmation_guard.generation();
-            let _ = self.confirmation_guard.complete(gen_now);
-            self.pending_capability_confirmation = None;
+            if let Some(outcome_gen) = outcome.confirmation_generation {
+                let outcome_op_id = outcome
+                    .operation_id
+                    .as_deref()
+                    .or_else(|| {
+                        payload
+                            .get("operationId")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let matches_active =
+                    self.pending_capability_confirmation
+                        .as_ref()
+                        .is_some_and(|active| {
+                            active.confirmation_generation == outcome_gen
+                                && self.confirmation_guard.generation() == outcome_gen
+                                && outcome_op_id
+                                    .is_some_and(|oid| oid == active.stable_operation_id())
+                        });
+                if !matches_active {
+                    return;
+                }
+                let _ = self.confirmation_guard.complete(outcome_gen);
+                self.pending_capability_confirmation = None;
+            }
             let ext_id = payload
                 .get("extensionId")
                 .and_then(serde_json::Value::as_str)
@@ -2464,13 +2575,45 @@ impl DesktopStudioV2Controller {
         self.confirmation_guard.cancel()
     }
 
-    pub fn apply_server_error(&mut self, error_message: &str) {
+    /// Purges all session-scoped confirmation state and extension bindings on logout / session invalidation (R12-01).
+    pub fn purge_on_logout(&mut self) {
+        self.confirmation_guard.purge_on_logout();
+        self.pending_capability_confirmation = None;
         self.pending_operation = None;
-        if self.confirmation_guard.is_in_flight() {
-            let gen_now = self.confirmation_guard.generation();
-            let _ = self.confirmation_guard.fail_in_flight(gen_now);
-            if let Some(active) = self.pending_capability_confirmation.as_mut() {
-                active.in_flight = false;
+        self.extension_data_models.clear();
+        self.message_scoped_bindings.clear();
+    }
+
+    pub fn apply_server_error(&mut self, error_message: &str) {
+        self.apply_server_error_with_context(error_message, None, None);
+    }
+
+    /// Fails an in-flight confirmation only when BOTH `confirmation_generation` and `operation_id`
+    /// match the currently active pending confirmation (R12-01).
+    pub fn apply_server_error_with_context(
+        &mut self,
+        error_message: &str,
+        confirmation_generation: Option<u64>,
+        operation_id: Option<&str>,
+    ) {
+        self.pending_operation = None;
+        if let (Some(expected_gen), Some(op_id)) = (
+            confirmation_generation,
+            operation_id.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let matches_active =
+                self.pending_capability_confirmation
+                    .as_ref()
+                    .is_some_and(|active| {
+                        active.confirmation_generation == expected_gen
+                            && self.confirmation_guard.generation() == expected_gen
+                            && active.stable_operation_id() == op_id
+                    });
+            if matches_active && self.confirmation_guard.is_in_flight() {
+                let _ = self.confirmation_guard.fail_in_flight(expected_gen);
+                if let Some(active) = self.pending_capability_confirmation.as_mut() {
+                    active.in_flight = false;
+                }
             }
         }
         self.status_message = Some(format!("Platform 2.0 request failed: {error_message}"));

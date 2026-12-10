@@ -14,6 +14,7 @@ from typing import Annotated, Any, cast
 from aiagent_core.commands import Scope
 from aiagent_core.db import Database
 from aiagent_core.ui_customization_v2 import (
+    MAX_OPERATION_ID_LENGTH,
     CapabilityDispatcherV2,
     CapabilityRuntimeTracker,
     InMemoryUiCustomizationV2Store,
@@ -23,6 +24,7 @@ from aiagent_core.ui_customization_v2 import (
     UiCustomizationV2Store,
     compose_configuration,
     require_kv_capability,
+    validate_operation_id,
 )
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
@@ -90,17 +92,17 @@ def _derive_auth_session_binding(request: Request, scope: Scope) -> str:
     if isinstance(state_binding, str) and state_binding.strip():
         return state_binding.strip()
 
-    raw_cookie = request.cookies.get("aiagent_session")
-    if isinstance(raw_cookie, str) and raw_cookie.strip():
-        c_hash = hashlib.sha256(raw_cookie.encode("utf-8")).hexdigest()
-        return hashlib.sha256(f"session:{c_hash}".encode()).hexdigest()
-
     auth_hdr = request.headers.get("authorization")
     if isinstance(auth_hdr, str) and auth_hdr.lower().startswith("bearer "):
         tok = auth_hdr[7:].strip()
         if tok:
             t_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()
             return hashlib.sha256(f"bearer:{t_hash}".encode()).hexdigest()
+
+    raw_cookie = request.cookies.get("aiagent_session")
+    if isinstance(raw_cookie, str) and raw_cookie.strip():
+        c_hash = hashlib.sha256(raw_cookie.encode("utf-8")).hexdigest()
+        return hashlib.sha256(f"session:{c_hash}".encode()).hexdigest()
 
     for attr in ("session_id", "auth_session_id"):
         sid = getattr(request.state, attr, None)
@@ -523,8 +525,10 @@ def build_ui_customization_v2_router(
         config_rev = _opt_int(body, "configRevision")
         rev_epoch = _opt_int(body, "revocationEpoch")
         raw_op_id = body.get("operationId")
-        if raw_op_id is not None and not isinstance(raw_op_id, str):
-            raise HTTPException(422, detail={"error": "INVALID_OPERATION_ID"})
+        try:
+            norm_op_id = validate_operation_id(raw_op_id)
+        except UiCustomizationV2Error as exc:
+            raise _to_http_exception(exc) from None
         if (
             not isinstance(challenge_id, str)
             or not challenge_id.strip()
@@ -555,7 +559,7 @@ def build_ui_customization_v2_router(
                 config_revision=config_rev,
                 revocation_epoch=rev_epoch,
                 auth_session_binding=session_binding,
-                operation_id=raw_op_id.strip() if isinstance(raw_op_id, str) and raw_op_id.strip() else None,
+                operation_id=norm_op_id,
             ),
         )
 
@@ -584,9 +588,14 @@ def build_ui_customization_v2_router(
         if raw_tok is not None and not isinstance(raw_tok, str):
             raise HTTPException(422, detail={"error": "INVALID_CONFIRMATION_TOKEN"})
         raw_op_id = body.get("operationId")
-        if raw_op_id is not None and not isinstance(raw_op_id, str):
-            raise HTTPException(422, detail={"error": "INVALID_OPERATION_ID"})
-        idem = idempotency_key or (body.get("idempotencyKey") if isinstance(body.get("idempotencyKey"), str) else None)
+        raw_body_idem = body.get("idempotencyKey")
+        if raw_body_idem is not None and not isinstance(raw_body_idem, str):
+            raise HTTPException(422, detail={"error": "INVALID_OPERATION_ID", "maxLength": MAX_OPERATION_ID_LENGTH})
+        try:
+            norm_op_id = validate_operation_id(raw_op_id)
+            idem = validate_operation_id(idempotency_key) or validate_operation_id(raw_body_idem)
+        except UiCustomizationV2Error as exc:
+            raise _to_http_exception(exc) from None
         session_binding = _derive_auth_session_binding(request, s)
         st = _resolve_store(request)
         disp = _resolve_dispatcher(request, st)
@@ -602,7 +611,7 @@ def build_ui_customization_v2_router(
                 user_confirmed=_strict_bool(body, "userConfirmed", default=False),
                 confirmation_token=raw_tok,
                 idempotency_key=idem,
-                operation_id=raw_op_id,
+                operation_id=norm_op_id,
                 auth_session_binding=session_binding,
             ),
         )
@@ -614,9 +623,11 @@ def build_ui_customization_v2_router(
         s: S,
         extensionId: str | None = None,
     ) -> dict[str, Any]:
-        key = operation_key.strip()
-        if not key or len(key) > 200:
-            raise HTTPException(400, detail={"error": "INVALID_OPERATION_KEY"})
+        try:
+            key = validate_operation_id(operation_key, required=True)
+        except UiCustomizationV2Error as exc:
+            raise _to_http_exception(exc) from None
+        assert key is not None
         st = _resolve_store(request)
         disp = _resolve_dispatcher(request, st)
         return await asyncio.to_thread(
@@ -635,8 +646,11 @@ def build_ui_customization_v2_router(
         op_id = body.get("operationId") or body.get("idempotencyKey")
         if not isinstance(ext_id, str) or not ext_id.strip():
             raise HTTPException(422, detail={"error": "INVALID_EXTENSION_ID"})
-        if not isinstance(op_id, str) or not op_id.strip():
-            raise HTTPException(422, detail={"error": "INVALID_OPERATION_ID"})
+        try:
+            norm_op_id = validate_operation_id(op_id, required=True)
+        except UiCustomizationV2Error as exc:
+            raise _to_http_exception(exc) from None
+        assert norm_op_id is not None
         mark_not_exec = _strict_bool(body, "markNotExecutedIfAbsent", default=False)
         st = _resolve_store(request)
         disp = _resolve_dispatcher(request, st)
@@ -645,7 +659,7 @@ def build_ui_customization_v2_router(
             lambda: disp.reconcile_unresolved_operation(
                 s,
                 extension_id=ext_id.strip(),
-                idempotency_key=op_id.strip(),
+                idempotency_key=norm_op_id,
                 mark_not_executed_if_absent=mark_not_exec,
             ),
         )

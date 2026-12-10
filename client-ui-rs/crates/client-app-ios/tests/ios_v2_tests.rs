@@ -880,6 +880,11 @@ fn r12_ios_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchdog()
     assert_eq!(body1["payload"]["targetLang"], "ja");
     let initial_op_id = body1["idempotencyKey"].as_str().unwrap().to_owned();
     assert!(initial_op_id.starts_with("ios-cap-op-"));
+    assert_eq!(
+        req1.headers.get("Idempotency-Key").map(String::as_str),
+        Some(initial_op_id.as_str()),
+        "initial capability execute must emit HTTP Idempotency-Key header"
+    );
 
     let ch_body = serde_json::json!({
         "error": "USER_CONFIRMATION_REQUIRED",
@@ -932,6 +937,11 @@ fn r12_ios_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchdog()
 
     let poll_c = session.poll_transport_requests();
     let req_c = poll_c.requests.last().expect("queued confirm");
+    assert_eq!(
+        req_c.headers.get("Idempotency-Key").map(String::as_str),
+        Some(initial_op_id.as_str()),
+        "capability confirm must emit HTTP Idempotency-Key header"
+    );
     let _ = session.submit_transport_response(client_app_ios::IosTransportResponse {
         identity: Some(req_c.identity.clone()),
         generation: req_c.generation,
@@ -955,6 +965,11 @@ fn r12_ios_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchdog()
     let retry_body: serde_json::Value =
         serde_json::from_str(req_retry.body.as_deref().unwrap()).unwrap();
     assert_eq!(retry_body["idempotencyKey"], initial_op_id);
+    assert_eq!(
+        req_retry.headers.get("Idempotency-Key").map(String::as_str),
+        Some(initial_op_id.as_str()),
+        "confirmed capability retry must preserve HTTP Idempotency-Key header"
+    );
     assert_eq!(retry_body["confirmationToken"], "tok-ios-single-use");
 
     let r_rcpt = session.dispatch_json(
@@ -1041,7 +1056,100 @@ fn r12_ios_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchdog()
         serde_json::from_str(unsafe { CStr::from_ptr(healthy_out_ptr) }.to_str().unwrap()).unwrap();
     unsafe { aiagent_ios_free_string(healthy_out_ptr) };
 
+    assert_eq!(heavy_json["extensionId"], "ext.heavy");
+    assert!(heavy_json["safeMode"].is_boolean());
+    assert!(heavy_json.get("extension_id").is_none());
+    assert!(heavy_json.get("safe_mode").is_none());
     assert_eq!(heavy_json["quarantined"], true);
+    assert_eq!(healthy_json["extensionId"], "ext.healthy");
     assert_eq!(healthy_json["quarantined"], false);
     unsafe { aiagent_ios_destroy_session(ptr) };
+}
+
+#[test]
+fn r12_ios_receipt_validation_and_logout_purges_capability_state() {
+    use client_app_ios::IosAction;
+    let mut session = IosSession::new("https://spaces.example.com").unwrap();
+
+    // P2-1: FetchCapabilityReceiptV2 must fail closed on traversal / query-injection keys.
+    for bad_key in [
+        "",
+        "   ",
+        "../other?x=1",
+        "op/../../admin",
+        "op?foo=1",
+        "op#frag",
+    ] {
+        let resp = session.dispatch_json(
+            &serde_json::to_string(&IosAction::FetchCapabilityReceiptV2 {
+                operation_key: bad_key.to_owned(),
+            })
+            .unwrap(),
+        );
+        assert!(!resp.ok, "bad key '{bad_key}' must be rejected");
+    }
+    let poll_bad = session.poll_transport_requests();
+    assert!(
+        poll_bad.requests.is_empty(),
+        "rejected receipt keys must not enqueue transport requests"
+    );
+
+    // P2-3: LogoutAndPurge must clear residual last_capability_request / last_capability_operation_id.
+    let exec_resp = session.dispatch_json(
+        &serde_json::to_string(&IosAction::CapabilityV2Execute {
+            extension_id: "ext.logout-test".to_owned(),
+            capability: "chat.message.translate".to_owned(),
+            payload_json: r#"{"messageText":"Confidential"}"#.to_owned(),
+            message_id: Some("msg-secret".to_owned()),
+        })
+        .unwrap(),
+    );
+    assert!(exec_resp.ok);
+    let poll_exec = session.poll_transport_requests();
+    let req_exec = poll_exec.requests.last().expect("queued execute");
+    let body_exec: serde_json::Value =
+        serde_json::from_str(req_exec.body.as_deref().unwrap()).unwrap();
+    let prev_op_id = body_exec["idempotencyKey"].as_str().unwrap().to_owned();
+    assert_eq!(
+        req_exec.headers.get("Idempotency-Key").map(String::as_str),
+        Some(prev_op_id.as_str())
+    );
+
+    let logout_resp = session.dispatch_json(
+        &serde_json::to_string(&IosAction::LogoutAndPurge {
+            reason: Some("test_logout".to_owned()),
+        })
+        .unwrap(),
+    );
+    assert!(logout_resp.ok);
+    assert!(session.customization_v2.pending_confirmation.is_none());
+
+    // Submitting a stale 409 challenge from before logout must be ignored and must not resurrect state.
+    let stale_ch = serde_json::json!({
+        "error": "USER_CONFIRMATION_REQUIRED",
+        "confirmationChallenge": {
+            "challengeId": "chg-stale-after-logout",
+            "extensionId": "ext.logout-test",
+            "capabilityId": "chat.message.translate",
+            "artifactSha256": "a".repeat(64),
+            "payloadSha256": "b".repeat(64),
+            "expiresAt": "2026-12-10T23:00:00Z",
+            "summary": "Stale challenge"
+        }
+    });
+    let _ = session.submit_transport_response(client_app_ios::IosTransportResponse {
+        identity: Some(req_exec.identity.clone()),
+        generation: req_exec.generation,
+        session_epoch: Some(req_exec.session_epoch),
+        request_id: req_exec.request_id.clone(),
+        status: 409,
+        headers: Default::default(),
+        body: Some(stale_ch.to_string()),
+        error: None,
+    });
+    let _ = session.poll_events();
+    assert!(
+        session.customization_v2.pending_confirmation.is_none(),
+        "stale challenge after LogoutAndPurge must not populate pending_confirmation"
+    );
 }

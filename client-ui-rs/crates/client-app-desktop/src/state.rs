@@ -841,6 +841,10 @@ impl DesktopAppState {
                     format!("Downloaded artifact '{artifact_id}' ({byte_length} bytes).");
             }
             BridgeEvent::LoggedOut { .. } => {
+                self.studio_v2.purge_on_logout();
+                self.platform_v2_shell.form_store.clear();
+                self.platform_v2_shell.scoped_surface_states.clear();
+                self.platform_v2_shell.message_scoped_bindings.clear();
                 self.status_notice = "Signed out.".to_string();
             }
         }
@@ -996,6 +1000,10 @@ impl DesktopAppState {
             Effect::PurgeSecretStore => {
                 self.last_bearer_token = None;
                 self.chat_ui.login_token.clear();
+                self.studio_v2.purge_on_logout();
+                self.platform_v2_shell.form_store.clear();
+                self.platform_v2_shell.scoped_surface_states.clear();
+                self.platform_v2_shell.message_scoped_bindings.clear();
             }
             Effect::PurgeKvPrefix { .. } => {
                 self.selected_space_id = None;
@@ -1045,6 +1053,10 @@ impl DesktopAppState {
         self.studio_panel.last_generate = None;
         self.studio_panel.last_preview = None;
         self.studio_panel.proposal_approved = false;
+        self.studio_v2.purge_on_logout();
+        self.platform_v2_shell.form_store.clear();
+        self.platform_v2_shell.scoped_surface_states.clear();
+        self.platform_v2_shell.message_scoped_bindings.clear();
         self.virtualizer
             .sync_messages(&self.messages, self.last_content_w);
     }
@@ -1553,8 +1565,9 @@ impl DesktopAppState {
                             s.actions
                                 .iter()
                                 .find(|a| {
-                                    a.capability.as_deref() == Some(capability_id.as_str())
-                                        || a.id == capability_id
+                                    a.id == capability_id
+                                        || a.capability.as_deref() == Some(capability_id.as_str())
+                                        || a.target.as_deref() == Some(capability_id.as_str())
                                 })
                                 .map(|a| (s.surface_id.as_str(), a.clone()))
                         })
@@ -1597,8 +1610,12 @@ impl DesktopAppState {
                         action_ctx.composer_text = Some(self.core.chat.draft_text.clone());
                     }
 
+                    let resolved_cap_id = action_def
+                        .as_ref()
+                        .and_then(|a| a.capability.as_deref().or(a.target.as_deref()))
+                        .unwrap_or(capability_id.as_str());
                     match client_core::resolve_capability_execution_target(
-                        &capability_id,
+                        resolved_cap_id,
                         action_def.as_ref(),
                         &action_ctx,
                     ) {
@@ -1689,9 +1706,11 @@ impl DesktopAppState {
                             command: crate::studio_panel::StudioV2Command::ConfirmCapability {
                                 challenge: confirmed.challenge,
                                 original_payload: confirmed.original_payload,
-                                original_idempotency_key: stable_op_id,
+                                original_idempotency_key: stable_op_id.clone(),
                                 confirm_idempotency_key: confirm_idem,
                                 message_scope_key: confirmed.message_scope_key,
+                                confirmation_generation: Some(confirmed.confirmation_generation),
+                                operation_id: Some(stable_op_id),
                             },
                         });
                     }

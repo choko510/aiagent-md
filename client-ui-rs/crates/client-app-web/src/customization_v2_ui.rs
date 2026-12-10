@@ -452,6 +452,10 @@ fn render_web_declarative_node_single(
         .message_id
         .map(|m| format!(r#" data-v2-message-id="{}""#, escape_html(m)))
         .unwrap_or_default();
+    let scope_key_attr = rctx
+        .message_scope
+        .map(|s| format!(r#" data-v2-scope-key="{}""#, escape_html(s)))
+        .unwrap_or_default();
     let field_name = declarative_field_name(node);
     let field_attr = escape_html(&field_name);
     let stored_val = rctx.form_store.and_then(|fs| {
@@ -463,7 +467,7 @@ fn render_web_declarative_node_single(
         )
     });
     let common_ctrl_attrs = format!(
-        r#"data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-v2-ext="{ext_attr}" data-ext-id="{ext_attr}" data-v2-node-id="{id_attr}" data-v2-field-name="{field_attr}"{action_id_attr}{msg_attr}"#
+        r#"data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-v2-ext="{ext_attr}" data-ext-id="{ext_attr}" data-v2-node-id="{id_attr}" data-v2-field-name="{field_attr}"{action_id_attr}{msg_attr}{scope_key_attr}"#
     );
 
     match node.kind {
@@ -689,7 +693,7 @@ fn render_web_declarative_node_single(
             };
             let _ = write!(
                 out,
-                r#"<button type="{btn_type}" class="cui-button cui-button-{variant} cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}" data-v2-node-id="{id_attr}"{action_id_attr}{msg_attr}{disabled}>{}</button>"#,
+                r#"<button type="{btn_type}" class="cui-button cui-button-{variant} cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}" data-v2-node-id="{id_attr}"{action_id_attr}{msg_attr}{scope_key_attr}{disabled}>{}</button>"#,
                 escape_html(label)
             );
         }
@@ -784,7 +788,7 @@ fn render_web_declarative_node_single(
             let submit_text = if submit.is_empty() { "Submit" } else { submit };
             let _ = write!(
                 out,
-                r#"<form class="cui-form" data-node-id="{id_attr}" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}" data-v2-node-id="{id_attr}"{action_id_attr}{msg_attr}>"#
+                r#"<form class="cui-form" data-node-id="{id_attr}" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}" data-v2-node-id="{id_attr}"{action_id_attr}{msg_attr}{scope_key_attr}>"#
             );
             render_web_declarative_children(
                 node,
@@ -799,7 +803,7 @@ fn render_web_declarative_node_single(
             );
             let _ = write!(
                 out,
-                r#"<button type="submit" class="cui-button cui-button-primary cui-touch-target v2-touch-44" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}" data-v2-node-id="{id_attr}-submit"{action_id_attr}{msg_attr}>{}</button></form>"#,
+                r#"<button type="submit" class="cui-button cui-button-primary cui-touch-target v2-touch-44" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}" data-v2-node-id="{id_attr}-submit"{action_id_attr}{msg_attr}{scope_key_attr}>{}</button></form>"#,
                 escape_html(submit_text)
             );
         }
@@ -823,7 +827,7 @@ fn render_web_declarative_node_single(
                         .unwrap_or(tid);
                     let _ = write!(
                         out,
-                        r#"<button type="button" role="tab" class="cui-tab cui-touch-target v2-touch-44" data-tab-id="{}" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}"{action_id_attr}>{}</button>"#,
+                        r#"<button type="button" role="tab" class="cui-tab cui-touch-target v2-touch-44" data-tab-id="{}" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}"{action_id_attr}{msg_attr}{scope_key_attr}>{}</button>"#,
                         escape_html(tid),
                         escape_html(lbl)
                     );
@@ -2171,10 +2175,20 @@ impl WebCustomizationV2Runtime {
     /// while skipping any protected target IDs.
     #[must_use]
     pub fn render_slot_for_anchor(&self, slot: SlotId) -> String {
+        self.render_slot_for_anchor_timed(slot).0
+    }
+
+    fn render_slot_for_anchor_timed(
+        &self,
+        slot: SlotId,
+    ) -> (String, Vec<(String, f64, usize, usize)>) {
         let slot_name = escape_html(slot.as_str());
         if self.safe_mode.safe_mode_active {
-            return format!(
-                r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="true" data-safe-mode="true" role="region" aria-label="Slot {slot_name}"></section>"#
+            return (
+                format!(
+                    r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="true" data-safe-mode="true" role="region" aria-label="Slot {slot_name}"></section>"#
+                ),
+                Vec::new(),
             );
         }
 
@@ -2190,11 +2204,15 @@ impl WebCustomizationV2Runtime {
 
         if let Some(last_mut) = slot_mutations.last() {
             if last_mut.op == WebHostMutationOp::Hide {
-                return format!(
-                    r#"<section class="v2-slot" data-slot="{slot_name}" data-host-mutated="hide" hidden role="region" aria-label="Slot {slot_name}"></section>"#
+                return (
+                    format!(
+                        r#"<section class="v2-slot" data-slot="{slot_name}" data-host-mutated="hide" hidden role="region" aria-label="Slot {slot_name}"></section>"#
+                    ),
+                    Vec::new(),
                 );
             }
             if last_mut.op == WebHostMutationOp::Replace {
+                let ext_t0 = monotonic_now_ms();
                 let ext = escape_html(&last_mut.extension_id);
                 let label = escape_html(
                     last_mut
@@ -2202,8 +2220,13 @@ impl WebCustomizationV2Runtime {
                         .as_deref()
                         .unwrap_or("Replaced slot content"),
                 );
-                return format!(
+                let html = format!(
                     r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="false" data-host-mutated="replace" role="region" aria-label="Slot {slot_name}"><div class="v2-host-mutation" data-v2-ext="{ext}" data-host-op="replace"><span class="v2-provenance-badge">[Extension: {ext}]</span><span>{label}</span></div></section>"#
+                );
+                let ext_html_ms = (monotonic_now_ms() - ext_t0).max(0.0);
+                return (
+                    html,
+                    vec![(last_mut.extension_id.clone(), ext_html_ms, 1, 0)],
                 );
             }
         }
@@ -2224,15 +2247,17 @@ impl WebCustomizationV2Runtime {
             }
         }
 
-        let base_html = self.render_slot_with_bindings_and_watchdog(slot, &plan_owned, None);
+        let (base_html, mut per_ext_timings) =
+            self.render_slot_with_bindings_and_watchdog_timed(slot, &plan_owned, None);
         if slot_mutations.is_empty() {
-            return base_html;
+            return (base_html, per_ext_timings);
         }
 
         let mut inserts = String::new();
         let mut appends = String::new();
         let mut has_move = false;
         for m in &slot_mutations {
+            let mut_t0 = monotonic_now_ms();
             let ext = escape_html(&m.extension_id);
             let label = escape_html(m.payload_label.as_deref().unwrap_or(&m.target_id));
             match m.op {
@@ -2240,11 +2265,31 @@ impl WebCustomizationV2Runtime {
                     inserts.push_str(&format!(
                         r#"<div class="v2-host-mutation" data-v2-ext="{ext}" data-host-op="insert"><span class="v2-provenance-badge">[Extension: {ext}]</span><span>{label}</span></div>"#
                     ));
+                    let mut_ms = (monotonic_now_ms() - mut_t0).max(0.0);
+                    if let Some(existing) = per_ext_timings
+                        .iter_mut()
+                        .find(|(id, _, _, _)| id == &m.extension_id)
+                    {
+                        existing.1 += mut_ms;
+                        existing.2 += 1;
+                    } else {
+                        per_ext_timings.push((m.extension_id.clone(), mut_ms, 1, 0));
+                    }
                 }
                 WebHostMutationOp::Append => {
                     appends.push_str(&format!(
                         r#"<div class="v2-host-mutation" data-v2-ext="{ext}" data-host-op="append"><span class="v2-provenance-badge">[Extension: {ext}]</span><span>{label}</span></div>"#
                     ));
+                    let mut_ms = (monotonic_now_ms() - mut_t0).max(0.0);
+                    if let Some(existing) = per_ext_timings
+                        .iter_mut()
+                        .find(|(id, _, _, _)| id == &m.extension_id)
+                    {
+                        existing.1 += mut_ms;
+                        existing.2 += 1;
+                    } else {
+                        per_ext_timings.push((m.extension_id.clone(), mut_ms, 1, 0));
+                    }
                 }
                 WebHostMutationOp::Move => {
                     has_move = true;
@@ -2271,7 +2316,7 @@ impl WebCustomizationV2Runtime {
         {
             out.insert_str(close_pos, &appends);
         }
-        out
+        (out, per_ext_timings)
     }
 
     pub fn set_viewport_width_px(&mut self, width_px: u32) {
@@ -2473,18 +2518,9 @@ impl WebCustomizationV2Runtime {
         if self.safe_mode.safe_mode_active {
             return self.render_slot_for_anchor(slot);
         }
-        let has_slot_mutations = self.host_mutations.iter().any(|m| {
-            !Self::is_protected_host_target(&m.target_id)
-                && (m.target_id == slot.as_str()
-                    || m.target_id.starts_with(&format!("{}.", slot.as_str())))
-        });
-        if has_slot_mutations {
-            return self.render_slot_for_anchor(slot);
-        }
 
         let frame_t0 = monotonic_now_ms();
-        let (html, per_ext_timings) =
-            self.render_slot_with_bindings_and_watchdog_timed(slot, &self.composition_plan, None);
+        let (html, per_ext_timings) = self.render_slot_for_anchor_timed(slot);
         let frame_ms = (monotonic_now_ms() - frame_t0).max(0.0);
 
         for (ext_id, ir_or_html_ms, nodes, expr_ops) in per_ext_timings {

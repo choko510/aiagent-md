@@ -506,6 +506,16 @@ impl WebAppController {
 
     /// Dispatches a `client_core::Action` through the shared pure reducer.
     pub fn dispatch(&mut self, action: Action) -> Vec<Effect> {
+        let is_logout_or_switch = matches!(
+            action,
+            Action::LogoutAndPurge { .. }
+                | Action::AuthFailed { .. }
+                | Action::SwitchAccountOrWorkspace { .. }
+        );
+        let is_login_succeeded = matches!(action, Action::LoginSucceeded { .. });
+        let prev_session_epoch = self.state.session.scope.session_epoch;
+        let prev_account = self.state.session.scope.account_id.clone();
+        let prev_workspace = self.state.session.scope.workspace_id.clone();
         if matches!(
             action,
             Action::SelectChannel { .. }
@@ -522,6 +532,16 @@ impl WebAppController {
             self.note_error = None;
         }
         let effects = reduce(&mut self.state, action);
+        let session_identity_changed = is_login_succeeded
+            && ((prev_account.is_some() && prev_account != self.state.session.scope.account_id)
+                || (prev_workspace.is_some()
+                    && prev_workspace != self.state.session.scope.workspace_id));
+        if session_identity_changed {
+            self.state.session.scope.bump_session_epoch();
+        }
+        if is_logout_or_switch || self.state.session.scope.session_epoch != prev_session_epoch {
+            self.customization_v2.purge_on_logout();
+        }
         // Enforce CUI-T18 invariant even if any external state attempted mutation.
         self.state.studio.wasm_enabled = false;
         self.state.session.capabilities.wasm_guest_enabled = false;
@@ -5397,7 +5417,17 @@ mod wasm_entry {
         primary: &str,
         fallbacks: &[&str],
     ) -> Option<String> {
+        // Check `primary` on `el` and all ancestors first before falling back to `fallbacks`.
         if let Some(v) = el.get_attribute(primary).filter(|s| !s.trim().is_empty()) {
+            return Some(v);
+        }
+        let primary_sel = format!("[{primary}]");
+        if let Some(v) = el
+            .closest(&primary_sel)
+            .ok()
+            .flatten()
+            .and_then(|anc| anc.get_attribute(primary).filter(|s| !s.trim().is_empty()))
+        {
             return Some(v);
         }
         for fb in fallbacks {
@@ -5405,19 +5435,18 @@ mod wasm_entry {
                 return Some(v);
             }
         }
-        let mut selectors = vec![format!("[{primary}]")];
-        for fb in fallbacks {
-            selectors.push(format!("[{fb}]"));
+        if fallbacks.is_empty() {
+            return None;
         }
-        let sel = selectors.join(", ");
+        let sel = fallbacks
+            .iter()
+            .map(|fb| format!("[{fb}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
         el.closest(&sel).ok().flatten().and_then(|anc| {
-            anc.get_attribute(primary)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    fallbacks
-                        .iter()
-                        .find_map(|fb| anc.get_attribute(fb).filter(|s| !s.trim().is_empty()))
-                })
+            fallbacks
+                .iter()
+                .find_map(|fb| anc.get_attribute(fb).filter(|s| !s.trim().is_empty()))
         })
     }
 

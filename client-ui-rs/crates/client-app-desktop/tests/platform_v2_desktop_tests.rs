@@ -434,6 +434,8 @@ fn r10_fix_b_desktop_p2_2_hydrates_candidates_from_active_snapshot_manifests() {
                 "manifests": [sample_manifest]
             }
         }),
+        confirmation_generation: None,
+        operation_id: None,
     });
 
     assert_eq!(ctrl.config_revision, 7);
@@ -529,6 +531,8 @@ fn r11_desktop_consent_challenge_per_message_scoping_and_watchdog_telemetry() {
             },
             "payload": {"chatId": "chat-42"}
         }),
+        confirmation_generation: None,
+        operation_id: None,
     });
     let pending = ctrl
         .pending_capability_confirmation
@@ -640,6 +644,8 @@ fn r12_desktop_confirmation_guard_form_store_and_multi_extension_watchdog() {
     ctrl.apply_server_outcome(&StudioV2CommandOutcome {
         operation: "capability.confirmation_required".to_string(),
         payload: ch1,
+        confirmation_generation: None,
+        operation_id: None,
     });
     let active = ctrl
         .pending_capability_confirmation
@@ -668,6 +674,8 @@ fn r12_desktop_confirmation_guard_form_store_and_multi_extension_watchdog() {
     ctrl.apply_server_outcome(&StudioV2CommandOutcome {
         operation: "capability.confirmation_required".to_string(),
         payload: ch2,
+        confirmation_generation: None,
+        operation_id: None,
     });
     assert_eq!(
         ctrl.pending_capability_confirmation
@@ -748,4 +756,409 @@ fn r12_desktop_confirmation_guard_form_store_and_multi_extension_watchdog() {
     }
     assert!(shell.watchdog.is_extension_quarantined("ext.context-meter"));
     assert!(!shell.watchdog.is_extension_quarantined("ext.quick-prompts"));
+}
+
+#[test]
+fn r12_fix_p1_1_desktop_confirmation_generation_stale_async_background_and_logout_purge() {
+    use client_app_desktop::studio_panel::{DesktopStudioV2Controller, StudioV2CommandOutcome};
+    use client_ui_model::MessageExtensionScopeKey;
+
+    let mut ctrl = DesktopStudioV2Controller::new_with_reference_extensions();
+
+    // 1. Open confirmation A (gen 1) -> begin confirm -> cancel -> open confirmation B (gen 3)
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.confirmation_required".to_string(),
+        payload: serde_json::json!({
+            "challenge": {
+                "challengeId": "chg-a",
+                "extensionId": "ext.alpha",
+                "capabilityId": "chat.messages.send",
+                "artifactSha256": "a".repeat(64),
+                "payloadSha256": "b".repeat(64),
+                "expiresAt": "2026-12-10T23:00:00Z",
+                "summary": "Action A",
+                "operationId": "op-a"
+            },
+            "originalPayload": {"text": "alpha"},
+            "originalIdempotencyKey": "op-a"
+        }),
+        confirmation_generation: None,
+        operation_id: Some("op-a".to_string()),
+    });
+    let gen_a = ctrl
+        .pending_capability_confirmation
+        .as_ref()
+        .expect("conf A open")
+        .confirmation_generation;
+    let _ = ctrl
+        .begin_confirm_pending_capability(gen_a)
+        .expect("begin A");
+    let _ = ctrl.cancel_pending_confirmation();
+    assert!(ctrl.pending_capability_confirmation.is_none());
+
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.confirmation_required".to_string(),
+        payload: serde_json::json!({
+            "challenge": {
+                "challengeId": "chg-b",
+                "extensionId": "ext.beta",
+                "capabilityId": "chat.context.compact",
+                "artifactSha256": "c".repeat(64),
+                "payloadSha256": "d".repeat(64),
+                "expiresAt": "2026-12-10T23:00:00Z",
+                "summary": "Action B",
+                "operationId": "op-b"
+            },
+            "originalPayload": {"chatId": "chat-2"},
+            "originalIdempotencyKey": "op-b"
+        }),
+        confirmation_generation: None,
+        operation_id: Some("op-b".to_string()),
+    });
+    let gen_b = ctrl
+        .pending_capability_confirmation
+        .as_ref()
+        .expect("conf B open")
+        .confirmation_generation;
+    assert!(gen_b > gen_a);
+
+    // 2. Stale async response A returns -> MUST NOT dismiss confirmation B or write bindings
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.execute".to_string(),
+        payload: serde_json::json!({
+            "status": "ok",
+            "extensionId": "ext.alpha",
+            "capabilityId": "chat.messages.send",
+            "operationId": "op-a",
+            "output": {"stale": true}
+        }),
+        confirmation_generation: Some(gen_a),
+        operation_id: Some("op-a".to_string()),
+    });
+    assert_eq!(
+        ctrl.pending_capability_confirmation
+            .as_ref()
+            .expect("conf B must remain open")
+            .challenge
+            .challenge_id,
+        "chg-b"
+    );
+    assert!(
+        !ctrl.extension_data_models.contains_key("ext.alpha"),
+        "stale confirm outcome A must not mutate bindings"
+    );
+
+    // 3. Unrelated background read-only capability.execute (confirmation_generation: None)
+    // MUST NOT dismiss confirmation B, while still reflecting its own output
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.execute".to_string(),
+        payload: serde_json::json!({
+            "status": "ok",
+            "extensionId": "ext.bg-reader",
+            "capabilityId": "chat.context.read",
+            "operationId": "bg-read-1",
+            "output": {"tokensUsed": 420}
+        }),
+        confirmation_generation: None,
+        operation_id: Some("bg-read-1".to_string()),
+    });
+    assert_eq!(
+        ctrl.pending_capability_confirmation
+            .as_ref()
+            .expect("conf B must survive background capability.execute")
+            .challenge
+            .challenge_id,
+        "chg-b"
+    );
+
+    // 4. Begin confirm B -> unrelated / mismatched errors MUST NOT clear in_flight
+    let _ = ctrl
+        .begin_confirm_pending_capability(gen_b)
+        .expect("begin B");
+    assert!(ctrl.confirmation_guard.is_in_flight());
+    ctrl.apply_server_error("unrelated studio error");
+    assert!(
+        ctrl.confirmation_guard.is_in_flight(),
+        "generic apply_server_error without matching gen/op_id must not clear in_flight"
+    );
+    ctrl.apply_server_error_with_context("stale err A", Some(gen_a), Some("op-a"));
+    assert!(ctrl.confirmation_guard.is_in_flight());
+    ctrl.apply_server_error_with_context("wrong op", Some(gen_b), Some("op-wrong"));
+    assert!(ctrl.confirmation_guard.is_in_flight());
+
+    // Matching gen B + op B fails in_flight so user can retry or cancel
+    ctrl.apply_server_error_with_context("transient timeout", Some(gen_b), Some("op-b"));
+    assert!(!ctrl.confirmation_guard.is_in_flight());
+    assert!(ctrl.pending_capability_confirmation.is_some());
+    assert!(
+        !ctrl
+            .pending_capability_confirmation
+            .as_ref()
+            .unwrap()
+            .in_flight
+    );
+
+    // 5. Re-confirm B and complete with matching gen B + op B
+    let _ = ctrl
+        .begin_confirm_pending_capability(gen_b)
+        .expect("retry begin B");
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.execute".to_string(),
+        payload: serde_json::json!({
+            "status": "ok",
+            "extensionId": "ext.beta",
+            "capabilityId": "chat.context.compact",
+            "operationId": "op-b",
+            "output": {"compacted": true}
+        }),
+        confirmation_generation: Some(gen_b),
+        operation_id: Some("op-b".to_string()),
+    });
+    assert!(ctrl.pending_capability_confirmation.is_none());
+    assert!(!ctrl.confirmation_guard.active().is_some());
+
+    // 6. purge_on_logout clears pending confirmation, guard, extension_data_models, and message_scoped_bindings
+    ctrl.apply_server_outcome(&StudioV2CommandOutcome {
+        operation: "capability.confirmation_required".to_string(),
+        payload: serde_json::json!({
+            "challenge": {
+                "challengeId": "chg-logout",
+                "extensionId": "ext.gamma",
+                "capabilityId": "chat.messages.send",
+                "artifactSha256": "e".repeat(64),
+                "payloadSha256": "f".repeat(64),
+                "expiresAt": "2026-12-10T23:00:00Z",
+                "summary": "Before logout",
+                "operationId": "op-logout"
+            },
+            "originalPayload": {},
+            "originalIdempotencyKey": "op-logout"
+        }),
+        confirmation_generation: None,
+        operation_id: Some("op-logout".to_string()),
+    });
+    ctrl.extension_data_models
+        .entry("ext.gamma".to_string())
+        .or_default()
+        .insert("k".to_string(), serde_json::json!("v"));
+    ctrl.message_scoped_bindings
+        .entry("ext.gamma".to_string())
+        .or_default()
+        .entry(MessageExtensionScopeKey::new(1, "chat-1", "msg-1"))
+        .or_default()
+        .insert("translated".to_string(), serde_json::json!("hello"));
+
+    assert!(ctrl.pending_capability_confirmation.is_some());
+    assert!(ctrl.confirmation_guard.active().is_some());
+    ctrl.purge_on_logout();
+    assert!(ctrl.pending_capability_confirmation.is_none());
+    assert!(!ctrl.confirmation_guard.active().is_some());
+    assert!(ctrl.extension_data_models.is_empty());
+    assert!(ctrl.message_scoped_bindings.is_empty());
+}
+
+#[test]
+fn r12_fix_p1_2_desktop_arbitrary_custom_action_id_nested_containers_and_bind_prop() {
+    use client_app_desktop::shell::{DesktopPlatformV2ShellState, render_desktop_slot};
+    use client_core::{
+        CapabilityExecutionTarget, CompatibilityEngine, CompositionContext, ExtensionCandidate,
+        resolve_capability_execution_target,
+    };
+    use client_ui_model::{ActionExecutionContext, ManifestV2, SlotId};
+
+    let manifest: ManifestV2 = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 2,
+        "extensionId": "ext.r12-desktop-custom",
+        "publisher": "test-pub",
+        "version": "1.0.0",
+        "tier": 2,
+        "catalogId": "core-v2",
+        "platforms": ["desktop"],
+        "capabilities": ["chat.messages.send"],
+        "contributions": [{
+            "id": "contrib_dual_dispatch",
+            "slot": "home.widgets",
+            "priority": 100,
+            "surfaceId": "surf_dual_dispatch",
+            "provenanceDisplayName": "Desktop Custom Dual-Form Dispatcher"
+        }],
+        "surfaces": [{
+            "schemaVersion": 2,
+            "surfaceId": "surf_dual_dispatch",
+            "catalog": "core-v2",
+            "revision": 1,
+            "fallbackText": "Dual Form Dispatch",
+            "title": "Dual Form Dispatch",
+            "root": "root_col",
+            "nodes": [
+                {
+                    "id": "root_col",
+                    "kind": "Column",
+                    "children": ["form_primary", "form_secondary"]
+                },
+                {
+                    "id": "form_primary",
+                    "kind": "Form",
+                    "props": { "actionId": "act_send_primary", "submitLabel": "Send Primary" },
+                    "children": ["primary_card"]
+                },
+                {
+                    "id": "primary_card",
+                    "kind": "Card",
+                    "props": { "title": "Primary" },
+                    "children": ["primary_row"]
+                },
+                {
+                    "id": "primary_row",
+                    "kind": "Row",
+                    "children": ["primary_text_node"]
+                },
+                {
+                    "id": "primary_text_node",
+                    "kind": "TextInput",
+                    "props": { "label": "Message", "bind": "/local/text" }
+                },
+                {
+                    "id": "form_secondary",
+                    "kind": "Form",
+                    "props": { "submitActionId": "act_send_secondary", "submitLabel": "Send Secondary" },
+                    "children": ["secondary_col"]
+                },
+                {
+                    "id": "secondary_col",
+                    "kind": "Column",
+                    "children": ["secondary_text_node"]
+                },
+                {
+                    "id": "secondary_text_node",
+                    "kind": "TextInput",
+                    "props": { "label": "Message 2", "fieldName": "text" }
+                }
+            ],
+            "actions": [
+                {
+                    "id": "act_send_primary",
+                    "label": "Send Primary",
+                    "kind": "SubmitForm",
+                    "tier": "Tier3Confirm",
+                    "capability": "chat.messages.send"
+                },
+                {
+                    "id": "act_send_secondary",
+                    "label": "Send Secondary",
+                    "kind": "SubmitForm",
+                    "tier": "Tier3Confirm",
+                    "target": "chat.messages.send"
+                }
+            ]
+        }]
+    }))
+    .expect("custom manifest deserializes");
+
+    let cand = ExtensionCandidate::from_manifest(
+        "rel-desk-custom-1".to_string(),
+        "a".repeat(64),
+        manifest,
+        true,
+    );
+    let mut shell = DesktopPlatformV2ShellState {
+        candidates: vec![cand.clone()],
+        composition_plan: CompatibilityEngine::compose(
+            std::slice::from_ref(&cand),
+            &CompositionContext {
+                platform: "desktop".to_string(),
+                viewport_width_px: 1280,
+                ..CompositionContext::default()
+            },
+        ),
+        ..Default::default()
+    };
+
+    // Populate user-typed text into SurfaceV2RenderState for both deeply nested inputs
+    let scoped_state = shell
+        .scoped_surface_states
+        .entry("surf_dual_dispatch:ext.r12-desktop-custom:".to_string())
+        .or_default();
+    scoped_state.text_values.insert(
+        "primary_text_node".to_string(),
+        "Primary payload text".to_string(),
+    );
+    scoped_state.text_values.insert(
+        "secondary_text_node".to_string(),
+        "Secondary payload text".to_string(),
+    );
+
+    // Render slot -> triggers sync_surface_state_to_form_store across nested Column/Card/Row
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = render_desktop_slot(ui, &mut shell, SlotId::HomeWidgets);
+    });
+    out.textures_delta.clear();
+
+    // Verify zero cross-talk and proper `bind: "/local/text"` + `fieldName: "text"` extraction
+    let primary_inputs = shell.collect_scoped_form_inputs(
+        "surf_dual_dispatch",
+        "ext.r12-desktop-custom",
+        Some("act_send_primary"),
+        None,
+    );
+    let secondary_inputs = shell.collect_scoped_form_inputs(
+        "surf_dual_dispatch",
+        "ext.r12-desktop-custom",
+        Some("act_send_secondary"),
+        None,
+    );
+    assert_eq!(
+        primary_inputs.get("text"),
+        Some(&serde_json::json!("Primary payload text"))
+    );
+    assert_eq!(
+        secondary_inputs.get("text"),
+        Some(&serde_json::json!("Secondary payload text"))
+    );
+
+    // Verify actionId -> resolved capability ID (both `capability` and `target`) succeeds
+    let surface = &cand.manifest.surfaces[0];
+    for (triggered_action_id, expected_text, inputs) in [
+        ("act_send_primary", "Primary payload text", primary_inputs),
+        (
+            "act_send_secondary",
+            "Secondary payload text",
+            secondary_inputs,
+        ),
+    ] {
+        let action_def = surface.actions.iter().find(|a| {
+            a.id == triggered_action_id
+                || a.capability.as_deref() == Some(triggered_action_id)
+                || a.target.as_deref() == Some(triggered_action_id)
+        });
+        let resolved_cap_id = action_def
+            .and_then(|a| a.capability.as_deref().or(a.target.as_deref()))
+            .unwrap_or(triggered_action_id);
+        assert_eq!(resolved_cap_id, "chat.messages.send");
+
+        let act_ctx = ActionExecutionContext {
+            chat_id: Some("chat-desk-1".to_string()),
+            channel_id: Some("chat-desk-1".to_string()),
+            message_id: None,
+            message_text: None,
+            message_role: None,
+            composer_text: None,
+            form_inputs: inputs,
+            extension_local_state: Default::default(),
+        };
+        let target = resolve_capability_execution_target(resolved_cap_id, action_def, &act_ctx)
+            .expect("custom actionId must resolve to chat.messages.send");
+        match target {
+            CapabilityExecutionTarget::ServerCapability {
+                capability_id,
+                payload,
+                ..
+            } => {
+                assert_eq!(capability_id, "chat.messages.send");
+                assert_eq!(payload["text"], serde_json::json!(expected_text));
+            }
+            other => panic!("expected ServerCapability, got {other:?}"),
+        }
+    }
 }

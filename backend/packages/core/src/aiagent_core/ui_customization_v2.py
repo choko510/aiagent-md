@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import hmac
 import inspect
 import json
 import math
@@ -241,6 +242,8 @@ CAPABILITY_CONFIRMATION_MODES: dict[str, str] = {
 CONFIRMATION_CHALLENGE_TTL_S = 120.0
 CONFIRMATION_TOKEN_PREFIX = "v2c_"  # noqa: S105
 MAX_UNRESOLVED_OPERATIONS_PER_WORKSPACE = 64
+MAX_OPERATION_ID_LENGTH = 120
+IN_PROGRESS_RECONCILE_MIN_AGE_S = 30.0
 _UNRESOLVED_EXPIRES_AT_PG = "9999-12-31T00:00:00+00:00"
 _UNRESOLVED_STATES: frozenset[str] = frozenset({"IN_PROGRESS", "OUTCOME_UNKNOWN"})
 
@@ -274,6 +277,49 @@ def _requires_confirmation(capability_id: str) -> bool:
 
 def _token_sha256(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _auth_session_binding_matches(stored: Any, provided: str | None) -> bool:
+    if stored is None and provided is None:
+        return True
+    if isinstance(stored, str) and isinstance(provided, str):
+        return hmac.compare_digest(stored, provided)
+    return False
+
+
+def validate_operation_id(raw: Any, *, required: bool = False) -> str | None:
+    """Validate optional or required operationId / Idempotency-Key (1 <= len <= 120)."""
+    if raw is None:
+        if required:
+            raise UiCustomizationV2Error("INVALID_OPERATION_ID", 422, {"maxLength": MAX_OPERATION_ID_LENGTH})
+        return None
+    if not isinstance(raw, str):
+        raise UiCustomizationV2Error("INVALID_OPERATION_ID", 422, {"maxLength": MAX_OPERATION_ID_LENGTH})
+    trimmed = raw.strip()
+    if not trimmed:
+        if required:
+            raise UiCustomizationV2Error("INVALID_OPERATION_ID", 422, {"maxLength": MAX_OPERATION_ID_LENGTH})
+        return None
+    if len(trimmed) > MAX_OPERATION_ID_LENGTH:
+        raise UiCustomizationV2Error(
+            "INVALID_OPERATION_ID",
+            422,
+            {"maxLength": MAX_OPERATION_ID_LENGTH, "length": len(trimmed)},
+        )
+    return trimmed
+
+
+def _in_memory_record_age_s(rec: Mapping[str, Any]) -> float:
+    raw_ts = rec.get("updatedAt") or rec.get("createdAt")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(raw_ts.strip())
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return max(0.0, (datetime.now(UTC) - dt).total_seconds())
 
 
 def _sanitize_preview_text(text: str, *, max_len: int = 160) -> str:
@@ -2600,7 +2646,7 @@ class InMemoryUiCustomizationV2Store:
                 raise UiCustomizationV2Error("CONFIRMATION_ALREADY_USED", 409, {"challengeId": challenge_id})
             if exp_ts <= now:
                 raise UiCustomizationV2Error("CONFIRMATION_EXPIRED", 409, {"challengeId": challenge_id})
-            if rec.get("authSessionBinding") != auth_session_binding:
+            if not _auth_session_binding_matches(rec.get("authSessionBinding"), auth_session_binding):
                 raise UiCustomizationV2Error("CONFIRMATION_SESSION_MISMATCH", 409, {"challengeId": challenge_id})
             expected_fields = {
                 "extensionId": extension_id,
@@ -2685,7 +2731,7 @@ class InMemoryUiCustomizationV2Store:
                 raise UiCustomizationV2Error("CONFIRMATION_ALREADY_USED", 409)
             if exp_ts <= now:
                 raise UiCustomizationV2Error("CONFIRMATION_EXPIRED", 409)
-            if rec.get("authSessionBinding") != auth_session_binding:
+            if not _auth_session_binding_matches(rec.get("authSessionBinding"), auth_session_binding):
                 raise UiCustomizationV2Error("CONFIRMATION_SESSION_MISMATCH", 409)
             expected_fields = {
                 "extensionId": extension_id,
@@ -2766,14 +2812,17 @@ class InMemoryUiCustomizationV2Store:
             matched: tuple[dict[str, Any], float] | None = None
             if ext is not None:
                 matched = ws.idempotency_guards.get(f"{ext}:{key}"[:256])
-            elif key in ws.idempotency_guards:
-                matched = ws.idempotency_guards[key]
             else:
+                best_updated = ""
                 for gk, entry in ws.idempotency_guards.items():
-                    rec, _ = entry
-                    if rec.get("operationId") == key or (":" in gk and gk.split(":", 1)[1] == key):
-                        matched = entry
-                        break
+                    rec_c, _ = entry
+                    if gk == key or rec_c.get("operationId") == key or (":" in gk and gk.split(":", 1)[1] == key):
+                        upd_key = str(
+                            rec_c.get("updatedAt") or rec_c.get("completedAt") or rec_c.get("createdAt") or ""
+                        )
+                        if matched is None or upd_key >= best_updated:
+                            matched = entry
+                            best_updated = upd_key
             if matched is None:
                 return _format_operation_receipt(operation_key=key, rec=None)
             rec, exp_ts = matched
@@ -2962,7 +3011,10 @@ class InMemoryUiCustomizationV2Store:
         envelope: dict[str, Any] | None = None,
         downstream_ref: str | None = None,
         ttl_s: float = 86400.0,
+        min_in_progress_age_s: float = IN_PROGRESS_RECONCILE_MIN_AGE_S,
     ) -> dict[str, Any]:
+        if outcome not in ("COMPLETED", "RECONCILED_NOT_EXECUTED"):
+            raise UiCustomizationV2Error("INVALID_RECONCILIATION_OUTCOME", 422, {"outcome": outcome})
         now = time.time()
         now_iso = _now_iso()
         op_id = idempotency_key.strip()
@@ -2974,7 +3026,21 @@ class InMemoryUiCustomizationV2Store:
                 raise UiCustomizationV2Error(
                     "OPERATION_NOT_FOUND", 404, {"extensionId": extension_id, "operationId": op_id}
                 )
-            rec = copy.deepcopy(existing[0])
+            rec_orig, orig_exp_ts = existing
+            rec = copy.deepcopy(rec_orig)
+            current_state = str(rec.get("state") or "")
+            if current_state not in _UNRESOLVED_STATES:
+                is_expired = orig_exp_ts <= now
+                orig_exp_iso = (
+                    None if not math.isfinite(orig_exp_ts) else datetime.fromtimestamp(orig_exp_ts, tz=UTC).isoformat()
+                )
+                return _format_operation_receipt(
+                    operation_key=op_id,
+                    rec=rec,
+                    is_expired=is_expired,
+                    updated_at=str(rec.get("updatedAt") or "") or None,
+                    expires_at=orig_exp_iso,
+                )
             if outcome == "COMPLETED":
                 rec["state"] = "COMPLETED"
                 rec["reconciliationStatus"] = "RECONCILED_COMMITTED"
@@ -2995,22 +3061,33 @@ class InMemoryUiCustomizationV2Store:
                     updated_at=now_iso,
                     expires_at=datetime.fromtimestamp(exp_ts, tz=UTC).isoformat(),
                 )
-            if outcome == "RECONCILED_NOT_EXECUTED":
-                rec["state"] = "RECONCILED_NOT_EXECUTED"
-                rec["reconciliationStatus"] = "RECONCILED_NOT_EXECUTED"
-                rec["reconciledAt"] = now_iso
-                rec["updatedAt"] = now_iso
-                rec["downstreamCommitted"] = False
-                exp_ts = now + float(ttl_s)
-                ws.idempotency_guards[guard_key] = (rec, exp_ts)
-                return _format_operation_receipt(
-                    operation_key=op_id,
-                    rec=rec,
-                    is_expired=False,
-                    updated_at=now_iso,
-                    expires_at=datetime.fromtimestamp(exp_ts, tz=UTC).isoformat(),
-                )
-            raise UiCustomizationV2Error("INVALID_RECONCILIATION_OUTCOME", 422, {"outcome": outcome})
+            if current_state == "IN_PROGRESS" and min_in_progress_age_s > 0:
+                age_s = _in_memory_record_age_s(rec)
+                if age_s < float(min_in_progress_age_s):
+                    raise UiCustomizationV2Error(
+                        "OPERATION_STILL_IN_PROGRESS",
+                        409,
+                        {
+                            "extensionId": extension_id,
+                            "operationId": op_id,
+                            "ageSeconds": round(age_s, 3),
+                            "minAgeSeconds": float(min_in_progress_age_s),
+                        },
+                    )
+            rec["state"] = "RECONCILED_NOT_EXECUTED"
+            rec["reconciliationStatus"] = "RECONCILED_NOT_EXECUTED"
+            rec["reconciledAt"] = now_iso
+            rec["updatedAt"] = now_iso
+            rec["downstreamCommitted"] = False
+            exp_ts = now + float(ttl_s)
+            ws.idempotency_guards[guard_key] = (rec, exp_ts)
+            return _format_operation_receipt(
+                operation_key=op_id,
+                rec=rec,
+                is_expired=False,
+                updated_at=now_iso,
+                expires_at=datetime.fromtimestamp(exp_ts, tz=UTC).isoformat(),
+            )
 
     def release_idempotency(
         self,
@@ -4671,7 +4748,7 @@ class PostgresUiCustomizationV2Store:
                 raise UiCustomizationV2Error("CONFIRMATION_ALREADY_USED", 409, {"challengeId": challenge_id})
             if bool(row.get("is_expired")):
                 raise UiCustomizationV2Error("CONFIRMATION_EXPIRED", 409, {"challengeId": challenge_id})
-            if rec.get("authSessionBinding") != auth_session_binding:
+            if not _auth_session_binding_matches(rec.get("authSessionBinding"), auth_session_binding):
                 raise UiCustomizationV2Error("CONFIRMATION_SESSION_MISMATCH", 409, {"challengeId": challenge_id})
             expected_fields = {
                 "extensionId": extension_id,
@@ -4798,7 +4875,7 @@ class PostgresUiCustomizationV2Store:
                 raise UiCustomizationV2Error("CONFIRMATION_ALREADY_USED", 409)
             if bool(row.get("is_expired")):
                 raise UiCustomizationV2Error("CONFIRMATION_EXPIRED", 409)
-            if rec.get("authSessionBinding") != auth_session_binding:
+            if not _auth_session_binding_matches(rec.get("authSessionBinding"), auth_session_binding):
                 raise UiCustomizationV2Error("CONFIRMATION_SESSION_MISMATCH", 409)
             expected_fields = {
                 "extensionId": extension_id,
@@ -5010,6 +5087,21 @@ class PostgresUiCustomizationV2Store:
             pre_row = cur.fetchone()
             if pre_row is None:
                 cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"ui_v2_unresolved:{scope.tenant_id}:{scope.user_id}:{scope.workspace_id}",),
+                )
+                cur.execute(
+                    """
+                    SELECT payload_json
+                    FROM agent.ui_capability_runtime_guard
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                      AND guard_kind = 'idempotency' AND guard_key = %s
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, guard_key),
+                )
+                pre_row = cur.fetchone()
+            if pre_row is None:
+                cur.execute(
                     """
                     SELECT COUNT(*)::int AS cnt
                     FROM agent.ui_capability_runtime_guard
@@ -5199,7 +5291,10 @@ class PostgresUiCustomizationV2Store:
         envelope: dict[str, Any] | None = None,
         downstream_ref: str | None = None,
         ttl_s: float = 86400.0,
+        min_in_progress_age_s: float = IN_PROGRESS_RECONCILE_MIN_AGE_S,
     ) -> dict[str, Any]:
+        if outcome not in ("COMPLETED", "RECONCILED_NOT_EXECUTED"):
+            raise UiCustomizationV2Error("INVALID_RECONCILIATION_OUTCOME", 422, {"outcome": outcome})
         op_id = idempotency_key.strip()
         guard_key = f"{extension_id}:{op_id}"[:256]
         now_iso = _now_iso()
@@ -5207,7 +5302,8 @@ class PostgresUiCustomizationV2Store:
             self._set_owner_rls(cur, scope)
             cur.execute(
                 """
-                SELECT payload_json
+                SELECT payload_json, updated_at, expires_at, (expires_at <= now()) AS is_expired,
+                       EXTRACT(EPOCH FROM (now() - updated_at)) AS age_seconds
                 FROM agent.ui_capability_runtime_guard
                 WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
                   AND guard_kind = 'idempotency' AND guard_key = %s
@@ -5221,6 +5317,15 @@ class PostgresUiCustomizationV2Store:
                     "OPERATION_NOT_FOUND", 404, {"extensionId": extension_id, "operationId": op_id}
                 )
             rec = dict(row["payload_json"])
+            current_state = str(rec.get("state") or "")
+            if current_state not in _UNRESOLVED_STATES:
+                return _format_operation_receipt(
+                    operation_key=op_id,
+                    rec=rec,
+                    is_expired=bool(row.get("is_expired")),
+                    updated_at=_iso(row.get("updated_at")),
+                    expires_at=_iso(row.get("expires_at")),
+                )
             if outcome == "COMPLETED":
                 rec["state"] = "COMPLETED"
                 rec["reconciliationStatus"] = "RECONCILED_COMMITTED"
@@ -5232,14 +5337,26 @@ class PostgresUiCustomizationV2Store:
                     rec["downstreamRef"] = downstream_ref
                 if envelope is not None:
                     rec["envelope"] = copy.deepcopy(envelope)
-            elif outcome == "RECONCILED_NOT_EXECUTED":
+            else:
+                if current_state == "IN_PROGRESS" and min_in_progress_age_s > 0:
+                    raw_age = row.get("age_seconds")
+                    age_s = max(0.0, float(raw_age)) if raw_age is not None else 0.0
+                    if age_s < float(min_in_progress_age_s):
+                        raise UiCustomizationV2Error(
+                            "OPERATION_STILL_IN_PROGRESS",
+                            409,
+                            {
+                                "extensionId": extension_id,
+                                "operationId": op_id,
+                                "ageSeconds": round(age_s, 3),
+                                "minAgeSeconds": float(min_in_progress_age_s),
+                            },
+                        )
                 rec["state"] = "RECONCILED_NOT_EXECUTED"
                 rec["reconciliationStatus"] = "RECONCILED_NOT_EXECUTED"
                 rec["reconciledAt"] = now_iso
                 rec["updatedAt"] = now_iso
                 rec["downstreamCommitted"] = False
-            else:
-                raise UiCustomizationV2Error("INVALID_RECONCILIATION_OUTCOME", 422, {"outcome": outcome})
 
             cur.execute(
                 """
@@ -6238,9 +6355,11 @@ class CapabilityDispatcherV2:
         extension_id: str,
         idempotency_key: str,
         mark_not_executed_if_absent: bool = False,
+        min_in_progress_age_s: float = IN_PROGRESS_RECONCILE_MIN_AGE_S,
     ) -> dict[str, Any]:
         """Reconcile an IN_PROGRESS / OUTCOME_UNKNOWN operation against downstream side effects (R12-04)."""
-        op_id = idempotency_key.strip()
+        op_id = validate_operation_id(idempotency_key, required=True)
+        assert op_id is not None
         rec = self._get_idempotency_record(scope, extension_id=extension_id, idempotency_key=op_id)
         if rec is None:
             raise UiCustomizationV2Error(
@@ -6344,6 +6463,7 @@ class CapabilityDispatcherV2:
                     extension_id=extension_id,
                     idempotency_key=op_id,
                     outcome="RECONCILED_NOT_EXECUTED",
+                    min_in_progress_age_s=0.0 if proven_not_executed else min_in_progress_age_s,
                 )
             )
 
@@ -6366,6 +6486,7 @@ class CapabilityDispatcherV2:
         operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Step B (R11-01/R12-01): Verify challenge against live workspace head & active release, mint single-use token."""
+        norm_op_id = validate_operation_id(operation_id)
         if capability_id not in CAPABILITY_APPROVAL_TIERS or capability_id not in CANONICAL_CAPABILITY_IDS:
             raise UiCustomizationV2Error("CAPABILITY_FORBIDDEN", 403, {"capabilityId": capability_id})
         state, rel = self._authorize_execution(
@@ -6398,7 +6519,7 @@ class CapabilityDispatcherV2:
             config_revision=int(state["configRevision"]),
             revocation_epoch=int(state["revocationEpoch"]),
             auth_session_binding=auth_session_binding,
-            operation_id=operation_id.strip() if isinstance(operation_id, str) and operation_id.strip() else None,
+            operation_id=norm_op_id,
         )
         return dict(res)
 
@@ -6421,8 +6542,8 @@ class CapabilityDispatcherV2:
         if capability_id not in CAPABILITY_APPROVAL_TIERS or capability_id not in CANONICAL_CAPABILITY_IDS:
             raise UiCustomizationV2Error("CAPABILITY_FORBIDDEN", 403, {"capabilityId": capability_id})
 
-        norm_idem = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
-        norm_op = operation_id.strip() if isinstance(operation_id, str) and operation_id.strip() else None
+        norm_idem = validate_operation_id(idempotency_key)
+        norm_op = validate_operation_id(operation_id)
         if norm_idem is not None and norm_op is not None and norm_idem != norm_op:
             raise UiCustomizationV2Error(
                 "OPERATION_ID_MISMATCH",

@@ -712,6 +712,7 @@ fn r12_android_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchd
     assert_eq!(body0["payload"]["targetLang"], "ja");
     let initial_op_id = body0["idempotencyKey"].as_str().unwrap().to_owned();
     assert!(!initial_op_id.is_empty());
+    assert_eq!(req0["idempotencyKey"], initial_op_id);
 
     let ch_body = serde_json::json!({
         "error": "USER_CONFIRMATION_REQUIRED",
@@ -769,6 +770,7 @@ fn r12_android_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchd
 
     let reqs_c: serde_json::Value = serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
     let conf_req_id = reqs_c[0]["requestId"].as_str().unwrap();
+    assert_eq!(reqs_c[0]["idempotencyKey"], initial_op_id);
     let _ = deliver_v2_response_json(
         handle,
         &serde_json::json!({
@@ -786,6 +788,7 @@ fn r12_android_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchd
     let retry_body: serde_json::Value =
         serde_json::from_str(reqs_retry[0]["bodyJson"].as_str().unwrap()).unwrap();
     assert_eq!(retry_body["idempotencyKey"], initial_op_id);
+    assert_eq!(reqs_retry[0]["idempotencyKey"], initial_op_id);
     assert_eq!(retry_body["confirmationToken"], "tok-and-single-use");
 
     let rcpt_cmd: serde_json::Value = serde_json::from_str(&dispatch_json(
@@ -858,6 +861,155 @@ fn r12_android_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchd
         .unwrap();
     assert_eq!(heavy_status["quarantined"], true);
     assert_eq!(healthy_status["quarantined"], false);
+
+    destroy_session(handle);
+}
+
+#[test]
+fn r12_android_origin_switch_clears_customization_v2_and_receipt_validates_key() {
+    use client_app_android::{
+        create_session, deliver_v2_response_json, destroy_session, dispatch_json,
+        login_with_token_json, poll_v2_requests_json, render_skeleton_html,
+    };
+
+    let handle = create_session();
+    assert!(handle > 0);
+
+    // P2-1: FetchCapabilityReceiptV2 must fail closed on traversal / query-injection keys.
+    for bad_key in [
+        "",
+        "   ",
+        "../other?x=1",
+        "op/../../admin",
+        "op?foo=1",
+        "op#frag",
+    ] {
+        let resp: serde_json::Value = serde_json::from_str(&dispatch_json(
+            handle,
+            &serde_json::json!({
+                "type": "fetch_capability_receipt_v2",
+                "operation_key": bad_key
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(resp["ok"], false, "bad key '{bad_key}' must be rejected");
+    }
+    let queued_after_bad: serde_json::Value =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(queued_after_bad.as_array().unwrap().len(), 0);
+
+    // P1-3: Origin switch must clear pending confirmation modals and declarative form inputs.
+    let _ = login_with_token_json(handle, "https://origin-a.example.com", "tok-a");
+    let set_resp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "set_declarative_form_input_v2",
+            "surface_id": "surf-origin-a",
+            "extension_id": "ext.origin-test",
+            "node_id": "lang_select",
+            "field_name": "targetLang",
+            "action_id": "save_btn",
+            "message_id": "msg-origin-a",
+            "value_json": "\"fr\""
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(set_resp["ok"], true);
+
+    let exec_resp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "capability_v2_execute",
+            "extension_id": "ext.origin-test",
+            "capability": "chat.message.translate",
+            "payload_json": r#"{"surfaceId":"surf-origin-a","actionId":"save_btn","messageId":"msg-origin-a","messageText":"Hi"}"#
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(exec_resp["ok"], true);
+    let reqs: serde_json::Value = serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    let req_id = reqs[0]["requestId"].as_str().unwrap();
+    let body_before: serde_json::Value =
+        serde_json::from_str(reqs[0]["bodyJson"].as_str().unwrap()).unwrap();
+    assert_eq!(body_before["payload"]["targetLang"], "fr");
+
+    let ch_body = serde_json::json!({
+        "error": "USER_CONFIRMATION_REQUIRED",
+        "confirmationChallenge": {
+            "challengeId": "chg-origin-a-1",
+            "extensionId": "ext.origin-test",
+            "capabilityId": "chat.message.translate",
+            "artifactSha256": "a".repeat(64),
+            "payloadSha256": "b".repeat(64),
+            "expiresAt": "2026-12-10T23:00:00Z",
+            "summary": "Origin A action"
+        }
+    });
+    let deliv: serde_json::Value = serde_json::from_str(&deliver_v2_response_json(
+        handle,
+        &serde_json::json!({
+            "requestId": req_id,
+            "status": 409,
+            "bodyJson": ch_body.to_string()
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(deliv["ok"], true);
+    let html_before = render_skeleton_html(handle);
+    assert!(
+        html_before.contains("chg-origin-a-1"),
+        "pending confirmation modal should render before origin switch"
+    );
+
+    // Switch backend origin from Origin A -> Origin B.
+    let _ = login_with_token_json(handle, "https://origin-b.example.com", "tok-b");
+
+    // Confirmation modal and pending confirmation guard must be cleared.
+    let html_after = render_skeleton_html(handle);
+    assert!(
+        !html_after.contains("chg-origin-a-1"),
+        "origin switch must clear pending confirmation modal from rendered HTML"
+    );
+    let stale_confirm: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "confirm_capability_v2",
+            "challenge_id": "chg-origin-a-1"
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(
+        stale_confirm["ok"], false,
+        "stale challenge from Origin A must fail closed after origin switch"
+    );
+
+    // Declarative form inputs from Origin A must be cleared (without targetLang in payload_json,
+    // Origin B must not inherit Origin A's "fr" form input).
+    let exec_after: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        &serde_json::json!({
+            "type": "capability_v2_execute",
+            "extension_id": "ext.origin-test",
+            "capability": "chat.message.translate",
+            "payload_json": r#"{"surfaceId":"surf-origin-a","actionId":"save_btn","messageId":"msg-origin-a","messageText":"Hi"}"#
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(exec_after["ok"], true);
+    let reqs_after: serde_json::Value =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    let body_after: serde_json::Value =
+        serde_json::from_str(reqs_after[0]["bodyJson"].as_str().unwrap()).unwrap();
+    assert_ne!(
+        body_after["payload"]["targetLang"], "fr",
+        "declarative form inputs from Origin A must not leak into Origin B"
+    );
 
     destroy_session(handle);
 }

@@ -11,6 +11,7 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -785,6 +786,24 @@ def test_r12_04_unresolved_retention_response_validation_reconciliation_gc_and_c
             payload_sha256=p_crash_sha,
             artifact_sha256=qp_sha,
         )
+        # Fresh active IN_PROGRESS row MUST NOT be prematurely marked RECONCILED_NOT_EXECUTED
+        with pytest.raises(UiCustomizationV2Error) as exc_active:
+            disp_pg.reconcile_unresolved_operation(
+                scope,
+                extension_id="ext.quick-prompts",
+                idempotency_key=op_absent,
+                mark_not_executed_if_absent=True,
+            )
+        assert exc_active.value.http_status == 409
+        assert exc_active.value.code == "OPERATION_STILL_IN_PROGRESS"
+
+        # Once stale beyond IN_PROGRESS_RECONCILE_MIN_AGE_S, reconciliation succeeds
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "UPDATE agent.ui_capability_runtime_guard SET updated_at = now() - interval '60 seconds'"
+                " WHERE tenant_id = %s AND guard_key = %s",
+                (scope.tenant_id, f"ext.quick-prompts:{op_absent}"),
+            )
         rec_absent = disp_pg.reconcile_unresolved_operation(
             scope,
             extension_id="ext.quick-prompts",
@@ -867,6 +886,25 @@ def test_r12_04_unresolved_retention_response_validation_reconciliation_gc_and_c
             assert r_inprog.status_code == 200
             assert r_inprog.json()["status"] == "IN_PROGRESS"
 
+            # Fresh IN_PROGRESS op cannot be prematurely marked not-executed via HTTP
+            r_reconcile_early = client.post(
+                "/v1/ui/v2/capabilities/reconcile",
+                headers=hdr_a,
+                json={
+                    "extensionId": "ext.quick-prompts",
+                    "operationId": op_http_rec,
+                    "markNotExecutedIfAbsent": True,
+                },
+            )
+            assert r_reconcile_early.status_code == 409
+            assert r_reconcile_early.json()["detail"]["error"] == "OPERATION_STILL_IN_PROGRESS"
+
+            with dbs["owner"].tx() as c:
+                c.execute(
+                    "UPDATE agent.ui_capability_runtime_guard SET updated_at = now() - interval '60 seconds'"
+                    " WHERE tenant_id = %s AND guard_key = %s",
+                    (scope.tenant_id, f"ext.quick-prompts:{op_http_rec}"),
+                )
             r_reconcile = client.post(
                 "/v1/ui/v2/capabilities/reconcile",
                 headers=hdr_a,
@@ -937,6 +975,19 @@ def test_r12_04_in_memory_unresolved_retention_gc_and_capacity_limit() -> None:
     assert exc_lim.value.http_status == 429
     assert exc_lim.value.code == "UNRESOLVED_OPERATIONS_LIMIT"
 
+    with pytest.raises(UiCustomizationV2Error) as exc_mem_active:
+        disp.reconcile_unresolved_operation(
+            scope, extension_id="ext.quick-prompts", idempotency_key="mem-op-1", mark_not_executed_if_absent=True
+        )
+    assert exc_mem_active.value.http_status == 409
+    assert exc_mem_active.value.code == "OPERATION_STILL_IN_PROGRESS"
+
+    # Age the IN_PROGRESS record past the lease-grace threshold
+    stale_iso = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    rec_stale, exp_stale = ws.idempotency_guards["ext.quick-prompts:mem-op-1"]
+    rec_stale["updatedAt"] = stale_iso
+    ws.idempotency_guards["ext.quick-prompts:mem-op-1"] = (rec_stale, exp_stale)
+
     rec_res = disp.reconcile_unresolved_operation(
         scope, extension_id="ext.quick-prompts", idempotency_key="mem-op-1", mark_not_executed_if_absent=True
     )
@@ -952,3 +1003,315 @@ def test_r12_04_in_memory_unresolved_retention_gc_and_capacity_limit() -> None:
         artifact_sha256=art_sha,
     )
     assert claimed == "CLAIMED"
+
+
+def test_r12_p1_1_reconcile_never_overwrites_completed_and_guards_active_in_progress(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """[P1-1] Regression test (InMemory + live PG15):
+    - Calling reconcile_idempotency_record(..., outcome="RECONCILED_NOT_EXECUTED") after a row
+      has transitioned to COMPLETED MUST NEVER overwrite COMPLETED (preserves envelope & downstreamCommitted).
+    - Active IN_PROGRESS rows (< IN_PROGRESS_RECONCILE_MIN_AGE_S) cannot be prematurely marked
+      RECONCILED_NOT_EXECUTED (409 OPERATION_STILL_IN_PROGRESS).
+    """
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    p_sha = canonical_sha256({"text": "hello"})
+    art_sha = canonical_sha256({"artifact": "v1"})
+    envelope = {
+        "ok": True,
+        "capabilityId": "chat.messages.send",
+        "extensionId": "ext.quick-prompts",
+        "operationId": "op-term-1",
+        "result": {"sent": True, "messageId": "msg-committed-1", "channelId": "ch-1"},
+    }
+
+    # --- InMemory check ---
+    mem_store = InMemoryUiCustomizationV2Store()
+    mem_store.acquire_idempotency(
+        scope,
+        extension_id="ext.quick-prompts",
+        idempotency_key="op-term-1",
+        capability_id="chat.messages.send",
+        payload_sha256=p_sha,
+        artifact_sha256=art_sha,
+    )
+    # Active IN_PROGRESS cannot be prematurely marked not-executed
+    with pytest.raises(UiCustomizationV2Error) as exc_mem_inprog:
+        mem_store.reconcile_idempotency_record(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key="op-term-1",
+            outcome="RECONCILED_NOT_EXECUTED",
+        )
+    assert exc_mem_inprog.value.http_status == 409
+    assert exc_mem_inprog.value.code == "OPERATION_STILL_IN_PROGRESS"
+
+    # Transition to COMPLETED, then attempt late RECONCILED_NOT_EXECUTED
+    mem_store.complete_idempotency(
+        scope,
+        extension_id="ext.quick-prompts",
+        idempotency_key="op-term-1",
+        capability_id="chat.messages.send",
+        payload_sha256=p_sha,
+        artifact_sha256=art_sha,
+        envelope=envelope,
+    )
+    mem_after = mem_store.reconcile_idempotency_record(
+        scope,
+        extension_id="ext.quick-prompts",
+        idempotency_key="op-term-1",
+        outcome="RECONCILED_NOT_EXECUTED",
+    )
+    assert mem_after["status"] == "COMMITTED"
+    assert mem_after["resourceId"] == "msg-committed-1"
+    assert mem_after["result"] == envelope["result"]
+    mem_stored = mem_store.get_idempotency_record(scope, extension_id="ext.quick-prompts", idempotency_key="op-term-1")
+    assert mem_stored is not None
+    assert mem_stored["state"] == "COMPLETED"
+    assert mem_stored["envelope"] == envelope
+
+    # --- Live PG15 check ---
+    api_db = pg.db("api", max_size=4)
+    try:
+        pg_store = PostgresUiCustomizationV2Store(api_db)
+        op_pg = f"op-term-pg-{secrets.token_hex(4)}"
+        pg_env = {**envelope, "operationId": op_pg}
+        pg_store.acquire_idempotency(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_pg,
+            capability_id="chat.messages.send",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+        )
+        with pytest.raises(UiCustomizationV2Error) as exc_pg_inprog:
+            pg_store.reconcile_idempotency_record(
+                scope,
+                extension_id="ext.quick-prompts",
+                idempotency_key=op_pg,
+                outcome="RECONCILED_NOT_EXECUTED",
+            )
+        assert exc_pg_inprog.value.http_status == 409
+        assert exc_pg_inprog.value.code == "OPERATION_STILL_IN_PROGRESS"
+
+        pg_store.complete_idempotency(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_pg,
+            capability_id="chat.messages.send",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+            envelope=pg_env,
+        )
+        pg_after = pg_store.reconcile_idempotency_record(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_pg,
+            outcome="RECONCILED_NOT_EXECUTED",
+        )
+        assert pg_after["status"] == "COMMITTED"
+        assert pg_after["resourceId"] == "msg-committed-1"
+        assert pg_after["result"] == pg_env["result"]
+        pg_stored = pg_store.get_idempotency_record(scope, extension_id="ext.quick-prompts", idempotency_key=op_pg)
+        assert pg_stored is not None
+        assert pg_stored["state"] == "COMPLETED"
+        assert pg_stored["envelope"] == pg_env
+
+        # Verify OUTCOME_UNKNOWN can still be reconciled to RECONCILED_NOT_EXECUTED immediately
+        op_unk = f"op-unk-pg-{secrets.token_hex(4)}"
+        pg_store.acquire_idempotency(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_unk,
+            capability_id="chat.messages.send",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+        )
+        pg_store.mark_idempotency_outcome_unknown(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_unk,
+            capability_id="chat.messages.send",
+            payload_sha256=p_sha,
+            artifact_sha256=art_sha,
+            error_detail="timeout",
+            failure_stage="DOWNSTREAM_EXECUTION",
+            downstream_committed=False,
+        )
+        unk_rec = pg_store.reconcile_idempotency_record(
+            scope,
+            extension_id="ext.quick-prompts",
+            idempotency_key=op_unk,
+            outcome="RECONCILED_NOT_EXECUTED",
+        )
+        assert unk_rec["status"] == "RECONCILED_NOT_EXECUTED"
+    finally:
+        api_db.close()
+
+
+def test_r12_p1_2_pg15_concurrent_unresolved_operations_limit_atomic(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """[P1-2] Multi-threaded PG15 concurrency regression test:
+    Launch 6 concurrent workers with distinct operationIds against a workspace with
+    max_unresolved_operations=2; strictly at most 2 succeed and the rest fail with
+    429 UNRESOLVED_OPERATIONS_LIMIT.
+    """
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    api_db = pg.db("api", max_size=8)
+    try:
+        pg_store = PostgresUiCustomizationV2Store(api_db, max_unresolved_operations=2)
+        p_sha = canonical_sha256({"text": "concurrency-cap"})
+        art_sha = canonical_sha256({"artifact": "v1"})
+        n_workers = 6
+        barrier = threading.Barrier(n_workers)
+
+        def _claim(idx: int) -> str:
+            op_id = f"op-conc-cap-{idx}-{secrets.token_hex(4)}"
+            barrier.wait(timeout=5.0)
+            try:
+                status, _ = pg_store.acquire_idempotency(
+                    scope,
+                    extension_id="ext.quick-prompts",
+                    idempotency_key=op_id,
+                    capability_id="chat.messages.send",
+                    payload_sha256=p_sha,
+                    artifact_sha256=art_sha,
+                )
+                return f"OK:{status}"
+            except UiCustomizationV2Error as exc:
+                return f"ERR:{exc.http_status}:{exc.code}"
+
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futs = [pool.submit(_claim, i) for i in range(n_workers)]
+            results = [f.result(timeout=15.0) for f in futs]
+
+        succeeded = [r for r in results if r == "OK:CLAIMED"]
+        limited = [r for r in results if r == "ERR:429:UNRESOLVED_OPERATIONS_LIMIT"]
+        assert len(succeeded) == 2, f"Expected exactly 2 claims, got {results}"
+        assert len(limited) == n_workers - 2, f"Expected {n_workers - 2} 429s, got {results}"
+
+        gc_out = pg_store.gc_idempotency_guards(scope)
+        assert gc_out["retainedUnresolved"] == 2
+    finally:
+        api_db.close()
+
+
+def test_r12_p2_1_operation_id_max_length_422_and_zero_unresolved_rows_pg15(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """[P2-1] Regression test:
+    121-char and 140-char Idempotency-Key / operationId return HTTP 422 INVALID_OPERATION_ID
+    up front and leave 0 unresolved guard rows in PG15.
+    """
+    scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    api_db = pg.db("api", max_size=4)
+    chat_svc = _StubChatService()
+    try:
+        pg_store = PostgresUiCustomizationV2Store(api_db)
+        rel_qp = _activate_pg_ext(pg_store, scope, "ext.quick-prompts")
+        st = pg_store.get_state(scope)
+        epoch = int(st["revocationEpoch"])
+
+        app = create_app(api_db)
+        app.state.ui_customization_v2_store = pg_store
+        app.state.ui_v2_capability_services = {"chat_service": chat_svc}
+        hdr = {"Authorization": f"Bearer {tenant['token']}"}
+
+        with TestClient(app) as client:
+            for bad_len in (121, 140):
+                bad_key = "k" * bad_len
+                r_exec = client.post(
+                    "/v1/ui/v2/capabilities/execute",
+                    headers={**hdr, "Idempotency-Key": bad_key},
+                    json={
+                        "extensionId": "ext.quick-prompts",
+                        "capabilityId": "chat.messages.send",
+                        "releaseSha256": rel_qp["artifactSha256"],
+                        "revocationEpoch": epoch,
+                        "payload": {"channelId": "ch-1", "text": "hello"},
+                    },
+                )
+                assert r_exec.status_code == 422
+                assert r_exec.json()["detail"]["error"] == "INVALID_OPERATION_ID"
+
+                r_confirm = client.post(
+                    "/v1/ui/v2/capabilities/confirm",
+                    headers=hdr,
+                    json={
+                        "challengeId": uuid7(),
+                        "extensionId": "ext.quick-prompts",
+                        "capabilityId": "chat.messages.send",
+                        "artifactSha256": rel_qp["artifactSha256"],
+                        "payloadSha256": canonical_sha256({"text": "hello"}),
+                        "configRevision": int(st["configRevision"]),
+                        "revocationEpoch": epoch,
+                        "operationId": bad_key,
+                    },
+                )
+                assert r_confirm.status_code == 422
+                assert r_confirm.json()["detail"]["error"] == "INVALID_OPERATION_ID"
+
+                r_receipt = client.get(f"/v1/ui/v2/capabilities/receipts/{bad_key}", headers=hdr)
+                assert r_receipt.status_code == 422
+                assert r_receipt.json()["detail"]["error"] == "INVALID_OPERATION_ID"
+
+                r_reconcile = client.post(
+                    "/v1/ui/v2/capabilities/reconcile",
+                    headers=hdr,
+                    json={"extensionId": "ext.quick-prompts", "operationId": bad_key},
+                )
+                assert r_reconcile.status_code == 422
+                assert r_reconcile.json()["detail"]["error"] == "INVALID_OPERATION_ID"
+
+        gc_out = pg_store.gc_idempotency_guards(scope)
+        assert gc_out["retainedUnresolved"] == 0
+        assert len(chat_svc.sent) == 0
+    finally:
+        api_db.close()
+
+
+def test_r12_p3_2_in_memory_lookup_operation_receipt_returns_latest_updated_at() -> None:
+    """[P3-2] When extension_id is omitted, InMemory lookup_operation_receipt returns the latest updatedAt."""
+    scope = Scope(uuid7(), uuid7(), uuid7())
+    store = InMemoryUiCustomizationV2Store()
+    p_sha = canonical_sha256({"text": "x"})
+    art_sha = canonical_sha256({"a": 1})
+
+    store.complete_idempotency(
+        scope,
+        extension_id="ext.older",
+        idempotency_key="shared-op",
+        capability_id="chat.messages.send",
+        payload_sha256=p_sha,
+        artifact_sha256=art_sha,
+        envelope={"result": {"messageId": "msg-older"}},
+    )
+    ws = store._ws(scope)
+    old_rec, old_exp = ws.idempotency_guards["ext.older:shared-op"]
+    old_rec["updatedAt"] = "2026-01-01T00:00:00+00:00"
+    ws.idempotency_guards["ext.older:shared-op"] = (old_rec, old_exp)
+
+    store.complete_idempotency(
+        scope,
+        extension_id="ext.newer",
+        idempotency_key="shared-op",
+        capability_id="chat.messages.send",
+        payload_sha256=p_sha,
+        artifact_sha256=art_sha,
+        envelope={"result": {"messageId": "msg-newer"}},
+    )
+    new_rec, new_exp = ws.idempotency_guards["ext.newer:shared-op"]
+    new_rec["updatedAt"] = "2026-06-01T00:00:00+00:00"
+    ws.idempotency_guards["ext.newer:shared-op"] = (new_rec, new_exp)
+
+    receipt = store.lookup_operation_receipt(scope, operation_key="shared-op")
+    assert receipt["status"] == "COMMITTED"
+    assert receipt["extensionId"] == "ext.newer"
+    assert receipt["resourceId"] == "msg-newer"

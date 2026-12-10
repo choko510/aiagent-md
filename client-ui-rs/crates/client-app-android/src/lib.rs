@@ -508,6 +508,8 @@ pub struct AndroidV2TransportRequest {
     pub path: String,
     pub url: String,
     pub body_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     pub session_epoch: u64,
     pub identity: TransportIdentityEnvelope,
 }
@@ -848,6 +850,8 @@ impl AndroidAppSession {
             let _ = self.dispatch_core(Action::LogoutAndPurge {
                 reason: Some("android_backend_origin_changed".to_owned()),
             });
+            self.customization_v2 =
+                MobileCustomizationV2State::default_for_platform(MobilePlatform::Android);
             self.pending_v2_requests.clear();
             self.inflight_v2_requests.clear();
             self.patch_tracker.reset();
@@ -2308,15 +2312,16 @@ impl AndroidAppSession {
                             artifact_sha256: Some(release_sha256),
                             config_revision: Some(self.customization_v2.config_revision as i64),
                             revocation_epoch: Some(self.customization_v2.revocation_epoch as i64),
-                            idempotency_key: Some(idempotency_key),
+                            idempotency_key: Some(idempotency_key.clone()),
                             approval_binding_sha256: None,
                         };
                         let body = serde_json::to_string(&req).unwrap_or_else(|_| "{}".to_owned());
-                        self.enqueue_v2_request(
+                        self.enqueue_v2_request_with_idempotency_key(
                             "capability_v2_execute",
                             "POST",
                             client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE,
                             Some(body),
+                            Some(idempotency_key),
                         );
                         self.customization_v2.studio.status_message =
                             "Pending server response: POST /v1/ui/v2/capabilities/execute"
@@ -2342,14 +2347,15 @@ impl AndroidAppSession {
                     payload_sha256: pending.payload_sha256,
                     config_revision: pending.config_revision,
                     revocation_epoch: pending.revocation_epoch,
-                    operation_id: (!stable_op_id.is_empty()).then_some(stable_op_id),
+                    operation_id: (!stable_op_id.is_empty()).then_some(stable_op_id.clone()),
                 };
                 let body = serde_json::to_string(&confirm_req).unwrap_or_else(|_| "{}".to_owned());
-                self.enqueue_v2_request(
+                self.enqueue_v2_request_with_idempotency_key(
                     "confirm_capability_v2",
                     "POST",
                     client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_CONFIRM,
                     Some(body),
+                    (!stable_op_id.is_empty()).then_some(stable_op_id),
                 );
                 self.customization_v2.studio.status_message =
                     "Pending server response: POST /v1/ui/v2/capabilities/confirm".to_owned();
@@ -2391,14 +2397,19 @@ impl AndroidAppSession {
                 }
             }
             AndroidCommand::FetchCapabilityReceiptV2 { operation_key } => {
-                let key = operation_key.trim();
-                if key.is_empty() {
-                    return self.err_response("capability_receipt_operation_key_required".to_owned());
-                }
-                let path = client_transport::customization_v2::route_capability_idempotency_receipt(key);
-                self.enqueue_v2_request("capability_v2_receipt", "GET", &path, None);
+                let req = match client_transport::customization_v2::build_capability_receipt_request(
+                    &operation_key,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return self.err_response(format!(
+                            "capability_receipt_operation_key_invalid:{err}"
+                        ));
+                    }
+                };
+                self.enqueue_v2_request("capability_v2_receipt", &req.method, &req.path, None);
                 self.customization_v2.studio.status_message =
-                    format!("Pending server response: GET {path}");
+                    format!("Pending server response: {} {}", req.method, req.path);
                 self.ok_response(true, 1)
             }
             AndroidCommand::Logout => {
@@ -3154,6 +3165,17 @@ impl AndroidAppSession {
         path: &str,
         body_json: Option<String>,
     ) {
+        self.enqueue_v2_request_with_idempotency_key(operation, method, path, body_json, None);
+    }
+
+    fn enqueue_v2_request_with_idempotency_key(
+        &mut self,
+        operation: &str,
+        method: &str,
+        path: &str,
+        body_json: Option<String>,
+        idempotency_key: Option<String>,
+    ) {
         let seq = self.next_v2_request_seq;
         self.next_v2_request_seq = self.next_v2_request_seq.saturating_add(1);
         let request_id = format!("android-v2-req-{seq}");
@@ -3168,6 +3190,7 @@ impl AndroidAppSession {
             path: path.to_owned(),
             url,
             body_json,
+            idempotency_key: idempotency_key.filter(|k| !k.trim().is_empty()),
             session_epoch: self.state.session.scope.session_epoch,
             identity: self.identity.clone(),
         };
@@ -3544,15 +3567,16 @@ impl AndroidAppSession {
                     artifact_sha256: Some(pending.artifact_sha256),
                     config_revision: pending.config_revision,
                     revocation_epoch: pending.revocation_epoch,
-                    idempotency_key: Some(stable_op_id),
+                    idempotency_key: Some(stable_op_id.clone()),
                     approval_binding_sha256: None,
                 };
                 let body = serde_json::to_string(&retry_req).unwrap_or_else(|_| "{}".to_owned());
-                self.enqueue_v2_request(
+                self.enqueue_v2_request_with_idempotency_key(
                     "capability_v2_execute",
                     "POST",
                     client_transport::customization_v2::ROUTE_UI_V2_CAPABILITIES_EXECUTE,
                     Some(body),
+                    (!stable_op_id.is_empty()).then_some(stable_op_id),
                 );
                 self.customization_v2.studio.status_message =
                     "Confirmation accepted; executing capability with single-use token.".to_owned();

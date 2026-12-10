@@ -186,6 +186,11 @@ struct SpacesWebView: UIViewRepresentable {
             "sync_v2",
             "lkg_v2_promote",
             "capability_v2_execute",
+            // R12: Confirmation, declarative form inputs, and idempotency receipts
+            "confirm_capability_v2",
+            "cancel_capability_confirm_v2",
+            "set_declarative_form_input_v2",
+            "fetch_capability_receipt_v2",
         ]
 
         weak var bridge: RustSessionBridge?

@@ -615,6 +615,85 @@ fn is_protected_desktop_anchor(anchor: &str) -> bool {
 /// Synchronizes `SurfaceV2RenderState` widget values into `DeclarativeFormStore` using
 /// `(surface_id, extension_id, node_id, message_scope)` scoping so two actions sharing the same
 /// capability on the same surface never cross-talk (R12-02).
+fn extract_node_action_id(node: &client_ui_model::UiNodeV2) -> Option<String> {
+    node.props.as_ref().and_then(|p| {
+        p.get("submitActionId")
+            .or_else(|| p.get("actionId"))
+            .or_else(|| p.get("action"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn propagate_action_id_recursive(
+    node: &client_ui_model::UiNodeV2,
+    node_map: &HashMap<&str, &client_ui_model::UiNodeV2>,
+    inherited: Option<&str>,
+    node_action_map: &mut HashMap<String, String>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    let own = extract_node_action_id(node);
+    let effective = own.as_deref().or(inherited);
+    if let Some(act_id) = effective {
+        node_action_map.insert(node.id.clone(), act_id.to_string());
+    }
+    if let Some(children) = &node.children {
+        for child_id in children {
+            if let Some(child) = node_map.get(child_id.as_str()) {
+                propagate_action_id_recursive(
+                    child,
+                    node_map,
+                    effective,
+                    node_action_map,
+                    depth + 1,
+                );
+            } else if let Some(act_id) = effective {
+                node_action_map
+                    .entry(child_id.clone())
+                    .or_insert_with(|| act_id.to_string());
+            }
+        }
+    }
+}
+
+/// Resolves the canonical declarative field name for a Desktop input node, matching Web (R12-02).
+fn declarative_field_name(node: &client_ui_model::UiNodeV2) -> String {
+    if let Some(props) = node.props.as_ref() {
+        for key in ["name", "fieldName", "field"] {
+            if let Some(s) = props.get(key).and_then(serde_json::Value::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        for key in ["bind", "binding"] {
+            if let Some(binding) = props.get(key).and_then(serde_json::Value::as_str) {
+                let mut trimmed = binding.trim();
+                for prefix in ["$.", "form.", "/local/", "/settings/", "/form/", "/"] {
+                    if let Some(rest) = trimmed.strip_prefix(prefix) {
+                        trimmed = rest;
+                    }
+                }
+                if let Some((_, last)) = trimmed.rsplit_once('/')
+                    && !last.is_empty()
+                {
+                    trimmed = last;
+                }
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    node.id.clone()
+}
+
 fn sync_surface_state_to_form_store(
     surface: &client_ui_model::SurfaceV2,
     extension_id: &str,
@@ -622,49 +701,35 @@ fn sync_surface_state_to_form_store(
     render_state: &SurfaceV2RenderState,
     form_store: &mut DeclarativeFormStore,
 ) {
+    let node_map: HashMap<&str, &client_ui_model::UiNodeV2> =
+        surface.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut node_action_map: HashMap<String, String> = HashMap::new();
+    if let Some(root) = node_map.get(surface.root.as_str()) {
+        propagate_action_id_recursive(root, &node_map, None, &mut node_action_map, 0);
+    }
     for node in &surface.nodes {
-        let own_action = node.props.as_ref().and_then(|p| {
-            p.get("submitActionId")
-                .or_else(|| p.get("actionId"))
-                .or_else(|| p.get("action"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        });
-        if let Some(ref act_id) = own_action {
-            node_action_map.insert(node.id.clone(), act_id.clone());
-            if let Some(children) = &node.children {
-                for child_id in children {
-                    node_action_map
-                        .entry(child_id.clone())
-                        .or_insert_with(|| act_id.clone());
-                }
-            }
+        if !node_action_map.contains_key(&node.id)
+            && let Some(own_action) = extract_node_action_id(node)
+        {
+            propagate_action_id_recursive(
+                node,
+                &node_map,
+                Some(own_action.as_str()),
+                &mut node_action_map,
+                0,
+            );
         }
     }
 
-    let mut node_field_name: HashMap<&str, &str> = HashMap::new();
+    let mut node_field_name: HashMap<&str, String> = HashMap::new();
     for node in &surface.nodes {
-        let fname = node
-            .props
-            .as_ref()
-            .and_then(|p| {
-                p.get("name")
-                    .or_else(|| p.get("field"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or(node.id.as_str());
-        node_field_name.insert(node.id.as_str(), fname);
+        node_field_name.insert(node.id.as_str(), declarative_field_name(node));
     }
 
     for (node_id, val) in &render_state.text_values {
         let fname = node_field_name
             .get(node_id.as_str())
-            .copied()
+            .map(String::as_str)
             .unwrap_or(node_id.as_str());
         let bound = node_action_map.get(node_id).map(String::as_str);
         let _ = form_store.set_field(
@@ -680,7 +745,7 @@ fn sync_surface_state_to_form_store(
     for (node_id, val) in &render_state.bool_values {
         let fname = node_field_name
             .get(node_id.as_str())
-            .copied()
+            .map(String::as_str)
             .unwrap_or(node_id.as_str());
         let bound = node_action_map.get(node_id).map(String::as_str);
         let _ = form_store.set_field(
@@ -697,7 +762,7 @@ fn sync_surface_state_to_form_store(
         if let Some(num) = serde_json::Number::from_f64(*val) {
             let fname = node_field_name
                 .get(node_id.as_str())
-                .copied()
+                .map(String::as_str)
                 .unwrap_or(node_id.as_str());
             let bound = node_action_map.get(node_id).map(String::as_str);
             let _ = form_store.set_field(
@@ -714,7 +779,7 @@ fn sync_surface_state_to_form_store(
     for (node_id, val) in &render_state.choice_values {
         let fname = node_field_name
             .get(node_id.as_str())
-            .copied()
+            .map(String::as_str)
             .unwrap_or(node_id.as_str());
         let bound = node_action_map.get(node_id).map(String::as_str);
         let _ = form_store.set_field(
