@@ -1,13 +1,22 @@
-# aiagent-md Trusted Control VM services (STEP 3). Runs INSIDE the Trusted Control VM provisioned by deploy/kvm.
-# The Untrusted Execution VM (cell supervisor) is a separate VM, reached only over vsock by the Tool Gateway.
+# aiagent-md Docker-first Production Stack (ADR-043, D1–D6, R2-03, R2-08).
+# Standard self-hosting deployment for Linux (x86_64/ARM64) and Windows 11 + WSL2 / Docker Desktop Linux Containers.
+# No KVM, QEMU, libvirt, /dev/kvm, or AF_VSOCK required.
+# For Legacy 2-VM KVM isolation (ADR-018), layer `-f deploy/compose/compose.kvm-legacy.yaml`.
 #
-# Network enforcement (kernel/Docker, not Python if-statements):
-#   db, rpc  : `internal: true` -> no route to the Internet for anything attached only to them
-#   egress   : the ONLY network with an outbound route; only `sentinel` is attached (Trusted Egress)
-#   web      : internal network between the API and the edge forwarder
-#   edge     : only the credential-free `edge` forwarder (published on 127.0.0.1 for the host reverse proxy)
-# No service mounts the Docker socket; all run read-only, non-root, cap_drop ALL, no-new-privileges, with limits.
-# Production start-up fails closed without /etc/aiagent/isolation.json (deploy/kvm/verify-topology.sh).
+# Network enforcement (6 logical zones):
+#   db          : `internal: true` (br-aiagent-db) — PostgreSQL + trusted control services only
+#   rpc         : `internal: true` (br-aiagent-rpc) — authenticated HMAC-SHA256 internal RPC
+#   sandbox-rpc : `internal: true` (br-aiagent-sbx) — tool-gateway <-> untrusted cell ONLY
+#   web         : `internal: true` — edge <-> api
+#   egress      : outbound Internet ONLY for `sentinel` (br-aiagent-eg)
+#   edge        : credential-free TCP forwarder bound to 127.0.0.1:8080
+#
+# No service mounts /var/run/docker.sock. Control services run non-root (10001), read-only rootfs,
+# cap_drop ALL, no-new-privileges, with explicit CPU/RAM/PID limits.
+# Production start-up fails closed without a verified Docker isolation attestation (`aiagent-ops docker-attest`).
+# Directory mount `/run/aiagent/attestation:ro` is the sole attestation source of truth in Docker Production,
+# ensuring host-side atomic `os.replace()` updates and revocations are immediately visible inside running containers
+# (legacy `/run/aiagent/isolation.json` is configured exclusively by compose.kvm-legacy.yaml).
 name: aiagent
 
 x-hardening: &hardening
@@ -20,24 +29,40 @@ x-hardening: &hardening
   stop_grace_period: 30s
   environment: &env
     AIAGENT_PROFILE: ${AIAGENT_PROFILE:-production}
+    AIAGENT_DEPLOYMENT_MODE: ${AIAGENT_DEPLOYMENT_MODE:-docker}
+    AIAGENT_RESOURCE_PROFILE: ${AIAGENT_RESOURCE_PROFILE:-standard-4g}
     AIAGENT_HEALTH_HOST: 0.0.0.0
     AIAGENT_HEALTH_PORT: "9100"
-    AIAGENT_ISOLATION_ATTESTATION_FILE: /run/aiagent/isolation.json
+    AIAGENT_ATTESTATION_DIR: /run/aiagent/attestation
+    AIAGENT_ATTESTATION_VERIFY_KEY_FILE: /run/secrets/attestation_verify_key
+    AIAGENT_DEPLOYMENT_IDENTITY: ${AIAGENT_DEPLOYMENT_IDENTITY:-}
+    AIAGENT_COMPOSE_PROJECT: ${AIAGENT_COMPOSE_PROJECT:-aiagent}
+    AIAGENT_EFFECTIVE_COMPOSE_SHA256: ${AIAGENT_EFFECTIVE_COMPOSE_SHA256:-}
+    AIAGENT_ENGINE_IDENTITY: ${AIAGENT_ENGINE_IDENTITY:-}
+    AIAGENT_MIN_ATTESTATION_GENERATION: ${AIAGENT_MIN_ATTESTATION_GENERATION:-1}
   volumes:
-    - /etc/aiagent/isolation.json:/run/aiagent/isolation.json:ro
+    - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9100/readyz', timeout=3).status == 200 else 1)"]
-    interval: 10s
+    interval: 15s
     timeout: 5s
     retries: 6
     start_period: 20s
 
 networks:
-  db: {internal: true}
-  rpc: {internal: true}
-  web: {internal: true}
+  db:
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-aiagent-db}
+  rpc:
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-aiagent-rpc}
+  sandbox-rpc:
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-aiagent-sbx}
+  web:
+    internal: true
   egress:
-    driver_opts: {com.docker.network.bridge.name: br-aiagent-eg}  # matched by deploy/nftables
+    driver_opts: {com.docker.network.bridge.name: br-aiagent-eg}
   edge: {}
 
 secrets:
@@ -74,27 +99,51 @@ secrets:
   receiver_token: {file: ./secrets/receiver_token}
   egress_model_token: {file: ./secrets/egress_model_token}
   egress_static_tokens: {file: ./secrets/egress_static_tokens}
+  attestation_verify_key: {file: ./secrets/attestation_verify_key}
 
 services:
   postgres:
-    image: postgres:16@sha256:f9a7b9ebf6f56201f949db745e47bc423c0f0f8294bafe991cc10bf74b029657
+    image: ${AIAGENT_POSTGRES_IMAGE:-pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30}
     restart: unless-stopped
     networks: [db]
     environment:
       POSTGRES_PASSWORD_FILE: /run/secrets/pg_superuser_password
       POSTGRES_DB: aiagent
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+      - -c
+      - work_mem=${PG_WORK_MEM:-4MB}
+      - -c
+      - maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-64MB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-512MB}
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-60}
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - idle_in_transaction_session_timeout=60000
+      - -c
+      - autovacuum=on
+      - -c
+      - fsync=on
+      - -c
+      - synchronous_commit=on
     secrets: [pg_superuser_password]
     volumes: [pgdata:/var/lib/postgresql/data]
-    shm_size: 256m
-    deploy: {resources: {limits: {cpus: "2", memory: 2g, pids: 256}}}
+    shm_size: ${PG_SHM_SIZE:-128m}
+    deploy: {resources: {limits: {cpus: "1.5", memory: 1024m, pids: 256}}}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d aiagent"]
-      interval: 5s
+      interval: 10s
+      timeout: 5s
       retries: 20
 
-  migrate:  # one-shot: migrations, then per-process login roles. Services start only after it succeeded.
+  migrate:  # one-shot: migrations, then per-process login roles. Services start only after it succeeds.
     <<: *hardening
-    image: aiagent/migrate:${TAG:-dev}
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/migrate:${TAG:-dev}
     restart: "no"
     networks: [db]
     depends_on: {postgres: {condition: service_healthy}}
@@ -102,23 +151,24 @@ services:
     environment:
       <<: *env
       AIAGENT_MIGRATE_DSN_FILE: /run/secrets/migrate_dsn
+      AIAGENT_LOGIN_PASSWORDS_FILE: /run/secrets/login_passwords
       AIAGENT_MEMORY_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/memory.jsonl
       AIAGENT_MEMORY_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
     volumes:
       - memory_tombstones:/var/lib/aiagent/memory-tombstones
-    entrypoint: ["sh", "-c", "python -m aiagent_core.migrate up && set -a && . /run/secrets/login_passwords && set +a && python -m aiagent_core.admin logins"]
+    entrypoint: ["sh", "-c", "python -m aiagent_core.migrate up && python -m aiagent_core.admin logins && ([ -f /var/lib/aiagent/memory-tombstones/memory.jsonl ] || python -m aiagent_core.admin memory-tombstone-init)"]
     healthcheck: {disable: true}
 
   api:
     <<: *hardening
-    image: aiagent/api:${TAG:-dev}
-    networks: [db, web, rpc]  # no Internet route; RPC access is internal to Model Gateway
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/api:${TAG:-dev}
+    networks: [db, web, rpc]
     depends_on:
       migrate: {condition: service_completed_successfully}
       model-gateway: {condition: service_healthy}
       tool-gateway: {condition: service_healthy}
     secrets: [api_dsn, api_model_rpc_key, api_tool_rpc_key, api_sentinel_rpc_key, browser_storage_keys,
-              notification_secret_keys, memory_tombstone_hmac_key, preview_attestation_key]
+              notification_secret_keys, memory_tombstone_hmac_key, preview_attestation_key, attestation_verify_key]
     environment:
       <<: *env
       AIAGENT_API_DSN_FILE: /run/secrets/api_dsn
@@ -138,46 +188,53 @@ services:
       AIAGENT_API_HOST: 0.0.0.0
       AIAGENT_API_PORT: "8080"
     volumes:
+      - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones
     command: ["python", "-m", "aiagent_api.app"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3).status == 200 else 1)"]
-    deploy: {resources: {limits: {cpus: "1", memory: 512m, pids: 256}}}
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    deploy: {resources: {limits: {cpus: "0.75", memory: 384m, pids: 256}}}
 
-  edge:  # dumb TCP forwarder: no secrets, no DB, no agent code
+  edge:  # credential-free TCP forwarder: no secrets, no DB, no agent code
     <<: *hardening
-    image: aiagent/migrate:${TAG:-dev}
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/migrate:${TAG:-dev}
     networks: [web, edge]
-    ports: ["127.0.0.1:8080:8080"]
+    ports: ["${AIAGENT_BIND_HOST:-127.0.0.1}:${AIAGENT_PORT:-8080}:8080"]
     depends_on: {api: {condition: service_healthy}}
     volumes: !reset []
     command: ["python", "-m", "aiagent_core.tcpforward", "0.0.0.0:8080", "api:8080"]
-    # A real healthcheck (not `disable`): `docker compose up --wait` fails on services whose healthcheck is disabled.
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
     deploy: {resources: {limits: {cpus: "0.25", memory: 64m, pids: 64}}}
 
   relay:  # Outbox relay + Scheduler (QueuePort producer side)
     <<: *hardening
-    image: aiagent/migrate:${TAG:-dev}
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/migrate:${TAG:-dev}
     networks: [db]
     depends_on: {migrate: {condition: service_completed_successfully}}
-    secrets: [relay_dsn]
+    secrets: [relay_dsn, attestation_verify_key]
     environment:
       <<: *env
       AIAGENT_RELAY_DSN_FILE: /run/secrets/relay_dsn
     command: ["python", "-m", "aiagent_core.relay_main"]
-    deploy: {resources: {limits: {cpus: "0.5", memory: 256m, pids: 256}}}
+    deploy: {resources: {limits: {cpus: "0.5", memory: 192m, pids: 128}}}
 
   runtime:
     <<: *hardening
-    image: aiagent/runtime:${TAG:-dev}
-    networks: [db, rpc]  # no egress network: cannot reach the Internet or providers directly
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/runtime:${TAG:-dev}
+    networks: [db, rpc]
     depends_on:
       migrate: {condition: service_completed_successfully}
       model-gateway: {condition: service_healthy}
       tool-gateway: {condition: service_healthy}
-    secrets: [runtime_dsn, checkpointer_dsn, runtime_model_rpc_key, runtime_tool_rpc_key]
+    secrets: [runtime_dsn, checkpointer_dsn, runtime_model_rpc_key, runtime_tool_rpc_key, attestation_verify_key]
     environment:
       <<: *env
       AIAGENT_RUNTIME_DSN_FILE: /run/secrets/runtime_dsn
@@ -187,18 +244,18 @@ services:
       AIAGENT_MODEL_GATEWAY_ENDPOINT: tcp:model-gateway:7101
       AIAGENT_TOOL_GATEWAY_ENDPOINT: tcp:tool-gateway:7102
       AIAGENT_MODEL: ${AIAGENT_MODEL:-claude-sonnet-5-5}
-      AIAGENT_WORKER_CONCURRENCY: "2"
+      AIAGENT_WORKER_CONCURRENCY: ${AIAGENT_WORKER_CONCURRENCY:-2}
     command: ["python", "-m", "aiagent_runtime.worker"]
-    deploy: {replicas: 2, resources: {limits: {cpus: "1", memory: 1g, pids: 256}}}
+    deploy: {replicas: 1, resources: {limits: {cpus: "1.0", memory: 640m, pids: 256}}}
 
   model-gateway:
     <<: *hardening
-    image: aiagent/gateways:${TAG:-dev}
-    networks: [db, rpc]  # provider traffic goes through sentinel's egress proxy on the rpc network
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/gateways:${TAG:-dev}
+    networks: [db, rpc]
     depends_on: {migrate: {condition: service_completed_successfully}, sentinel: {condition: service_healthy}}
     secrets: [
       model_gateway_dsn, model_gateway_rpc_keys, context_artifact_keys, anthropic_api_key, egress_model_token,
-      memory_tombstone_hmac_key,
+      memory_tombstone_hmac_key, attestation_verify_key,
     ]
     environment:
       <<: *env
@@ -210,23 +267,25 @@ services:
       AIAGENT_EGRESS_PROXY_MODEL: http://sentinel:3128
       AIAGENT_EGRESS_MODEL_TOKEN_FILE: /run/secrets/egress_model_token
       AIAGENT_MODEL_CONSENT: ${AIAGENT_MODEL_CONSENT:-}
-      # Memory egress authority: without this log and HMAC key the gateway denies
-      # every Context/Memory send (ordinary model calls are unaffected).
       AIAGENT_MEMORY_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/memory.jsonl
       AIAGENT_MEMORY_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
+      MEM0_TELEMETRY: "false"
     volumes:
+      - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones:ro
     command: ["python", "-m", "aiagent_gateways.servers", "model"]
-    deploy: {resources: {limits: {cpus: "1", memory: 512m, pids: 256}}}
+    deploy: {resources: {limits: {cpus: "0.75", memory: 384m, pids: 256}}}
 
   tool-gateway:
     <<: *hardening
-    image: aiagent/gateways:${TAG:-dev}
-    networks: [db, rpc]
-    depends_on: {migrate: {condition: service_completed_successfully}, sentinel: {condition: service_healthy}}
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/gateways:${TAG:-dev}
+    networks: [db, rpc, sandbox-rpc]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      sentinel: {condition: service_healthy}
     secrets: [tool_gateway_dsn, tool_gateway_rpc_keys, tool_sentinel_client_key, browser_storage_keys,
               sandbox_rpc_key, sandbox_grant_key, preview_capability_key, preview_attestation_key,
-              github_binding_tokens, receiver_token]
+              github_binding_tokens, receiver_token, attestation_verify_key]
     environment:
       <<: *env
       AIAGENT_TOOL_GATEWAY_DSN_FILE: /run/secrets/tool_gateway_dsn
@@ -237,7 +296,8 @@ services:
       AIAGENT_EGRESS_PROXY: http://sentinel:3128
       AIAGENT_BROWSER_STORAGE_KEYS_FILE: /run/secrets/browser_storage_keys
       AIAGENT_BROWSER_ALLOWED_WEB_HOSTS: ${AIAGENT_BROWSER_ALLOWED_WEB_HOSTS:-}
-      AIAGENT_SANDBOX_ENDPOINT: ${AIAGENT_SANDBOX_ENDPOINT:-vsock:3:7000}  # Untrusted Execution VM (CID 3)
+      AIAGENT_BROWSER_IDLE_TIMEOUT_S: ${AIAGENT_BROWSER_IDLE_TIMEOUT_S:-180}
+      AIAGENT_SANDBOX_ENDPOINT: ${AIAGENT_SANDBOX_ENDPOINT:-tcp:cell:7000}
       AIAGENT_SANDBOX_RPC_KEY_FILE: /run/secrets/sandbox_rpc_key
       AIAGENT_SANDBOX_GRANT_KEY_FILE: /run/secrets/sandbox_grant_key
       AIAGENT_PREVIEW_CAPABILITY_KEY_FILE: /run/secrets/preview_capability_key
@@ -247,14 +307,14 @@ services:
       AIAGENT_MESSAGE_RECEIVER_TOKEN_FILE: /run/secrets/receiver_token
       AIAGENT_MESSAGE_RECEIVER_CREDENTIAL_HOST: ${AIAGENT_MESSAGE_RECEIVER_CREDENTIAL_HOST:-}
     command: ["python", "-m", "aiagent_gateways.servers", "tool"]
-    deploy: {resources: {limits: {cpus: "1", memory: 512m, pids: 256}}}
+    deploy: {resources: {limits: {cpus: "0.75", memory: 384m, pids: 256}}}
 
-  sentinel:  # permit authority + Trusted Egress proxy: the only service on the `egress` network
+  sentinel:  # permit authority + Trusted Egress proxy: the ONLY service on the `egress` network
     <<: *hardening
-    image: aiagent/sentinel:${TAG:-dev}
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/sentinel:${TAG:-dev}
     networks: [db, rpc, egress]
     depends_on: {migrate: {condition: service_completed_successfully}}
-    secrets: [sentinel_dsn, sentinel_rpc_keys, sentinel_permit_key, egress_static_tokens]
+    secrets: [sentinel_dsn, sentinel_rpc_keys, sentinel_permit_key, egress_static_tokens, attestation_verify_key]
     environment:
       <<: *env
       AIAGENT_SENTINEL_DSN_FILE: /run/secrets/sentinel_dsn
@@ -265,15 +325,48 @@ services:
       AIAGENT_EGRESS_CONFIG_FILE: /run/aiagent/egress.json
       AIAGENT_EGRESS_STATIC_TOKENS_FILE: /run/secrets/egress_static_tokens
     volumes:
-      - /etc/aiagent/isolation.json:/run/aiagent/isolation.json:ro
+      - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
       - ./egress.json:/run/aiagent/egress.json:ro
     command: ["python", "-m", "aiagent_sentinel.main"]
-    deploy: {resources: {limits: {cpus: "1", memory: 256m, pids: 256}}}
+    deploy: {resources: {limits: {cpus: "0.5", memory: 192m, pids: 128}}}
+
+  cell:  # Untrusted Execution Cell: isolated on sandbox-rpc (no Internet, no DB, no user/provider secrets)
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/cell:${TAG:-dev}
+    restart: unless-stopped
+    stop_grace_period: 15s
+    cgroup: private
+    networks: [sandbox-rpc]
+    read_only: true
+    tmpfs:
+      - "/var/lib/aiagent/cells:exec,mode=1777,size=${CELL_WORKSPACE_TMPFS:-512m}"
+      - "/tmp:mode=1777,size=64m"
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, SYS_ADMIN, CHOWN, KILL]
+    security_opt:
+      - "seccomp=../docker/seccomp-cell.json"
+      # Ubuntu docker-default AppArmor blankets `deny mount,`, blocking MS_REMOUNT on private /sys/fs/cgroup;
+      # seccomp-cell.json restricts mount(2) strictly to MS_REMOUNT flags (46 / 2097198).
+      - "apparmor=unconfined"
+    secrets: [sandbox_rpc_key, sandbox_grant_key, preview_capability_key]
+    environment:
+      AIAGENT_PROFILE: ${AIAGENT_PROFILE:-production}
+      AIAGENT_DEPLOYMENT_MODE: ${AIAGENT_DEPLOYMENT_MODE:-docker}
+      AIAGENT_SANDBOX_RPC_KEY_FILE: /run/secrets/sandbox_rpc_key
+      AIAGENT_SANDBOX_GRANT_KEY_FILE: /run/secrets/sandbox_grant_key
+      AIAGENT_PREVIEW_CAPABILITY_KEY_FILE: /run/secrets/preview_capability_key
+      AIAGENT_SANDBOX_LISTEN: tcp:0.0.0.0:7000
+      AIAGENT_SANDBOX_MAX_CONCURRENCY: ${AIAGENT_SANDBOX_MAX_CONCURRENCY:-2}
+      AIAGENT_SANDBOX_REQUIRE_BROWSER_CGROUP: ${AIAGENT_SANDBOX_REQUIRE_BROWSER_CGROUP:-1}
+    deploy: {resources: {limits: {cpus: "1.0", memory: 768m, pids: 256}}}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 7000), timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
 
 volumes:
   pgdata: {}
-  # External to PostgreSQL backups/PITR. Provision, permission and back up this
-  # volume independently; never restore it from the same point-in-time as PG.
+  # External to PostgreSQL backups/PITR. Back up independently; never restore from the same PITR snapshot as PG.
   memory_tombstones:
-    external: true
     name: ${AIAGENT_MEMORY_TOMBSTONE_VOLUME:-aiagent-memory-tombstones}

@@ -21,6 +21,7 @@ from aiagent_domain import TERMINAL_RUN_STATES, canonical_json, sha256_hex, uuid
 from aiagent_domain.generated import RunClaimV1
 from psycopg.types.json import Jsonb
 
+from . import config
 from .db import Database, Row
 from .events import append_event
 from .logging import redact as redact_secrets
@@ -68,6 +69,17 @@ class ScopeRevoked(ControlError):
 
 class Paused(ControlError):
     code = "PAUSED"
+
+
+class AttestationRevoked(ControlError):
+    code = "ATTESTATION_REVOKED"
+
+
+def _require_control_admission() -> None:
+    try:
+        config.require_untrusted_admission("control")
+    except config.UntrustedAdmissionError as exc:
+        raise AttestationRevoked(str(exc)) from exc
 
 
 def scope_active(c: psycopg.Connection[Row], tenant_id: str, owner_id: str, workspace_id: str) -> bool:
@@ -138,6 +150,7 @@ def claim_run(
     expected_incarnation: int | None = None,
 ) -> Claim:
     """Fenced claim: lease_epoch += 1 under row locks (task, then run). Same run id and attempt on reclaim."""
+    _require_control_admission()
     with db.tx() as c:
         inc = c.execute("SELECT restore_incarnation, dispatch_paused FROM agent.schema_control").fetchone()
         assert inc is not None
@@ -220,6 +233,7 @@ def claim_run(
 
 def mark_running(db: Database, claim: Claim) -> None:
     """CLAIMED -> RUNNING after framework state was loaded and ownership re-checked."""
+    _require_control_admission()
     with db.conn() as c:
         cur = c.execute(
             "UPDATE agent.runs SET status_code='RUNNING', updated_at=now() WHERE tenant_id=%s AND id=%s"
@@ -233,6 +247,8 @@ def mark_running(db: Database, claim: Claim) -> None:
 
 def heartbeat(db: Database, claim: Claim, *, lease_s: float = 30.0) -> bool:
     """Extend the lease only while this claim is current. False = fenced out (stop work at the next boundary)."""
+    if not config.check_untrusted_admission_allowed("control").allowed:
+        return False
     with db.conn() as c:
         cur = c.execute(
             "UPDATE agent.runs SET lease_expires_at = now() + make_interval(secs => %s), heartbeat_at = now()"
@@ -280,6 +296,7 @@ def check_current(
     c: psycopg.Connection[Row], claim: Claim, *, for_update: bool = False, allow_cancelling: bool = False
 ) -> Row:
     """Gateway admission core: tenant, fence, goal, cancel, terminal and restore incarnation."""
+    _require_control_admission()
     row = c.execute(
         "SELECT r.status_code, r.lease_epoch, r.lease_owner_ref,"
         " coalesce(r.lease_expires_at > clock_timestamp(), false) AS lease_valid,"

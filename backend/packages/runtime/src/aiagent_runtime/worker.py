@@ -101,6 +101,21 @@ class RuntimeWorker:
                 self.governor.mark_recycle()
                 log(logger, logging.WARNING, "worker safe recycle initiated", worker=self.worker_id, reason=reason)
                 break
+            admit = config.check_untrusted_admission_allowed("runtime_worker")
+            if not admit.allowed:
+                if idle_exit and not self.inflight:
+                    break
+                log(
+                    logger,
+                    logging.WARNING,
+                    "worker dequeue paused: attestation denied",
+                    worker=self.worker_id,
+                    reason=admit.revoked_reason or admit.failure_reason,
+                    phase=admit.canonical_phase,
+                )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stopping.wait(), timeout=self.poll_s)
+                continue
             can_claim, claim_reason = self.governor.can_claim()
             if not can_claim:
                 if idle_exit and not self.inflight:
@@ -199,6 +214,9 @@ class RuntimeWorker:
                 return str(e)
             await asyncio.to_thread(self.queue.nack, job, e.code)
             return e.code
+        except control.AttestationRevoked as e:
+            await asyncio.to_thread(self.queue.nack, job, e.code, min_delay_s=5.0)
+            return e.code
         except control.FencedOut as e:
             await asyncio.to_thread(self.queue.nack, job, e.code)
             return e.code
@@ -215,54 +233,74 @@ class RuntimeWorker:
             await asyncio.to_thread(control.release, self.db, claim)
             await asyncio.to_thread(self.queue.nack, job, "RESOURCE_EXHAUSTED", min_delay_s=float(exc.retry_after_s))
             return "RESOURCE_EXHAUSTED"
+        attestation_revoked = False
         try:
             profile = await asyncio.to_thread(self._profile, claim)
-            hb = asyncio.create_task(self._heartbeat(claim, job))
+
+            async def _exec_segment() -> SegmentOutcome:
+                await asyncio.to_thread(control.mark_running, self.db, claim)
+                mw_ctx = MiddlewareContext(
+                    run_id=claim.run_id,
+                    tenant_id=claim.tenant_id,
+                    phase=MiddlewarePhase.BEFORE_PLAN,
+                )
+                mw_decision = await self.middleware_chain.run(mw_ctx)
+                if not mw_decision.allow:
+                    return SegmentOutcome("BUDGET", detail=mw_decision.reason[:60] or "MIDDLEWARE_BLOCKED")
+                seg_out = SegmentOutcome("CANCELLED")
+                streamed_chunks = 0
+
+                def _on_delta(delta: str) -> None:
+                    nonlocal streamed_chunks
+                    if delta:
+                        streamed_chunks += 1
+
+                sig = inspect.signature(self.runtime.run_segment)
+                accepts_on_delta = "on_delta" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                for _ in range(MAX_REBUILDS + 1):
+                    if accepts_on_delta:
+                        seg_out = await self.runtime.run_segment(claim, profile, on_delta=_on_delta)
+                    else:
+                        seg_out = await self.runtime.run_segment(claim, profile)
+                    if seg_out.status != "REBUILD":
+                        break
+                    log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=seg_out.detail)
+                return seg_out
+
+            segment_task = asyncio.create_task(_exec_segment())
+            hb = asyncio.create_task(self._heartbeat(claim, job, segment_task=segment_task))
             try:
                 try:
-                    await asyncio.to_thread(control.mark_running, self.db, claim)
+                    outcome = await segment_task
                 except control.Cancelled:
                     outcome = SegmentOutcome("CANCELLED")
                 except control.Paused:
                     outcome = SegmentOutcome("PAUSED")
                 except control.ScopeRevoked:
                     outcome = SegmentOutcome("REVOKED", detail="SCOPE_REVOKED")
-                else:
-                    mw_ctx = MiddlewareContext(
-                        run_id=claim.run_id,
-                        tenant_id=claim.tenant_id,
-                        phase=MiddlewarePhase.BEFORE_PLAN,
-                    )
-                    mw_decision = await self.middleware_chain.run(mw_ctx)
-                    if not mw_decision.allow:
-                        outcome = SegmentOutcome("BUDGET", detail=mw_decision.reason[:60] or "MIDDLEWARE_BLOCKED")
+                except control.AttestationRevoked:
+                    attestation_revoked = True
+                    outcome = SegmentOutcome("ERROR", detail="ATTESTATION_REVOKED")
+                except asyncio.CancelledError:
+                    if not config.check_untrusted_admission_allowed("runtime_worker").allowed:
+                        attestation_revoked = True
+                        outcome = SegmentOutcome("ERROR", detail="ATTESTATION_REVOKED")
                     else:
-                        outcome = SegmentOutcome("CANCELLED")
-                        streamed_chunks = 0
-
-                        def _on_delta(delta: str) -> None:
-                            nonlocal streamed_chunks
-                            if delta:
-                                streamed_chunks += 1
-
-                        sig = inspect.signature(self.runtime.run_segment)
-                        accepts_on_delta = "on_delta" in sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                        )
-                        for _ in range(MAX_REBUILDS + 1):
-                            if accepts_on_delta:
-                                outcome = await self.runtime.run_segment(claim, profile, on_delta=_on_delta)
-                            else:
-                                outcome = await self.runtime.run_segment(claim, profile)
-                            if outcome.status != "REBUILD":
-                                break
-                            log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=outcome.detail)
+                        raise
             finally:
                 hb.cancel()
                 with contextlib.suppress(BaseException):
                     await hb
         finally:
             self.governor.release(run_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
+        if not attestation_revoked and not config.check_untrusted_admission_allowed("runtime_worker").allowed:
+            attestation_revoked = True
+        if attestation_revoked:
+            await asyncio.to_thread(control.release, self.db, claim)
+            await asyncio.to_thread(self.queue.nack, job, "ATTESTATION_REVOKED", min_delay_s=5.0)
+            return "ATTESTATION_REVOKED"
         last_attempt = job.attempts >= job.max_attempts
         result = await asyncio.to_thread(self._finish, claim, outcome, last_attempt)
         fault("worker_before_ack")
@@ -778,9 +816,37 @@ class RuntimeWorker:
             control.release(self.db, claim)
             return "STALE_GOAL"
 
-    async def _heartbeat(self, claim: control.Claim, job: Job) -> None:
+    async def _heartbeat(
+        self,
+        claim: control.Claim,
+        job: Job,
+        *,
+        segment_task: asyncio.Task[Any] | None = None,
+    ) -> None:
+        lease_interval = self.lease_s / 3
+        check_interval = min(1.0, lease_interval)
+        loop = asyncio.get_running_loop()
+        last_lease_hb = loop.time()
         while True:
-            await asyncio.sleep(self.lease_s / 3)
+            await asyncio.sleep(check_interval)
+            admit = config.check_untrusted_admission_allowed("runtime_worker")
+            if not admit.allowed:
+                log(
+                    logger,
+                    logging.WARNING,
+                    "attestation revoked during active segment; releasing claim and cancelling task",
+                    run=claim.run_id,
+                    reason=admit.revoked_reason or admit.failure_reason,
+                )
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(control.release, self.db, claim)
+                if segment_task is not None and not segment_task.done():
+                    segment_task.cancel()
+                return
+            now_mono = loop.time()
+            if now_mono - last_lease_hb < lease_interval:
+                continue
+            last_lease_hb = now_mono
             ok_run = await asyncio.to_thread(control.heartbeat, self.db, claim, lease_s=self.lease_s)
             ok_job = await asyncio.to_thread(self.queue.heartbeat, job, self.lease_s)
             if not ok_run:

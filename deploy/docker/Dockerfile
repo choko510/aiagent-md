@@ -1,6 +1,12 @@
-# aiagent-md backend images (Trusted Control VM). One build, one target per process; each process gets only its
-# own package set, its own non-root UID and a read-only root filesystem (compose sets read_only/cap_drop).
-# Base pinned by digest (python:3.13-slim, pulled 2026-11-10). Re-pin deliberately; never use a floating tag.
+# aiagent-md Docker-first backend images (D3-F, D4-D, R1-01, R1-09).
+# Multi-stage, reproducible, multi-arch (linux/amd64, linux/arm64) build.
+# Each service image carries ONLY its required package set:
+#   - api, runtime, sentinel, migrate do NOT depend on playwright (/opt/venv/bin/playwright absent)
+#     and therefore install neither libatomic1 nor Chromium (~450 MiB saved per control image).
+#   - gateways and all depend on aiagent-browser -> playwright:
+#       * libatomic1 (~9 KB) is ALWAYS installed when Playwright's Node driver is present.
+#       * Chromium is installed when INSTALL_BROWSER=auto (default) or INSTALL_BROWSER=1.
+#       * Passing INSTALL_BROWSER=0 skips the Chromium binary while preserving Playwright driver deps.
 ARG PYTHON_IMAGE=python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
 
 FROM ${PYTHON_IMAGE} AS build
@@ -10,25 +16,43 @@ WORKDIR /src
 COPY backend/pyproject.toml backend/uv.lock backend/.python-version ./
 COPY backend/packages ./packages
 # Fail the build unless the vendored nihongo bundle matches its pinned upstream commit byte for byte.
-# This stage has no network access to Skill sources and never downloads or executes one.
 COPY backend/tools/sync_nihongo.py ./tools/sync_nihongo.py
 RUN python ./tools/sync_nihongo.py
 ARG PACKAGES
 # --locked: the lockfile is authoritative; a drift fails the build.
 RUN uv export --locked --no-dev --no-hashes --no-editable $(for p in ${PACKAGES}; do printf -- "--package %s " "$p"; done) \
       --format requirements-txt -o /tmp/req.txt && \
-    python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/req.txt
+    python -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/req.txt && \
+    find /opt/venv -type d -name "__pycache__" -prune -exec rm -rf {} + && \
+    find /opt/venv -type d -name "tests" -prune -exec rm -rf {} +
 
 FROM ${PYTHON_IMAGE} AS runtime-base
-RUN groupadd -g 10001 aiagent && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin aiagent
+ARG INSTALL_BROWSER=auto
+ARG OCI_REVISION=dev
+ARG OCI_CREATED=unknown
+LABEL org.opencontainers.image.source="https://github.com/choko510/aiagent-md" \
+      org.opencontainers.image.revision="${OCI_REVISION}" \
+      org.opencontainers.image.created="${OCI_CREATED}" \
+      org.opencontainers.image.title="aiagent-md-backend"
+RUN groupadd -g 10001 aiagent && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin aiagent && \
+    install -d -o 10001 -g 10001 -m 0750 /var/lib/aiagent/memory-tombstones
 COPY --from=build /opt/venv /opt/venv
 COPY backend/migrations /opt/aiagent/migrations
-ENV PATH=/opt/venv/bin:$PATH PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AIAGENT_PROFILE=production \
-    AIAGENT_MIGRATIONS_DIR=/opt/aiagent/migrations PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers HOME=/tmp
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    AIAGENT_PROFILE=production \
+    AIAGENT_DEPLOYMENT_MODE=docker \
+    AIAGENT_MIGRATIONS_DIR=/opt/aiagent/migrations \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers \
+    HOME=/tmp
 RUN if [ -x /opt/venv/bin/playwright ]; then \
       apt-get update && apt-get install -y --no-install-recommends libatomic1 && \
-      /opt/venv/bin/playwright install --with-deps chromium && \
-      chmod -R a+rX /opt/pw-browsers && \
-      rm -rf /var/lib/apt/lists/*; \
+      if [ "${INSTALL_BROWSER}" = "auto" ] || [ "${INSTALL_BROWSER}" = "1" ]; then \
+        /opt/venv/bin/playwright install --with-deps chromium && \
+        chmod -R a+rX /opt/pw-browsers; \
+      fi && \
+      rm -rf /var/lib/apt/lists/* /tmp/*; \
     fi
 USER 10001:10001

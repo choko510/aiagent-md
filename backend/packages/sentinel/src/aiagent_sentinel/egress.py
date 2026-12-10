@@ -22,6 +22,8 @@ import ssl
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
+from aiagent_core import config as core_config
+
 from .authority import EgressConfig, Sentinel
 from .netpolicy import EgressDenied, normalize_host, vet_addresses
 
@@ -109,6 +111,8 @@ class EgressProxy:
             auth = hmap.get("proxy-authorization", "")
             if auth.startswith("Aiagent ") and ":" in auth:
                 _, auth_token = auth[8:].split(":", 1)
+            if not core_config.check_untrusted_admission_allowed("sentinel_egress").allowed:
+                raise EgressDenied("ATTESTATION_REQUIRED")
             if method == "CONNECT":
                 h, _, p = target.rpartition(":")
                 scheme, host, port, inner = "https", normalize_host(h), int(p), None
