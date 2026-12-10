@@ -1,0 +1,16 @@
+[package]
+name = "client-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+allow-loopback-http = ["client-transport/allow-loopback-http"]
+
+[dependencies]
+client-core = { path = "../client-core" }
+client-transport = { path = "../client-transport" }
+client-ui-model = { path = "../client-ui-model" }
+serde.workspace = true
+serde_json.workspace = true

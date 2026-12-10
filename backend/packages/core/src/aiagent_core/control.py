@@ -23,6 +23,7 @@ from psycopg.types.json import Jsonb
 
 from .db import Database, Row
 from .events import append_event
+from .logging import redact as redact_secrets
 
 TERMINAL = tuple(sorted(TERMINAL_RUN_STATES))
 CLAIMABLE = ("CREATED", "CLAIMED", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "PAUSED", "CANCELLING")
@@ -409,6 +410,23 @@ def settle_stopped(db: Database, tenant_id: str, run_id: str, *, revoked: bool) 
             task_id=task["id"],
             run_id=run_id,
         )
+        if target in TERMINAL:
+            _persist_ui_chat_terminal_reply(
+                c,
+                Claim(
+                    tenant_id=tenant_id,
+                    owner_user_id=str(task["owner_user_id"]),
+                    task_id=str(task["id"]),
+                    run_id=run_id,
+                    lease_epoch=0,
+                    goal_revision=0,
+                    worker_ref="runtime",
+                    restore_incarnation=0,
+                ),
+                target,
+                None,
+                error,
+            )
         return target
 
 
@@ -687,6 +705,68 @@ _TASK_FOR_RUN = {
 }
 
 
+def _persist_ui_chat_terminal_reply(
+    c: psycopg.Connection[Row],
+    claim: Claim,
+    target: str,
+    result_text: str | None,
+    error_code: str | None,
+) -> None:
+    """Idempotently persist an authoritative assistant reply in `agent.ui_messages` when a UI-linked run finishes."""
+    if target not in TERMINAL:
+        return
+    c.execute(
+        "SELECT set_config('aiagent.tenant_id', %s, true), set_config('aiagent.owner_user_id', %s, true)",
+        (claim.tenant_id, claim.owner_user_id),
+    )
+    origin = c.execute(
+        "SELECT id, space_id, channel_id, thread_id, workspace_id"
+        " FROM agent.ui_messages"
+        " WHERE tenant_id=%s AND owner_user_id=%s AND task_id=%s AND run_id=%s AND role='user'"
+        " ORDER BY created_at ASC LIMIT 1",
+        (claim.tenant_id, claim.owner_user_id, claim.task_id, claim.run_id),
+    ).fetchone()
+    if origin is None:
+        return
+    if target in ("SUCCEEDED", "PARTIAL"):
+        raw_text = str(result_text or "").strip()
+        if not raw_text:
+            raw_text = f"Run completed ({target})."
+        reply_text = redact_secrets(raw_text)[:40000]
+        delivery_status = "final"
+    else:
+        err_suffix = f" ({redact_secrets(str(error_code))})" if error_code else ""
+        reply_text = f"Run ended with status {target}{err_suffix}."[:40000]
+        delivery_status = "failed"
+    c.execute(
+        "INSERT INTO agent.ui_messages"
+        " (id, space_id, channel_id, thread_id, tenant_id, owner_user_id, workspace_id,"
+        "  role, content, task_id, run_id, reply_to_message_id, delivery_status)"
+        " VALUES (%s,%s,%s,%s,%s,%s,%s,'assistant',%s,%s,%s,%s,%s)"
+        " ON CONFLICT (tenant_id, owner_user_id, run_id)"
+        " WHERE role = 'assistant' AND run_id IS NOT NULL"
+        " DO UPDATE SET content = EXCLUDED.content,"
+        " delivery_status = EXCLUDED.delivery_status,"
+        " reply_to_message_id = EXCLUDED.reply_to_message_id,"
+        " updated_at = now()"
+        " WHERE agent.ui_messages.delivery_status <> 'final'",
+        (
+            uuid7(),
+            origin["space_id"],
+            origin["channel_id"],
+            origin["thread_id"],
+            claim.tenant_id,
+            claim.owner_user_id,
+            origin["workspace_id"],
+            reply_text,
+            claim.task_id,
+            claim.run_id,
+            origin["id"],
+            delivery_status,
+        ),
+    )
+
+
 def finish_segment(
     db: Database, claim: Claim, outcome: str, *, result_text: str | None = None, error_code: str | None = None
 ) -> str:
@@ -792,6 +872,14 @@ def finish_segment(
                 owner_user_id=task["owner_user_id"],
                 task_id=claim.task_id,
                 run_id=claim.run_id,
+            )
+        if terminal:
+            _persist_ui_chat_terminal_reply(
+                c,
+                claim,
+                target,
+                result_text if target in ("SUCCEEDED", "PARTIAL") else None,
+                error_code,
             )
         from . import config as _cfg
 

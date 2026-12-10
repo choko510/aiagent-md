@@ -1,0 +1,25 @@
+[package]
+name = "client-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["native-http"]
+# Enables the native blocking reqwest + rustls HTTP/SSE client (`ProductClient`, `ProductSseStream`).
+# Disabled on targets that supply their own OS-native TLS/HTTP adapter (e.g., iOS URLSession).
+native-http = ["dep:reqwest"]
+# Allows plaintext http:// strictly for loopback addresses (127.0.0.1, localhost, [::1])
+# in debug/test builds. Forbidden in release builds via compile_error!.
+allow-loopback-http = []
+
+[dependencies]
+client-ui-model = { path = "../client-ui-model" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "rustls-tls", "http2"] }
+
+[dev-dependencies]
+client-transport = { path = ".", features = ["allow-loopback-http"] }

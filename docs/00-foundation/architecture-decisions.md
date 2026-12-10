@@ -291,9 +291,11 @@ P1はSealed Original/Redacted Projection、Protected-only A0/A2、Historical/Cur
 | `docs/07-automation/watch-lifecycle.md` | B | pg-boss/OpenClaw調査引用 |
 | `docs/08-interfaces/approval-and-browser-takeover-ui.md` | A | Next.js/Fastify→React TS/FastAPI/Playwright Python |
 | `docs/08-interfaces/channel-adapters-telegram.md` | C | grammY（TS）→Python Telegram client再調査 |
+| `docs/08-interfaces/cross-platform-generative-ui-research.md` | B | 現行React/TypeScript Web UIと生成TS型、クライアント側アダプターの調査・比較。ADR-036〜040のPython-first Backendを維持し、Rust GUIは任意のPoC候補。新しい採用決定ではない |
 | `docs/08-interfaces/realtime-events.md` | A | Zod→JSON Schema/Pydantic、FastAPI SSE |
 | `docs/08-interfaces/rest-api.md` | A | FastAPI実装境界、外部HTTP契約は不変 |
 | `docs/08-interfaces/task-and-watch-dashboard.md` | B | Web UI（React/TS）の調査と構成 |
+| `docs/08-interfaces/ui-reference/IMPLEMENTATION_ORCHESTRATOR.md` | B | Spaces V8 UI実装キャンペーン指示書（React/TS・Rust UIクライアント対象、ADR-036〜040のPython-first Backend前提） |
 | `docs/08-interfaces/web-chat-interface.md` | A | Next.js Server境界→FastAPI認可、UIはReact TS |
 | `docs/09-security/authentication-and-user-isolation.md` | A/C | Better Auth（TS）を既定不採用、Python AuthProviderライブラリはC |
 | `docs/09-security/network-egress-and-ssrf.md` | B | Cell内Python/Node通信もSentinel対象（妥当） |

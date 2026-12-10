@@ -1,0 +1,625 @@
+//! Canonical Backend API route constants/builders and cross-platform transport identity envelopes.
+//!
+//! Single source of truth for REST/SSE endpoint paths shared across Desktop (Windows/Linux),
+//! Web (WASM), Android, and iOS so platform workers cannot drift from the Python Backend contract.
+//!
+//! Also provides monotonic, non-reused [`SessionInstanceId`] and [`TransportInstanceId`] types
+//! plus [`TransportIdentityEnvelope`] to guarantee that stale responses from an earlier session,
+//! origin, or transport instance can NEVER contaminate the active session (including A->B->A
+//! origin switches or FFI handle reuse).
+
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// ============================================================================
+// Canonical Backend API Routes (Python Backend = Source of Truth)
+// ============================================================================
+
+pub const ROUTE_AUTH_LOGIN: &str = "/v1/auth/login";
+pub const ROUTE_AUTH_SESSION: &str = "/v1/auth/session";
+pub const ROUTE_MODELS: &str = "/v1/models";
+pub const ROUTE_MODELS_HEALTH: &str = "/v1/models/health";
+pub const ROUTE_UI_CHATS: &str = "/v1/ui/chats";
+pub const ROUTE_UI_SPACES: &str = "/v1/ui/spaces";
+pub const ROUTE_CHANNELS_STANDALONE: &str = "/v1/channels";
+pub const ROUTE_UI_NOTES: &str = "/v1/ui/notes";
+pub const ROUTE_UI_ACTIVITY: &str = "/v1/ui/activity";
+pub const ROUTE_WATCHES: &str = "/v1/watches";
+pub const ROUTE_MULTIMODAL_UPLOADS: &str = "/v1/multimodal/uploads";
+pub const ROUTE_ARTIFACTS_GENERATED: &str = "/v1/artifacts/generated";
+pub const ROUTE_UI_STUDIO_STATE: &str = "/v1/ui/studio/state";
+pub const ROUTE_UI_STUDIO_GENERATE: &str = "/v1/ui/studio/generate";
+pub const ROUTE_UI_STUDIO_SPACE_PROPOSAL: &str = "/v1/ui/studio/space-proposal";
+pub const ROUTE_UI_STUDIO_ROLLBACK: &str = "/v1/ui/studio/rollback";
+
+#[must_use]
+pub fn route_ui_chat(chat_id: &str) -> String {
+    format!("{ROUTE_UI_CHATS}/{chat_id}")
+}
+
+#[must_use]
+pub fn route_ui_space(space_id: &str) -> String {
+    format!("{ROUTE_UI_SPACES}/{space_id}")
+}
+
+#[must_use]
+pub fn route_ui_space_channels(space_id: &str) -> String {
+    format!("{ROUTE_UI_SPACES}/{space_id}/channels")
+}
+
+#[must_use]
+pub fn route_ui_channel(channel_id: &str) -> String {
+    format!("/v1/ui/channels/{channel_id}")
+}
+
+#[must_use]
+pub fn route_ui_channel_messages(channel_id: &str, query_string: Option<&str>) -> String {
+    match query_string.filter(|q| !q.is_empty()) {
+        Some(qs) => format!("/v1/ui/channels/{channel_id}/messages?{qs}"),
+        None => format!("/v1/ui/channels/{channel_id}/messages"),
+    }
+}
+
+#[must_use]
+pub fn route_ui_channel_stream(channel_id: &str, query_string: Option<&str>) -> String {
+    match query_string.filter(|q| !q.is_empty()) {
+        Some(qs) => format!("/v1/ui/channels/{channel_id}/stream?{qs}"),
+        None => format!("/v1/ui/channels/{channel_id}/stream"),
+    }
+}
+
+#[must_use]
+pub fn route_ui_channel_threads(channel_id: &str) -> String {
+    format!("/v1/ui/channels/{channel_id}/threads")
+}
+
+#[must_use]
+pub fn route_ui_thread_messages(thread_id: &str, query_string: Option<&str>) -> String {
+    match query_string.filter(|q| !q.is_empty()) {
+        Some(qs) => format!("/v1/ui/threads/{thread_id}/messages?{qs}"),
+        None => format!("/v1/ui/threads/{thread_id}/messages"),
+    }
+}
+
+#[must_use]
+pub fn route_ui_note(note_id: &str) -> String {
+    format!("{ROUTE_UI_NOTES}/{note_id}")
+}
+
+#[must_use]
+pub fn route_ui_notes_scoped(scope_kind: &str, scope_id: &str) -> String {
+    format!("{ROUTE_UI_NOTES}?scopeKind={scope_kind}&scopeId={scope_id}")
+}
+
+#[must_use]
+pub fn route_ui_activity(filter: &str, limit: usize) -> String {
+    format!("{ROUTE_UI_ACTIVITY}?filter={filter}&limit={limit}")
+}
+
+#[must_use]
+pub fn route_watch(watch_id: &str) -> String {
+    format!("{ROUTE_WATCHES}/{watch_id}")
+}
+
+#[must_use]
+pub fn route_watch_action(watch_id: &str, action: &str) -> String {
+    format!("{ROUTE_WATCHES}/{watch_id}/{action}")
+}
+
+#[must_use]
+pub fn route_task_action(task_id: &str, action: &str) -> String {
+    format!("/v1/tasks/{task_id}/{action}")
+}
+
+#[must_use]
+pub fn route_approval_decision(approval_id: &str) -> String {
+    format!("/v1/approvals/{approval_id}/decision")
+}
+
+#[must_use]
+pub fn route_multimodal_upload_chunk(upload_id: &str, chunk_index: usize) -> String {
+    format!("{ROUTE_MULTIMODAL_UPLOADS}/{upload_id}/chunks/{chunk_index}")
+}
+
+#[must_use]
+pub fn route_multimodal_upload_complete(upload_id: &str) -> String {
+    format!("{ROUTE_MULTIMODAL_UPLOADS}/{upload_id}/complete")
+}
+
+#[must_use]
+pub fn route_artifact_download(artifact_id: &str) -> String {
+    format!("{ROUTE_ARTIFACTS_GENERATED}/{artifact_id}/download")
+}
+
+#[must_use]
+pub fn route_studio_release_action(release_id: &str, action: &str) -> String {
+    format!("/v1/ui/studio/releases/{release_id}/{action}")
+}
+
+// ============================================================================
+// Monotonic Non-Reused Session & Transport Identity Envelopes
+// ============================================================================
+
+static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TRANSPORT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Process-unique, strictly monotonic, never-reused identifier for a client session instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionInstanceId(u64);
+
+impl SessionInstanceId {
+    /// Allocates a brand-new, never-reused session instance identifier.
+    #[must_use]
+    pub fn next() -> Self {
+        Self(NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Process-unique, strictly monotonic, never-reused identifier for a platform transport adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TransportInstanceId(u64);
+
+impl TransportInstanceId {
+    /// Allocates a brand-new, never-reused transport instance identifier.
+    #[must_use]
+    pub fn next() -> Self {
+        Self(NEXT_TRANSPORT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Reason a transport response or SSE event was rejected as stale/mismatched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportIdentityMismatch {
+    SessionInstanceMismatch {
+        expected: SessionInstanceId,
+        actual: SessionInstanceId,
+    },
+    TransportInstanceMismatch {
+        expected: TransportInstanceId,
+        actual: TransportInstanceId,
+    },
+    GenerationMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    OriginMismatch {
+        expected: String,
+        actual: String,
+    },
+}
+
+/// Full identity envelope stamped on every outbound request and verified on every inbound
+/// response/SSE event before mutating session state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransportIdentityEnvelope {
+    pub session_instance_id: SessionInstanceId,
+    pub transport_instance_id: TransportInstanceId,
+    pub session_generation: u64,
+    pub canonical_origin: String,
+}
+
+impl TransportIdentityEnvelope {
+    #[must_use]
+    pub fn new(
+        session_instance_id: SessionInstanceId,
+        transport_instance_id: TransportInstanceId,
+        session_generation: u64,
+        canonical_origin: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_instance_id,
+            transport_instance_id,
+            session_generation,
+            canonical_origin: canonical_origin.into(),
+        }
+    }
+
+    /// Strictly verifies that `incoming` matches `self` on ALL four dimensions:
+    /// session instance ID, transport instance ID, generation counter, and canonical origin.
+    pub fn verify_match(&self, incoming: &Self) -> Result<(), TransportIdentityMismatch> {
+        if self.session_instance_id != incoming.session_instance_id {
+            return Err(TransportIdentityMismatch::SessionInstanceMismatch {
+                expected: self.session_instance_id,
+                actual: incoming.session_instance_id,
+            });
+        }
+        if self.transport_instance_id != incoming.transport_instance_id {
+            return Err(TransportIdentityMismatch::TransportInstanceMismatch {
+                expected: self.transport_instance_id,
+                actual: incoming.transport_instance_id,
+            });
+        }
+        if self.session_generation != incoming.session_generation {
+            return Err(TransportIdentityMismatch::GenerationMismatch {
+                expected: self.session_generation,
+                actual: incoming.session_generation,
+            });
+        }
+        if self.canonical_origin != incoming.canonical_origin {
+            return Err(TransportIdentityMismatch::OriginMismatch {
+                expected: self.canonical_origin.clone(),
+                actual: incoming.canonical_origin.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+// --- R10 Unified Rust-only Routes (Settings, Console, Marketplace, Extensions, Multimodal, Studio) ---
+pub const ROUTE_SYSTEM_STATUS: &str = "/v1/system/status";
+pub const ROUTE_STEP4_CAPABILITIES: &str = "/v1/step4/capabilities";
+pub const ROUTE_WEB_EXTRACTION_ARTIFACTS: &str = "/v1/web-extraction/artifacts";
+pub const ROUTE_INTELLIGENCE_STATUS: &str = "/v1/intelligence/status";
+pub const ROUTE_RESOURCES: &str = "/v1/resources";
+pub const ROUTE_TASKS: &str = "/v1/tasks";
+pub const ROUTE_CAMPAIGNS: &str = "/v1/campaigns";
+pub const ROUTE_MEMORY_CONSENTS: &str = "/v1/memory/consents";
+pub const ROUTE_MEMORY_SEMANTIC_STATUS: &str = "/v1/memory/semantic/status";
+pub const ROUTE_MEMORY_SEMANTIC_REINDEX: &str = "/v1/memory/semantic/reindex";
+pub const ROUTE_BROWSER_SESSIONS: &str = "/v1/browser/sessions";
+pub const ROUTE_NOTIFICATIONS_BINDINGS: &str = "/v1/notifications/bindings";
+pub const ROUTE_NOTIFICATIONS_OUTBOX: &str = "/v1/notifications/outbox";
+pub const ROUTE_DEVICES: &str = "/v1/devices";
+pub const ROUTE_CONNECTORS: &str = "/v1/connectors/providers";
+pub const ROUTE_EVENTS_SUBSCRIPTIONS: &str = "/v1/events/subscriptions";
+pub const ROUTE_DEVELOPMENT_PROJECTS: &str = "/v1/development/projects";
+pub const ROUTE_DEVELOPMENT_CYCLES: &str = "/v1/development/cycles";
+pub const ROUTE_DEVELOPMENT_NTLINT_CANDIDATES: &str = "/v1/development/ntlint/candidates";
+pub const ROUTE_MARKETPLACE_CATALOG: &str = "/v1/marketplace/items";
+pub const ROUTE_EXTENSIONS_SKILLS: &str = "/v1/extensions/skills/installations";
+pub const ROUTE_MCP_PROVIDERS: &str = "/v1/mcp/providers";
+pub const ROUTE_MULTIMODAL_CAPABILITIES: &str = "/v1/multimodal/capabilities";
+pub const ROUTE_UI_ARTIFACTS: &str = "/v1/ui/artifacts";
+pub const ROUTE_UI_STUDIO_RELEASES: &str = "/v1/ui/studio/releases";
+
+#[must_use]
+pub fn route_task(task_id: &str) -> String {
+    format!("/v1/tasks/{task_id}")
+}
+
+#[must_use]
+pub fn route_task_steer(task_id: &str) -> String {
+    format!("/v1/tasks/{task_id}/steer")
+}
+
+#[must_use]
+pub fn route_task_memory(task_id: &str) -> String {
+    format!("/v1/tasks/{task_id}/memory")
+}
+
+#[must_use]
+pub fn route_task_context_policy(task_id: &str) -> String {
+    format!("/v1/tasks/{task_id}/context-policy")
+}
+
+#[must_use]
+pub fn route_campaign_action(campaign_id: &str, action: &str) -> String {
+    format!("/v1/campaigns/{campaign_id}/{action}")
+}
+
+#[must_use]
+pub fn route_browser_takeover(session_id: &str, action: &str) -> String {
+    format!("/v1/browser/sessions/{session_id}/takeover/{action}")
+}
+
+#[must_use]
+pub fn route_device_action(device_id: &str, action: &str) -> String {
+    format!("/v1/devices/{device_id}/{action}")
+}
+
+#[must_use]
+pub fn route_connector_action(connector_id: &str, action: &str) -> String {
+    format!("/v1/connectors/{connector_id}/{action}")
+}
+
+#[must_use]
+pub fn route_event_subscription_action(sub_id: &str, action: &str) -> String {
+    format!("/v1/events/subscriptions/{sub_id}/{action}")
+}
+
+#[must_use]
+pub fn route_extension_skill_action(skill_id: &str, action: &str) -> String {
+    format!("/v1/extensions/skills/{skill_id}/{action}")
+}
+
+#[must_use]
+pub fn route_mcp_provider_action(provider_id: &str, action: &str) -> String {
+    format!("/v1/mcp/providers/{provider_id}/{action}")
+}
+
+#[must_use]
+pub fn route_multimodal_artifact(artifact_id: &str) -> String {
+    format!("/v1/multimodal/artifacts/{artifact_id}")
+}
+
+#[must_use]
+pub fn route_multimodal_artifact_jobs(artifact_id: &str) -> String {
+    format!("/v1/multimodal/artifacts/{artifact_id}/jobs")
+}
+
+#[must_use]
+pub fn route_multimodal_job_run(job_id: &str) -> String {
+    format!("/v1/multimodal/jobs/{job_id}/run")
+}
+
+#[must_use]
+pub fn route_multimodal_artifact_context(artifact_id: &str) -> String {
+    format!("/v1/multimodal/artifacts/{artifact_id}/context")
+}
+
+#[must_use]
+pub fn route_multimodal_artifact_ask(artifact_id: &str) -> String {
+    format!("/v1/multimodal/artifacts/{artifact_id}/answer")
+}
+
+#[must_use]
+pub fn route_artifact_preview(artifact_id: &str) -> String {
+    format!("/v1/artifacts/generated/{artifact_id}/preview")
+}
+
+#[must_use]
+pub fn route_studio_release_export(release_id: &str) -> String {
+    format!("/v1/ui/studio/releases/{release_id}/export")
+}
+
+// --- R11 Strict Path-Segment Validator & Additional Parity Routes ---
+
+/// Validates a dynamic URL path segment to prevent path traversal, query injection,
+/// or control-character smuggling across all workspace REST calls.
+pub fn validate_segment(seg: &str) -> Result<&str, &'static str> {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return Err("path segment must not be empty");
+    }
+    if trimmed.len() > 128 {
+        return Err("path segment exceeds maximum length (128)");
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err("path segment must not contain path traversal");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'+'))
+    {
+        return Err("path segment contains forbidden characters");
+    }
+    Ok(trimmed)
+}
+
+pub const ROUTE_MARKETPLACE_INSTALL_SKILL: &str = "/v1/marketplace/skills/install";
+pub const ROUTE_SKILLS_STAGE_GITHUB: &str = "/v1/extensions/skills/stage/github";
+pub const ROUTE_SKILLS_STAGE_CLAWHUB: &str = "/v1/extensions/skills/stage/clawhub";
+pub const ROUTE_SKILLS_STAGE_ZIP: &str = "/v1/extensions/skills/stage/zip";
+pub const ROUTE_SKILLS_INGEST_JOBS: &str = "/v1/extensions/skills/ingest/jobs";
+pub const ROUTE_MCP_DISCOVER: &str = "/v1/mcp/discover";
+pub const ROUTE_APPROVALS: &str = "/v1/approvals";
+pub const ROUTE_LIVE_SESSIONS: &str = "/v1/live/sessions";
+pub const ROUTE_WEB_EXTRACTION_EXTRACT: &str = "/v1/web-extraction/extract";
+pub const ROUTE_INTELLIGENCE_ANALYZE: &str = "/v1/intelligence/analyze";
+pub const ROUTE_INTELLIGENCE_RADAR: &str = "/v1/intelligence/radar";
+pub const ROUTE_NOTIFICATIONS_SEND: &str = "/v1/notifications/send";
+pub const ROUTE_CHANGE_SNAPSHOTS: &str = "/v1/changes/snapshots";
+pub const ROUTE_EVENT_DELIVERIES: &str = "/v1/events/deliveries";
+pub const ROUTE_MEMORY_ITEMS: &str = "/v1/memory/items";
+
+pub fn route_marketplace_item_detail(item_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_MARKETPLACE_CATALOG}/{}",
+        validate_segment(item_id)?
+    ))
+}
+
+pub fn route_skill_ingest_job(job_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_SKILLS_INGEST_JOBS}/{}",
+        validate_segment(job_id)?
+    ))
+}
+
+pub fn route_skill_ingest_job_action(job_id: &str, action: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_SKILLS_INGEST_JOBS}/{}/{}",
+        validate_segment(job_id)?,
+        validate_segment(action)?
+    ))
+}
+
+pub fn route_memory_item(item_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_MEMORY_ITEMS}/{}",
+        validate_segment(item_id)?
+    ))
+}
+
+pub fn route_memory_item_action(item_id: &str, action: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_MEMORY_ITEMS}/{}/{}",
+        validate_segment(item_id)?,
+        validate_segment(action)?
+    ))
+}
+
+pub fn route_artifact_item(artifact_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_ARTIFACTS_GENERATED}/{}",
+        validate_segment(artifact_id)?
+    ))
+}
+
+pub fn route_artifact_action(artifact_id: &str, action: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_ARTIFACTS_GENERATED}/{}/{}",
+        validate_segment(artifact_id)?,
+        validate_segment(action)?
+    ))
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Builds `GET /v1/idempotency/receipts/{operation_key}?operationName={operation_name}`
+/// with RFC 3986 percent-encoded path and query segments.
+#[must_use]
+pub fn idempotency_receipt(operation_key: &str, operation_name: &str) -> String {
+    format!(
+        "/v1/idempotency/receipts/{}?operationName={}",
+        percent_encode_component(operation_key),
+        percent_encode_component(operation_name),
+    )
+}
+
+/// Builds `GET /v1/idempotency/receipts/{operation_key}?operationName={operation_name}&extensionId={extension_id}`
+/// with RFC 3986 percent-encoded path and query segments.
+#[must_use]
+pub fn idempotency_receipt_with_extension(
+    operation_key: &str,
+    operation_name: &str,
+    extension_id: &str,
+) -> String {
+    format!(
+        "/v1/idempotency/receipts/{}?operationName={}&extensionId={}",
+        percent_encode_component(operation_key),
+        percent_encode_component(operation_name),
+        percent_encode_component(extension_id),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_routes_match_python_backend_contract() {
+        assert_eq!(ROUTE_MODELS, "/v1/models");
+        assert_eq!(ROUTE_AUTH_LOGIN, "/v1/auth/login");
+        assert_eq!(ROUTE_AUTH_SESSION, "/v1/auth/session");
+        assert_eq!(route_ui_chat("c1"), "/v1/ui/chats/c1");
+        assert_eq!(
+            route_ui_channel_messages("ch1", None),
+            "/v1/ui/channels/ch1/messages"
+        );
+        assert_eq!(
+            route_ui_channel_messages("ch1", Some("limit=50")),
+            "/v1/ui/channels/ch1/messages?limit=50"
+        );
+        assert_eq!(
+            route_ui_channel_stream("ch1", Some("last_event_id=9")),
+            "/v1/ui/channels/ch1/stream?last_event_id=9"
+        );
+        assert_eq!(
+            route_multimodal_upload_chunk("up1", 0),
+            "/v1/multimodal/uploads/up1/chunks/0"
+        );
+        assert_eq!(
+            route_multimodal_upload_complete("up1"),
+            "/v1/multimodal/uploads/up1/complete"
+        );
+        assert_eq!(
+            route_artifact_download("art1"),
+            "/v1/artifacts/generated/art1/download"
+        );
+        assert_eq!(route_approval_decision("ap1"), "/v1/approvals/ap1/decision");
+    }
+
+    #[test]
+    fn identity_envelope_rejects_a_to_b_to_a_and_stale_generation() {
+        let s1 = SessionInstanceId::next();
+        let s2 = SessionInstanceId::next();
+        assert_ne!(s1, s2);
+
+        let t1 = TransportInstanceId::next();
+        let t2 = TransportInstanceId::next();
+        assert_ne!(t1, t2);
+
+        // Origin A -> B -> A with new session instance ID still rejects old A response!
+        let old_a = TransportIdentityEnvelope::new(s1, t1, 1, "https://a.example.com");
+        let new_a = TransportIdentityEnvelope::new(s2, t2, 1, "https://a.example.com");
+        assert!(matches!(
+            new_a.verify_match(&old_a),
+            Err(TransportIdentityMismatch::SessionInstanceMismatch { .. })
+        ));
+
+        // Same session/transport/origin, stale generation rejects.
+        let gen2 = TransportIdentityEnvelope::new(s2, t2, 2, "https://a.example.com");
+        assert!(matches!(
+            gen2.verify_match(&new_a),
+            Err(TransportIdentityMismatch::GenerationMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn validate_segment_accepts_safe_ids_and_rejects_traversal() {
+        assert_eq!(
+            validate_segment("skill_123-v1.0").unwrap(),
+            "skill_123-v1.0"
+        );
+        assert!(validate_segment("").is_err());
+        assert!(validate_segment("..").is_err());
+        assert!(validate_segment("a/../b").is_err());
+        assert!(validate_segment("a/b").is_err());
+        assert!(validate_segment("id?admin=1").is_err());
+        assert!(validate_segment("id#frag").is_err());
+        assert!(validate_segment("id%2fbad").is_err());
+        assert!(validate_segment(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn idempotency_receipt_route_encodes_path_and_query_cleanly() {
+        assert_eq!(
+            idempotency_receipt("idem-msg-abc123", "chat.send_message"),
+            "/v1/idempotency/receipts/idem-msg-abc123?operationName=chat.send_message"
+        );
+        assert_eq!(
+            idempotency_receipt("key/with?special=1", "approval decision"),
+            "/v1/idempotency/receipts/key%2Fwith%3Fspecial%3D1?operationName=approval%20decision"
+        );
+        assert_eq!(
+            idempotency_receipt_with_extension(
+                "idem-v2c-abc123",
+                "ui.v2.capability",
+                "aiagent.cost-tracker"
+            ),
+            "/v1/idempotency/receipts/idem-v2c-abc123?operationName=ui.v2.capability&extensionId=aiagent.cost-tracker"
+        );
+        assert_eq!(
+            idempotency_receipt_with_extension("k&1", "ui.v2.capability", "ext/a?b=c"),
+            "/v1/idempotency/receipts/k%261?operationName=ui.v2.capability&extensionId=ext%2Fa%3Fb%3Dc"
+        );
+    }
+}

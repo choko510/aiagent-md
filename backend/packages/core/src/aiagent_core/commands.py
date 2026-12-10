@@ -111,12 +111,43 @@ def create_task_tx(
     max_cost_micro_usd: int | None = None,
     allowed_models: list[str] | None = None,
     deadline_at: datetime | str | None = None,
+    initial_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Task + goal revision 1 + Run attempt 1 + seed HEAD entry + events + run.start outbox, inside caller's TX."""
     if not scope_active(c, tenant_id, owner_user_id, workspace_id):
         raise CommandError("SCOPE_REVOKED", 403)
     parsed_deadline = _parse_deadline(deadline_at)
-    task_id, run_id, cp_id = uuid7(), uuid7(), uuid7()
+    sanitized_history: list[dict[str, Any]] = []
+    if initial_history is not None:
+        if not isinstance(initial_history, list):
+            raise CommandError("INVALID_HISTORY", 422)
+        kept_reversed: list[dict[str, Any]] = []
+        total_chars = 0
+        for item in reversed(initial_history[-20:]):
+            if not isinstance(item, dict):
+                raise CommandError("INVALID_HISTORY", 422)
+            kind = str(item.get("kind") or "").strip().lower()
+            raw_content = item.get("content")
+            if kind not in ("user", "assistant") or not isinstance(raw_content, str):
+                raise CommandError("INVALID_HISTORY", 422)
+            text = raw_content.strip()
+            if not text:
+                continue
+            if total_chars + len(text) > 16000:
+                rem = 16000 - total_chars
+                if rem <= 0:
+                    break
+                text = text[-rem:] if not kept_reversed else ""
+                if not text:
+                    break
+            total_chars += len(text)
+            kept_reversed.append({"kind": kind, "content": text, "tool_calls": []})
+        sanitized_history = list(reversed(kept_reversed))
+
+    all_entries = [*sanitized_history, {"kind": "user", "content": goal, "tool_calls": []}]
+    cp_ids = [uuid7() for _ in all_entries]
+    head_revision = len(all_entries)
+    task_id, run_id, cp_id = uuid7(), uuid7(), cp_ids[-1]
     c.execute(
         "INSERT INTO agent.tasks(tenant_id, id, owner_user_id, workspace_id, profile_code, status_code,"
         " created_from_schedule_id, trigger_key, deadline_at) VALUES (%s,%s,%s,%s,%s,'QUEUED',%s,%s,%s)",
@@ -146,9 +177,10 @@ def create_task_tx(
         task_id,
         resolved_models,
         inc["restore_incarnation"],
+        head_revision,
         cp_id,
     ]
-    placeholders = "%s,%s,%s,1,1,'CREATED',%s,%s,1,%s"
+    placeholders = "%s,%s,%s,1,1,'CREATED',%s,%s,%s,%s"
     if token_budget is not None:
         if token_budget < 1:
             raise CommandError("INVALID_BUDGET", 422)
@@ -174,14 +206,26 @@ def create_task_tx(
         placeholders += ",%s"
         vals.append(int(max_cost_micro_usd))
     c.execute(f"INSERT INTO agent.runs({cols}) VALUES ({placeholders})", tuple(vals))
-    entry = {"kind": "user", "content": goal, "tool_calls": []}
-    snap = sha256_hex({"prev": None, "rev": 1, "kind": "user", "stream": "main", "payload": entry})
-    c.execute(
-        "INSERT INTO agent.run_checkpoints(tenant_id, id, task_id, run_id, checkpoint_revision, stream, entry_kind,"
-        " request_key, writer_ref, writer_lease_epoch, applied_goal_revision, checkpoint_json, snapshot_sha256)"
-        " VALUES (%s,%s,%s,%s,1,'main','user','seed-1','api',0,1,%s,%s)",
-        (tenant_id, cp_id, task_id, run_id, Jsonb(entry), snap),
-    )
+    prev_snap: str | None = None
+    for rev, (entry_cp_id, entry) in enumerate(zip(cp_ids, all_entries, strict=True), start=1):
+        snap = sha256_hex({"prev": prev_snap, "rev": rev, "kind": entry["kind"], "stream": "main", "payload": entry})
+        c.execute(
+            "INSERT INTO agent.run_checkpoints(tenant_id, id, task_id, run_id, checkpoint_revision, stream, entry_kind,"
+            " request_key, writer_ref, writer_lease_epoch, applied_goal_revision, checkpoint_json, snapshot_sha256)"
+            " VALUES (%s,%s,%s,%s,%s,'main',%s,%s,'api',0,1,%s,%s)",
+            (
+                tenant_id,
+                entry_cp_id,
+                task_id,
+                run_id,
+                rev,
+                entry["kind"],
+                f"seed-{rev}",
+                Jsonb(entry),
+                snap,
+            ),
+        )
+        prev_snap = snap
     c.execute("UPDATE agent.tasks SET active_run_id=%s WHERE tenant_id=%s AND id=%s", (run_id, tenant_id, task_id))
     append_event(
         c,

@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <title>AI Agent MD — Rust/WASM Client</title>
+  <link rel="stylesheet" href="./app.css" />
+</head>
+<body>
+  <div id="rust-v8-root" role="application" aria-label="AI Agent MD Spaces"></div>
+
+  <section id="rust-v8-recovery" class="v8-fallback" role="alert" hidden>
+    <h1>Rust/WASM クライアントを起動できませんでした</h1>
+    <p id="rust-v8-recovery-reason">WebAssembly・ES Modules・ReadableStream に対応したモダンブラウザが必要です。</p>
+    <div class="v8-recovery-actions">
+      <a class="v8-fallback-link" href="/?safe_mode=1">Safe-Start で再起動</a>
+      <button id="btn-recovery-reset" type="button" class="v8-fallback-link">ローカルUI状態を初期化して再起動</button>
+      <a class="v8-fallback-link" href="/recovery">静的リカバリページを開く</a>
+      <a class="v8-fallback-link" href="/healthz">システム稼働状態 (/healthz)</a>
+    </div>
+  </section>
+
+  <noscript>
+    <section class="v8-fallback" role="alert">
+      <h1>JavaScript が無効です</h1>
+      <p>AI Agent MD Rust/WASM クライアントの起動には JavaScript と WebAssembly が必要です。</p>
+      <a class="v8-fallback-link" href="/recovery">静的リカバリページを開く</a>
+    </section>
+  </noscript>
+
+  <script nomodule src="./fallback-nomodule.js"></script>
+  <script type="module" src="./bootstrap.mjs"></script>
+</body>
+</html>

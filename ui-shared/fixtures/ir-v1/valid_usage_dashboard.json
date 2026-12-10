@@ -1,0 +1,236 @@
+{
+  "schemaVersion": 1,
+  "catalog": "aiagent.basic.v1",
+  "surfaceId": "surface-usage-dashboard-v1",
+  "revision": 1,
+  "root": "root-col",
+  "title": "Model Usage & Cost Projection",
+  "fallbackText": "利用状況サマリー: 今月のトークン消費は 68% (136,000 / 200,000) です。",
+  "dataModel": {
+    "budget": {
+      "usedPct": 68,
+      "summaryText": "68% ($13.60 / $20.00)",
+      "statusLabel": "Nominal"
+    },
+    "filters": {
+      "window": "7d",
+      "includeCached": true
+    }
+  },
+  "actions": [
+    {
+      "id": "act-select-window",
+      "kind": "LocalSelect",
+      "label": "Switch window",
+      "target": "filters.window"
+    },
+    {
+      "id": "act-toggle-cached",
+      "kind": "LocalToggle",
+      "label": "Toggle cached tokens",
+      "target": "filters.includeCached"
+    },
+    {
+      "id": "act-refresh-usage",
+      "kind": "ReadProjection",
+      "label": "Refresh projection",
+      "target": "usage.summary"
+    },
+    {
+      "id": "act-switch-tab",
+      "kind": "LocalSelect",
+      "label": "Switch dashboard tab",
+      "target": "ui.activeTab"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "root-col",
+      "kind": "Column",
+      "props": { "gap": "md", "padding": "md", "align": "stretch" },
+      "children": ["header-row", "header-divider", "kpi-grid", "budget-card", "main-tabs"]
+    },
+    {
+      "id": "header-row",
+      "kind": "Row",
+      "props": { "gap": "sm", "align": "center", "justify": "between", "wrap": true },
+      "children": ["header-title", "header-controls"]
+    },
+    {
+      "id": "header-title",
+      "kind": "Row",
+      "props": { "gap": "sm", "align": "center" },
+      "children": ["title-text", "status-badge"]
+    },
+    {
+      "id": "title-text",
+      "kind": "Text",
+      "props": { "text": "Model Usage & Cost Projection", "variant": "heading" }
+    },
+    {
+      "id": "status-badge",
+      "kind": "Badge",
+      "props": { "binding": "budget.statusLabel", "tone": "success" }
+    },
+    {
+      "id": "header-controls",
+      "kind": "Row",
+      "props": { "gap": "sm", "align": "center", "wrap": true },
+      "children": ["window-select", "cached-toggle", "refresh-btn"]
+    },
+    {
+      "id": "window-select",
+      "kind": "Select",
+      "props": {
+        "label": "期間",
+        "binding": "filters.window",
+        "actionId": "act-select-window",
+        "options": [
+          { "value": "7d", "label": "直近7日" },
+          { "value": "30d", "label": "直近30日" }
+        ]
+      }
+    },
+    {
+      "id": "cached-toggle",
+      "kind": "Toggle",
+      "props": {
+        "label": "キャッシュ済を含む",
+        "binding": "filters.includeCached",
+        "actionId": "act-toggle-cached"
+      }
+    },
+    {
+      "id": "refresh-btn",
+      "kind": "Button",
+      "props": {
+        "label": "再読込",
+        "actionId": "act-refresh-usage",
+        "variant": "secondary"
+      }
+    },
+    {
+      "id": "header-divider",
+      "kind": "Divider",
+      "props": { "orientation": "horizontal" }
+    },
+    {
+      "id": "kpi-grid",
+      "kind": "Grid",
+      "props": { "columns": 2, "gap": "md" },
+      "children": ["kpi-tokens-card", "kpi-cost-card"]
+    },
+    {
+      "id": "kpi-tokens-card",
+      "kind": "Card",
+      "props": { "title": "総トークン数", "variant": "elevated", "padding": "md" },
+      "children": ["kpi-tokens-value"]
+    },
+    {
+      "id": "kpi-tokens-value",
+      "kind": "Text",
+      "props": { "text": "136,000 tokens", "variant": "subheading" }
+    },
+    {
+      "id": "kpi-cost-card",
+      "kind": "Card",
+      "props": { "title": "予算消化率", "variant": "elevated", "padding": "md" },
+      "children": ["kpi-cost-value"]
+    },
+    {
+      "id": "kpi-cost-value",
+      "kind": "Text",
+      "props": { "binding": "budget.summaryText", "variant": "subheading" }
+    },
+    {
+      "id": "budget-card",
+      "kind": "Card",
+      "props": { "title": "月間上限進捗", "variant": "outlined", "padding": "md" },
+      "children": ["budget-progress"]
+    },
+    {
+      "id": "budget-progress",
+      "kind": "Progress",
+      "props": {
+        "binding": "budget.usedPct",
+        "max": 100,
+        "label": "Monthly Token Budget"
+      }
+    },
+    {
+      "id": "main-tabs",
+      "kind": "Tabs",
+      "props": {
+        "activeTabId": "overview",
+        "actionId": "act-switch-tab",
+        "tabs": [
+          { "id": "overview", "label": "推移グラフ" },
+          { "id": "breakdown", "label": "モデル別内訳" },
+          { "id": "diagnostics", "label": "診断状態" }
+        ]
+      },
+      "children": ["tab-overview", "tab-breakdown", "tab-diagnostics"]
+    },
+    {
+      "id": "tab-overview",
+      "kind": "Card",
+      "props": { "title": "日次トークン推移", "variant": "default", "padding": "md" },
+      "children": ["usage-chart"]
+    },
+    {
+      "id": "usage-chart",
+      "kind": "Chart",
+      "props": {
+        "chartType": "bar",
+        "title": "Daily Tokens",
+        "xLabel": "Date",
+        "yLabel": "Tokens",
+        "series": [
+          {
+            "name": "Tokens",
+            "points": [
+              { "x": "12/01", "y": 18000 },
+              { "x": "12/02", "y": 24500 },
+              { "x": "12/03", "y": 31200 },
+              { "x": "12/04", "y": 29800 },
+              { "x": "12/05", "y": 32500 }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "tab-breakdown",
+      "kind": "Card",
+      "props": { "title": "モデル別使用量", "variant": "default", "padding": "md" },
+      "children": ["usage-table"]
+    },
+    {
+      "id": "usage-table",
+      "kind": "Table",
+      "props": {
+        "caption": "Model Attempts Summary",
+        "pageSize": 10,
+        "columns": [
+          { "key": "model", "label": "Model", "align": "start" },
+          { "key": "requests", "label": "Requests", "align": "end" },
+          { "key": "costUsd", "label": "Cost (USD)", "align": "end" }
+        ],
+        "rows": [
+          { "model": "claude-sonnet-4", "requests": 42, "costUsd": 9.4 },
+          { "model": "gpt-5-mini", "requests": 68, "costUsd": 4.2 }
+        ]
+      }
+    },
+    {
+      "id": "tab-diagnostics",
+      "kind": "Error",
+      "props": {
+        "title": "プロバイダ遅延注意",
+        "message": "一部フォールバック経路で応答遅延が観測されました（自動再試行は未実行）。",
+        "code": "GATEWAY_LATENCY_ELEVATED",
+        "recoverable": true
+      }
+    }
+  ]
+}

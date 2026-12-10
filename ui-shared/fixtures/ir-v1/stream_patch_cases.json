@@ -1,0 +1,343 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "stream_patch_cases",
+  "description": "Streaming snapshot/patch sequence, revision monotonicity, coalescing, and reconnect fallback cases (CUI-T03).",
+  "scenarios": [
+    {
+      "scenarioId": "STREAM-01-valid-seq",
+      "description": "Valid sequential snapshot followed by valid patch advances revision and preserves tree invariants.",
+      "steps": [
+        {
+          "frame": {
+            "kind": "snapshot",
+            "surfaceId": "surf-stream-01",
+            "seq": 1,
+            "revision": 1,
+            "surface": {
+              "schemaVersion": 1,
+              "catalog": "aiagent.basic.v1",
+              "surfaceId": "surf-stream-01",
+              "revision": 1,
+              "root": "root",
+              "fallbackText": "Initial status: 10%",
+              "dataModel": { "progress": 10, "status": "Running" },
+              "actions": [],
+              "nodes": [
+                { "id": "root", "kind": "Column", "children": ["lbl", "bar"] },
+                { "id": "lbl", "kind": "Text", "props": { "binding": "status" } },
+                { "id": "bar", "kind": "Progress", "props": { "binding": "progress", "max": 100 } }
+              ]
+            }
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1
+        },
+        {
+          "frame": {
+            "kind": "patch",
+            "surfaceId": "surf-stream-01",
+            "seq": 2,
+            "baseRevision": 1,
+            "revision": 2,
+            "ops": [
+              { "op": "replace_data_model", "dataModel": { "progress": 75, "status": "Finalizing" } },
+              { "op": "set_fallback_text", "fallbackText": "Updated status: 75%" }
+            ]
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 2,
+          "expectedLastSeq": 2
+        }
+      ]
+    },
+    {
+      "scenarioId": "STREAM-02-wrong-base-revision",
+      "description": "Patch with mismatched baseRevision is rejected and last valid surface is preserved.",
+      "steps": [
+        {
+          "frame": {
+            "kind": "snapshot",
+            "surfaceId": "surf-stream-02",
+            "seq": 1,
+            "revision": 1,
+            "surface": {
+              "schemaVersion": 1,
+              "catalog": "aiagent.basic.v1",
+              "surfaceId": "surf-stream-02",
+              "revision": 1,
+              "root": "root",
+              "fallbackText": "Valid rev 1",
+              "actions": [],
+              "nodes": [
+                { "id": "root", "kind": "Text", "props": { "text": "rev1" } }
+              ]
+            }
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1
+        },
+        {
+          "frame": {
+            "kind": "patch",
+            "surfaceId": "surf-stream-02",
+            "seq": 2,
+            "baseRevision": 99,
+            "revision": 2,
+            "ops": [
+              { "op": "update_node_props", "nodeId": "root", "props": { "text": "should-not-apply" } }
+            ]
+          },
+          "expectedDecision": "REJECT",
+          "expectedRejectCode": "BASE_REVISION_MISMATCH",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1
+        }
+      ]
+    },
+    {
+      "scenarioId": "STREAM-03-duplicate-seq",
+      "description": "Duplicate sequence number is rejected without re-applying or regressing state.",
+      "steps": [
+        {
+          "frame": {
+            "kind": "snapshot",
+            "surfaceId": "surf-stream-03",
+            "seq": 1,
+            "revision": 1,
+            "surface": {
+              "schemaVersion": 1,
+              "catalog": "aiagent.basic.v1",
+              "surfaceId": "surf-stream-03",
+              "revision": 1,
+              "root": "root",
+              "fallbackText": "Valid rev 1",
+              "actions": [],
+              "nodes": [
+                { "id": "root", "kind": "Text", "props": { "text": "rev1" } }
+              ]
+            }
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1
+        },
+        {
+          "frame": {
+            "kind": "patch",
+            "surfaceId": "surf-stream-03",
+            "seq": 2,
+            "baseRevision": 1,
+            "revision": 2,
+            "ops": [
+              { "op": "update_node_props", "nodeId": "root", "props": { "text": "rev2" } }
+            ]
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 2,
+          "expectedLastSeq": 2
+        },
+        {
+          "frame": {
+            "kind": "patch",
+            "surfaceId": "surf-stream-03",
+            "seq": 2,
+            "baseRevision": 2,
+            "revision": 3,
+            "ops": [
+              { "op": "update_node_props", "nodeId": "root", "props": { "text": "dup" } }
+            ]
+          },
+          "expectedDecision": "REJECT",
+          "expectedRejectCode": "DUPLICATE_STREAM_SEQ",
+          "expectedRevision": 2,
+          "expectedLastSeq": 2
+        }
+      ]
+    },
+    {
+      "scenarioId": "STREAM-04-out-of-order-seq",
+      "description": "Patch with sequence gap is rejected and flags resync needed while keeping last valid snapshot.",
+      "steps": [
+        {
+          "frame": {
+            "kind": "snapshot",
+            "surfaceId": "surf-stream-04",
+            "seq": 1,
+            "revision": 1,
+            "surface": {
+              "schemaVersion": 1,
+              "catalog": "aiagent.basic.v1",
+              "surfaceId": "surf-stream-04",
+              "revision": 1,
+              "root": "root",
+              "fallbackText": "Valid rev 1",
+              "actions": [],
+              "nodes": [
+                { "id": "root", "kind": "Text", "props": { "text": "rev1" } }
+              ]
+            }
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1
+        },
+        {
+          "frame": {
+            "kind": "patch",
+            "surfaceId": "surf-stream-04",
+            "seq": 4,
+            "baseRevision": 1,
+            "revision": 2,
+            "ops": [
+              { "op": "update_node_props", "nodeId": "root", "props": { "text": "gap" } }
+            ]
+          },
+          "expectedDecision": "REJECT",
+          "expectedRejectCode": "OUT_OF_ORDER_STREAM_SEQ",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1,
+          "expectedNeedsResync": true
+        }
+      ]
+    },
+    {
+      "scenarioId": "STREAM-05-invalid-patch-rollback",
+      "description": "Patch attempting to introduce an unknown node kind fails semantic validation and preserves last valid snapshot.",
+      "steps": [
+        {
+          "frame": {
+            "kind": "snapshot",
+            "surfaceId": "surf-stream-05",
+            "seq": 1,
+            "revision": 1,
+            "surface": {
+              "schemaVersion": 1,
+              "catalog": "aiagent.basic.v1",
+              "surfaceId": "surf-stream-05",
+              "revision": 1,
+              "root": "root",
+              "fallbackText": "Valid rev 1",
+              "actions": [],
+              "nodes": [
+                { "id": "root", "kind": "Column", "children": ["t1"] },
+                { "id": "t1", "kind": "Text", "props": { "text": "safe" } }
+              ]
+            }
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1
+        },
+        {
+          "frame": {
+            "kind": "patch",
+            "surfaceId": "surf-stream-05",
+            "seq": 2,
+            "baseRevision": 1,
+            "revision": 2,
+            "ops": [
+              { "op": "replace_node", "node": { "id": "t1", "kind": "RawHtmlEmbed", "props": { "html": "<script>alert(1)</script>" } } }
+            ]
+          },
+          "expectedDecision": "REJECT",
+          "expectedRejectCode": "UNKNOWN_NODE_KIND",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1
+        }
+      ]
+    },
+    {
+      "scenarioId": "STREAM-06-reconnect-fallback-and-resync",
+      "description": "Invalid reconnect snapshot preserves last valid snapshot (rev 2); subsequent valid reconnect snapshot (rev 5) recovers.",
+      "steps": [
+        {
+          "frame": {
+            "kind": "snapshot",
+            "surfaceId": "surf-stream-06",
+            "seq": 1,
+            "revision": 1,
+            "surface": {
+              "schemaVersion": 1,
+              "catalog": "aiagent.basic.v1",
+              "surfaceId": "surf-stream-06",
+              "revision": 1,
+              "root": "root",
+              "fallbackText": "Valid rev 1",
+              "actions": [],
+              "nodes": [
+                { "id": "root", "kind": "Text", "props": { "text": "rev1" } }
+              ]
+            }
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 1,
+          "expectedLastSeq": 1
+        },
+        {
+          "frame": {
+            "kind": "patch",
+            "surfaceId": "surf-stream-06",
+            "seq": 2,
+            "baseRevision": 1,
+            "revision": 2,
+            "ops": [
+              { "op": "update_node_props", "nodeId": "root", "props": { "text": "rev2" } }
+            ]
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 2,
+          "expectedLastSeq": 2
+        },
+        {
+          "frame": {
+            "kind": "snapshot",
+            "surfaceId": "surf-stream-06",
+            "seq": 10,
+            "revision": 5,
+            "surface": {
+              "schemaVersion": 1,
+              "catalog": "evil.catalog.v9",
+              "surfaceId": "surf-stream-06",
+              "revision": 5,
+              "root": "root",
+              "fallbackText": "Bad reconnect snapshot",
+              "actions": [],
+              "nodes": [
+                { "id": "root", "kind": "Text", "props": { "text": "bad" } }
+              ]
+            }
+          },
+          "expectedDecision": "REJECT",
+          "expectedRejectCode": "UNKNOWN_CATALOG",
+          "expectedRevision": 2,
+          "expectedLastSeq": 2
+        },
+        {
+          "frame": {
+            "kind": "snapshot",
+            "surfaceId": "surf-stream-06",
+            "seq": 11,
+            "revision": 5,
+            "surface": {
+              "schemaVersion": 1,
+              "catalog": "aiagent.basic.v1",
+              "surfaceId": "surf-stream-06",
+              "revision": 5,
+              "root": "root",
+              "fallbackText": "Recovered rev 5",
+              "actions": [],
+              "nodes": [
+                { "id": "root", "kind": "Text", "props": { "text": "rev5" } }
+              ]
+            }
+          },
+          "expectedDecision": "ACCEPT",
+          "expectedRevision": 5,
+          "expectedLastSeq": 11
+        }
+      ]
+    }
+  ]
+}
