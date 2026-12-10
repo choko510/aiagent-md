@@ -974,9 +974,9 @@ def test_r12_final_v2_capability_response_lost_reload_receipt_chromium_e2e(
     api_a, csrf_a = _api_session(base_url, token_a)
 
     scope_a = Scope(
-        tenant_id=str(account_a["tenant_id"]),
-        user_id=str(account_a["user_id"]),
-        workspace_id=str(account_a["workspace_id"]),
+        tenant_id=str(account_a["tenantId"]),
+        user_id=str(account_a["userId"]),
+        workspace_id=str(account_a["workspaceId"]),
     )
 
     # Seed a real personal chat + message and activate `ext.context-meter` in PG15
