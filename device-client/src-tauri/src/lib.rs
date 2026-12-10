@@ -102,7 +102,7 @@ struct UiSessionBootstrap {
 ///
 /// The `control` handle is lock-free so `Local Stop`, `Revoke`, `Disconnect`, and `Pause`
 /// cancel in-flight native executions immediately without waiting on `handler`.
-pub type SharedGatewayHandler = SharedGatewayHandler;
+pub type SharedGatewayHandler = Arc<Mutex<GatewayDispatchHandler<LocalJournalFence>>>;
 
 struct GatewayRuntimeBinding {
     handler: SharedGatewayHandler,
