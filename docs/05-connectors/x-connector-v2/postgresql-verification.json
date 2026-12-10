@@ -1,26 +1,37 @@
 {
-  "final_code_head": "9855dfb8fccb0bdeb803d553f3daad2006d02b6d",
-  "engine": "PostgreSQL 15.20 (local & GitHub Actions CI py3.12/py3.13 core)",
-  "app_schema_version": 62,
-  "migrations_applied": "0001..0062 via aiagent_core.migrate.up() (0 collisions with PR #168 0063-0065 or PR #171 0066)",
-  "test_file": "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py",
+  "final_code_head": "52cc8b1db2c568c0106ce082c4b685cb7db2039c",
+  "engine": "PostgreSQL 15.20 (local & GitHub Actions CI py3.12/py3.13 core/e2e)",
+  "app_schema_version": 63,
+  "migrations_applied": "0001..0063 via aiagent_core.migrate.up() (0063_r17_x_connector_sentinel_authority adds x_connector_runtime nonce op, column-limited aiagent_sentinel grants, and SECURITY DEFINER browser_session_provision_handoff)",
+  "test_files": [
+    "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py",
+    "backend/packages/connectors/tests/test_x_v2_r17_trust_boundary_and_state.py",
+    "backend/packages/api/tests/test_x_v2_r17_product_e2e.py"
+  ],
   "results": {
-    "passed": 8,
+    "r13_pg_durability_passed": 8,
+    "r17_trust_boundary_and_state_passed": 6,
+    "r17_product_e2e_passed": 1,
+    "total_x_v2_real_pg_suite_passed": 127,
     "failed": 0,
-    "cases": [
-      "test_r12_pg_permission_authority_admin_rls_and_restart",
-      "test_r12_pg_credential_broker_restart_cas_rotation_rls_and_revocation",
-      "test_r12_pg_browser_handoff_bridge_takeover_and_storage_wipe",
-      "test_r13_pg_monitor_store_lease_contention_restart_cursor_and_single_tx_dispatch",
-      "test_r13_pg_approval_effect_ledger_race_unknown_and_reconciliation",
-      "test_r16_pg_browser_handoff_restart_multiprocess_replay_expiry_and_official_api_broker",
-      "test_r16_pg_browser_handoff_expiry_abort_for_update_race_and_lifecycle_restart",
-      "test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit"
+    "skipped": 0,
+    "r17_cases": [
+      "test_r17_01_sentinel_authority_strict_principal_binding_and_no_system_bypass",
+      "test_r17_02_credential_provider_origin_type_scope_and_revocation_negative_tests",
+      "test_r17_03_live_pg_run_fence_cancel_epoch_goal_restore_and_permission_race",
+      "test_r17_04_pg_provider_config_persistence_cas_restart_and_rls",
+      "test_r17_05_browser_handoff_auto_provision_restart_expiry_abort_replay_and_multi_instance",
+      "test_r17_round2_audit_remediation_on_real_postgres",
+      "test_r17_06_full_product_e2e_on_real_postgres_and_sentinel"
     ]
   },
-  "real_pg_defects_caught_and_fixed": [
-    "x_v2_pg_store.py:599 hashed event.dedup_key via sha256_hex() to satisfy agent.event_dispatch_receipts_idempotency_key_check (64-char hex).",
-    "browser_handoff_bridge.py: deferred_error commit-before-raise so expiry status='revoked' and browser_session_takeover_abort persist atomically.",
-    "test_x_v2_r13_pg_durability.py: auto-migrated disposable CI database fixture so all 8 real PG tests execute in GitHub Actions integration (py3.12/py3.13, core)."
+  "real_pg_defects_caught_and_fixed_in_r17": [
+    "twscrape_adapter.py: wired SentinelPermitContext into SentinelHttpxTransport for real Sentinel permit binding.",
+    "composition.py + sentinel_transport.py: bound full path?query into Sentinel cc. permits.",
+    "auth_lifecycle.py: fixed FrozenInstanceError when auto-provisioning browser_session_id.",
+    "browser_handoff_bridge.py + x_connector_routes.py: fixed abort_handoff signature and workspace_id propagation.",
+    "0063_r17_x_connector_sentinel_authority.up.sql: added column-limited event_subscriptions GRANT for aiagent_sentinel (excluding secret_ciphertext) and SECURITY DEFINER agent.browser_session_provision_handoff for least-privilege aiagent_api.",
+    "authority.py + sentinel_transport.py: aligned user_session_verify with hashed x-handoff-<sha256[:24]> key, handoff_id propagation, and clock_timestamp() expires_at check.",
+    "migrate.py + sentinel/main.py: bumped APP_SCHEMA_VERSION to 63 and preserved 12-arg stub compatibility when xRuntimeBinding is omitted."
   ]
 }

@@ -1,34 +1,29 @@
 {
-  "final_code_head": "9855dfb8fccb0bdeb803d553f3daad2006d02b6d",
-  "test_file": "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
-  "e2e_scenarios_covered": [
-    "E2E-01",
-    "E2E-02",
-    "E2E-03",
-    "E2E-04",
-    "E2E-05",
-    "E2E-06",
-    "E2E-07",
-    "E2E-08",
-    "E2E-09",
-    "E2E-10",
-    "E2E-11",
-    "E2E-12",
-    "E2E-13",
-    "E2E-14",
-    "R16-Official-API-Broker-Permit",
-    "R16-Credential-Lease-Retention-Revocation",
-    "R16-Real-Product-Startup-App-And-Tool-Gateway",
-    "R16-Midflight-Revoke-And-Real-Sentinel-Permit-Issuer",
-    "R16-TwiFork-Execute-Write-Lease-Enforcement"
+  "final_code_head": "52cc8b1db2c568c0106ce082c4b685cb7db2039c",
+  "test_files": [
+    "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
+    "backend/packages/api/tests/test_x_v2_r17_product_e2e.py",
+    "backend/packages/connectors/tests/test_x_v2_r17_trust_boundary_and_state.py"
   ],
-  "passed": 10,
-  "failed": 0,
-  "total_x_v2_suite_passed": 106,
+  "e2e_scenarios_covered": [
+    "E2E-01..E2E-14",
+    "R17-01-Sentinel-Strict-Principal-Provider-Binding",
+    "R17-02-Credential-Provider-Origin-Type-Scope-Negative-Tests",
+    "R17-03-Live-PG-RunFence-Cancel-Epoch-Goal-Restart-Race",
+    "R17-04-Cross-Process-PG-Provider-Config-Toggle",
+    "R17-05-Browser-Handoff-Auto-Provision-422-Abort-Replay",
+    "R17-06-TwiFork-Chat-twscrape-DeepResearch-OfficialAPI-Monitor-Approval-Unknown",
+    "R17-07-PR168-Latest-33347901-Rust-UI-110-Tests"
+  ],
+  "r15_product_e2e_passed": 10,
+  "r17_product_e2e_passed": 1,
+  "r17_trust_boundary_and_state_passed": 6,
+  "total_x_v2_suite_passed": 127,
   "total_x_v2_suite_failed": 0,
-  "ci_regression_tests_passed": 3,
-  "rust_ui_model_integration_passed": 10,
+  "rust_ui_pr168_latest_head": "33347901218256b3d12ed1569776279206d4287e",
+  "rust_ui_pr168_cargo_tests_passed": 110,
   "mypy_errors": 0,
   "ruff_errors": 0,
-  "github_actions_required_checks_passed": "11/11"
+  "github_actions_required_checks_passed": "11/11",
+  "github_actions_run_url": "https://github.com/choko510/aiagent-md/actions/runs/48571572685"
 }

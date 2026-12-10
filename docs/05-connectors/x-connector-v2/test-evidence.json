@@ -1,14 +1,21 @@
 {
-  "final_code_head": "9855dfb8fccb0bdeb803d553f3daad2006d02b6d",
-  "test_file": "backend/packages/api/tests/test_x_v2_r15_product_e2e.py",
-  "pg_durability_test_file": "backend/packages/connectors/tests/test_x_v2_r13_pg_durability.py",
-  "product_e2e_passed": 10,
-  "pg_durability_passed": 8,
-  "total_x_v2_suite_passed": 106,
+  "final_code_head": "52cc8b1db2c568c0106ce082c4b685cb7db2039c",
+  "app_schema_version": 63,
+  "product_e2e_r15_passed": 10,
+  "product_e2e_r17_passed": 1,
+  "pg_durability_r13_passed": 8,
+  "pg_trust_boundary_r17_passed": 6,
+  "total_x_v2_suite_passed": 127,
   "total_x_v2_suite_failed": 0,
-  "ci_regression_tests_passed": 3,
-  "rust_ui_model_integration_passed": 10,
+  "rust_ui_pr168_latest_head": "33347901218256b3d12ed1569776279206d4287e",
+  "rust_ui_pr168_cargo_tests_passed": 110,
   "mypy_errors": 0,
   "ruff_errors": 0,
-  "github_actions_required_checks_passed": "11/11"
+  "github_actions_required_checks_passed": "11/11",
+  "github_actions_run_urls": {
+    "ci_matrix": "https://github.com/choko510/aiagent-md/actions/runs/48571572685",
+    "x_connector_offline": "https://github.com/choko510/aiagent-md/actions/runs/48571572843",
+    "conformance": "https://github.com/choko510/aiagent-md/actions/runs/48571572553",
+    "static_contracts": "https://github.com/choko510/aiagent-md/actions/runs/48571572922"
+  }
 }
