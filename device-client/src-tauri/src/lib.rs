@@ -2048,7 +2048,7 @@ mod tests {
             assert_eq!(h.advertised_capabilities(), vec!["workspace_read_native"]);
         }
         let receipt_q = app.query_gateway_receipt("intent-unknown").unwrap();
-        assert!(receipt_q.contains(""sent":false"));
+        assert!(receipt_q.contains(r#""sent":false"#));
 
         // 2. While handler mutex is held (simulating an in-flight dispatch),
         //    configure_native_exec and resume_local fail closed with DISPATCH_IN_FLIGHT_RETRY
