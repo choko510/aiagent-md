@@ -69,7 +69,7 @@ PR `#171`（Customization Platform v2, Migration `0066`）統合後の `8650b5ea
    - 重複した冪等性基盤を新設せず、既存の `IdempotencyTracker`・永続化 v3・Receipt API・`reconcile_outcome()` を再利用。
    - 論理操作 ID を時刻・UI 世代から分離し、副作用送信前に未解決操作を永続化。通信切断・タイムアウト・不正応答は `UnknownNeedsReconciliation` としてロック維持し、新規キーによる盲目再実行を禁止。
    - `spawn_v2_capability_receipt_lookup()` を製品 UI 復旧導線（`#v8-reconcile-unresolved-btn` / `data-v2-reconcile-capability-receipt`）へ接続し、Reload / 再接続 / Multi-tab / Logout / 同一アカウント再ログイン / 別アカウント切替および緊急停止独立経路を維持。
-   - **検証区分**: Web (WASM) は実 PG15 + 実 Chromium E2E（`test_r12_final_unified_safety_e2e.py`）で検証済み。Desktop (Windows egui) / Android (JNI) / iOS (FFI) は Rust ホスト契約テスト・Linux/Android CI ビルドで `extensionId` 必須復旧導線を検証済み（実機ランタイム検証は別区分）。
+   - **検証区分**: Web (WASM) は実 PG15 + 実 Chromium E2E（`test_r12_final_unified_safety_e2e.py`）で検証済み。Desktop (Windows egui) / Android (JNI) / iOS (FFI) は Rust ホスト契約テスト・Linux/Android CI ビルドで `extensionId` 検証付きの復旧導線を検証済み（実機ランタイム検証は別区分）。
 4. **P1-04: 複合副作用 (`context.compact.run`) の成功・失敗判定厳密化 — CLOSED**
    - `completed_at` の存在のみによる成功判定を廃止し、`COMMITTED_SUCCESS` / `COMMITTED_FAILURE` / `IN_PROGRESS` / `OUTCOME_UNKNOWN` を HTTP Status・Response Schema (`taskId`/`id`)・Resource ID・Operation Identity から厳密分類。
    - 圧縮メッセージのみ成功し下流タスクが HTTP 4xx/5xx・破損 JSON・`IN_PROGRESS`・未確定となった部分成功ケースで全体を成功扱いせず、復旧時に既完了副作用を重複実行しないことを実 PG15 で検証済み。
