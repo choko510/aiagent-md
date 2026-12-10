@@ -51,3 +51,40 @@
 - **Zero-React 監査 (`audit/cross-contract/check_no_react_product.py`)**: PASS
 - **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`（未検証として記録維持、再実行なし）
 - **Guardrails**: `Cargo.toml` / `Cargo.lock` / `backend/migrations/0001..0065` 無変更 / React 不在 / PR `#169`・`#170`・`#171`・`main` 無変更 / 有料 OS ランナー不発火すべて遵守。
+---
+
+## 4. R12-Final — Unified Operation Safety & Receipt Closure (基準 HEAD `8650b5ea` 以降の是正)
+
+PR `#171`（Customization Platform v2, Migration `0066`）統合後の `8650b5ea6578b3ef7062b7e25d76eb03bc245dc1` を基準とし、以下の P1-01〜P1-04 および残存 P2 をすべて PR `#168` へ集約是正した（検証済み製品コード HEAD: `33347901218256b3d12ed1569776279206d4287e`）。
+
+1. **P1-01: SQL ワイルドカード問題の完全解消 (`ui_customization_v2.py` / `idempotency_receipt_routes.py`) — CLOSED**
+   - `LIKE '__confirm_%%'` / `NOT LIKE '__confirm_%%'` を全件 `starts_with(guard_key, '__confirm_')` / `NOT starts_with(guard_key, '__confirm_')` へ置換し、InMemory (`startswith("__confirm_")`) と PostgreSQL の挙動を完全一致。
+   - GC・未解決操作 64 件上限・Receipt 取得・通常レコード取得を一括修正し、未解決操作は GC で一切削除しない。`abconfirmx.example` を用いた実 PG15 回帰テストで検証済み。
+2. **P1-02: Receipt 操作識別・名前空間統一と衝突防止 — CLOSED**
+   - `GET /v1/idempotency/receipts/{operation_key}?operationName=ui.v2.capability` および `GET /v1/ui/v2/capabilities/receipts/{operation_key}` で `extensionId` を必須化（欠損・空白時は HTTP 400 `EXTENSION_ID_REQUIRED`）。
+   - 複数候補を更新日時降順で解決する `ORDER BY updated_at DESC LIMIT 1` フォールバックを Postgres / InMemory / Route 全箇所で廃止。
+   - Receipt に `extensionId`・`capabilityId`・`operationId`・`payloadSha256`・`artifactSha256`・認証済み `scope` (`tenantId`/`userId`/`workspaceId`)・`operationKey`・`operationName`・`authoritativeProof`・`outcomeClassification`・`sideEffects`（シークレット除外）を含め、クライアント側で厳密照合（不一致・欠損・`RECONCILED_NOT_EXECUTED` の `authoritativeProof=false`・V2 `COMMITTED` の `outcomeClassification` 欠損はすべて fail-closed でロック維持）。
+   - `_build_v2_guard_key` / `_build_downstream_op_key` により `[:256]` 切り詰め衝突と拡張機能間・下流操作間の衝突を解消しつつ、既存未解決操作の後方互換フォールバックを維持。
+3. **P1-03: Customization V2 と共通冪等性基盤の統合 — CLOSED**
+   - 重複した冪等性基盤を新設せず、既存の `IdempotencyTracker`・永続化 v3・Receipt API・`reconcile_outcome()` を再利用。
+   - 論理操作 ID を時刻・UI 世代から分離し、副作用送信前に未解決操作を永続化。通信切断・タイムアウト・不正応答は `UnknownNeedsReconciliation` としてロック維持し、新規キーによる盲目再実行を禁止。
+   - `spawn_v2_capability_receipt_lookup()` を製品 UI 復旧導線（`#v8-reconcile-unresolved-btn` / `data-v2-reconcile-capability-receipt`）へ接続し、Reload / 再接続 / Multi-tab / Logout / 同一アカウント再ログイン / 別アカウント切替および緊急停止独立経路を維持。
+   - **検証区分**: Web (WASM) は実 PG15 + 実 Chromium E2E（`test_r12_final_unified_safety_e2e.py`）で検証済み。Desktop (Windows egui) / Android (JNI) / iOS (FFI) は Rust ホスト契約テスト・Linux/Android CI ビルドで `extensionId` 必須復旧導線を検証済み（実機ランタイム検証は別区分）。
+4. **P1-04: 複合副作用 (`context.compact.run`) の成功・失敗判定厳密化 — CLOSED**
+   - `completed_at` の存在のみによる成功判定を廃止し、`COMMITTED_SUCCESS` / `COMMITTED_FAILURE` / `IN_PROGRESS` / `OUTCOME_UNKNOWN` を HTTP Status・Response Schema (`taskId`/`id`)・Resource ID・Operation Identity から厳密分類。
+   - 圧縮メッセージのみ成功し下流タスクが HTTP 4xx/5xx・破損 JSON・`IN_PROGRESS`・未確定となった部分成功ケースで全体を成功扱いせず、復旧時に既完了副作用を重複実行しないことを実 PG15 で検証済み。
+5. **残存 P2 の同時是正 — CLOSED**
+   - MCP 直接レジストリ操作の `marketplace.job` 誤マッピングを除去（未対応ファミリは推測せず `None`）。
+   - 永続化 v2 → v3 移行時のアカウント間リーク防止を徹底。
+
+### R12-Final 最終検証証跡 (`33347901218256b3d12ed1569776279206d4287e`)
+
+- **Rust Clippy (`--workspace --all-targets --locked -- -D warnings` & `wasm32-unknown-unknown`)**: PASS (0 warnings)
+- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **425 passed, 0 failed, 0 ignored**
+- **Ruff Lint & Format**: PASS
+- **Backend PG15 契約・回帰テスト (`test_idempotency_receipt_api.py` + `test_r12_consent_receipt_and_unresolved_ops.py` + `test_r12_final_unified_safety_e2e.py`)**: ローカル PG15 非ブラウザ **27 passed, 0 failed** ＋ CI 実 PG15 + 実 Chromium E2E **PASS**（CI Run `48560877999` / Job `149215110328`）
+- **PR `#168` + PR `#169` (`2cf93109a749af98617a3e654f336300b7f21670`) 実 Docker 統合試験**: **PASS**（CI Run `48560877999` / Job `149215114261`、Schema 66）
+- **全必須 PR CI チェック**: **21/21 PASS**（有料 opt-in Windows/iOS 2 ジョブは `skipped` 維持）
+- **独立コードレビュー**: Round 1 (`NEEDS_FIX`: 1 P1 + 1 P2 on `c1d78bc2` -> `33347901` で修正) -> Round 2 **PASS (0 P0, 0 P1, 0 relevant P2)**
+- **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`（未検証として維持）
+- **Guardrails**: `Cargo.toml` / `Cargo.lock` / `backend/migrations/0001..0066` 無変更 / React 不在 / PR `#168` `Draft / OPEN` 維持 / 他 PR・`main` 無変更。

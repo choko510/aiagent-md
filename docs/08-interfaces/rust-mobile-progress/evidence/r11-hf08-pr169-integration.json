@@ -1,8 +1,8 @@
 {
-  "campaign": "R11-Final-Idempotency-And-Receipt-Contract-Closure",
+  "campaign": "R12-Final-Unified-Operation-Safety-And-Receipt-Closure",
   "kind": "isolated_pr169_integration_verification",
-  "verified_at": "2026-12-10T01:32:03+00:00",
-  "base_branch_head_sha": "8c12ad17024ef1c34420b1f7716d5b75a575f4c8",
+  "verified_at": "2026-12-10T14:08:43+00:00",
+  "base_branch_head_sha": "33347901218256b3d12ed1569776279206d4287e",
   "pr169_ref": "refs/remotes/origin/pr-169",
   "pr169_head_sha": "2cf93109a749af98617a3e654f336300b7f21670",
   "previous_pr169_head_sha": "731b594cc84a167b69b36a5682377fff854aa37a",
@@ -59,7 +59,7 @@
     "pr168_rust_only_root_delivery": true,
     "pr168_zero_react_guard_pass": true,
     "pr168_migrations_0001_to_0062_untouched": true,
-    "pr168_schema_version": 65,
+    "pr168_schema_version": 66,
     "pr169_docker_attestation_and_admission": true,
     "pr169_platform_ops_and_resource_profiles": true,
     "pr169_prod_e2e_harness_compatible": true
@@ -88,14 +88,14 @@
   "real_docker_ci_verification": {
     "status": "PASSED",
     "runner": "ubuntu-latest",
-    "run_id": "48458415878",
-    "job_id": "148852333451",
+    "run_id": "48560877999",
+    "job_id": "149215114261",
     "artifact_id": "16355489470",
     "started_at": "2026-12-10T01:26:14Z",
     "finished_at": "2026-12-10T01:32:03Z",
     "verdict": "REAL_DOCKER_PR168_PR169_INTEGRATION_PASS",
     "pr169HeadSha": "2cf93109a749af98617a3e654f336300b7f21670",
-    "pg15SchemaVersion": 65,
+    "pg15SchemaVersion": 66,
     "composeProfilesValidated": 7,
     "wasmBytes": 2950436,
     "servicesBeforeAndAfterRestartHealthy": [
