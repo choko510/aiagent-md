@@ -173,7 +173,7 @@ def test_migration_0066_backfill_from_0064_and_down_roundtrip(pg: PgEnv) -> None
             )
 
         # 2. Apply 0066
-        assert migrate.up(owner) == [66]
+        assert migrate.up(owner) == list(range(66, migrate.APP_SCHEMA_VERSION + 1))
 
         with connect(owner) as c:
             migrate.check_compatible(c)
@@ -228,7 +228,7 @@ def test_migration_0066_backfill_from_0064_and_down_roundtrip(pg: PgEnv) -> None
 
         # 3. Revert 0066 via down.sql and verify 0064 remains completely intact
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(owner, 65) == [66]
+        assert migrate.down(owner, 65) == list(range(migrate.APP_SCHEMA_VERSION, 65, -1))
 
         with connect(owner) as c:
             for tbl in V2_TABLES:
@@ -250,7 +250,7 @@ def test_migration_0066_backfill_from_0064_and_down_roundtrip(pg: PgEnv) -> None
             assert rel_count is not None and rel_count["n"] == 3
 
         # 4. Re-apply 0066 cleanly
-        assert migrate.up(owner) == [66]
+        assert migrate.up(owner) == list(range(66, migrate.APP_SCHEMA_VERSION + 1))
         with connect(owner) as c:
             migrate.check_compatible(c)
             for tbl in V2_TABLES:

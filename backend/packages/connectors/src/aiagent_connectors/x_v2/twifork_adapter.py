@@ -768,18 +768,12 @@ class TwiForkProvider:
             pre_send_validator: Callable[[httpx.Request], Any] | None,
             permit_ctx: SentinelPermitContext,
         ) -> XConnectionStatus:
-            client = self._build_client(
-                ctx, cookies, pre_send_validator=pre_send_validator, permit_ctx=permit_ctx
-            )
+            client = self._build_client(ctx, cookies, pre_send_validator=pre_send_validator, permit_ctx=permit_ctx)
             try:
                 user = await client.user()
                 ctx.check_run_fence()
                 write_enabled = bool(self._enable_write_capabilities and ctx.write_scope_granted)
-                state = (
-                    XConnectionState.CONNECTED_READ_WRITE
-                    if write_enabled
-                    else XConnectionState.CONNECTED_READ_ONLY
-                )
+                state = XConnectionState.CONNECTED_READ_WRITE if write_enabled else XConnectionState.CONNECTED_READ_ONLY
                 account_id = str(_safe_attr(user, "id") or "") or None
                 username = str(_safe_attr(user, "screen_name") or "") or None
                 return XConnectionStatus(
@@ -1162,9 +1156,7 @@ class TwiForkProvider:
 
                 cred_ver = int(getattr(active_lease, "credential_version", 1)) if active_lease is not None else 1
                 cred_ref = getattr(active_lease, "credential_ref", None) if active_lease is not None else None
-                p_ctx = self._make_permit_ctx(
-                    ctx, credential_version=cred_ver, credential_ref=cred_ref, is_write=False
-                )
+                p_ctx = self._make_permit_ctx(ctx, credential_version=cred_ver, credential_ref=cred_ref, is_write=False)
 
                 def _pre_send_with_fence(req: httpx.Request) -> None:
                     ctx.check_run_fence()
@@ -1822,9 +1814,7 @@ class TwiForkProvider:
 
                 cred_ver = int(getattr(active_lease, "credential_version", 1)) if active_lease is not None else 1
                 cred_ref = getattr(active_lease, "credential_ref", None) if active_lease is not None else None
-                p_ctx = self._make_permit_ctx(
-                    ctx, credential_version=cred_ver, credential_ref=cred_ref, is_write=True
-                )
+                p_ctx = self._make_permit_ctx(ctx, credential_version=cred_ver, credential_ref=cred_ref, is_write=True)
 
                 def _pre_send_write_with_fence(req: httpx.Request) -> None:
                     ctx.check_run_fence()

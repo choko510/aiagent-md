@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import secrets
-from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -48,7 +47,7 @@ from aiagent_core import migrate
 from aiagent_core.db import Database, connect
 from aiagent_domain import uuid7
 from aiagent_domain.rpcwire import RpcError
-from aiagent_sentinel.authority import DestinationPolicy, EgressConfig, EgressDenied, Sentinel
+from aiagent_sentinel.authority import DestinationPolicy, EgressConfig, Sentinel
 
 _TEST_DSN = os.environ.get("AIAGENT_TEST_PG_URL") or os.environ.get("DATABASE_URL")
 
@@ -150,13 +149,21 @@ def _seed_env(db: Database) -> dict[str, str]:
 def _make_real_sentinel(db: Database) -> Sentinel:
     cfg = EgressConfig(
         destinations={
-            'x_official': DestinationPolicy(
-                name='x_official', scheme='https', host='api.x.com', port=443,
-                methods=frozenset({'GET', 'POST'}), needs_permit=True,
+            "x_official": DestinationPolicy(
+                name="x_official",
+                scheme="https",
+                host="api.x.com",
+                port=443,
+                methods=frozenset({"GET", "POST"}),
+                needs_permit=True,
             ),
-            'x_web': DestinationPolicy(
-                name='x_web', scheme='https', host='x.com', port=443,
-                methods=frozenset({'GET', 'POST'}), needs_permit=True,
+            "x_web": DestinationPolicy(
+                name="x_web",
+                scheme="https",
+                host="x.com",
+                port=443,
+                methods=frozenset({"GET", "POST"}),
+                needs_permit=True,
             ),
         }
     )
@@ -527,7 +534,9 @@ def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
         user_consent_attested=True,
         purpose="chat",
     )
-    assert bundle.lifecycle.get_ui_status(t1, u1, "twifork", workspace_id=ws1).state == XConnectionState.WAITING_USER_LOGIN
+    assert (
+        bundle.lifecycle.get_ui_status(t1, u1, "twifork", workspace_id=ws1).state == XConnectionState.WAITING_USER_LOGIN
+    )
 
     # 3. User completes login in browser -> encrypted storage_state saved in PostgreSQL
     _store_encrypted_browser_storage_state(
@@ -607,9 +616,7 @@ def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
 
     ts_provider = bundle.registry.get("twscrape")
     ts_verify = asyncio.run(
-        ts_provider.verify_session(
-            run_ctx.model_copy(update={"permission_revision": perm_ts.policy_revision})
-        )
+        ts_provider.verify_session(run_ctx.model_copy(update={"permission_revision": perm_ts.policy_revision}))
     )
     assert ts_verify.state == XConnectionState.CONNECTED_READ_ONLY
     assert ts_verify.connected_account_id == "987654321"
@@ -640,8 +647,7 @@ def test_r18_06_full_happy_path_login_shared_session_and_restart_recovery(
     # 9. Disconnect & revoke wipes credentials and blocks subsequent leases
     asyncio.run(bundle_restarted.lifecycle.disconnect_and_revoke(t1, u1, "twifork", workspace_id=ws1))
     assert (
-        bundle_restarted.lifecycle.get_ui_status(t1, u1, "twifork", workspace_id=ws1).state
-        == XConnectionState.REVOKED
+        bundle_restarted.lifecycle.get_ui_status(t1, u1, "twifork", workspace_id=ws1).state == XConnectionState.REVOKED
     )
     with pytest.raises(XProviderError) as post_revoke_exc:
         asyncio.run(
@@ -723,7 +729,13 @@ def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_ve
         purpose="chat",
     )
     _store_encrypted_browser_storage_state(
-        pg_db, keyring=storage_keyring, tenant_id=t1, owner_id=u1, browser_session_id=s1, auth_token="b" * 40, ct0="d" * 32
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s1,
+        auth_token="b" * 40,
+        ct0="d" * 32,
     )
     with pytest.raises(XProviderError) as exc_401:
         asyncio.run(
@@ -767,7 +779,13 @@ def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_ve
         purpose="chat",
     )
     _store_encrypted_browser_storage_state(
-        pg_db, keyring=storage_keyring, tenant_id=t1, owner_id=u1, browser_session_id=s2, auth_token="e" * 40, ct0="f" * 32
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s2,
+        auth_token="e" * 40,
+        ct0="f" * 32,
     )
     with pytest.raises(XProviderError) as exc_noid:
         asyncio.run(
@@ -799,7 +817,13 @@ def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_ve
         purpose="chat",
     )
     _store_encrypted_browser_storage_state(
-        pg_db, keyring=storage_keyring, tenant_id=t1, owner_id=u1, browser_session_id=s3, auth_token="g" * 40, ct0="h" * 32
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s3,
+        auth_token="g" * 40,
+        ct0="h" * 32,
     )
     with pytest.raises(XProviderError) as exc_mismatch:
         asyncio.run(
@@ -832,7 +856,13 @@ def test_r18_03_04_negative_auth_failure_account_mismatch_and_twscrape_direct_ve
         purpose="chat",
     )
     _store_encrypted_browser_storage_state(
-        pg_db, keyring=storage_keyring, tenant_id=t1, owner_id=u1, browser_session_id=s4, auth_token="i" * 40, ct0="j" * 32
+        pg_db,
+        keyring=storage_keyring,
+        tenant_id=t1,
+        owner_id=u1,
+        browser_session_id=s4,
+        auth_token="i" * 40,
+        ct0="j" * 32,
     )
     ok_ts = asyncio.run(
         bundle.lifecycle.complete_handoff_and_validate(
@@ -917,8 +947,17 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
     )
     with pytest.raises(RpcError):
         sentinel.authorize_connector_control(
-            t1, u1, ws1, "twifork", "x_connector_runtime", "https", "x.com", 443, "GET",
-            "/i/api/graphql/SearchTimeline", x_runtime_binding=wrong_cref_binding,
+            t1,
+            u1,
+            ws1,
+            "twifork",
+            "x_connector_runtime",
+            "https",
+            "x.com",
+            443,
+            "GET",
+            "/i/api/graphql/SearchTimeline",
+            x_runtime_binding=wrong_cref_binding,
         )
 
     # 2. Purpose mismatch ('chat' vs allowed 'research') MUST be rejected!
@@ -941,8 +980,17 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
     )
     with pytest.raises(RpcError):
         sentinel.authorize_connector_control(
-            t1, u1, ws1, "twifork", "x_connector_runtime", "https", "x.com", 443, "GET",
-            "/i/api/graphql/SearchTimeline", x_runtime_binding=wrong_purpose_binding,
+            t1,
+            u1,
+            ws1,
+            "twifork",
+            "x_connector_runtime",
+            "https",
+            "x.com",
+            443,
+            "GET",
+            "/i/api/graphql/SearchTimeline",
+            x_runtime_binding=wrong_purpose_binding,
         )
 
     # 3. Caller sets is_write=False on POST or write mutation path -> MUST be rejected!
@@ -966,19 +1014,46 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
     )
     with pytest.raises(RpcError):
         sentinel.authorize_connector_control(
-            t1, u1, ws1, "twifork", "x_connector_runtime", "https", "x.com", 443, "POST",
-            "/i/api/graphql/abc/CreateTweet", x_runtime_binding=sneaky_read_binding,
+            t1,
+            u1,
+            ws1,
+            "twifork",
+            "x_connector_runtime",
+            "https",
+            "x.com",
+            443,
+            "POST",
+            "/i/api/graphql/abc/CreateTweet",
+            x_runtime_binding=sneaky_read_binding,
         )
     with pytest.raises(RpcError):
         sentinel.authorize_connector_control(
-            t1, u1, ws1, "twifork", "x_connector_runtime", "https", "x.com", 443, "GET",
-            "/i/api/graphql/abc/CreateTweet", x_runtime_binding=sneaky_read_binding,
+            t1,
+            u1,
+            ws1,
+            "twifork",
+            "x_connector_runtime",
+            "https",
+            "x.com",
+            443,
+            "GET",
+            "/i/api/graphql/abc/CreateTweet",
+            x_runtime_binding=sneaky_read_binding,
         )
 
     # Valid GET read with matching cred_b + purpose='research' succeeds!
     ok_permit = sentinel.authorize_connector_control(
-        t1, u1, ws1, "twifork", "x_connector_runtime", "https", "x.com", 443, "GET",
-        "/i/api/graphql/SearchTimeline", x_runtime_binding=sneaky_read_binding,
+        t1,
+        u1,
+        ws1,
+        "twifork",
+        "x_connector_runtime",
+        "https",
+        "x.com",
+        443,
+        "GET",
+        "/i/api/graphql/SearchTimeline",
+        x_runtime_binding=sneaky_read_binding,
     )
     assert ok_permit.startswith("cc.")
 
@@ -1011,8 +1086,17 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
     )
     with pytest.raises(RpcError):
         sentinel.authorize_connector_control(
-            t1, u1, ws1, "twifork", "x_connector_runtime", "https", "x.com", 443, "GET",
-            "/i/api/graphql/SearchTimeline", x_runtime_binding=stale_gen_binding,
+            t1,
+            u1,
+            ws1,
+            "twifork",
+            "x_connector_runtime",
+            "https",
+            "x.com",
+            443,
+            "GET",
+            "/i/api/graphql/SearchTimeline",
+            x_runtime_binding=stale_gen_binding,
         )
 
     # Wrong target provider (subscription bound to 'twifork', caller uses 'twscrape') -> REJECTED
@@ -1045,8 +1129,17 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
     )
     with pytest.raises(RpcError):
         sentinel.authorize_connector_control(
-            t1, u1, ws1, "twscrape", "x_connector_runtime", "https", "x.com", 443, "GET",
-            "/i/api/graphql/SearchTimeline", x_runtime_binding=wrong_prov_sub_binding,
+            t1,
+            u1,
+            ws1,
+            "twscrape",
+            "x_connector_runtime",
+            "https",
+            "x.com",
+            443,
+            "GET",
+            "/i/api/graphql/SearchTimeline",
+            x_runtime_binding=wrong_prov_sub_binding,
         )
 
     # Exact generation=2 + target provider='twifork' + purpose='research' -> ALLOWED
@@ -1066,7 +1159,16 @@ def test_r18_05_sentinel_hardening_negative_matrix_on_real_postgres(pg_db: Datab
         )
     )
     mon_ok = sentinel.authorize_connector_control(
-        t1, u1, ws1, "twifork", "x_connector_runtime", "https", "x.com", 443, "GET",
-        "/i/api/graphql/SearchTimeline", x_runtime_binding=ok_sub_binding,
+        t1,
+        u1,
+        ws1,
+        "twifork",
+        "x_connector_runtime",
+        "https",
+        "x.com",
+        443,
+        "GET",
+        "/i/api/graphql/SearchTimeline",
+        x_runtime_binding=ok_sub_binding,
     )
     assert mon_ok.startswith("cc.")

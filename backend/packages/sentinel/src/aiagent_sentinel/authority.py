@@ -80,9 +80,7 @@ _X_SESSION_VERIFY_PATHS: frozenset[str] = frozenset(
         "/2/users/me",
     }
 )
-_X_SESSION_VERIFY_GQL_RE = re.compile(
-    r"^/i/api/graphql/[A-Za-z0-9_-]+/(?:Viewer|UserByScreenName|UserByRestId)$"
-)
+_X_SESSION_VERIFY_GQL_RE = re.compile(r"^/i/api/graphql/[A-Za-z0-9_-]+/(?:Viewer|UserByScreenName|UserByRestId)$")
 _X_WRITE_PATH_RE = re.compile(
     r"(?:/(?:CreateTweet|DeleteTweet|FavoriteTweet|UnfavoriteTweet|CreateRetweet|DeleteRetweet"
     r"|CreateBookmark|DeleteBookmark|CreateFriendship|DestroyFriendship|FollowUser|UnfollowUser)$"
@@ -94,6 +92,8 @@ _X_WRITE_PATH_RE = re.compile(
 
 def _is_x_session_verify_path(base_path: str) -> bool:
     return base_path in _X_SESSION_VERIFY_PATHS or bool(_X_SESSION_VERIFY_GQL_RE.fullmatch(base_path))
+
+
 _X_RUN_TERMINAL_STATES: frozenset[str] = frozenset(
     {"CANCELLED", "CANCELLING", "PAUSED", "FAILED", "SUCCEEDED", "PARTIAL", "EXPIRED", "BUDGET_EXHAUSTED"}
 )
@@ -1362,11 +1362,19 @@ class Sentinel:
                 if effective_is_write:
                     if provider_id == "twscrape":
                         raise auth_err
-                    req_w = {"write", "read_write", "tweet.write"} if provider_id == "official_x_api" else {"write", "read_write"}
+                    req_w = (
+                        {"write", "read_write", "tweet.write"}
+                        if provider_id == "official_x_api"
+                        else {"write", "read_write"}
+                    )
                     if not (cred_scopes & req_w) or not (conn_scopes & req_w):
                         raise auth_err
                 else:
-                    req_r = {"read", "read_write", "tweet.read", "users.read"} if provider_id == "official_x_api" else {"read", "read_write"}
+                    req_r = (
+                        {"read", "read_write", "tweet.read", "users.read"}
+                        if provider_id == "official_x_api"
+                        else {"read", "read_write"}
+                    )
                     if not (cred_scopes & req_r) or not (conn_scopes & req_r):
                         raise auth_err
 
@@ -1395,9 +1403,13 @@ class Sentinel:
                 if not isinstance(prec, dict) or not bool(prec.get("read_allowed", True)):
                     raise auth_err
                 allowed_purpose = prec.get("purpose")
-                if isinstance(allowed_purpose, str) and allowed_purpose and allowed_purpose != "*":
-                    if not isinstance(req_purpose, str) or req_purpose != allowed_purpose:
-                        raise auth_err
+                if (
+                    isinstance(allowed_purpose, str)
+                    and allowed_purpose
+                    and allowed_purpose != "*"
+                    and (not isinstance(req_purpose, str) or req_purpose != allowed_purpose)
+                ):
+                    raise auth_err
                 if effective_is_write and not bool(prec.get("write_allowed")):
                     raise auth_err
 

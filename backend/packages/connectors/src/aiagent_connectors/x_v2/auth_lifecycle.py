@@ -1187,9 +1187,7 @@ class XAccountLifecycleManager:
         record.purpose = eff_purpose
 
         def _finalize_bridge(succeeded: bool) -> None:
-            if self._browser_handoff_bridge is not None and hasattr(
-                self._browser_handoff_bridge, "finalize_handoff"
-            ):
+            if self._browser_handoff_bridge is not None and hasattr(self._browser_handoff_bridge, "finalize_handoff"):
                 self._browser_handoff_bridge.finalize_handoff(
                     handoff_id=handoff_id,
                     tenant_id=tenant_id,
@@ -1421,9 +1419,7 @@ class XAccountLifecycleManager:
                     )
             lease_scope = getattr(lease, "scope", "read")
             req_cred_scope = (
-                "verify"
-                if lease_scope == "verify"
-                else ("write" if lease_scope in ("write", "read_write") else "read")
+                "verify" if lease_scope == "verify" else ("write" if lease_scope in ("write", "read_write") else "read")
             )
             meta, _ = self._credential_broker.load_session_credential(
                 tenant_id=lease.tenant_id,
@@ -1449,7 +1445,11 @@ class XAccountLifecycleManager:
                 )
             )
             valid_states = (
-                (XConnectionState.VALIDATING, XConnectionState.CONNECTED_READ_ONLY, XConnectionState.CONNECTED_READ_WRITE)
+                (
+                    XConnectionState.VALIDATING,
+                    XConnectionState.CONNECTED_READ_ONLY,
+                    XConnectionState.CONNECTED_READ_WRITE,
+                )
                 if getattr(lease, "scope", "read") == "verify"
                 else (XConnectionState.CONNECTED_READ_ONLY, XConnectionState.CONNECTED_READ_WRITE)
             )
