@@ -126,6 +126,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiagent-device-ipc"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "windows-sys 0.52.0",
+ "zeroize",
+]
+
+[[package]]
 name = "aiagent-device-service"
 version = "0.1.0"
 dependencies = [
@@ -599,6 +613,16 @@ dependencies = [
  "crypto-common",
  "inout",
  "zeroize",
+]
+
+[[package]]
+name = "client-device-bridge"
+version = "0.1.0"
+dependencies = [
+ "aiagent-device-ipc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
