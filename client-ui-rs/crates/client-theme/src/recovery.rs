@@ -446,15 +446,6 @@ impl WholeConfigSafeStart {
         None
     }
 
-    fn select_lkg_from(
-        &self,
-        start_idx: usize,
-        tombstones: &RevocationTombstoneStore,
-        warnings: &mut Vec<String>,
-    ) -> Option<(usize, ConfigSnapshotLkg)> {
-        self.select_lkg_for_restore(start_idx, tombstones, None, warnings)
-    }
-
     /// Executes the deterministic ADR-044 startup recovery ladder:
     /// - Unfinished previous boot -> increments `consecutive_failures` and quarantines crashed candidate.
     /// - `failure 0`: try `desired` (if valid, unrevoked, unquarantined), else LKG[0], else SafeMode.
@@ -465,6 +456,18 @@ impl WholeConfigSafeStart {
         &mut self,
         desired: Option<&ConfigSnapshotLkg>,
         tombstones: &RevocationTombstoneStore,
+    ) -> BootDecision {
+        self.begin_boot_with_context(desired, tombstones, None)
+    }
+
+    /// Executes the deterministic ADR-044 startup recovery ladder with optional full
+    /// `LkgRestoreValidationContext` re-validation (artifact digest, host SemVer, and
+    /// capability allowlist checks) for both desired and LKG candidates.
+    pub fn begin_boot_with_context(
+        &mut self,
+        desired: Option<&ConfigSnapshotLkg>,
+        tombstones: &RevocationTombstoneStore,
+        ctx: Option<&LkgRestoreValidationContext>,
     ) -> BootDecision {
         let mut warnings = Vec::new();
 
@@ -491,7 +494,7 @@ impl WholeConfigSafeStart {
         if self.consecutive_failures == 0
             && let Some(req) = desired
         {
-            match self.validate_sync_desired(req, tombstones) {
+            match self.validate_lkg_candidate_for_restore(req, tombstones, ctx) {
                 Ok(()) => {
                     self.in_safe_mode = false;
                     self.pending_candidate = Some(req.clone());
@@ -517,7 +520,9 @@ impl WholeConfigSafeStart {
             _ => self.lkg_ring.len(),
         };
 
-        if let Some((idx, snap)) = self.select_lkg_from(start_idx, tombstones, &mut warnings) {
+        if let Some((idx, snap)) =
+            self.select_lkg_for_restore(start_idx, tombstones, ctx, &mut warnings)
+        {
             self.in_safe_mode = false;
             self.pending_candidate = Some(snap.clone());
             let source = if idx == 0 {

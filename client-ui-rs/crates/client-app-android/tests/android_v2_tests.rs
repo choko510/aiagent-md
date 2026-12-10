@@ -272,7 +272,7 @@ fn r10_04_android_v2_commands_queue_real_http_requests_and_reconcile_only_on_2xx
         (r#"{"type":"studio_v2_approve","draft_id":"draft-1"}"#, "POST", "/v1/ui/v2/releases/draft-1/approve", r#"{"draft_id":"draft-1","config_revision":4}"#),
         (r#"{"type":"studio_v2_activate","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/releases/rel-2/activate", r#"{"release_id":"rel-2","loadReferenceExtensions":true,"config_revision":5}"#),
         (r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":false}"#, "POST", "/v1/ui/v2/extensions/ext.cost-tracker/disable", r#"{"extension_id":"ext.cost-tracker","enabled":false,"config_revision":6}"#),
-        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/releases/ext.custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
+        (r#"{"type":"extension_v2_revoke","extension_id":"ext.custom-home"}"#, "POST", "/v1/ui/v2/releases/rel-ext-custom-home/revoke", r#"{"extension_id":"ext.custom-home","config_revision":7}"#),
         (r#"{"type":"sync_v2","since_revision":7}"#, "POST", "/v1/ui/v2/devices/sync", r#"{"config_revision":8}"#),
         (r#"{"type":"lkg_v2_promote","release_id":"rel-2"}"#, "POST", "/v1/ui/v2/lkg/promote", r#"{"release_id":"rel-2","config_revision":9}"#),
         (r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{}"}"#, "POST", "/v1/ui/v2/capabilities/execute", r#"{"capability":"read_context","config_revision":10}"#),
@@ -302,6 +302,185 @@ fn r10_04_android_v2_commands_queue_real_http_requests_and_reconcile_only_on_2xx
                 .expect("deliver json");
         assert_eq!(deliv["ok"], true, "deliver failed for {expected_path}: {deliv}");
     }
+
+    destroy_session(handle);
+}
+
+#[test]
+fn r10_remediation_android_jni_kotlin_drain_and_canonical_v2_wire_contracts() {
+    use client_app_android::{
+        create_session, deliver_v2_response_json, destroy_session, dispatch_json,
+        poll_v2_requests_json,
+    };
+
+    // P0-1: Verify JNI exports + Kotlin RustBridge & MainActivity HTTP drain loop
+    let jni_rs = include_str!("../src/jni_bridge.rs");
+    assert!(jni_rs.contains("Java_com_aiagent_spaces_RustBridge_nativePollV2Requests"));
+    assert!(jni_rs.contains("Java_com_aiagent_spaces_RustBridge_nativeDeliverV2Response"));
+
+    let rust_bridge_kt =
+        include_str!("../../../android/app/src/main/java/com/aiagent/spaces/RustBridge.kt");
+    assert!(rust_bridge_kt.contains("external fun nativePollV2Requests(handle: Long): String"));
+    assert!(rust_bridge_kt.contains(
+        "external fun nativeDeliverV2Response(handle: Long, responseJson: String): String"
+    ));
+
+    let main_activity_kt =
+        include_str!("../../../android/app/src/main/java/com/aiagent/spaces/MainActivity.kt");
+    assert!(main_activity_kt.contains("drainV2RequestsAsync"));
+    assert!(main_activity_kt.contains("RustBridge.nativePollV2Requests"));
+    assert!(main_activity_kt.contains("RustBridge.nativeDeliverV2Response"));
+    assert!(main_activity_kt.contains("X-CSRF-Token"));
+    assert!(main_activity_kt.contains("Idempotency-Key"));
+
+    // P1-2: spaces_v8_mobile.html sends draft_id on v2 click
+    let mobile_html =
+        include_str!("../../../android/app/src/main/assets/spaces_v8_mobile.html");
+    assert!(mobile_html.contains("draft_id:"));
+
+    let handle = create_session();
+
+    // P0-3: Canonical nested {"release": {"releaseId", "artifactSha256", "permissions"}} reconciliation
+    let gen_disp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"studio_v2_generate","prompt":"Build compact header"}"#,
+    ))
+    .unwrap();
+    assert_eq!(gen_disp["ok"], true);
+    let polled: Vec<serde_json::Value> =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(polled.len(), 1);
+    let canonical_gen_resp = serde_json::json!({
+        "requestId": polled[0]["requestId"],
+        "status": 200,
+        "bodyJson": serde_json::json!({
+            "configRevision": 12,
+            "revocationEpoch": 4,
+            "release": {
+                "releaseId": "rel-uuid-1234",
+                "extensionId": "ext.context-meter",
+                "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "permissions": ["ui.read", "chat.context"]
+            }
+        }).to_string()
+    })
+    .to_string();
+    let deliv: serde_json::Value =
+        serde_json::from_str(&deliver_v2_response_json(handle, &canonical_gen_resp)).unwrap();
+    assert_eq!(deliv["ok"], true);
+    assert_eq!(deliv["configRevision"], 12);
+
+    // P1-2: studio_v2_approve accepts release_id alias and forwards reconciled artifactSha256 + permissions
+    let appr_disp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"studio_v2_approve","release_id":"rel-uuid-1234"}"#,
+    ))
+    .unwrap();
+    assert_eq!(appr_disp["ok"], true);
+    let polled: Vec<serde_json::Value> =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(polled[0]["path"], "/v1/ui/v2/releases/rel-uuid-1234/approve");
+    let appr_body: serde_json::Value =
+        serde_json::from_str(polled[0]["bodyJson"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        appr_body["expectedArtifactSha256"],
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert_eq!(
+        appr_body["approvedCapabilities"],
+        serde_json::json!(["ui.read", "chat.context"])
+    );
+
+    // P1-2: lkg_v2_promote succeeds without release_id
+    let lkg_disp: serde_json::Value =
+        serde_json::from_str(&dispatch_json(handle, r#"{"type":"lkg_v2_promote"}"#)).unwrap();
+    assert_eq!(lkg_disp["ok"], true);
+    let polled: Vec<serde_json::Value> =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(polled[0]["path"], "/v1/ui/v2/lkg/promote");
+    let lkg_body: serde_json::Value =
+        serde_json::from_str(polled[0]["bodyJson"].as_str().unwrap()).unwrap();
+    assert_eq!(lkg_body["expectedConfigRevision"], 12);
+
+    // P0-4: Missing active_release_id returns clear error instead of using extension_id as release UUID
+    let bad_toggle: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"extension_v2_toggle","extension_id":"ext.unknown","enabled":true}"#,
+    ))
+    .unwrap();
+    assert_eq!(bad_toggle["ok"], false);
+    assert!(
+        bad_toggle["error"]
+            .as_str()
+            .unwrap()
+            .contains("extension_active_release_id_missing")
+    );
+    let bad_revoke: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"extension_v2_revoke","extension_id":"ext.unknown"}"#,
+    ))
+    .unwrap();
+    assert_eq!(bad_revoke["ok"], false);
+    assert!(
+        bad_revoke["error"]
+            .as_str()
+            .unwrap()
+            .contains("extension_active_release_id_missing")
+    );
+
+    // Load reference extensions (which carry active_release_id + artifact_sha256) and test toggle(enabled=true)
+    let apply_cmd = serde_json::json!({
+        "type": "apply_customization_v2",
+        "payload_json": serde_json::json!({"loadReferenceExtensions": true}).to_string()
+    })
+    .to_string();
+    let _ = dispatch_json(handle, &apply_cmd);
+
+    let toggle_on: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"extension_v2_toggle","extension_id":"ext.cost-tracker","enabled":true}"#,
+    ))
+    .unwrap();
+    assert_eq!(toggle_on["ok"], true);
+    let polled: Vec<serde_json::Value> =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(
+        polled[0]["path"],
+        "/v1/ui/v2/releases/rel-ext-cost-tracker/activate"
+    );
+    let toggle_body: serde_json::Value =
+        serde_json::from_str(polled[0]["bodyJson"].as_str().unwrap()).unwrap();
+    assert!(
+        !toggle_body["expectedArtifactSha256"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    // P0-2: Canonical POST /v1/ui/v2/capabilities/execute schema
+    let cap_disp: serde_json::Value = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"capability_v2_execute","extension_id":"ext.context-meter","capability":"read_context","payload_json":"{\"limit\":5}"}"#,
+    ))
+    .unwrap();
+    assert_eq!(cap_disp["ok"], true);
+    let polled: Vec<serde_json::Value> =
+        serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
+    assert_eq!(polled[0]["path"], "/v1/ui/v2/capabilities/execute");
+    let cap_body: serde_json::Value =
+        serde_json::from_str(polled[0]["bodyJson"].as_str().unwrap()).unwrap();
+    assert_eq!(cap_body["extensionId"], "ext.context-meter");
+    assert_eq!(cap_body["capabilityId"], "read_context");
+    assert!(!cap_body["releaseSha256"].as_str().unwrap_or("").is_empty());
+    assert_eq!(cap_body["revocationEpoch"], 4);
+    assert_eq!(cap_body["payload"], serde_json::json!({"limit": 5}));
+    assert_eq!(cap_body["userConfirmed"], true);
+    assert!(
+        cap_body["idempotencyKey"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("android-cap-")
+    );
 
     destroy_session(handle);
 }

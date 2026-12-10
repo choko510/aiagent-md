@@ -511,3 +511,17 @@ fn html_shell_projects_dark_light_and_warm_light_themes() {
         Some(MobileThemePreset::WarmLight)
     );
 }
+
+#[test]
+fn mobile_shell_csp_disallows_unsafe_inline_styles() {
+    assert!(
+        client_mobile_shell::MOBILE_SHELL_CSP.contains("style-src 'self'"),
+        "MOBILE_SHELL_CSP must use style-src 'self': {}",
+        client_mobile_shell::MOBILE_SHELL_CSP
+    );
+    assert!(
+        !client_mobile_shell::MOBILE_SHELL_CSP.contains("'unsafe-inline'"),
+        "MOBILE_SHELL_CSP must never contain 'unsafe-inline': {}",
+        client_mobile_shell::MOBILE_SHELL_CSP
+    );
+}

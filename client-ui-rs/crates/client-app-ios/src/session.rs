@@ -383,6 +383,7 @@ pub enum IosAction {
         prompt: String,
     },
     StudioV2Approve {
+        #[serde(alias = "release_id")]
         draft_id: String,
     },
     StudioV2Activate {
@@ -401,7 +402,8 @@ pub enum IosAction {
         since_revision: Option<u64>,
     },
     LkgV2Promote {
-        release_id: String,
+        #[serde(default)]
+        release_id: Option<String>,
     },
     CapabilityV2Execute {
         extension_id: String,
@@ -998,30 +1000,104 @@ impl IosSession {
                 }
             }
         };
+        let release_obj = parsed
+            .get("release")
+            .filter(|v| v.is_object())
+            .unwrap_or(&parsed);
+
         if let Some(rev) = parsed
             .get("config_revision")
             .or_else(|| parsed.get("configRevision"))
+            .or_else(|| release_obj.get("configRevision"))
             .and_then(serde_json::Value::as_u64)
         {
             self.customization_v2.config_revision = rev;
         }
+        if let Some(epoch) = parsed
+            .get("revocation_epoch")
+            .or_else(|| parsed.get("revocationEpoch"))
+            .or_else(|| release_obj.get("revocationEpoch"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.customization_v2.revocation_epoch = epoch;
+        }
+
+        let extracted_release_id = release_obj
+            .get("releaseId")
+            .or_else(|| release_obj.get("release_id"))
+            .or_else(|| release_obj.get("id"))
+            .or_else(|| release_obj.get("draftId"))
+            .or_else(|| release_obj.get("draft_id"))
+            .or_else(|| parsed.get("releaseId"))
+            .or_else(|| parsed.get("release_id"))
+            .or_else(|| parsed.get("draftId"))
+            .or_else(|| parsed.get("draft_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        let extracted_sha = release_obj
+            .get("artifactSha256")
+            .or_else(|| release_obj.get("artifact_sha256"))
+            .or_else(|| parsed.get("artifactSha256"))
+            .or_else(|| parsed.get("artifact_sha256"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        let extracted_caps: Option<Vec<String>> = release_obj
+            .get("permissions")
+            .or_else(|| release_obj.get("requestedCapabilities"))
+            .or_else(|| parsed.get("permissions"))
+            .or_else(|| parsed.get("requestedCapabilities"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+
+        let extracted_ext_id = release_obj
+            .get("extensionId")
+            .or_else(|| release_obj.get("extension_id"))
+            .or_else(|| parsed.get("extensionId"))
+            .or_else(|| parsed.get("extension_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        if let Some(sha) = extracted_sha.as_ref() {
+            self.customization_v2.studio.artifact_sha256 = Some(sha.clone());
+        }
+        if let Some(caps) = extracted_caps {
+            self.customization_v2.studio.requested_capabilities = caps;
+        }
+        if let Some(ext_id) = extracted_ext_id.as_deref()
+            && let Some(ext) = self
+                .customization_v2
+                .extensions
+                .iter_mut()
+                .find(|e| e.extension_id == ext_id)
+        {
+            if let Some(rel) = extracted_release_id.as_ref() {
+                ext.active_release_id = Some(rel.clone());
+            }
+            if let Some(sha) = extracted_sha.as_ref() {
+                ext.artifact_sha256 = Some(sha.clone());
+            }
+        }
+
         match op {
             "studio_v2_generate" | "studio_v2_patch" => {
-                if let Some(rel) = parsed
-                    .get("release_id")
-                    .or_else(|| parsed.get("draft_id"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    self.customization_v2.studio.base_release_id = Some(rel.to_owned());
+                if let Some(rel) = extracted_release_id {
+                    self.customization_v2.studio.base_release_id = Some(rel.clone());
                     self.customization_v2.studio.status_message =
                         format!("Server draft ready: {rel}");
                 }
             }
             "studio_v2_approve" => {
-                let draft = parsed
-                    .get("draft_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("draft");
+                let draft = extracted_release_id.as_deref().unwrap_or("draft");
+                if let Some(rel) = extracted_release_id.as_ref() {
+                    self.customization_v2.studio.base_release_id = Some(rel.clone());
+                }
                 self.customization_v2.studio.status_message =
                     format!("Server approved draft: {draft}");
             }
@@ -1029,14 +1105,25 @@ impl IosSession {
                 if parsed.get("contributions").is_some()
                     || parsed.get("themeOverrides").is_some()
                     || parsed.get("loadReferenceExtensions").is_some()
+                    || parsed.get("extensions").is_some()
                 {
                     let _ = self.customization_v2.apply_json_payload(body);
                 }
-                let rel = parsed
-                    .get("release_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("active");
+                let rel = extracted_release_id.as_deref().unwrap_or("active");
                 self.customization_v2.studio.base_release_id = Some(rel.to_owned());
+                if let Some(ext_id) = extracted_ext_id.as_deref()
+                    && let Some(ext) = self
+                        .customization_v2
+                        .extensions
+                        .iter_mut()
+                        .find(|e| e.extension_id == ext_id)
+                {
+                    ext.active_release_id = Some(rel.to_owned());
+                    if let Some(sha) = extracted_sha.as_ref() {
+                        ext.artifact_sha256 = Some(sha.clone());
+                    }
+                    ext.enabled = true;
+                }
                 self.customization_v2.studio.status_message =
                     format!("Server activated release: {rel}");
             }
@@ -1044,22 +1131,17 @@ impl IosSession {
                 if parsed.get("contributions").is_some()
                     || parsed.get("themeOverrides").is_some()
                     || parsed.get("loadReferenceExtensions").is_some()
+                    || parsed.get("extensions").is_some()
                 {
                     let _ = self.customization_v2.apply_json_payload(body);
                 }
                 self.customization_v2.exit_safe_mode();
-                let rel = parsed
-                    .get("release_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("lkg");
+                let rel = extracted_release_id.as_deref().unwrap_or("lkg");
                 self.customization_v2.studio.status_message =
                     format!("Server rolled back to LKG release: {rel}");
             }
             "extension_v2_toggle" => {
-                let ext_id = parsed
-                    .get("extension_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
+                let ext_id = extracted_ext_id.as_deref().unwrap_or_default();
                 let enabled = parsed
                     .get("enabled")
                     .and_then(serde_json::Value::as_bool)
@@ -1069,19 +1151,24 @@ impl IosSession {
                         contrib.enabled = enabled;
                     }
                 }
+                for ext in &mut self.customization_v2.extensions {
+                    if ext.extension_id == ext_id {
+                        ext.enabled = enabled;
+                    }
+                }
                 self.customization_v2.studio.status_message = format!(
                     "Server toggled {ext_id}: {}",
                     if enabled { "enabled" } else { "disabled" }
                 );
             }
             "extension_v2_revoke" => {
-                let ext_id = parsed
-                    .get("extension_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
+                let ext_id = extracted_ext_id.as_deref().unwrap_or_default();
                 self.customization_v2
                     .contributions
                     .retain(|c| c.extension_id != ext_id);
+                self.customization_v2
+                    .extensions
+                    .retain(|e| e.extension_id != ext_id);
                 self.customization_v2.studio.status_message =
                     format!("Server revoked extension: {ext_id}");
             }
@@ -1090,6 +1177,7 @@ impl IosSession {
                     || parsed.get("themeOverrides").is_some()
                     || parsed.get("loadReferenceExtensions").is_some()
                     || parsed.get("safeMode").is_some()
+                    || parsed.get("extensions").is_some()
                 {
                     let _ = self.customization_v2.apply_json_payload(body);
                 }
@@ -1099,16 +1187,14 @@ impl IosSession {
                 );
             }
             "lkg_v2_promote" => {
-                let rel = parsed
-                    .get("release_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("lkg");
+                let rel = extracted_release_id.as_deref().unwrap_or("lkg");
                 self.customization_v2.studio.status_message =
                     format!("Server promoted LKG release: {rel}");
             }
             "capability_v2_execute" => {
                 let cap = parsed
-                    .get("capability")
+                    .get("capabilityId")
+                    .or_else(|| parsed.get("capability"))
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("capability");
                 self.customization_v2.studio.status_message =
@@ -2527,29 +2613,60 @@ impl IosSession {
                 extension_id,
                 enabled,
             } => {
-                if extension_id.trim().is_empty() {
+                let ext_id = extension_id.trim();
+                if ext_id.is_empty() {
                     error = Some("extension_id_required".to_owned());
-                } else {
-                    let (path, body) = if enabled {
-                        let p = client_transport::customization_v2::route_ui_v2_release_activate(
-                            extension_id.trim(),
+                } else if enabled {
+                    let resolved = self
+                        .customization_v2
+                        .extensions
+                        .iter()
+                        .find(|e| e.extension_id == ext_id)
+                        .and_then(|e| {
+                            let rel = e
+                                .active_release_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?
+                                .to_owned();
+                            let sha = e
+                                .artifact_sha256
+                                .clone()
+                                .or_else(|| self.customization_v2.studio.artifact_sha256.clone())
+                                .unwrap_or_default();
+                            Some((rel, sha))
+                        });
+                    if let Some((release_id, expected_sha)) = resolved {
+                        let path = client_transport::customization_v2::route_ui_v2_release_activate(
+                            &release_id,
                         );
-                        let b = serde_json::json!({
+                        let body = serde_json::json!({
+                            "expectedArtifactSha256": expected_sha,
                             "expectedConfigRevision": self.customization_v2.config_revision,
                             "platform": "ios_wkwebview",
                         })
                         .to_string();
-                        (p, b)
+                        if let Err(err) = self.enqueue_v2_http_request(
+                            "extension_v2_toggle",
+                            "POST",
+                            path.clone(),
+                            Some(body),
+                        ) {
+                            error = Some(err);
+                        } else {
+                            self.customization_v2.studio.status_message =
+                                format!("Pending server response: POST {path}");
+                        }
                     } else {
-                        let p = client_transport::customization_v2::route_ui_v2_extension_disable(
-                            extension_id.trim(),
-                        );
-                        let b = serde_json::json!({
-                            "expectedConfigRevision": self.customization_v2.config_revision,
-                        })
-                        .to_string();
-                        (p, b)
-                    };
+                        error = Some(format!("extension_active_release_id_missing:{ext_id}"));
+                    }
+                } else {
+                    let path =
+                        client_transport::customization_v2::route_ui_v2_extension_disable(ext_id);
+                    let body = serde_json::json!({
+                        "expectedConfigRevision": self.customization_v2.config_revision,
+                    })
+                    .to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "extension_v2_toggle",
                         "POST",
@@ -2564,12 +2681,21 @@ impl IosSession {
                 }
             }
             IosAction::ExtensionV2Revoke { extension_id } => {
-                if extension_id.trim().is_empty() {
+                let ext_id = extension_id.trim();
+                if ext_id.is_empty() {
                     error = Some("extension_id_required".to_owned());
-                } else {
-                    let path = client_transport::customization_v2::route_ui_v2_release_revoke(
-                        extension_id.trim(),
-                    );
+                } else if let Some(release_id) = self
+                    .customization_v2
+                    .extensions
+                    .iter()
+                    .find(|e| e.extension_id == ext_id)
+                    .and_then(|e| e.active_release_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                {
+                    let path =
+                        client_transport::customization_v2::route_ui_v2_release_revoke(&release_id);
                     let body = serde_json::json!({ "reason": "user_revoked" }).to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
                         "extension_v2_revoke",
@@ -2582,6 +2708,8 @@ impl IosSession {
                         self.customization_v2.studio.status_message =
                             format!("Pending server response: POST {path}");
                     }
+                } else {
+                    error = Some(format!("extension_active_release_id_missing:{ext_id}"));
                 }
             }
             IosAction::SyncV2 { since_revision } => {
@@ -2616,25 +2744,21 @@ impl IosSession {
                         "Pending server response: GET /v1/ui/v2/state".to_owned();
                 }
             }
-            IosAction::LkgV2Promote { release_id } => {
-                if release_id.trim().is_empty() {
-                    error = Some("lkg_release_id_required".to_owned());
+            IosAction::LkgV2Promote { release_id: _ } => {
+                let body = serde_json::json!({
+                    "expectedConfigRevision": self.customization_v2.config_revision,
+                })
+                .to_string();
+                if let Err(err) = self.enqueue_v2_http_request(
+                    "lkg_v2_promote",
+                    "POST",
+                    client_transport::customization_v2::ROUTE_UI_V2_PROMOTE_LKG.to_owned(),
+                    Some(body),
+                ) {
+                    error = Some(err);
                 } else {
-                    let body = serde_json::json!({
-                        "expectedConfigRevision": self.customization_v2.config_revision,
-                    })
-                    .to_string();
-                    if let Err(err) = self.enqueue_v2_http_request(
-                        "lkg_v2_promote",
-                        "POST",
-                        client_transport::customization_v2::ROUTE_UI_V2_PROMOTE_LKG.to_owned(),
-                        Some(body),
-                    ) {
-                        error = Some(err);
-                    } else {
-                        self.customization_v2.studio.status_message =
-                            "Pending server response: POST /v1/ui/v2/lkg/promote".to_owned();
-                    }
+                    self.customization_v2.studio.status_message =
+                        "Pending server response: POST /v1/ui/v2/lkg/promote".to_owned();
                 }
             }
             IosAction::CapabilityV2Execute {
@@ -2642,15 +2766,36 @@ impl IosSession {
                 capability,
                 payload_json,
             } => {
-                if extension_id.trim().is_empty() || capability.trim().is_empty() {
+                let ext_id = extension_id.trim();
+                let cap_id = capability.trim();
+                if ext_id.is_empty() || cap_id.is_empty() {
                     error = Some("capability_v2_args_required".to_owned());
                 } else {
                     let input_val: serde_json::Value = serde_json::from_str(&payload_json)
-                        .unwrap_or_else(|_| serde_json::json!({}));
+                        .ok()
+                        .filter(serde_json::Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let release_sha256 = self
+                        .customization_v2
+                        .extensions
+                        .iter()
+                        .find(|e| e.extension_id == ext_id)
+                        .and_then(|e| e.artifact_sha256.clone())
+                        .or_else(|| self.customization_v2.studio.artifact_sha256.clone())
+                        .unwrap_or_default();
+                    let idempotency_key = format!(
+                        "ios-cap-{}-{}",
+                        self.app.session.scope.session_epoch,
+                        self.customization_v2.config_revision
+                    );
                     let body = serde_json::json!({
-                        "extensionId": extension_id,
-                        "capability": capability,
-                        "input": input_val,
+                        "extensionId": ext_id,
+                        "capabilityId": cap_id,
+                        "releaseSha256": release_sha256,
+                        "revocationEpoch": self.customization_v2.revocation_epoch,
+                        "payload": input_val,
+                        "userConfirmed": true,
+                        "idempotencyKey": idempotency_key,
                     })
                     .to_string();
                     if let Err(err) = self.enqueue_v2_http_request(
