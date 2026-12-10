@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from aiagent_connectors.x_v2.auth_lifecycle import (
+    MonitoringStopEvent,
+    XAccountLifecycleManager,
+    XBrowserHandoffService,
+    XCredentialLease,
+    extract_x_session_cookies_from_storage_state,
+    reject_manual_credential_input,
+)
 from aiagent_connectors.x_v2.contracts import (
     HARD_MAX_X_DEADLINE_S,
     HARD_MAX_X_PAGES,
@@ -45,6 +53,14 @@ from aiagent_connectors.x_v2.sentinel_transport import (
     SentinelEgressPolicy,
     SentinelHttpxTransport,
 )
+from aiagent_connectors.x_v2.twifork_adapter import TwiForkProvider
+from aiagent_connectors.x_v2.twscrape_adapter import (
+    InMemorySingleAccountPool,
+    SentinelBoundAccount,
+    SentinelTwscrapeHttpClient,
+    SingleAccountPoolExhausted,
+    TwscrapeProvider,
+)
 
 __all__ = [
     "ALLOWED_X_EGRESS_HOSTS",
@@ -53,15 +69,25 @@ __all__ = [
     "HARD_MAX_X_POSTS",
     "WRITE_CAPABILITIES",
     "CapabilityCircuitBreaker",
+    "InMemorySingleAccountPool",
+    "MonitoringStopEvent",
     "OfficialXApiV2Provider",
     "SentinelAuditRecord",
+    "SentinelBoundAccount",
     "SentinelEgressPolicy",
     "SentinelHttpxTransport",
+    "SentinelTwscrapeHttpClient",
+    "SingleAccountPoolExhausted",
+    "TwiForkProvider",
+    "TwscrapeProvider",
+    "XAccountLifecycleManager",
+    "XBrowserHandoffService",
     "XCapability",
     "XCapabilityHealth",
     "XConnectionState",
     "XConnectionStatus",
     "XCoverageReport",
+    "XCredentialLease",
     "XErrorCode",
     "XExecutionContext",
     "XMediaItem",
@@ -81,7 +107,9 @@ __all__ = [
     "XUserProfile",
     "build_evidence_refs",
     "dedupe_posts_preserving_relations",
+    "extract_x_session_cookies_from_storage_state",
     "filter_posts_utc_half_open",
     "is_fallback_forbidden",
     "is_valid_x_snowflake_id",
+    "reject_manual_credential_input",
 ]

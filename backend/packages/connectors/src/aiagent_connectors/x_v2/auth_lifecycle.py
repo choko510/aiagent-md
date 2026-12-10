@@ -1,0 +1,1445 @@
+"""R4: Unified X Authentication, Human Browser Handoff Bridge, Vault Storage, and Account Lifecycle.
+
+Reuses `CredentialVaultCrypto`, `SecretMaterial`, and `aiagent_core.logging.register_secret`
+without duplicating Vault or Browser Worker implementations.
+
+Security invariants:
+- Policy gate (`written_permission_attested` for unofficial providers + `user_consent_attested`)
+  runs first and fails closed with `BLOCKED_POLICY`.
+- Raw manual cookie/password submission from chat/UI is explicitly rejected.
+- Browser storage state extraction filters strictly to `x.com` / `twitter.com` domains and
+  extracts ONLY the minimal cookie set (`auth_token`, `ct0`), registering them immediately
+  with `register_secret()`.
+- Vault encryption binds AES-256-GCM AAD to
+  `(tenant_id, owner_id, workspace_id, credential_ref, provider_scope, "https://x.com", key_version, secret_version)`.
+- Strict tenant/owner isolation: cross-tenant or cross-owner access raises
+  `XProviderError(XErrorCode.TENANT_ISOLATION_VIOLATION, ...)`.
+- Shared `twifork`/`twscrape` sessions are serialized through an async single-flight lease
+  lock per `(tenant_id, owner_id, connected_account_id)` to prevent concurrent `ct0` races,
+  and automatically separate per provider if a `ct0` conflict is detected.
+- Expiry (`NEEDS_REAUTH`) and disconnect (`REVOKED`) revoke active leases, wipe Vault
+  secrets on disconnect, and invoke `on_monitoring_stop` callbacks so polling/dispatch halts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal, NoReturn
+
+from aiagent_core.logging import register_secret
+from aiagent_domain import uuid7
+
+from aiagent_connectors.contracts import ConnectorScope
+from aiagent_connectors.credentials import CredentialVaultCrypto, SecretMaterial
+from aiagent_connectors.x_v2.contracts import (
+    XCapabilityHealth,
+    XConnectionState,
+    XConnectionStatus,
+    XErrorCode,
+    XExecutionContext,
+    XProviderError,
+    XProviderId,
+)
+from aiagent_connectors.x_v2.port import XProviderPort
+
+X_BOUND_ORIGIN = "https://x.com"
+X_LOGIN_URL = "https://x.com/i/flow/login"
+MINIMAL_X_COOKIE_NAMES: frozenset[str] = frozenset({"auth_token", "ct0"})
+ALLOWED_X_COOKIE_DOMAINS: tuple[str, ...] = ("x.com", "twitter.com")
+UNOFFICIAL_X_PROVIDERS: frozenset[XProviderId] = frozenset({"twifork", "twscrape"})
+SHARED_SESSION_PROVIDER_SCOPE = "x_unofficial_shared"
+DEFAULT_LEASE_TTL_S = 300.0
+DEFAULT_HANDOFF_TTL_S = 600.0
+
+XSessionMode = Literal["shared_serialized", "separated_per_provider"]
+XLeaseScope = Literal["read", "read_write"]
+StorageStateFetcher = Callable[[str], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
+
+# Lifecycle transition table from docs/05-connectors/x-research.md
+LIFECYCLE_TRANSITIONS: dict[XConnectionState, frozenset[XConnectionState]] = {
+    XConnectionState.DISCONNECTED: frozenset(
+        {
+            XConnectionState.POLICY_CHECK,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.POLICY_CHECK: frozenset(
+        {
+            XConnectionState.LOGIN_REQUIRED,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.LOGIN_REQUIRED: frozenset(
+        {
+            XConnectionState.WAITING_USER_LOGIN,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.WAITING_USER_LOGIN: frozenset(
+        {
+            XConnectionState.VALIDATING,
+            XConnectionState.NEEDS_REAUTH,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.VALIDATING: frozenset(
+        {
+            XConnectionState.CONNECTED_READ_ONLY,
+            XConnectionState.CONNECTED_READ_WRITE,
+            XConnectionState.NEEDS_REAUTH,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.CONNECTED_READ_ONLY: frozenset(
+        {
+            XConnectionState.CONNECTED_READ_WRITE,
+            XConnectionState.NEEDS_REAUTH,
+            XConnectionState.PAUSED,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.CONNECTED_READ_WRITE: frozenset(
+        {
+            XConnectionState.CONNECTED_READ_ONLY,
+            XConnectionState.NEEDS_REAUTH,
+            XConnectionState.PAUSED,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.NEEDS_REAUTH: frozenset(
+        {
+            XConnectionState.POLICY_CHECK,
+            XConnectionState.LOGIN_REQUIRED,
+            XConnectionState.WAITING_USER_LOGIN,
+            XConnectionState.PAUSED,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.PAUSED: frozenset(
+        {
+            XConnectionState.CONNECTED_READ_ONLY,
+            XConnectionState.CONNECTED_READ_WRITE,
+            XConnectionState.NEEDS_REAUTH,
+            XConnectionState.POLICY_CHECK,
+            XConnectionState.BLOCKED_POLICY,
+            XConnectionState.REVOKED,
+            XConnectionState.UNSUPPORTED,
+        }
+    ),
+    XConnectionState.BLOCKED_POLICY: frozenset(
+        {
+            XConnectionState.POLICY_CHECK,
+            XConnectionState.REVOKED,
+        }
+    ),
+    XConnectionState.REVOKED: frozenset(
+        {
+            XConnectionState.POLICY_CHECK,
+        }
+    ),
+    XConnectionState.UNSUPPORTED: frozenset(
+        {
+            XConnectionState.POLICY_CHECK,
+            XConnectionState.REVOKED,
+        }
+    ),
+}
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _is_allowed_x_cookie_domain(domain: str) -> bool:
+    """Return True iff cookie domain is x.com, twitter.com, or a subdomain thereof."""
+    normalized = domain.strip().lstrip(".").lower()
+    if not normalized:
+        return False
+    return any(normalized == allowed or normalized.endswith(f".{allowed}") for allowed in ALLOWED_X_COOKIE_DOMAINS)
+
+
+def reject_manual_credential_input(source: str = "chat_or_ui") -> NoReturn:
+    """Explicitly reject raw manual cookie or password submission from chat/UI."""
+    raise XProviderError(
+        XErrorCode.BLOCKED_POLICY,
+        f"Raw manual cookie or password submission via {source} is forbidden; "
+        "authenticate exclusively via broker-managed Human Browser Handoff",
+    )
+
+
+def extract_x_session_cookies_from_storage_state(
+    storage_state: Mapping[str, Any],
+    *,
+    require_ct0: bool = False,
+) -> SecretMaterial:
+    """Extract ONLY `auth_token` and `ct0` for x.com/twitter.com from Playwright storage_state.
+
+    Registers extracted values immediately with `aiagent_core.logging.register_secret()`
+    via `SecretMaterial(credential_type="session_ref", _cookies=...)`.
+    """
+    if not isinstance(storage_state, Mapping):
+        raise XProviderError(
+            XErrorCode.LOGIN_REQUIRED,
+            "Invalid browser storage_state payload (expected mapping)",
+        )
+    raw_cookies = storage_state.get("cookies")
+    if not isinstance(raw_cookies, Sequence) or isinstance(raw_cookies, (str, bytes)):
+        raise XProviderError(
+            XErrorCode.LOGIN_REQUIRED,
+            "Browser storage_state missing 'cookies' list",
+        )
+
+    extracted: dict[str, str] = {}
+    extracted_domain_rank: dict[str, int] = {}
+
+    for entry in raw_cookies:
+        if not isinstance(entry, Mapping):
+            continue
+        name = entry.get("name")
+        value = entry.get("value")
+        domain = entry.get("domain")
+        if not isinstance(name, str) or not isinstance(value, str) or not isinstance(domain, str):
+            continue
+        if name not in MINIMAL_X_COOKIE_NAMES:
+            continue
+        if not _is_allowed_x_cookie_domain(domain):
+            continue
+        cleaned_val = value.strip()
+        if not cleaned_val:
+            continue
+
+        # Prefer canonical x.com over legacy twitter.com if both are present in storage_state.
+        norm_domain = domain.strip().lstrip(".").lower()
+        rank = 2 if (norm_domain == "x.com" or norm_domain.endswith(".x.com")) else 1
+        if rank >= extracted_domain_rank.get(name, 0):
+            extracted[name] = cleaned_val
+            extracted_domain_rank[name] = rank
+
+    if "auth_token" not in extracted:
+        raise XProviderError(
+            XErrorCode.LOGIN_REQUIRED,
+            "Missing required 'auth_token' cookie for x.com/twitter.com in browser storage_state",
+        )
+    if require_ct0 and "ct0" not in extracted:
+        raise XProviderError(
+            XErrorCode.LOGIN_REQUIRED,
+            "Missing required 'ct0' cookie for x.com/twitter.com in browser storage_state",
+        )
+
+    for secret_val in extracted.values():
+        register_secret(secret_val)
+
+    return SecretMaterial(credential_type="session_ref", _cookies=extracted)
+
+
+def evaluate_session_compatibility(
+    providers: Sequence[XProviderId],
+    *,
+    ct0_conflict_detected: bool = False,
+) -> XSessionMode:
+    """Evaluate whether providers can share a single serialized browser cookie session.
+
+    Both `twifork` and `twscrape` use `auth_token` + `ct0`, so a single Human Browser Handoff
+    can authorize both under `shared_serialized` mode unless a `ct0` conflict was detected or
+    `official_x_api` (OAuth2) is included.
+    """
+    if ct0_conflict_detected:
+        return "separated_per_provider"
+    if providers and all(pid in UNOFFICIAL_X_PROVIDERS for pid in providers):
+        return "shared_serialized"
+    return "separated_per_provider"
+
+
+@dataclass(frozen=True)
+class MonitoringStopEvent:
+    """Notification emitted to monitoring/polling subscribers on auth expiry or revocation."""
+
+    tenant_id: str
+    owner_id: str
+    workspace_id: str
+    provider_id: XProviderId
+    connected_account_id: str | None
+    reason: str
+    new_state: XConnectionState
+    occurred_at: str
+
+
+MonitoringStopCallback = Callable[[MonitoringStopEvent], Any]
+
+
+@dataclass(frozen=True)
+class XHandoffSession:
+    """UI-safe Human Browser Handoff ticket (never holds cookies or passwords)."""
+
+    handoff_id: str
+    tenant_id: str
+    owner_id: str
+    workspace_id: str
+    provider_id: XProviderId
+    login_url: str
+    state: XConnectionState
+    requested_scope: XLeaseScope
+    session_mode: XSessionMode
+    expected_account_id: str | None
+    browser_session_id: str | None
+    created_at: str
+    expires_at: str
+    written_permission_attested: bool
+    user_consent_attested: bool
+
+
+class XCredentialLease:
+    """Short-lived, revocable credential lease with single-flight lock release & memory wipe."""
+
+    def __init__(
+        self,
+        *,
+        lease_id: str,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_id: XProviderId,
+        connected_account_id: str,
+        credential_ref: str,
+        credential_version: int,
+        scope: XLeaseScope,
+        session_mode: XSessionMode,
+        issued_at: str,
+        expires_at: str,
+        expires_at_dt: datetime,
+        cookies: dict[str, str],
+        lock: asyncio.Lock | None,
+        on_release: Callable[[str], Any] | None = None,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        self.lease_id = lease_id
+        self.tenant_id = tenant_id
+        self.owner_id = owner_id
+        self.workspace_id = workspace_id
+        self.provider_id = provider_id
+        self.connected_account_id = connected_account_id
+        self.credential_ref = credential_ref
+        self.credential_version = credential_version
+        self.scope = scope
+        self.session_mode = session_mode
+        self.issued_at = issued_at
+        self.expires_at = expires_at
+        self._expires_at_dt = expires_at_dt
+        self._cookies: dict[str, str] | None = dict(cookies)
+        self._lock = lock
+        self._on_release = on_release
+        self._clock = clock
+        self._revoked = False
+        self._released = False
+
+    def __repr__(self) -> str:
+        return (
+            f"XCredentialLease(lease_id={self.lease_id!r}, provider_id={self.provider_id!r}, "
+            f"scope={self.scope!r}, credential_version={self.credential_version}, active={self.is_active})"
+        )
+
+    __str__ = __repr__
+
+    @property
+    def is_revoked(self) -> bool:
+        return self._revoked
+
+    @property
+    def is_released(self) -> bool:
+        return self._released
+
+    @property
+    def is_expired(self) -> bool:
+        return self._clock() >= self._expires_at_dt
+
+    @property
+    def is_active(self) -> bool:
+        return not self._revoked and not self._released and not self.is_expired and self._cookies is not None
+
+    def get_cookies(self) -> dict[str, str]:
+        """Return a copy of leased cookies for Privsep provider execution; fails closed if inactive."""
+        if self._revoked:
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                f"Credential lease {self.lease_id} has been revoked",
+                provider_id=self.provider_id,
+            )
+        if self._released or self._cookies is None:
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                f"Credential lease {self.lease_id} has already been released",
+                provider_id=self.provider_id,
+            )
+        if self.is_expired:
+            self.revoke()
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                f"Credential lease {self.lease_id} has expired",
+                provider_id=self.provider_id,
+            )
+        return dict(self._cookies)
+
+    def revoke(self) -> None:
+        """Immediately revoke lease and wipe in-memory cookie references."""
+        self._revoked = True
+        if self._cookies is not None:
+            self._cookies.clear()
+            self._cookies = None
+
+    def release(self) -> None:
+        """Release the single-flight lock and wipe in-memory cookie references."""
+        if self._released:
+            return
+        self._released = True
+        if self._cookies is not None:
+            self._cookies.clear()
+            self._cookies = None
+        if self._lock is not None and self._lock.locked():
+            self._lock.release()
+        self._lock = None
+        if self._on_release is not None:
+            cb = self._on_release
+            self._on_release = None
+            cb(self.lease_id)
+
+    async def __aenter__(self) -> XCredentialLease:
+        if not self.is_active:
+            self.release()
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                f"Credential lease {self.lease_id} is no longer active",
+                provider_id=self.provider_id,
+            )
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.release()
+
+
+class _LeaseAcquisition:
+    """Dual awaitable / async-context-manager handle returned by `acquire_provider_lease`."""
+
+    def __init__(self, coro_factory: Callable[[], Awaitable[XCredentialLease]]) -> None:
+        self._coro_factory = coro_factory
+        self._lease: XCredentialLease | None = None
+
+    def __await__(self) -> Generator[Any, None, XCredentialLease]:
+        return self._coro_factory().__await__()
+
+    async def __aenter__(self) -> XCredentialLease:
+        self._lease = await self._coro_factory()
+        return await self._lease.__aenter__()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._lease is not None:
+            await self._lease.__aexit__(exc_type, exc, tb)
+            self._lease = None
+
+
+class XBrowserHandoffService:
+    """Human Browser Handoff Bridge coordinating policy checks and server-side storage_state extraction."""
+
+    def __init__(
+        self,
+        *,
+        storage_state_fetcher: StorageStateFetcher | None = None,
+        handoff_ttl_s: float = DEFAULT_HANDOFF_TTL_S,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        self._storage_state_fetcher = storage_state_fetcher
+        self._handoff_ttl_s = handoff_ttl_s
+        self._clock = clock
+        self._sessions: dict[str, XHandoffSession] = {}
+
+    @staticmethod
+    def reject_manual_credential_input(source: str = "chat_or_ui") -> NoReturn:
+        reject_manual_credential_input(source=source)
+
+    def begin_handoff(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        *,
+        provider_id: XProviderId = "twifork",
+        workspace_id: str = "default",
+        written_permission_attested: bool = False,
+        user_consent_attested: bool = False,
+        requested_scope: XLeaseScope = "read",
+        session_mode: XSessionMode | None = None,
+        expected_account_id: str | None = None,
+        browser_session_id: str | None = None,
+    ) -> XHandoffSession:
+        """Enforce policy gate first, then open a Human Browser Handoff session."""
+        if provider_id in UNOFFICIAL_X_PROVIDERS and not written_permission_attested:
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                f"Provider {provider_id} requires attested X written permission before handoff",
+                provider_id=provider_id,
+            )
+        if not user_consent_attested:
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                "Explicit user consent attestation is required before X browser handoff",
+                provider_id=provider_id,
+            )
+
+        resolved_mode = session_mode or evaluate_session_compatibility((provider_id,))
+        now = self._clock()
+        handoff_id = f"xhnd_{uuid7()}"
+        session = XHandoffSession(
+            handoff_id=handoff_id,
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            provider_id=provider_id,
+            login_url=X_LOGIN_URL,
+            state=XConnectionState.WAITING_USER_LOGIN,
+            requested_scope=requested_scope,
+            session_mode=resolved_mode,
+            expected_account_id=expected_account_id,
+            browser_session_id=browser_session_id,
+            created_at=_iso_utc(now),
+            expires_at=_iso_utc(now + timedelta(seconds=self._handoff_ttl_s)),
+            written_permission_attested=written_permission_attested,
+            user_consent_attested=user_consent_attested,
+        )
+        self._sessions[handoff_id] = session
+        return session
+
+    def get_handoff(
+        self,
+        handoff_id: str,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str = "default",
+    ) -> XHandoffSession:
+        session = self._sessions.get(handoff_id)
+        if session is None:
+            raise XProviderError(
+                XErrorCode.LOGIN_REQUIRED,
+                f"Browser handoff session {handoff_id!r} not found or already completed",
+            )
+        if session.tenant_id != tenant_id or session.owner_id != owner_id or session.workspace_id != workspace_id:
+            raise XProviderError(
+                XErrorCode.TENANT_ISOLATION_VIOLATION,
+                "Browser handoff session belongs to a different tenant/owner/workspace",
+                provider_id=session.provider_id,
+            )
+        expires_dt = datetime.fromisoformat(session.expires_at.replace("Z", "+00:00"))
+        if self._clock() >= expires_dt:
+            self._sessions.pop(handoff_id, None)
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                f"Browser handoff session {handoff_id!r} expired before completion",
+                provider_id=session.provider_id,
+            )
+        return session
+
+    async def extract_cookies_for_handoff(
+        self,
+        handoff_id: str,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str = "default",
+        storage_state: Mapping[str, Any] | None = None,
+        require_ct0: bool = False,
+    ) -> tuple[XHandoffSession, SecretMaterial]:
+        """Fetch (if needed) and extract minimal X cookies for a verified handoff session."""
+        session = self.get_handoff(
+            handoff_id,
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+        )
+        resolved_state = storage_state
+        if resolved_state is None:
+            if self._storage_state_fetcher is None:
+                raise XProviderError(
+                    XErrorCode.UNSUPPORTED_TRANSPORT,
+                    "No browser storage_state provided and no server-side storage_state_fetcher bound",
+                    provider_id=session.provider_id,
+                )
+            fetched = self._storage_state_fetcher(session.browser_session_id or session.handoff_id)
+            if inspect.isawaitable(fetched):
+                resolved_state = await fetched
+            else:
+                resolved_state = fetched
+        material = extract_x_session_cookies_from_storage_state(resolved_state, require_ct0=require_ct0)
+        return session, material
+
+    def consume_handoff(self, handoff_id: str) -> None:
+        self._sessions.pop(handoff_id, None)
+
+
+@dataclass
+class _EncryptedVaultRecord:
+    credential_ref: str
+    tenant_id: str
+    owner_id: str
+    workspace_id: str
+    provider_scope: str
+    bound_origin: str
+    key_version: str
+    secret_version: int
+    nonce: bytes
+    ciphertext: bytes
+    revoked: bool = False
+
+    def wipe(self) -> None:
+        self.nonce = b""
+        self.ciphertext = b""
+        self.revoked = True
+
+
+@dataclass
+class _AccountConnectionRecord:
+    tenant_id: str
+    owner_id: str
+    workspace_id: str
+    provider_id: XProviderId
+    state: XConnectionState = XConnectionState.DISCONNECTED
+    connected_account_id: str | None = None
+    connected_username: str | None = None
+    credential_ref: str | None = None
+    credential_version: int = 0
+    session_mode: XSessionMode = "shared_serialized"
+    ct0_conflict_detected: bool = False
+    read_enabled: bool = False
+    write_enabled: bool = False
+    last_validated_at: str | None = None
+    reason_code: str | None = None
+    capability_health: dict[str, XCapabilityHealth] = field(default_factory=dict)
+
+
+class XAccountLifecycleManager:
+    """Manages X account lifecycle, AEAD Vault credentials, single-flight leases, and monitoring stops."""
+
+    def __init__(
+        self,
+        *,
+        crypto: CredentialVaultCrypto,
+        handoff_service: XBrowserHandoffService | None = None,
+        lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        self._crypto = crypto
+        self.handoff_service = handoff_service or XBrowserHandoffService(clock=clock)
+        self._lease_ttl_s = lease_ttl_s
+        self._clock = clock
+        self._records: dict[tuple[str, str, str, XProviderId], _AccountConnectionRecord] = {}
+        self._vault: dict[str, _EncryptedVaultRecord] = {}
+        self._session_locks: dict[tuple[str, str, str, str], asyncio.Lock] = {}
+        self._active_leases: dict[str, XCredentialLease] = {}
+        self._monitoring_stop_callbacks: list[MonitoringStopCallback] = []
+
+    def register_monitoring_stop_callback(self, callback: MonitoringStopCallback) -> None:
+        """Register a sync or async callback invoked whenever auth expires or is revoked."""
+        self._monitoring_stop_callbacks.append(callback)
+
+    def _record_key(
+        self, tenant_id: str, owner_id: str, workspace_id: str, provider_id: XProviderId
+    ) -> tuple[str, str, str, XProviderId]:
+        return (tenant_id, owner_id, workspace_id, provider_id)
+
+    def _get_or_create_record(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_id: XProviderId,
+    ) -> _AccountConnectionRecord:
+        key = self._record_key(tenant_id, owner_id, workspace_id, provider_id)
+        rec = self._records.get(key)
+        if rec is None:
+            rec = _AccountConnectionRecord(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id=provider_id,
+                session_mode=evaluate_session_compatibility((provider_id,)),
+            )
+            self._records[key] = rec
+        return rec
+
+    def _transition(
+        self,
+        record: _AccountConnectionRecord,
+        target: XConnectionState,
+        *,
+        reason_code: str | None = None,
+    ) -> None:
+        if record.state != target:
+            allowed = LIFECYCLE_TRANSITIONS.get(record.state, frozenset())
+            if target not in allowed:
+                raise XProviderError(
+                    XErrorCode.BLOCKED_POLICY,
+                    f"Illegal X connection state transition {record.state.value} -> {target.value}",
+                    provider_id=record.provider_id,
+                )
+            record.state = target
+        record.reason_code = reason_code
+
+    def _lock_for(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        connected_account_id: str,
+        provider_id: XProviderId,
+        session_mode: XSessionMode,
+    ) -> asyncio.Lock:
+        slot = connected_account_id if session_mode == "shared_serialized" else f"{connected_account_id}:{provider_id}"
+        key = (tenant_id, owner_id, workspace_id, slot)
+        lock = self._session_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[key] = lock
+        return lock
+
+    def _seal_to_vault(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_scope: str,
+        material: SecretMaterial,
+        credential_ref: str | None = None,
+        secret_version: int = 1,
+    ) -> _EncryptedVaultRecord:
+        ref = credential_ref or f"xcred_{uuid7()}"
+        scope = ConnectorScope(
+            tenant_id=tenant_id,
+            owner_user_id=owner_id,
+            workspace_id=workspace_id,
+        )
+        key_version = self._crypto.active_key_id
+        aad = self._crypto.aad_for_credential(
+            scope,
+            ref,
+            provider_scope,
+            X_BOUND_ORIGIN,
+            key_version,
+            secret_version,
+        )
+        sealed_kv, nonce, ciphertext = self._crypto.seal(
+            material.to_sealed_json(),
+            aad,
+            key_version=key_version,
+        )
+        entry = _EncryptedVaultRecord(
+            credential_ref=ref,
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            provider_scope=provider_scope,
+            bound_origin=X_BOUND_ORIGIN,
+            key_version=sealed_kv,
+            secret_version=secret_version,
+            nonce=nonce,
+            ciphertext=ciphertext,
+            revoked=False,
+        )
+        self._vault[ref] = entry
+        return entry
+
+    def _unseal_from_vault(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        credential_ref: str,
+        provider_id: XProviderId,
+    ) -> tuple[_EncryptedVaultRecord, SecretMaterial]:
+        entry = self._vault.get(credential_ref)
+        if entry is None:
+            raise XProviderError(
+                XErrorCode.LOGIN_REQUIRED,
+                "Encrypted X credential not found in vault",
+                provider_id=provider_id,
+            )
+        if entry.tenant_id != tenant_id or entry.owner_id != owner_id or entry.workspace_id != workspace_id:
+            raise XProviderError(
+                XErrorCode.TENANT_ISOLATION_VIOLATION,
+                "Cross-tenant or cross-owner X credential access denied",
+                provider_id=provider_id,
+            )
+        if entry.revoked or not entry.ciphertext:
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                "X credential has been revoked and wiped",
+                provider_id=provider_id,
+            )
+        scope = ConnectorScope(
+            tenant_id=tenant_id,
+            owner_user_id=owner_id,
+            workspace_id=workspace_id,
+        )
+        aad = self._crypto.aad_for_credential(
+            scope,
+            entry.credential_ref,
+            entry.provider_scope,
+            entry.bound_origin,
+            entry.key_version,
+            entry.secret_version,
+        )
+        plaintext = self._crypto.unseal(entry.key_version, entry.nonce, entry.ciphertext, aad)
+        return entry, SecretMaterial.from_sealed_json(plaintext)
+
+    def _wipe_vault_entry(self, credential_ref: str | None) -> None:
+        if not credential_ref:
+            return
+        entry = self._vault.get(credential_ref)
+        if entry is not None:
+            entry.wipe()
+
+    def _revoke_leases_for(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_ids: frozenset[XProviderId],
+    ) -> int:
+        revoked_count = 0
+        for lease in list(self._active_leases.values()):
+            if (
+                lease.tenant_id == tenant_id
+                and lease.owner_id == owner_id
+                and lease.workspace_id == workspace_id
+                and lease.provider_id in provider_ids
+            ):
+                lease.revoke()
+                self._active_leases.pop(lease.lease_id, None)
+                revoked_count += 1
+        return revoked_count
+
+    async def _emit_monitoring_stop(self, event: MonitoringStopEvent) -> None:
+        for cb in list(self._monitoring_stop_callbacks):
+            res = cb(event)
+            if inspect.isawaitable(res):
+                await res
+
+    def begin_handoff(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        *,
+        provider_id: XProviderId = "twifork",
+        workspace_id: str = "default",
+        written_permission_attested: bool = False,
+        user_consent_attested: bool = False,
+        requested_scope: XLeaseScope = "read",
+        session_mode: XSessionMode | None = None,
+        expected_account_id: str | None = None,
+        browser_session_id: str | None = None,
+    ) -> XHandoffSession:
+        """Start lifecycle `POLICY_CHECK -> LOGIN_REQUIRED -> WAITING_USER_LOGIN` (fails closed)."""
+        record = self._get_or_create_record(tenant_id, owner_id, workspace_id, provider_id)
+        self._transition(record, XConnectionState.POLICY_CHECK, reason_code="policy_check_in_progress")
+
+        effective_mode = session_mode
+        if record.ct0_conflict_detected:
+            effective_mode = "separated_per_provider"
+
+        try:
+            session = self.handoff_service.begin_handoff(
+                tenant_id,
+                owner_id,
+                provider_id=provider_id,
+                workspace_id=workspace_id,
+                written_permission_attested=written_permission_attested,
+                user_consent_attested=user_consent_attested,
+                requested_scope=requested_scope,
+                session_mode=effective_mode,
+                expected_account_id=expected_account_id or record.connected_account_id,
+                browser_session_id=browser_session_id,
+            )
+        except XProviderError as exc:
+            if exc.code == XErrorCode.BLOCKED_POLICY:
+                record.read_enabled = False
+                record.write_enabled = False
+                self._transition(record, XConnectionState.BLOCKED_POLICY, reason_code="policy_gate_blocked")
+            raise
+
+        self._transition(record, XConnectionState.LOGIN_REQUIRED, reason_code="awaiting_handoff_launch")
+        self._transition(record, XConnectionState.WAITING_USER_LOGIN, reason_code="waiting_user_login")
+        record.session_mode = session.session_mode
+        return session
+
+    async def complete_handoff_and_validate(
+        self,
+        *,
+        handoff_id: str,
+        tenant_id: str,
+        owner_id: str,
+        provider: XProviderPort,
+        storage_state: Mapping[str, Any] | None = None,
+        workspace_id: str = "default",
+        expected_account_id: str | None = None,
+        write_scope_granted: bool = False,
+        require_ct0: bool = False,
+    ) -> XConnectionStatus:
+        """Extract cookies, encrypt in Vault, run `provider.verify_session`, and enforce account match."""
+        session, material = await self.handoff_service.extract_cookies_for_handoff(
+            handoff_id,
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            storage_state=storage_state,
+            require_ct0=require_ct0,
+        )
+        record = self._get_or_create_record(tenant_id, owner_id, workspace_id, session.provider_id)
+        self._transition(record, XConnectionState.VALIDATING, reason_code="validating_session")
+
+        provider_scope = (
+            SHARED_SESSION_PROVIDER_SCOPE
+            if (session.session_mode == "shared_serialized" and session.provider_id in UNOFFICIAL_X_PROVIDERS)
+            else session.provider_id
+        )
+        next_version = record.credential_version + 1
+        vault_entry = self._seal_to_vault(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            provider_scope=provider_scope,
+            material=material,
+            secret_version=next_version,
+        )
+
+        verify_ctx = XExecutionContext(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            written_permission_attested=session.written_permission_attested,
+            user_consent_attested=session.user_consent_attested,
+            read_scope_granted=True,
+            write_scope_granted=write_scope_granted and session.requested_scope == "read_write",
+            credential_ref=vault_entry.credential_ref,
+        )
+
+        try:
+            verified_status = await provider.verify_session(verify_ctx)
+        except XProviderError as exc:
+            self._wipe_vault_entry(vault_entry.credential_ref)
+            self.handoff_service.consume_handoff(handoff_id)
+            record.read_enabled = False
+            record.write_enabled = False
+            fail_state = (
+                XConnectionState.BLOCKED_POLICY
+                if exc.code == XErrorCode.BLOCKED_POLICY
+                else XConnectionState.NEEDS_REAUTH
+            )
+            self._transition(record, fail_state, reason_code=exc.code.value.lower())
+            raise
+
+        if verified_status.state not in {
+            XConnectionState.CONNECTED_READ_ONLY,
+            XConnectionState.CONNECTED_READ_WRITE,
+        }:
+            self._wipe_vault_entry(vault_entry.credential_ref)
+            self.handoff_service.consume_handoff(handoff_id)
+            record.read_enabled = False
+            record.write_enabled = False
+            self._transition(
+                record,
+                XConnectionState.NEEDS_REAUTH,
+                reason_code=verified_status.reason_code or "session_verification_failed",
+            )
+            raise XProviderError(
+                XErrorCode.NEEDS_REAUTH,
+                f"Provider session verification returned {verified_status.state.value}",
+                provider_id=session.provider_id,
+            )
+
+        verified_account_id = verified_status.connected_account_id
+        if not verified_account_id:
+            self._wipe_vault_entry(vault_entry.credential_ref)
+            self.handoff_service.consume_handoff(handoff_id)
+            record.read_enabled = False
+            record.write_enabled = False
+            self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code="missing_connected_account_id")
+            raise XProviderError(
+                XErrorCode.NEEDS_REAUTH,
+                "Provider verify_session did not return a connected_account_id",
+                provider_id=session.provider_id,
+            )
+
+        required_account_id = expected_account_id or session.expected_account_id
+        if required_account_id is not None and verified_account_id != required_account_id:
+            self._wipe_vault_entry(vault_entry.credential_ref)
+            self.handoff_service.consume_handoff(handoff_id)
+            record.read_enabled = False
+            record.write_enabled = False
+            self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code="account_mismatch")
+            raise XProviderError(
+                XErrorCode.NEEDS_REAUTH,
+                f"Re-login account mismatch: expected {required_account_id}, got {verified_account_id}",
+                provider_id=session.provider_id,
+            )
+
+        grant_write = bool(write_scope_granted and session.requested_scope == "read_write")
+        target_state = XConnectionState.CONNECTED_READ_WRITE if grant_write else XConnectionState.CONNECTED_READ_ONLY
+        validated_at = verified_status.last_validated_at or _iso_utc(self._clock())
+
+        # Clean up any previous credential_ref replaced by this re-login.
+        old_ref = record.credential_ref
+        if old_ref and old_ref != vault_entry.credential_ref:
+            self._wipe_vault_entry(old_ref)
+
+        record.connected_account_id = verified_account_id
+        record.connected_username = verified_status.connected_username
+        record.credential_ref = vault_entry.credential_ref
+        record.credential_version = vault_entry.secret_version
+        record.session_mode = session.session_mode
+        record.read_enabled = True
+        record.write_enabled = grant_write
+        record.last_validated_at = validated_at
+        record.capability_health = dict(verified_status.capability_health)
+        self._transition(record, target_state, reason_code=None)
+
+        # In shared_serialized mode, a single Human Browser Handoff authorizes both twifork and twscrape.
+        if (
+            session.session_mode == "shared_serialized"
+            and session.provider_id in UNOFFICIAL_X_PROVIDERS
+            and not record.ct0_conflict_detected
+        ):
+            for peer_pid in UNOFFICIAL_X_PROVIDERS:
+                if peer_pid == session.provider_id:
+                    continue
+                peer = self._get_or_create_record(tenant_id, owner_id, workspace_id, peer_pid)
+                if peer.ct0_conflict_detected:
+                    continue
+                peer.connected_account_id = verified_account_id
+                peer.connected_username = verified_status.connected_username
+                peer.credential_ref = vault_entry.credential_ref
+                peer.credential_version = vault_entry.secret_version
+                peer.session_mode = "shared_serialized"
+                peer.read_enabled = True
+                peer.write_enabled = grant_write
+                peer.last_validated_at = validated_at
+                peer.state = target_state
+                peer.reason_code = None
+
+        self.handoff_service.consume_handoff(handoff_id)
+        return self.get_ui_status(tenant_id, owner_id, session.provider_id, workspace_id=workspace_id)
+
+    def acquire_provider_lease(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        provider_id: XProviderId,
+        *,
+        scope: XLeaseScope = "read",
+        workspace_id: str = "default",
+        credential_ref: str | None = None,
+        ttl_s: float | None = None,
+    ) -> _LeaseAcquisition:
+        """Acquire a short-lived, revocable, single-flight-locked `XCredentialLease`."""
+
+        async def _acquire() -> XCredentialLease:
+            # 1. Explicit tenant/owner isolation check on caller-supplied credential_ref.
+            if credential_ref is not None:
+                ref_entry = self._vault.get(credential_ref)
+                if ref_entry is not None and (
+                    ref_entry.tenant_id != tenant_id
+                    or ref_entry.owner_id != owner_id
+                    or ref_entry.workspace_id != workspace_id
+                ):
+                    raise XProviderError(
+                        XErrorCode.TENANT_ISOLATION_VIOLATION,
+                        "Cross-tenant or cross-owner credential lease denied",
+                        provider_id=provider_id,
+                    )
+
+            record = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, provider_id))
+            if record is None:
+                raise XProviderError(
+                    XErrorCode.LOGIN_REQUIRED,
+                    f"No X connection record for provider={provider_id}",
+                    provider_id=provider_id,
+                )
+
+            self._assert_record_leasable(record, scope=scope)
+            assert record.connected_account_id is not None
+
+            lock = self._lock_for(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                connected_account_id=record.connected_account_id,
+                provider_id=provider_id,
+                session_mode=record.session_mode,
+            )
+            await lock.acquire()
+            try:
+                # Re-validate after acquiring single-flight lock (state may have changed while waiting).
+                self._assert_record_leasable(record, scope=scope)
+                active_ref = credential_ref or record.credential_ref
+                if not active_ref:
+                    raise XProviderError(
+                        XErrorCode.LOGIN_REQUIRED,
+                        "Missing credential_ref for active X connection",
+                        provider_id=provider_id,
+                    )
+                if credential_ref is not None and record.credential_ref != credential_ref:
+                    raise XProviderError(
+                        XErrorCode.TENANT_ISOLATION_VIOLATION,
+                        "Requested credential_ref does not match connection binding",
+                        provider_id=provider_id,
+                    )
+
+                vault_entry, material = self._unseal_from_vault(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    credential_ref=active_ref,
+                    provider_id=provider_id,
+                )
+                now = self._clock()
+                effective_ttl = self._lease_ttl_s if ttl_s is None else ttl_s
+                expires_dt = now + timedelta(seconds=effective_ttl)
+                lease_id = f"xlease_{uuid7()}"
+                # Extract cookies strictly from sealed SecretMaterial JSON roundtrip.
+                cookies = dict(material._cookies)
+                lease = XCredentialLease(
+                    lease_id=lease_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=provider_id,
+                    connected_account_id=record.connected_account_id,
+                    credential_ref=vault_entry.credential_ref,
+                    credential_version=vault_entry.secret_version,
+                    scope=scope,
+                    session_mode=record.session_mode,
+                    issued_at=_iso_utc(now),
+                    expires_at=_iso_utc(expires_dt),
+                    expires_at_dt=expires_dt,
+                    cookies=cookies,
+                    lock=lock,
+                    on_release=lambda lid: self._active_leases.pop(lid, None),
+                    clock=self._clock,
+                )
+                self._active_leases[lease_id] = lease
+                return lease
+            except BaseException:
+                if lock.locked():
+                    lock.release()
+                raise
+
+        return _LeaseAcquisition(_acquire)
+
+    def _assert_record_leasable(self, record: _AccountConnectionRecord, *, scope: XLeaseScope) -> None:
+        if record.state == XConnectionState.REVOKED:
+            raise XProviderError(
+                XErrorCode.AUTH_EXPIRED,
+                "X connection has been revoked; re-authentication required",
+                provider_id=record.provider_id,
+            )
+        if record.state == XConnectionState.NEEDS_REAUTH:
+            raise XProviderError(
+                XErrorCode.NEEDS_REAUTH,
+                f"X connection requires re-authentication ({record.reason_code or 'needs_reauth'})",
+                provider_id=record.provider_id,
+            )
+        if record.state == XConnectionState.BLOCKED_POLICY:
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                "X connection is blocked by policy",
+                provider_id=record.provider_id,
+            )
+        if record.state not in {XConnectionState.CONNECTED_READ_ONLY, XConnectionState.CONNECTED_READ_WRITE}:
+            raise XProviderError(
+                XErrorCode.LOGIN_REQUIRED,
+                f"X connection is not active (state={record.state.value})",
+                provider_id=record.provider_id,
+            )
+        if scope == "read_write" and not record.write_enabled:
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                "Write lease requested for read-only X connection",
+                provider_id=record.provider_id,
+            )
+        if not record.connected_account_id or not record.credential_ref:
+            raise XProviderError(
+                XErrorCode.LOGIN_REQUIRED,
+                "X connection is missing verified account or credential binding",
+                provider_id=record.provider_id,
+            )
+
+    async def report_ct0_conflict(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        provider_id: XProviderId,
+        *,
+        workspace_id: str = "default",
+        reason: str = "ct0_cookie_rotation_conflict",
+    ) -> XConnectionStatus:
+        """Record a `ct0` rotation conflict and separate `twifork` / `twscrape` sessions per provider."""
+        record = self._get_or_create_record(tenant_id, owner_id, workspace_id, provider_id)
+        shared_ref = record.credential_ref
+        record.ct0_conflict_detected = True
+        record.session_mode = "separated_per_provider"
+        record.read_enabled = False
+        record.write_enabled = False
+        record.credential_ref = None
+        self._revoke_leases_for(tenant_id, owner_id, workspace_id, frozenset({provider_id}))
+        self._transition(record, XConnectionState.NEEDS_REAUTH, reason_code=reason)
+
+        # Isolate any peer unofficial provider onto its own separated provider-scoped Vault record.
+        if provider_id in UNOFFICIAL_X_PROVIDERS:
+            for peer_pid in UNOFFICIAL_X_PROVIDERS:
+                if peer_pid == provider_id:
+                    continue
+                peer = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, peer_pid))
+                if peer is None:
+                    continue
+                peer.ct0_conflict_detected = True
+                peer.session_mode = "separated_per_provider"
+                if shared_ref and peer.credential_ref == shared_ref:
+                    try:
+                        _, peer_material = self._unseal_from_vault(
+                            tenant_id=tenant_id,
+                            owner_id=owner_id,
+                            workspace_id=workspace_id,
+                            credential_ref=shared_ref,
+                            provider_id=peer_pid,
+                        )
+                    except XProviderError:
+                        peer.credential_ref = None
+                        peer.read_enabled = False
+                        peer.write_enabled = False
+                        peer.state = XConnectionState.NEEDS_REAUTH
+                        peer.reason_code = reason
+                    else:
+                        new_entry = self._seal_to_vault(
+                            tenant_id=tenant_id,
+                            owner_id=owner_id,
+                            workspace_id=workspace_id,
+                            provider_scope=peer_pid,
+                            material=peer_material,
+                            secret_version=peer.credential_version + 1,
+                        )
+                        peer.credential_ref = new_entry.credential_ref
+                        peer.credential_version = new_entry.secret_version
+
+        # Wipe the old shared Vault entry now that providers are separated.
+        self._wipe_vault_entry(shared_ref)
+
+        await self._emit_monitoring_stop(
+            MonitoringStopEvent(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id=provider_id,
+                connected_account_id=record.connected_account_id,
+                reason=reason,
+                new_state=XConnectionState.NEEDS_REAUTH,
+                occurred_at=_iso_utc(self._clock()),
+            )
+        )
+        return self.get_ui_status(tenant_id, owner_id, provider_id, workspace_id=workspace_id)
+
+    async def mark_auth_expired(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        provider_id: XProviderId,
+        reason: str = "auth_expired",
+        *,
+        workspace_id: str = "default",
+    ) -> XConnectionStatus:
+        """Transition connection to `NEEDS_REAUTH`, revoke active leases, and stop monitoring."""
+        record = self._get_or_create_record(tenant_id, owner_id, workspace_id, provider_id)
+        affected: list[_AccountConnectionRecord] = [record]
+
+        if record.session_mode == "shared_serialized" and record.credential_ref:
+            for peer_pid in UNOFFICIAL_X_PROVIDERS:
+                if peer_pid == provider_id:
+                    continue
+                peer = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, peer_pid))
+                if peer is not None and peer.credential_ref == record.credential_ref:
+                    affected.append(peer)
+
+        affected_pids = frozenset(r.provider_id for r in affected)
+        self._revoke_leases_for(tenant_id, owner_id, workspace_id, affected_pids)
+
+        now_iso = _iso_utc(self._clock())
+        for rec in affected:
+            rec.read_enabled = False
+            rec.write_enabled = False
+            self._transition(rec, XConnectionState.NEEDS_REAUTH, reason_code=reason)
+            await self._emit_monitoring_stop(
+                MonitoringStopEvent(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=rec.provider_id,
+                    connected_account_id=rec.connected_account_id,
+                    reason=reason,
+                    new_state=XConnectionState.NEEDS_REAUTH,
+                    occurred_at=now_iso,
+                )
+            )
+
+        return self.get_ui_status(tenant_id, owner_id, provider_id, workspace_id=workspace_id)
+
+    async def disconnect_and_revoke(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        provider_id: XProviderId | None = None,
+        *,
+        workspace_id: str = "default",
+        reason: str = "user_disconnected",
+    ) -> tuple[XConnectionStatus, ...]:
+        """Invalidate leases, permanently wipe Vault records, transition to `REVOKED`, and stop monitoring."""
+        targets: list[_AccountConnectionRecord] = []
+        if provider_id is None:
+            for rec in self._records.values():
+                if rec.tenant_id == tenant_id and rec.owner_id == owner_id and rec.workspace_id == workspace_id:
+                    targets.append(rec)
+        else:
+            rec = self._get_or_create_record(tenant_id, owner_id, workspace_id, provider_id)
+            targets.append(rec)
+            if rec.session_mode == "shared_serialized" and rec.credential_ref:
+                for peer_pid in UNOFFICIAL_X_PROVIDERS:
+                    if peer_pid == provider_id:
+                        continue
+                    peer = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, peer_pid))
+                    if peer is not None and peer.credential_ref == rec.credential_ref:
+                        targets.append(peer)
+
+        target_pids = frozenset(r.provider_id for r in targets)
+        self._revoke_leases_for(tenant_id, owner_id, workspace_id, target_pids)
+
+        now_iso = _iso_utc(self._clock())
+        statuses: list[XConnectionStatus] = []
+        for rec in targets:
+            old_ref = rec.credential_ref
+            self._wipe_vault_entry(old_ref)
+            if old_ref:
+                self._vault.pop(old_ref, None)
+            rec.credential_ref = None
+            rec.read_enabled = False
+            rec.write_enabled = False
+            self._transition(rec, XConnectionState.REVOKED, reason_code=reason)
+            await self._emit_monitoring_stop(
+                MonitoringStopEvent(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    provider_id=rec.provider_id,
+                    connected_account_id=rec.connected_account_id,
+                    reason=reason,
+                    new_state=XConnectionState.REVOKED,
+                    occurred_at=now_iso,
+                )
+            )
+            statuses.append(self.get_ui_status(tenant_id, owner_id, rec.provider_id, workspace_id=workspace_id))
+
+        return tuple(statuses)
+
+    def get_ui_status(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        provider_id: XProviderId,
+        *,
+        workspace_id: str = "default",
+    ) -> XConnectionStatus:
+        """Return strictly UI-safe `XConnectionStatus` with ZERO cookies, tokens, or secrets."""
+        record = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, provider_id))
+        if record is None:
+            return XConnectionStatus(
+                provider_id=provider_id,
+                state=XConnectionState.DISCONNECTED,
+            )
+        return XConnectionStatus(
+            provider_id=record.provider_id,
+            state=record.state,
+            connected_account_id=record.connected_account_id,
+            connected_username=record.connected_username,
+            read_enabled=record.read_enabled,
+            write_enabled=record.write_enabled,
+            last_validated_at=record.last_validated_at,
+            reason_code=record.reason_code,
+            capability_health=dict(record.capability_health),
+        )
+
+    def is_ct0_conflict_detected(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        provider_id: XProviderId,
+        *,
+        workspace_id: str = "default",
+    ) -> bool:
+        record = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, provider_id))
+        return bool(record.ct0_conflict_detected) if record is not None else False
+
+    def get_session_mode(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        provider_id: XProviderId,
+        *,
+        workspace_id: str = "default",
+    ) -> XSessionMode:
+        record = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, provider_id))
+        if record is None:
+            return evaluate_session_compatibility((provider_id,))
+        return record.session_mode
+
+    def inspect_vault_ciphertext(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        provider_id: XProviderId,
+        *,
+        workspace_id: str = "default",
+    ) -> bytes | None:
+        """Return raw AEAD ciphertext for audit/verification (never plaintext; tenant-isolated)."""
+        record = self._records.get(self._record_key(tenant_id, owner_id, workspace_id, provider_id))
+        if record is None or not record.credential_ref:
+            return None
+        entry = self._vault.get(record.credential_ref)
+        if entry is None:
+            return None
+        if entry.tenant_id != tenant_id or entry.owner_id != owner_id or entry.workspace_id != workspace_id:
+            raise XProviderError(
+                XErrorCode.TENANT_ISOLATION_VIOLATION,
+                "Cross-tenant vault inspection denied",
+                provider_id=provider_id,
+            )
+        return entry.ciphertext
