@@ -201,7 +201,7 @@ def _find_rust_dispatch_fixture() -> str | None:
         )
     repo_root = Path(__file__).resolve().parents[3]
     candidates.append(
-        repo_root / "device-client" / "target" / "debug" / "examples" / "cross_gateway_dispatch_fixture.exe"
+        repo_root / "client" / "target" / "debug" / "examples" / "cross_gateway_dispatch_fixture.exe"
     )
     for c in candidates:
         if c.is_file():

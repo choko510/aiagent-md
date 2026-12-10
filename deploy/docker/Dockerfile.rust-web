@@ -27,9 +27,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && wasm-bindgen --version
 
 WORKDIR /src
-COPY client-ui-rs /src/client-ui-rs
+COPY client /src/client
 
-RUN bash /src/client-ui-rs/scripts/build-web-wasm.sh --out-dir /opt/aiagent/rust-web-dist
+RUN bash /src/client/scripts/build-web-wasm.sh --out-dir /opt/aiagent/rust-web-dist
 
 FROM scratch AS rust-web-dist
 COPY --from=rust-web-builder /opt/aiagent/rust-web-dist /opt/aiagent/rust-web-dist

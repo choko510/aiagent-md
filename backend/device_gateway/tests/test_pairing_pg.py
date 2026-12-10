@@ -53,7 +53,7 @@ class Scope:
 
 def test_rust_and_python_share_pairing_proof_vector() -> None:
     vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "device-client/fixtures/pairing-proof-v1.json").read_text()
+        (Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v1.json").read_text()
     )
     public = bytes.fromhex(vector["publicKeyHex"])
     payload = pairing_proof_bytes(
@@ -69,7 +69,7 @@ def test_rust_and_python_share_pairing_proof_vector() -> None:
 
 def test_rust_and_python_share_pairing_v2_vector() -> None:
     vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "device-client/fixtures/pairing-proof-v2.json").read_text()
+        (Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v2.json").read_text()
     )
     payload = pairing_proof_v2(
         uuid.UUID(hex=vector["pairingIdHex"]),
@@ -92,7 +92,7 @@ def test_rust_and_python_share_pairing_v2_vector() -> None:
 
 def test_recomputed_binding_matches_rust_vector() -> None:
     vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "device-client/fixtures/pairing-proof-v3.json").read_text()
+        (Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v3.json").read_text()
     )
     digest = server_binding_digest(
         bytes.fromhex(vector["localCommitmentHex"]),
@@ -180,7 +180,7 @@ def test_pairing_rejects_correctly_signed_arbitrary_digest(service: PairingServi
 def test_rust_and_python_share_signed_authority_vector() -> None:
     from nacl.signing import SigningKey
 
-    vector = json.loads((Path(__file__).resolve().parents[3] / "device-client/fixtures/authority-v1.json").read_text())
+    vector = json.loads((Path(__file__).resolve().parents[3] / "client/fixtures/authority-v1.json").read_text())
     key = SigningKey(bytes.fromhex(vector["testSeedHex"]))
     assert bytes(key.verify_key).hex() == vector["publicKeyHex"]
     for name in ("grant", "permit"):
@@ -196,7 +196,7 @@ def test_unpatched_ed25519_backend_cannot_start(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_rust_and_python_share_connection_proof_vector() -> None:
-    fixtures_dir = Path(__file__).resolve().parents[3] / "device-client/fixtures"
+    fixtures_dir = Path(__file__).resolve().parents[3] / "client/fixtures"
     for name in ("connection-proof-v2.json", "connection-proof-v2-binding-v2.json"):
         vector = json.loads((fixtures_dir / name).read_text(encoding="utf-8"))
         public = bytes.fromhex(vector["publicKeyHex"])
@@ -216,7 +216,7 @@ def test_packaged_schemas_match_device_client_contracts() -> None:
     repo_root = Path(__file__).resolve().parents[3]
     for name in ("device-connection-v1.schema.json", "device-pairing-v3.schema.json"):
         packaged = (repo_root / "backend/device_gateway/schemas" / name).read_bytes()
-        contract = (repo_root / "device-client/contracts" / name).read_bytes()
+        contract = (repo_root / "client/contracts" / name).read_bytes()
         assert packaged == contract, f"packaged schema drifted from contracts/{name}"
 
 
@@ -275,7 +275,7 @@ def test_wss_unauthenticated_hello_does_not_call_disconnect() -> None:
 
 def test_legacy_connection_vector_remains_verifiable_but_is_not_v2() -> None:
     vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "device-client/fixtures/connection-proof-v1.json").read_text()
+        (Path(__file__).resolve().parents[3] / "client/fixtures/connection-proof-v1.json").read_text()
     )
     public = bytes.fromhex(vector["publicKeyHex"])
     payload = (

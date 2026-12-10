@@ -1,14 +1,26 @@
-name: AI-06 Device Windows Rust and Tauri
+name: AI-06 Unified Windows Device Agent & Desktop Client
 on:
   pull_request:
     paths:
-      - 'device-client/**'
+      - 'client/windows/**'
+      - 'client/crates/client-app-desktop/**'
+      - 'client/contracts/**'
+      - 'client/fixtures/**'
+      - 'client/scripts/**'
+      - 'client/Cargo.toml'
+      - 'client/Cargo.lock'
       - 'backend/device_gateway/**'
       - '.github/workflows/ai06-device-windows.yml'
   push:
-    branches: [main]
+    branches: [main, integration/unified-rust-client]
     paths:
-      - 'device-client/**'
+      - 'client/windows/**'
+      - 'client/crates/client-app-desktop/**'
+      - 'client/contracts/**'
+      - 'client/fixtures/**'
+      - 'client/scripts/**'
+      - 'client/Cargo.toml'
+      - 'client/Cargo.lock'
       - 'backend/device_gateway/**'
       - '.github/workflows/ai06-device-windows.yml'
   workflow_dispatch:
@@ -19,7 +31,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   windows-build:
-    runs-on: windows-2022
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
       RUSTC_WRAPPER: sccache
@@ -27,10 +39,10 @@ jobs:
       CARGO_INCREMENTAL: '0'
     defaults:
       run:
-        working-directory: device-client
+        working-directory: client
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
           targets: aarch64-pc-windows-msvc
@@ -45,17 +57,47 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-${{ hashFiles('device-client/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-stable-${{ hashFiles('client/Cargo.lock') }}
       - name: Ensure Rust source formatting
         run: cargo fmt --all -- --check
-      - name: Lint workspace
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Core and Desktop unit/Mock tests
-        run: cargo test --workspace --locked
+      - name: Verify platform dependency isolation
+        working-directory: .
+        run: python3 client/scripts/verify-platform-isolation.py
+      - name: Lint Windows device & desktop crates
+        run: >-
+          cargo clippy
+          -p aiagent-device-core
+          -p aiagent-device-exec
+          -p aiagent-device-drivers
+          -p aiagent-device-transport
+          -p aiagent-device-ipc
+          -p client-device-bridge
+          -p aiagent-device-service
+          -p client-app-desktop
+          --all-targets --locked -- -D warnings
+      - name: Windows Device Agent, IPC Bridge & Desktop unit/mock tests
+        run: >-
+          cargo test
+          -p aiagent-device-core
+          -p aiagent-device-exec
+          -p aiagent-device-drivers
+          -p aiagent-device-transport
+          -p aiagent-device-ipc
+          -p client-device-bridge
+          -p aiagent-device-service
+          -p client-app-desktop
+          --locked
       - name: Windows ARM64 (aarch64-pc-windows-msvc) compile & clippy check
         run: cargo clippy -p aiagent-device-exec --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings
-      - name: Windows Tauri executable build (no installer or signing)
-        run: cargo build -p aiagent-device-desktop --locked
+      - name: Unified Windows portable packaging (aiagent.exe + aiagent-device.exe + manifest + SBOM)
+        shell: pwsh
+        run: |
+          ./windows/packaging/package-unified-windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = "dist/aiagent-windows-x86_64.zip"
+          if (-not (Test-Path $zip)) { throw "Expected unified package not found: $zip" }
+          $manifest = Get-Content -Raw "dist/aiagent-windows-x86_64/manifest.json" | ConvertFrom-Json
+          if ([int]$manifest.ipc_protocol_version -ne 1) { throw "Unexpected IPC_PROTOCOL_VERSION: $($manifest.ipc_protocol_version)" }
   windows-device-e2e:
     runs-on: windows-2022
     timeout-minutes: 45
@@ -65,10 +107,10 @@ jobs:
       CARGO_INCREMENTAL: '0'
     defaults:
       run:
-        working-directory: device-client
+        working-directory: client
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Set up Rust compiler cache
@@ -82,7 +124,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-${{ hashFiles('device-client/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-stable-${{ hashFiles('client/Cargo.lock') }}
       - name: Build and lint the debug-only Windows integration fixture
         run: |
           cargo clippy -p aiagent-device-core --example cross_gateway_fixture --features integration-fixture --locked -- -D warnings
@@ -104,7 +146,7 @@ jobs:
         working-directory: .
         env:
           AIAGENT_DEVICE_TEST_ADMIN_DSN: postgresql://postgres:root@127.0.0.1:5432/device_gateway_test
-          AIAGENT_RUST_TEST_CLIENT: ${{ github.workspace }}\device-client\target\debug\examples\cross_gateway_fixture.exe
+          AIAGENT_RUST_TEST_CLIENT: ${{ github.workspace }}\client\target\debug\examples\cross_gateway_fixture.exe
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: |
           $ErrorActionPreference = 'Stop'
@@ -148,10 +190,10 @@ jobs:
       CARGO_INCREMENTAL: '0'
     defaults:
       run:
-        working-directory: device-client
+        working-directory: client
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Set up Rust compiler cache
@@ -165,9 +207,33 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-${{ hashFiles('device-client/Cargo.lock') }}
-      - name: Core and real TLS/WSS tests
-        run: bash ci/verify.sh
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-stable-${{ hashFiles('client/Cargo.lock') }}
+      - name: Verify platform dependency isolation
+        working-directory: .
+        run: python3 client/scripts/verify-platform-isolation.py
+      - name: Host-independent device contract lint, tests & WSS fixture build
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy \
+            -p aiagent-device-core \
+            -p aiagent-device-exec \
+            -p aiagent-device-drivers \
+            -p aiagent-device-transport \
+            -p aiagent-device-ipc \
+            -p client-device-bridge \
+            -p aiagent-device-service \
+            --all-targets --locked -- -D warnings
+          cargo test \
+            -p aiagent-device-core \
+            -p aiagent-device-exec \
+            -p aiagent-device-drivers \
+            -p aiagent-device-transport \
+            -p aiagent-device-ipc \
+            -p client-device-bridge \
+            -p aiagent-device-service \
+            --locked
+          cargo build -p aiagent-device-drivers --example device_wss_client --features integration-fixture --locked
       - uses: astral-sh/setup-uv@v6
         with: {version: '0.12.3'}
       - name: Pairing transactions and tenant/owner RLS (test schema)

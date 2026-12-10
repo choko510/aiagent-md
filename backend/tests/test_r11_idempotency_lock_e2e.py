@@ -52,9 +52,9 @@ except ModuleNotFoundError:
     from tests.conftest import PgEnv
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-BROWSER_EXECUTOR_RS = REPO_ROOT / "client-ui-rs" / "crates" / "client-app-web" / "src" / "browser_executor.rs"
-WEB_LIB_RS = REPO_ROOT / "client-ui-rs" / "crates" / "client-app-web" / "src" / "lib.rs"
-CHAT_RS = REPO_ROOT / "client-ui-rs" / "crates" / "client-core" / "src" / "chat.rs"
+BROWSER_EXECUTOR_RS = REPO_ROOT / "client" / "crates" / "client-app-web" / "src" / "browser_executor.rs"
+WEB_LIB_RS = REPO_ROOT / "client" / "crates" / "client-app-web" / "src" / "lib.rs"
+CHAT_RS = REPO_ROOT / "client" / "crates" / "client-core" / "src" / "chat.rs"
 UNRESOLVED_STORAGE_KEY = "aiagent.v8.idempotency.unresolved.v1"
 
 
@@ -193,7 +193,7 @@ def _resolve_rust_web_dist() -> Path:
     env_dir = os.environ.get("AIAGENT_RUST_WEB_DIST_DIR")
     if env_dir:
         return Path(env_dir)
-    return REPO_ROOT / "client-ui-rs" / "dist" / "rust-web"
+    return REPO_ROOT / "client" / "dist" / "rust-web"
 
 
 def _require_wasm_and_playwright() -> Any:

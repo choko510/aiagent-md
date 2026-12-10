@@ -3,15 +3,15 @@ name: ui-spaces-v8
 on:
   pull_request:
     paths:
-      - 'client-ui-rs/**'
+      - 'client/**'
       - 'contracts/ui/**'
       - 'ui-shared/**'
       - 'audit/cross-contract/check_no_react_product.py'
       - '.github/workflows/ui-spaces-v8.yml'
   push:
-    branches: [main]
+    branches: [main, integration/unified-rust-client]
     paths:
-      - 'client-ui-rs/**'
+      - 'client/**'
       - 'contracts/ui/**'
       - 'ui-shared/**'
       - 'audit/cross-contract/check_no_react_product.py'
@@ -24,6 +24,21 @@ permissions:
 concurrency:
   group: ui-spaces-v8-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  UI_CRATES_ARGS: >-
+    -p client-ui-model
+    -p client-theme
+    -p client-core
+    -p client-view-model
+    -p client-render-egui
+    -p client-transport
+    -p client-runtime
+    -p client-app-desktop
+    -p client-app-web
+    -p client-mobile-shell
+    -p client-app-android
+    -p client-app-ios
 
 jobs:
   rust-only-guard-and-wasm:
@@ -38,11 +53,13 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
           components: clippy
+      - name: Verify platform dependency isolation
+        run: python3 client/scripts/verify-platform-isolation.py
       - name: Rust/WASM Clippy check
-        run: cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --manifest-path client-ui-rs/Cargo.toml -- -D warnings
+        run: cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --manifest-path client/Cargo.toml -- -D warnings
 
   rust-egui-client:
-    name: Rust egui workspace test, clippy & Linux build check
+    name: Rust egui 12 UI crates test, clippy & Linux build check
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -50,15 +67,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Cargo workspace test
-        run: cargo test --workspace --manifest-path client-ui-rs/Cargo.toml
-      - name: Cargo workspace clippy
-        run: cargo clippy --workspace --all-targets --manifest-path client-ui-rs/Cargo.toml -- -D warnings
+      - name: Cargo 12 UI crates test
+        run: cargo test ${{ env.UI_CRATES_ARGS }} --manifest-path client/Cargo.toml
+      - name: Cargo 12 UI crates clippy
+        run: cargo clippy ${{ env.UI_CRATES_ARGS }} --all-targets --manifest-path client/Cargo.toml -- -D warnings
       - name: Cargo release check/build
-        run: cargo build --release -p client-app-desktop --manifest-path client-ui-rs/Cargo.toml
+        run: cargo build --release -p client-app-desktop --manifest-path client/Cargo.toml
 
   rust-egui-windows-smoke:
-    name: Rust egui Windows release & packaging smoke
+    name: Rust egui Windows release & unified packaging smoke
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -67,13 +84,12 @@ jobs:
         with:
           components: clippy
       - name: Cargo workspace test (Windows)
-        run: cargo test --workspace --manifest-path client-ui-rs/Cargo.toml
+        run: cargo test --workspace --manifest-path client/Cargo.toml
       - name: Cargo workspace clippy (Windows)
-        run: cargo clippy --workspace --all-targets --manifest-path client-ui-rs/Cargo.toml -- -D warnings
-      - name: Cargo release / Windows package smoke
+        run: cargo clippy --workspace --all-targets --manifest-path client/Cargo.toml -- -D warnings
+      - name: Cargo release / Unified Windows package smoke
         shell: pwsh
         run: |
-          cargo build --release -p client-app-desktop --manifest-path client-ui-rs/Cargo.toml
-          if (Test-Path "client-ui-rs/scripts/package-windows.ps1") {
-            & client-ui-rs/scripts/package-windows.ps1
+          if (Test-Path "client/scripts/package-windows.ps1") {
+            & client/scripts/package-windows.ps1
           }

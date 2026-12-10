@@ -1,1 +1,1 @@
-"""Bundled device-gateway wire JSON Schemas synchronized with device-client/contracts."""
+"""Bundled device-gateway wire JSON Schemas synchronized with client/contracts."""

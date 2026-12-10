@@ -4,9 +4,9 @@
 Checks:
 1. `web/` directory must not exist.
 2. No product `package.json` may declare react, react-dom, vue, svelte, @angular/core, next, nuxt, or vite.
-3. No `.tsx` / `.jsx` files in product directories (`client-ui-rs/`, `backend/packages/`, `deploy/`).
+3. No `.tsx` / `.jsx` files in product directories (`client/`, `backend/packages/`, `deploy/`).
 4. No React fallback strings (`CLASSIC_FALLBACK_PATH`, `FallbackToClassicReact`, `classic-fallback`)
-   in `client-ui-rs/crates/`.
+   in `client/crates/`.
 5. No `npm run build` / `working-directory: web` / `web/package-lock.json` in `.github/workflows/`.
 """
 
@@ -68,7 +68,7 @@ def main() -> int:
                             f"Forbidden UI framework dependency {name!r} in {rel} ({section})"
                         )
 
-    for prod_dir in ("client-ui-rs", "backend/packages", "deploy"):
+    for prod_dir in ("client", "backend/packages", "deploy"):
         base = ROOT / prod_dir
         if not base.exists():
             continue
@@ -79,7 +79,7 @@ def main() -> int:
                     continue
                 violations.append(f"Forbidden JSX/TSX product source file: {rel}")
 
-    crates_dir = ROOT / "client-ui-rs" / "crates"
+    crates_dir = ROOT / "client" / "crates"
     if crates_dir.exists():
         for p in crates_dir.rglob("*"):
             if not p.is_file() or p.suffix not in {".rs", ".html", ".mjs", ".js"}:

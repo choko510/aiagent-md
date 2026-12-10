@@ -3,7 +3,7 @@ name: Rust-first / Mobile Client CI
 on:
   pull_request:
     paths:
-      - "client-ui-rs/**"
+      - "client/**"
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
@@ -27,8 +27,9 @@ on:
   push:
     branches:
       - "integration/rust-mobile-*"
+      - "integration/unified-rust-client"
     paths:
-      - "client-ui-rs/**"
+      - "client/**"
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
@@ -66,6 +67,19 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  UI_CRATES_ARGS: >-
+    -p client-ui-model
+    -p client-theme
+    -p client-core
+    -p client-view-model
+    -p client-render-egui
+    -p client-transport
+    -p client-runtime
+    -p client-app-desktop
+    -p client-app-web
+    -p client-mobile-shell
+    -p client-app-android
+    -p client-app-ios
 
 jobs:
   rust-core-linux:
@@ -73,7 +87,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: client-ui-rs
+        working-directory: client
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -81,16 +95,19 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
+          workspaces: client
       - name: Verify zero React product code (R10 guard)
         working-directory: .
         run: python3 audit/cross-contract/check_no_react_product.py
-      - name: Run workspace tests (default strict HTTPS features)
-        run: cargo test --workspace --locked
-      - name: Run workspace tests (loopback-http live transport tests)
-        run: cargo test --workspace --locked --features client-app-desktop/allow-loopback-http,client-runtime/allow-loopback-http,client-app-android/allow-loopback-http,client-app-ios/allow-loopback-http
-      - name: Clippy (strict -D warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Verify platform dependency isolation (zero Windows device crate leakage)
+        working-directory: .
+        run: python3 client/scripts/verify-platform-isolation.py
+      - name: Run 12 UI crate tests (default strict HTTPS features)
+        run: cargo test ${{ env.UI_CRATES_ARGS }} --locked
+      - name: Run 12 UI crate tests (loopback-http live transport tests)
+        run: cargo test ${{ env.UI_CRATES_ARGS }} --locked --features client-app-desktop/allow-loopback-http,client-runtime/allow-loopback-http,client-app-android/allow-loopback-http,client-app-ios/allow-loopback-http
+      - name: Clippy on 12 UI crates (strict -D warnings)
+        run: cargo clippy ${{ env.UI_CRATES_ARGS }} --all-targets --locked -- -D warnings
       - name: Release check (strict HTTPS fail-closed across desktop/runtime/mobile)
         run: cargo check --release --locked -p client-runtime -p client-app-desktop -p client-app-android -p client-app-ios
 
@@ -119,7 +136,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
+          workspaces: client
+      - name: Verify platform dependency isolation (Web WASM)
+        run: python3 client/scripts/verify-platform-isolation.py
       - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
         run: |
           curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
@@ -128,7 +147,7 @@ jobs:
           sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
           wasm-bindgen --version
       - name: Clippy & Runnable WASM Bundle Build
-        working-directory: client-ui-rs
+        working-directory: client
         run: |
           cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --locked -- -D warnings
           bash -n scripts/build-web-wasm.sh
@@ -140,7 +159,7 @@ jobs:
         env:
           CI: "true"
           AIAGENT_TEST_PG_URL: "postgresql://postgres:pw@127.0.0.1:5432/postgres"
-          AIAGENT_RUST_WEB_DIST_DIR: "../client-ui-rs/dist/rust-web"
+          AIAGENT_RUST_WEB_DIST_DIR: "../client/dist/rust-web"
           AIAGENT_R8_E2E_OUT: "/tmp/r8-web-full-e2e.json"
           AIAGENT_R8_PERF_OUT: "/tmp/r8-web-performance.json"
         run: |
@@ -201,11 +220,13 @@ jobs:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
+          workspaces: client
+      - name: Verify platform dependency isolation (Android)
+        run: python3 client/scripts/verify-platform-isolation.py
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build Android JNI libraries & Gradle Debug APK
-        working-directory: client-ui-rs
+        working-directory: client
         run: |
           bash -n scripts/build-android-apk.sh
           cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --locked -p client-app-android
@@ -449,7 +470,7 @@ jobs:
           if-no-files-found: warn
 
   rust-windows-release:
-    name: Windows Release Build & Unsigned Packaging (Opt-in / Dispatch)
+    name: Windows Release Build & Unified Unsigned Packaging (Opt-in / Dispatch)
     if: github.event_name == 'workflow_dispatch' && inputs.run_windows_and_ios == true
     runs-on: windows-latest
     steps:
@@ -457,10 +478,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
-      - name: Build & package unsigned Windows portable zip + SBOM
+          workspaces: client
+      - name: Build & package unified unsigned Windows portable zip + manifest + SBOM
         shell: pwsh
-        run: ./client-ui-rs/scripts/package-windows.ps1
+        run: ./client/scripts/package-windows.ps1
 
   rust-ios-sim:
     name: iOS C-FFI Check & Unsigned XCFramework / Simulator Build (Opt-in / Dispatch)
@@ -473,9 +494,11 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
+          workspaces: client
+      - name: Verify platform dependency isolation (iOS)
+        run: python3 client/scripts/verify-platform-isolation.py
       - name: Build XCFramework & Unsigned iOS Simulator App
-        working-directory: client-ui-rs
+        working-directory: client
         run: |
           bash -n scripts/build-ios-xcframework.sh
           ./scripts/build-ios-xcframework.sh

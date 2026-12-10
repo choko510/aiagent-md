@@ -18,7 +18,7 @@ services:
       AIAGENT_RUST_WEB_DIST_DIR: ${AIAGENT_RUST_WEB_DIST_DIR:-/opt/aiagent/rust-web-dist}
     volumes:
       - "memory_tombstones:/var/lib/aiagent/memory-tombstones"
-      - "${AIAGENT_RUST_WEB_DIST_HOST_DIR:-../../client-ui-rs/dist/rust-web}:/opt/aiagent/rust-web-dist:ro"
+      - "${AIAGENT_RUST_WEB_DIST_HOST_DIR:-../../client/dist/rust-web}:/opt/aiagent/rust-web-dist:ro"
   edge: {image: "aiagent/all:${TAG:-dev}"}
   relay: {image: "aiagent/all:${TAG:-dev}", environment: {AIAGENT_PROFILE: development}, volumes: !reset []}
   runtime:
