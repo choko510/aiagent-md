@@ -1565,7 +1565,7 @@ impl AppState {
         let response_val = match prep {
             aiagent_device_drivers::gateway_dispatch::DispatchPrepOutcome::Immediate(v) => v,
             aiagent_device_drivers::gateway_dispatch::DispatchPrepOutcome::Admitted(prepared) => {
-                let active_gen = prepared.session_generation;
+                let active_gen = prepared.session_generation();
                 let exec_res =
                     aiagent_device_drivers::gateway_dispatch::execute_prepared_dispatch(&prepared);
                 let mut h = handler
