@@ -33,7 +33,7 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -138,6 +138,143 @@ impl Default for RealDriverContext {
             adb_consent: AdbConsent::default(),
             workspace_cache: cache,
             cancel_token: CancelToken::new(),
+        }
+    }
+}
+
+/// Lock-free execution snapshot of `RealDriverContext` for running admitted read-only native
+/// workspace operations/batches on a bounded background worker thread without holding the
+/// `GatewayDispatchHandler` mutex.
+#[derive(Clone)]
+pub(crate) struct NativeExecSnapshot {
+    config: RealDriverConfig,
+    workspace: Option<(String, PathBuf)>,
+    workspace_cache: Arc<ScopedWorkspaceCache>,
+    cancel_token: CancelToken,
+}
+
+impl NativeExecSnapshot {
+    fn prepare_native_workspace(
+        &self,
+        admitted: &DriverActionIntent,
+        workspace_id: &str,
+    ) -> Result<
+        (
+            String,
+            Arc<WorkspacePathFence>,
+            aiagent_device_exec::ScopedCacheProvider,
+        ),
+        GateError,
+    > {
+        if !self.config.is_active() {
+            return Err(GateError::Disabled("REAL_DRIVERS_DISABLED"));
+        }
+        if !self.config.native_exec.enabled {
+            return Err(GateError::Disabled("NATIVE_EXEC_DISABLED"));
+        }
+        let (ws_id, root_path) = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| GateError::DriverFailed("WORKSPACE_UNCONFIGURED".to_owned()))?;
+        if ws_id != workspace_id || admitted.scope.workspace_id != workspace_id {
+            return Err(GateError::ScopeMismatch("WORKSPACE_ID_MISMATCH"));
+        }
+        let path_fence = Arc::new(
+            WorkspacePathFence::new(root_path)
+                .map_err(|e| GateError::DriverFailed(e.to_string()))?,
+        );
+        let scope_key = CacheScopeKey {
+            device_id: admitted.scope.device_id.clone(),
+            owner_user_id: admitted.scope.user_id.clone(),
+            tenant_id: admitted.scope.tenant_id.clone(),
+            workspace_id: ws_id.clone(),
+            workspace_root_identity: path_fence.root().to_string_lossy().into_owned(),
+            policy_generation: admitted.scope.policy_revision.0,
+        };
+        let provider = self
+            .workspace_cache
+            .provider_for(scope_key, (*path_fence).clone());
+        Ok((ws_id.clone(), path_fence, provider))
+    }
+
+    pub(crate) fn execute_admitted_native_intent(
+        &self,
+        admitted: &DriverActionIntent,
+    ) -> Result<Value, GateError> {
+        if !admitted.operation.is_native_workspace_readonly() {
+            return Err(GateError::Invalid("OPERATION_MISMATCH"));
+        }
+        let raw = RealDriverContext::verify_intent_args_digest(admitted)?;
+        if admitted.operation == DriverOperation::NativeBatchReadonly {
+            let parsed: VerifiedNativeBatchArgs = serde_json::from_slice(raw)
+                .map_err(|_| GateError::Invalid("INVALID_NATIVE_BATCH_PAYLOAD"))?;
+            if let Some(ref dev_id) = parsed.device_id {
+                if dev_id != &admitted.scope.device_id {
+                    return Err(GateError::ScopeMismatch("DEVICE_ID_MISMATCH"));
+                }
+            }
+            if let Some(op_field) = parsed.operation {
+                if op_field != admitted.operation {
+                    return Err(GateError::Invalid("OPERATION_MISMATCH"));
+                }
+            }
+            let (ws_id, path_fence, provider) =
+                self.prepare_native_workspace(admitted, &parsed.workspace_id)?;
+            let provider_arc: Arc<dyn FileContentProvider> = Arc::new(provider);
+            let cancel_clone = self.cancel_token.clone();
+            let auth = Arc::new(move |_item: &aiagent_device_exec::BatchItem| {
+                if cancel_clone.is_cancelled() {
+                    return Err("LOCAL_STOP_OR_REVOKED".to_owned());
+                }
+                Ok(())
+            });
+            let resp = execute_batch_blocking(
+                Arc::new(self.config.native_exec.clone()),
+                path_fence,
+                provider_arc,
+                parsed.native_payload,
+                Some(self.cancel_token.clone()),
+                auth,
+            )
+            .map_err(|e| GateError::DriverFailed(e.to_string()))?;
+            let val = serde_json::to_value(&resp)
+                .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
+            Ok(json!({
+                "readOnly": true,
+                "workspaceId": ws_id,
+                "batch": val,
+            }))
+        } else {
+            let parsed: VerifiedNativeOperationArgs = serde_json::from_slice(raw)
+                .map_err(|_| GateError::Invalid("INVALID_NATIVE_OPERATION_PAYLOAD"))?;
+            if let Some(ref dev_id) = parsed.device_id {
+                if dev_id != &admitted.scope.device_id {
+                    return Err(GateError::ScopeMismatch("DEVICE_ID_MISMATCH"));
+                }
+            }
+            if let Some(op_field) = parsed.operation {
+                if op_field != admitted.operation {
+                    return Err(GateError::Invalid("OPERATION_MISMATCH"));
+                }
+            }
+            verify_native_op_matches(admitted.operation, &parsed.native_payload)?;
+            let (ws_id, path_fence, provider) =
+                self.prepare_native_workspace(admitted, &parsed.workspace_id)?;
+            let res = execute_native_operation(
+                &self.config.native_exec,
+                &path_fence,
+                &provider,
+                &parsed.native_payload,
+                Some(&self.cancel_token),
+            )
+            .map_err(|e| GateError::DriverFailed(e.to_string()))?;
+            let val = serde_json::to_value(&res)
+                .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
+            Ok(json!({
+                "readOnly": true,
+                "workspaceId": ws_id,
+                "result": val,
+            }))
         }
     }
 }
@@ -384,34 +521,15 @@ impl RealDriverContext {
         Ok((ws_id, resp))
     }
 
-    /// Single unified execution entry point for ANY admitted native workspace operation or batch.
-    /// Constructs the execution target strictly from `admitted.args_bytes` (whose SHA-256 digest
-    /// has already been verified against signed `CLOUD_GRANT` and `START_PERMIT`).
-    pub(crate) fn execute_admitted_native_intent(
-        &self,
-        admitted: &DriverActionIntent,
-    ) -> Result<Value, GateError> {
-        if !admitted.operation.is_native_workspace_readonly() {
-            return Err(GateError::Invalid("OPERATION_MISMATCH"));
-        }
-        if admitted.operation == DriverOperation::NativeBatchReadonly {
-            let (ws_id, resp) = self.execute_admitted_native_batch_inner(admitted)?;
-            let val = serde_json::to_value(&resp)
-                .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
-            Ok(json!({
-                "readOnly": true,
-                "workspaceId": ws_id,
-                "batch": val,
-            }))
-        } else {
-            let (ws_id, res) = self.execute_admitted_native_readonly_inner(admitted)?;
-            let val = serde_json::to_value(&res)
-                .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
-            Ok(json!({
-                "readOnly": true,
-                "workspaceId": ws_id,
-                "result": val,
-            }))
+    pub(crate) fn native_exec_snapshot(&self, cancel_token: CancelToken) -> NativeExecSnapshot {
+        NativeExecSnapshot {
+            config: self.config.clone(),
+            workspace: self
+                .build_workspace
+                .as_ref()
+                .map(|ws| (ws.workspace_id.clone(), ws.root_path.clone())),
+            workspace_cache: Arc::clone(&self.workspace_cache),
+            cancel_token,
         }
     }
 

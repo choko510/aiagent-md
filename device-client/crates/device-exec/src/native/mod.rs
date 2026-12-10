@@ -102,6 +102,7 @@ impl FileContentProvider for DirectFsProvider {
         let truncated = buf.len() > max_bytes;
         if truncated {
             buf.truncate(max_bytes);
+            crate::encoding::trim_truncated_utf8_tail(&mut buf);
         }
         Ok((Arc::new(buf), truncated))
     }

@@ -194,6 +194,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         drv_ctx,
         LocalJournalFence::new(journal),
     );
+    if let Some(delay_ms) = cfg.get("testDispatchDelayMs").and_then(Value::as_u64) {
+        handler.set_test_exec_delay_ms(delay_ms);
+    }
     let control = handler.control_handle();
     let shared_handler = Arc::new(Mutex::new(handler));
 
@@ -226,6 +229,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             WssRuntimeEvent::CapabilityAcked { revision, .. } => {
                 emit(json!({"kind": "CAPABILITY_ACKED", "revision": revision}));
+            }
+            WssRuntimeEvent::DispatchStarted {
+                dispatch_id,
+                tool_intent_id,
+                ..
+            } => {
+                emit(json!({
+                    "kind": "DISPATCH_STARTED",
+                    "dispatchId": dispatch_id,
+                    "toolIntentId": tool_intent_id,
+                }));
             }
             WssRuntimeEvent::DispatchProcessed { status, .. } => {
                 emit(json!({"kind": "DISPATCH_PROCESSED", "status": status}));
@@ -293,6 +307,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some("LOCAL_STOP") => {
                         control.trigger_local_stop();
                         wss.send_control_and_close("STOP");
+                    }
+                    Some("CLEAR_TEST_DELAY") => {
+                        if let Ok(h) = shared_handler.lock() {
+                            h.set_test_exec_delay_ms(0);
+                        }
                     }
                     Some("LOCAL_REVOKE") => {
                         control.trigger_revoke();

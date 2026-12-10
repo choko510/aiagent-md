@@ -252,3 +252,55 @@ Two parallel independent audits reviewed all R8 changes (**0 P0 findings**; all 
 
 - **Physical Windows Host (`BLOCKED_HOST_UNAVAILABLE`)**: GitHub Actions `windows-2022` CI verifies full workspace compilation (including `src-tauri`), `clippy --all-targets -- -D warnings`, and Windows automated tests; physical Windows 11 host validation (live DPAPI key protection on user profile, Tauri WebView desktop UI, NTFS junction/reparse stress, Defender interaction) remains an explicit external pre-merge gate.
 - **Non-Linux Unix Pinned Binary Execution (`NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE`)**: Remains fail-closed on macOS/BSD.
+
+---
+
+## 12. R9 — Final WSS Safety Hotfix & Fastsh v1.4.2 Selective Upstream Sync
+
+### 12.1 R9 — WSS Receive Loop & DISPATCH Worker Separation
+
+- **Three-Phase Dispatch Split (`device-client/crates/device-drivers/src/{authority_gate,runtime,gateway_dispatch}.rs`)**:
+  - Split `enforce_and_execute` into `admit_and_begin` (short lock: signature/scope/nonce/journal admission → `EffectState::Started`) and `finish_admitted` (short lock: commit final state + signed receipt vs `UNKNOWN`).
+  - Added lock-free `NativeExecSnapshot` / `DispatchExecSnapshot` and `PreparedDispatch` so `execute_prepared_dispatch` executes entirely off the `GatewayDispatchHandler` mutex on a worker thread.
+  - Enforced `EffectState::Unknown` with **zero signed receipt** in `finalize_prepared_dispatch` whenever an admitted dispatch is cancelled, stopped, revoked, paused, offline, or superseded by a newer `connection_generation`.
+  - Added `abandon_inflight_dispatch` (`EffectState::Started` → `EffectState::Unknown`) and hardened `handle_receipt_query` so `EffectState::Unknown | Started | CompletedLocal` (without a cached signed receipt) returns `sent: false, status: "UNKNOWN"`.
+- **Bounded Worker Pool & Non-Blocking Receive Loop (`device-client/crates/device-drivers/src/wss_runtime.rs`)**:
+  - Separated inbound WSS frame processing from DISPATCH execution using `tokio::task::spawn_blocking` bounded by `MAX_INFLIGHT_DISPATCHES = 4` (`Semaphore`) and bounded completion channel `mpsc::channel(8)`.
+  - `tokio::select!` concurrently processes `cmd_rx`, `shutdown_rx`, `worker_done_rx`, and `session.receive_inbound_with_timeout(POLL_TICK)`, so remote `STOP` / `REVOKE` / `PAUSE`, `RECEIPT_QUERY`, `Heartbeat`, and disconnect are handled immediately even while DISPATCH workers are running.
+  - Per-intent `CancelToken` map (`inflight_intents`) + generation fencing ensures stale-generation worker completions are abandoned (`abandon_inflight_dispatch`) and never sent on the wire.
+  - Session exit cancels all in-flight workers, closes the socket, drains workers up to `WORKER_DRAIN_TIMEOUT = 2s`, and abandons any remaining `Started` intents to `EffectState::Unknown`.
+- **Cross-Process E2E & CI Zero-Skip Enforcement (`backend/device_gateway/tests/test_r8_rust_gateway_e2e.py`, `.github/workflows/ai06-device-windows.yml`)**:
+  - Added `test_r9_inflight_remote_stop_cancels_worker_and_marks_unknown` and `test_r9_inflight_disconnect_cancels_worker_and_preserves_unknown_on_reconnect` exercising real Python `DeviceGatewayServer` ↔ real Rust `device_wss_client` over TLS WSS.
+  - Enforced `AIAGENT_REQUIRE_RUST_WSS_CLIENT: '1'` and explicit JUnit assertion (`tests >= 4, skipped == 0, failures == 0, errors == 0`) in `.github/workflows/ai06-device-windows.yml` (`linux-core`).
+
+### 12.2 R9 Addendum — Fastsh v1.4.2 Selective Upstream Sync Ledger (`ed05f34362` → `v1.4.2`)
+
+Audited all 15 upstream commits in `https://github.com/QwinkleTee/fastsh` between prior pin `ed05f34362725afe932bfbaa76f1fa270ec9512e` and tag `v1.4.2` (`f0e18ee702fe696f853b978f35dd1a65a85254b0` / tag commit `8d06c5d`):
+
+| Upstream Commit | Summary | Decision | Rationale / Target in `aiagent-md` |
+|---|---|---|---|
+| `6e71572` | Trim split trailing UTF-8 sequence when capped capture truncates | **ADOPT (selective)** | Added `trim_truncated_utf8_tail` in `device-exec/src/encoding.rs` and wired it into `windows/runner.rs` (`CappedSink::into_bytes`), `windows/unix_runner.rs` (`spawn_bounded_reader`), `native/mod.rs` (`DirectFsProvider`), and `cache/mod.rs` (`ScopedCacheProvider`) so truncated UTF-8 output never triggers legacy-codepage mojibake. |
+| `acfaffc` | Do not count already-exited PIDs or console hosts as surviving background helpers | **ADOPT (selective)** | Ported `is_ignored_or_exited_helper_pid` (`ERROR_INVALID_PARAMETER`, `[0u16; 1024]` `QueryFullProcessImageNameW` buffer, post-query `GetExitCodeProcess` recheck) and `count_non_console_helpers` into `device-exec/src/windows/runner.rs` with Windows unit test. |
+| `99732d2` | Use system codepage fallback for `rg`/`grep` when fallback env is unset | **SKIP (already solved)** | `device-exec/src/encoding.rs` (`decode_bytes` in `EncodingMode::Auto`) already resolves `fallback.or_else(system_console_encoding)` and `builtins/search.rs` already uses `EncodingMode::Auto` (with `EncodingMode::None` disabling fallback). No ambient `FASTSH_FALLBACK_ENCODING` env var is adopted. |
+| `d0cdc21` | WorkspaceCache coherence, `is_reparse_or_symlink`, shell/session/web fixes | **SKIP (already stronger / non-goal)** | Upstream had 0 diffs in `src/workspace_cache.rs`. `device-exec/src/security.rs` already enforces `FILE_ATTRIBUTE_REPARSE_POINT` + handle-anchored opens (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`), and `cache/mod.rs` already enforces monotonic `cache_epoch`, fail-closed watcher health, pre/post-read `FileIdentity`, and single-flight dedup. Shell/session/web/atomic_fs changes are Non-Goals. |
+| `1614cbf` | Native Windows ARM64 (`aarch64-pc-windows-msvc`) build/release support | **VERIFIED COMPATIBLE** | Audited `device-client/`: zero `x86_64`/`amd64` hardcodes, `src-tauri/build.rs` delegates to `tauri_build::build()` (no hardcoded `amd64` manifest), and `Cargo.lock` already resolves `windows_aarch64_msvc` (`0.42.2`, `0.52.6`). Physical ARM64/x64 Windows host validation remains an external gate. |
+| `7bd6d41`, `978263a`, `4f3b8ba`, `4fddc32`, `03b5b7c`, `ec018ba`, `7a17e8b`, `cb17b35`, `fe4c523`, `8d06c5d` | Shell/sed/jq/rg CLI DX, background shell jobs, web/UI/MCP/installer/doctor/version bumps | **SKIP (Non-Goals)** | Excluded per selective porting policy (no arbitrary shell, web, MCP, UI, installer, or context compression). |
+
+### 12.3 Independent Code & Security Audit Results (R9 + R9 Addendum)
+
+Two parallel independent audits reviewed all R9 WSS Safety Hotfix and R9 Addendum (`fastsh` v1.4.2) changes (**0 P0 findings**; all **3 P1** and **5 P2** findings resolved):
+- **R9 WSS Safety Audit (0 P0, 2 P1, 3 P2 — ALL resolved)**:
+  - **P1-1**: Wrapped worker execution in `std::panic::catch_unwind` in `wss_runtime.rs` so a panicking worker transitions to `GateError::DriverUnknown("DISPATCH_WORKER_PANICKED")` and never strands `EffectState::Started` or hangs caller RPCs.
+  - **P1-2**: Added RAII `InflightCleanupGuard` in `wss_runtime.rs` so `handle.abort()` during `shutdown_after_control`/`shutdown_now`/`Drop` cancels all in-flight tokens and abandons remaining `EffectState::Started` intents to `EffectState::Unknown`, and triggered disconnect immediately for terminal `CONTROL` actions.
+  - **P2-3**: Hoisted `worker_sem` (`MAX_INFLIGHT_DISPATCHES = 4`) above the outer reconnect loop to bound concurrent blocking workers across reconnect churn.
+  - **P2-4**: Exhaustively matched `self.fence.state()` in `handle_receipt_query` so storage errors fail closed with `"status": "UNKNOWN"`.
+  - **P2-5**: Split `AppState::dispatch_gateway_envelope` in `src-tauri/src/lib.rs` into the 3-phase flow (`prepare_dispatch` → unlocked `execute_prepared_dispatch` → `finalize_prepared_dispatch`) so host dispatches never block the WSS receive loop.
+- **R9 Addendum Fastsh v1.4.2 Audit (0 P0, 1 P1, 2 P2 — ALL resolved)**:
+  - **P1-1**: Applied `trim_truncated_utf8_tail` on `ScopedCacheProvider` cache-hit truncation slices (`cache/mod.rs`) with regression unit test `r9_cache_hit_truncation_trims_incomplete_utf8_tail`.
+  - **P2-1**: Cleared inactive `reap_deadline` / `zero_fallback_deadline` on `live_helpers` transitions in `windows/runner.rs` to eliminate bounded 0ms IOCP busy-spin.
+  - **P2-2**: Clamped `QueryFullProcessImageNameW` slice length to `(img_len as usize).min(img_buf.len())`.
+
+### 12.4 Remaining External Gates (Unchanged)
+
+- **Physical Windows Host (`BLOCKED_HOST_UNAVAILABLE`)**: GitHub Actions `windows-2022` CI verifies compilation, `clippy --all-targets -- -D warnings`, and automated Windows tests (including `src-tauri`, `CappedSink`, and `count_non_console_helpers`), while physical Windows 11 (x64 & ARM64) host validation (live DPAPI key protection, Tauri WebView UI, NTFS junction/reparse stress, Defender interaction, CP932/UTF-16 physical console) remains an explicit external pre-merge gate.
+- **Non-Linux Unix Pinned Binary Execution (`NON_LINUX_UNIX_PINNED_EXEC_UNSUPPORTED_EXTERNAL_GATE`)**: Remains fail-closed on macOS/BSD.

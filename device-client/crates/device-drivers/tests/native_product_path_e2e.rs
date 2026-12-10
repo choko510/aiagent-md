@@ -780,14 +780,14 @@ fn r7_gateway_dispatch_handler_live_capabilities_concurrent_revoke_and_disconnec
         serde_json::from_str(&handler.handle_dispatch_json_str(&identity, &batch_wire, 2_000))
             .unwrap();
     revoker.join().unwrap();
+    // R9: mid-flight revoke must force UNKNOWN (or FAILED) with no signed completion receipt.
     assert!(
-        batch_resp["status"] == "FAILED"
-            || batch_resp["result"]["batch"]["status"] == "cancelled"
-            || batch_resp["result"]["batch"]["cancelled"]
-                .as_u64()
-                .unwrap_or(0)
-                > 0,
-        "expected mid-flight revoke cancellation, got {batch_resp}"
+        batch_resp["status"] == "UNKNOWN" || batch_resp["status"] == "FAILED",
+        "expected mid-flight revoke cancellation (UNKNOWN/FAILED), got {batch_resp}"
+    );
+    assert!(
+        batch_resp.get("receiptSignatureHex").is_none(),
+        "mid-flight revoked dispatch must never emit a signed receipt: {batch_resp}"
     );
 
     // After revoke, sync_live_status marks handler revoked+paused and rejects post-revoke dispatch

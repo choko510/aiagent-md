@@ -171,11 +171,23 @@ jobs:
         working-directory: .
         env:
           AIAGENT_DEVICE_TEST_ADMIN_DSN: postgresql://postgres:device-test-only@127.0.0.1:5432/device_gateway_test
+          AIAGENT_REQUIRE_RUST_WSS_CLIENT: '1'
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
-        run: >-
-          uv run --isolated --no-project --python 3.13
-          --with-requirements backend/device_gateway/requirements-test.lock
-          python -m pytest -c backend/device_gateway/tests/pytest.ini backend/device_gateway/tests -q
+        run: |
+          set -euo pipefail
+          uv run --isolated --no-project --python 3.13             --with-requirements backend/device_gateway/requirements-test.lock             python -m pytest -c backend/device_gateway/tests/pytest.ini             backend/device_gateway/tests/test_r8_rust_gateway_e2e.py -q --junitxml=r8-rust-wss-e2e.xml
+          python3 -c '
+          import xml.etree.ElementTree as ET
+          suite = ET.parse("r8-rust-wss-e2e.xml").getroot().find("testsuite")
+          assert suite is not None
+          tests = int(suite.attrib["tests"])
+          skipped = int(suite.attrib["skipped"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          assert tests >= 4 and skipped == 0 and failures == 0 and errors == 0, suite.attrib
+          print(f"Verified Rust<->Python WSS E2E: {tests} passed, 0 skipped")
+          '
+          uv run --isolated --no-project --python 3.13             --with-requirements backend/device_gateway/requirements-test.lock             python -m pytest -c backend/device_gateway/tests/pytest.ini backend/device_gateway/tests -q
       - name: Gateway lint
         working-directory: .
         run: uv run --isolated --no-project --python 3.13 --with ruff==0.17.4 ruff check backend/device_gateway

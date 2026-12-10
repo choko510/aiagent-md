@@ -1416,7 +1416,8 @@ impl AppState {
                         }
                     }
                     WssRuntimeEvent::Reconnecting { .. }
-                    | WssRuntimeEvent::CapabilityAcked { .. } => {}
+                    | WssRuntimeEvent::CapabilityAcked { .. }
+                    | WssRuntimeEvent::DispatchStarted { .. } => {}
                 }
             },
         );
@@ -1553,12 +1554,28 @@ impl AppState {
                 .gateway_dispatch_handle()
                 .ok_or_else(|| "GATEWAY_RUNTIME_NOT_ATTACHED".to_string())?
         };
-        let response = {
+        let envelope: serde_json::Value = serde_json::from_str(envelope_json)
+            .map_err(|_| "INVALID_DISPATCH_ENVELOPE_JSON".to_string())?;
+        let prep = {
             let mut h = handler
                 .lock()
                 .map_err(|_| "DISPATCH_HANDLER_POISONED".to_string())?;
-            h.handle_dispatch_json_str(identity, envelope_json, now_ms)
+            h.prepare_dispatch(identity, &envelope, now_ms)
         };
+        let response_val = match prep {
+            aiagent_device_drivers::gateway_dispatch::DispatchPrepOutcome::Immediate(v) => v,
+            aiagent_device_drivers::gateway_dispatch::DispatchPrepOutcome::Admitted(prepared) => {
+                let active_gen = prepared.session_generation;
+                let exec_res =
+                    aiagent_device_drivers::gateway_dispatch::execute_prepared_dispatch(&prepared);
+                let mut h = handler
+                    .lock()
+                    .map_err(|_| "DISPATCH_HANDLER_POISONED".to_string())?;
+                h.finalize_prepared_dispatch(identity, *prepared, exec_res, active_gen)
+            }
+        };
+        let response = serde_json::to_string(&response_val)
+            .map_err(|_| "DISPATCH_RESPONSE_SERIALIZE_FAILED".to_string())?;
         if let Ok(mut guard) = self.ui.lock() {
             guard.refresh_journal_history();
             guard.sync_capabilities();

@@ -2,18 +2,24 @@
 //! `CLOUD_GRANT` + `START_PERMIT` envelopes to `authority_gate` and DPAPI receipt signing.
 
 use crate::authority_gate::{
-    enforce_and_execute, DispatchReceiptPayload, DriverActionIntent, DriverExecutionOutcome,
-    DriverOperation, DriverRuntimeStatus, DriverScopeBinding, EffectFencePort, GateError,
-    SignedDriverEnvelope, WindowBinding,
+    admit_and_begin, finish_admitted, AdmitOutcome, DispatchReceiptPayload, DriverActionIntent,
+    DriverExecutionOutcome, DriverOperation, DriverRuntimeStatus, DriverScopeBinding,
+    EffectFencePort, GateError, SignedDriverEnvelope, WindowBinding,
 };
-use crate::project_adb::TrustedProjectRoot;
-use crate::runtime::RealDriverContext;
+use crate::project_adb::{AdbAdapter, AdbConsent, PinnedBinary, TrustedProjectRoot};
+use crate::runtime::{NativeExecSnapshot, RealDriverContext};
+use crate::win32_driver::{CaptureConsent, Win32PermittedTargets};
+use crate::RealDriverConfig;
 use aiagent_device_core::identity::DeviceIdentity;
+use aiagent_device_core::journal::EffectState;
 use aiagent_device_core::protocol::{hex_digest, Epoch};
 use aiagent_device_exec::{CancelToken, ScopedWorkspaceCache};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+#[cfg(all(feature = "integration-fixture", debug_assertions))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -278,6 +284,81 @@ impl DispatchIdentity for DeviceIdentity {
     }
 }
 
+/// Lock-free execution snapshot captured at dispatch admission time so background
+/// execution workers can run without holding the `GatewayDispatchHandler` mutex.
+#[derive(Clone)]
+struct DispatchExecSnapshot {
+    config: RealDriverConfig,
+    win32_targets: Win32PermittedTargets,
+    capture_consent: CaptureConsent,
+    workspace_id: Option<String>,
+    workspace_root_path: Option<PathBuf>,
+    workspace_trusted_for_build: bool,
+    adb_pin: Option<PinnedBinary>,
+    adb_consent: AdbConsent,
+    native_snapshot: NativeExecSnapshot,
+    cancel_token: CancelToken,
+}
+
+impl DispatchExecSnapshot {
+    fn from_context(ctx: &RealDriverContext, cancel_token: CancelToken) -> Self {
+        Self {
+            config: ctx.config.clone(),
+            win32_targets: ctx.win32_targets.clone(),
+            capture_consent: ctx.capture_consent.clone(),
+            workspace_id: ctx.build_workspace.as_ref().map(|w| w.workspace_id.clone()),
+            workspace_root_path: ctx.build_workspace.as_ref().map(|w| w.root_path.clone()),
+            workspace_trusted_for_build: ctx
+                .build_workspace
+                .as_ref()
+                .is_some_and(|w| w.trusted_for_build),
+            adb_pin: ctx.adb_adapter.as_ref().map(|a| a.adb_pin.clone()),
+            adb_consent: ctx.adb_consent.clone(),
+            native_snapshot: ctx.native_exec_snapshot(cancel_token.clone()),
+            cancel_token,
+        }
+    }
+}
+
+/// An admitted, journal-begun (`EffectState::Started`) dispatch ready to execute on a
+/// dedicated background worker thread without holding the `GatewayDispatchHandler` mutex.
+pub struct PreparedDispatch {
+    dispatch_id: String,
+    tool_intent_id: String,
+    session_generation: u64,
+    intent: DriverActionIntent,
+    snapshot: DispatchExecSnapshot,
+    #[cfg(all(feature = "integration-fixture", debug_assertions))]
+    test_exec_delay_ms: u64,
+}
+
+impl PreparedDispatch {
+    pub fn dispatch_id(&self) -> &str {
+        &self.dispatch_id
+    }
+
+    pub fn tool_intent_id(&self) -> &str {
+        &self.tool_intent_id
+    }
+
+    pub fn session_generation(&self) -> u64 {
+        self.session_generation
+    }
+
+    pub fn cancel_token(&self) -> CancelToken {
+        self.snapshot.cancel_token.clone()
+    }
+}
+
+/// Result of the short-locked pre-execution admission step (`prepare_dispatch`).
+pub enum DispatchPrepOutcome {
+    /// Completed immediately (pre-send rejection or already-completed replay).
+    Immediate(Value),
+    /// Admitted and recorded `InFlight` in the journal; must be executed by a worker
+    /// and finalized via `finalize_prepared_dispatch` or `abandon_inflight_dispatch`.
+    Admitted(Box<PreparedDispatch>),
+}
+
 pub struct GatewayDispatchHandler<E: EffectFencePort> {
     pub status: DriverRuntimeStatus,
     pub context: RealDriverContext,
@@ -285,6 +366,8 @@ pub struct GatewayDispatchHandler<E: EffectFencePort> {
     control: GatewayControlHandle,
     receipts: HashMap<String, Value>,
     receipt_order: VecDeque<String>,
+    #[cfg(all(feature = "integration-fixture", debug_assertions))]
+    test_exec_delay_ms: Arc<AtomicU64>,
 }
 
 impl<E: EffectFencePort> GatewayDispatchHandler<E> {
@@ -297,7 +380,14 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
             control,
             receipts: HashMap::new(),
             receipt_order: VecDeque::new(),
+            #[cfg(all(feature = "integration-fixture", debug_assertions))]
+            test_exec_delay_ms: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    #[cfg(all(feature = "integration-fixture", debug_assertions))]
+    pub fn set_test_exec_delay_ms(&self, delay_ms: u64) {
+        self.test_exec_delay_ms.store(delay_ms, Ordering::SeqCst);
     }
 
     /// Returns a lock-free control handle that can abort in-flight work even while
@@ -497,20 +587,120 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
         if let Some(cached) = self.receipts.get(tool_intent_id) {
             return cached.clone();
         }
-        json!({
-            "version": "1.2",
-            "kind": "RECEIPT_RESULT",
-            "toolIntentId": tool_intent_id,
-            "sent": false,
-        })
+        match self.fence.state(tool_intent_id) {
+            Ok(Some(EffectState::Unknown | EffectState::Started | EffectState::CompletedLocal))
+            | Err(_) => json!({
+                "version": "1.2",
+                "kind": "RECEIPT_RESULT",
+                "toolIntentId": tool_intent_id,
+                "sent": false,
+                "status": "UNKNOWN",
+            }),
+            Ok(None | Some(EffectState::Failed)) => json!({
+                "version": "1.2",
+                "kind": "RECEIPT_RESULT",
+                "toolIntentId": tool_intent_id,
+                "sent": false,
+            }),
+        }
     }
 
-    pub fn handle_dispatch<I: DispatchIdentity>(
+    fn sign_and_cache_completed<I: DispatchIdentity>(
+        &mut self,
+        identity: &I,
+        dispatch_id: &str,
+        intent: &DriverActionIntent,
+        result_json: Value,
+    ) -> Result<Value, GateError> {
+        let encoded_res = serde_json::to_vec(&result_json)
+            .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
+        let receipt_id = format!("devrec:{dispatch_id}")
+            .chars()
+            .take(120)
+            .collect::<String>();
+        let receipt_payload = DispatchReceiptPayload {
+            version: "1.0".to_owned(),
+            dispatch_id: dispatch_id.to_owned(),
+            tool_intent_id: intent.tool_intent_id.clone(),
+            attempt_id: intent.scope.attempt_id.clone(),
+            device_id: intent.scope.device_id.clone(),
+            tenant_id: intent.scope.tenant_id.clone(),
+            owner_user_id: intent.scope.user_id.clone(),
+            operation: intent.operation.as_str().to_owned(),
+            args_sha256: intent.args_digest.clone(),
+            device_claim_epoch: intent.scope.device_claim_epoch.to_string(),
+            connection_generation: intent.scope.connection_generation.to_string(),
+            status: "COMPLETED".to_owned(),
+            receipt: receipt_id.clone(),
+            result_sha256: hex_digest(&Sha256::digest(&encoded_res)),
+        };
+        let payload_json = serde_json::to_string(&receipt_payload)
+            .map_err(|_| GateError::Invalid("RECEIPT_SERIALIZE_FAILED"))?;
+        let sig = identity.sign_receipt_bytes(payload_json.as_bytes());
+        let sig_hex = hex_digest(&sig);
+        let receipt_query_res = json!({
+            "version": "1.2",
+            "kind": "RECEIPT_RESULT",
+            "toolIntentId": intent.tool_intent_id,
+            "dispatchId": dispatch_id,
+            "sent": true,
+            "status": "COMPLETED",
+            "receipt": receipt_id,
+            "receiptPayload": payload_json,
+            "receiptSignatureHex": sig_hex,
+        });
+        self.record_cached_receipt(&intent.tool_intent_id, receipt_query_res);
+        Ok(json!({
+            "version": "1.2",
+            "kind": "DISPATCH_RESULT",
+            "dispatchId": dispatch_id,
+            "toolIntentId": intent.tool_intent_id,
+            "status": "COMPLETED",
+            "receipt": receipt_id,
+            "receiptPayload": payload_json,
+            "receiptSignatureHex": sig_hex,
+            "result": result_json,
+        }))
+    }
+
+    fn format_gate_error(dispatch_id: &str, tool_intent_id: &str, err: GateError) -> Value {
+        match err {
+            GateError::DriverUnknown(msg) => json!({
+                "version": "1.2",
+                "kind": "DISPATCH_RESULT",
+                "dispatchId": dispatch_id,
+                "toolIntentId": tool_intent_id,
+                "status": "UNKNOWN",
+                "error": msg,
+            }),
+            GateError::UnknownRequiresReconfirmation(code) => json!({
+                "version": "1.2",
+                "kind": "DISPATCH_RESULT",
+                "dispatchId": dispatch_id,
+                "toolIntentId": tool_intent_id,
+                "status": "UNKNOWN",
+                "error": code,
+            }),
+            other => json!({
+                "version": "1.2",
+                "kind": "DISPATCH_RESULT",
+                "dispatchId": dispatch_id,
+                "toolIntentId": tool_intent_id,
+                "status": "REJECTED_PRE_SEND",
+                "error": other.to_string(),
+            }),
+        }
+    }
+
+    /// Phase 1 (short lock): Verifies signatures, scope, epochs, args digest, and journal fence,
+    /// recording `EffectState::Started` and returning a lock-free `PreparedDispatch` for worker
+    /// execution. Pre-send rejections and already-completed replays return `Immediate(Value)`.
+    pub fn prepare_dispatch<I: DispatchIdentity>(
         &mut self,
         identity: &I,
         envelope: &Value,
         now_ms: u64,
-    ) -> Value {
+    ) -> DispatchPrepOutcome {
         let dispatch_id = envelope
             .get("dispatchId")
             .and_then(Value::as_str)
@@ -522,65 +712,23 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
             .unwrap_or("")
             .to_owned();
 
-        match self.execute_dispatch_inner(identity, envelope, now_ms) {
-            Ok((receipt_id, receipt_payload_json, sig_hex, result_json)) => {
-                let receipt_query_res = json!({
-                    "version": "1.2",
-                    "kind": "RECEIPT_RESULT",
-                    "toolIntentId": tool_intent_id,
-                    "dispatchId": dispatch_id,
-                    "sent": true,
-                    "status": "COMPLETED",
-                    "receipt": receipt_id,
-                    "receiptPayload": receipt_payload_json,
-                    "receiptSignatureHex": sig_hex,
-                });
-                self.record_cached_receipt(&tool_intent_id, receipt_query_res);
-                json!({
-                    "version": "1.2",
-                    "kind": "DISPATCH_RESULT",
-                    "dispatchId": dispatch_id,
-                    "toolIntentId": tool_intent_id,
-                    "status": "COMPLETED",
-                    "receipt": receipt_id,
-                    "receiptPayload": receipt_payload_json,
-                    "receiptSignatureHex": sig_hex,
-                    "result": result_json,
-                })
-            }
-            Err(GateError::DriverUnknown(msg)) => json!({
-                "version": "1.2",
-                "kind": "DISPATCH_RESULT",
-                "dispatchId": dispatch_id,
-                "toolIntentId": tool_intent_id,
-                "status": "UNKNOWN",
-                "error": msg,
-            }),
-            Err(GateError::UnknownRequiresReconfirmation(code)) => json!({
-                "version": "1.2",
-                "kind": "DISPATCH_RESULT",
-                "dispatchId": dispatch_id,
-                "toolIntentId": tool_intent_id,
-                "status": "UNKNOWN",
-                "error": code,
-            }),
-            Err(err) => json!({
-                "version": "1.2",
-                "kind": "DISPATCH_RESULT",
-                "dispatchId": dispatch_id,
-                "toolIntentId": tool_intent_id,
-                "status": "REJECTED_PRE_SEND",
-                "error": err.to_string(),
-            }),
+        match self.prepare_dispatch_inner(identity, envelope, now_ms) {
+            Ok(DispatchPrepOutcome::Immediate(val)) => DispatchPrepOutcome::Immediate(val),
+            Ok(DispatchPrepOutcome::Admitted(prepared)) => DispatchPrepOutcome::Admitted(prepared),
+            Err(err) => DispatchPrepOutcome::Immediate(Self::format_gate_error(
+                &dispatch_id,
+                &tool_intent_id,
+                err,
+            )),
         }
     }
 
-    fn execute_dispatch_inner<I: DispatchIdentity>(
+    fn prepare_dispatch_inner<I: DispatchIdentity>(
         &mut self,
         identity: &I,
         envelope: &Value,
         now_ms: u64,
-    ) -> Result<(String, String, String, Value), GateError> {
+    ) -> Result<DispatchPrepOutcome, GateError> {
         self.sync_live_status();
         if envelope.get("schemaVersion").and_then(Value::as_str) != Some("device-action/1") {
             return Err(GateError::Invalid("UNSUPPORTED_SCHEMA_VERSION"));
@@ -670,62 +818,168 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
             args_sha,
         )?;
 
-        let ctx = &self.context;
-        let outcome = enforce_and_execute(
+        match admit_and_begin(
             &live_status,
             &mut self.fence,
             &intent,
             &grant_env,
             &permit_env,
             now_ms,
-            |admitted| execute_readonly_or_scoped(ctx, admitted),
-        )?;
+        )? {
+            AdmitOutcome::AlreadyCompletedLocal => {
+                let res = self.sign_and_cache_completed(
+                    identity,
+                    dispatch_id,
+                    &intent,
+                    json!({"replayed": true}),
+                )?;
+                Ok(DispatchPrepOutcome::Immediate(res))
+            }
+            AdmitOutcome::StartedNew => {
+                let dispatch_cancel = self.control.live_cancel_token().child();
+                let snapshot = DispatchExecSnapshot::from_context(&self.context, dispatch_cancel);
+                Ok(DispatchPrepOutcome::Admitted(Box::new(PreparedDispatch {
+                    dispatch_id: dispatch_id.to_owned(),
+                    tool_intent_id: intent.tool_intent_id.clone(),
+                    session_generation: self.status.active_scope.connection_generation.0,
+                    intent,
+                    snapshot,
+                    #[cfg(all(feature = "integration-fixture", debug_assertions))]
+                    test_exec_delay_ms: self.test_exec_delay_ms.load(Ordering::SeqCst),
+                })))
+            }
+        }
+    }
 
-        let result_json = match outcome {
-            DriverExecutionOutcome::Completed(val) => val,
-            DriverExecutionOutcome::AlreadyCompletedLocal => json!({"replayed": true}),
+    /// Phase 3 (short lock): Commits the worker execution result to `LocalJournal` and enforces
+    /// signed-Receipt vs `UNKNOWN` consistency. Any in-flight cancellation, stop, revoke, pause,
+    /// disconnect, or session generation change forces `EffectState::Unknown` with no receipt.
+    pub fn finalize_prepared_dispatch<I: DispatchIdentity>(
+        &mut self,
+        identity: &I,
+        prepared: PreparedDispatch,
+        exec_result: Result<Value, GateError>,
+        active_generation: u64,
+    ) -> Value {
+        self.sync_live_status();
+        let interrupted = prepared.snapshot.cancel_token.is_cancelled()
+            || self.status.stopped
+            || self.status.revoked
+            || self.status.emergency_stopped
+            || self.status.paused
+            || !self.status.online
+            || self.status.active_scope.connection_generation.0 != prepared.session_generation
+            || active_generation != prepared.session_generation;
+
+        let effective_result = if interrupted {
+            Err(GateError::DriverUnknown(
+                "EXECUTION_CANCELLED_OR_SUPERSEDED".into(),
+            ))
+        } else {
+            exec_result
         };
-        let encoded_res = serde_json::to_vec(&result_json)
-            .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
-        let receipt_id = format!("devrec:{dispatch_id}")
-            .chars()
-            .take(120)
-            .collect::<String>();
-        let receipt_payload = DispatchReceiptPayload {
-            version: "1.0".to_owned(),
-            dispatch_id: dispatch_id.to_owned(),
-            tool_intent_id: intent.tool_intent_id.clone(),
-            attempt_id: intent.scope.attempt_id.clone(),
-            device_id: intent.scope.device_id.clone(),
-            tenant_id: intent.scope.tenant_id.clone(),
-            owner_user_id: intent.scope.user_id.clone(),
-            operation: intent.operation.as_str().to_owned(),
-            args_sha256: intent.args_digest.clone(),
-            device_claim_epoch: intent.scope.device_claim_epoch.to_string(),
-            connection_generation: intent.scope.connection_generation.to_string(),
-            status: "COMPLETED".to_owned(),
-            receipt: receipt_id.clone(),
-            result_sha256: hex_digest(&Sha256::digest(&encoded_res)),
-        };
-        let payload_json = serde_json::to_string(&receipt_payload)
-            .map_err(|_| GateError::Invalid("RECEIPT_SERIALIZE_FAILED"))?;
-        let sig = identity.sign_receipt_bytes(payload_json.as_bytes());
-        Ok((receipt_id, payload_json, hex_digest(&sig), result_json))
+
+        match finish_admitted(&mut self.fence, &prepared.tool_intent_id, effective_result) {
+            Ok(outcome) => {
+                let result_json = match outcome {
+                    DriverExecutionOutcome::Completed(val) => val,
+                    DriverExecutionOutcome::AlreadyCompletedLocal => json!({"replayed": true}),
+                };
+                match self.sign_and_cache_completed(
+                    identity,
+                    &prepared.dispatch_id,
+                    &prepared.intent,
+                    result_json,
+                ) {
+                    Ok(val) => val,
+                    Err(err) => Self::format_gate_error(
+                        &prepared.dispatch_id,
+                        &prepared.tool_intent_id,
+                        err,
+                    ),
+                }
+            }
+            Err(err) => {
+                Self::format_gate_error(&prepared.dispatch_id, &prepared.tool_intent_id, err)
+            }
+        }
+    }
+
+    /// Transitions an abandoned or superseded in-flight dispatch from `EffectState::Started`
+    /// to `EffectState::Unknown` without emitting or caching a signed receipt.
+    pub fn abandon_inflight_dispatch(&mut self, tool_intent_id: &str) {
+        if let Ok(Some(EffectState::Started)) = self.fence.state(tool_intent_id) {
+            let _ = self.fence.finish(tool_intent_id, EffectState::Unknown);
+        }
+    }
+
+    pub fn handle_dispatch<I: DispatchIdentity>(
+        &mut self,
+        identity: &I,
+        envelope: &Value,
+        now_ms: u64,
+    ) -> Value {
+        match self.prepare_dispatch(identity, envelope, now_ms) {
+            DispatchPrepOutcome::Immediate(val) => val,
+            DispatchPrepOutcome::Admitted(prepared) => {
+                let active_gen = prepared.session_generation;
+                let exec_result = execute_prepared_dispatch(&prepared);
+                self.finalize_prepared_dispatch(identity, *prepared, exec_result, active_gen)
+            }
+        }
     }
 }
 
+/// Phase 2 (lock-free): Executes an admitted `PreparedDispatch` on a worker thread without
+/// holding `GatewayDispatchHandler`'s mutex.
+pub fn execute_prepared_dispatch(prepared: &PreparedDispatch) -> Result<Value, GateError> {
+    if prepared.snapshot.cancel_token.is_cancelled() {
+        return Err(GateError::DriverUnknown(
+            "EXECUTION_CANCELLED_IN_FLIGHT".into(),
+        ));
+    }
+    #[cfg(all(feature = "integration-fixture", debug_assertions))]
+    if prepared.test_exec_delay_ms > 0 {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(prepared.test_exec_delay_ms);
+        while std::time::Instant::now() < deadline {
+            if prepared.snapshot.cancel_token.is_cancelled() {
+                return Err(GateError::DriverUnknown(
+                    "EXECUTION_CANCELLED_IN_FLIGHT".into(),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    if prepared.snapshot.cancel_token.is_cancelled() {
+        return Err(GateError::DriverUnknown(
+            "EXECUTION_CANCELLED_IN_FLIGHT".into(),
+        ));
+    }
+    execute_readonly_or_scoped_snapshot(&prepared.snapshot, &prepared.intent)
+}
+
+#[cfg(test)]
 fn execute_readonly_or_scoped(
     ctx: &RealDriverContext,
     intent: &DriverActionIntent,
 ) -> Result<Value, GateError> {
-    if !ctx.config.is_active() {
+    let snap = DispatchExecSnapshot::from_context(ctx, ctx.cancel_token.clone());
+    execute_readonly_or_scoped_snapshot(&snap, intent)
+}
+
+fn execute_readonly_or_scoped_snapshot(
+    snap: &DispatchExecSnapshot,
+    intent: &DriverActionIntent,
+) -> Result<Value, GateError> {
+    if !snap.config.is_active() {
         return Err(GateError::Disabled("REAL_DRIVERS_DISABLED"));
     }
     match intent.operation {
         DriverOperation::DesktopEnumerateWindows => {
             let windows = crate::win32_driver::enumerate_permitted_windows(
-                &ctx.win32_targets,
-                &ctx.capture_consent,
+                &snap.win32_targets,
+                &snap.capture_consent,
             )
             .map_err(|e| GateError::DriverFailed(e.to_string()))?;
             Ok(json!({
@@ -740,32 +994,33 @@ fn execute_readonly_or_scoped(
                 .get("workspaceId")
                 .and_then(Value::as_str)
                 .ok_or(GateError::ScopeMismatch("BUILD_WORKSPACE_ID_REQUIRED"))?;
-            let root = ctx
-                .build_workspace
-                .as_ref()
+            let configured_id = snap
+                .workspace_id
+                .as_deref()
                 .ok_or_else(|| GateError::DriverFailed("BUILD_WORKSPACE_UNCONFIGURED".into()))?;
-            if root.workspace_id != ws_id {
+            if configured_id != ws_id {
                 return Err(GateError::ScopeMismatch("BUILD_WORKSPACE_ID_MISMATCH"));
             }
             Ok(json!({
                 "readOnly": true,
-                "workspaceId": root.workspace_id,
-                "trustedForBuild": root.trusted_for_build,
+                "workspaceId": configured_id,
+                "trustedForBuild": snap.workspace_trusted_for_build,
             }))
         }
         DriverOperation::AndroidListDevices => {
-            let adb = ctx
-                .adb_adapter
-                .as_ref()
+            let adb_pin = snap
+                .adb_pin
+                .clone()
                 .ok_or_else(|| GateError::DriverFailed("ADB_BINARY_UNCONFIGURED".into()))?;
-            let root = ctx
-                .build_workspace
-                .as_ref()
+            let root_path = snap
+                .workspace_root_path
+                .as_deref()
                 .ok_or_else(|| GateError::DriverFailed("BUILD_WORKSPACE_UNCONFIGURED".into()))?;
+            let adb = AdbAdapter { adb_pin };
             let serials = adb
                 .list_permitted_devices(
-                    &ctx.adb_consent,
-                    &root.root_path,
+                    &snap.adb_consent,
+                    root_path,
                     std::time::Duration::from_secs(5),
                 )
                 .map_err(|e| GateError::DriverFailed(e.to_string()))?;
@@ -774,7 +1029,9 @@ fn execute_readonly_or_scoped(
                 "serials": serials,
             }))
         }
-        op if op.is_native_workspace_readonly() => ctx.execute_admitted_native_intent(intent),
+        op if op.is_native_workspace_readonly() => {
+            snap.native_snapshot.execute_admitted_native_intent(intent)
+        }
         _ => Err(GateError::DriverFailed(
             "OPERATION_REQUIRES_HOST_DRIVER_OPT_IN".into(),
         )),
@@ -1040,5 +1297,279 @@ mod portable_native_dispatch_tests {
         let batch_ok = execute_readonly_or_scoped(&ctx, &batch_intent).unwrap();
         assert_eq!(batch_ok["batch"]["status"], "completed");
         assert_eq!(batch_ok["batch"]["succeeded"], 2);
+    }
+}
+
+#[cfg(test)]
+mod r9_worker_consistency_tests {
+    use super::*;
+    use crate::authority_gate::{
+        canonical_json_bytes, DriverAuthorityPayload, InMemoryJournalFence,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use tempfile::tempdir;
+
+    struct TestSigner {
+        key: SigningKey,
+        device_id: String,
+        owner: String,
+        tenant: String,
+        identity_id: String,
+        os_user: String,
+    }
+
+    impl DispatchIdentity for TestSigner {
+        fn device_id(&self) -> &str {
+            &self.device_id
+        }
+        fn owner_user_id(&self) -> &str {
+            &self.owner
+        }
+        fn tenant_id(&self) -> &str {
+            &self.tenant
+        }
+        fn device_identity_id(&self) -> &str {
+            &self.identity_id
+        }
+        fn os_user_sid(&self) -> &str {
+            &self.os_user
+        }
+        fn revocation_generation(&self) -> u64 {
+            0
+        }
+        fn sign_receipt_bytes(&self, payload: &[u8]) -> [u8; 64] {
+            let mut msg = Vec::with_capacity(26 + payload.len());
+            msg.extend_from_slice(b"aiagent-device-receipt-v1\0");
+            msg.extend_from_slice(payload);
+            self.key.sign(&msg).to_bytes()
+        }
+    }
+
+    fn mk_signed_env(
+        server_key: &SigningKey,
+        id: &TestSigner,
+        ws_id: &str,
+        dispatch_id: &str,
+        intent_id: &str,
+        gen: u64,
+        now_ms: u64,
+    ) -> Value {
+        let args = json!({
+            "workspaceId": ws_id,
+            "nativePayload": {"op": "read_file", "path": "a.txt"},
+        });
+        let args_bytes = canonical_json_bytes(&args).unwrap();
+        let args_sha = hex_digest(&Sha256::digest(&args_bytes));
+        let grant_pl = DriverAuthorityPayload {
+            kind: "CLOUD_GRANT".into(),
+            device_id: id.device_id.clone(),
+            user_id: id.owner.clone(),
+            tenant_id: id.tenant.clone(),
+            workspace_id: ws_id.into(),
+            run_id: "run-1".into(),
+            attempt_id: "att-1".into(),
+            tool_intent_id: intent_id.into(),
+            operation: DriverOperation::NativeReadFile,
+            args_digest: args_sha.clone(),
+            window_identity: String::new(),
+            window_generation: String::new(),
+            device_claim_epoch: Epoch(1),
+            lease_epoch: Epoch(1),
+            goal_revision: Epoch(1),
+            restore_incarnation: Epoch(0),
+            connection_generation: Epoch(gen),
+            policy_revision: Epoch(1),
+            revocation_generation: Epoch(0),
+            issued_at_ms: Epoch(now_ms - 1_000),
+            expires_at_ms: Epoch(now_ms + 10_000),
+            grant_nonce: hex_digest(&Sha256::digest(format!("gn-{dispatch_id}").as_bytes())),
+            permit_nonce: None,
+        };
+        let mut permit_pl = grant_pl.clone();
+        permit_pl.kind = "START_PERMIT".into();
+        permit_pl.permit_nonce = Some(hex_digest(&Sha256::digest(
+            format!("pn-{dispatch_id}").as_bytes(),
+        )));
+        let grant_env = SignedDriverEnvelope::sign_for_tests(server_key, &grant_pl).unwrap();
+        let permit_env = SignedDriverEnvelope::sign_for_tests(server_key, &permit_pl).unwrap();
+        json!({
+            "schemaVersion": "device-action/1",
+            "dispatchId": dispatch_id,
+            "deviceId": id.device_id,
+            "toolIntentId": intent_id,
+            "attemptId": "att-1",
+            "operation": "native_read_file",
+            "arguments": args,
+            "argsSha256": args_sha,
+            "grant": {
+                "payload": String::from_utf8(grant_env.raw_payload).unwrap(),
+                "signatureHex": hex_digest(&grant_env.signature),
+            },
+            "startPermit": {
+                "payload": String::from_utf8(permit_env.raw_payload).unwrap(),
+                "signatureHex": hex_digest(&permit_env.signature),
+            },
+        })
+    }
+
+    fn mk_handler(
+        server_key: &SigningKey,
+        id: &TestSigner,
+        ws_id: &str,
+        ws_root: &std::path::Path,
+    ) -> GatewayDispatchHandler<InMemoryJournalFence> {
+        let mut ctx = RealDriverContext::default();
+        ctx.config.enabled = true;
+        ctx.config.native_exec.enabled = true;
+        ctx.build_workspace =
+            Some(TrustedProjectRoot::open_permitted(ws_id.into(), ws_root, false).unwrap());
+        ctx.rebuild_workspace_cache();
+        let status = DriverRuntimeStatus {
+            real_drivers_enabled: true,
+            online: true,
+            paused: false,
+            stopped: false,
+            emergency_stopped: false,
+            revoked: false,
+            server_verifying_key: server_key.verifying_key().to_bytes(),
+            active_scope: DriverScopeBinding {
+                device_id: id.device_id.clone(),
+                user_id: id.owner.clone(),
+                tenant_id: id.tenant.clone(),
+                workspace_id: ws_id.into(),
+                device_identity_id: id.identity_id.clone(),
+                os_user: id.os_user.clone(),
+                run_id: "run-1".into(),
+                task_id: "task-1".into(),
+                attempt_id: "att-1".into(),
+                device_claim_epoch: Epoch(1),
+                lease_epoch: Epoch(1),
+                goal_revision: Epoch(1),
+                restore_incarnation: Epoch(0),
+                connection_generation: Epoch(1),
+                policy_revision: Epoch(1),
+                revocation_generation: Epoch(0),
+            },
+        };
+        GatewayDispatchHandler::new(status, ctx, InMemoryJournalFence::default())
+    }
+
+    #[test]
+    fn inflight_cancel_and_generation_supersede_force_unknown_without_receipt() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello r9\n").unwrap();
+        let server_key = SigningKey::from_bytes(&[11u8; 32]);
+        let signer = TestSigner {
+            key: SigningKey::from_bytes(&[22u8; 32]),
+            device_id: "dev-r9".into(),
+            owner: "owner-r9".into(),
+            tenant: "tenant-r9".into(),
+            identity_id: "id-r9".into(),
+            os_user: "user-r9".into(),
+        };
+        let mut handler = mk_handler(&server_key, &signer, "ws-r9", dir.path());
+        let control = handler.control_handle();
+
+        // 1. Admit intent-cancel, then cancel in-flight before worker completes.
+        let env1 = mk_signed_env(
+            &server_key,
+            &signer,
+            "ws-r9",
+            "d-1",
+            "intent-cancel",
+            1,
+            10_000,
+        );
+        let prepared = match handler.prepare_dispatch(&signer, &env1, 10_000) {
+            DispatchPrepOutcome::Admitted(p) => p,
+            DispatchPrepOutcome::Immediate(v) => panic!("expected Admitted, got {v}"),
+        };
+        // Receipt query while InFlight must report UNKNOWN (sent: false).
+        let q_inflight = handler.handle_receipt_query("intent-cancel");
+        assert_eq!(q_inflight["sent"], json!(false));
+        assert_eq!(q_inflight["status"], json!("UNKNOWN"));
+
+        control.trigger_disconnect();
+        assert!(prepared.cancel_token().is_cancelled());
+        let exec_res = execute_prepared_dispatch(&prepared);
+        assert!(exec_res.is_err());
+        let fin = handler.finalize_prepared_dispatch(&signer, *prepared, exec_res, 1);
+        assert_eq!(fin["status"], json!("UNKNOWN"));
+        assert!(fin.get("receiptSignatureHex").is_none());
+        assert_eq!(
+            handler.fence.state("intent-cancel").unwrap(),
+            Some(EffectState::Unknown)
+        );
+        let q_after = handler.handle_receipt_query("intent-cancel");
+        assert_eq!(q_after["sent"], json!(false));
+        assert_eq!(q_after["status"], json!("UNKNOWN"));
+
+        // 2. Reconnect to generation 2; admit intent-gen2, then supersede to generation 3 before finalize.
+        assert!(handler.mark_reconnected(2, true));
+        let env2 = mk_signed_env(
+            &server_key,
+            &signer,
+            "ws-r9",
+            "d-2",
+            "intent-gen2",
+            2,
+            10_000,
+        );
+        let prepared2 = match handler.prepare_dispatch(&signer, &env2, 10_000) {
+            DispatchPrepOutcome::Admitted(p) => p,
+            DispatchPrepOutcome::Immediate(v) => panic!("expected Admitted, got {v}"),
+        };
+        // Even if worker produced Ok(val), generation mismatch at finalize MUST force UNKNOWN & no receipt.
+        let ok_res = execute_prepared_dispatch(&prepared2);
+        assert!(ok_res.is_ok());
+        assert!(handler.mark_reconnected(3, true));
+        let fin2 = handler.finalize_prepared_dispatch(&signer, *prepared2, ok_res, 3);
+        assert_eq!(fin2["status"], json!("UNKNOWN"));
+        assert!(fin2.get("receiptSignatureHex").is_none());
+        assert_eq!(
+            handler.fence.state("intent-gen2").unwrap(),
+            Some(EffectState::Unknown)
+        );
+
+        // 3. Replaying an UNKNOWN intent on a newer generation changes the journal fingerprint
+        //    and must be rejected pre-send (INTENT_CONFLICT, never re-executed, no receipt).
+        let env2_replay = mk_signed_env(
+            &server_key,
+            &signer,
+            "ws-r9",
+            "d-2b",
+            "intent-gen2",
+            3,
+            10_000,
+        );
+        let replay = handler.handle_dispatch(&signer, &env2_replay, 10_000);
+        assert_eq!(replay["status"], json!("REJECTED_PRE_SEND"));
+        assert_eq!(replay["error"], json!("INTENT_CONFLICT"));
+        assert!(replay.get("receiptSignatureHex").is_none());
+
+        // 4. Replaying an UNKNOWN intent with the exact same generation/fingerprint must return
+        //    UNKNOWN (UNKNOWN_EFFECT_REQUIRES_CONFIRMATION, never re-executed, no receipt).
+        let env3 = mk_signed_env(
+            &server_key,
+            &signer,
+            "ws-r9",
+            "d-3",
+            "intent-same-gen-unknown",
+            3,
+            10_000,
+        );
+        let prepared3 = match handler.prepare_dispatch(&signer, &env3, 10_000) {
+            DispatchPrepOutcome::Admitted(p) => p,
+            DispatchPrepOutcome::Immediate(v) => panic!("expected Admitted, got {v}"),
+        };
+        handler.abandon_inflight_dispatch("intent-same-gen-unknown");
+        drop(prepared3);
+        let replay_same = handler.handle_dispatch(&signer, &env3, 10_000);
+        assert_eq!(replay_same["status"], json!("UNKNOWN"));
+        assert_eq!(
+            replay_same["error"],
+            json!("UNKNOWN_EFFECT_REQUIRES_CONFIRMATION")
+        );
+        assert!(replay_same.get("receiptSignatureHex").is_none());
     }
 }

@@ -1,6 +1,6 @@
 //! Text encoding detection and decoding (UTF-8, BOM, UTF-16LE/BE, CP932/Shift_JIS, GBK, etc.).
 //!
-//! Selectively adapted from `fastsh/src/encoding.rs` (commit `ed05f34362725afe932bfbaa76f1fa270ec9512e`),
+//! Selectively adapted from `fastsh/src/encoding.rs` (commits `ed05f34362725afe932bfbaa76f1fa270ec9512e`..`v1.4.2`),
 //! stripped of `deno_task_shell` pipe adapters, CLI `iconv`, and ambient `FASTSH_FALLBACK_ENCODING`.
 
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8};
@@ -261,6 +261,23 @@ pub fn decode_bytes(
     }
 }
 
+/// Trims an incomplete trailing UTF-8 sequence (1-3 bytes) produced when a valid UTF-8
+/// byte stream is truncated at a fixed byte ceiling.
+///
+/// Leaving a split multi-byte codepoint at the end causes [`decode_bytes`] in
+/// [`EncodingMode::Auto`] to miss the UTF-8 fast path and fall back to a legacy codepage
+/// (e.g. CP932/Shift_JIS), producing mojibake across the buffer.
+///
+/// Only trims when every preceding byte is valid UTF-8 (`err.error_len().is_none()`), so
+/// non-UTF-8 / legacy-encoded buffers and binary buffers remain untouched.
+pub fn trim_truncated_utf8_tail(buf: &mut Vec<u8>) {
+    if let Err(err) = std::str::from_utf8(buf) {
+        if err.error_len().is_none() {
+            buf.truncate(err.valid_up_to());
+        }
+    }
+}
+
 /// Checks whether a byte sample looks binary (contains NUL byte, excluding UTF-16 BOM).
 #[inline]
 pub fn is_binary_sample(sample: &[u8]) -> bool {
@@ -316,5 +333,27 @@ mod tests {
             Some(encoding_rs::GBK)
         );
         assert_eq!(detect_windows_codepage_encoding(65001, 65001, 1252), None);
+    }
+    #[test]
+    fn trims_incomplete_utf8_tail_without_touching_legacy_bytes() {
+        // "a日" is [b'a', 0xE6, 0x97, 0xA5]; truncating at 3 bytes leaves incomplete 2-byte tail.
+        let mut cut = "a日".as_bytes()[..3].to_vec();
+        trim_truncated_utf8_tail(&mut cut);
+        assert_eq!(cut, b"a");
+        let dec = decode_bytes(&cut, EncodingMode::Auto, Some(encoding_rs::SHIFT_JIS));
+        assert_eq!(dec.text, "a");
+        assert_eq!(dec.encoding_used, "utf-8");
+        assert_eq!(dec.invalid_sequences, 0);
+
+        // 4-byte emoji cut after 2 bytes: "ok😀" -> keep "ok"
+        let full = "ok😀".as_bytes();
+        let mut cut4 = full[..4].to_vec();
+        trim_truncated_utf8_tail(&mut cut4);
+        assert_eq!(cut4, b"ok");
+
+        // Valid Shift_JIS bytes ("テスト") must not be truncated because invalid UTF-8 occurs before EOF.
+        let mut sjis = vec![0x83, 0x65, 0x83, 0x58, 0x83, 0x67];
+        trim_truncated_utf8_tail(&mut sjis);
+        assert_eq!(sjis, vec![0x83, 0x65, 0x83, 0x58, 0x83, 0x67]);
     }
 }

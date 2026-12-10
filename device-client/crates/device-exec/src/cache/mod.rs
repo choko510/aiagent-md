@@ -572,6 +572,7 @@ impl ScopedCacheProvider {
         let truncated = buf.len() > max_bytes;
         if truncated {
             buf.truncate(max_bytes);
+            crate::encoding::trim_truncated_utf8_tail(&mut buf);
         }
         Ok((Arc::new(buf), truncated))
     }
@@ -625,7 +626,8 @@ impl ScopedCacheProvider {
                     if entry.bytes.len() <= max_bytes {
                         return Ok((Arc::clone(&entry.bytes), false));
                     }
-                    let slice = entry.bytes[..max_bytes].to_vec();
+                    let mut slice = entry.bytes[..max_bytes].to_vec();
+                    crate::encoding::trim_truncated_utf8_tail(&mut slice);
                     return Ok((Arc::new(slice), true));
                 }
             }
@@ -988,5 +990,41 @@ mod tests {
         let (bytes, _) = prov.read_file_bounded(&fence, &file, 4096).unwrap();
         assert_eq!(&*bytes, b"v1");
         assert_eq!(cache.stats().hits, 0);
+    }
+    #[test]
+    fn r9_cache_hit_truncation_trims_incomplete_utf8_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("utf8.txt");
+        // "a日本語" -> [b'a', 0xE6, 0x97, 0xA5, ...]
+        std::fs::write(&file, "a日本語").unwrap();
+        let fence = WorkspacePathFence::new(tmp.path()).unwrap();
+        let cache = ScopedWorkspaceCache::new(true, 4 * 1024 * 1024);
+        let scope = CacheScopeKey {
+            device_id: "dev-1".into(),
+            owner_user_id: "u1".into(),
+            tenant_id: "t1".into(),
+            workspace_id: "w1".into(),
+            workspace_root_identity: fence.root().to_string_lossy().into_owned(),
+            policy_generation: 1,
+        };
+        let provider = cache.provider_for(scope, fence.clone());
+
+        // Populate cache with full file.
+        let (full, trunc_full) = provider.read_file_bounded(&fence, &file, 64).unwrap();
+        assert!(!trunc_full);
+        assert_eq!(full.as_slice(), "a日本語".as_bytes());
+
+        // Cache hit with cap=3 slices mid-character ("a" + 2 of 3 bytes of '日'); must trim to "a".
+        let (cut, trunc_cut) = provider.read_file_bounded(&fence, &file, 3).unwrap();
+        assert!(trunc_cut);
+        assert_eq!(cut.as_slice(), b"a");
+        let dec = crate::encoding::decode_bytes(
+            &cut,
+            crate::encoding::EncodingMode::Auto,
+            Some(encoding_rs::SHIFT_JIS),
+        );
+        assert_eq!(dec.text, "a");
+        assert_eq!(dec.encoding_used, "utf-8");
+        assert_eq!(dec.invalid_sequences, 0);
     }
 }

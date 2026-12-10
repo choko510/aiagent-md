@@ -1,5 +1,5 @@
 //! Native Win32 process execution engine selectively adapted & hardened from
-//! `fastsh/src/runner_win.rs` (commit `ed05f34362725afe932bfbaa76f1fa270ec9512e`).
+//! `fastsh/src/runner_win.rs` (commits `ed05f34362725afe932bfbaa76f1fa270ec9512e`..`v1.4.2`).
 //!
 //! Hardening relative to upstream `fastsh`:
 //! - Zero `PATH` search (`resolve_executable` omitted); caller must pass a verified absolute path.
@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_IO_PENDING, GENERIC_WRITE, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -44,11 +44,12 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, RegisterWaitForSingleObject, ResumeThread, SetEvent,
-    TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, WT_EXECUTEONLYONCE,
+    InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
+    RegisterWaitForSingleObject, ResumeThread, SetEvent, TerminateProcess, UnregisterWaitEx,
+    UpdateProcThreadAttribute, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, WT_EXECUTEONLYONCE,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
@@ -428,6 +429,13 @@ impl CappedSink {
             self.truncated = true;
         }
     }
+
+    fn into_bytes(mut self) -> (Vec<u8>, bool) {
+        if self.truncated {
+            crate::encoding::trim_truncated_utf8_tail(&mut self.buf);
+        }
+        (self.buf, self.truncated)
+    }
 }
 
 struct PipeReadSlot {
@@ -608,6 +616,54 @@ fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
     } else {
         1
     }
+}
+
+/// Returns `true` when `pid` is an already-exited process or a Windows console host helper
+/// (`conhost.exe` / `openconsole.exe`) that should not be counted as a surviving background
+/// helper process (selectively ported from `fastsh` commit `acfaffc` / v1.4.2).
+fn is_ignored_or_exited_helper_pid(pid: u32) -> bool {
+    let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h_raw.is_null() {
+        // When a short-lived helper finishes tearing down before its
+        // JOB_OBJECT_MSG_EXIT_PROCESS packet is popped from the IOCP, OpenProcess fails with
+        // ERROR_INVALID_PARAMETER because the PID no longer exists.
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+    }
+    let proc_h = OwnedHandle(h_raw);
+    let mut exit_code: u32 = 0;
+    if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } != 0
+        && exit_code != STILL_ACTIVE as u32
+    {
+        return true; // Already exited; do not count as a surviving helper.
+    }
+    let mut img_buf = [0u16; 1024];
+    let mut img_len = img_buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) }
+        != 0
+        && img_len > 0
+    {
+        let img_path = String::from_utf16_lossy(&img_buf[..(img_len as usize).min(img_buf.len())]);
+        let base = img_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if base == "conhost.exe" || base == "openconsole.exe" {
+            return true;
+        }
+    } else if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
+        || exit_code != STILL_ACTIVE as u32
+    {
+        return true; // Exited between the first check and image-name query.
+    }
+    false
+}
+
+fn count_non_console_helpers(helper_pids: &HashSet<u32>) -> usize {
+    helper_pids
+        .iter()
+        .filter(|&&pid| !is_ignored_or_exited_helper_pid(pid))
+        .count()
 }
 
 fn compute_wait_ms(deadline: Instant, now: Instant) -> u32 {
@@ -803,11 +859,13 @@ pub(crate) fn run_pinned_win32(
         }
 
         if primary_exited && !job_zero && !reaped_done {
-            if !helper_pids.is_empty() {
+            let live_helpers = count_non_console_helpers(&helper_pids);
+            if live_helpers > 0 {
+                zero_fallback_deadline = None;
                 let should_reap =
                     pipes_done || reap_deadline.is_some_and(|rdl| Instant::now() >= rdl);
                 if should_reap {
-                    reaped_helpers = helper_pids.len();
+                    reaped_helpers = live_helpers;
                     reaped_done = true;
                     reap_deadline = None;
                     unsafe {
@@ -816,14 +874,17 @@ pub(crate) fn run_pinned_win32(
                 } else if reap_deadline.is_none() {
                     reap_deadline = Some(Instant::now() + Duration::from_millis(15));
                 }
-            } else if zero_fallback_deadline.is_some_and(|zdl| Instant::now() >= zdl) {
-                reaped_done = true;
-                zero_fallback_deadline = None;
-                unsafe {
-                    TerminateJobObject(job.raw(), 1);
+            } else {
+                reap_deadline = None;
+                if zero_fallback_deadline.is_some_and(|zdl| Instant::now() >= zdl) {
+                    reaped_done = true;
+                    zero_fallback_deadline = None;
+                    unsafe {
+                        TerminateJobObject(job.raw(), 1);
+                    }
+                } else if zero_fallback_deadline.is_none() {
+                    zero_fallback_deadline = Some(Instant::now() + Duration::from_millis(50));
                 }
-            } else if zero_fallback_deadline.is_none() {
-                zero_fallback_deadline = Some(Instant::now() + Duration::from_millis(50));
             }
         }
 
@@ -933,14 +994,43 @@ pub(crate) fn run_pinned_win32(
     }
 
     let exit_code = primary_exit_code.or_else(|| Some(read_primary_exit_code(&process)));
+    let (stdout, stdout_truncated) = stdout_sink.into_bytes();
+    let (stderr, stderr_truncated) = stderr_sink.into_bytes();
     Ok(ProcessOutput {
         exit_code,
-        stdout: stdout_sink.buf,
-        stderr: stderr_sink.buf,
-        stdout_truncated: stdout_sink.truncated,
-        stderr_truncated: stderr_sink.truncated,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
         timed_out: false,
         cancelled: false,
         reaped_helpers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_sink_trims_incomplete_utf8_tail_when_truncated() {
+        let mut sink = CappedSink::new(3);
+        sink.push("a日".as_bytes());
+        let (bytes, truncated) = sink.into_bytes();
+        assert!(truncated);
+        assert_eq!(bytes, b"a");
+    }
+
+    #[test]
+    fn count_non_console_helpers_ignores_exited_pids_and_counts_live_non_console_pids() {
+        let mut set = HashSet::new();
+        // Invalid/exited PID (not a multiple of 4, guaranteed absent on Windows) -> OpenProcess
+        // returns ERROR_INVALID_PARAMETER and must NOT be counted as a surviving helper.
+        set.insert(u32::MAX - 1);
+        assert_eq!(count_non_console_helpers(&set), 0);
+
+        // Current test binary is a live non-console process -> must be counted.
+        set.insert(std::process::id());
+        assert_eq!(count_non_console_helpers(&set), 1);
+    }
 }

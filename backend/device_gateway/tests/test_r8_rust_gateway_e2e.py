@@ -738,3 +738,475 @@ def test_r8_local_stop_sends_control_and_stops_cleanly(
             await srv.close()
 
     asyncio.run(_run())
+
+
+def _require_rust_wss_client() -> str:
+    exe = _find_rust_wss_client()
+    if exe is None:
+        if os.environ.get("AIAGENT_REQUIRE_RUST_WSS_CLIENT") == "1":
+            pytest.fail("device_wss_client binary not found")
+        pytest.skip("device_wss_client binary not built")
+    return exe
+
+
+def test_r9_inflight_remote_stop_cancels_worker_and_marks_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R9: While a DISPATCH worker is actively executing, the WSS receive loop remains
+    non-blocking and processes remote CONTROL STOP immediately, cancelling the worker,
+    preventing any signed receipt, returning UNKNOWN, and exiting cleanly before the
+    simulated work window elapses."""
+    exe = _require_rust_wss_client()
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    tls_ctx, cert_der = _build_self_signed_tls(tmp_path)
+    rpc_key = secrets.token_bytes(32)
+    server_signing = SigningKey.generate()
+    server_pub_hex = bytes(server_signing.verify_key).hex()
+
+    db = _FakeAgentDb()
+    tenant_id = str(uuid.uuid4())
+    owner_id = str(uuid.uuid4())
+    workspace_id = str(uuid.uuid4())
+    task_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid4())
+    pairing_id = uuid.uuid4()
+    identity_id = uuid.uuid4()
+    device_id = uuid.uuid4()
+    now_ms = int(time.time() * 1000)
+
+    workspace_root = tmp_path / "permitted-workspace"
+    workspace_root.mkdir()
+    (workspace_root / "hello.txt").write_text("r9 inflight stop test\n", encoding="utf-8")
+
+    pairing = _MemPairing(
+        agent_db=db,
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        identity_id=identity_id,
+        device_id=device_id,
+        origin="https://localhost:1",
+        token=secrets.token_bytes(32),
+        nonce=secrets.token_bytes(32),
+        issued_ms=now_ms - 1000,
+        expires_ms=now_ms + 115_000,
+        request_id=pairing_id,
+    )
+
+    async def _run() -> None:
+        srv = DeviceGatewayServer(
+            dsn=db,
+            rpc_keys={"tool_gateway": rpc_key, "api": rpc_key, "ops": rpc_key},
+            rpc_endpoint="tcp:127.0.0.1:0",
+            wss_host="127.0.0.1",
+            wss_port=0,
+            tls_context=tls_ctx,
+            pairing=pairing,
+            require_signed_receipt=True,
+            recv_timeout_s=15.0,
+        )
+        await srv.start()
+        try:
+            pairing.origin = f"https://localhost:{srv.wss_port}"
+            client_root = tmp_path / "rust-client-root"
+            client_root.mkdir()
+            proc = await asyncio.create_subprocess_exec(
+                exe,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                cfg = {
+                    "root": str(client_root),
+                    "workspaceRoot": str(workspace_root),
+                    "tenant": tenant_id,
+                    "owner": owner_id,
+                    "identity": str(identity_id),
+                    "device": str(device_id),
+                    "origin": pairing.origin,
+                    "workspace": workspace_id,
+                    "task": task_id,
+                    "serverVerifyingKeyHex": server_pub_hex,
+                    "certDer": str(cert_der),
+                    "pairUrl": f"wss://localhost:{srv.wss_port}/v1/device/pair",
+                    "url": f"wss://localhost:{srv.wss_port}/v1/device/connect",
+                    "pairingIdHex": pairing_id.hex,
+                    "nonceHex": pairing.nonce.hex(),
+                    "issuedMs": str(pairing.issued_ms),
+                    "expiresMs": str(pairing.expires_ms),
+                    "tokenHex": pairing.token.hex(),
+                    "nativeExecEnabled": True,
+                    "cacheEnabled": True,
+                    "testDispatchDelayMs": 8000,
+                }
+                proc.stdin.write((json.dumps(cfg) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+
+                async def _read_event(expected_kind: str, timeout_s: float = 15.0) -> dict[str, Any]:
+                    deadline = time.monotonic() + timeout_s
+                    while True:
+                        remaining = max(0.1, deadline - time.monotonic())
+                        raw = await asyncio.wait_for(proc.stdout.readline(), remaining)
+                        if not raw:
+                            err = (await proc.stderr.read()).decode("utf-8", "replace")
+                            rc = await proc.wait()
+                            raise AssertionError(f"Rust client exited early rc={rc} stderr={err!r}")
+                        evt = dict(json.loads(raw))
+                        if evt.get("kind") == expected_kind:
+                            return evt
+
+                code_evt = await _read_event("CODE")
+                pairing.approve(code_evt["code"])
+                proc.stdin.write(b"CONTINUE\n")
+                await proc.stdin.drain()
+
+                conn1 = await _read_event("CONNECTED")
+                assert conn1["generation"] == 1
+                await _read_event("CAPABILITY_ACKED")
+
+                # Start a long-running DISPATCH asynchronously
+                intent_stop = "intent-r9-inflight-stop"
+                env_stop = _build_native_dispatch_envelope(
+                    server_signing,
+                    dispatch_id="disp-r9-stop",
+                    tool_intent_id=intent_stop,
+                    device_id=str(device_id),
+                    user_id=owner_id,
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    run_id=run_id,
+                    attempt_id="att-r9-stop",
+                    connection_generation=1,
+                    rel_path="hello.txt",
+                )
+                disp_task = asyncio.create_task(
+                    _rpc_call(
+                        "127.0.0.1",
+                        srv.rpc_port,
+                        "tool_gateway",
+                        rpc_key,
+                        "device.dispatch",
+                        {
+                            "tenantId": tenant_id,
+                            "ownerUserId": owner_id,
+                            "deviceId": str(device_id),
+                            "envelope": env_stop,
+                        },
+                    )
+                )
+
+                started = await _read_event("DISPATCH_STARTED")
+                assert started["toolIntentId"] == intent_stop
+
+                # Send remote STOP while the 8s dispatch worker is in-flight
+                t0 = time.monotonic()
+                stop_res = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.control",
+                    {
+                        "tenantId": tenant_id,
+                        "ownerUserId": owner_id,
+                        "deviceId": str(device_id),
+                        "action": "STOP",
+                    },
+                )
+                assert stop_res["delivered"] is True
+
+                rc_evt = await _read_event("REMOTE_CONTROL", timeout_s=4.0)
+                assert rc_evt["action"] == "STOP"
+                stop_evt = await _read_event("STOPPED", timeout_s=4.0)
+                assert "STOP" in stop_evt["reason"]
+
+                rc = await asyncio.wait_for(proc.wait(), timeout=4.0)
+                elapsed = time.monotonic() - t0
+                assert rc == 0
+                # Must stop promptly without waiting for the 8s dispatch delay to expire
+                assert elapsed < 4.5, f"Remote STOP took too long ({elapsed:.2f}s), receive loop was blocked"
+
+                disp_out = await asyncio.wait_for(disp_task, timeout=5.0)
+                assert disp_out["outcome"] == "UNKNOWN"
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+        finally:
+            await srv.close()
+
+    asyncio.run(_run())
+
+
+def test_r9_inflight_disconnect_cancels_worker_and_preserves_unknown_on_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R9: While a DISPATCH worker is actively executing, a server-side disconnect
+    immediately cancels the worker, transitions the interrupted intent to UNKNOWN in
+    LocalJournal without forging a receipt, reconnects on generation 2, blocks replay
+    of the UNKNOWN intent, and succeeds on a fresh generation-2 dispatch."""
+    exe = _require_rust_wss_client()
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    tls_ctx, cert_der = _build_self_signed_tls(tmp_path)
+    rpc_key = secrets.token_bytes(32)
+    server_signing = SigningKey.generate()
+    server_pub_hex = bytes(server_signing.verify_key).hex()
+
+    db = _FakeAgentDb()
+    tenant_id = str(uuid.uuid4())
+    owner_id = str(uuid.uuid4())
+    workspace_id = str(uuid.uuid4())
+    task_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid4())
+    pairing_id = uuid.uuid4()
+    identity_id = uuid.uuid4()
+    device_id = uuid.uuid4()
+    now_ms = int(time.time() * 1000)
+
+    workspace_root = tmp_path / "permitted-workspace"
+    workspace_root.mkdir()
+    (workspace_root / "hello.txt").write_text("r9 inflight disconnect test\n", encoding="utf-8")
+
+    pairing = _MemPairing(
+        agent_db=db,
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        identity_id=identity_id,
+        device_id=device_id,
+        origin="https://localhost:1",
+        token=secrets.token_bytes(32),
+        nonce=secrets.token_bytes(32),
+        issued_ms=now_ms - 1000,
+        expires_ms=now_ms + 115_000,
+        request_id=pairing_id,
+    )
+
+    async def _run() -> None:
+        srv = DeviceGatewayServer(
+            dsn=db,
+            rpc_keys={"tool_gateway": rpc_key, "api": rpc_key, "ops": rpc_key},
+            rpc_endpoint="tcp:127.0.0.1:0",
+            wss_host="127.0.0.1",
+            wss_port=0,
+            tls_context=tls_ctx,
+            pairing=pairing,
+            require_signed_receipt=True,
+            recv_timeout_s=15.0,
+        )
+        await srv.start()
+        try:
+            pairing.origin = f"https://localhost:{srv.wss_port}"
+            client_root = tmp_path / "rust-client-root"
+            client_root.mkdir()
+            proc = await asyncio.create_subprocess_exec(
+                exe,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                cfg = {
+                    "root": str(client_root),
+                    "workspaceRoot": str(workspace_root),
+                    "tenant": tenant_id,
+                    "owner": owner_id,
+                    "identity": str(identity_id),
+                    "device": str(device_id),
+                    "origin": pairing.origin,
+                    "workspace": workspace_id,
+                    "task": task_id,
+                    "serverVerifyingKeyHex": server_pub_hex,
+                    "certDer": str(cert_der),
+                    "pairUrl": f"wss://localhost:{srv.wss_port}/v1/device/pair",
+                    "url": f"wss://localhost:{srv.wss_port}/v1/device/connect",
+                    "pairingIdHex": pairing_id.hex,
+                    "nonceHex": pairing.nonce.hex(),
+                    "issuedMs": str(pairing.issued_ms),
+                    "expiresMs": str(pairing.expires_ms),
+                    "tokenHex": pairing.token.hex(),
+                    "nativeExecEnabled": True,
+                    "cacheEnabled": True,
+                    "testDispatchDelayMs": 8000,
+                }
+                proc.stdin.write((json.dumps(cfg) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+
+                async def _read_event(expected_kind: str, timeout_s: float = 15.0) -> dict[str, Any]:
+                    deadline = time.monotonic() + timeout_s
+                    while True:
+                        remaining = max(0.1, deadline - time.monotonic())
+                        raw = await asyncio.wait_for(proc.stdout.readline(), remaining)
+                        if not raw:
+                            err = (await proc.stderr.read()).decode("utf-8", "replace")
+                            rc = await proc.wait()
+                            raise AssertionError(f"Rust client exited early rc={rc} stderr={err!r}")
+                        evt = dict(json.loads(raw))
+                        if evt.get("kind") == expected_kind:
+                            return evt
+
+                code_evt = await _read_event("CODE")
+                pairing.approve(code_evt["code"])
+                proc.stdin.write(b"CONTINUE\n")
+                await proc.stdin.drain()
+
+                conn1 = await _read_event("CONNECTED")
+                assert conn1["generation"] == 1
+                await _read_event("CAPABILITY_ACKED")
+
+                # Start a long-running DISPATCH asynchronously
+                intent_disc = "intent-r9-inflight-disc"
+                env_disc = _build_native_dispatch_envelope(
+                    server_signing,
+                    dispatch_id="disp-r9-disc",
+                    tool_intent_id=intent_disc,
+                    device_id=str(device_id),
+                    user_id=owner_id,
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    run_id=run_id,
+                    attempt_id="att-r9-disc",
+                    connection_generation=1,
+                    rel_path="hello.txt",
+                )
+                disp_task = asyncio.create_task(
+                    _rpc_call(
+                        "127.0.0.1",
+                        srv.rpc_port,
+                        "tool_gateway",
+                        rpc_key,
+                        "device.dispatch",
+                        {
+                            "tenantId": tenant_id,
+                            "ownerUserId": owner_id,
+                            "deviceId": str(device_id),
+                            "envelope": env_disc,
+                        },
+                    )
+                )
+
+                started = await _read_event("DISPATCH_STARTED")
+                assert started["toolIntentId"] == intent_disc
+
+                # Force disconnect while the 8s dispatch worker is in-flight
+                t0 = time.monotonic()
+                disc_res = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "api",
+                    rpc_key,
+                    "device.disconnect",
+                    {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": str(device_id)},
+                )
+                assert disc_res["disconnected"] is True
+
+                disp_out = await asyncio.wait_for(disp_task, timeout=5.0)
+                assert disp_out["outcome"] == "UNKNOWN"
+
+                # Rust client must detect disconnect, cancel & drain worker, and reconnect to gen 2 promptly
+                conn2 = await _read_event("CONNECTED", timeout_s=5.0)
+                elapsed = time.monotonic() - t0
+                assert conn2["generation"] == 2
+                assert elapsed < 5.0, f"Disconnect+reconnect took too long ({elapsed:.2f}s)"
+                await _read_event("CAPABILITY_ACKED")
+
+                # Verify RECEIPT_QUERY on gen 2 returns no signed receipt for the interrupted intent
+                rec_res = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.lookup_receipt",
+                    {
+                        "tenantId": tenant_id,
+                        "ownerUserId": owner_id,
+                        "deviceId": str(device_id),
+                        "toolIntentId": intent_disc,
+                    },
+                )
+                assert rec_res["receipt"] is None
+
+                # Clear artificial delay for subsequent gen-2 checks
+                proc.stdin.write(b"CLEAR_TEST_DELAY\n")
+                await proc.stdin.drain()
+
+                # Replaying the interrupted UNKNOWN intent on gen 2 must NOT re-execute it
+                env_replay = _build_native_dispatch_envelope(
+                    server_signing,
+                    dispatch_id="disp-r9-disc-replay",
+                    tool_intent_id=intent_disc,
+                    device_id=str(device_id),
+                    user_id=owner_id,
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    run_id=run_id,
+                    attempt_id="att-r9-disc-replay",
+                    connection_generation=2,
+                    rel_path="hello.txt",
+                )
+                disp_replay = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
+                    {
+                        "tenantId": tenant_id,
+                        "ownerUserId": owner_id,
+                        "deviceId": str(device_id),
+                        "envelope": env_replay,
+                    },
+                )
+                # Replaying an interrupted gen-1 intent on gen-2 changes the journal fingerprint
+                # (INTENT_CONFLICT -> REJECTED_PRE_SEND) and must never re-execute or forge a receipt.
+                assert disp_replay["outcome"] == "REJECTED_PRE_SEND"
+                assert disp_replay.get("response") is None
+
+                # A fresh intent on gen 2 executes and completes with a valid signed receipt
+                env_fresh = _build_native_dispatch_envelope(
+                    server_signing,
+                    dispatch_id="disp-r9-gen2-ok",
+                    tool_intent_id="intent-r9-gen2-ok",
+                    device_id=str(device_id),
+                    user_id=owner_id,
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    run_id=run_id,
+                    attempt_id="att-r9-gen2-ok",
+                    connection_generation=2,
+                    rel_path="hello.txt",
+                )
+                disp_fresh = await _rpc_call(
+                    "127.0.0.1",
+                    srv.rpc_port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.dispatch",
+                    {
+                        "tenantId": tenant_id,
+                        "ownerUserId": owner_id,
+                        "deviceId": str(device_id),
+                        "envelope": env_fresh,
+                    },
+                )
+                assert disp_fresh["outcome"] == "COMPLETED"
+                assert disp_fresh["response"]["receiptSignatureHex"]
+                assert "r9 inflight disconnect test" in json.dumps(disp_fresh["response"].get("result", {}))
+
+                proc.stdin.write(b"SHUTDOWN\n")
+                await proc.stdin.drain()
+                rc = await asyncio.wait_for(proc.wait(), timeout=5.0)
+                assert rc == 0
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+        finally:
+            await srv.close()
+
+    asyncio.run(_run())

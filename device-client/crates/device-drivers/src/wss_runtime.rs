@@ -2,21 +2,37 @@
 //! pairing/enrollment helper, capability sync, remote/local Stop & Revoke handling,
 //! reconnect with bounded backoff, old-connection invalidation, and clean shutdown.
 
-use crate::authority_gate::EffectFencePort;
-use crate::gateway_dispatch::{GatewayControlHandle, GatewayDispatchHandler};
+use crate::authority_gate::{EffectFencePort, GateError};
+use crate::gateway_dispatch::{
+    execute_prepared_dispatch, DispatchPrepOutcome, GatewayControlHandle, GatewayDispatchHandler,
+    PreparedDispatch,
+};
 use aiagent_device_core::identity::{DeviceIdentity, IdentityBinding, IdentityStore};
 use aiagent_device_core::pairing_session::{PairingBootstrap, PairingSession};
 use aiagent_device_core::session::{DeviceSession, InboundSessionMessage};
+use aiagent_device_exec::CancelToken;
 use aiagent_device_transport::ServerVerifiedSocket;
+use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const POLL_TICK: Duration = Duration::from_millis(100);
+/// Hard upper bound on concurrent in-flight DISPATCH execution workers per WSS session.
+pub const MAX_INFLIGHT_DISPATCHES: usize = 4;
+const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct WorkerCompletion {
+    generation: u64,
+    prepared: Box<PreparedDispatch>,
+    result: Result<Value, GateError>,
+    _permit: OwnedSemaphorePermit,
+}
 
 static NEXT_CONN_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -240,6 +256,11 @@ pub enum WssRuntimeEvent {
         epoch: u64,
         revision: u64,
     },
+    DispatchStarted {
+        epoch: u64,
+        dispatch_id: String,
+        tool_intent_id: String,
+    },
     DispatchProcessed {
         epoch: u64,
         status: String,
@@ -317,6 +338,9 @@ impl WssConnectionHandle {
     /// Sends a terminal `CONTROL` frame (`STOP`/`REVOKE`/`DISCONNECT`) and waits up to
     /// `grace` for the runtime loop to flush the frame and close cleanly before aborting.
     pub async fn shutdown_after_control(mut self, action: &'static str, grace: Duration) {
+        if matches!(action, "STOP" | "REVOKE" | "DISCONNECT") {
+            self.control.trigger_disconnect();
+        }
         let _ = self
             .cmd_tx
             .send(WssControlSignal::SendControlAndClose { action });
@@ -337,6 +361,42 @@ impl WssConnectionHandle {
 impl Drop for WssConnectionHandle {
     fn drop(&mut self) {
         self.shutdown_now();
+    }
+}
+
+struct InflightCleanupGuard<E: crate::authority_gate::EffectFencePort + Send + 'static> {
+    handler: Arc<Mutex<GatewayDispatchHandler<E>>>,
+    intents: HashMap<String, CancelToken>,
+}
+
+impl<E: crate::authority_gate::EffectFencePort + Send + 'static> InflightCleanupGuard<E> {
+    fn new(handler: Arc<Mutex<GatewayDispatchHandler<E>>>) -> Self {
+        Self {
+            handler,
+            intents: HashMap::new(),
+        }
+    }
+
+    fn cancel_all(&self) {
+        for tok in self.intents.values() {
+            tok.cancel();
+        }
+    }
+}
+
+impl<E: crate::authority_gate::EffectFencePort + Send + 'static> Drop for InflightCleanupGuard<E> {
+    fn drop(&mut self) {
+        if self.intents.is_empty() {
+            return;
+        }
+        self.cancel_all();
+        let remaining_ids: Vec<String> = self.intents.keys().cloned().collect();
+        self.intents.clear();
+        if let Ok(mut h) = self.handler.lock() {
+            for intent_id in &remaining_ids {
+                h.abandon_inflight_dispatch(intent_id);
+            }
+        }
     }
 }
 
@@ -384,6 +444,7 @@ impl GatewayWssRuntime {
             let max_backoff = endpoint.max_backoff.max(backoff);
             let mut cap_rev = initial_capability_revision;
             let mut latest_caps: Option<(u64, Vec<&'static str>)> = None;
+            let worker_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_DISPATCHES));
 
             loop {
                 if *shutdown_rx.borrow() || control_for_task.is_stopped_or_revoked() {
@@ -582,12 +643,18 @@ impl GatewayWssRuntime {
 
                 observer(WssRuntimeEvent::Connected { epoch, generation });
 
-                // Inner authenticated session loop.
+                // Inner authenticated session loop with separated bounded DISPATCH workers.
+                // Receive loop NEVER blocks on dispatch execution, so STOP/REVOKE/PAUSE/Heartbeat/
+                // RECEIPT_QUERY/Disconnect are always processed promptly.
                 let hb_interval = endpoint.effective_heartbeat_interval();
                 let mut last_hb = Instant::now();
                 let mut hb_pending = false;
                 let mut terminal_stop = false;
                 let disconnect_reason: String;
+
+                let (worker_done_tx, mut worker_done_rx) =
+                    mpsc::channel::<WorkerCompletion>(MAX_INFLIGHT_DISPATCHES * 2);
+                let mut inflight_guard = InflightCleanupGuard::new(Arc::clone(&handler));
 
                 loop {
                     if *shutdown_rx.borrow() {
@@ -661,32 +728,141 @@ impl GatewayWssRuntime {
                                 break;
                             }
                         }
+                        Some(done) = worker_done_rx.recv() => {
+                            inflight_guard.intents.remove(done.prepared.tool_intent_id());
+                            if done.generation != generation {
+                                let stale_id = done.prepared.tool_intent_id().to_owned();
+                                run_handler_sync(|| {
+                                    if let Ok(mut h) = handler.lock() {
+                                        h.abandon_inflight_dispatch(&stale_id);
+                                    }
+                                });
+                                continue;
+                            }
+                            let res = run_handler_sync(|| {
+                                let Ok(mut h) = handler.lock() else {
+                                    return serde_json::json!({
+                                        "version": "1.2",
+                                        "kind": "DISPATCH_RESULT",
+                                        "dispatchId": done.prepared.dispatch_id(),
+                                        "toolIntentId": done.prepared.tool_intent_id(),
+                                        "status": "UNKNOWN",
+                                        "error": "DISPATCH_HANDLER_POISONED",
+                                    });
+                                };
+                                h.finalize_prepared_dispatch(
+                                    session.identity(),
+                                    *done.prepared,
+                                    done.result,
+                                    generation,
+                                )
+                            });
+                            let status = res
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("UNKNOWN")
+                                .to_string();
+                            if let Err(err) = session.send_dispatch_result(&res).await {
+                                disconnect_reason = format!("DISPATCH_RESULT_SEND_FAILED:{err:?}");
+                                break;
+                            }
+                            observer(WssRuntimeEvent::DispatchProcessed { epoch, status });
+                        }
                         inbound = session.receive_inbound_with_timeout(POLL_TICK) => {
                             match inbound {
                                 Ok(Some(InboundSessionMessage::Dispatch(env))) => {
-                                    let res = run_handler_sync(|| {
+                                    let dispatch_id = env
+                                        .get("dispatchId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let tool_intent_id = env
+                                        .get("toolIntentId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_owned();
+
+                                    let Ok(permit) = Arc::clone(&worker_sem).try_acquire_owned() else {
+                                        let busy = serde_json::json!({
+                                            "version": "1.2",
+                                            "kind": "DISPATCH_RESULT",
+                                            "dispatchId": dispatch_id,
+                                            "toolIntentId": tool_intent_id,
+                                            "status": "REJECTED_PRE_SEND",
+                                            "error": "DISPATCH_CONCURRENCY_LIMIT_EXCEEDED",
+                                        });
+                                        if let Err(err) = session.send_dispatch_result(&busy).await {
+                                            disconnect_reason = format!("DISPATCH_RESULT_SEND_FAILED:{err:?}");
+                                            break;
+                                        }
+                                        observer(WssRuntimeEvent::DispatchProcessed {
+                                            epoch,
+                                            status: "REJECTED_PRE_SEND".to_string(),
+                                        });
+                                        continue;
+                                    };
+
+                                    let prep = run_handler_sync(|| {
                                         let Ok(mut h) = handler.lock() else {
-                                            return serde_json::json!({
+                                            return DispatchPrepOutcome::Immediate(serde_json::json!({
                                                 "version": "1.2",
                                                 "kind": "DISPATCH_RESULT",
-                                                "dispatchId": env.get("dispatchId").and_then(|v| v.as_str()).unwrap_or(""),
-                                                "toolIntentId": env.get("toolIntentId").and_then(|v| v.as_str()).unwrap_or(""),
-                                                "status": "FAILED",
+                                                "dispatchId": dispatch_id,
+                                                "toolIntentId": tool_intent_id,
+                                                "status": "UNKNOWN",
                                                 "error": "DISPATCH_HANDLER_POISONED",
-                                            });
+                                            }));
                                         };
-                                        h.handle_dispatch(session.identity(), &env, now_ms())
+                                        h.prepare_dispatch(session.identity(), &env, now_ms())
                                     });
-                                    let status = res
-                                        .get("status")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("UNKNOWN")
-                                        .to_string();
-                                    if let Err(err) = session.send_dispatch_result(&res).await {
-                                        disconnect_reason = format!("DISPATCH_RESULT_SEND_FAILED:{err:?}");
-                                        break;
+
+                                    match prep {
+                                        DispatchPrepOutcome::Immediate(res) => {
+                                            drop(permit);
+                                            let status = res
+                                                .get("status")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("UNKNOWN")
+                                                .to_string();
+                                            if let Err(err) = session.send_dispatch_result(&res).await {
+                                                disconnect_reason = format!("DISPATCH_RESULT_SEND_FAILED:{err:?}");
+                                                break;
+                                            }
+                                            observer(WssRuntimeEvent::DispatchProcessed { epoch, status });
+                                        }
+                                        DispatchPrepOutcome::Admitted(prepared) => {
+                                            let started_dispatch_id = prepared.dispatch_id().to_owned();
+                                            let started_intent_id = prepared.tool_intent_id().to_owned();
+                                            inflight_guard.intents.insert(
+                                                started_intent_id.clone(),
+                                                prepared.cancel_token(),
+                                            );
+                                            observer(WssRuntimeEvent::DispatchStarted {
+                                                epoch,
+                                                dispatch_id: started_dispatch_id,
+                                                tool_intent_id: started_intent_id,
+                                            });
+                                            let tx = worker_done_tx.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                let result = std::panic::catch_unwind(
+                                                    std::panic::AssertUnwindSafe(|| {
+                                                        execute_prepared_dispatch(&prepared)
+                                                    }),
+                                                )
+                                                .unwrap_or_else(|_| {
+                                                    Err(crate::authority_gate::GateError::DriverUnknown(
+                                                        "DISPATCH_WORKER_PANICKED".into(),
+                                                    ))
+                                                });
+                                                let _ = tx.blocking_send(WorkerCompletion {
+                                                    generation,
+                                                    prepared,
+                                                    result,
+                                                    _permit: permit,
+                                                });
+                                            });
+                                        }
                                     }
-                                    observer(WssRuntimeEvent::DispatchProcessed { epoch, status });
                                 }
                                 Ok(Some(InboundSessionMessage::ReceiptQuery { tool_intent_id })) => {
                                     let res = run_handler_sync(|| {
@@ -696,6 +872,7 @@ impl GatewayWssRuntime {
                                                 "kind": "RECEIPT_RESULT",
                                                 "toolIntentId": tool_intent_id,
                                                 "sent": false,
+                                                "status": "UNKNOWN",
                                             });
                                         };
                                         h.handle_receipt_query(&tool_intent_id)
@@ -714,9 +891,12 @@ impl GatewayWssRuntime {
                                 Ok(Some(InboundSessionMessage::Control { action })) => {
                                     match action.as_str() {
                                         "REVOKE" => {
+                                            for tok in inflight_guard.intents.values() {
+                                                tok.cancel();
+                                            }
                                             control_for_task.trigger_revoke();
                                             run_handler_sync(|| {
-                                                if let Ok(mut h) = handler.try_lock() {
+                                                if let Ok(mut h) = handler.lock() {
                                                     h.trigger_revoke();
                                                 }
                                             });
@@ -729,9 +909,12 @@ impl GatewayWssRuntime {
                                             break;
                                         }
                                         "STOP" => {
+                                            for tok in inflight_guard.intents.values() {
+                                                tok.cancel();
+                                            }
                                             control_for_task.trigger_local_stop();
                                             run_handler_sync(|| {
-                                                if let Ok(mut h) = handler.try_lock() {
+                                                if let Ok(mut h) = handler.lock() {
                                                     h.trigger_local_stop();
                                                 }
                                             });
@@ -744,9 +927,12 @@ impl GatewayWssRuntime {
                                             break;
                                         }
                                         "PAUSE" => {
+                                            for tok in inflight_guard.intents.values() {
+                                                tok.cancel();
+                                            }
                                             control_for_task.set_paused(true);
                                             let caps = run_handler_sync(|| {
-                                                if let Ok(mut h) = handler.try_lock() {
+                                                if let Ok(mut h) = handler.lock() {
                                                     h.set_paused(true);
                                                     h.advertised_capabilities()
                                                 } else {
@@ -773,14 +959,51 @@ impl GatewayWssRuntime {
                     }
                 }
 
-                // Always clean up socket & cancel in-flight native work on disconnect.
-                session.close().await;
+                // Always clean up socket, cancel all in-flight workers, and drain/reclaim them
+                // so LocalJournal transitions every interrupted InFlight intent to Unknown.
+                for tok in inflight_guard.intents.values() {
+                    tok.cancel();
+                }
                 control_for_task.trigger_disconnect();
+                session.close().await;
                 run_handler_sync(|| {
-                    if let Ok(mut h) = handler.try_lock() {
+                    if let Ok(mut h) = handler.lock() {
                         h.trigger_disconnect();
                     }
                 });
+                if !inflight_guard.intents.is_empty() {
+                    let drain_deadline = tokio::time::Instant::now() + WORKER_DRAIN_TIMEOUT;
+                    while !inflight_guard.intents.is_empty() {
+                        let remaining = drain_deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(remaining, worker_done_rx.recv()).await {
+                            Ok(Some(done)) => {
+                                let intent_id = done.prepared.tool_intent_id().to_owned();
+                                inflight_guard.intents.remove(&intent_id);
+                                run_handler_sync(|| {
+                                    if let Ok(mut h) = handler.lock() {
+                                        h.abandon_inflight_dispatch(&intent_id);
+                                    }
+                                });
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    if !inflight_guard.intents.is_empty() {
+                        let remaining_ids: Vec<String> = inflight_guard.intents.keys().cloned().collect();
+                        run_handler_sync(|| {
+                            if let Ok(mut h) = handler.lock() {
+                                for intent_id in &remaining_ids {
+                                    h.abandon_inflight_dispatch(intent_id);
+                                }
+                            }
+                        });
+                        inflight_guard.intents.clear();
+                    }
+                }
                 observer(WssRuntimeEvent::Disconnected {
                     epoch,
                     reason: disconnect_reason.clone(),
