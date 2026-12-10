@@ -38,6 +38,7 @@ ALLOWED_CAPABILITY_KINDS = frozenset(
         "chrome_action",
         "build_recipe",
         "android_adb",
+        "workspace_read_native",
     }
 )
 
