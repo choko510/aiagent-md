@@ -79,8 +79,14 @@ impl DesktopAgentLaunchMode {
     pub const fn label(self, locale: UiLocale) -> &'static str {
         match self {
             Self::UiOnly => locale.text("UI Only (Agent Off)", "UIのみ（エージェント停止）"),
-            Self::Unified => locale.text("Unified (UI + Local Agent)", "統合モード（UI + ローカルエージェント）"),
-            Self::Headless => locale.text("Headless (Background Service)", "ヘッドレス（バックグラウンド）"),
+            Self::Unified => locale.text(
+                "Unified (UI + Local Agent)",
+                "統合モード（UI + ローカルエージェント）",
+            ),
+            Self::Headless => locale.text(
+                "Headless (Background Service)",
+                "ヘッドレス（バックグラウンド）",
+            ),
         }
     }
 }
@@ -270,7 +276,10 @@ impl AccountOriginBinding {
     #[must_use]
     pub fn check_mismatch(&self) -> Option<AccountOriginMismatch> {
         let account_mismatch = match (
-            self.ui_account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            self.ui_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             self.agent_registered_owner
                 .as_deref()
                 .map(str::trim)
@@ -342,8 +351,8 @@ impl LocalConnectionDraft {
         let pin = if pin_trimmed.is_empty() {
             None
         } else {
-            let valid_hex = pin_trimmed.len() == 64
-                && pin_trimmed.chars().all(|c| c.is_ascii_hexdigit());
+            let valid_hex =
+                pin_trimmed.len() == 64 && pin_trimmed.chars().all(|c| c.is_ascii_hexdigit());
             if !valid_hex {
                 return Err(
                     "ca_pin_sha256 must be empty or exactly 64 hexadecimal characters.".to_string(),
@@ -1394,7 +1403,8 @@ impl DevicePanelState {
             DevicePanelAction::OpenSession => {
                 self.ipc_connect_attempted = true;
                 self.inline_error_message = None;
-                self.inline_status_message = Some("Local IPC session handshake requested.".to_string());
+                self.inline_status_message =
+                    Some("Local IPC session handshake requested.".to_string());
             }
             DevicePanelAction::RefreshSnapshot
             | DevicePanelAction::StartPairing { .. }
@@ -1535,11 +1545,27 @@ pub fn render_device_panel_with_platform(
     ui.horizontal_wrapped(|ui| {
         for (tab, en, ja) in [
             (DeviceSubTab::Status, "Status & Pairing", "状態・ペアリング"),
-            (DeviceSubTab::Permissions, "Permissions & Policy", "権限・ポリシー"),
-            (DeviceSubTab::NativeExec, "Native Exec & Cache", "Native Exec・キャッシュ"),
-            (DeviceSubTab::Journal, "Audit & Operations", "監査ログ・操作履歴"),
+            (
+                DeviceSubTab::Permissions,
+                "Permissions & Policy",
+                "権限・ポリシー",
+            ),
+            (
+                DeviceSubTab::NativeExec,
+                "Native Exec & Cache",
+                "Native Exec・キャッシュ",
+            ),
+            (
+                DeviceSubTab::Journal,
+                "Audit & Operations",
+                "監査ログ・操作履歴",
+            ),
             (DeviceSubTab::Lifecycle, "Lifecycle Mode", "起動モード"),
-            (DeviceSubTab::RemotePcs, "Remote Windows PCs", "リモートPC管理"),
+            (
+                DeviceSubTab::RemotePcs,
+                "Remote Windows PCs",
+                "リモートPC管理",
+            ),
         ] {
             let label = locale.text(en, ja);
             let resp = ui.selectable_label(state.active_tab == tab, label);
@@ -1560,11 +1586,7 @@ pub fn render_device_panel_with_platform(
                 .color(Color32::from_rgb(220, 72, 72)),
         );
     } else if let Some(msg) = &state.inline_status_message {
-        ui.label(
-            RichText::new(msg)
-                .size(12.0)
-                .color(to_color32(pal.muted)),
-        );
+        ui.label(RichText::new(msg).size(12.0).color(to_color32(pal.muted)));
     }
 
     let local_blocked = mismatch.is_some() || !state.launch_mode.should_connect_ipc();
@@ -1624,10 +1646,7 @@ pub fn render_device_panel_with_platform(
                 ui.label(body);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(locale.text("Confirm", "実行する"))
-                        .clicked()
-                    {
+                    if ui.button(locale.text("Confirm", "実行する")).clicked() {
                         match kind {
                             DestructiveConfirmKind::Unpair => {
                                 telemetry.actions.push(DevicePanelAction::UnpairDevice);
@@ -1780,9 +1799,11 @@ fn render_local_status_and_pairing_tab(
                     )
                     .clicked()
                 {
-                    telemetry.actions.push(DevicePanelAction::EmergencyStopLocal {
-                        reason: "device_panel_emergency_stop".to_string(),
-                    });
+                    telemetry
+                        .actions
+                        .push(DevicePanelAction::EmergencyStopLocal {
+                            reason: "device_panel_emergency_stop".to_string(),
+                        });
                 }
                 if ui
                     .add_enabled(
@@ -1851,11 +1872,13 @@ fn render_local_status_and_pairing_tab(
                 match state.connection_draft.validate() {
                     Ok((ep, pin)) => {
                         state.connection_draft.validation_error = None;
-                        telemetry.actions.push(DevicePanelAction::ConfigureConnection {
-                            server_wss_endpoint: ep,
-                            ca_pin_sha256: pin,
-                            auto_reconnect: state.connection_draft.auto_reconnect,
-                        });
+                        telemetry
+                            .actions
+                            .push(DevicePanelAction::ConfigureConnection {
+                                server_wss_endpoint: ep,
+                                ca_pin_sha256: pin,
+                                auto_reconnect: state.connection_draft.auto_reconnect,
+                            });
                     }
                     Err(err) => {
                         state.connection_draft.validation_error = Some(err);
@@ -1913,7 +1936,11 @@ fn render_local_status_and_pairing_tab(
                         .clone()
                         .unwrap_or_default();
                     telemetry.actions.push(DevicePanelAction::StartPairing {
-                        gateway_url: state.connection_draft.server_wss_endpoint.trim().to_string(),
+                        gateway_url: state
+                            .connection_draft
+                            .server_wss_endpoint
+                            .trim()
+                            .to_string(),
                         account_scope,
                     });
                 }
@@ -1950,8 +1977,10 @@ fn render_local_permissions_tab(
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.label(
-                RichText::new(locale.text("Local Policy & Allowlists", "ローカルポリシー・許可リスト"))
-                    .strong(),
+                RichText::new(
+                    locale.text("Local Policy & Allowlists", "ローカルポリシー・許可リスト"),
+                )
+                .strong(),
             );
             ui.label(locale.text(
                 "Allowed Workspaces (comma or newline separated):",
@@ -1999,13 +2028,15 @@ fn render_local_permissions_tab(
                 )
                 .clicked()
             {
-                telemetry.actions.push(DevicePanelAction::ConfigureLocalPolicy {
-                    workspaces: state.policy_draft.parsed_workspaces(),
-                    desktop_apps: state.policy_draft.parsed_desktop_apps(),
-                    browser_origins: state.policy_draft.parsed_browser_origins(),
-                    allow_screen_capture_opt_in: state.policy_draft.allow_screen_capture_opt_in,
-                    allow_desktop_input_opt_in: state.policy_draft.allow_desktop_input_opt_in,
-                });
+                telemetry
+                    .actions
+                    .push(DevicePanelAction::ConfigureLocalPolicy {
+                        workspaces: state.policy_draft.parsed_workspaces(),
+                        desktop_apps: state.policy_draft.parsed_desktop_apps(),
+                        browser_origins: state.policy_draft.parsed_browser_origins(),
+                        allow_screen_capture_opt_in: state.policy_draft.allow_screen_capture_opt_in,
+                        allow_desktop_input_opt_in: state.policy_draft.allow_desktop_input_opt_in,
+                    });
             }
         });
 }
@@ -2035,7 +2066,10 @@ fn render_native_exec_tab(
             );
             ui.checkbox(
                 &mut state.native_exec_draft.enabled,
-                locale.text("Enable Native Exec workspace fence", "Native Exec ワークスペース制限を有効化"),
+                locale.text(
+                    "Enable Native Exec workspace fence",
+                    "Native Exec ワークスペース制限を有効化",
+                ),
             );
             ui.horizontal(|ui| {
                 ui.label(locale.text("Workspace Root:", "ワークスペースルート:"));
@@ -2046,33 +2080,49 @@ fn render_native_exec_tab(
             });
             ui.checkbox(
                 &mut state.native_exec_draft.cache_enabled,
-                locale.text("Enable sharded file cache", "シャードファイルキャッシュを有効化"),
+                locale.text(
+                    "Enable sharded file cache",
+                    "シャードファイルキャッシュを有効化",
+                ),
             );
             ui.checkbox(
                 &mut state.native_exec_draft.watch_filesystem,
-                locale.text("Watch filesystem for cache invalidation", "キャッシュ無効化のためファイル変更を監視"),
+                locale.text(
+                    "Watch filesystem for cache invalidation",
+                    "キャッシュ無効化のためファイル変更を監視",
+                ),
             );
             ui.horizontal(|ui| {
                 ui.label(locale.text("Max Cache Entries:", "最大キャッシュ件数:"));
-                ui.add(egui::DragValue::new(&mut state.native_exec_draft.cache_max_entries).range(64..=65536));
+                ui.add(
+                    egui::DragValue::new(&mut state.native_exec_draft.cache_max_entries)
+                        .range(64..=65536),
+                );
                 ui.label(locale.text("Max Cache (MB):", "最大キャッシュ(MB):"));
-                ui.add(egui::DragValue::new(&mut state.native_exec_draft.cache_max_bytes_mb).range(16..=4096));
+                ui.add(
+                    egui::DragValue::new(&mut state.native_exec_draft.cache_max_bytes_mb)
+                        .range(16..=4096),
+                );
             });
             if ui
                 .add_enabled(
                     !local_blocked,
-                    egui::Button::new(locale.text("Save Native Exec Config", "Native Exec設定を保存")),
+                    egui::Button::new(
+                        locale.text("Save Native Exec Config", "Native Exec設定を保存"),
+                    ),
                 )
                 .clicked()
             {
-                telemetry.actions.push(DevicePanelAction::ConfigureNativeExec {
-                    enabled: state.native_exec_draft.enabled,
-                    workspace_root: state.native_exec_draft.workspace_root.trim().to_string(),
-                    cache_enabled: state.native_exec_draft.cache_enabled,
-                    cache_max_entries: state.native_exec_draft.cache_max_entries,
-                    cache_max_bytes_mb: state.native_exec_draft.cache_max_bytes_mb,
-                    watch_filesystem: state.native_exec_draft.watch_filesystem,
-                });
+                telemetry
+                    .actions
+                    .push(DevicePanelAction::ConfigureNativeExec {
+                        enabled: state.native_exec_draft.enabled,
+                        workspace_root: state.native_exec_draft.workspace_root.trim().to_string(),
+                        cache_enabled: state.native_exec_draft.cache_enabled,
+                        cache_max_entries: state.native_exec_draft.cache_max_entries,
+                        cache_max_bytes_mb: state.native_exec_draft.cache_max_bytes_mb,
+                        watch_filesystem: state.native_exec_draft.watch_filesystem,
+                    });
             }
         });
 }
@@ -2096,8 +2146,11 @@ fn render_journal_and_ops_tab(
     );
     if state.in_flight_ops.is_empty() {
         ui.label(
-            RichText::new(locale.text("No active or UNKNOWN operations.", "進行中またはUNKNOWN操作はありません。"))
-                .color(to_color32(pal.muted)),
+            RichText::new(locale.text(
+                "No active or UNKNOWN operations.",
+                "進行中またはUNKNOWN操作はありません。",
+            ))
+            .color(to_color32(pal.muted)),
         );
     } else {
         let ops_snapshot = state.in_flight_ops.clone();
@@ -2109,13 +2162,21 @@ fn render_journal_and_ops_tab(
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("[{:?}] {} ({})", op.state, op.operation, op.op_id)).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "[{:?}] {} ({})",
+                                op.state, op.operation, op.op_id
+                            ))
+                            .strong(),
+                        );
                         ui.label(format!("target: {}", op.target));
                         if op.state == OperationExecutionState::Unknown {
                             if ui
                                 .add_enabled(
                                     !local_blocked,
-                                    egui::Button::new(locale.text("Confirm Applied", "適用済みとして確認")),
+                                    egui::Button::new(
+                                        locale.text("Confirm Applied", "適用済みとして確認"),
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -2127,7 +2188,9 @@ fn render_journal_and_ops_tab(
                             if ui
                                 .add_enabled(
                                     !local_blocked,
-                                    egui::Button::new(locale.text("Confirm Not Applied", "未適用として確認")),
+                                    egui::Button::new(
+                                        locale.text("Confirm Not Applied", "未適用として確認"),
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -2214,11 +2277,13 @@ fn render_lifecycle_tab(
                 )
                 .clicked()
             {
-                telemetry.actions.push(DevicePanelAction::ConfigureLifecycle {
-                    mode,
-                    keep_in_tray_on_close: tray,
-                    autostart_on_login: autostart,
-                });
+                telemetry
+                    .actions
+                    .push(DevicePanelAction::ConfigureLifecycle {
+                        mode,
+                        keep_in_tray_on_close: tray,
+                        autostart_on_login: autostart,
+                    });
             }
         });
 }

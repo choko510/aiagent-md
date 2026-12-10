@@ -986,7 +986,7 @@ impl DesktopAppState {
             }
             BridgeEvent::LoggedOut { .. } => {
                 self.studio_v2.purge_on_logout();
-        self.device_panel.purge_on_logout();
+                self.device_panel.purge_on_logout();
                 self.device_panel.purge_on_logout();
                 self.platform_v2_shell.form_store.clear();
                 self.platform_v2_shell.scoped_surface_states.clear();
@@ -1352,7 +1352,10 @@ impl DesktopAppState {
     }
 
     /// Invokes the Trusted Shell Emergency Stop path (fail-closed if local IPC is unreachable).
-    pub fn trigger_trusted_shell_emergency_stop(&mut self, reason: &str) -> crate::device_panel::LocalStopStatus {
+    pub fn trigger_trusted_shell_emergency_stop(
+        &mut self,
+        reason: &str,
+    ) -> crate::device_panel::LocalStopStatus {
         self.bridge.send(BridgeCommand::CloseChannelSse);
         let outcome = self.device_panel.trigger_trusted_shell_local_stop(reason);
         match &outcome {

@@ -166,11 +166,10 @@ pub enum UntrustedReadOnlyQuery {
 /// Parses an untrusted JSON message (e.g., from an extension, customization, or LLM output).
 /// Always rejects any privileged command or forged token field with `BridgeError::UntrustedCallerAttempt`.
 pub fn parse_untrusted_query(json_payload: &str) -> Result<UntrustedReadOnlyQuery, BridgeError> {
-    let raw: serde_json::Value = serde_json::from_str(json_payload).map_err(|err| {
-        BridgeError::UntrustedCallerAttempt {
+    let raw: serde_json::Value =
+        serde_json::from_str(json_payload).map_err(|err| BridgeError::UntrustedCallerAttempt {
             action: format!("rejected malformed untrusted payload: {err}"),
-        }
-    })?;
+        })?;
     let Some(obj) = raw.as_object() else {
         return Err(BridgeError::UntrustedCallerAttempt {
             action: "untrusted payload must be a JSON object".to_string(),

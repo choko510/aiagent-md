@@ -2,15 +2,15 @@ use crate::sync::LiveSyncPayload;
 use client_core::{
     Action, ActivityBadgeCounts as CoreActivityBadgeCounts, ActivityItem, ActivityItemKind,
     AuthMode, Capabilities, ChannelSummary, ChatMessage, DeliveryStatus, KeysetPageInfo,
-    MessageRole, NoteSummary, PersonalChatSummary, SpaceSummary, SseEventKind, SseIncomingEvent,
-    RemoteDeviceCapabilities, RemoteDeviceConsent, RemoteDeviceDetail, RemoteDeviceDispatch,
-    RemoteDevicePairingSession, RemoteDeviceSummary, StudioPackageKind, StudioReleaseRecord,
+    MessageRole, NoteSummary, PersonalChatSummary, RemoteDeviceCapabilities, RemoteDeviceConsent,
+    RemoteDeviceDetail, RemoteDeviceDispatch, RemoteDevicePairingSession, RemoteDeviceSummary,
+    SpaceSummary, SseEventKind, SseIncomingEvent, StudioPackageKind, StudioReleaseRecord,
     StudioReleaseStatus, ThreadSummary,
 };
 use client_transport::{
-    ActivityItemDto, ActivityResponseDto, ChannelDto, ChatSseEvent, MessageDto, MessagePageInfoDto,
-    DeviceCapabilitiesDto, DeviceConsentDto, DeviceDetailResponseDto, DeviceDispatchDto,
-    DevicePairStartResponseDto, DeviceSummaryDto, NoteDto, PersonalChatDto, SpaceDto,
+    ActivityItemDto, ActivityResponseDto, ChannelDto, ChatSseEvent, DeviceCapabilitiesDto,
+    DeviceConsentDto, DeviceDetailResponseDto, DeviceDispatchDto, DevicePairStartResponseDto,
+    DeviceSummaryDto, MessageDto, MessagePageInfoDto, NoteDto, PersonalChatDto, SpaceDto,
     StudioReleaseDto, ThreadDto,
 };
 use client_ui_model::validate_surface_value;
@@ -336,7 +336,8 @@ pub fn dto_to_core_device_consent(dto: &DeviceConsentDto) -> RemoteDeviceConsent
     RemoteDeviceConsent {
         capability_kind: dto.capability_kind.clone(),
         granted: dto.granted,
-        target_scope_json: serde_json::to_string(&dto.target_scope).unwrap_or_else(|_| "{}".to_owned()),
+        target_scope_json: serde_json::to_string(&dto.target_scope)
+            .unwrap_or_else(|_| "{}".to_owned()),
         consent_version: dto.consent_version,
         expires_at: dto.expires_at.clone(),
         revoked_at: dto.revoked_at.clone(),
@@ -364,7 +365,11 @@ pub fn dto_to_core_device_dispatch(dto: &DeviceDispatchDto) -> RemoteDeviceDispa
 pub fn dto_to_core_device_detail(dto: &DeviceDetailResponseDto) -> RemoteDeviceDetail {
     RemoteDeviceDetail {
         device: dto_to_core_device_summary(&dto.device),
-        consents: dto.consents.iter().map(dto_to_core_device_consent).collect(),
+        consents: dto
+            .consents
+            .iter()
+            .map(dto_to_core_device_consent)
+            .collect(),
         dispatches: dto
             .dispatches
             .iter()

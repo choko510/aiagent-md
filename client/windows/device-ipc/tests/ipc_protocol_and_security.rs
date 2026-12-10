@@ -233,11 +233,11 @@ fn sensitive_secrets_nonces_and_pairing_codes_are_redacted_in_debug_and_display(
             !out.contains("SUPER-SECRET-PAIRING-998877"),
             "pairing code leaked in: {out}"
         );
+        assert!(!out.contains("deadbeefcafebabe"), "digest leaked in: {out}");
         assert!(
-            !out.contains("deadbeefcafebabe"),
-            "digest leaked in: {out}"
+            out.contains("REDACTED"),
+            "expected REDACTED marker in: {out}"
         );
-        assert!(out.contains("REDACTED"), "expected REDACTED marker in: {out}");
     }
 }
 
@@ -284,13 +284,21 @@ fn handshake_restores_snapshot_and_enforces_version_pid_and_challenge_binding() 
 
     let mut session = IpcClientSession::connect(client_ep, 4001, true, "acct-primary", 16)
         .expect("handshake should succeed");
-    assert_eq!(session.latest_snapshot().snapshot_seq, expected_snap.snapshot_seq);
+    assert_eq!(
+        session.latest_snapshot().snapshot_seq,
+        expected_snap.snapshot_seq
+    );
     assert_eq!(session.latest_snapshot().device_id, expected_snap.device_id);
     assert!(session.lease().is_some());
     assert_eq!(session.server_pid(), 9001);
 
     let resp = session
-        .send_command("req-1", IpcCommand::Ping { client_epoch_ms: 10_500 })
+        .send_command(
+            "req-1",
+            IpcCommand::Ping {
+                client_epoch_ms: 10_500,
+            },
+        )
         .unwrap();
     assert!(matches!(
         resp.result,
@@ -313,7 +321,10 @@ fn version_mismatch_and_tampered_handshake_ack_are_rejected() {
     };
     assert!(matches!(
         validate_handshake_hello(&bad_hello, 100),
-        Err(IpcError::VersionMismatch { client: 2, server: 1 })
+        Err(IpcError::VersionMismatch {
+            client: 2,
+            server: 1
+        })
     ));
 
     // Spoofed PID in handshake
@@ -338,8 +349,15 @@ fn version_mismatch_and_tampered_handshake_ack_are_rejected() {
         account_scope: "acct".to_string(),
     };
     let mut leases = LeaseManager::default();
-    let (mut ack, _) =
-        accept_handshake(&valid_hello, 100, 200, &mut leases, sample_snapshot(), 1_000).unwrap();
+    let (mut ack, _) = accept_handshake(
+        &valid_hello,
+        100,
+        200,
+        &mut leases,
+        sample_snapshot(),
+        1_000,
+    )
+    .unwrap();
     ack.challenge_digest = RedactedString::new("00000000000000000000000000000000");
     assert!(matches!(
         verify_handshake_ack(&valid_hello, &ack, 200),
@@ -347,8 +365,15 @@ fn version_mismatch_and_tampered_handshake_ack_are_rejected() {
     ));
 
     // Server version mismatch in HandshakeAck
-    let (mut ack_ver, _) =
-        accept_handshake(&valid_hello, 100, 200, &mut leases, sample_snapshot(), 1_000).unwrap();
+    let (mut ack_ver, _) = accept_handshake(
+        &valid_hello,
+        100,
+        200,
+        &mut leases,
+        sample_snapshot(),
+        1_000,
+    )
+    .unwrap();
     ack_ver.protocol_version = 99;
     assert!(matches!(
         verify_handshake_ack(&valid_hello, &ack_ver, 200),

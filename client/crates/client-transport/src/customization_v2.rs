@@ -738,9 +738,7 @@ pub fn verify_capability_receipt_json(
                         if code >= 400 {
                             return Ok(VerifiedCapabilityReceiptOutcome::CommittedFailure {
                                 http_status: Some(code),
-                                reason: format!(
-                                    "receipt reported terminal failure HTTP {code}"
-                                ),
+                                reason: format!("receipt reported terminal failure HTTP {code}"),
                             });
                         }
                         if !(200..=299).contains(&code) {
@@ -776,7 +774,9 @@ pub fn verify_capability_receipt_json(
         "OUTCOME_UNKNOWN" => Ok(VerifiedCapabilityReceiptOutcome::OutcomeUnknown {
             reason: "receipt status is OUTCOME_UNKNOWN".to_string(),
         }),
-        "NOT_FOUND" | "EXPIRED" => Ok(VerifiedCapabilityReceiptOutcome::NotFoundOrExpired { status }),
+        "NOT_FOUND" | "EXPIRED" => {
+            Ok(VerifiedCapabilityReceiptOutcome::NotFoundOrExpired { status })
+        }
         other => Err(format!("unrecognized receipt status '{other}'")),
     }
 }
@@ -983,9 +983,7 @@ pub fn validate_v2_capability_2xx_response(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "capability-execute 2xx response missing extensionId identity".to_owned()
-        })?;
+        .ok_or_else(|| "capability-execute 2xx response missing extensionId identity".to_owned())?;
     if resp_ext != expected_extension_id.trim() {
         return Err(format!(
             "capability-execute 2xx response extensionId mismatch (expected '{}', got '{resp_ext}')",
@@ -1009,7 +1007,9 @@ pub fn validate_v2_capability_2xx_response(
     }
 
     if is_side_effect
-        && let Some(expected_op) = expected_operation_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(expected_op) = expected_operation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         let resp_op = obj
             .get("operationId")

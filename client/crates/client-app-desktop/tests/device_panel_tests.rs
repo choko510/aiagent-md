@@ -2,8 +2,8 @@ use client_app_desktop::cli::CliConfig;
 use client_app_desktop::device_panel::{
     AuditLogEntryView, DesktopAgentLaunchMode, DevicePanelAction, DevicePanelState, DeviceSubTab,
     DeviceUiEvent, DeviceUiSnapshotEvent, InFlightOperationView, LEGACY_CONTROL_PARITY_TABLE,
-    LocalConnectionDraft, LocalDeviceStatusBadge, OperationExecutionState,
-    RemoteDevicesViewModel, UNREACHABLE_STOP_WARNING_EN, UNREACHABLE_STOP_WARNING_JA, UiLocale,
+    LocalConnectionDraft, LocalDeviceStatusBadge, OperationExecutionState, RemoteDevicesViewModel,
+    UNREACHABLE_STOP_WARNING_EN, UNREACHABLE_STOP_WARNING_JA, UiLocale,
     render_device_panel_with_platform,
 };
 use client_app_desktop::fonts::LoadedFontInfo;
@@ -168,12 +168,14 @@ fn trusted_shell_local_stop_cannot_be_hidden_and_fails_closed_when_unreachable()
         "device_stop_bar",
         "emergency_stop_button",
     ] {
-        let res = app.platform_v2_shell.apply_host_mutation(DesktopHostMutation {
-            extension_id: "untrusted.ext".to_string(),
-            target_anchor: protected_anchor.to_string(),
-            op: DesktopHostMutationOp::Hide,
-            label: None,
-        });
+        let res = app
+            .platform_v2_shell
+            .apply_host_mutation(DesktopHostMutation {
+                extension_id: "untrusted.ext".to_string(),
+                target_anchor: protected_anchor.to_string(),
+                op: DesktopHostMutationOp::Hide,
+                label: None,
+            });
         assert!(
             res.is_err(),
             "Customization V2 must reject hiding '{protected_anchor}'"

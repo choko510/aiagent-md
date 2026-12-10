@@ -10,7 +10,9 @@
 //! - Pushes sequenced `IpcEventEnvelope` notifications (`SnapshotUpdated`, `AuditLogAppended`,
 //!   `ConnectionStateChanged`, `LeaseChanged`, `PendingUnknownOpResolved`).
 
-use crate::dto::{LocalPolicyInput, NativeExecConfigInput, ScopeBindingKey, ServiceError, StartupPreferences};
+use crate::dto::{
+    LocalPolicyInput, NativeExecConfigInput, ScopeBindingKey, ServiceError, StartupPreferences,
+};
 use crate::lifecycle::{InteractiveSessionGuard, LifecycleManager};
 use crate::service::DeviceService;
 use crate::store::{validate_wss_endpoint, DEFAULT_UNCONNECTED_ENDPOINT};
@@ -187,11 +189,7 @@ impl DeviceIpcServer {
     pub fn build_snapshot(&self, now_ms: u64) -> DeviceStatusSnapshot {
         let seq = self.snapshot_seq.fetch_add(1, Ordering::SeqCst);
         let svc_snap = self.service.snapshot().ok();
-        let lifecycle_mode = self
-            .lifecycle
-            .lock()
-            .map(|l| l.mode())
-            .unwrap_or_default();
+        let lifecycle_mode = self.lifecycle.lock().map(|l| l.mode()).unwrap_or_default();
         let active_lease = self
             .lease_manager
             .lock()
@@ -220,21 +218,24 @@ impl DeviceIpcServer {
 
         match svc_snap {
             Some(snap) => {
-                let connection_state = if snap.stopped || snap.revoked || self.emergency_stop.is_triggered() {
-                    DeviceConnectionState::Stopped
-                } else if snap.connection == "JOURNAL_UNAVAILABLE" {
-                    DeviceConnectionState::Error
-                } else if snap.connection == "ONLINE_AUTHENTICATED" || snap.connection == "ONLINE_MOCK" {
-                    if snap.paused {
+                let connection_state =
+                    if snap.stopped || snap.revoked || self.emergency_stop.is_triggered() {
+                        DeviceConnectionState::Stopped
+                    } else if snap.connection == "JOURNAL_UNAVAILABLE" {
+                        DeviceConnectionState::Error
+                    } else if snap.connection == "ONLINE_AUTHENTICATED"
+                        || snap.connection == "ONLINE_MOCK"
+                    {
+                        if snap.paused {
+                            DeviceConnectionState::Paused
+                        } else {
+                            DeviceConnectionState::Connected
+                        }
+                    } else if snap.paused && snap.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
                         DeviceConnectionState::Paused
                     } else {
-                        DeviceConnectionState::Connected
-                    }
-                } else if snap.paused && snap.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
-                    DeviceConnectionState::Paused
-                } else {
-                    DeviceConnectionState::Disconnected
-                };
+                        DeviceConnectionState::Disconnected
+                    };
 
                 let pairing_state = if snap.revoked {
                     PairingState::Revoked
@@ -372,7 +373,8 @@ impl DeviceIpcServer {
                 }
             };
 
-            let (response, events) = self.handle_command_request(&req, &mut fence, verified_peer_pid);
+            let (response, events) =
+                self.handle_command_request(&req, &mut fence, verified_peer_pid);
             // Push events produced by this command before sending the CommandResponse so that
             // clients receive all side-effect notifications deterministically before observing
             // the command acknowledgement (ClientSession buffers EventPush frames until CommandResponse).
@@ -429,7 +431,11 @@ impl DeviceIpcServer {
         let preempted_lease = {
             let Ok(mut lm) = self.lease_manager.lock() else {
                 return (
-                    self.err_response(req, "LEASE_MANAGER_POISONED", "lease manager mutex poisoned"),
+                    self.err_response(
+                        req,
+                        "LEASE_MANAGER_POISONED",
+                        "lease manager mutex poisoned",
+                    ),
                     Vec::new(),
                 );
             };
@@ -467,7 +473,10 @@ impl DeviceIpcServer {
         match command {
             IpcCommand::GetSnapshot => {
                 let snap = self.build_snapshot(now_ms);
-                (CommandResult::Ok(CommandAck::Snapshot(Box::new(snap))), Vec::new())
+                (
+                    CommandResult::Ok(CommandAck::Snapshot(Box::new(snap))),
+                    Vec::new(),
+                )
             }
 
             IpcCommand::Ping { client_epoch_ms } => (
@@ -489,7 +498,12 @@ impl DeviceIpcServer {
                         self.auto_reconnect.store(*auto_reconnect, Ordering::SeqCst);
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![
-                            self.make_audit_event(now_ms, "configure_connection", "ok", gateway_url),
+                            self.make_audit_event(
+                                now_ms,
+                                "configure_connection",
+                                "ok",
+                                gateway_url,
+                            ),
                             IpcEvent::SnapshotUpdated(Box::new(snap)),
                         ];
                         (
@@ -509,7 +523,10 @@ impl DeviceIpcServer {
             } => {
                 if self.emergency_stop.is_triggered() {
                     return (
-                        self.err_result("LOCAL_STOP_OR_REVOKED", "cannot start pairing while stopped"),
+                        self.err_result(
+                            "LOCAL_STOP_OR_REVOKED",
+                            "cannot start pairing while stopped",
+                        ),
                         Vec::new(),
                     );
                 }
@@ -534,7 +551,10 @@ impl DeviceIpcServer {
                 let pairing_id = match generate_random_id("pair") {
                     Ok(id) => id,
                     Err(e) => {
-                        return (self.err_result("CSPRNG_UNAVAILABLE", e.to_string()), Vec::new());
+                        return (
+                            self.err_result("CSPRNG_UNAVAILABLE", e.to_string()),
+                            Vec::new(),
+                        );
                     }
                 };
                 let expires_at_epoch_ms = now_ms.saturating_add(PAIRING_TTL_MS);
@@ -566,7 +586,10 @@ impl DeviceIpcServer {
             } => {
                 if self.emergency_stop.is_triggered() {
                     return (
-                        self.err_result("LOCAL_STOP_OR_REVOKED", "cannot complete pairing while stopped"),
+                        self.err_result(
+                            "LOCAL_STOP_OR_REVOKED",
+                            "cannot complete pairing while stopped",
+                        ),
                         Vec::new(),
                     );
                 }
@@ -582,7 +605,10 @@ impl DeviceIpcServer {
                 let pending = {
                     let Ok(mut slot) = self.pending_pairing.lock() else {
                         return (
-                            self.err_result("PAIRING_STATE_LOCKED", "pending pairing mutex poisoned"),
+                            self.err_result(
+                                "PAIRING_STATE_LOCKED",
+                                "pending pairing mutex poisoned",
+                            ),
                             Vec::new(),
                         );
                     };
@@ -700,7 +726,12 @@ impl DeviceIpcServer {
                         }
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![
-                            self.make_audit_event(now_ms, "configure_local_policy", "ok", "policy updated"),
+                            self.make_audit_event(
+                                now_ms,
+                                "configure_local_policy",
+                                "ok",
+                                "policy updated",
+                            ),
                             IpcEvent::SnapshotUpdated(Box::new(snap)),
                         ];
                         (
@@ -737,7 +768,12 @@ impl DeviceIpcServer {
                         }
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![
-                            self.make_audit_event(now_ms, "configure_native_exec", "ok", "native exec updated"),
+                            self.make_audit_event(
+                                now_ms,
+                                "configure_native_exec",
+                                "ok",
+                                "native exec updated",
+                            ),
                             IpcEvent::SnapshotUpdated(Box::new(snap)),
                         ];
                         (
@@ -811,7 +847,12 @@ impl DeviceIpcServer {
                             state: DeviceConnectionState::Stopped,
                             reason: Some(reason.clone()),
                         });
-                        events.push(self.make_audit_event(now_ms, "emergency_stop", "stopped", reason));
+                        events.push(self.make_audit_event(
+                            now_ms,
+                            "emergency_stop",
+                            "stopped",
+                            reason,
+                        ));
                         events.push(IpcEvent::SnapshotUpdated(Box::new(snap)));
                         (
                             CommandResult::Ok(CommandAck::Stopped {
@@ -889,7 +930,10 @@ impl DeviceIpcServer {
 
             IpcCommand::ReconcileUnknown { op_id, action } => {
                 let confirmed_applied = matches!(action, ReconcileAction::MarkCompleted);
-                match self.service.confirm_unknown_intent(op_id, confirmed_applied) {
+                match self
+                    .service
+                    .confirm_unknown_intent(op_id, confirmed_applied)
+                {
                     Ok(_) => {
                         if matches!(action, ReconcileAction::AbortAndQuarantine) {
                             let _ = self.service.pause_local();
@@ -929,11 +973,16 @@ impl DeviceIpcServer {
                 };
                 match configured {
                     Ok(cfg) => {
-                        let _ = self.service.configure_startup_preferences(StartupPreferences {
-                            launch_at_login: cfg.autostart_on_login,
-                            background_resident: cfg.persist_in_background_on_ui_close
-                                || matches!(cfg.mode, aiagent_device_ipc::LifecycleMode::Headless),
-                        });
+                        let _ = self
+                            .service
+                            .configure_startup_preferences(StartupPreferences {
+                                launch_at_login: cfg.autostart_on_login,
+                                background_resident: cfg.persist_in_background_on_ui_close
+                                    || matches!(
+                                        cfg.mode,
+                                        aiagent_device_ipc::LifecycleMode::Headless
+                                    ),
+                            });
                         if !matches!(cfg.mode, aiagent_device_ipc::LifecycleMode::UiOnly) {
                             // Allowed to operate.
                         } else {
@@ -946,7 +995,10 @@ impl DeviceIpcServer {
                                 now_ms,
                                 "configure_lifecycle",
                                 "ok",
-                                &format!("mode={:?} autostart={}", cfg.mode, cfg.autostart_on_login),
+                                &format!(
+                                    "mode={:?} autostart={}",
+                                    cfg.mode, cfg.autostart_on_login
+                                ),
                             ),
                             IpcEvent::SnapshotUpdated(Box::new(snap)),
                         ];
@@ -1004,13 +1056,7 @@ impl DeviceIpcServer {
         }
     }
 
-    fn make_audit_event(
-        &self,
-        now_ms: u64,
-        action: &str,
-        outcome: &str,
-        detail: &str,
-    ) -> IpcEvent {
+    fn make_audit_event(&self, now_ms: u64, action: &str, outcome: &str, detail: &str) -> IpcEvent {
         let seq = self.snapshot_seq.load(Ordering::SeqCst);
         IpcEvent::AuditLogAppended(AuditLogEntry {
             entry_id: format!("ipc-{seq}-{now_ms}"),

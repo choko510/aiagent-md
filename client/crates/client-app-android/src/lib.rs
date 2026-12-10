@@ -3611,7 +3611,7 @@ impl AndroidAppSession {
                         "Capability receipt rejected (fail-closed): no pending receipt expectation"
                             .to_owned();
                     return Err(
-                        "capability_receipt_verification_failed:missing_expectation".to_owned(),
+                        "capability_receipt_verification_failed:missing_expectation".to_owned()
                     );
                 };
                 match client_transport::verify_capability_receipt_json(&parsed, exp_key, exp_ext) {
@@ -3652,11 +3652,9 @@ impl AndroidAppSession {
                         self.customization_v2.studio.status_message =
                             format!("Capability receipt status: OUTCOME_UNKNOWN ({reason})");
                     }
-                    Ok(
-                        client_transport::VerifiedCapabilityReceiptOutcome::NotFoundOrExpired {
-                            status,
-                        },
-                    ) => {
+                    Ok(client_transport::VerifiedCapabilityReceiptOutcome::NotFoundOrExpired {
+                        status,
+                    }) => {
                         self.last_outcome_unknown = true;
                         self.customization_v2.studio.status_message =
                             format!("Capability receipt status: {status} (locked)");
@@ -3666,9 +3664,7 @@ impl AndroidAppSession {
                         self.customization_v2.studio.status_message = format!(
                             "Capability receipt verification rejected (fail-closed): {err}"
                         );
-                        return Err(format!(
-                            "capability_receipt_verification_failed:{err}"
-                        ));
+                        return Err(format!("capability_receipt_verification_failed:{err}"));
                     }
                 }
             }

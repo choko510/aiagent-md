@@ -2528,8 +2528,13 @@ pub fn begin_v2_capability_idempotent_op(
     revocation_epoch: u64,
     payload: &serde_json::Value,
     now_ms: u64,
-) -> Result<(WorkspaceIdempotencyHandle, client_core::V2CapabilityExpectation), client_core::IdempotencyError>
-{
+) -> Result<
+    (
+        WorkspaceIdempotencyHandle,
+        client_core::V2CapabilityExpectation,
+    ),
+    client_core::IdempotencyError,
+> {
     let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
     let payload_sha256 = sha256_hex(payload_str.as_bytes());
     let base_logical_id = format!("ws:v2cap:{extension_id}:{capability_id}:{payload_sha256}");
@@ -2641,12 +2646,12 @@ pub fn classify_v2_capability_execute_response(
                 },
                 reason,
             },
-            client_transport::V2Capability409Classification::DefinitiveFailure { reason, .. } => {
-                V2CapabilityExecuteSettlementDecision::FailedDefinitive {
-                    http_status: 409,
-                    reason,
-                }
-            }
+            client_transport::V2Capability409Classification::DefinitiveFailure {
+                reason, ..
+            } => V2CapabilityExecuteSettlementDecision::FailedDefinitive {
+                http_status: 409,
+                reason,
+            },
         };
     }
 
@@ -2689,7 +2694,11 @@ pub fn apply_v2_capability_execute_response_fenced(
     now_ms: u64,
 ) -> Result<Option<String>, &'static str> {
     if !ctrl.state.session.is_authenticated()
-        || !ctrl.state.session.scope.matches_session_epoch(expected_epoch)
+        || !ctrl
+            .state
+            .session
+            .scope
+            .matches_session_epoch(expected_epoch)
     {
         return Err("stale_session_epoch");
     }
@@ -2720,7 +2729,12 @@ pub fn apply_v2_capability_execute_response_fenced(
                 .unwrap_or(&val);
             if let Some(sk) = message_scope
                 && (sk.session_epoch != ctrl.state.session.scope.session_epoch
-                    || !ctrl.state.chat.messages.iter().any(|m| m.id == sk.message_id))
+                    || !ctrl
+                        .state
+                        .chat
+                        .messages
+                        .iter()
+                        .any(|m| m.id == sk.message_id))
             {
                 return Ok(settled_id);
             }
@@ -2728,7 +2742,9 @@ pub fn apply_v2_capability_execute_response_fenced(
                 && active.operation_identity.operation_id == stable_op_id
             {
                 let active_gen = ctrl.customization_v2.active_confirmation_generation();
-                let _ = ctrl.customization_v2.complete_pending_confirmation(active_gen);
+                let _ = ctrl
+                    .customization_v2
+                    .complete_pending_confirmation(active_gen);
             }
             if let Err(err) = ctrl.customization_v2.apply_capability_result(
                 extension_id,
@@ -3245,10 +3261,7 @@ pub fn merge_and_encode_unresolved_snapshots_at(
         // Safe v2 -> v3 migration: migrate legacy unscoped completed_gen ONLY from pre-v3
         // payloads without existing scoped_completed_gen, attributing to the sole unresolved
         // owner scope if present (never leaking into an unrelated account on switch).
-        if existing.version < 3
-            && existing_scoped_empty
-            && !existing.completed_gen.is_empty()
-        {
+        if existing.version < 3 && existing_scoped_empty && !existing.completed_gen.is_empty() {
             let distinct_scopes: std::collections::BTreeSet<&str> = existing
                 .unresolved
                 .iter()
@@ -4262,9 +4275,9 @@ pub fn apply_receipt_reconciliation(
                         http_status: code,
                         error_code: Some(err_code),
                         reason: match code {
-                            Some(c) => format!(
-                                "authoritative receipt reported terminal failure HTTP {c}"
-                            ),
+                            Some(c) => {
+                                format!("authoritative receipt reported terminal failure HTTP {c}")
+                            }
                             None => "authoritative receipt reported COMMITTED_FAILURE".to_owned(),
                         },
                     },
@@ -4273,9 +4286,9 @@ pub fn apply_receipt_reconciliation(
                 ctrl.state.workspace.safe_start.reconciliation_status =
                     ReconciliationUiStatus::Unreconcilable;
                 ctrl.state.workspace.safe_start.reconciliation_detail = Some(match code {
-                    Some(c) => format!(
-                        "操作 '{logical_op_id}' はサーバー側で失敗確定 (HTTP {c}) しました"
-                    ),
+                    Some(c) => {
+                        format!("操作 '{logical_op_id}' はサーバー側で失敗確定 (HTTP {c}) しました")
+                    }
                     None => format!(
                         "操作 '{logical_op_id}' はサーバー側で失敗確定 (COMMITTED_FAILURE) しました"
                     ),

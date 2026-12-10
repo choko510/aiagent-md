@@ -130,10 +130,7 @@ fn view_model_distinguishes_server_mediated_remote_management_from_local_ipc() {
 
     assert!(vm.selected_dispatches[0].is_unknown);
     assert_eq!(vm.selected_consents[0].status_label, "Granted");
-    assert_eq!(
-        vm.active_pairing.as_ref().unwrap().state,
-        "WAITING_DEVICE"
-    );
+    assert_eq!(vm.active_pairing.as_ref().unwrap().state, "WAITING_DEVICE");
 }
 
 #[test]

@@ -55,7 +55,11 @@ pub enum LifecycleAction {
 /// deterministic in-memory store for cross-platform tests).
 pub trait AutostartBackend: Send + Sync {
     /// Registers a per-user login startup command (HKCU Run only; never Session 0 / SYSTEM).
-    fn set_user_login_entry(&self, value_name: &str, command_line: &str) -> Result<(), ServiceError>;
+    fn set_user_login_entry(
+        &self,
+        value_name: &str,
+        command_line: &str,
+    ) -> Result<(), ServiceError>;
     /// Explicitly removes the per-user login startup entry (idempotent if already absent).
     fn remove_user_login_entry(&self, value_name: &str) -> Result<(), ServiceError>;
     /// Returns the currently registered command line if present.
@@ -75,20 +79,22 @@ impl InMemoryAutostartBackend {
 }
 
 impl AutostartBackend for InMemoryAutostartBackend {
-    fn set_user_login_entry(&self, value_name: &str, command_line: &str) -> Result<(), ServiceError> {
-        let mut guard = self
-            .entry
-            .lock()
-            .map_err(|_| ServiceError::fatal("AUTOSTART_LOCK_POISONED", "autostart mutex poisoned"))?;
+    fn set_user_login_entry(
+        &self,
+        value_name: &str,
+        command_line: &str,
+    ) -> Result<(), ServiceError> {
+        let mut guard = self.entry.lock().map_err(|_| {
+            ServiceError::fatal("AUTOSTART_LOCK_POISONED", "autostart mutex poisoned")
+        })?;
         *guard = Some((value_name.to_owned(), command_line.to_owned()));
         Ok(())
     }
 
     fn remove_user_login_entry(&self, value_name: &str) -> Result<(), ServiceError> {
-        let mut guard = self
-            .entry
-            .lock()
-            .map_err(|_| ServiceError::fatal("AUTOSTART_LOCK_POISONED", "autostart mutex poisoned"))?;
+        let mut guard = self.entry.lock().map_err(|_| {
+            ServiceError::fatal("AUTOSTART_LOCK_POISONED", "autostart mutex poisoned")
+        })?;
         if guard.as_ref().is_some_and(|(k, _)| k == value_name) {
             *guard = None;
         }
@@ -96,10 +102,9 @@ impl AutostartBackend for InMemoryAutostartBackend {
     }
 
     fn query_user_login_entry(&self, value_name: &str) -> Result<Option<String>, ServiceError> {
-        let guard = self
-            .entry
-            .lock()
-            .map_err(|_| ServiceError::fatal("AUTOSTART_LOCK_POISONED", "autostart mutex poisoned"))?;
+        let guard = self.entry.lock().map_err(|_| {
+            ServiceError::fatal("AUTOSTART_LOCK_POISONED", "autostart mutex poisoned")
+        })?;
         Ok(guard
             .as_ref()
             .filter(|(k, _)| k == value_name)
@@ -114,7 +119,11 @@ pub struct PlatformAutostartBackend;
 
 #[cfg(not(target_os = "windows"))]
 impl AutostartBackend for PlatformAutostartBackend {
-    fn set_user_login_entry(&self, _value_name: &str, _command_line: &str) -> Result<(), ServiceError> {
+    fn set_user_login_entry(
+        &self,
+        _value_name: &str,
+        _command_line: &str,
+    ) -> Result<(), ServiceError> {
         Err(ServiceError::recoverable(
             "AUTOSTART_WINDOWS_ONLY",
             "per-user HKCU login autostart is only supported on Windows",
@@ -163,7 +172,11 @@ impl PlatformAutostartBackend {
 
 #[cfg(target_os = "windows")]
 impl AutostartBackend for PlatformAutostartBackend {
-    fn set_user_login_entry(&self, value_name: &str, command_line: &str) -> Result<(), ServiceError> {
+    fn set_user_login_entry(
+        &self,
+        value_name: &str,
+        command_line: &str,
+    ) -> Result<(), ServiceError> {
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
         use windows_sys::Win32::System::Registry::{
             RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,

@@ -5,9 +5,9 @@ use aiagent_device_core::{
 };
 use aiagent_device_drivers::authority_gate::DriverScopeBinding;
 use aiagent_device_service::{
-    enrollment_file_path, generate_csprng_token_with, guard_release_only_feature,
-    AuditQueryFilter, DeviceService, LocalPolicyInput, NativeExecConfigInput, PersistedEnrollment,
-    ScopeBindingKey, SingleInstanceGuard, StartupPreferences, DEFAULT_UNCONNECTED_ENDPOINT,
+    enrollment_file_path, generate_csprng_token_with, guard_release_only_feature, AuditQueryFilter,
+    DeviceService, LocalPolicyInput, NativeExecConfigInput, PersistedEnrollment, ScopeBindingKey,
+    SingleInstanceGuard, StartupPreferences, DEFAULT_UNCONNECTED_ENDPOINT,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -121,7 +121,9 @@ fn ipc_session_requires_main_window_single_claim_and_valid_token() {
         "IPC_UNAUTHORIZED"
     );
     assert_eq!(
-        svc.authorize_ipc("popup", &boot.ipc_token).unwrap_err().code,
+        svc.authorize_ipc("popup", &boot.ipc_token)
+            .unwrap_err()
+            .code,
         "IPC_INVALID_WINDOW"
     );
 }
@@ -138,7 +140,10 @@ fn rsk02_revoke_and_unpair_zeroize_and_delete_identity_keys_and_enrollment() {
         let svc = DeviceService::open_in(&dir.path().join("journal.db")).unwrap();
         let snap = svc.unpair_local().unwrap();
         assert_eq!(snap.phase, "UNPAIRED");
-        assert!(!enr_path.exists(), "enrollment.json must be deleted on unpair");
+        assert!(
+            !enr_path.exists(),
+            "enrollment.json must be deleted on unpair"
+        );
         assert!(
             !key_path.exists(),
             "device-identities-v1/<digest>.key must be zeroized & deleted on unpair"
@@ -156,7 +161,10 @@ fn rsk02_revoke_and_unpair_zeroize_and_delete_identity_keys_and_enrollment() {
         let snap = svc.revoke_local().unwrap();
         assert!(snap.revoked);
         assert_eq!(snap.phase, "REVOKED");
-        assert!(!enr_path.exists(), "enrollment.json must be deleted on revoke");
+        assert!(
+            !enr_path.exists(),
+            "enrollment.json must be deleted on revoke"
+        );
         assert!(
             !key_path.exists(),
             "device-identities-v1/<digest>.key must be zeroized & deleted on revoke"
@@ -187,10 +195,16 @@ fn rsk03_connection_ca_pin_and_local_policy_persist_and_sync_to_drivers() {
         );
 
         let configured = svc
-            .configure_connection("wss://gw.example.com:8443/ws".into(), expected_pin.to_uppercase())
+            .configure_connection(
+                "wss://gw.example.com:8443/ws".into(),
+                expected_pin.to_uppercase(),
+            )
             .unwrap();
         assert_eq!(configured.server_endpoint, "wss://gw.example.com:8443/ws");
-        assert_eq!(configured.ca_pin_sha256.as_deref(), Some(expected_pin.as_str()));
+        assert_eq!(
+            configured.ca_pin_sha256.as_deref(),
+            Some(expected_pin.as_str())
+        );
 
         // Verify bound WSS endpoint carries persisted ca_pin_sha256.
         let bound = svc
@@ -418,7 +432,10 @@ fn lock_free_emergency_stop_works_under_contended_mutex_and_offline() {
     holder.join().unwrap();
 
     // Service now observes emergency stop and refuses resume.
-    assert_eq!(svc.resume_local().unwrap_err().code, "LOCAL_STOP_OR_REVOKED");
+    assert_eq!(
+        svc.resume_local().unwrap_err().code,
+        "LOCAL_STOP_OR_REVOKED"
+    );
     let snap = svc.snapshot().unwrap();
     assert!(snap.stopped);
     assert!(snap.paused);
@@ -564,7 +581,11 @@ fn account_origin_switch_a_b_a_isolates_state_and_blocks_unresolved_unknown() {
         let j = c.journal.as_mut().unwrap();
         j.begin("intent-scope-a", "fp-a", "1", "g-a", "p-a")
             .unwrap();
-        j.finish("intent-scope-a", aiagent_device_core::journal::EffectState::Unknown).unwrap();
+        j.finish(
+            "intent-scope-a",
+            aiagent_device_core::journal::EffectState::Unknown,
+        )
+        .unwrap();
     })
     .unwrap();
     let blocked_err = svc
@@ -605,7 +626,10 @@ fn account_origin_switch_a_b_a_isolates_state_and_blocks_unresolved_unknown() {
         .unwrap();
     assert!(snap_a_back.paused);
     assert_eq!(snap_a_back.server_endpoint, "wss://alpha.example.com/ws");
-    assert_eq!(snap_a_back.ca_pin_sha256.as_deref(), Some("a".repeat(64).as_str()));
+    assert_eq!(
+        snap_a_back.ca_pin_sha256.as_deref(),
+        Some("a".repeat(64).as_str())
+    );
     assert_eq!(
         snap_a_back.active_permissions.allowed_desktop_apps,
         vec!["notepad.exe".to_string()]
@@ -653,7 +677,10 @@ fn native_exec_config_capability_and_concurrent_stop_revoke() {
         })
         .unwrap();
     assert!(!offline.active_permissions.workspace_read_native);
-    assert!(!offline.capabilities.iter().any(|c| c == "workspace_read_native"));
+    assert!(!offline
+        .capabilities
+        .iter()
+        .any(|c| c == "workspace_read_native"));
 
     // Attach gateway runtime -> capability activates and revision bumps.
     let handler = svc
@@ -667,7 +694,10 @@ fn native_exec_config_capability_and_concurrent_stop_revoke() {
     let online = svc.snapshot().unwrap();
     assert_eq!(online.mode, "REAL_GATEWAY_RUNTIME");
     assert!(online.active_permissions.workspace_read_native);
-    assert!(online.capabilities.iter().any(|c| c == "workspace_read_native"));
+    assert!(online
+        .capabilities
+        .iter()
+        .any(|c| c == "workspace_read_native"));
     assert!(svc
         .query_gateway_receipt("intent-unknown")
         .unwrap()

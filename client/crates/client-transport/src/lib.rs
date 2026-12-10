@@ -90,11 +90,10 @@ pub use customization_v2::{
     V2Capability409Classification, VerifiedCapabilityReceiptOutcome, WorkspaceConfigHeadDto,
     build_capability_receipt_request, build_confirm_capability_request,
     classify_v2_capability_409_error, extract_v2_error_code,
-    parse_confirmation_challenge_from_error, validate_v2_capability_2xx_response,
-    route_capability_idempotency_receipt, verify_capability_receipt_json,
+    parse_confirmation_challenge_from_error, route_capability_idempotency_receipt,
     route_ui_v2_extension_storage_key, route_ui_v2_release_approve, route_ui_v2_release_disable,
     route_ui_v2_release_export, route_ui_v2_release_quarantine, route_ui_v2_release_revoke,
-    route_ui_v2_sync_device,
+    route_ui_v2_sync_device, validate_v2_capability_2xx_response, verify_capability_receipt_json,
 };
 
 pub use remote_devices::{

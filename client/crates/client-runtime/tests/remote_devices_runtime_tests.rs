@@ -1,6 +1,4 @@
-use client_core::{
-    Action, Effect, RemoteDeviceActionRequest, RemoteDeviceControlAction,
-};
+use client_core::{Action, Effect, RemoteDeviceActionRequest, RemoteDeviceControlAction};
 use client_runtime::{
     EffectExecutionReport, RuntimeCommand, RuntimeEvent, RuntimeExecutor, RuntimeScopeEnvelope,
 };
@@ -8,7 +6,12 @@ use client_runtime::{
 #[test]
 fn stale_session_epoch_discards_all_remote_device_effects() {
     let mut exec = RuntimeExecutor::new();
-    exec.execute_command(RuntimeCommand::UpdateActiveEnvelope { envelope: RuntimeScopeEnvelope::new(5, 0) }, &mut |_| {});
+    exec.execute_command(
+        RuntimeCommand::UpdateActiveEnvelope {
+            envelope: RuntimeScopeEnvelope::new(5, 0),
+        },
+        &mut |_| {},
+    );
 
     let effects = vec![
         Effect::FetchRemoteDevices { session_epoch: 4 },
@@ -75,7 +78,12 @@ fn stale_session_epoch_discards_all_remote_device_effects() {
 #[test]
 fn submit_remote_device_task_fails_closed_when_server_approval_disabled() {
     let mut exec = RuntimeExecutor::new();
-    exec.execute_command(RuntimeCommand::UpdateActiveEnvelope { envelope: RuntimeScopeEnvelope::new(1, 0) }, &mut |_| {});
+    exec.execute_command(
+        RuntimeCommand::UpdateActiveEnvelope {
+            envelope: RuntimeScopeEnvelope::new(1, 0),
+        },
+        &mut |_| {},
+    );
 
     let report = exec.execute_effect(Effect::SubmitRemoteDeviceTask {
         session_epoch: 1,
@@ -116,7 +124,12 @@ fn submit_remote_device_task_fails_closed_when_server_approval_disabled() {
 fn unauthenticated_executor_propagates_fail_closed_error_action() {
     let mut exec = RuntimeExecutor::new();
     let env = RuntimeScopeEnvelope::new(2, 0);
-    exec.execute_command(RuntimeCommand::UpdateActiveEnvelope { envelope: env.clone() }, &mut |_| {});
+    exec.execute_command(
+        RuntimeCommand::UpdateActiveEnvelope {
+            envelope: env.clone(),
+        },
+        &mut |_| {},
+    );
 
     let mut events = Vec::new();
     exec.execute_command(
@@ -146,7 +159,12 @@ fn unauthenticated_executor_propagates_fail_closed_error_action() {
 #[test]
 fn invalid_consent_target_scope_json_fails_closed_before_network() {
     let mut exec = RuntimeExecutor::new();
-    exec.execute_command(RuntimeCommand::UpdateActiveEnvelope { envelope: RuntimeScopeEnvelope::new(3, 0) }, &mut |_| {});
+    exec.execute_command(
+        RuntimeCommand::UpdateActiveEnvelope {
+            envelope: RuntimeScopeEnvelope::new(3, 0),
+        },
+        &mut |_| {},
+    );
 
     let report = exec.execute_effect(Effect::UpdateRemoteDeviceConsent {
         session_epoch: 3,

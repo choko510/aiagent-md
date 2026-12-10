@@ -681,9 +681,17 @@ fn studio_full_gateway_rpc_lifecycle_and_headless_egui_rendering() {
 #[test]
 fn windows_packaging_script_contains_sbom_licenses_checksums_and_parked_signing() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let script_path = manifest_dir.join("../../scripts/package-windows.ps1");
-    let script = std::fs::read_to_string(&script_path)
-        .expect("package-windows.ps1 must exist at client-ui-rs/scripts/package-windows.ps1");
+    let wrapper_path = manifest_dir.join("../../scripts/package-windows.ps1");
+    let wrapper = std::fs::read_to_string(&wrapper_path)
+        .expect("package-windows.ps1 must exist at client/scripts/package-windows.ps1");
+    assert!(
+        wrapper.contains("package-unified-windows.ps1"),
+        "package-windows.ps1 must delegate to package-unified-windows.ps1"
+    );
+
+    let unified_path = manifest_dir.join("../../windows/packaging/package-unified-windows.ps1");
+    let script = std::fs::read_to_string(&unified_path)
+        .expect("package-unified-windows.ps1 must exist at client/windows/packaging/package-unified-windows.ps1");
 
     for required in [
         "CycloneDX",
@@ -692,14 +700,17 @@ fn windows_packaging_script_contains_sbom_licenses_checksums_and_parked_signing(
         "THIRD_PARTY_LICENSES.txt",
         "SHA256SUMS.txt",
         "SIGNING_STATUS",
-        "PARKED_EXTERNAL",
         "rev-parse",
-        "-portable.exe",
-        "-portable.zip",
+        "aiagent.exe",
+        "aiagent-device.exe",
+        "manifest.json",
+        "IPC_PROTOCOL_VERSION",
+        "install-user.ps1",
+        "uninstall-user.ps1",
     ] {
         assert!(
             script.contains(required),
-            "package-windows.ps1 missing required packaging artifact/field: {required}"
+            "package-unified-windows.ps1 missing required packaging artifact/field: {required}"
         );
     }
 }

@@ -184,7 +184,9 @@ pub fn verify_interactive_session(pid: u32) -> Result<u32, IpcError> {
     Ok(session_id)
 }
 
-fn build_owner_only_security_descriptor(owner_sid: &str) -> Result<OwnedSecurityDescriptor, IpcError> {
+fn build_owner_only_security_descriptor(
+    owner_sid: &str,
+) -> Result<OwnedSecurityDescriptor, IpcError> {
     // Protected DACL granting Generic All ONLY to the exact owner SID.
     // Falls back to OW only if caller passed an empty string (already rejected earlier).
     let sddl = format!("D:P(A;;GA;;;{owner_sid})");
@@ -434,10 +436,7 @@ impl WindowsPipeServer {
     /// Waits for a client connection, verifies the peer PID via `GetNamedPipeClientProcessId`,
     /// and verifies the peer is in the same non-Session-0 interactive session.
     pub fn accept(&mut self) -> Result<WindowsPipeStream, IpcError> {
-        let handle = self
-            .pending_handle
-            .take()
-            .ok_or(IpcError::Closed)?;
+        let handle = self.pending_handle.take().ok_or(IpcError::Closed)?;
 
         // SAFETY: handle is a valid server pipe instance.
         let connected = unsafe { ConnectNamedPipe(handle.0, null_mut()) };

@@ -90,7 +90,9 @@ impl<T: IpcTransport> DeviceBridge<T> {
             client_pid,
             request_controller_lease,
             account_scope,
-            self.event_queue.queued_len().max(DEFAULT_UI_EVENT_QUEUE_CAPACITY),
+            self.event_queue
+                .queued_len()
+                .max(DEFAULT_UI_EVENT_QUEUE_CAPACITY),
         )?;
         let snapshot = session.latest_snapshot().clone();
         self.event_queue.set_snapshot(snapshot);
@@ -210,7 +212,10 @@ impl<T: IpcTransport> DeviceBridge<T> {
                     preempted_lease,
                 },
                 CommandResult::Err(err) => StopOutcome::Unreachable {
-                    reason: format!("device service rejected emergency stop [{}]: {}", err.code, err.message),
+                    reason: format!(
+                        "device service rejected emergency stop [{}]: {}",
+                        err.code, err.message
+                    ),
                 },
                 CommandResult::Ok(_) => StopOutcome::Unreachable {
                     reason: "device service returned unexpected acknowledgement for emergency stop"

@@ -1517,7 +1517,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 return vec![Effect::EmitNotice { message }];
             }
             if display_name.trim().is_empty() || origin.trim().is_empty() {
-                let message = "display_name and origin are required for remote device pairing".to_owned();
+                let message =
+                    "display_name and origin are required for remote device pairing".to_owned();
                 state.remote_devices.error = Some(message.clone());
                 return vec![Effect::EmitNotice { message }];
             }
@@ -1527,7 +1528,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 .as_ref()
                 .is_some_and(|c| !c.management_available)
             {
-                let message = "remote device management is disabled on this server profile".to_owned();
+                let message =
+                    "remote device management is disabled on this server profile".to_owned();
                 state.remote_devices.error = Some(message.clone());
                 return vec![Effect::EmitNotice { message }];
             }
@@ -1796,9 +1798,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 return vec![Effect::EmitNotice { message }];
             }
             let scope = remote_device_idem_scope(state);
-            let payload = format!(
-                "consent:{device_id}:{capability_kind}:{granted}:{target_scope_json}"
-            );
+            let payload =
+                format!("consent:{device_id}:{capability_kind}:{granted}:{target_scope_json}");
             let idempotency_key = match state.idempotency.begin_scoped(
                 &logical_op_id,
                 OperationKind::DeviceControl,

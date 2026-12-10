@@ -4790,7 +4790,10 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
     )
     .expect("begin v2 cap");
     assert!(h1.key.starts_with("idem-v2c-"));
-    assert!(h1.base_id.starts_with("ws:v2cap:ext.translator:chat.message.translate:"));
+    assert!(
+        h1.base_id
+            .starts_with("ws:v2cap:ext.translator:chat.message.translate:")
+    );
     assert_eq!(exp1.operation_id, h1.key);
 
     // Blind double-click while Pending MUST fail closed!
@@ -4825,7 +4828,10 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
         t0 + 3,
     )
     .expect("retry after 409 confirmation");
-    assert_eq!(h1_retry.key, h1.key, "confirmed retry MUST reuse exact same idem-v2c key");
+    assert_eq!(
+        h1_retry.key, h1.key,
+        "confirmed retry MUST reuse exact same idem-v2c key"
+    );
 
     // 3. Network drop -> Unknown lock persisted to v3 JSON with V2CapabilityExpectation!
     settle_workspace_idempotent_op(
@@ -4846,7 +4852,10 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
         &payload,
         t0 + 5,
     );
-    assert!(matches!(blocked_unknown, Err(IdempotencyError::LockedUnknown { .. })));
+    assert!(matches!(
+        blocked_unknown,
+        Err(IdempotencyError::LockedUnknown { .. })
+    ));
 
     let v3_json = merge_and_encode_unresolved_snapshots_at(None, &ctrl, None, t0 + 6)
         .expect("encode v3")
@@ -4854,12 +4863,9 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
 
     // Restore into fresh controller after reload
     let mut ctrl_reloaded = authed_controller("tenant-r12", "user-r12", "ws-r12");
-    let restored = sync_unresolved_snapshots_from_storage_json(
-        &mut ctrl_reloaded,
-        Some(&v3_json),
-        t0 + 10,
-    )
-    .expect("restore v3");
+    let restored =
+        sync_unresolved_snapshots_from_storage_json(&mut ctrl_reloaded, Some(&v3_json), t0 + 10)
+            .expect("restore v3");
     assert_eq!(restored, 1);
 
     let snap = ctrl_reloaded
@@ -4877,7 +4883,12 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
     assert!(recovery_html.contains(r#"data-v2-reconcile-capability-receipt="true""#));
     assert!(recovery_html.contains(&format!(r#"data-operation-key="{}""#, h1_retry.key)));
     assert!(recovery_html.contains(r#"data-extension-id="ext.translator""#));
-    assert!(ctrl_reloaded.cui_t18.audit_dom_fragment(&recovery_html).is_ok());
+    assert!(
+        ctrl_reloaded
+            .cui_t18
+            .audit_dom_fragment(&recovery_html)
+            .is_ok()
+    );
 
     // build_receipt_lookup_request emits ?operationName=ui.v2.capability&extensionId=ext.translator
     let lookup_req = build_receipt_lookup_request("https://app.example.com", &snap)
@@ -4915,14 +4926,38 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
     };
 
     let bad_receipts = [
-        ReceiptLookupDto { authoritative_proof: false, ..base_valid_receipt.clone() },
-        ReceiptLookupDto { operation_key: "idem-v2c-wrong".to_owned(), ..base_valid_receipt.clone() },
-        ReceiptLookupDto { operation_name: "skill.lifecycle".to_owned(), ..base_valid_receipt.clone() },
-        ReceiptLookupDto { extension_id: Some("ext.other".to_owned()), ..base_valid_receipt.clone() },
-        ReceiptLookupDto { capability_id: Some("other.cap".to_owned()), ..base_valid_receipt.clone() },
-        ReceiptLookupDto { operation_id: Some("wrong-op".to_owned()), ..base_valid_receipt.clone() },
-        ReceiptLookupDto { payload_sha256: Some("0".repeat(64)), ..base_valid_receipt.clone() },
-        ReceiptLookupDto { artifact_sha256: Some("1".repeat(64)), ..base_valid_receipt.clone() },
+        ReceiptLookupDto {
+            authoritative_proof: false,
+            ..base_valid_receipt.clone()
+        },
+        ReceiptLookupDto {
+            operation_key: "idem-v2c-wrong".to_owned(),
+            ..base_valid_receipt.clone()
+        },
+        ReceiptLookupDto {
+            operation_name: "skill.lifecycle".to_owned(),
+            ..base_valid_receipt.clone()
+        },
+        ReceiptLookupDto {
+            extension_id: Some("ext.other".to_owned()),
+            ..base_valid_receipt.clone()
+        },
+        ReceiptLookupDto {
+            capability_id: Some("other.cap".to_owned()),
+            ..base_valid_receipt.clone()
+        },
+        ReceiptLookupDto {
+            operation_id: Some("wrong-op".to_owned()),
+            ..base_valid_receipt.clone()
+        },
+        ReceiptLookupDto {
+            payload_sha256: Some("0".repeat(64)),
+            ..base_valid_receipt.clone()
+        },
+        ReceiptLookupDto {
+            artifact_sha256: Some("1".repeat(64)),
+            ..base_valid_receipt.clone()
+        },
         ReceiptLookupDto {
             scope: Some(ReceiptScopeDto {
                 tenant_id: "tenant-other".to_owned(),
@@ -4931,16 +4966,33 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
             }),
             ..base_valid_receipt.clone()
         },
-        ReceiptLookupDto { status: "OUTCOME_UNKNOWN".to_owned(), ..base_valid_receipt.clone() },
+        ReceiptLookupDto {
+            status: "OUTCOME_UNKNOWN".to_owned(),
+            ..base_valid_receipt.clone()
+        },
         ReceiptLookupDto {
             outcome_classification: Some("OUTCOME_UNKNOWN".to_owned()),
             ..base_valid_receipt.clone()
         },
     ];
     for (idx, bad) in bad_receipts.iter().enumerate() {
-        let st = apply_receipt_reconciliation(&mut ctrl_reloaded, &h1_retry.scoped_op, bad, t0 + 20 + idx as u64);
-        assert_eq!(st, ReconciliationUiStatus::UnknownLocked, "bad receipt #{idx} must stay UnknownLocked");
-        assert!(ctrl_reloaded.state.idempotency.is_locked_unknown(&h1_retry.scoped_op));
+        let st = apply_receipt_reconciliation(
+            &mut ctrl_reloaded,
+            &h1_retry.scoped_op,
+            bad,
+            t0 + 20 + idx as u64,
+        );
+        assert_eq!(
+            st,
+            ReconciliationUiStatus::UnknownLocked,
+            "bad receipt #{idx} must stay UnknownLocked"
+        );
+        assert!(
+            ctrl_reloaded
+                .state
+                .idempotency
+                .is_locked_unknown(&h1_retry.scoped_op)
+        );
     }
 
     // Valid COMMITTED + COMMITTED_SUCCESS unlocks safely & advances generation
@@ -4951,9 +5003,25 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
         t0 + 50,
     );
     assert_eq!(st_ok, ReconciliationUiStatus::ConfirmedCommitted);
-    assert!(!ctrl_reloaded.state.idempotency.is_locked_unknown(&h1_retry.scoped_op));
-    assert!(ctrl_reloaded.customization_v2.last_capability_receipt.is_some());
-    assert_eq!(ctrl_reloaded.state.idempotency.current_generation(&h1_retry.base_id), 1);
+    assert!(
+        !ctrl_reloaded
+            .state
+            .idempotency
+            .is_locked_unknown(&h1_retry.scoped_op)
+    );
+    assert!(
+        ctrl_reloaded
+            .customization_v2
+            .last_capability_receipt
+            .is_some()
+    );
+    assert_eq!(
+        ctrl_reloaded
+            .state
+            .idempotency
+            .current_generation(&h1_retry.base_id),
+        1
+    );
 
     // 5. COMMITTED_FAILURE and RECONCILED_NOT_EXECUTED settle as FailedDefinitive (NEVER Succeeded!)
     for (i, (status, cls)) in [
@@ -4982,7 +5050,10 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
             },
             t0 + 101 + i as u64,
         );
-        let gen_before = ctrl_reloaded.state.idempotency.current_generation(&hf.base_id);
+        let gen_before = ctrl_reloaded
+            .state
+            .idempotency
+            .current_generation(&hf.base_id);
         let st = apply_receipt_reconciliation(
             &mut ctrl_reloaded,
             &hf.scoped_op,
@@ -4999,11 +5070,19 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
         );
         assert_eq!(st, ReconciliationUiStatus::Unreconcilable);
         assert!(matches!(
-            ctrl_reloaded.state.idempotency.get(&hf.scoped_op).unwrap().outcome,
+            ctrl_reloaded
+                .state
+                .idempotency
+                .get(&hf.scoped_op)
+                .unwrap()
+                .outcome,
             OperationOutcome::FailedDefinitive { .. }
         ));
         assert_eq!(
-            ctrl_reloaded.state.idempotency.current_generation(&hf.base_id),
+            ctrl_reloaded
+                .state
+                .idempotency
+                .current_generation(&hf.base_id),
             gen_before
         );
     }
@@ -5052,7 +5131,9 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
         },
         ReceiptLookupDto {
             status: "RECONCILED_NOT_EXECUTED".to_owned(),
-            payload_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".to_owned()),
+            payload_sha256: Some(
+                "0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+            ),
             ..hard_base.clone()
         },
         ReceiptLookupDto {
@@ -5068,14 +5149,20 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
         },
     ];
     for case in &hard_tamper_cases {
-        let st = apply_receipt_reconciliation(&mut ctrl_reloaded, &h_hard.scoped_op, case, t0 + 152);
+        let st =
+            apply_receipt_reconciliation(&mut ctrl_reloaded, &h_hard.scoped_op, case, t0 + 152);
         assert_eq!(
             st,
             ReconciliationUiStatus::UnknownLocked,
             "hardening tamper receipt must fail closed: {case:?}"
         );
         assert!(matches!(
-            ctrl_reloaded.state.idempotency.get(&h_hard.scoped_op).unwrap().outcome,
+            ctrl_reloaded
+                .state
+                .idempotency
+                .get(&h_hard.scoped_op)
+                .unwrap()
+                .outcome,
             OperationOutcome::UnknownNeedsReconciliation { .. }
         ));
     }
@@ -5116,7 +5203,10 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
     let _ = sync_unresolved_snapshots_from_storage_json(&mut ctrl_b, Some(&legacy_v2_a), t0 + 210)
         .expect("sync b");
     assert_eq!(
-        ctrl_b.state.idempotency.current_generation("ws:acct-a:only"),
+        ctrl_b
+            .state
+            .idempotency
+            .current_generation("ws:acct-a:only"),
         0,
         "Account A legacy v2 completedGen MUST NOT leak into Account B!"
     );
@@ -5207,7 +5297,10 @@ fn r12_hotfix_v2_capability_409_classification_2xx_validation_and_session_fencin
             .get(&handle.scoped_op)
             .expect("tracked op must remain");
         assert!(
-            matches!(op.outcome, OperationOutcome::UnknownNeedsReconciliation { .. }),
+            matches!(
+                op.outcome,
+                OperationOutcome::UnknownNeedsReconciliation { .. }
+            ),
             "HTTP 409 {code} must transition to UnknownNeedsReconciliation, got {:?}",
             op.outcome
         );
@@ -5413,7 +5506,10 @@ fn r12_hotfix_v2_capability_409_classification_2xx_validation_and_session_fencin
         assert!(
             matches!(
                 op.outcome,
-                OperationOutcome::ProtocolErrorAfterPossibleCommit { http_status: 200, .. }
+                OperationOutcome::ProtocolErrorAfterPossibleCommit {
+                    http_status: 200,
+                    ..
+                }
             ),
             "Bad 2xx case '{label}' must settle to ProtocolErrorAfterPossibleCommit, got {:?}",
             op.outcome

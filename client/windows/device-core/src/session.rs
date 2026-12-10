@@ -543,13 +543,16 @@ mod tests {
             rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
-        let tls =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.clone()], key.into())
-                .unwrap();
+        let tls = {
+            #[allow(deprecated)]
+            let p = Arc::new(rustls::crypto::ring::default_provider());
+            ServerConfig::builder_with_provider(p)
+        }
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key.into())
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let identity =

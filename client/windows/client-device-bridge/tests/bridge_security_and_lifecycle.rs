@@ -35,8 +35,7 @@ fn spawn_test_server(
         };
         let peer_pid = server_ep.peer_pid().unwrap();
         let (ack, mut fence) =
-            accept_handshake(&hello, peer_pid, 8000, &mut leases, snapshot.clone(), 1_000)
-                .unwrap();
+            accept_handshake(&hello, peer_pid, 8000, &mut leases, snapshot.clone(), 1_000).unwrap();
         server_ep
             .send_message(&IpcWireMessage::HandshakeAck(Box::new(ack)))
             .unwrap();
@@ -139,7 +138,8 @@ fn offline_stop_vs_unreachable_stop_vs_reachable_stop() {
     );
 
     // 2. Unreachable Stop (Unified mode, never connected) -> NEVER StopOutcome::Stopped
-    let mut disconnected_bridge = DeviceBridge::<InMemoryEndpoint>::new(AgentLaunchMode::Unified, 16);
+    let mut disconnected_bridge =
+        DeviceBridge::<InMemoryEndpoint>::new(AgentLaunchMode::Unified, 16);
     let outcome = disconnected_bridge.emergency_stop(&token, "user clicked stop");
     assert!(
         matches!(outcome, StopOutcome::Unreachable { .. }),
@@ -171,7 +171,9 @@ fn offline_stop_vs_unreachable_stop_vs_reachable_stop() {
         let _ = server_ep.close();
     });
     let mut broken_bridge = DeviceBridge::new(AgentLaunchMode::Unified, 16);
-    broken_bridge.connect(client_ep, 300, true, "acct-1").unwrap();
+    broken_bridge
+        .connect(client_ep, 300, true, "acct-1")
+        .unwrap();
     let crash_outcome = broken_bridge.emergency_stop(&token, "emergency");
     assert!(
         matches!(crash_outcome, StopOutcome::Unreachable { .. }),
@@ -399,9 +401,9 @@ fn non_blocking_event_queue_detects_event_gap_and_resyncs_on_refresh() {
 
     let events = bridge.poll_ui_events(10).unwrap();
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, IpcEvent::EventGap(g) if g.requires_resync && g.dropped_count >= 3)),
+        events.iter().any(
+            |e| matches!(e, IpcEvent::EventGap(g) if g.requires_resync && g.dropped_count >= 3)
+        ),
         "expected EventGapNotification on overflow, got {events:?}"
     );
     assert!(bridge.requires_resync());

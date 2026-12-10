@@ -2,9 +2,7 @@
 //! handle, policy-to-driver synchronization (RSK-03), and account/origin scope binding.
 
 use crate::dto::{ScopeBindingKey, ServiceError};
-use crate::store::{
-    validate_ca_pin_sha256, validate_wss_endpoint, PersistedEnrollment,
-};
+use crate::store::{validate_ca_pin_sha256, validate_wss_endpoint, PersistedEnrollment};
 use aiagent_device_core::protocol::Epoch;
 use aiagent_device_core::LocalPolicy;
 use aiagent_device_drivers::authority_gate::DriverScopeBinding;
@@ -92,9 +90,9 @@ pub fn sync_policy_to_driver_context(
         allowed_window_generations: driver_ctx.win32_targets.allowed_window_generations.clone(),
     };
     for app in &policy.desktop_apps {
-        next_win32.allow_process(app).map_err(|e| {
-            ServiceError::recoverable("INVALID_DESKTOP_APP_POLICY", e.to_string())
-        })?;
+        next_win32
+            .allow_process(app)
+            .map_err(|e| ServiceError::recoverable("INVALID_DESKTOP_APP_POLICY", e.to_string()))?;
     }
 
     let mut next_chrome = ChromeNativePolicy {

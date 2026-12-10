@@ -18,8 +18,7 @@ pub const FRAME_HEADER_BYTES: usize = 4;
 /// Encodes a serializable message into a bounded length-prefixed frame:
 /// `[u32 little-endian payload length][UTF-8 JSON payload]`.
 pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, IpcError> {
-    let payload =
-        serde_json::to_vec(msg).map_err(|e| IpcError::MalformedJson(e.to_string()))?;
+    let payload = serde_json::to_vec(msg).map_err(|e| IpcError::MalformedJson(e.to_string()))?;
     if payload.is_empty() {
         return Err(IpcError::ZeroLengthFrame);
     }
@@ -271,7 +270,12 @@ impl Default for DeviceStatusSnapshot {
 /// Read-only event stream pushed from the device service to the UI client.
 /// Strictly separated from `IpcCommand`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "payload", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "type",
+    content = "payload",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum IpcEvent {
     SnapshotUpdated(Box<DeviceStatusSnapshot>),
     AuditLogAppended(AuditLogEntry),
@@ -306,7 +310,12 @@ pub struct IpcEventEnvelope {
 /// This enum intentionally excludes arbitrary shell execution, raw MCP/CDP passthrough,
 /// raw private key export, and generic command execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "command", content = "args", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "command",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum IpcCommand {
     GetSnapshot,
     ConfigureConnection {
@@ -469,7 +478,12 @@ pub struct CommandErrorPayload {
 
 /// Successful command acknowledgement payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum CommandAck {
     Snapshot(Box<DeviceStatusSnapshot>),
     Pong {
@@ -491,7 +505,12 @@ pub enum CommandAck {
 
 /// Result payload of a `CommandResponse`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", content = "body", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "status",
+    content = "body",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum CommandResult {
     Ok(CommandAck),
     Err(CommandErrorPayload),
@@ -510,7 +529,12 @@ pub struct CommandResponse {
 
 /// Top-level wire message sent over the bounded IPC frame stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "msg_type", content = "body", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "msg_type",
+    content = "body",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum IpcWireMessage {
     HandshakeHello(HandshakeHello),
     HandshakeAck(Box<HandshakeAck>),

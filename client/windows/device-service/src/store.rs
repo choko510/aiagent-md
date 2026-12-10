@@ -235,9 +235,9 @@ pub fn derive_https_origin(wss_url: &str) -> Result<String, ServiceError> {
             "URL must use wss:// scheme with a host",
         ));
     }
-    parsed
-        .set_scheme("https")
-        .map_err(|_| ServiceError::recoverable("INVALID_WSS_ENDPOINT", "scheme conversion failed"))?;
+    parsed.set_scheme("https").map_err(|_| {
+        ServiceError::recoverable("INVALID_WSS_ENDPOINT", "scheme conversion failed")
+    })?;
     Ok(parsed.origin().ascii_serialization())
 }
 
@@ -286,7 +286,9 @@ pub fn default_identity_store_root(journal_path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-pub fn load_service_state(journal_path: &Path) -> Result<Option<PersistedServiceState>, ServiceError> {
+pub fn load_service_state(
+    journal_path: &Path,
+) -> Result<Option<PersistedServiceState>, ServiceError> {
     let path = service_state_file_path(journal_path);
     if !path.exists() {
         return Ok(None);
@@ -622,10 +624,7 @@ impl SingleInstanceGuard {
         if handle == 0 {
             return Err(ServiceError::fatal(
                 "INSTANCE_LOCK_FAILED",
-                format!(
-                    "CreateMutexW failed: {}",
-                    std::io::Error::last_os_error()
-                ),
+                format!("CreateMutexW failed: {}", std::io::Error::last_os_error()),
             ));
         }
         let last_err = unsafe { GetLastError() };

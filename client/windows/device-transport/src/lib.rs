@@ -320,12 +320,10 @@ impl ServerVerifiedSocket {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let pin_mismatch_detected = Arc::new(AtomicBool::new(false));
         let config = if let Some(expected_pin_sha256) = parsed_pin {
-            let webpki = WebPkiServerVerifier::builder_with_provider(
-                Arc::new(roots),
-                Arc::clone(&provider),
-            )
-            .build()
-            .map_err(|_| TransportError::ConnectFailed)?;
+            let webpki =
+                WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                    .build()
+                    .map_err(|_| TransportError::ConnectFailed)?;
             let verifier = Arc::new(PinnedWebPkiVerifier {
                 inner: webpki,
                 expected_pin_sha256,

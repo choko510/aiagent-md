@@ -806,7 +806,9 @@ fn r12_android_consent_guard_declarative_forms_stable_op_id_and_multi_ext_watchd
         serde_json::from_str(&poll_v2_requests_json(handle)).unwrap();
     assert_eq!(
         rcpt_reqs[0]["path"],
-        format!("/v1/idempotency/receipts/{initial_op_id}?operationName=ui.v2.capability&extensionId=ext.android-cap")
+        format!(
+            "/v1/idempotency/receipts/{initial_op_id}?operationName=ui.v2.capability&extensionId=ext.android-cap"
+        )
     );
 
     for step in 0..8u64 {

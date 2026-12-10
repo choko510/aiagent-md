@@ -27,12 +27,11 @@ pub use executor::{
 };
 pub use mapping::{
     chat_sse_to_incoming_event, core_to_dto_message, dto_to_core_activity,
-    dto_to_core_activity_item, dto_to_core_channel, dto_to_core_chat, dto_to_core_message,
+    dto_to_core_activity_item, dto_to_core_channel, dto_to_core_chat,
     dto_to_core_device_capabilities, dto_to_core_device_consent, dto_to_core_device_detail,
-    dto_to_core_device_dispatch, dto_to_core_device_summary, dto_to_core_note,
+    dto_to_core_device_dispatch, dto_to_core_device_summary, dto_to_core_message, dto_to_core_note,
     dto_to_core_page_info, dto_to_core_pairing_session, dto_to_core_space,
-    dto_to_core_studio_release,
-    dto_to_core_thread, make_login_action,
+    dto_to_core_studio_release, dto_to_core_thread, make_login_action,
 };
 #[cfg(feature = "allow-loopback-http")]
 pub use observe::stream_loopback_observe_ws;

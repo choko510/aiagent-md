@@ -4163,12 +4163,8 @@ mod wasm_entry {
             .get_attribute("data-v2-reconcile-capability-receipt")
             .is_some()
         {
-            let logical_op_id = btn
-                .get_attribute("data-logical-op-id")
-                .unwrap_or_default();
-            let operation_key = btn
-                .get_attribute("data-operation-key")
-                .unwrap_or_default();
+            let logical_op_id = btn.get_attribute("data-logical-op-id").unwrap_or_default();
+            let operation_key = btn.get_attribute("data-operation-key").unwrap_or_default();
             let extension_id = btn.get_attribute("data-extension-id").unwrap_or_default();
             wasm_net::spawn_v2_capability_receipt_lookup(
                 logical_op_id,

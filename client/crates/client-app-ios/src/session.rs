@@ -1498,11 +1498,9 @@ impl IosSession {
                         self.customization_v2.studio.status_message =
                             format!("Capability receipt status: OUTCOME_UNKNOWN ({reason})");
                     }
-                    Ok(
-                        client_transport::VerifiedCapabilityReceiptOutcome::NotFoundOrExpired {
-                            status,
-                        },
-                    ) => {
+                    Ok(client_transport::VerifiedCapabilityReceiptOutcome::NotFoundOrExpired {
+                        status,
+                    }) => {
                         self.customization_v2.studio.status_message =
                             format!("Capability receipt status: {status} (locked)");
                     }

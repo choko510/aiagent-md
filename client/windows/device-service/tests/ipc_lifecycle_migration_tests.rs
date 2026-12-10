@@ -59,7 +59,9 @@ fn make_test_server(
             autostart_on_login: false,
         },
         autostart.clone(),
-        Some(PathBuf::from(r"C:\Program Files\AiAgent\aiagent-device.exe")),
+        Some(PathBuf::from(
+            r"C:\Program Files\AiAgent\aiagent-device.exe",
+        )),
     )));
     let probe = Arc::new(AtomicSessionProbe::new(session_state));
     let guard = Arc::new(InteractiveSessionGuard::with_probe(probe.clone()));
@@ -83,7 +85,8 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
     svc.with_core(|c| {
         c.persist_control().unwrap();
         let j = c.journal.as_mut().unwrap();
-        j.begin("intent-unk-1", "fp-unk-1", "1", "g-unk-1", "p-unk-1").unwrap();
+        j.begin("intent-unk-1", "fp-unk-1", "1", "g-unk-1", "p-unk-1")
+            .unwrap();
         j.finish("intent-unk-1", EffectState::Unknown).unwrap();
         c.refresh_journal_history();
         c.paused = true;
@@ -148,7 +151,9 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
             auto_reconnect: true,
         },
     );
-    assert!(matches!(bad_conn, Err(BridgeError::CommandRejected { ref code, .. }) if code == "INVALID_WSS_ENDPOINT"));
+    assert!(
+        matches!(bad_conn, Err(BridgeError::CommandRejected { ref code, .. }) if code == "INVALID_WSS_ENDPOINT")
+    );
 
     let pin = "a".repeat(64);
     bridge
@@ -177,7 +182,10 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
         other => panic!("expected PairingStarted, got {other:?}"),
     };
     let snap_during_pair = bridge.refresh_snapshot().unwrap();
-    assert_eq!(snap_during_pair.pairing_state, PairingState::PairingInProgress);
+    assert_eq!(
+        snap_during_pair.pairing_state,
+        PairingState::PairingInProgress
+    );
 
     bridge
         .dispatch_privileged(
@@ -314,7 +322,10 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
         }
     ));
     let snap_stopped = bridge.refresh_snapshot().unwrap();
-    assert_eq!(snap_stopped.connection_state, DeviceConnectionState::Stopped);
+    assert_eq!(
+        snap_stopped.connection_state,
+        DeviceConnectionState::Stopped
+    );
 
     // 14. Revoke
     bridge
@@ -769,7 +780,9 @@ fn r6_lifecycle_manager_and_interactive_session_guard() {
     let mut lm = LifecycleManager::new(
         LifecycleConfig::default(),
         autostart.clone(),
-        Some(PathBuf::from(r"C:\Program Files\AiAgent\aiagent-device.exe")),
+        Some(PathBuf::from(
+            r"C:\Program Files\AiAgent\aiagent-device.exe",
+        )),
     );
 
     // Default-off UiOnly: zero process, pipe, WSS, sidecar
@@ -814,7 +827,9 @@ fn r6_lifecycle_manager_and_interactive_session_guard() {
     assert_eq!(lm.query_registered_autostart().unwrap(), None);
 
     // InteractiveSessionGuard rejects non-interactive, locked, UAC, and RDP-disconnected states
-    let probe = Arc::new(AtomicSessionProbe::new(InteractiveSessionState::Interactive));
+    let probe = Arc::new(AtomicSessionProbe::new(
+        InteractiveSessionState::Interactive,
+    ));
     let guard = InteractiveSessionGuard::with_probe(probe.clone());
     assert!(guard.ensure_gui_automation_allowed().is_ok());
 
@@ -872,7 +887,10 @@ fn r7_data_migrator_fresh_legacy_idempotent_corrupt_scope_mismatch_and_monotonic
 
     // Idempotent re-run on fresh directory
     let fresh_rep2 = DataMigrator::migrate_if_needed(fresh_dir.path(), None).unwrap();
-    assert_eq!(fresh_rep2.outcome, MigrationOutcome::AlreadyMigratedIdempotent);
+    assert_eq!(
+        fresh_rep2.outcome,
+        MigrationOutcome::AlreadyMigratedIdempotent
+    );
 
     // 2. Legacy device-client directory with journal (Stopped + UNKNOWN + CompletedLocal),
     //    enrollment.json, and device-identities-v1/<digest>.key
@@ -927,10 +945,13 @@ fn r7_data_migrator_fresh_legacy_idempotent_corrupt_scope_mismatch_and_monotonic
             audit: vec!["LEGACY_INIT".into()],
         })
         .unwrap();
-        j.begin("legacy-unk-1", "fp-l1", "1", "g-l1", "p-l1").unwrap();
+        j.begin("legacy-unk-1", "fp-l1", "1", "g-l1", "p-l1")
+            .unwrap();
         j.finish("legacy-unk-1", EffectState::Unknown).unwrap();
-        j.begin("legacy-done-1", "fp-l2", "1", "g-l2", "p-l2").unwrap();
-        j.finish("legacy-done-1", EffectState::CompletedLocal).unwrap();
+        j.begin("legacy-done-1", "fp-l2", "1", "g-l2", "p-l2")
+            .unwrap();
+        j.finish("legacy-done-1", EffectState::CompletedLocal)
+            .unwrap();
         j.save_control(&ControlRecord {
             stopped: true,
             revoked: false,
@@ -948,8 +969,8 @@ fn r7_data_migrator_fresh_legacy_idempotent_corrupt_scope_mismatch_and_monotonic
         "dev-other",
     )
     .unwrap();
-    let mismatch_err = DataMigrator::migrate_if_needed(legacy_dir.path(), Some(&wrong_scope))
-        .unwrap_err();
+    let mismatch_err =
+        DataMigrator::migrate_if_needed(legacy_dir.path(), Some(&wrong_scope)).unwrap_err();
     assert_eq!(mismatch_err.code, "MIGRATION_SCOPE_MISMATCH");
     assert_eq!(fs::read(&key_path).unwrap(), original_key_bytes);
 
@@ -968,7 +989,10 @@ fn r7_data_migrator_fresh_legacy_idempotent_corrupt_scope_mismatch_and_monotonic
 
     // Idempotent re-run succeeds and preserves everything
     let mig_rep2 = DataMigrator::migrate_if_needed(legacy_dir.path(), Some(&scope_a)).unwrap();
-    assert_eq!(mig_rep2.outcome, MigrationOutcome::AlreadyMigratedIdempotent);
+    assert_eq!(
+        mig_rep2.outcome,
+        MigrationOutcome::AlreadyMigratedIdempotent
+    );
     assert!(mig_rep2.state.preserved_stopped);
     assert_eq!(fs::read(&key_path).unwrap(), original_key_bytes);
 
@@ -996,7 +1020,11 @@ fn r7_data_migrator_fresh_legacy_idempotent_corrupt_scope_mismatch_and_monotonic
 
     // 4. Corrupted enrollment.json fails closed
     let corrupt_e_dir = TempDir::new().unwrap();
-    fs::write(corrupt_e_dir.path().join("enrollment.json"), b"{broken json").unwrap();
+    fs::write(
+        corrupt_e_dir.path().join("enrollment.json"),
+        b"{broken json",
+    )
+    .unwrap();
     let e_err = DataMigrator::migrate_if_needed(corrupt_e_dir.path(), None).unwrap_err();
     assert_eq!(e_err.code, "MIGRATION_ENROLLMENT_CORRUPT");
 

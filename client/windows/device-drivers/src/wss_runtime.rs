@@ -11,7 +11,9 @@ use aiagent_device_core::identity::{DeviceIdentity, IdentityBinding, IdentitySto
 use aiagent_device_core::pairing_session::{PairingBootstrap, PairingSession};
 use aiagent_device_core::session::{DeviceSession, InboundSessionMessage};
 use aiagent_device_exec::CancelToken;
-use aiagent_device_transport::{parse_ca_pin_sha256, validate_explicit_wss_endpoint, ServerVerifiedSocket};
+use aiagent_device_transport::{
+    parse_ca_pin_sha256, validate_explicit_wss_endpoint, ServerVerifiedSocket,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;

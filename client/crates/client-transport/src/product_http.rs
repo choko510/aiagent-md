@@ -1022,7 +1022,6 @@ impl ProductClient {
         self.post_json("/v1/ui/studio/rollback", req, None, "studio.rollback", true)
     }
 
-
     // -----------------------------------------------------------------------
     // Server-Mediated Remote Windows Device Management (`/v1/devices/*`)
     // -----------------------------------------------------------------------

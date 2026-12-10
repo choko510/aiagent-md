@@ -1644,11 +1644,8 @@ pub fn execute_studio_v2_command(
             let payload = client
                 .get_capability_receipt(operation_key, ext)
                 .map_err(|e| e.to_string())?;
-            let verified = client_transport::verify_capability_receipt_json(
-                &payload,
-                operation_key,
-                ext,
-            )?;
+            let verified =
+                client_transport::verify_capability_receipt_json(&payload, operation_key, ext)?;
             let outcome_json = serde_json::json!({
                 "receipt": payload,
                 "verifiedOutcome": verified,
@@ -3087,7 +3084,6 @@ impl DesktopStudioV2Controller {
 
         telemetry
     }
-
 }
 
 #[cfg(test)]

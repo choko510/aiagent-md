@@ -517,7 +517,6 @@ pub fn idempotency_receipt_with_extension(
     )
 }
 
-
 // --- R4-Cloud Server-Mediated Remote Windows Device Routes (`/v1/devices/*`) ---
 pub const ROUTE_DEVICES_CAPABILITIES: &str = "/v1/devices/capabilities";
 pub const ROUTE_DEVICES_PAIR_START: &str = "/v1/devices/pair/start";

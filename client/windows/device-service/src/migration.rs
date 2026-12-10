@@ -104,7 +104,10 @@ impl ExclusiveMigrationLock {
         fs::create_dir_all(data_dir).map_err(|e| {
             ServiceError::fatal(
                 "MIGRATION_DIR_CREATE_FAILED",
-                format!("failed to create data directory {}: {e}", data_dir.display()),
+                format!(
+                    "failed to create data directory {}: {e}",
+                    data_dir.display()
+                ),
             )
         })?;
         let _ = restrict_path_owner_only(data_dir, true);
@@ -574,8 +577,7 @@ impl DataMigrator {
                             journal_revoked = journal_revoked || def_ctrl.revoked;
                         }
                         if let Ok(def_effects) = def_journal.list_effects() {
-                            preserved_effect_count =
-                                preserved_effect_count.max(def_effects.len());
+                            preserved_effect_count = preserved_effect_count.max(def_effects.len());
                             let def_unk = def_effects
                                 .iter()
                                 .filter(|(_, st)| {

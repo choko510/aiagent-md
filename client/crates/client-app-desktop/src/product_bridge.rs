@@ -24,13 +24,13 @@ use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse,
     AuthCredentials, ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest,
     CreatePersonalChatRequest, CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest,
-    DurableSseState, LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto,
-    ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseDisconnectReason,
-    SseReconnectPolicy, TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest,
-    DeviceCapabilitiesDto, DeviceConsentDto, DeviceConsentUpdateRequestDto, DeviceDetailResponseDto,
-    DeviceDispatchDto, DevicePairApproveRequestDto, DevicePairStartRequestDto, DeviceSummaryDto,
-    RemoteDeviceTaskSubmitRequestDto, UpdateNoteRequest, UpdatePersonalChatRequest,
-    UpdateSpaceRequest, WatchDto,
+    DeviceCapabilitiesDto, DeviceConsentDto, DeviceConsentUpdateRequestDto,
+    DeviceDetailResponseDto, DeviceDispatchDto, DevicePairApproveRequestDto,
+    DevicePairStartRequestDto, DeviceSummaryDto, DurableSseState, LoginRequestDto, MessagePageDto,
+    MessagePageQuery, NoteDto, PersonalChatDto, ProductClient, RemoteDeviceTaskSubmitRequestDto,
+    SendMessageRequest, SendMessageResponse, SpaceDto, SseDisconnectReason, SseReconnectPolicy,
+    TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest, UpdateNoteRequest,
+    UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -1809,11 +1809,12 @@ fn run_worker_loop(
                             });
                         }
                         Err(e) if e.is_outcome_unknown() => {
-                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
-                                session_epoch,
-                                logical_op_id,
-                                reason: e.to_string(),
-                            });
+                            let _ =
+                                event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                    session_epoch,
+                                    logical_op_id,
+                                    reason: e.to_string(),
+                                });
                         }
                         Err(e) => {
                             let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
@@ -1848,11 +1849,12 @@ fn run_worker_loop(
                             });
                         }
                         Err(e) if e.is_outcome_unknown() => {
-                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
-                                session_epoch,
-                                logical_op_id,
-                                reason: e.to_string(),
-                            });
+                            let _ =
+                                event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                    session_epoch,
+                                    logical_op_id,
+                                    reason: e.to_string(),
+                                });
                         }
                         Err(e) => {
                             let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
@@ -1896,11 +1898,12 @@ fn run_worker_loop(
                             });
                         }
                         Err(e) if e.is_outcome_unknown() => {
-                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
-                                session_epoch,
-                                logical_op_id,
-                                reason: e.to_string(),
-                            });
+                            let _ =
+                                event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                    session_epoch,
+                                    logical_op_id,
+                                    reason: e.to_string(),
+                                });
                         }
                         Err(e) => {
                             let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
@@ -1942,11 +1945,12 @@ fn run_worker_loop(
                             });
                         }
                         Err(e) if e.is_outcome_unknown() => {
-                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
-                                session_epoch,
-                                logical_op_id,
-                                reason: e.to_string(),
-                            });
+                            let _ =
+                                event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                    session_epoch,
+                                    logical_op_id,
+                                    reason: e.to_string(),
+                                });
                         }
                         Err(e) => {
                             let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {
@@ -1986,11 +1990,12 @@ fn run_worker_loop(
                             });
                         }
                         Err(e) if e.is_outcome_unknown() => {
-                            let _ = event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
-                                session_epoch,
-                                logical_op_id: request.logical_op_id,
-                                reason: e.to_string(),
-                            });
+                            let _ =
+                                event_tx.send(BridgeEvent::RemoteDeviceOperationOutcomeUnknown {
+                                    session_epoch,
+                                    logical_op_id: request.logical_op_id,
+                                    reason: e.to_string(),
+                                });
                         }
                         Err(e) => {
                             let _ = event_tx.send(BridgeEvent::RemoteDeviceRequestFailed {

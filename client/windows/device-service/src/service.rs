@@ -17,8 +17,8 @@ use crate::store::{
     ScopedPersistedState, SingleInstanceGuard, DEFAULT_UNCONNECTED_ENDPOINT,
 };
 use crate::supervisor::{
-    build_scope_from_enrollment, scope_binding_key_from_enrollment,
-    sync_policy_to_driver_context, BoundWssEndpoint, EmergencyStopHandle, RuntimeSupervisor,
+    build_scope_from_enrollment, scope_binding_key_from_enrollment, sync_policy_to_driver_context,
+    BoundWssEndpoint, EmergencyStopHandle, RuntimeSupervisor,
 };
 use aiagent_device_core::journal::EffectState;
 use aiagent_device_core::pairing_session::{PairingBootstrap, PairingSession};
@@ -123,7 +123,9 @@ fn local_policy_to_persisted(policy: &LocalPolicy) -> PersistedLocalPolicy {
     }
 }
 
-fn persisted_to_local_policy(persisted: &PersistedLocalPolicy) -> Result<LocalPolicy, ServiceError> {
+fn persisted_to_local_policy(
+    persisted: &PersistedLocalPolicy,
+) -> Result<LocalPolicy, ServiceError> {
     let mut policy = LocalPolicy::default();
     for app in &persisted.desktop_apps {
         let trimmed = app.trim();
@@ -185,7 +187,13 @@ impl DeviceCoreState {
             Ok(tok) => tok,
             Err(err) => {
                 emergency_stopped.store(true, Ordering::SeqCst);
-                return Self::fail_closed(scope, path.to_path_buf(), err, String::new(), emergency_stopped);
+                return Self::fail_closed(
+                    scope,
+                    path.to_path_buf(),
+                    err,
+                    String::new(),
+                    emergency_stopped,
+                );
             }
         };
 
@@ -224,7 +232,8 @@ impl DeviceCoreState {
 
                 if let Some(ps) = persisted_opt {
                     if ps.connection.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
-                        if let Ok(valid_ep) = validate_wss_endpoint(&ps.connection.server_endpoint) {
+                        if let Ok(valid_ep) = validate_wss_endpoint(&ps.connection.server_endpoint)
+                        {
                             server_endpoint = valid_ep;
                         }
                     }
@@ -260,8 +269,7 @@ impl DeviceCoreState {
                 let has_unknown = journal_history.iter().any(|e| e.requires_reconfirmation);
                 let effective_revoked = rec.revoked || persisted_revoked;
                 let effective_stopped = rec.stopped || persisted_stopped || effective_revoked;
-                let effective_paused =
-                    effective_stopped || persisted_paused || has_unknown;
+                let effective_paused = effective_stopped || persisted_paused || has_unknown;
 
                 if effective_stopped {
                     emergency_stopped.store(true, Ordering::SeqCst);
@@ -379,7 +387,10 @@ impl DeviceCoreState {
         self.stopped || self.emergency_stopped.load(Ordering::SeqCst)
     }
 
-    pub fn claim_ipc_session(&mut self, window_label: &str) -> Result<SessionBootstrapDto, ServiceError> {
+    pub fn claim_ipc_session(
+        &mut self,
+        window_label: &str,
+    ) -> Result<SessionBootstrapDto, ServiceError> {
         if window_label != "main" {
             return Err(ServiceError::recoverable(
                 "IPC_INVALID_WINDOW",
@@ -562,11 +573,7 @@ impl DeviceCoreState {
             match rt.handler.try_lock() {
                 Ok(mut h) => {
                     h.set_paused(false);
-                    if h.status.paused
-                        || h.status.stopped
-                        || h.status.revoked
-                        || !h.status.online
-                    {
+                    if h.status.paused || h.status.stopped || h.status.revoked || !h.status.online {
                         return Err(ServiceError::recoverable(
                             "GATEWAY_RUNTIME_NOT_RESUMABLE",
                             "gateway runtime is offline, stopped, or revoked",
@@ -814,7 +821,10 @@ impl DeviceCoreState {
 
     /// Configures typed read-only native workspace execution, permitted workspace root, and
     /// in-memory cache settings. Defaults remain fail-closed (`enabled: false`).
-    pub fn configure_native_exec(&mut self, input: NativeExecConfigInput) -> Result<(), ServiceError> {
+    pub fn configure_native_exec(
+        &mut self,
+        input: NativeExecConfigInput,
+    ) -> Result<(), ServiceError> {
         if self.is_effectively_stopped() || self.revoked || self.init_error.is_some() {
             return Err(ServiceError::recoverable(
                 "LOCAL_STOP_OR_REVOKED",
@@ -830,7 +840,9 @@ impl DeviceCoreState {
                     Path::new(root_str.trim()),
                     false,
                 )
-                .map_err(|e| ServiceError::recoverable("INVALID_NATIVE_WORKSPACE", e.to_string()))?;
+                .map_err(|e| {
+                    ServiceError::recoverable("INVALID_NATIVE_WORKSPACE", e.to_string())
+                })?;
                 Some(trusted)
             }
             (None, None) => None,
@@ -1049,7 +1061,9 @@ impl DeviceCoreState {
                     )
                 })
                 .transpose()
-                .map_err(|e| ServiceError::recoverable("INVALID_NATIVE_WORKSPACE", e.to_string()))?,
+                .map_err(|e| {
+                    ServiceError::recoverable("INVALID_NATIVE_WORKSPACE", e.to_string())
+                })?,
             ..Default::default()
         };
         sync_policy_to_driver_context(&self.policy, &mut rt_ctx)?;
@@ -1443,11 +1457,7 @@ impl DeviceCoreState {
             device_identity_id: self.scope.device_identity_id.clone(),
             tenant_id: self.scope.tenant_id.clone(),
             owner_user_id: self.scope.owner_user_id.clone(),
-            capabilities: self
-                .capabilities()
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            capabilities: self.capabilities().into_iter().map(str::to_owned).collect(),
             capability_revision: self.capability_revision,
             active_permissions: self.active_permissions(),
             target_windows: self.target_windows.clone(),
@@ -1574,7 +1584,10 @@ impl DeviceService {
         Ok(f(&mut guard))
     }
 
-    pub fn claim_ipc_session(&self, window_label: &str) -> Result<SessionBootstrapDto, ServiceError> {
+    pub fn claim_ipc_session(
+        &self,
+        window_label: &str,
+    ) -> Result<SessionBootstrapDto, ServiceError> {
         self.with_core(|c| c.claim_ipc_session(window_label))?
     }
 
@@ -1885,7 +1898,8 @@ impl DeviceService {
             sync_policy_to_driver_context(&next_policy, &mut next_driver_ctx)?;
 
             let effective_revoked = next_rec.revoked || incoming.control.revoked;
-            let effective_stopped = next_rec.stopped || incoming.control.stopped || effective_revoked;
+            let effective_stopped =
+                next_rec.stopped || incoming.control.stopped || effective_revoked;
             // Freshly switched scope always starts paused (fail-closed) until explicitly resumed.
             let _ = next_has_unknown;
             let effective_paused = true;
@@ -1904,7 +1918,8 @@ impl DeviceService {
             c.paused = effective_paused;
             c.emergency_stopped
                 .store(effective_stopped, Ordering::SeqCst);
-            self.supervisor.set_emergency_stopped_flag(effective_stopped);
+            self.supervisor
+                .set_emergency_stopped_flag(effective_stopped);
             c.phase = if effective_revoked {
                 ConnectionPhase::Revoked
             } else if c.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
@@ -2072,10 +2087,7 @@ impl DeviceService {
 
     pub fn connect_enrolled_dpapi(&self, enr: &PersistedEnrollment) -> Result<u64, ServiceError> {
         let server_verifying_key = decode_hex_exact::<32>(&enr.server_verifying_key_hex)?;
-        let configured_pin = self
-            .with_core(|c| c.ca_pin_sha256.clone())
-            .ok()
-            .flatten();
+        let configured_pin = self.with_core(|c| c.ca_pin_sha256.clone()).ok().flatten();
         let effective_pin = enr.ca_pin_sha256.as_deref().or(configured_pin.as_deref());
         let bound_ep = BoundWssEndpoint::build(&enr.connect_url, None, effective_pin)?;
         let provider = Arc::new(DpapiIdentityProvider {
@@ -2224,10 +2236,16 @@ impl DeviceService {
             .map_err(|e| ServiceError::recoverable("PAIRING_COMPLETE_FAILED", e))?;
         let enr_path = enrollment_file_path(&journal_path);
         let serialized = serde_json::to_string_pretty(&pending.enrollment).map_err(|_| {
-            ServiceError::fatal("ENROLLMENT_SERIALIZE_FAILED", "failed to serialize enrollment")
+            ServiceError::fatal(
+                "ENROLLMENT_SERIALIZE_FAILED",
+                "failed to serialize enrollment",
+            )
         })?;
         std::fs::write(&enr_path, serialized).map_err(|_| {
-            ServiceError::fatal("ENROLLMENT_PERSIST_FAILED", "failed to write enrollment.json")
+            ServiceError::fatal(
+                "ENROLLMENT_PERSIST_FAILED",
+                "failed to write enrollment.json",
+            )
         })?;
         self.connect_enrolled_dpapi(&pending.enrollment)?;
 

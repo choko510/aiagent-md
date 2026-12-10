@@ -22,15 +22,15 @@ pub mod supervisor;
 pub use dto::{
     ensure_debug_only_feature_allowed, guard_release_only_feature, AuditQueryFilter,
     AuditQueryResult, DevicePermissions, DeviceSnapshot, JournalEntryDto, LocalPolicyInput,
-    NativeExecConfigInput, PairingChallengeDto, PairingStartRequest, ScopeBindingKey,
-    ServiceError, SessionBootstrapDto, StartupPreferences, TargetWindowDto,
+    NativeExecConfigInput, PairingChallengeDto, PairingStartRequest, ScopeBindingKey, ServiceError,
+    SessionBootstrapDto, StartupPreferences, TargetWindowDto,
 };
 pub use ipc_server::{parse_ipc_account_scope, DeviceIpcServer};
 pub use lifecycle::{
     AtomicSessionProbe, AutostartBackend, InMemoryAutostartBackend, InteractiveSessionGuard,
     InteractiveSessionProbe, InteractiveSessionState, LifecycleAction, LifecycleConfig,
-    LifecycleManager, OsInteractiveSessionProbe, PlatformAutostartBackend,
-    WINDOWS_HKCU_RUN_SUBKEY, WINDOWS_HKCU_RUN_VALUE_NAME,
+    LifecycleManager, OsInteractiveSessionProbe, PlatformAutostartBackend, WINDOWS_HKCU_RUN_SUBKEY,
+    WINDOWS_HKCU_RUN_VALUE_NAME,
 };
 pub use migration::{
     DataMigrator, MigrationOutcome, MigrationReport, MigrationState, MigrationStatus,
@@ -47,6 +47,6 @@ pub use store::{
     DEFAULT_UNCONNECTED_ENDPOINT,
 };
 pub use supervisor::{
-    build_scope_from_enrollment, scope_binding_key_from_enrollment,
-    sync_policy_to_driver_context, BoundWssEndpoint, EmergencyStopHandle, RuntimeSupervisor,
+    build_scope_from_enrollment, scope_binding_key_from_enrollment, sync_policy_to_driver_context,
+    BoundWssEndpoint, EmergencyStopHandle, RuntimeSupervisor,
 };

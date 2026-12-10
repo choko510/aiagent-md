@@ -2,10 +2,10 @@ use crate::artifact::{
     ArtifactPolicy, ArtifactPreviewDisposition, fetch_artifact_download, fetch_artifact_preview,
 };
 use crate::mapping::{
-    chat_sse_to_incoming_event, dto_to_core_activity, dto_to_core_message, dto_to_core_page_info,
-    dto_to_core_device_capabilities, dto_to_core_device_consent, dto_to_core_device_detail,
-    dto_to_core_device_summary, dto_to_core_pairing_session, dto_to_core_studio_release,
-    make_login_action,
+    chat_sse_to_incoming_event, dto_to_core_activity, dto_to_core_device_capabilities,
+    dto_to_core_device_consent, dto_to_core_device_detail, dto_to_core_device_summary,
+    dto_to_core_message, dto_to_core_page_info, dto_to_core_pairing_session,
+    dto_to_core_studio_release, make_login_action,
 };
 #[cfg(feature = "allow-loopback-http")]
 use crate::observe::stream_loopback_observe_ws;
@@ -26,13 +26,13 @@ use client_core::{
 use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse, AuthSessionDto,
     ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
-    CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest, DownloadedArtifact,
-    DurableSseState, LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto,
-    ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseDisconnectReason,
-    SseReconnectPolicy, TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest,
-    DeviceConsentUpdateRequestDto, DevicePairApproveRequestDto, DevicePairStartRequestDto,
-    RemoteDeviceTaskSubmitRequestDto, UpdateNoteRequest, UpdatePersonalChatRequest,
-    UpdateSpaceRequest, WatchDto, redact_secret_text,
+    CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest, DeviceConsentUpdateRequestDto,
+    DevicePairApproveRequestDto, DevicePairStartRequestDto, DownloadedArtifact, DurableSseState,
+    LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto, ProductClient,
+    RemoteDeviceTaskSubmitRequestDto, SendMessageRequest, SendMessageResponse, SpaceDto,
+    SseDisconnectReason, SseReconnectPolicy, TaskControlRequest, ThreadDto, TransportError,
+    UpdateChannelRequest, UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest,
+    WatchDto, redact_secret_text,
 };
 use std::fmt;
 use std::sync::{
@@ -1470,7 +1470,7 @@ impl RuntimeExecutor {
                     },
                 }
             }
-                 Effect::FetchRemoteDevices { session_epoch } => {
+            Effect::FetchRemoteDevices { session_epoch } => {
                 if is_stale_epoch(self.active_envelope.session_epoch, session_epoch) {
                     return EffectExecutionReport::StaleDiscarded {
                         active_envelope: self.active_envelope.clone(),
@@ -1903,24 +1903,26 @@ impl RuntimeExecutor {
                     };
                 }
                 let env = self.active_envelope.clone();
-                let target_scope = match serde_json::from_str::<serde_json::Value>(&target_scope_json) {
-                    Ok(v) if v.is_object() => v,
-                    _ => {
-                        let msg = "consent target_scope_json must be a valid JSON object".to_string();
-                        return EffectExecutionReport::Failed {
-                            envelope: env,
-                            context: "update_remote_device_consent".to_string(),
-                            message: msg.clone(),
-                            actions: vec![Action::RemoteDeviceRequestFailed {
-                                session_epoch,
-                                logical_op_id: Some(logical_op_id),
-                                error: msg,
-                                now_ms: 0,
-                            }],
-                            events: Vec::new(),
-                        };
-                    }
-                };
+                let target_scope =
+                    match serde_json::from_str::<serde_json::Value>(&target_scope_json) {
+                        Ok(v) if v.is_object() => v,
+                        _ => {
+                            let msg =
+                                "consent target_scope_json must be a valid JSON object".to_string();
+                            return EffectExecutionReport::Failed {
+                                envelope: env,
+                                context: "update_remote_device_consent".to_string(),
+                                message: msg.clone(),
+                                actions: vec![Action::RemoteDeviceRequestFailed {
+                                    session_epoch,
+                                    logical_op_id: Some(logical_op_id),
+                                    error: msg,
+                                    now_ms: 0,
+                                }],
+                                events: Vec::new(),
+                            };
+                        }
+                    };
                 let client = match self.require_client() {
                     Ok(c) => c,
                     Err(e) => {
