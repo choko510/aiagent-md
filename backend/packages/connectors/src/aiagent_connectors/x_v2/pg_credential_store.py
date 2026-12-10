@@ -228,6 +228,38 @@ class PostgresXCredentialBrokerAdapter:
         stored_conn = self._store.upsert_connection(scope, conn_rec)
         return stored_meta, stored_conn
 
+    def promote_verified_credential(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        provider_id: XProviderId,
+        credential_ref: str,
+        granted_scopes: tuple[str, ...] = ("read",),
+    ) -> tuple[CredentialRefMetadata, ConnectionRecord]:
+        """Atomically promote an unverified ('pending_verify') credential to active verified scopes (R18-03)."""
+        meta, mat = self.load_session_credential(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            provider_id=provider_id,
+            credential_ref=credential_ref,
+            required_scope="verify",
+        )
+        return self.store_session_credential(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            provider_id=provider_id,
+            material=mat,
+            provider_scope=meta.provider_id,
+            granted_scopes=granted_scopes,
+            credential_ref=credential_ref,
+            expected_version=meta.secret_version,
+            expires_at=meta.expires_at,
+        )
+
     def bind_shared_connection(
         self,
         *,
@@ -328,7 +360,20 @@ class PostgresXCredentialBrokerAdapter:
                 f"Credential bound_origin mismatch: expected {X_CREDENTIAL_ORIGIN!r}, got {meta.bound_origin!r}",
                 provider_id=provider_id,
             )
-        if (
+        if "pending_verify" in meta.granted_scopes and required_scope != "verify":
+            raise XProviderError(
+                XErrorCode.LOGIN_REQUIRED,
+                "Unverified X session credential cannot be used for normal read/write operations",
+                provider_id=provider_id,
+            )
+        if required_scope == "verify":
+            if not ({"pending_verify", "read", "read_write"} & set(meta.granted_scopes)):
+                raise XProviderError(
+                    XErrorCode.BLOCKED_POLICY,
+                    "Credential missing required session scope 'verify'",
+                    provider_id=provider_id,
+                )
+        elif (
             required_scope is not None
             and required_scope not in meta.granted_scopes
             and not (required_scope == "read" and "read_write" in meta.granted_scopes)

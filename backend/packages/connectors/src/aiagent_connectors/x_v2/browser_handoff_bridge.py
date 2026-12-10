@@ -162,6 +162,7 @@ class HandoffBinding:
     task_id: str
     expires_at: str
     consumed: bool = False
+    verifying: bool = False
 
 
 class PostgresBrowserHandoffBridge:
@@ -187,7 +188,8 @@ class PostgresBrowserHandoffBridge:
         return f"x-handoff-{digest}"
 
     @staticmethod
-    def _encode_binding_scopes(binding: HandoffBinding) -> list[str]:
+    def _encode_binding_scopes(binding: HandoffBinding, *, phase: str | None = None) -> list[str]:
+        eff_phase = phase or ("verifying" if binding.verifying else "pending")
         return [
             f"handoff_id={binding.handoff_id}",
             f"browser_session_id={binding.browser_session_id}",
@@ -195,6 +197,7 @@ class PostgresBrowserHandoffBridge:
             f"purpose={binding.purpose}",
             f"task_id={binding.task_id}",
             f"expires_at={binding.expires_at}",
+            f"phase={eff_phase}",
         ]
 
     @staticmethod
@@ -224,6 +227,7 @@ class PostgresBrowserHandoffBridge:
             task_id=kv["task_id"],
             expires_at=kv["expires_at"],
             consumed=str(row.get("status", "")) != "active",
+            verifying=(kv.get("phase") == "verifying"),
         )
 
     def _persist_binding_in_tx(self, c: Any, binding: HandoffBinding) -> None:
@@ -312,10 +316,10 @@ class PostgresBrowserHandoffBridge:
                 "Browser session ID does not match handoff binding",
                 provider_id=binding.provider_id,
             )
-        if binding.consumed:
+        if binding.consumed or binding.verifying:
             raise XProviderError(
                 XErrorCode.AUTH_EXPIRED,
-                f"Browser handoff {handoff_id!r} has already been consumed",
+                f"Browser handoff {handoff_id!r} has already been consumed or is being verified",
                 provider_id=binding.provider_id,
             )
         exp_dt = parse_utc_iso(binding.expires_at)
@@ -487,10 +491,10 @@ class PostgresBrowserHandoffBridge:
                 "Browser handoff session belongs to a different tenant/owner/workspace",
                 provider_id=binding.provider_id,
             )
-        if binding.consumed:
+        if binding.consumed or binding.verifying:
             raise XProviderError(
                 XErrorCode.AUTH_EXPIRED,
-                f"Browser handoff {handoff_id!r} has already been consumed",
+                f"Browser handoff {handoff_id!r} has already been consumed or is being verified",
                 provider_id=binding.provider_id,
             )
         return XHandoffSession(
@@ -522,6 +526,7 @@ class PostgresBrowserHandoffBridge:
     ) -> dict[str, Any]:
         deferred_error: XProviderError | None = None
         mark_consumed_local = False
+        mark_verifying_local = False
         nonce = b""
         ciphertext = b""
         key_id = ""
@@ -557,10 +562,10 @@ class PostgresBrowserHandoffBridge:
                         "Browser session ID does not match handoff binding",
                         provider_id=binding.provider_id,
                     )
-                if binding.consumed:
+                if binding.consumed or binding.verifying:
                     raise XProviderError(
                         XErrorCode.AUTH_EXPIRED,
-                        f"Browser handoff {handoff_id!r} has already been consumed",
+                        f"Browser handoff {handoff_id!r} has already been consumed or is being verified",
                         provider_id=binding.provider_id,
                     )
                 exp_dt = parse_utc_iso(binding.expires_at)
@@ -582,13 +587,16 @@ class PostgresBrowserHandoffBridge:
                         provider_id=binding.provider_id,
                     )
                 else:
-                    # Atomic single-use consumption in PostgreSQL
+                    # R18-03: Enter explicit verifying phase under FOR UPDATE while keeping status='active'
+                    # so Sentinel authorizes user_session_verify and concurrent/replay attempts fail closed.
+                    verifying_scopes = self._encode_binding_scopes(binding, phase="verifying")
                     c.execute(
-                        "UPDATE agent.connector_connections SET status='disconnected', updated_at=now(), version=version+1"
+                        "UPDATE agent.connector_connections"
+                        " SET granted_scopes=%s, updated_at=now(), version=version+1"
                         " WHERE tenant_id=%s AND id=%s",
-                        (tenant_id, pg_row_id),
+                        (verifying_scopes, tenant_id, pg_row_id),
                     )
-                    mark_consumed_local = True
+                    mark_verifying_local = True
             else:
                 binding = self._get_verified_binding(
                     handoff_id,
@@ -597,7 +605,7 @@ class PostgresBrowserHandoffBridge:
                     browser_session_id=browser_session_id,
                     workspace_id=workspace_id,
                 )
-                mark_consumed_local = True
+                mark_verifying_local = True
 
             if deferred_error is None:
                 assert binding is not None
@@ -609,11 +617,19 @@ class PostgresBrowserHandoffBridge:
                     (binding.tenant_id, binding.owner_id, binding.browser_session_id),
                 ).fetchone()
                 if row is None or row.get("storage_state_ciphertext") is None:
-                    # Commit disconnect + abort cleanly before raising (R16-DUR-02)
+                    # Commit revocation + abort cleanly before raising (R16-DUR-02 / R18-03)
+                    if pg_row_id is not None:
+                        c.execute(
+                            "UPDATE agent.connector_connections SET status='revoked', updated_at=now(), version=version+1"
+                            " WHERE tenant_id=%s AND id=%s",
+                            (tenant_id, pg_row_id),
+                        )
                     c.execute(
                         "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
                         (binding.tenant_id, binding.browser_session_id, binding.owner_id),
                     ).fetchone()
+                    mark_consumed_local = True
+                    mark_verifying_local = False
                     deferred_error = XProviderError(
                         XErrorCode.LOGIN_REQUIRED,
                         "No encrypted browser storage_state found for handoff session",
@@ -641,8 +657,15 @@ class PostgresBrowserHandoffBridge:
         if mark_consumed_local:
             if binding is not None:
                 binding.consumed = True
+                binding.verifying = False
             if handoff_id in self._bindings:
                 self._bindings[handoff_id].consumed = True
+                self._bindings[handoff_id].verifying = False
+        elif mark_verifying_local:
+            if binding is not None:
+                binding.verifying = True
+            if handoff_id in self._bindings:
+                self._bindings[handoff_id].verifying = True
         if deferred_error is not None:
             raise deferred_error
         assert binding is not None
@@ -677,6 +700,54 @@ class PostgresBrowserHandoffBridge:
             browser_session_id=browser_session_id,
             workspace_id=workspace_id,
         )
+
+    def finalize_handoff(
+        self,
+        *,
+        handoff_id: str,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str | None = None,
+        succeeded: bool,
+    ) -> bool:
+        """Atomically finalize a verifying handoff as completed ('disconnected') or failed ('revoked') (R18-03)."""
+        target_status = "disconnected" if succeeded else "revoked"
+        target_phase = "completed" if succeeded else "failed"
+        with self._db.tx(tenant=tenant_id) as c:
+            binding = self._bindings.get(handoff_id)
+            pg_row_id: str | None = None
+            try:
+                pg_binding, pg_row_id = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=True)
+                if pg_binding is not None:
+                    binding = pg_binding
+            except Exception:
+                pg_row_id = None
+            if binding is None:
+                return False
+            if (
+                binding.tenant_id != tenant_id
+                or binding.owner_id != owner_id
+                or (workspace_id is not None and binding.workspace_id != workspace_id)
+            ):
+                raise XProviderError(
+                    XErrorCode.TENANT_ISOLATION_VIOLATION,
+                    "Cannot finalize browser handoff belonging to another tenant, owner, or workspace",
+                    provider_id=binding.provider_id,
+                )
+            binding.consumed = True
+            binding.verifying = False
+            if handoff_id in self._bindings:
+                self._bindings[handoff_id].consumed = True
+                self._bindings[handoff_id].verifying = False
+            if pg_row_id is not None:
+                final_scopes = self._encode_binding_scopes(binding, phase=target_phase)
+                c.execute(
+                    "UPDATE agent.connector_connections"
+                    " SET status=%s, granted_scopes=%s, updated_at=now(), version=version+1"
+                    " WHERE tenant_id=%s AND id=%s",
+                    (target_status, final_scopes, tenant_id, pg_row_id),
+                )
+        return True
 
     def abort_handoff(
         self,

@@ -591,9 +591,18 @@ async def test_provider_port_metadata_and_read_only_capabilities() -> None:
         await provider.execute(XResearchQuery(capability=XCapability.WRITE_CREATE_POST, query="hi"), _make_ctx())
     assert err_write.value.code == XErrorCode.UNSUPPORTED_CAPABILITY
 
-    # verify_session with valid vs missing cookies
-    ok_status = await provider.verify_session(_make_ctx())
+    # verify_session with valid vs missing cookies (R18-04: verifies real identity via Sentinel transport)
+    verify_provider = TwscrapeProvider(
+        credential_resolver=_ok_creds,
+        egress_policy=SentinelEgressPolicy(require_forward_proxy=False, permit_verifier=lambda t, m, h, p: True),
+        inner_transport_factory=lambda: httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"id_str": "777888", "screen_name": "twscrape_verified"})
+        ),
+    )
+    ok_status = await verify_provider.verify_session(_make_ctx())
     assert ok_status.state == XConnectionState.CONNECTED_READ_ONLY
+    assert ok_status.connected_account_id == "777888"
+    assert ok_status.connected_username == "twscrape_verified"
     assert ok_status.read_enabled is True
     assert ok_status.write_enabled is False
 
@@ -613,7 +622,10 @@ async def test_all_read_capabilities_end_to_end() -> None:
 
     provider = TwscrapeProvider(
         credential_resolver=_ok_creds,
-        egress_policy=SentinelEgressPolicy(permit_verifier=lambda t, m, h, p: True),
+        egress_policy=SentinelEgressPolicy(require_forward_proxy=False, permit_verifier=lambda t, m, h, p: True),
+        inner_transport_factory=lambda: httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"id_str": "777888", "screen_name": "twscrape_verified"})
+        ),
         api_factory=factory,
     )
     ctx = _make_ctx()

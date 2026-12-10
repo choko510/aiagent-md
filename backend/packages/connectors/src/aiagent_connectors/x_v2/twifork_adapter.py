@@ -699,6 +699,7 @@ class TwiForkProvider:
         ctx: XExecutionContext,
         *,
         credential_version: int = 1,
+        credential_ref: str | None = None,
         is_write: bool = False,
     ) -> SentinelPermitContext:
         return SentinelPermitContext(
@@ -712,9 +713,12 @@ class TwiForkProvider:
             run_lease_epoch=ctx.run_lease_epoch,
             goal_revision=ctx.goal_revision,
             subscription_id=ctx.subscription_id,
+            subscription_generation=ctx.subscription_generation,
             handoff_id=ctx.handoff_id,
+            credential_ref=credential_ref or ctx.credential_ref,
             credential_version=credential_version,
             permission_revision=ctx.permission_revision,
+            purpose=ctx.purpose,
             approval_id=ctx.approval_id,
             approved_payload_sha256=ctx.approved_payload_sha256,
             is_write=is_write,
@@ -758,6 +762,117 @@ class TwiForkProvider:
                 capability=XCapability.SESSION_VERIFY,
             )
 
+        async def _run_verify(
+            cookies: dict[str, str],
+            *,
+            pre_send_validator: Callable[[httpx.Request], Any] | None,
+            permit_ctx: SentinelPermitContext,
+        ) -> XConnectionStatus:
+            client = self._build_client(
+                ctx, cookies, pre_send_validator=pre_send_validator, permit_ctx=permit_ctx
+            )
+            try:
+                user = await client.user()
+                ctx.check_run_fence()
+                write_enabled = bool(self._enable_write_capabilities and ctx.write_scope_granted)
+                state = (
+                    XConnectionState.CONNECTED_READ_WRITE
+                    if write_enabled
+                    else XConnectionState.CONNECTED_READ_ONLY
+                )
+                account_id = str(_safe_attr(user, "id") or "") or None
+                username = str(_safe_attr(user, "screen_name") or "") or None
+                return XConnectionStatus(
+                    provider_id="twifork",
+                    state=state,
+                    connected_account_id=account_id,
+                    connected_username=username,
+                    read_enabled=True,
+                    write_enabled=write_enabled,
+                    last_validated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                )
+            except BaseException as exc:
+                mapped = classify_twifork_error(exc, capability=XCapability.SESSION_VERIFY, cookies=cookies)
+                if mapped.code in {
+                    XErrorCode.SENTINEL_DENIED,
+                    XErrorCode.STALE_RUN_FENCE,
+                    XErrorCode.CANCELLED,
+                }:
+                    raise mapped from exc
+                if mapped.code in {
+                    XErrorCode.AUTH_EXPIRED,
+                    XErrorCode.NEEDS_REAUTH,
+                    XErrorCode.ACCOUNT_LOCKED,
+                    XErrorCode.LOGIN_REQUIRED,
+                }:
+                    return XConnectionStatus(
+                        provider_id="twifork",
+                        state=XConnectionState.NEEDS_REAUTH,
+                        reason_code=mapped.code.value,
+                    )
+                if mapped.code in {XErrorCode.ACCOUNT_SUSPENDED, XErrorCode.FORBIDDEN}:
+                    return XConnectionStatus(
+                        provider_id="twifork",
+                        state=XConnectionState.BLOCKED_POLICY,
+                        reason_code=mapped.code.value,
+                    )
+                raise mapped from exc
+            finally:
+                await client.http.aclose()
+
+        # R18-02: Hold formal XCredentialLease across verify_session and bind SentinelPermitContext.
+        if self._lease_acquirer is not None:
+            try:
+                async with self._lease_acquirer(ctx, "verify") as active_lease:
+                    raw_cookies = active_lease.get_cookies()
+                    cookies = {str(k): str(v) for k, v in raw_cookies.items() if v is not None}
+                    if not cookies.get("auth_token") or not cookies.get("ct0"):
+                        return XConnectionStatus(
+                            provider_id="twifork",
+                            state=XConnectionState.LOGIN_REQUIRED,
+                            reason_code=XErrorCode.LOGIN_REQUIRED.value,
+                        )
+                    register_secret(cookies["auth_token"])
+                    register_secret(cookies["ct0"])
+
+                    def _pre_send_verify(_req: httpx.Request) -> None:
+                        ctx.check_run_fence()
+                        if ctx.is_cancelled():
+                            raise XProviderError(
+                                XErrorCode.CANCELLED,
+                                "Session verification cancelled before outbound HTTP send",
+                                provider_id="twifork",
+                                capability=XCapability.SESSION_VERIFY,
+                            )
+                        if self._lease_validator is not None:
+                            self._lease_validator(active_lease, ctx.purpose or "chat", ctx)
+                        elif (
+                            getattr(active_lease, "is_released", False)
+                            or getattr(active_lease, "is_revoked", False)
+                            or getattr(active_lease, "is_expired", False)
+                        ):
+                            raise XProviderError(
+                                XErrorCode.LOGIN_REQUIRED,
+                                "Credential lease released, revoked, or expired before session verification send",
+                                provider_id="twifork",
+                                capability=XCapability.SESSION_VERIFY,
+                            )
+
+                    cred_ver = int(getattr(active_lease, "credential_version", 1))
+                    cred_ref = getattr(active_lease, "credential_ref", None) or ctx.credential_ref
+                    p_ctx = self._make_permit_ctx(
+                        ctx, credential_version=cred_ver, credential_ref=cred_ref, is_write=False
+                    )
+                    return await _run_verify(cookies, pre_send_validator=_pre_send_verify, permit_ctx=p_ctx)
+            except XProviderError as exc:
+                if exc.code == XErrorCode.LOGIN_REQUIRED:
+                    return XConnectionStatus(
+                        provider_id="twifork",
+                        state=XConnectionState.LOGIN_REQUIRED,
+                        reason_code=XErrorCode.LOGIN_REQUIRED.value,
+                    )
+                raise
+
         try:
             cookies = await self._load_cookies(ctx, capability=XCapability.SESSION_VERIFY)
         except XProviderError as exc:
@@ -769,51 +884,12 @@ class TwiForkProvider:
                 )
             raise
 
-        client = self._build_client(ctx, cookies)
-        try:
-            user = await client.user()
-            ctx.check_run_fence()
-            write_enabled = bool(self._enable_write_capabilities and ctx.write_scope_granted)
-            state = XConnectionState.CONNECTED_READ_WRITE if write_enabled else XConnectionState.CONNECTED_READ_ONLY
-            account_id = str(_safe_attr(user, "id") or "") or None
-            username = str(_safe_attr(user, "screen_name") or "") or None
-            return XConnectionStatus(
-                provider_id="twifork",
-                state=state,
-                connected_account_id=account_id,
-                connected_username=username,
-                read_enabled=True,
-                write_enabled=write_enabled,
-                last_validated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            )
-        except BaseException as exc:
-            mapped = classify_twifork_error(exc, capability=XCapability.SESSION_VERIFY, cookies=cookies)
-            if mapped.code in {
-                XErrorCode.SENTINEL_DENIED,
-                XErrorCode.STALE_RUN_FENCE,
-                XErrorCode.CANCELLED,
-            }:
-                raise mapped from exc
-            if mapped.code in {
-                XErrorCode.AUTH_EXPIRED,
-                XErrorCode.NEEDS_REAUTH,
-                XErrorCode.ACCOUNT_LOCKED,
-                XErrorCode.LOGIN_REQUIRED,
-            }:
-                return XConnectionStatus(
-                    provider_id="twifork",
-                    state=XConnectionState.NEEDS_REAUTH,
-                    reason_code=mapped.code.value,
-                )
-            if mapped.code in {XErrorCode.ACCOUNT_SUSPENDED, XErrorCode.FORBIDDEN}:
-                return XConnectionStatus(
-                    provider_id="twifork",
-                    state=XConnectionState.BLOCKED_POLICY,
-                    reason_code=mapped.code.value,
-                )
-            raise mapped from exc
-        finally:
-            await client.http.aclose()
+        p_ctx = self._make_permit_ctx(ctx, credential_version=1, credential_ref=ctx.credential_ref, is_write=False)
+        return await _run_verify(
+            cookies,
+            pre_send_validator=lambda _req: ctx.check_run_fence(),
+            permit_ctx=p_ctx,
+        )
 
     def _finalize_post_result(
         self,
@@ -1085,7 +1161,10 @@ class TwiForkProvider:
                         )
 
                 cred_ver = int(getattr(active_lease, "credential_version", 1)) if active_lease is not None else 1
-                p_ctx = self._make_permit_ctx(ctx, credential_version=cred_ver, is_write=False)
+                cred_ref = getattr(active_lease, "credential_ref", None) if active_lease is not None else None
+                p_ctx = self._make_permit_ctx(
+                    ctx, credential_version=cred_ver, credential_ref=cred_ref, is_write=False
+                )
 
                 def _pre_send_with_fence(req: httpx.Request) -> None:
                     ctx.check_run_fence()
@@ -1742,7 +1821,10 @@ class TwiForkProvider:
                         )
 
                 cred_ver = int(getattr(active_lease, "credential_version", 1)) if active_lease is not None else 1
-                p_ctx = self._make_permit_ctx(ctx, credential_version=cred_ver, is_write=True)
+                cred_ref = getattr(active_lease, "credential_ref", None) if active_lease is not None else None
+                p_ctx = self._make_permit_ctx(
+                    ctx, credential_version=cred_ver, credential_ref=cred_ref, is_write=True
+                )
 
                 def _pre_send_write_with_fence(req: httpx.Request) -> None:
                     ctx.check_run_fence()

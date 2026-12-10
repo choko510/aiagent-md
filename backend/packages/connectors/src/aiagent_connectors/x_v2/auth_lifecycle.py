@@ -61,7 +61,7 @@ DEFAULT_LEASE_TTL_S = 300.0
 DEFAULT_HANDOFF_TTL_S = 600.0
 
 XSessionMode = Literal["shared_serialized", "separated_per_provider"]
-XLeaseScope = Literal["read", "read_write"]
+XLeaseScope = Literal["read", "read_write", "verify"]
 StorageStateFetcher = Callable[[str], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
 
 # Lifecycle transition table from docs/05-connectors/x-research.md
@@ -1095,9 +1095,10 @@ class XAccountLifecycleManager:
         eff_purpose = purpose or record.purpose
         grant_write = bool(write_scope_granted and peek_session.requested_scope == "read_write")
 
+        perm_revision: int | None = expected_policy_revision
         if self._permission_authority is not None and peek_session.provider_id in UNOFFICIAL_X_PROVIDERS:
             try:
-                self._permission_authority.assert_permitted(
+                perm_rec = self._permission_authority.assert_permitted(
                     tenant_id,
                     owner_id,
                     peek_session.provider_id,
@@ -1106,7 +1107,18 @@ class XAccountLifecycleManager:
                     require_write=grant_write,
                     expected_policy_revision=expected_policy_revision,
                 )
+                perm_revision = perm_rec.policy_revision
             except XProviderError as exc:
+                if self._browser_handoff_bridge is not None and hasattr(
+                    self._browser_handoff_bridge, "finalize_handoff"
+                ):
+                    self._browser_handoff_bridge.finalize_handoff(
+                        handoff_id=handoff_id,
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        succeeded=False,
+                    )
                 self.handoff_service.consume_handoff(handoff_id)
                 if exc.code == XErrorCode.BLOCKED_POLICY:
                     record.read_enabled = False
@@ -1139,7 +1151,10 @@ class XAccountLifecycleManager:
             if (session.session_mode == "shared_serialized" and session.provider_id in UNOFFICIAL_X_PROVIDERS)
             else session.provider_id
         )
-        granted_scopes: tuple[str, ...] = ("read", "write") if grant_write else ("read",)
+        target_granted_scopes: tuple[str, ...] = ("read", "write") if grant_write else ("read",)
+        prev_credential_ref = record.credential_ref
+        prev_credential_version = record.credential_version
+        # R18-03: Isolate unverified credential under ('pending_verify',) until verify_session succeeds.
         if self._credential_broker is not None:
             stored_meta, _ = self._credential_broker.store_session_credential(
                 tenant_id=tenant_id,
@@ -1148,7 +1163,7 @@ class XAccountLifecycleManager:
                 provider_id=session.provider_id,
                 material=material,
                 provider_scope=provider_scope,
-                granted_scopes=granted_scopes,
+                granted_scopes=("pending_verify",),
             )
             active_credential_ref = stored_meta.credential_ref
             active_secret_version = stored_meta.secret_version
@@ -1165,7 +1180,27 @@ class XAccountLifecycleManager:
             active_credential_ref = vault_entry.credential_ref
             active_secret_version = vault_entry.secret_version
 
+        # Bind pending credential ref on VALIDATING record so acquire_provider_lease(scope='verify') can lease it.
+        record.credential_ref = active_credential_ref
+        record.credential_version = active_secret_version
+        record.session_mode = session.session_mode
+        record.purpose = eff_purpose
+
+        def _finalize_bridge(succeeded: bool) -> None:
+            if self._browser_handoff_bridge is not None and hasattr(
+                self._browser_handoff_bridge, "finalize_handoff"
+            ):
+                self._browser_handoff_bridge.finalize_handoff(
+                    handoff_id=handoff_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    succeeded=succeeded,
+                )
+
         def _cleanup_failed_cred() -> None:
+            record.credential_ref = None
+            record.credential_version = prev_credential_version
             if self._credential_broker is not None:
                 self._credential_broker.revoke_session_credential(
                     tenant_id=tenant_id,
@@ -1177,6 +1212,7 @@ class XAccountLifecycleManager:
                 )
             else:
                 self._wipe_vault_entry(active_credential_ref)
+            _finalize_bridge(False)
 
         verify_ctx = XExecutionContext(
             tenant_id=tenant_id,
@@ -1184,6 +1220,8 @@ class XAccountLifecycleManager:
             workspace_id=workspace_id,
             principal_kind="user_session_verify",
             handoff_id=session.handoff_id,
+            permission_revision=perm_revision,
+            purpose=eff_purpose,
             written_permission_attested=session.written_permission_attested,
             user_consent_attested=session.user_consent_attested,
             read_scope_granted=True,
@@ -1251,11 +1289,23 @@ class XAccountLifecycleManager:
                 provider_id=session.provider_id,
             )
 
+        # R18-03: Atomically promote unverified credential to verified scopes only after verify_session succeeds.
+        if self._credential_broker is not None:
+            promoted_meta, _ = self._credential_broker.promote_verified_credential(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id=session.provider_id,
+                credential_ref=active_credential_ref,
+                granted_scopes=target_granted_scopes,
+            )
+            active_secret_version = promoted_meta.secret_version
+
         target_state = XConnectionState.CONNECTED_READ_WRITE if grant_write else XConnectionState.CONNECTED_READ_ONLY
         validated_at = verified_status.last_validated_at or _iso_utc(self._clock())
 
         # Clean up any previous credential_ref replaced by this re-login.
-        old_ref = record.credential_ref
+        old_ref = prev_credential_ref
         if old_ref and old_ref != active_credential_ref:
             if self._credential_broker is not None:
                 self._credential_broker.store.revoke_credential_ref(
@@ -1316,6 +1366,7 @@ class XAccountLifecycleManager:
                         granted_scopes=("read", "write") if peer_write_enabled else ("read",),
                     )
 
+        _finalize_bridge(True)
         self.handoff_service.consume_handoff(handoff_id)
         return self.get_ui_status(tenant_id, owner_id, session.provider_id, workspace_id=workspace_id)
 
@@ -1368,13 +1419,19 @@ class XAccountLifecycleManager:
                         f"Connector connection status is {getattr(conn_rec, 'status', 'unknown')} (fail-closed)",
                         provider_id=lease.provider_id,
                     )
+            lease_scope = getattr(lease, "scope", "read")
+            req_cred_scope = (
+                "verify"
+                if lease_scope == "verify"
+                else ("write" if lease_scope in ("write", "read_write") else "read")
+            )
             meta, _ = self._credential_broker.load_session_credential(
                 tenant_id=lease.tenant_id,
                 owner_id=lease.owner_id,
                 workspace_id=getattr(lease, "workspace_id", "default"),
                 provider_id=lease.provider_id,
                 credential_ref=lease.credential_ref,
-                required_scope="write" if getattr(lease, "scope", "read") in ("write", "read_write") else "read",
+                required_scope=req_cred_scope,
             )
             if getattr(meta, "revoked_at", None) is not None or int(meta.secret_version) != int(
                 lease.credential_version
@@ -1391,10 +1448,12 @@ class XAccountLifecycleManager:
                     lease.tenant_id, lease.owner_id, getattr(lease, "workspace_id", "default"), lease.provider_id
                 )
             )
-            if rec is None or rec.state not in (
-                XConnectionState.CONNECTED_READ_ONLY,
-                XConnectionState.CONNECTED_READ_WRITE,
-            ):
+            valid_states = (
+                (XConnectionState.VALIDATING, XConnectionState.CONNECTED_READ_ONLY, XConnectionState.CONNECTED_READ_WRITE)
+                if getattr(lease, "scope", "read") == "verify"
+                else (XConnectionState.CONNECTED_READ_ONLY, XConnectionState.CONNECTED_READ_WRITE)
+            )
+            if rec is None or rec.state not in valid_states:
                 lease.release()
                 raise XProviderError(
                     XErrorCode.AUTH_EXPIRED,
@@ -1437,6 +1496,7 @@ class XAccountLifecycleManager:
                         provider_id=provider_id,
                         credential_ref=credential_ref,
                         expected_version=expected_credential_version,
+                        required_scope="verify" if scope == "verify" else None,
                     )
                 else:
                     ref_entry = self._vault.get(credential_ref)
@@ -1475,9 +1535,8 @@ class XAccountLifecycleManager:
 
             while True:
                 self._assert_record_leasable(record, scope=scope)
-                assert record.connected_account_id is not None
                 observed_mode = record.session_mode
-                observed_account_id = record.connected_account_id
+                observed_account_id = record.connected_account_id or f"pending:{record.credential_ref}"
 
                 lock = self._lock_for(
                     tenant_id=tenant_id,
@@ -1501,7 +1560,8 @@ class XAccountLifecycleManager:
                             expected_policy_revision=expected_policy_revision,
                         )
                     self._assert_record_leasable(record, scope=scope)
-                    if record.session_mode != observed_mode or record.connected_account_id != observed_account_id:
+                    cur_acct = record.connected_account_id or f"pending:{record.credential_ref}"
+                    if record.session_mode != observed_mode or cur_acct != observed_account_id:
                         lock.release()
                         continue
 
@@ -1533,7 +1593,11 @@ class XAccountLifecycleManager:
                             credential_ref=active_ref,
                             expected_version=expected_credential_version,
                             allowed_provider_scopes=allowed_scopes,
-                            required_scope="write" if scope in ("write", "read_write") else "read",
+                            required_scope=(
+                                "verify"
+                                if scope == "verify"
+                                else ("write" if scope in ("write", "read_write") else "read")
+                            ),
                         )
                         resolved_ref = meta.credential_ref
                         resolved_version = meta.secret_version
@@ -1613,6 +1677,24 @@ class XAccountLifecycleManager:
                 "X connection is blocked by policy",
                 provider_id=record.provider_id,
             )
+        if scope == "verify":
+            if record.state not in {
+                XConnectionState.VALIDATING,
+                XConnectionState.CONNECTED_READ_ONLY,
+                XConnectionState.CONNECTED_READ_WRITE,
+            }:
+                raise XProviderError(
+                    XErrorCode.LOGIN_REQUIRED,
+                    f"X connection cannot be verified in state={record.state.value}",
+                    provider_id=record.provider_id,
+                )
+            if not record.credential_ref:
+                raise XProviderError(
+                    XErrorCode.LOGIN_REQUIRED,
+                    "X connection is missing pending credential binding for verification",
+                    provider_id=record.provider_id,
+                )
+            return
         if record.state not in {XConnectionState.CONNECTED_READ_ONLY, XConnectionState.CONNECTED_READ_WRITE}:
             raise XProviderError(
                 XErrorCode.LOGIN_REQUIRED,

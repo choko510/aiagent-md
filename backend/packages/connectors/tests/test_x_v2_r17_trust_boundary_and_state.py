@@ -197,14 +197,14 @@ def test_r17_01_sentinel_rejects_system_default_and_enforces_full_binding(pg_db:
     broker = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(pg_db), crypto=vault)
 
     # Seed Official X API OAuth2 credential (v1) + TwiFork session credential (v1) + TwiFork permission (rev=1)
-    broker.store_oauth_credential(
+    oauth_meta, _ = broker.store_oauth_credential(
         tenant_id=t1,
         owner_id=u1,
         workspace_id=ws1,
         material=SecretMaterial(credential_type="oauth2", _access_token="r17_oauth2_secret_1"),  # noqa: S106
         granted_scopes=("tweet.read", "users.read"),
     )
-    broker.store_session_credential(
+    tf_meta, _ = broker.store_session_credential(
         tenant_id=t1,
         owner_id=u1,
         workspace_id=ws1,
@@ -243,6 +243,7 @@ def test_r17_01_sentinel_rejects_system_default_and_enforces_full_binding(pg_db:
             task_id=task1,
             run_lease_epoch=1,
             goal_revision=1,
+            credential_ref=oauth_meta.credential_ref,
             credential_version=1,
         )
     )
@@ -327,6 +328,7 @@ def test_r17_01_sentinel_rejects_system_default_and_enforces_full_binding(pg_db:
             task_id=task1,
             run_lease_epoch=1,
             goal_revision=1,
+            credential_ref=oauth_meta.credential_ref,
             credential_version=99,
         )
     )
@@ -363,8 +365,11 @@ def test_r17_01_sentinel_rejects_system_default_and_enforces_full_binding(pg_db:
             provider_id="twifork",
             principal_kind="monitor_subscription",
             subscription_id=sub_id,
+            subscription_generation=1,
+            credential_ref=tf_meta.credential_ref,
             credential_version=1,
             permission_revision=perm_rec.policy_revision,
+            purpose="write",
             is_write=False,
         )
     )
@@ -396,8 +401,11 @@ def test_r17_01_sentinel_rejects_system_default_and_enforces_full_binding(pg_db:
             provider_id="twifork",
             principal_kind="monitor_subscription",
             subscription_id=sub_id,
+            subscription_generation=1,
+            credential_ref=tf_meta.credential_ref,
             credential_version=1,
             permission_revision=perm_rec.policy_revision,
+            purpose="write",
             is_write=True,
         )
     )
@@ -450,8 +458,10 @@ def test_r17_01_sentinel_rejects_system_default_and_enforces_full_binding(pg_db:
             task_id=task1,
             run_lease_epoch=1,
             goal_revision=1,
+            credential_ref=tf_meta.credential_ref,
             credential_version=1,
             permission_revision=perm_rec.policy_revision,
+            purpose="write",
             approval_id=appr_id,
             approved_payload_sha256=write_sha,
             is_write=True,
@@ -845,7 +855,7 @@ def test_r17_03_live_pg_run_fence_rejects_cancel_epoch_goal_restart_and_perm_rac
             (t1, run1),
         )
     sentinel = _make_real_sentinel(pg_db)
-    broker.store_session_credential(
+    r17_03_meta, _ = broker.store_session_credential(
         tenant_id=t1,
         owner_id=u1,
         workspace_id=ws1,
@@ -879,8 +889,10 @@ def test_r17_03_live_pg_run_fence_rejects_cancel_epoch_goal_restart_and_perm_rac
             task_id=task1,
             run_lease_epoch=2,
             goal_revision=2,
+            credential_ref=r17_03_meta.credential_ref,
             credential_version=1,
             permission_revision=rec.policy_revision,
+            purpose="read",
         )
     )
     minted = sentinel.authorize_connector_control(
@@ -1327,6 +1339,7 @@ def test_r17_round2_audit_remediation_on_real_postgres(pg_db: Database) -> None:
         provider_id="twifork",
         purpose="chat",
     )
+    # R18-03: Handoff starts in phase=pending (must be rejected until verifying phase is entered)
     usv_binding_active = encode_x_runtime_binding(
         SentinelPermitContext(
             tenant_id=t1,
@@ -1335,10 +1348,40 @@ def test_r17_round2_audit_remediation_on_real_postgres(pg_db: Database) -> None:
             provider_id="twifork",
             principal_kind="user_session_verify",
             handoff_id=active_binding.handoff_id,
+            credential_ref=shared_meta.credential_ref,
             credential_version=shared_meta.secret_version,
             permission_revision=perm_tf.policy_revision,
+            purpose="chat",
         )
     )
+    with pytest.raises(RpcError):
+        sentinel.authorize_connector_control(
+            tenant_id=t1,
+            owner_user_id=u1,
+            workspace_id=ws1,
+            provider_id="twifork",
+            operation="x_connector_runtime",
+            scheme="https",
+            host="x.com",
+            port=443,
+            method="GET",
+            target_path="/1.1/account/verify_credentials.json",
+            x_runtime_binding=usv_binding_active,
+        )
+    # Transition handoff to phase=verifying (status='active') as storage_state_fetcher does
+    active_key = PostgresBrowserHandoffBridge._binding_provider_key(active_binding.handoff_id)
+    with pg_db.tx(tenant=t1) as c:
+        c.execute(
+            "UPDATE agent.connector_connections SET granted_scopes=%s"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (
+                PostgresBrowserHandoffBridge._encode_binding_scopes(active_binding, phase="verifying"),
+                t1,
+                u1,
+                ws1,
+                active_key,
+            ),
+        )
     ok_res = sentinel.authorize_connector_control(
         tenant_id=t1,
         owner_user_id=u1,
@@ -1412,8 +1455,10 @@ def test_r17_round2_audit_remediation_on_real_postgres(pg_db: Database) -> None:
             provider_id="twifork",
             principal_kind="user_session_verify",
             handoff_id=expired_binding.handoff_id,
+            credential_ref=shared_meta.credential_ref,
             credential_version=shared_meta.secret_version,
             permission_revision=perm_tf.policy_revision,
+            purpose="chat",
         )
     )
     with pytest.raises(RpcError):

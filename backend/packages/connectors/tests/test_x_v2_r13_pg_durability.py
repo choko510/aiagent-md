@@ -1117,6 +1117,7 @@ def test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit(
                 task_id=env["task1"],
                 run_lease_epoch=1,
                 goal_revision=1,
+                credential_ref=oauth_meta.credential_ref,
                 credential_version=1,
             ),
         )

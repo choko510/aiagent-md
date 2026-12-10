@@ -648,7 +648,8 @@ async def test_xp08_broker_persistence_isolation_cas_rotation_revocation_and_zer
 
     async with mgr_b.acquire_provider_lease("tenant_alpha", "owner_a", "twifork", scope="read") as lease:
         cred_ref = lease.credential_ref
-        assert lease.credential_version == 1
+        # v1 was isolated pending_verify; atomic promotion on verify_session success produces v2 (R18-03).
+        assert lease.credential_version == 2
         leased_cookies = lease.get_cookies()
         assert leased_cookies["auth_token"] == auth_val
         assert leased_cookies["ct0"] == csrf_val
@@ -698,9 +699,9 @@ async def test_xp08_broker_persistence_isolation_cas_rotation_revocation_and_zer
         material=extract_x_session_cookies_from_storage_state(_sample_storage_state(new_auth_val, new_csrf_val)),
         provider_scope="x_unofficial_shared",
         credential_ref=cred_ref,
-        expected_version=1,
+        expected_version=2,
     )
-    assert rotated_meta.secret_version == 2
+    assert rotated_meta.secret_version == 3
 
     with pytest.raises(XProviderError) as stale_exc:
         async with mgr_b.acquire_provider_lease(
@@ -708,7 +709,7 @@ async def test_xp08_broker_persistence_isolation_cas_rotation_revocation_and_zer
             "owner_a",
             "twifork",
             scope="read",
-            expected_credential_version=1,
+            expected_credential_version=2,
         ):
             pytest.fail("Stale credential version must fail closed")
     assert stale_exc.value.code == XErrorCode.AUTH_EXPIRED

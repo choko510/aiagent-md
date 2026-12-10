@@ -74,18 +74,33 @@ _X_SESSION_VERIFY_PATHS: frozenset[str] = frozenset(
     {
         "/1.1/account/verify_credentials.json",
         "/i/api/1.1/account/verify_credentials.json",
+        "/1.1/account/settings.json",
         "/i/api/1.1/account/settings.json",
         "/i/api/graphql/Viewer",
         "/2/users/me",
     }
 )
+_X_SESSION_VERIFY_GQL_RE = re.compile(
+    r"^/i/api/graphql/[A-Za-z0-9_-]+/(?:Viewer|UserByScreenName|UserByRestId)$"
+)
+_X_WRITE_PATH_RE = re.compile(
+    r"(?:/(?:CreateTweet|DeleteTweet|FavoriteTweet|UnfavoriteTweet|CreateRetweet|DeleteRetweet"
+    r"|CreateBookmark|DeleteBookmark|CreateFriendship|DestroyFriendship|FollowUser|UnfollowUser)$"
+    r"|/friendships/(?:create|destroy)|/dm/(?:new|create)|/favorites/(?:create|destroy)"
+    r"|/statuses/(?:update|destroy|retweet))",
+    re.IGNORECASE,
+)
+
+
+def _is_x_session_verify_path(base_path: str) -> bool:
+    return base_path in _X_SESSION_VERIFY_PATHS or bool(_X_SESSION_VERIFY_GQL_RE.fullmatch(base_path))
 _X_RUN_TERMINAL_STATES: frozenset[str] = frozenset(
     {"CANCELLED", "CANCELLING", "PAUSED", "FAILED", "SUCCEEDED", "PARTIAL", "EXPIRED", "BUDGET_EXHAUSTED"}
 )
 
 
 def _decode_x_runtime_binding(binding_b64: str | None) -> dict[str, Any] | None:
-    if not binding_b64 or not isinstance(binding_b64, str) or len(binding_b64) > 512:
+    if not binding_b64 or not isinstance(binding_b64, str) or len(binding_b64) > 1024:
         return None
     if not re.fullmatch(r"[A-Za-z0-9_-]+", binding_b64):
         return None
@@ -108,6 +123,15 @@ def _decode_x_runtime_binding(binding_b64: str | None) -> dict[str, Any] | None:
         return None
     w = obj.get("w", False)
     if not isinstance(w, bool):
+        return None
+    cref = obj.get("cref")
+    if cref is not None and (not isinstance(cref, str) or not cref or len(cref) > 160):
+        return None
+    purp = obj.get("purp")
+    if purp is not None and (not isinstance(purp, str) or not purp or len(purp) > 64):
+        return None
+    sgen = obj.get("sgen")
+    if sgen is not None and (not isinstance(sgen, int) or isinstance(sgen, bool) or sgen < 1):
         return None
     return obj
 
@@ -147,16 +171,18 @@ def _matches_origin_url(raw_url: str, scheme: str, host: str, port: int, target_
     return True
 
 
-def _validate_target_path(target_path: str) -> None:
+def _validate_target_path(target_path: str, *, max_len: int = 2048, max_path_len: int | None = None) -> None:
     if (
         not isinstance(target_path, str)
         or not target_path.startswith("/")
-        or len(target_path) > 2048
+        or len(target_path) > max_len
         or "\\" in target_path
         or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in target_path)
     ):
         raise RpcError("BAD_REQUEST")
     path_only = target_path.split("?", 1)[0]
+    if max_path_len is not None and len(path_only) > max_path_len:
+        raise RpcError("BAD_REQUEST")
     lowered = path_only.lower()
     if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered or "%00" in lowered:
         raise RpcError("BAD_REQUEST")
@@ -1245,33 +1271,44 @@ class Sentinel:
             pk = str(binding["pk"])
             cv = int(binding["cv"])
             pr = binding.get("pr")
+            cref = binding.get("cref")
+            req_purpose = binding.get("purp")
             is_write = bool(binding.get("w", False))
+            base_path = target_path.split("?", 1)[0]
+            # R18-05: Never trust caller is_write=False alone for POST or write mutation paths.
+            effective_is_write = is_write or method != "GET" or bool(_X_WRITE_PATH_RE.search(base_path))
+            if not isinstance(cref, str) or not cref:
+                raise auth_err
 
-            # 1. Verify durable active connection + credential version + type + bound origin.
+            # 1. Verify durable active connection + exact credential_ref + version + type + bound origin + scopes.
             if provider_id == "official_x_api":
                 cred_row = c.execute(
-                    "SELECT cr.secret_version FROM agent.connector_connections cc"
+                    "SELECT cr.secret_version, cr.granted_scopes AS cred_scopes, cc.granted_scopes AS conn_scopes"
+                    " FROM agent.connector_connections cc"
                     " JOIN agent.connector_credential_refs cr"
                     "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
                     "  AND cr.owner_user_id = cc.owner_user_id AND cr.workspace_id = cc.workspace_id"
                     " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
                     "   AND cc.provider_id='official_x_api'"
+                    "   AND cc.credential_ref=%s AND cr.credential_ref=%s"
                     "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
                     "   AND cc.credential_type='oauth2' AND cc.bound_origin='https://api.x.com'"
                     "   AND cr.provider_id='official_x_api' AND cr.credential_type='oauth2'"
                     "   AND cr.bound_origin='https://api.x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
                     "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
                     "   AND cr.secret_version=%s LIMIT 1",
-                    (tenant_id, owner_user_id, workspace_id, cv),
+                    (tenant_id, owner_user_id, workspace_id, cref, cref, cv),
                 ).fetchone()
             elif provider_id == "twscrape":
                 cred_row = c.execute(
-                    "SELECT cr.secret_version FROM agent.connector_connections cc"
+                    "SELECT cr.secret_version, cr.granted_scopes AS cred_scopes, cc.granted_scopes AS conn_scopes"
+                    " FROM agent.connector_connections cc"
                     " JOIN agent.connector_credential_refs cr"
                     "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
                     "  AND cr.owner_user_id = cc.owner_user_id AND cr.workspace_id = cc.workspace_id"
                     " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
                     "   AND cc.provider_id IN ('twscrape', 'twifork')"
+                    "   AND cc.credential_ref=%s AND cr.credential_ref=%s"
                     "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
                     "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
                     "   AND cr.provider_id IN ('twscrape', 'twifork', 'x_unofficial_shared')"
@@ -1286,16 +1323,18 @@ class Sentinel:
                     "       AND (cc_self.status <> 'active' OR NOT cc_self.enabled OR cc_self.revoked_at IS NOT NULL)"
                     "   )"
                     " LIMIT 1",
-                    (tenant_id, owner_user_id, workspace_id, cv, tenant_id, owner_user_id, workspace_id),
+                    (tenant_id, owner_user_id, workspace_id, cref, cref, cv, tenant_id, owner_user_id, workspace_id),
                 ).fetchone()
             else:
                 cred_row = c.execute(
-                    "SELECT cr.secret_version FROM agent.connector_connections cc"
+                    "SELECT cr.secret_version, cr.granted_scopes AS cred_scopes, cc.granted_scopes AS conn_scopes"
+                    " FROM agent.connector_connections cc"
                     " JOIN agent.connector_credential_refs cr"
                     "   ON cr.tenant_id = cc.tenant_id AND cr.credential_ref = cc.credential_ref"
                     "  AND cr.owner_user_id = cc.owner_user_id AND cr.workspace_id = cc.workspace_id"
                     " WHERE cc.tenant_id=%s AND cc.owner_user_id=%s AND cc.workspace_id=%s"
                     "   AND cc.provider_id='twifork'"
+                    "   AND cc.credential_ref=%s AND cr.credential_ref=%s"
                     "   AND cc.status='active' AND cc.enabled=TRUE AND cc.revoked_at IS NULL"
                     "   AND cc.credential_type='session_ref' AND cc.bound_origin='https://x.com'"
                     "   AND cr.provider_id IN ('twifork', 'twscrape', 'x_unofficial_shared')"
@@ -1303,12 +1342,35 @@ class Sentinel:
                     "   AND cr.bound_origin='https://x.com' AND cr.state='ACTIVE' AND cr.revoked_at IS NULL"
                     "   AND (cr.expires_at IS NULL OR cr.expires_at > clock_timestamp())"
                     "   AND cr.secret_version=%s LIMIT 1",
-                    (tenant_id, owner_user_id, workspace_id, cv),
+                    (tenant_id, owner_user_id, workspace_id, cref, cref, cv),
                 ).fetchone()
             if cred_row is None:
                 raise auth_err
 
-            # 2. For unofficial providers, verify active permission manifest & exact policy_revision.
+            # Enforce credential & connection granted_scopes (R18-03 unverified isolation + R18-05 read/write scope).
+            cred_scopes = set(cred_row.get("cred_scopes") or ())
+            conn_scopes = set(cred_row.get("conn_scopes") or ())
+            if pk == "user_session_verify":
+                if effective_is_write:
+                    raise auth_err
+                verify_allowed = {"pending_verify", "read", "read_write", "tweet.read", "users.read"}
+                if not (cred_scopes & verify_allowed) or not (conn_scopes & verify_allowed):
+                    raise auth_err
+            else:
+                if "pending_verify" in cred_scopes or "pending_verify" in conn_scopes:
+                    raise auth_err
+                if effective_is_write:
+                    if provider_id == "twscrape":
+                        raise auth_err
+                    req_w = {"write", "read_write", "tweet.write"} if provider_id == "official_x_api" else {"write", "read_write"}
+                    if not (cred_scopes & req_w) or not (conn_scopes & req_w):
+                        raise auth_err
+                else:
+                    req_r = {"read", "read_write", "tweet.read", "users.read"} if provider_id == "official_x_api" else {"read", "read_write"}
+                    if not (cred_scopes & req_r) or not (conn_scopes & req_r):
+                        raise auth_err
+
+            # 2. For unofficial providers, verify active permission manifest, policy_revision, purpose & write flag.
             if provider_id in ("twifork", "twscrape"):
                 if pr is None:
                     raise auth_err
@@ -1328,11 +1390,16 @@ class Sentinel:
                     or int(perm_row["activation_revision"]) != int(pr)
                 ):
                     raise auth_err
-                if is_write:
-                    mj = perm_row.get("manifest_json")
-                    prec = mj.get("x_permission_record") if isinstance(mj, dict) else None
-                    if not isinstance(prec, dict) or not bool(prec.get("write_allowed")):
+                mj = perm_row.get("manifest_json")
+                prec = mj.get("x_permission_record") if isinstance(mj, dict) else None
+                if not isinstance(prec, dict) or not bool(prec.get("read_allowed", True)):
+                    raise auth_err
+                allowed_purpose = prec.get("purpose")
+                if isinstance(allowed_purpose, str) and allowed_purpose and allowed_purpose != "*":
+                    if not isinstance(req_purpose, str) or req_purpose != allowed_purpose:
                         raise auth_err
+                if effective_is_write and not bool(prec.get("write_allowed")):
+                    raise auth_err
 
             # 3. Verify principal authority (distinguishing user_run vs monitor_subscription vs session_verify).
             if pk == "user_run":
@@ -1378,24 +1445,48 @@ class Sentinel:
                     raise auth_err
             elif pk == "monitor_subscription":
                 sub_id = binding.get("ref")
-                if is_write or not isinstance(sub_id, str) or not sub_id:
+                sgen = binding.get("sgen")
+                if (
+                    effective_is_write
+                    or not isinstance(sub_id, str)
+                    or not sub_id
+                    or not isinstance(sgen, int)
+                    or isinstance(sgen, bool)
+                    or sgen < 1
+                ):
                     raise auth_err
                 srow = c.execute(
-                    "SELECT 1 FROM agent.event_subscriptions"
+                    "SELECT generation, filter_rules_json, purpose FROM agent.event_subscriptions"
                     " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s"
                     "   AND provider='x' AND status='enabled' AND eligibility_state='ok' AND revoked_at IS NULL",
                     (tenant_id, sub_id, owner_user_id, workspace_id),
                 ).fetchone()
-                if srow is None:
+                if srow is None or int(srow["generation"]) != sgen:
+                    raise auth_err
+                rules = srow.get("filter_rules_json")
+                if isinstance(rules, dict):
+                    sub_meta = rules.get("x_monitor_v2")
+                    target_prov = (
+                        sub_meta.get("provider_id") if isinstance(sub_meta, dict) else rules.get("target_provider")
+                    )
+                    if isinstance(target_prov, str) and target_prov and target_prov != provider_id:
+                        raise auth_err
+                sub_purpose = srow.get("purpose")
+                if (
+                    isinstance(sub_purpose, str)
+                    and sub_purpose
+                    and sub_purpose != "*"
+                    and isinstance(req_purpose, str)
+                    and req_purpose != sub_purpose
+                ):
                     raise auth_err
             elif pk == "user_session_verify":
-                # Strictly bound to an active, unexpired in-progress browser handoff AND fixed session-verify GET paths only.
+                # Strictly bound to an active, unexpired verifying browser handoff AND fixed session-verify GET paths only.
                 handoff_id = binding.get("ref")
-                base_path = target_path.split("?", 1)[0]
                 if (
-                    is_write
+                    effective_is_write
                     or method != "GET"
-                    or base_path not in _X_SESSION_VERIFY_PATHS
+                    or not _is_x_session_verify_path(base_path)
                     or not isinstance(handoff_id, str)
                     or not handoff_id
                 ):
@@ -1420,6 +1511,10 @@ class Sentinel:
                         kv[k] = v
                 if kv.get("handoff_id") != handoff_id:
                     raise auth_err
+                if "provider_id" in kv and kv.get("provider_id") != provider_id:
+                    raise auth_err
+                if kv.get("phase") != "verifying":
+                    raise auth_err
                 exp_raw = kv.get("expires_at")
                 if not exp_raw:
                     raise auth_err
@@ -1437,7 +1532,7 @@ class Sentinel:
                 raise auth_err
 
             # 4. For write operations, require POST + non-empty body digest + active APPROVED approval_record bound to task/run.
-            if is_write:
+            if effective_is_write:
                 aid = binding.get("aid")
                 w_run_id = binding.get("ref")
                 w_task_id = binding.get("tid")
@@ -1588,7 +1683,10 @@ class Sentinel:
             raise RpcError(e.code) from None
         if not _PG_PERMIT_HOST.fullmatch(host):
             raise RpcError("DESTINATION_NOT_ALLOWED")
-        _validate_target_path(target_path)
+        if operation == "x_connector_runtime":
+            _validate_target_path(target_path, max_len=8192, max_path_len=512)
+        else:
+            _validate_target_path(target_path)
         if not isinstance(body_sha256, str) or _SHA256_HEX_RE.fullmatch(body_sha256) is None:
             raise RpcError("BAD_REQUEST")
         dest = self.config.match(scheme, host, port)

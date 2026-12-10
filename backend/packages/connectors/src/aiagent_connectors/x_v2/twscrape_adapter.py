@@ -1211,7 +1211,196 @@ class TwscrapeProvider:
         return API(pool=pool, debug=False)
 
     async def verify_session(self, ctx: XExecutionContext) -> XConnectionStatus:
+        """Verify twscrape session identity via Sentinel Forward Proxy (R18-04)."""
         ctx.check_run_fence()
+        if ctx.is_cancelled():
+            raise XProviderError(
+                XErrorCode.CANCELLED,
+                "twscrape session verification cancelled",
+                provider_id=TWSCRAPE_PROVIDER_ID,
+                capability=XCapability.SESSION_VERIFY,
+            )
+
+        async def _verify_via_sentinel(
+            cookies: dict[str, str],
+            *,
+            pre_send_validator: Callable[[httpx.Request], Any] | None,
+            permit_ctx: SentinelPermitContext,
+        ) -> XConnectionStatus:
+            if self._inner_transport_factory is not None:
+                inner = self._inner_transport_factory()
+            elif self._sentinel_forward_proxy_url:
+                inner = httpx.AsyncHTTPTransport(proxy=self._sentinel_forward_proxy_url)
+            else:
+                inner = httpx.AsyncHTTPTransport()
+            transport = SentinelHttpxTransport(
+                inner,
+                self._egress_policy,
+                provider_id=TWSCRAPE_PROVIDER_ID,
+                tenant_id=ctx.tenant_id,
+                pre_send_validator=pre_send_validator,
+                permit_ctx=permit_ctx,
+            )
+            headers = {
+                "Accept": "application/json",
+                "x-csrf-token": cookies.get("ct0", ""),
+                "x-twitter-auth-type": "OAuth2Session",
+                "x-twitter-active-user": "yes",
+            }
+            async with httpx.AsyncClient(transport=transport, cookies=cookies, timeout=15.0) as client:
+                try:
+                    resp = await client.get(
+                        "https://x.com/i/api/1.1/account/verify_credentials.json",
+                        headers=headers,
+                    )
+                except XProviderError:
+                    raise
+                except BaseException as exc:
+                    mapped = map_twscrape_exception(exc, capability=XCapability.SESSION_VERIFY)
+                    if mapped.code in {XErrorCode.SENTINEL_DENIED, XErrorCode.STALE_RUN_FENCE, XErrorCode.CANCELLED}:
+                        raise mapped from exc
+                    return XConnectionStatus(
+                        provider_id=TWSCRAPE_PROVIDER_ID,
+                        state=XConnectionState.NEEDS_REAUTH,
+                        read_enabled=False,
+                        write_enabled=False,
+                        reason_code=mapped.code.value,
+                    )
+            ctx.check_run_fence()
+            if resp.status_code == 401:
+                return XConnectionStatus(
+                    provider_id=TWSCRAPE_PROVIDER_ID,
+                    state=XConnectionState.NEEDS_REAUTH,
+                    read_enabled=False,
+                    write_enabled=False,
+                    reason_code=XErrorCode.AUTH_EXPIRED.value,
+                )
+            if resp.status_code == 403:
+                return XConnectionStatus(
+                    provider_id=TWSCRAPE_PROVIDER_ID,
+                    state=XConnectionState.BLOCKED_POLICY,
+                    read_enabled=False,
+                    write_enabled=False,
+                    reason_code=XErrorCode.FORBIDDEN.value,
+                )
+            if resp.status_code != 200:
+                return XConnectionStatus(
+                    provider_id=TWSCRAPE_PROVIDER_ID,
+                    state=XConnectionState.NEEDS_REAUTH,
+                    read_enabled=False,
+                    write_enabled=False,
+                    reason_code=f"http_{resp.status_code}",
+                )
+            try:
+                payload = resp.json()
+            except Exception:
+                return XConnectionStatus(
+                    provider_id=TWSCRAPE_PROVIDER_ID,
+                    state=XConnectionState.NEEDS_REAUTH,
+                    read_enabled=False,
+                    write_enabled=False,
+                    reason_code="invalid_verify_payload",
+                )
+            if not isinstance(payload, dict):
+                return XConnectionStatus(
+                    provider_id=TWSCRAPE_PROVIDER_ID,
+                    state=XConnectionState.NEEDS_REAUTH,
+                    read_enabled=False,
+                    write_enabled=False,
+                    reason_code="invalid_verify_payload",
+                )
+            raw_id = payload.get("id_str") or payload.get("id")
+            account_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else None
+            raw_uname = payload.get("screen_name") or payload.get("username")
+            username = str(raw_uname).strip() if raw_uname is not None and str(raw_uname).strip() else None
+            if not account_id:
+                return XConnectionStatus(
+                    provider_id=TWSCRAPE_PROVIDER_ID,
+                    state=XConnectionState.NEEDS_REAUTH,
+                    read_enabled=False,
+                    write_enabled=False,
+                    reason_code="missing_connected_account_id",
+                )
+            return XConnectionStatus(
+                provider_id=TWSCRAPE_PROVIDER_ID,
+                state=XConnectionState.CONNECTED_READ_ONLY,
+                connected_account_id=account_id,
+                connected_username=username,
+                read_enabled=True,
+                write_enabled=False,
+                last_validated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            )
+
+        if self._lease_acquirer is not None:
+            try:
+                async with self._lease_acquirer(ctx, "verify") as active_lease:
+                    cookies = {str(k): str(v) for k, v in active_lease.get_cookies().items() if v is not None}
+                    if not has_required_cookies(cookies):
+                        return XConnectionStatus(
+                            provider_id=TWSCRAPE_PROVIDER_ID,
+                            state=XConnectionState.LOGIN_REQUIRED,
+                            read_enabled=False,
+                            write_enabled=False,
+                            reason_code="twscrape_cookies_missing",
+                        )
+                    for key in ("auth_token", "ct0"):
+                        if cookies.get(key):
+                            register_secret(cookies[key])
+
+                    def _pre_send_verify(_req: httpx.Request) -> None:
+                        ctx.check_run_fence()
+                        if ctx.is_cancelled():
+                            raise XProviderError(
+                                XErrorCode.CANCELLED,
+                                "twscrape session verification cancelled before send",
+                                provider_id=TWSCRAPE_PROVIDER_ID,
+                                capability=XCapability.SESSION_VERIFY,
+                            )
+                        if self._lease_validator is not None:
+                            self._lease_validator(active_lease, ctx.purpose or "chat", ctx)
+                        elif (
+                            getattr(active_lease, "is_released", False)
+                            or getattr(active_lease, "is_revoked", False)
+                            or getattr(active_lease, "is_expired", False)
+                        ):
+                            raise XProviderError(
+                                XErrorCode.LOGIN_REQUIRED,
+                                "Credential lease released, revoked, or expired before twscrape verify send",
+                                provider_id=TWSCRAPE_PROVIDER_ID,
+                                capability=XCapability.SESSION_VERIFY,
+                            )
+
+                    p_ctx = SentinelPermitContext(
+                        tenant_id=ctx.tenant_id,
+                        owner_id=ctx.owner_id,
+                        workspace_id=ctx.workspace_id,
+                        provider_id="twscrape",
+                        principal_kind=ctx.principal_kind,
+                        run_id=ctx.run_id,
+                        task_id=ctx.task_id,
+                        run_lease_epoch=ctx.run_lease_epoch,
+                        goal_revision=ctx.goal_revision,
+                        subscription_id=ctx.subscription_id,
+                        subscription_generation=ctx.subscription_generation,
+                        handoff_id=ctx.handoff_id,
+                        credential_ref=getattr(active_lease, "credential_ref", None) or ctx.credential_ref,
+                        credential_version=int(getattr(active_lease, "credential_version", 1)),
+                        permission_revision=ctx.permission_revision,
+                        purpose=ctx.purpose,
+                        is_write=False,
+                    )
+                    return await _verify_via_sentinel(cookies, pre_send_validator=_pre_send_verify, permit_ctx=p_ctx)
+            except XProviderError as exc:
+                if exc.code == XErrorCode.LOGIN_REQUIRED:
+                    return XConnectionStatus(
+                        provider_id=TWSCRAPE_PROVIDER_ID,
+                        state=XConnectionState.LOGIN_REQUIRED,
+                        read_enabled=False,
+                        write_enabled=False,
+                        reason_code="twscrape_cookies_missing",
+                    )
+                raise
+
         resolved_creds = await self._resolve_credentials(ctx)
         if resolved_creds is None or not has_required_cookies(resolved_creds.cookies):
             return XConnectionStatus(
@@ -1221,12 +1410,29 @@ class TwscrapeProvider:
                 write_enabled=False,
                 reason_code="twscrape_cookies_missing",
             )
-        return XConnectionStatus(
-            provider_id=TWSCRAPE_PROVIDER_ID,
-            state=XConnectionState.CONNECTED_READ_ONLY,
-            read_enabled=True,
-            write_enabled=False,
-            last_validated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        p_ctx = SentinelPermitContext(
+            tenant_id=ctx.tenant_id,
+            owner_id=ctx.owner_id,
+            workspace_id=ctx.workspace_id,
+            provider_id="twscrape",
+            principal_kind=ctx.principal_kind,
+            run_id=ctx.run_id,
+            task_id=ctx.task_id,
+            run_lease_epoch=ctx.run_lease_epoch,
+            goal_revision=ctx.goal_revision,
+            subscription_id=ctx.subscription_id,
+            subscription_generation=ctx.subscription_generation,
+            handoff_id=ctx.handoff_id,
+            credential_ref=ctx.credential_ref,
+            credential_version=1,
+            permission_revision=ctx.permission_revision,
+            purpose=ctx.purpose,
+            is_write=False,
+        )
+        return await _verify_via_sentinel(
+            dict(resolved_creds.cookies),
+            pre_send_validator=lambda _req: ctx.check_run_fence(),
+            permit_ctx=p_ctx,
         )
 
     def _finalize_posts_result(
@@ -1575,13 +1781,16 @@ class TwscrapeProvider:
                     run_lease_epoch=ctx.run_lease_epoch,
                     goal_revision=ctx.goal_revision,
                     subscription_id=ctx.subscription_id,
+                    subscription_generation=ctx.subscription_generation,
                     handoff_id=ctx.handoff_id,
+                    credential_ref=getattr(active_lease, "credential_ref", None) or ctx.credential_ref,
                     credential_version=int(getattr(active_lease, "credential_version", 1)),
                     permission_revision=(
                         ctx.permission_revision
                         if ctx.permission_revision is not None
                         else getattr(active_lease, "permission_revision", 1)
                     ),
+                    purpose=ctx.purpose,
                     is_write=False,
                 )
 
@@ -1612,9 +1821,12 @@ class TwscrapeProvider:
             run_lease_epoch=ctx.run_lease_epoch,
             goal_revision=ctx.goal_revision,
             subscription_id=ctx.subscription_id,
+            subscription_generation=ctx.subscription_generation,
             handoff_id=ctx.handoff_id,
+            credential_ref=ctx.credential_ref,
             credential_version=1,
             permission_revision=ctx.permission_revision,
+            purpose=ctx.purpose,
             is_write=False,
         )
         return await self._execute_with_creds(

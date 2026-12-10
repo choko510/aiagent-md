@@ -246,9 +246,12 @@ def _build_official_api_transport_fetch(
                 run_lease_epoch=ctx.run_lease_epoch,
                 goal_revision=ctx.goal_revision,
                 subscription_id=ctx.subscription_id,
+                subscription_generation=ctx.subscription_generation,
                 handoff_id=ctx.handoff_id,
+                credential_ref=ctx.credential_ref,
                 credential_version=cred_version,
                 permission_revision=ctx.permission_revision,
+                purpose=ctx.purpose,
                 is_write=False,
             )
             issued_permit = await egress_policy.issue_permit(
@@ -516,9 +519,10 @@ def build_x_connector_bundle(
             ctx.tenant_id,
             ctx.owner_id,
             "twifork",
-            scope="read_write" if scope == "write" else "read",
+            scope="verify" if scope == "verify" else ("read_write" if scope == "write" else "read"),
             workspace_id=ctx.workspace_id,
             credential_ref=ctx.credential_ref,
+            purpose=ctx.purpose,
         )
 
     def _lease_validator(lease: Any, purpose: str, ctx: XExecutionContext) -> None:
@@ -550,9 +554,10 @@ def build_x_connector_bundle(
             ctx.tenant_id,
             ctx.owner_id,
             "twscrape",
-            scope="read",
+            scope="verify" if scope == "verify" else "read",
             workspace_id=ctx.workspace_id,
             credential_ref=ctx.credential_ref,
+            purpose=ctx.purpose,
         )
 
     twscrape_provider = TwscrapeProvider(

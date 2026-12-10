@@ -75,9 +75,12 @@ class SentinelPermitContext:
     run_lease_epoch: int | None = None
     goal_revision: int | None = None
     subscription_id: str | None = None
+    subscription_generation: int | None = None
     handoff_id: str | None = None
+    credential_ref: str | None = None
     credential_version: int = 1
     permission_revision: int | None = None
+    purpose: str | None = None
     approval_id: str | None = None
     approved_payload_sha256: str | None = None
     is_write: bool = False
@@ -104,8 +107,14 @@ def encode_x_runtime_binding(ctx: SentinelPermitContext) -> str:
         payload["ep"] = int(ctx.run_lease_epoch)
     if ctx.goal_revision is not None:
         payload["gr"] = int(ctx.goal_revision)
+    if ctx.credential_ref is not None:
+        payload["cref"] = ctx.credential_ref
     if ctx.permission_revision is not None:
         payload["pr"] = int(ctx.permission_revision)
+    if ctx.purpose is not None:
+        payload["purp"] = ctx.purpose
+    if ctx.subscription_generation is not None:
+        payload["sgen"] = int(ctx.subscription_generation)
     if ctx.approval_id is not None:
         payload["aid"] = ctx.approval_id
     if ctx.approved_payload_sha256 is not None:

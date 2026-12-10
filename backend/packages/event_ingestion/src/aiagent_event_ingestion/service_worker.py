@@ -303,6 +303,8 @@ class EventWorkerSupervisor:
                 workspace_id=sub.workspace_id,
                 principal_kind="monitor_subscription",
                 subscription_id=sub.subscription_id,
+                subscription_generation=int(getattr(sub, "generation", 1)),
+                purpose=getattr(sub, "purpose", None) or "monitoring",
                 user_consent_attested=True,
                 read_scope_granted=True,
                 write_scope_granted=False,

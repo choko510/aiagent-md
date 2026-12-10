@@ -422,10 +422,12 @@ class XExecutionContext(BaseModel):
     goal_revision: int | None = None
     worker_ref: str | None = None
     subscription_id: str | None = None
+    subscription_generation: int | None = None
     handoff_id: str | None = None
     approval_id: str | None = None
     approved_payload_sha256: str | None = None
     permission_revision: int | None = None
+    purpose: str | None = None
     written_permission_attested: bool = False
     written_permission_ref: str | None = None
     user_consent_attested: bool = False
