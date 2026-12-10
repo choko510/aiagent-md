@@ -152,6 +152,7 @@ class AsrInferenceScheduler:
             while not self._closed:
                 job = self._pop_next_job()
                 if job is None:
+                    self._maybe_schedule_idle_unload()
                     break
                 self._metrics.record_dequeue()
 

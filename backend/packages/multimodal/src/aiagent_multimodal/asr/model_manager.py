@@ -294,6 +294,7 @@ class AsrModelManager:
         self._dns_resolver = dns_resolver
         self._state_lock = threading.RLock()
         self._model_locks: dict[str, threading.RLock] = {}
+        self._lock_depths: dict[str, int] = {}
         self._refcounts: dict[str, int] = {}
 
     @property
@@ -328,12 +329,25 @@ class AsrModelManager:
         locks_dir.mkdir(parents=True, exist_ok=True)
         lock_file = _safe_join(locks_dir, f"{model_id}.lock")
 
-        with thread_lock, lock_file.open("a+b") as fd:
-            fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+        with thread_lock:
+            depth = self._lock_depths.get(model_id, 0)
+            self._lock_depths[model_id] = depth + 1
             try:
-                yield
+                if depth > 0:
+                    yield
+                else:
+                    with lock_file.open("a+b") as fd:
+                        fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                        try:
+                            yield
+                        finally:
+                            fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
             finally:
-                fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+                remaining = self._lock_depths.get(model_id, 1) - 1
+                if remaining <= 0:
+                    self._lock_depths.pop(model_id, None)
+                else:
+                    self._lock_depths[model_id] = remaining
 
     def verify_model(self, model_id: str, *, check_hashes: bool = True) -> ModelVerificationResult:
         manifest = self.get_manifest(model_id)

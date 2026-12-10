@@ -371,7 +371,7 @@ def build_asr_router(
 
     @router.get("/capabilities")
     async def get_capabilities(
-        _s: Annotated[Any, Depends(scope)],
+        _s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         providers = [_capability_to_dict(cap) for cap in rt.registry.list_providers()]
         return {
@@ -382,26 +382,26 @@ def build_asr_router(
 
     @router.get("/health")
     async def get_health(
-        _s: Annotated[Any, Depends(scope)],
+        _s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         return rt.health_payload()
 
     @router.get("/metrics")
     async def get_metrics(
-        _s: Annotated[Any, Depends(scope)],
+        _s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         return rt.metrics.snapshot()
 
     @router.get("/config")
     async def get_config(
-        _s: Annotated[Any, Depends(scope)],
+        _s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         return rt.public_config()
 
     @router.patch("/config")
     async def patch_config(
         request: Request,
-        _s: Annotated[Any, Depends(scope)],
+        _s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         try:
             body = await request.json()
@@ -416,14 +416,14 @@ def build_asr_router(
 
     @router.get("/models")
     async def list_models(
-        _s: Annotated[Any, Depends(scope)],
+        _s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         return rt.model_manager.get_status(check_hashes=False)
 
     @router.post("/models/{model_id}/download")
     async def download_model(
         model_id: str,
-        _s: Annotated[Any, Depends(scope)],
+        _s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         try:
             await asyncio.to_thread(rt.model_manager.ensure_model, model_id)
@@ -434,7 +434,7 @@ def build_asr_router(
     @router.delete("/models/{model_id}")
     async def delete_model(
         model_id: str,
-        _s: Annotated[Any, Depends(scope)],
+        _s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         try:
             deleted = await asyncio.to_thread(rt.model_manager.delete_model, model_id)
@@ -444,8 +444,8 @@ def build_asr_router(
 
     @router.post("/transcriptions")
     async def create_transcription(
-        s: Annotated[Any, Depends(scope)],
         file: Annotated[UploadFile, File(...)],
+        s: Any = Depends(scope),  # noqa: B008
         language: Annotated[str, Form()] = "ja",
         provider_id: Annotated[str | None, Form()] = None,
         decoding_mode: Annotated[str | None, Form()] = None,
@@ -552,7 +552,7 @@ def build_asr_router(
     @router.get("/transcriptions/{job_id}")
     async def get_transcription_job(
         job_id: str,
-        s: Annotated[Any, Depends(scope)],
+        s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         record = rt.transcription_service.get_job(job_id, str(s.tenant_id), str(s.user_id))
         if record is None:
@@ -562,7 +562,7 @@ def build_asr_router(
     @router.post("/transcriptions/{job_id}/cancel")
     async def cancel_transcription_job(
         job_id: str,
-        s: Annotated[Any, Depends(scope)],
+        s: Any = Depends(scope),  # noqa: B008
     ) -> dict[str, Any]:
         cancelled = rt.transcription_service.cancel_job(job_id, str(s.tenant_id), str(s.user_id))
         if not cancelled:
