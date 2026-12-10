@@ -941,3 +941,102 @@ def test_r16_pg_browser_handoff_expiry_abort_for_update_race_and_lifecycle_resta
         )
     )
     assert status_done.state == XConnectionState.CONNECTED_READ_ONLY
+
+
+def test_r16_real_local_sentinel_mints_and_verifies_x_connector_runtime_permit(
+    pg_db: Database,
+) -> None:
+    """R16-A2 (Residual): Real Sentinel + LocalSentinel + SentinelConnectorPermitIssuer mints & verifies single-use cc. permit for x_connector_runtime on real PG15."""
+    from aiagent_connectors.dispatcher import HttpTransportResponse
+    from aiagent_connectors.x_v2.composition import build_x_connector_bundle
+    from aiagent_connectors.x_v2.contracts import XCapability, XExecutionContext, XResearchQuery
+    from aiagent_connectors.x_v2.sentinel_transport import adapt_sentinel_permit_issuer
+    from aiagent_gateways.sentinel_port import LocalSentinel, SentinelConnectorPermitIssuer
+    from aiagent_sentinel.authority import DestinationPolicy, EgressConfig, Sentinel
+
+    env = _seed_tenant_and_users(pg_db)
+    t1, u1, ws1 = env["t1"], env["member1"], env["ws1"]
+
+    egress_cfg = EgressConfig(
+        destinations={
+            "x_official": DestinationPolicy(
+                name="x_official",
+                scheme="https",
+                host="api.x.com",
+                port=443,
+                methods=frozenset({"GET", "POST"}),
+                needs_permit=True,
+            ),
+            "x_web": DestinationPolicy(
+                name="x_web",
+                scheme="https",
+                host="x.com",
+                port=443,
+                methods=frozenset({"GET", "POST"}),
+                needs_permit=True,
+            ),
+        }
+    )
+    sentinel_key = secrets.token_bytes(32)
+    real_sentinel = Sentinel(db=pg_db, config=egress_cfg, key=sentinel_key)
+    local_sentinel = LocalSentinel(real_sentinel)
+    real_issuer = SentinelConnectorPermitIssuer(local_sentinel)
+
+    seen_permits: list[str] = []
+
+    class _VerifyTransport:
+        async def send(
+            self,
+            *,
+            method: str,
+            target_url: str,
+            host_header: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout_s: float,
+            max_response_bytes: int,
+            permit: str,
+            expected_origin: str,
+            allow_insecure_for_tests: bool = False,
+        ) -> HttpTransportResponse:
+            seen_permits.append(permit)
+            return HttpTransportResponse(
+                status=200,
+                headers=(("content-type", "application/json"),),
+                body=json.dumps(
+                    {"data": [{"id": "1900000000000007777", "text": "real sentinel permit ok", "author_id": "99"}]}
+                ).encode(),
+            )
+
+    vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
+    bundle = build_x_connector_bundle(
+        profile="test",
+        db=pg_db,
+        crypto=vault,
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=real_issuer,
+        connector_transport=_VerifyTransport(),
+        official_token_resolver=lambda _c: "real_sentinel_oauth2_token",
+    )
+    res = asyncio.run(
+        bundle.router.execute(
+            XResearchQuery(capability=XCapability.SEARCH_POSTS, query="sentinel", preferred_provider="official_x_api"),
+            XExecutionContext(
+                tenant_id=t1,
+                owner_id=u1,
+                workspace_id=ws1,
+                user_consent_attested=True,
+                read_scope_granted=True,
+                credential_ref="ref-sentinel-1",
+            ),
+        )
+    )
+    assert len(res.posts) == 1
+    assert len(seen_permits) == 1
+    assert seen_permits[0].startswith("cc.")
+
+    # Verify Case B (raw Sentinel 11-arg unpacked path) also mints a valid cc. permit
+    raw_adapted = adapt_sentinel_permit_issuer(real_sentinel)
+    assert raw_adapted is not None
+    raw_permit = asyncio.run(raw_adapted(t1, "GET", "api.x.com", "/2/tweets/search/recent"))
+    assert raw_permit.startswith("cc.")

@@ -113,25 +113,47 @@ def adapt_sentinel_permit_issuer(
                 await sentinel_or_issuer.issue(
                     scope=scope,
                     provider_id=provider_id,
-                    operation=method.lower(),
+                    operation="x_connector_runtime",
                     dest=dest,
                 )
             )
 
         return _via_issuer
 
-    # Case B: Raw Sentinel / LocalSentinel / SentinelRpcClient (has .authorize_connector_control)
+    # Case B: LocalSentinel / RpcSentinel (6-arg with dest) or raw Sentinel (11-arg unpacked)
     if hasattr(sentinel_or_issuer, "authorize_connector_control") and callable(
         sentinel_or_issuer.authorize_connector_control
     ):
+        import inspect as _inspect
+
+        sig_params = list(_inspect.signature(sentinel_or_issuer.authorize_connector_control).parameters.values())
+        takes_unpacked = len(sig_params) >= 9
 
         async def _via_sentinel(tenant_id: str, method: str, host: str, path: str) -> str:
+            eff_path = path or "/"
+            eff_method = method.upper()
+            if takes_unpacked:
+                return str(
+                    await _asyncio.to_thread(
+                        sentinel_or_issuer.authorize_connector_control,
+                        tenant_id,
+                        default_owner_id,
+                        default_workspace_id,
+                        provider_id,
+                        "x_connector_runtime",
+                        "https",
+                        host,
+                        443,
+                        eff_method,
+                        eff_path,
+                    )
+                )
             dest = _Dest(
                 scheme="https",
                 host=host,
                 port=443,
-                method=method.upper(),
-                target_path=path or "/",
+                method=eff_method,
+                target_path=eff_path,
             )
             return str(
                 await _asyncio.to_thread(
@@ -140,7 +162,7 @@ def adapt_sentinel_permit_issuer(
                     default_owner_id,
                     default_workspace_id,
                     provider_id,
-                    method.lower(),
+                    "x_connector_runtime",
                     dest,
                 )
             )

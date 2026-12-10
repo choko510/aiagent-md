@@ -1670,11 +1670,26 @@ class TwiForkProvider:
 
         if self._lease_acquirer is not None:
             async with self._lease_acquirer(ctx, "write") as active_lease:
-                cookies = dict(active_lease.cookies)
+                cookies = dict(active_lease.get_cookies())
+                if not cookies.get("auth_token") or not cookies.get("ct0"):
+                    raise XProviderError(
+                        XErrorCode.LOGIN_REQUIRED,
+                        "TwiFork write lease missing required auth_token/ct0 cookies",
+                        provider_id="twifork",
+                        capability=capability,
+                    )
                 for v in cookies.values():
                     register_secret(v)
 
                 def _pre_send(_req: httpx.Request) -> None:
+                    ctx.check_run_fence()
+                    if ctx.is_cancelled():
+                        raise XProviderError(
+                            XErrorCode.CANCELLED,
+                            "TwiFork write cancelled before outbound HTTP send",
+                            provider_id="twifork",
+                            capability=capability,
+                        )
                     if self._lease_validator is not None:
                         self._lease_validator(active_lease, "write", ctx)
                     elif (

@@ -53,7 +53,19 @@ _CONNECTOR_CONTROL_OPS: dict[str, frozenset[str]] = {
     "oauth_exchange": frozenset({"POST"}),
     "oauth_refresh": frozenset({"POST"}),
     "connection_test": frozenset({"GET", "POST"}),
+    "x_connector_runtime": frozenset({"GET", "POST"}),
 }
+_X_CONNECTOR_RUNTIME_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.x.com",
+        "x.com",
+        "api.twitter.com",
+        "abs.twimg.com",
+        "pbs.twimg.com",
+        "upload.twitter.com",
+        "upload.x.com",
+    }
+)
 
 
 def _connector_path_matches(pattern: str, req_path: str) -> bool:
@@ -1159,6 +1171,29 @@ class Sentinel:
         scope_err: Exception,
         auth_err: Exception,
     ) -> None:
+        if operation == "x_connector_runtime":
+            if scheme != "https" or host not in _X_CONNECTOR_RUNTIME_HOSTS:
+                raise auth_err
+            if owner_user_id == "system" and workspace_id == "default":
+                tenant_ok = c.execute(
+                    "SELECT 1 FROM agent.tenants WHERE id=%s AND disabled_at IS NULL",
+                    (tenant_id,),
+                ).fetchone()
+                if tenant_ok is None:
+                    raise scope_err
+                return
+            active = c.execute(
+                "SELECT 1 FROM agent.tenants tn"
+                " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
+                " JOIN agent.users u ON u.id=m.user_id"
+                " JOIN agent.workspaces w ON w.tenant_id=tn.id AND w.id=%s AND w.owner_user_id=%s"
+                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL"
+                " AND u.disabled_at IS NULL AND w.disabled_at IS NULL",
+                (owner_user_id, workspace_id, owner_user_id, tenant_id),
+            ).fetchone()
+            if active is None:
+                raise scope_err
+            return
         active = c.execute(
             "SELECT 1 FROM agent.tenants tn"
             " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"

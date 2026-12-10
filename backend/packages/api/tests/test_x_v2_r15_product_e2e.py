@@ -818,3 +818,133 @@ def test_r16_lease_revoke_midflight_blocks_hop_and_real_sentinel_permit_issuer_a
             assert sent == 0
 
     asyncio.run(_check_revoke())
+
+
+def test_r16_twifork_execute_write_uses_get_cookies_and_blocks_on_midflight_revoke() -> None:
+    """R16 P1-1R: TwiForkProvider.execute_write() uses active_lease.get_cookies(), holds write lease, and blocks outbound write on mid-flight revocation."""
+    from aiagent_connectors.x_v2.contracts import XCapability, XConnectionState, XConnectionStatus
+    from aiagent_connectors.x_v2.twifork_adapter import TwiForkProvider
+
+    perm_auth = XPermissionAuthority(
+        store=InMemoryXPermissionStore(),
+        admin_verifier=lambda t, u: t == "t1" and u == "admin1",
+    )
+    perm_auth.issue_permission(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        provider_id="twifork",
+        purpose="write",
+        read_allowed=True,
+        write_allowed=True,
+        evidence_ref="ticket-write-r16",
+        reviewed_by="admin1",
+        expires_at="2099-01-01T00:00:00Z",
+    )
+    bundle = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=lambda t, m, h, p: "permit-write-1",
+        permission_authority=perm_auth,
+    )
+    ho = bundle.lifecycle.begin_handoff(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        provider_id="twifork",
+        requested_scope="read_write",
+        user_consent_attested=True,
+        purpose="write",
+    )
+
+    class _StubVerifyWrite:
+        async def verify_session(self, ctx: XExecutionContext) -> XConnectionStatus:
+            return XConnectionStatus(
+                provider_id="twifork",
+                state=XConnectionState.CONNECTED_READ_WRITE,
+                connected_account_id="acct_wr_1",
+                connected_account_handle="@writetester",
+                read_verified=True,
+                write_verified=True,
+            )
+
+    asyncio.run(
+        bundle.lifecycle.complete_handoff_and_validate(
+            handoff_id=ho.handoff_id,
+            tenant_id="t1",
+            owner_id="u1",
+            workspace_id="ws1",
+            write_scope_granted=True,
+            purpose="write",
+            provider=_StubVerifyWrite(),  # type: ignore[arg-type]
+            storage_state={
+                "cookies": [
+                    {"name": "auth_token", "value": "w" * 40, "domain": ".x.com"},
+                    {"name": "ct0", "value": "c" * 32, "domain": ".x.com"},
+                ]
+            },
+        )
+    )
+
+    tf_prov = bundle.registry.get("twifork")
+    assert isinstance(tf_prov, TwiForkProvider)
+    tf_prov._enable_write_capabilities = True
+    captured_pre_send: list[Any] = []
+    sent_writes = 0
+
+    class _FakeWriteClient:
+        class _Http:
+            async def aclose(self) -> None:
+                return None
+
+        http = _Http()
+
+        def __init__(self, pre_send: Any) -> None:
+            self._pre_send = pre_send
+
+        async def create_tweet(self, *, text: str, media_ids: Any = None) -> Any:
+            nonlocal sent_writes
+            if self._pre_send is not None:
+                self._pre_send(httpx.Request("POST", "https://x.com/i/api/graphql/CreateTweet"))
+            sent_writes += 1
+
+            class _Tw:
+                id = "1900000000000088888"
+
+            return _Tw()
+
+    def _patched_build_client(
+        ctx: XExecutionContext, cookies: dict[str, str], *, pre_send_validator: Any = None
+    ) -> Any:
+        assert cookies.get("auth_token") == "w" * 40
+        assert cookies.get("ct0") == "c" * 32
+        captured_pre_send.append(pre_send_validator)
+        return _FakeWriteClient(pre_send_validator)
+
+    tf_prov._build_client = _patched_build_client  # type: ignore[method-assign]
+
+    ctx_wr = XExecutionContext(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        written_permission_attested=True,
+        user_consent_attested=True,
+        read_scope_granted=True,
+        write_scope_granted=True,
+    )
+    out = asyncio.run(
+        tf_prov.execute_write(
+            XCapability.WRITE_CREATE_POST,
+            {"text": "hello from r16 write lease"},
+            ctx_wr,
+        )
+    )
+    assert out["post_id"] == "1900000000000088888"
+    assert sent_writes == 1
+    assert len(captured_pre_send) == 1 and captured_pre_send[0] is not None
+
+    # After execute_write exits, the write lease is released -> calling captured_pre_send MUST fail closed!
+    with pytest.raises(XProviderError) as exc_after:
+        captured_pre_send[0](httpx.Request("POST", "https://x.com/i/api/graphql/CreateTweet"))
+    assert exc_after.value.code == XErrorCode.LOGIN_REQUIRED
