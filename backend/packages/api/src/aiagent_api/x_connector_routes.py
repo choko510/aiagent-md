@@ -290,6 +290,130 @@ def build_x_settings_declarative_ir(status_payload: dict[str, Any]) -> dict[str,
             }
         )
 
+    # Build CanonicalUiSurfaceV1 (camelCase) compatible with Rust client-ui-model (PR #168)
+    canonical_nodes: list[dict[str, Any]] = []
+    root_children: list[str] = ["x_header"]
+    canonical_nodes.append(
+        {
+            "id": "x_header",
+            "kind": "Text",
+            "props": {"text": "X Connector 2.0 Settings", "variant": "heading"},
+        }
+    )
+    canonical_actions: list[dict[str, Any]] = []
+    for prov in status_payload.get("providers", []):
+        pid = str(prov.get("provider_id", "unknown")).replace("-", "_")
+        conn = prov.get("connection") or {}
+        conn_state = str(conn.get("state", "DISCONNECTED"))
+        enabled = bool(prov.get("enabled", False))
+        registered = bool(prov.get("registered", False))
+        write_enabled = bool(conn.get("write_enabled", False))
+        card_id = f"x_prov_{pid}"
+        summary_id = f"x_prov_{pid}_summary"
+        root_children.append(card_id)
+        canonical_nodes.append(
+            {
+                "id": card_id,
+                "kind": "Card",
+                "children": [summary_id],
+                "props": {"title": f"Provider: {pid}"},
+            }
+        )
+        canonical_nodes.append(
+            {
+                "id": summary_id,
+                "kind": "Text",
+                "props": {
+                    "text": f"registered={registered} enabled={enabled} state={conn_state} write={write_enabled}"
+                },
+            }
+        )
+        canonical_actions.append(
+            {
+                "id": f"x_toggle_{pid}",
+                "kind": "LocalToggle",
+                "label": f"{'Disable' if enabled else 'Enable'} {pid}",
+                "target": f"/v1/connectors/x/providers/{pid}/toggle",
+                "defaults": {"enabled": not enabled},
+            }
+        )
+        if pid in {"twifork", "twscrape"}:
+            canonical_actions.append(
+                {
+                    "id": f"x_handoff_{pid}",
+                    "kind": "SubmitForm",
+                    "label": f"Connect {pid} via Browser Handoff",
+                    "target": "/v1/connectors/x/handoff/start",
+                    "defaults": {"provider_id": pid, "user_consent_attested": True},
+                }
+            )
+
+    canonical_actions.append(
+        {
+            "id": "x_disconnect_all",
+            "kind": "SubmitForm",
+            "label": "Disconnect & Revoke X Sessions",
+            "target": "/v1/connectors/x/disconnect",
+            "requiresConfirmation": True,
+            "defaults": {},
+        }
+    )
+
+    for mon in status_payload.get("monitors", []):
+        sid = str(mon.get("subscription_id", "")).replace("-", "_")
+        if not sid:
+            continue
+        mcard_id = f"x_mon_{sid}"
+        mtext_id = f"x_mon_{sid}_text"
+        root_children.append(mcard_id)
+        canonical_nodes.append(
+            {
+                "id": mcard_id,
+                "kind": "Card",
+                "children": [mtext_id],
+                "props": {"title": f"Monitor: {mon.get('monitor_kind', 'watch')}"},
+            }
+        )
+        canonical_nodes.append(
+            {
+                "id": mtext_id,
+                "kind": "Text",
+                "props": {
+                    "text": f"status={mon.get('status', 'unknown')} mode={mon.get('delivery_mode', 'polling')}"
+                },
+            }
+        )
+        canonical_actions.append(
+            {
+                "id": f"x_mon_stop_{sid}",
+                "kind": "SubmitForm",
+                "label": f"Stop Monitor {sid}",
+                "target": f"/v1/connectors/x/monitors/{mon.get('subscription_id', sid)}/stop",
+                "defaults": {},
+            }
+        )
+
+    canonical_nodes.insert(
+        0,
+        {
+            "id": "x_settings_root",
+            "kind": "Column",
+            "children": root_children[:64],
+        },
+    )
+
+    canonical_surface: dict[str, Any] = {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "connectors_x_settings",
+        "revision": 1,
+        "root": "x_settings_root",
+        "title": "X Connector 2.0 Settings",
+        "fallbackText": "X Connector 2.0 Settings (write default disabled, manual cookie paste forbidden)",
+        "nodes": canonical_nodes[:256],
+        "actions": canonical_actions[:64],
+    }
+
     return {
         "schema_version": 1,
         "catalog_id": "aiagent.basic.v1",
@@ -300,6 +424,7 @@ def build_x_settings_declarative_ir(status_payload: dict[str, Any]) -> dict[str,
             "children": nodes[:250],
         },
         "actions": actions[:64],
+        "canonicalSurface": canonical_surface,
         "metadata": {
             "ui_contract_version": "x-connector-ui-v2",
             "write_default_disabled": True,

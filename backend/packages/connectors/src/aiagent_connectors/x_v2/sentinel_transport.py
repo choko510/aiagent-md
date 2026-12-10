@@ -246,11 +246,13 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
         *,
         provider_id: XProviderId,
         tenant_id: str,
+        pre_send_validator: Callable[[httpx.Request], Any] | None = None,
     ) -> None:
         self._inner = inner
         self._policy = policy
         self._provider_id = provider_id
         self._tenant_id = tenant_id
+        self._pre_send_validator = pre_send_validator
 
     async def _handle_via_forward_proxy(
         self,
@@ -464,6 +466,10 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self._pre_send_validator is not None:
+            verdict = self._pre_send_validator(request)
+            if hasattr(verdict, "__await__"):
+                await verdict
         url_str = str(request.url)
         host, path = self._policy.validate_url(
             url_str,

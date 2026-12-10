@@ -74,12 +74,32 @@ def _build_optional_runners(
             if event_ingestion_availability_decision(profile=prof)[0]:
                 ring = load_secret_ring_from_env(profile=prof)
                 store = PostgresEventIngestionStore(db, key_ring=ring)
+                _relay_x_mon_box: list[Any] = []
+
+                def _get_relay_x_monitor() -> Any:
+                    if _relay_x_mon_box:
+                        return _relay_x_mon_box[0]
+                    try:
+                        from aiagent_connectors.x_v2.composition import build_x_connector_bundle
+
+                        bundle = build_x_connector_bundle(
+                            profile=prof,
+                            db=db,
+                            egress_proxy_url=os.environ.get("AIAGENT_EGRESS_PROXY"),
+                        )
+                        _relay_x_mon_box.append(bundle.monitor_service)
+                        return bundle.monitor_service
+                    except Exception:
+                        _relay_x_mon_box.append(None)
+                        return None
+
                 event_supervisor = EventWorkerSupervisor(
                     store,
                     db=db,
                     worker_id=f"event-relay:{owner}",
                     process_role="relay",
                     governor=governor,
+                    x_monitor_service_getter=_get_relay_x_monitor,
                 )
     return watch_runner, event_supervisor
 

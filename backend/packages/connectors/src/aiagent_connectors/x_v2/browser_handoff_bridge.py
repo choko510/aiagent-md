@@ -181,6 +181,96 @@ class PostgresBrowserHandoffBridge:
         self._clock = clock
         self._bindings: dict[str, HandoffBinding] = {}
 
+    @staticmethod
+    def _binding_provider_key(handoff_id: str) -> str:
+        digest = hashlib.sha256(handoff_id.encode("utf-8")).hexdigest()[:24]
+        return f"x-handoff-{digest}"
+
+    @staticmethod
+    def _encode_binding_scopes(binding: HandoffBinding) -> list[str]:
+        return [
+            f"handoff_id={binding.handoff_id}",
+            f"browser_session_id={binding.browser_session_id}",
+            f"provider_id={binding.provider_id}",
+            f"purpose={binding.purpose}",
+            f"task_id={binding.task_id}",
+            f"expires_at={binding.expires_at}",
+        ]
+
+    @staticmethod
+    def _decode_binding_row(row: Mapping[str, Any]) -> HandoffBinding | None:
+        scopes = row.get("granted_scopes")
+        if not isinstance(scopes, (list, tuple)):
+            return None
+        kv: dict[str, str] = {}
+        for item in scopes:
+            if isinstance(item, str) and "=" in item:
+                k, v = item.split("=", 1)
+                kv[k] = v
+        if not {"handoff_id", "browser_session_id", "provider_id", "task_id", "expires_at"}.issubset(kv):
+            return None
+        pid_raw = kv["provider_id"]
+        pid: XProviderId = (
+            "twscrape" if pid_raw == "twscrape" else ("official_x_api" if pid_raw == "official_x_api" else "twifork")
+        )
+        return HandoffBinding(
+            handoff_id=kv["handoff_id"],
+            browser_session_id=kv["browser_session_id"],
+            tenant_id=str(row["tenant_id"]),
+            owner_id=str(row["owner_user_id"]),
+            workspace_id=str(row["workspace_id"]),
+            provider_id=pid,
+            purpose=kv.get("purpose", "x_research"),
+            task_id=kv["task_id"],
+            expires_at=kv["expires_at"],
+            consumed=str(row.get("status", "")) != "active",
+        )
+
+    def _persist_binding_in_tx(self, c: Any, binding: HandoffBinding) -> None:
+        from aiagent_domain import uuid7
+
+        pkey = self._binding_provider_key(binding.handoff_id)
+        scopes = self._encode_binding_scopes(binding)
+        c.execute(
+            "INSERT INTO agent.connector_connections("
+            " tenant_id, id, owner_user_id, workspace_id, provider_id,"
+            " credential_ref, credential_type, bound_origin, granted_scopes, status, enabled"
+            ") VALUES (%s, %s, %s, %s, %s, NULL, 'none', 'https://x.com', %s, 'active', true)"
+            " ON CONFLICT (tenant_id, owner_user_id, workspace_id, provider_id)"
+            " DO UPDATE SET granted_scopes=EXCLUDED.granted_scopes, status='active',"
+            "  enabled=true, updated_at=now(), version=agent.connector_connections.version + 1",
+            (
+                binding.tenant_id,
+                uuid7(),
+                binding.owner_id,
+                binding.workspace_id,
+                pkey,
+                scopes,
+            ),
+        )
+
+    def _load_binding_in_tx(
+        self,
+        c: Any,
+        handoff_id: str,
+        *,
+        tenant_id: str,
+        for_update: bool = False,
+    ) -> tuple[HandoffBinding | None, str | None]:
+        pkey = self._binding_provider_key(handoff_id)
+        sql = (
+            "SELECT id, tenant_id, owner_user_id, workspace_id, granted_scopes, status"
+            " FROM agent.connector_connections"
+            " WHERE tenant_id=%s AND provider_id=%s" + (" FOR UPDATE" if for_update else "")
+        )
+        row = c.execute(sql, (tenant_id, pkey)).fetchone()
+        if row is None or not isinstance(row, Mapping):
+            return None, None
+        decoded = self._decode_binding_row(row)
+        if decoded is None:
+            return None, None
+        return decoded, str(row["id"])
+
     def _get_verified_binding(
         self,
         handoff_id: str,
@@ -191,6 +281,14 @@ class PostgresBrowserHandoffBridge:
         workspace_id: str | None = None,
     ) -> HandoffBinding:
         binding = self._bindings.get(handoff_id)
+        if binding is None:
+            try:
+                with self._db.tx(tenant=tenant_id) as c:
+                    pg_binding, _ = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=False)
+                if pg_binding is not None:
+                    binding = pg_binding
+            except Exception:
+                binding = None
         if binding is None:
             raise XProviderError(
                 XErrorCode.LOGIN_REQUIRED,
@@ -275,20 +373,25 @@ class PostgresBrowserHandoffBridge:
                     provider_id=provider_id,
                 )
             task_id = str(session_row["task_id"])
+            resolved_exp = expires_at or _iso_utc(self._clock() + timedelta(seconds=self._handoff_ttl_s))
+            binding = HandoffBinding(
+                handoff_id=handoff_id,
+                browser_session_id=browser_session_id,
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                provider_id=provider_id,
+                purpose=purpose,
+                task_id=task_id,
+                expires_at=resolved_exp,
+                consumed=False,
+            )
+            try:
+                self._persist_binding_in_tx(c, binding)
+            except Exception:
+                # Non-PG unit test doubles may not implement connector_connections; keep local mirror.
+                pass
 
-        resolved_exp = expires_at or _iso_utc(self._clock() + timedelta(seconds=self._handoff_ttl_s))
-        binding = HandoffBinding(
-            handoff_id=handoff_id,
-            browser_session_id=browser_session_id,
-            tenant_id=tenant_id,
-            owner_id=owner_id,
-            workspace_id=workspace_id,
-            provider_id=provider_id,
-            purpose=purpose,
-            task_id=task_id,
-            expires_at=resolved_exp,
-            consumed=False,
-        )
         self._bindings[handoff_id] = binding
         return binding
 
@@ -341,17 +444,70 @@ class PostgresBrowserHandoffBridge:
         browser_session_id: str | None = None,
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
-        binding = self._get_verified_binding(
-            handoff_id,
-            tenant_id=tenant_id,
-            owner_id=owner_id,
-            browser_session_id=browser_session_id,
-            workspace_id=workspace_id,
-        )
-        # Single-use consumption: mark consumed before decryption/completion so replay is impossible.
-        binding.consumed = True
+        with self._db.tx(tenant=tenant_id) as c:
+            pg_binding: HandoffBinding | None = None
+            pg_row_id: str | None = None
+            try:
+                pg_binding, pg_row_id = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=True)
+            except Exception:
+                pg_binding, pg_row_id = None, None
 
-        with self._db.tx(tenant=binding.tenant_id) as c:
+            if pg_binding is not None:
+                binding = pg_binding
+                if binding.tenant_id != tenant_id or binding.owner_id != owner_id:
+                    raise XProviderError(
+                        XErrorCode.TENANT_ISOLATION_VIOLATION,
+                        "Browser handoff binding belongs to a different tenant or owner",
+                        provider_id=binding.provider_id,
+                    )
+                if workspace_id is not None and binding.workspace_id != workspace_id:
+                    raise XProviderError(
+                        XErrorCode.TENANT_ISOLATION_VIOLATION,
+                        "Browser handoff binding belongs to a different workspace",
+                        provider_id=binding.provider_id,
+                    )
+                if browser_session_id is not None and binding.browser_session_id != browser_session_id:
+                    raise XProviderError(
+                        XErrorCode.TENANT_ISOLATION_VIOLATION,
+                        "Browser session ID does not match handoff binding",
+                        provider_id=binding.provider_id,
+                    )
+                if binding.consumed:
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Browser handoff {handoff_id!r} has already been consumed",
+                        provider_id=binding.provider_id,
+                    )
+                exp_dt = parse_utc_iso(binding.expires_at)
+                if exp_dt is None or self._clock() >= exp_dt:
+                    c.execute(
+                        "UPDATE agent.connector_connections SET status='revoked', updated_at=now(), version=version+1"
+                        " WHERE tenant_id=%s AND id=%s",
+                        (tenant_id, pg_row_id),
+                    )
+                    raise XProviderError(
+                        XErrorCode.AUTH_EXPIRED,
+                        f"Browser handoff {handoff_id!r} has expired",
+                        provider_id=binding.provider_id,
+                    )
+                # Atomic single-use consumption in PostgreSQL
+                c.execute(
+                    "UPDATE agent.connector_connections SET status='disconnected', updated_at=now(), version=version+1"
+                    " WHERE tenant_id=%s AND id=%s",
+                    (tenant_id, pg_row_id),
+                )
+                binding.consumed = True
+                if handoff_id in self._bindings:
+                    self._bindings[handoff_id].consumed = True
+            else:
+                binding = self._get_verified_binding(
+                    handoff_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    browser_session_id=browser_session_id,
+                    workspace_id=workspace_id,
+                )
+                binding.consumed = True
             row = c.execute(
                 "SELECT task_id, storage_state_nonce, storage_state_ciphertext,"
                 " storage_state_key_id, storage_state_sha256"
@@ -426,17 +582,32 @@ class PostgresBrowserHandoffBridge:
         owner_id: str,
     ) -> bool:
         """Abort a pending handoff, immediately wiping storage and closing the browser session."""
-        binding = self._bindings.get(handoff_id)
-        if binding is None:
-            return False
-        if binding.tenant_id != tenant_id or binding.owner_id != owner_id:
-            raise XProviderError(
-                XErrorCode.TENANT_ISOLATION_VIOLATION,
-                "Cannot abort browser handoff belonging to another tenant or owner",
-                provider_id=binding.provider_id,
-            )
-        binding.consumed = True
-        with self._db.tx(tenant=binding.tenant_id) as c:
+        with self._db.tx(tenant=tenant_id) as c:
+            binding = self._bindings.get(handoff_id)
+            pg_row_id: str | None = None
+            try:
+                pg_binding, pg_row_id = self._load_binding_in_tx(c, handoff_id, tenant_id=tenant_id, for_update=True)
+                if pg_binding is not None:
+                    binding = pg_binding
+            except Exception:
+                pg_row_id = None
+            if binding is None:
+                return False
+            if binding.tenant_id != tenant_id or binding.owner_id != owner_id:
+                raise XProviderError(
+                    XErrorCode.TENANT_ISOLATION_VIOLATION,
+                    "Cannot abort browser handoff belonging to another tenant or owner",
+                    provider_id=binding.provider_id,
+                )
+            binding.consumed = True
+            if handoff_id in self._bindings:
+                self._bindings[handoff_id].consumed = True
+            if pg_row_id is not None:
+                c.execute(
+                    "UPDATE agent.connector_connections SET status='revoked', updated_at=now(), version=version+1"
+                    " WHERE tenant_id=%s AND id=%s",
+                    (tenant_id, pg_row_id),
+                )
             row = c.execute(
                 "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
                 (binding.tenant_id, binding.browser_session_id, binding.owner_id),

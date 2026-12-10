@@ -125,6 +125,41 @@ class ConnectorToolExecutor:
             return True
         return any(registry.is_enabled(tenant_id, pid) for pid in registry.list_providers())
 
+    def _has_active_x_v2_connection(self, scope: ConnectorScope) -> bool:
+        if self.x_tool_dispatcher is None:
+            return False
+        router = getattr(self.x_tool_dispatcher, "_router", None)
+        registry = getattr(router, "_registry", None)
+        if registry is not None and not any(
+            registry.is_enabled(scope.tenant_id, pid) for pid in registry.list_providers()
+        ):
+            return False
+        if bool(getattr(self.x_tool_dispatcher, "_official_api_configured", False)):
+            return True
+        lifecycle = getattr(self.x_bundle, "lifecycle", None) if self.x_bundle is not None else None
+        if lifecycle is not None:
+            for pid in ("twifork", "twscrape", "official_x_api"):
+                try:
+                    snap = lifecycle.connection_snapshot(scope.tenant_id, scope.owner_user_id, pid)
+                    if getattr(snap, "state", None) in ("CONNECTED", "DEGRADED"):
+                        return True
+                except Exception:
+                    pass
+        cred_broker = getattr(self.x_bundle, "credential_broker", None) if self.x_bundle is not None else None
+        if cred_broker is not None:
+            for pid in ("twifork", "twscrape", "official_x_api"):
+                try:
+                    if cred_broker.get_active_credential_ref(
+                        scope.tenant_id,
+                        scope.owner_user_id,
+                        scope.workspace_id,
+                        pid,
+                    ):
+                        return True
+                except Exception:
+                    pass
+        return False
+
     def list_run_connectors(self, claim: Claim) -> list[dict[str, Any]]:
         if not connector_availability_decision(profile=config.profile())[0]:
             return []
@@ -133,7 +168,7 @@ class ConnectorToolExecutor:
         except ExecutorFailed:
             return []
         published = self.service.list_published_for_run(scope)
-        if self.x_tool_dispatcher is not None and self._has_enabled_x_v2_provider(scope.tenant_id):
+        if self.x_tool_dispatcher is not None and self._has_active_x_v2_connection(scope):
             x_ops = [
                 {
                     "operationId": meta["operationId"],

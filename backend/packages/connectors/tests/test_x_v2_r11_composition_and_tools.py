@@ -147,6 +147,8 @@ def test_composition_bundle_registers_all_three_real_providers_and_diagnostics()
         permit_verifier=lambda pid, tid, method, url: True,
         inner_transport_factory=lambda: httpx.MockTransport(lambda req: httpx.Response(200, json={})),
         connector_transport=mock_transport,
+        official_token_resolver=lambda ctx: "resolved-oauth2-bearer-secret" if ctx.credential_ref else None,
+        permit_issuer=lambda tenant_id, method, host, path: f"permit:{tenant_id}:{method}:{host}",
     )
     diag_full = bundle_full.diagnostics()
     assert set(diag_full["available"]) == {"twifork", "twscrape", "official_x_api"}
@@ -178,6 +180,8 @@ async def test_connector_tool_executor_discovers_and_executes_x_v2_search(monkey
         crypto=_test_crypto(),
         permit_verifier=lambda pid, tid, method, url: True,
         connector_transport=mock_transport,
+        official_token_resolver=lambda ctx: "resolved-oauth2-bearer-secret" if ctx.credential_ref else None,
+        permit_issuer=lambda tenant_id, method, host, path: f"permit:{tenant_id}:{method}:{host}",
         official_api_configured=True,
     )
 
@@ -301,6 +305,8 @@ async def test_intelligence_tool_executor_x_deep_research_and_source_record_brid
         crypto=_test_crypto(),
         permit_verifier=lambda pid, tid, method, url: True,
         connector_transport=mock_transport,
+        official_token_resolver=lambda ctx: "resolved-oauth2-bearer-secret" if ctx.credential_ref else None,
+        permit_issuer=lambda tenant_id, method, host, path: f"permit:{tenant_id}:{method}:{host}",
     )
 
     store = InMemoryIntelligenceStore()
@@ -361,6 +367,8 @@ def test_intelligence_routes_post_x_research_endpoint(monkeypatch: pytest.Monkey
         crypto=_test_crypto(),
         permit_verifier=lambda pid, tid, method, url: True,
         connector_transport=mock_transport,
+        official_token_resolver=lambda ctx: "resolved-oauth2-bearer-secret" if ctx.credential_ref else None,
+        permit_issuer=lambda tenant_id, method, host, path: f"permit:{tenant_id}:{method}:{host}",
     )
     store = InMemoryIntelligenceStore()
     svc = IntelligenceService(store=store)

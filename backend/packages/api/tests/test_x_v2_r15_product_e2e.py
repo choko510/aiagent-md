@@ -67,7 +67,15 @@ class _StubOfficialTransport:
         timeout_s: float,
         max_bytes: int,
     ) -> Any:
-        self._calls.append({"method": method, "url": target_url, "host": host_header})
+        self._calls.append(
+            {
+                "method": method,
+                "url": target_url,
+                "host": host_header,
+                "permit": permit,
+                "auth": headers.get("Authorization"),
+            }
+        )
 
         class _Resp:
             status_code = 200
@@ -103,7 +111,7 @@ def test_e2e_01_composition_root_registers_all_three_real_providers_and_producti
         profile="test",
         crypto=_make_vault(),
         egress_proxy_url="http://127.0.0.1:8080",
-        permit_issuer=lambda **kw: "permit-test-1",
+        permit_issuer=lambda tenant_id, method, host, path: f"permit-1:{tenant_id}:{host}",
         connector_transport=_StubOfficialTransport(calls),
     )
     diag = bundle.diagnostics()
@@ -140,7 +148,10 @@ def test_e2e_02_03_04_agent_tool_discovery_and_execution_via_connector_executor(
         profile="test",
         crypto=_make_vault(),
         egress_proxy_url="http://127.0.0.1:8080",
-        permit_issuer=lambda **kw: "permit-test-2",
+        permit_issuer=lambda tenant_id, method, host, path: f"permit-2:{tenant_id}:{host}",
+        official_token_resolver=lambda ctx: (
+            "real-resolved-bearer-2" if ctx.credential_ref == "oauth2-tok-valid" else None
+        ),
         connector_transport=_StubOfficialTransport(calls),
         official_api_configured=True,
     )
@@ -223,6 +234,9 @@ def test_e2e_02_03_04_agent_tool_discovery_and_execution_via_connector_executor(
     assert out["operation_id"] == "x.search"
     assert len(calls) == 1
     assert calls[0]["host"] == "api.x.com"
+    assert calls[0]["permit"] == "permit-2:t1:api.x.com"
+    assert calls[0]["auth"] == "Bearer real-resolved-bearer-2"
+    assert calls[0]["auth"] != "Bearer oauth2-tok-valid"
 
     # X-P03: Unofficial provider via ConnectorToolExecutor MUST fail closed without admin permission
     from aiagent_gateways.executors import ExecutorFailed
@@ -255,7 +269,10 @@ def test_e2e_05_06_deep_research_via_intelligence_executor_and_api_route(monkeyp
         profile="test",
         crypto=_make_vault(),
         egress_proxy_url="http://127.0.0.1:8080",
-        permit_issuer=lambda **kw: "permit-test-3",
+        permit_issuer=lambda tenant_id, method, host, path: f"permit-3:{tenant_id}:{host}",
+        official_token_resolver=lambda ctx: (
+            "real-resolved-bearer-3" if ctx.credential_ref == "oauth2-tok-research" else None
+        ),
         connector_transport=_StubOfficialTransport(calls),
         official_api_configured=True,
     )
@@ -374,7 +391,7 @@ def test_e2e_11_12_13_14_supervisor_monitor_polling_write_fail_closed_and_ui_ir(
         profile="test",
         crypto=_make_vault(),
         egress_proxy_url="http://127.0.0.1:8080",
-        permit_issuer=lambda **kw: "permit-test-4",
+        permit_issuer=lambda tenant_id, method, host, path: f"permit-4:{tenant_id}:{host}",
         connector_transport=_StubOfficialTransport(calls),
         permission_authority=perm_auth,
     )
@@ -452,3 +469,192 @@ def test_e2e_11_12_13_14_supervisor_monitor_polling_write_fail_closed_and_ui_ir(
     assert 1 <= len(ir["root"]["children"]) <= 256
     assert 1 <= len(ir["actions"]) <= 64
     assert ir["root"]["kind"] == "stack"
+
+
+def test_r16_official_api_rejects_raw_credential_ref_and_missing_permit() -> None:
+    """R16 P0: Official X API MUST NOT use raw credential_ref as Bearer token and MUST fail closed without Sentinel permit."""
+    from aiagent_connectors.x_v2.contracts import XCapability, XResearchQuery
+
+    calls: list[dict[str, Any]] = []
+    # 1. No broker / no official_token_resolver -> fails closed with LOGIN_REQUIRED
+    bundle_no_broker = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=lambda t, m, h, p: "permit-ok",
+        connector_transport=_StubOfficialTransport(calls),
+    )
+    ctx = XExecutionContext(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        user_consent_attested=True,
+        read_scope_granted=True,
+        credential_ref="raw-ref-must-not-be-sent",
+    )
+    q = XResearchQuery(capability=XCapability.SEARCH_POSTS, query="aiagent", preferred_provider="official_x_api")
+    with pytest.raises(XProviderError) as exc_tok:
+        asyncio.run(bundle_no_broker.router.execute(q, ctx))
+    assert exc_tok.value.code == XErrorCode.LOGIN_REQUIRED
+    assert len(calls) == 0
+
+    # 2. Resolved token but missing permit_issuer (require_permit=True) -> fails closed with SENTINEL_DENIED
+    bundle_no_permit = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=None,
+        connector_transport=_StubOfficialTransport(calls),
+        official_token_resolver=lambda c: "resolved-secret-token",
+    )
+    with pytest.raises(XProviderError) as exc_perm:
+        asyncio.run(bundle_no_permit.router.execute(q, ctx))
+    assert exc_perm.value.code == XErrorCode.SENTINEL_DENIED
+    assert len(calls) == 0
+
+
+def test_r16_credential_lease_held_during_send_and_revocation_blocks_hop() -> None:
+    """R16 P0: TwiFork/twscrape hold lease across execute() and re-validate credential/permission/run-fence before every HTTP send."""
+    from aiagent_connectors.x_v2.sentinel_transport import SentinelEgressPolicy, SentinelHttpxTransport
+
+    perm_auth = XPermissionAuthority(
+        store=InMemoryXPermissionStore(),
+        admin_verifier=lambda t, u: t == "t1" and u == "admin1",
+    )
+    perm_auth.issue_permission(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        provider_id="twifork",
+        purpose="chat",
+        read_allowed=True,
+        write_allowed=False,
+        evidence_ref="ticket-r16",
+        reviewed_by="admin1",
+        expires_at="2099-01-01T00:00:00Z",
+    )
+    bundle = build_x_connector_bundle(
+        profile="test",
+        crypto=_make_vault(),
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=lambda t, m, h, p: "permit-lease-1",
+        permission_authority=perm_auth,
+    )
+    # Seed a connected twifork session via handoff in lifecycle
+    ho = bundle.lifecycle.begin_handoff(
+        tenant_id="t1",
+        owner_id="u1",
+        workspace_id="ws1",
+        provider_id="twifork",
+        user_consent_attested=True,
+        purpose="chat",
+    )
+
+    from aiagent_connectors.x_v2.contracts import XConnectionState, XConnectionStatus
+
+    class _StubVerifyProvider:
+        async def verify_session(self, ctx: XExecutionContext) -> XConnectionStatus:
+            return XConnectionStatus(
+                provider_id="twifork",
+                state=XConnectionState.CONNECTED_READ_ONLY,
+                connected_account_id="acct_123",
+                connected_account_handle="@tester",
+                read_verified=True,
+                write_verified=False,
+            )
+
+    asyncio.run(
+        bundle.lifecycle.complete_handoff_and_validate(
+            handoff_id=ho.handoff_id,
+            tenant_id="t1",
+            owner_id="u1",
+            provider=_StubVerifyProvider(),  # type: ignore[arg-type]
+            storage_state={
+                "cookies": [
+                    {"name": "auth_token", "value": "a" * 40, "domain": ".x.com"},
+                    {"name": "ct0", "value": "b" * 32, "domain": ".x.com"},
+                ]
+            },
+            workspace_id="ws1",
+        )
+    )
+
+    # Acquire lease, verify active validation passes, then revoke permission -> validate_active_lease MUST fail closed
+    async def _check_lease_lifecycle() -> None:
+        async with bundle.lifecycle.acquire_provider_lease(
+            "t1", "u1", "twifork", scope="read", workspace_id="ws1"
+        ) as lease:
+            assert not lease.is_released
+            # Active lease passes pre-send validation
+            bundle.lifecycle.validate_active_lease(lease, purpose="chat")
+            # Revoke permission mid-flight -> pre-send validation on SentinelHttpxTransport MUST block hop
+            perm_auth.revoke_permission("t1", "u1", "twifork", workspace_id="ws1", revoked_by="admin1")
+            sent_count = 0
+
+            def _mock_send(req: httpx.Request) -> httpx.Response:
+                nonlocal sent_count
+                sent_count += 1
+                return httpx.Response(200)
+
+            transport = SentinelHttpxTransport(
+                inner=httpx.MockTransport(_mock_send),
+                policy=SentinelEgressPolicy(require_permit=False, require_forward_proxy=False),
+                provider_id="twifork",
+                tenant_id="t1",
+                pre_send_validator=lambda _r: bundle.lifecycle.validate_active_lease(lease, purpose="chat"),
+            )
+            with pytest.raises(XProviderError) as exc_rev:
+                await transport.handle_async_request(httpx.Request("GET", "https://x.com/i/api/graphql/SearchTimeline"))
+            assert exc_rev.value.code == XErrorCode.BLOCKED_POLICY
+            assert sent_count == 0
+        # After exiting context manager, lease is released -> MUST fail closed
+        assert lease.is_released
+        with pytest.raises(XProviderError) as exc_rel:
+            bundle.lifecycle.validate_active_lease(lease, purpose="chat")
+        assert exc_rel.value.code == XErrorCode.LOGIN_REQUIRED
+
+    asyncio.run(_check_lease_lifecycle())
+
+
+def test_r16_real_product_startup_app_and_tool_gateway_composition_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R16 P1: Real create_app() and executors_from_env() both wire XConnectorRuntimeBundle with shared PG stores."""
+    import os
+
+    from aiagent_api.app import create_app
+    from aiagent_core.db import Database
+    from aiagent_gateways.executors import from_env as executors_from_env
+
+    dsn = os.environ.get("AIAGENT_TEST_PG_URL") or os.environ.get("DATABASE_URL")
+    if not dsn:
+        pytest.skip("PostgreSQL DSN not configured")
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_CONNECTORS_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_INTELLIGENCE_ENABLED", "1")
+
+    db = Database(dsn)
+    try:
+        app = create_app(db=db)
+        bundle = getattr(app.state, "x_connector_bundle", None)
+        assert bundle is not None
+        diag = bundle.diagnostics()
+        assert set(diag["registered"]) == {"twifork", "twscrape", "official_x_api"}
+        assert diag["durable_db_backed"] is True
+        assert diag["permission_authority_wired"] is True
+        assert diag["credential_broker_wired"] is True
+        assert diag["browser_handoff_bridge_wired"] is True
+        assert diag["approval_bridge_wired"] is True
+        assert diag["monitor_service_wired"] is True
+
+        execs = executors_from_env(db=db)
+        assert "connector" in execs
+        assert "intelligence" in execs
+        conn_exec = execs["connector"]
+        assert conn_exec.x_bundle is not None
+        assert conn_exec.x_bundle.durable_db_backed is True
+        assert conn_exec.x_bundle.permission_authority is not None
+        assert conn_exec.x_bundle.credential_broker is not None
+    finally:
+        db.close()

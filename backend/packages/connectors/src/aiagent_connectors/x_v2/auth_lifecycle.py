@@ -1252,6 +1252,77 @@ class XAccountLifecycleManager:
         self.handoff_service.consume_handoff(handoff_id)
         return self.get_ui_status(tenant_id, owner_id, session.provider_id, workspace_id=workspace_id)
 
+    def validate_active_lease(
+        self,
+        lease: XCredentialLease,
+        *,
+        purpose: str | None = None,
+        ctx: Any | None = None,
+    ) -> None:
+        """Re-verify lease liveness, credential version/revocation, permission authority, and run fence before send."""
+        if ctx is not None:
+            if hasattr(ctx, "check_run_fence"):
+                ctx.check_run_fence()
+            if hasattr(ctx, "is_cancelled") and ctx.is_cancelled():
+                raise XProviderError(
+                    XErrorCode.CANCELLED,
+                    "Execution cancelled before outbound HTTP send",
+                    provider_id=lease.provider_id,
+                )
+        if lease.is_released or lease.is_expired:
+            raise XProviderError(
+                XErrorCode.LOGIN_REQUIRED,
+                f"Credential lease {lease.lease_id} is released or expired (fail-closed)",
+                provider_id=lease.provider_id,
+            )
+        # Re-verify permission authority before outbound send
+        if self._permission_authority is not None and lease.provider_id in UNOFFICIAL_X_PROVIDERS:
+            self._permission_authority.assert_permitted(
+                tenant_id=lease.tenant_id,
+                owner_id=lease.owner_id,
+                workspace_id=getattr(lease, "workspace_id", "default"),
+                provider_id=lease.provider_id,
+                purpose=purpose or "chat",
+            )
+        # Re-verify credential version & non-revocation in durable broker or session store
+        if self._credential_broker is not None:
+            meta, _ = self._credential_broker.load_session_credential(
+                tenant_id=lease.tenant_id,
+                owner_id=lease.owner_id,
+                workspace_id=getattr(lease, "workspace_id", "default"),
+                provider_id=lease.provider_id,
+                credential_ref=lease.credential_ref,
+            )
+            if getattr(meta, "revoked_at", None) is not None or int(meta.secret_version) != int(
+                lease.credential_version
+            ):
+                lease.release()
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    "Credential was revoked or rotated while lease was active",
+                    provider_id=lease.provider_id,
+                )
+        else:
+            rec = self._records.get(
+                self._record_key(
+                    lease.tenant_id, lease.owner_id, getattr(lease, "workspace_id", "default"), lease.provider_id
+                )
+            )
+            if rec is None or rec.state in (XConnectionState.DISCONNECTED, XConnectionState.REVOKED):
+                lease.release()
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    "Credential session was disconnected or revoked while lease was active",
+                    provider_id=lease.provider_id,
+                )
+            if int(rec.credential_version) != int(lease.credential_version):
+                lease.release()
+                raise XProviderError(
+                    XErrorCode.AUTH_EXPIRED,
+                    "Credential version drifted while lease was active",
+                    provider_id=lease.provider_id,
+                )
+
     def acquire_provider_lease(
         self,
         tenant_id: str,

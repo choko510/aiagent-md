@@ -550,8 +550,10 @@ def create_app(
                         worker=event_ingestion_service.worker,
                         process_role="api",
                         governor=governor,
-                        x_monitor_service_getter=lambda: getattr(
-                            getattr(app.state, "x_connector_bundle", None), "monitor_service", None
+                        x_monitor_service_getter=(
+                            (lambda: getattr(getattr(app.state, "x_connector_bundle", None), "monitor_service", None))
+                            if sup_db is not None
+                            else None
                         ),
                     )
                 else:

@@ -586,3 +586,134 @@ def test_r13_pg_approval_effect_ledger_race_unknown_and_reconciliation(pg_db: Da
     assert rec_final is not None
     assert rec_final.state == "COMMITTED"
     assert rec_final.receipt is not None and rec_final.receipt.reconciled_from_unknown is True
+
+
+def test_r16_pg_browser_handoff_restart_multiprocess_replay_expiry_and_official_api_broker(
+    pg_db: Database,
+) -> None:
+    """R16 P0/P1: Browser Handoff survives API restart across separate bridge instances, rejects replay/expiry, and Official X API resolves OAuth2 Bearer token from PG Credential Broker with real Sentinel permit."""
+    from aiagent_connectors.x_v2.composition import build_x_connector_bundle
+    from aiagent_connectors.x_v2.contracts import XCapability, XExecutionContext, XResearchQuery
+
+    env = _seed_tenant_and_users(pg_db)
+    t1, u1, ws1 = env["t1"], env["member1"], env["ws1"]
+    task_id = env["task1"]
+    run_id = env["run1"]
+    bs_id = uuid7()
+    with pg_db.tx(tenant=t1) as c:
+        c.execute(
+            "INSERT INTO agent.browser_sessions(tenant_id, id, task_id, run_id, owner_user_id, goal_revision, lease_epoch, state)"
+            " VALUES (%s, %s, %s, %s, %s, 1, 1, 'ACTIVE')",
+            (t1, bs_id, task_id, run_id, u1),
+        )
+
+    ring = {"k1": secrets.token_bytes(32)}
+    handoff_id = f"ho-r16-{uuid7()}"
+
+    # Process 1 starts takeover handoff (persisted in PostgreSQL)
+    bridge_proc1 = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+    bridge_proc1.start_takeover_handoff(
+        handoff_id=handoff_id,
+        browser_session_id=bs_id,
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="twifork",
+    )
+    bridge_proc1.store_takeover_storage_state(
+        handoff_id=handoff_id,
+        tenant_id=t1,
+        owner_id=u1,
+        storage_state={
+            "cookies": [
+                {"name": "auth_token", "value": "tok_restart_1", "domain": ".x.com"},
+                {"name": "ct0", "value": "ct0_restart_1", "domain": ".x.com"},
+            ]
+        },
+        current_url="https://x.com/home",
+    )
+
+    # Process 2 (fresh instance after API restart, empty local _bindings) completes handoff from PostgreSQL!
+    bridge_proc2 = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+    assert handoff_id not in bridge_proc2._bindings
+    recovered_state = asyncio.run(
+        bridge_proc2.storage_state_fetcher(
+            handoff_id,
+            t1,
+            u1,
+            browser_session_id=bs_id,
+            workspace_id=ws1,
+        )
+    )
+    assert any(ck["name"] == "auth_token" and ck["value"] == "tok_restart_1" for ck in recovered_state["cookies"])
+
+    # Process 3 replay attempt MUST fail with AUTH_EXPIRED
+    bridge_proc3 = PostgresBrowserHandoffBridge(db=pg_db, storage_keyring=ring)
+    with pytest.raises(XProviderError) as exc_replay:
+        asyncio.run(
+            bridge_proc3.storage_state_fetcher(
+                handoff_id,
+                t1,
+                u1,
+                browser_session_id=bs_id,
+                workspace_id=ws1,
+            )
+        )
+    assert exc_replay.value.code == XErrorCode.AUTH_EXPIRED
+
+    # Official X API backed by real PostgreSQL Credential Broker + real Sentinel permit
+    vault = CredentialVaultCrypto(keys={"v1": secrets.token_bytes(32)}, active_key_id="v1")
+    broker = PostgresXCredentialBrokerAdapter(store=PostgresConnectorStore(pg_db), crypto=vault)
+    stored_meta, _ = broker.store_session_credential(
+        tenant_id=t1,
+        owner_id=u1,
+        workspace_id=ws1,
+        provider_id="official_x_api",
+        material=SecretMaterial(
+            credential_type="session_ref",
+            _access_token="pg_sealed_oauth2_secret_999",  # noqa: S106
+        ),
+    )
+    cred_ref = stored_meta.credential_ref
+    seen: list[dict[str, object]] = []
+
+    class _CaptureTransport:
+        async def send(self, **kw: object) -> object:
+            seen.append(dict(kw))
+
+            class _R:
+                status_code = 200
+                body = json.dumps(
+                    {"data": [{"id": "1900000000000009999", "text": "PG broker verified", "author_id": "99"}]}
+                ).encode()
+
+            return _R()
+
+    bundle = build_x_connector_bundle(
+        profile="test",
+        db=pg_db,
+        crypto=vault,
+        egress_proxy_url="http://127.0.0.1:8080",
+        permit_issuer=lambda tenant_id, method, host, path: f"pg-permit:{tenant_id}:{host}",
+        connector_transport=_CaptureTransport(),
+    )
+    res = asyncio.run(
+        bundle.router.execute(
+            XResearchQuery(capability=XCapability.SEARCH_POSTS, query="pg-broker", preferred_provider="official_x_api"),
+            XExecutionContext(
+                tenant_id=t1,
+                owner_id=u1,
+                workspace_id=ws1,
+                user_consent_attested=True,
+                read_scope_granted=True,
+                credential_ref=cred_ref,
+            ),
+        )
+    )
+    assert len(res.posts) == 1
+    assert len(seen) == 1
+    assert seen[0]["permit"] == f"pg-permit:{t1}:api.x.com"
+    headers_sent = seen[0]["headers"]
+    assert isinstance(headers_sent, dict)
+    assert headers_sent["Authorization"] == "Bearer pg_sealed_oauth2_secret_999"
+    assert headers_sent["Authorization"] != f"Bearer {cred_ref}"

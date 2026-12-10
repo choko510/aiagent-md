@@ -281,6 +281,8 @@ class EventWorkerSupervisor:
 
     def _poll_x_monitors_for_tenant(self, x_mon: Any, tenant_id: str, *, now: datetime) -> int:
         """Poll due X Connector 2.0 autonomous monitor subscriptions for a tenant under worker lease."""
+        if self._db is None and hasattr(getattr(x_mon, "_store", None), "_db"):
+            return 0
         from aiagent_connectors.x_v2.contracts import XExecutionContext
 
         subs = x_mon.list_subscriptions(tenant_id=tenant_id)

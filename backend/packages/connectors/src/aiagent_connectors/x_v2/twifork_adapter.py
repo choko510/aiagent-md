@@ -641,6 +641,8 @@ class TwiForkProvider:
         language: str = "ja",
         enable_write_capabilities: bool = False,
         provider_version: str = TWIFORK_VERSION,
+        lease_acquirer: Callable[[XExecutionContext, str], Any] | None = None,
+        lease_validator: Callable[[Any, str, XExecutionContext], None] | None = None,
     ) -> None:
         self._cookie_provider = cookie_provider
         self._egress_policy = egress_policy
@@ -648,6 +650,8 @@ class TwiForkProvider:
         self._language = language
         self._enable_write_capabilities = enable_write_capabilities
         self._version = provider_version
+        self._lease_acquirer = lease_acquirer
+        self._lease_validator = lease_validator
 
     @property
     def provider_id(self) -> XProviderId:
@@ -689,7 +693,13 @@ class TwiForkProvider:
         register_secret(cookies["ct0"])
         return cookies
 
-    def _build_client(self, ctx: XExecutionContext, cookies: dict[str, str]) -> twikit.Client:
+    def _build_client(
+        self,
+        ctx: XExecutionContext,
+        cookies: dict[str, str],
+        *,
+        pre_send_validator: Callable[[httpx.Request], Any] | None = None,
+    ) -> twikit.Client:
         """Create a Sentinel-bound twikit.Client with in-memory cookies and forbidden features disabled."""
         inner_transport = self._inner_transport_factory()
         sentinel_transport = SentinelHttpxTransport(
@@ -697,6 +707,7 @@ class TwiForkProvider:
             self._egress_policy,
             provider_id="twifork",
             tenant_id=ctx.tenant_id,
+            pre_send_validator=pre_send_validator,
         )
         client = twikit.Client(
             language=self._language,
@@ -1008,6 +1019,47 @@ class TwiForkProvider:
                 ),
                 warnings=warnings,
             )
+
+        if self._lease_acquirer is not None:
+            lease_scope = "write" if query.capability in WRITE_CAPABILITIES else "read"
+            async with self._lease_acquirer(ctx, lease_scope) as active_lease:
+                cookies = dict(active_lease.get_cookies())
+                if not cookies or not cookies.get("auth_token") or not cookies.get("ct0"):
+                    raise XProviderError(
+                        XErrorCode.LOGIN_REQUIRED,
+                        "TwiFork session cookies (auth_token, ct0) are required",
+                        provider_id="twifork",
+                        capability=query.capability,
+                    )
+
+                def _pre_send(_req: httpx.Request) -> None:
+                    ctx.check_run_fence()
+                    if ctx.is_cancelled():
+                        raise XProviderError(
+                            XErrorCode.CANCELLED,
+                            "TwiFork execution cancelled before outbound HTTP send",
+                            provider_id="twifork",
+                            capability=query.capability,
+                        )
+                    if self._lease_validator is not None:
+                        self._lease_validator(active_lease, query.purpose, ctx)
+                    elif getattr(active_lease, "released", False) or getattr(active_lease, "is_expired", False):
+                        raise XProviderError(
+                            XErrorCode.LOGIN_REQUIRED,
+                            "Credential lease released or expired before outbound HTTP send",
+                            provider_id="twifork",
+                            capability=query.capability,
+                        )
+
+                client = self._build_client(ctx, cookies, pre_send_validator=_pre_send)
+                try:
+                    return await self._dispatch_read(client, query, ctx, cookies)
+                except XProviderError:
+                    raise
+                except BaseException as exc:
+                    raise classify_twifork_error(exc, capability=query.capability, cookies=cookies) from exc
+                finally:
+                    await client.http.aclose()
 
         cookies = await self._load_cookies(ctx, capability=query.capability)
         client = self._build_client(ctx, cookies)

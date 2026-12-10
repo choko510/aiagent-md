@@ -438,12 +438,26 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     x_bundle: XConnectorRuntimeBundle | None = None
     crypto: CredentialVaultCrypto | None = None
     if db is not None and (conn_ok or intel_ok):
+        from aiagent_connectors.dispatcher import ForwardProxyConnectorTransport
+
         crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
+        _x_permit_issuer: Any = None
+        if sentinel is not None:
+            if hasattr(sentinel, "issue_egress_permit"):
+                _x_permit_issuer = lambda tenant_id, method, host, path: sentinel.issue_egress_permit(  # noqa: E731
+                    tenant_id=tenant_id, method=method, host=host, path=path
+                )
+            elif hasattr(sentinel, "issue"):
+                _x_permit_issuer = sentinel.issue
+        _x_conn_transport = ForwardProxyConnectorTransport(proxy_url=proxy_url) if proxy_url else None
         try:
             x_bundle = build_x_connector_bundle(
                 profile=config.profile(),
+                db=db,
                 crypto=crypto,
                 egress_proxy_url=proxy_url,
+                permit_issuer=_x_permit_issuer,
+                connector_transport=_x_conn_transport,
             )
         except XProviderError:
             x_bundle = None

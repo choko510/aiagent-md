@@ -269,6 +269,7 @@ class SentinelTwscrapeHttpClient(HttpClient):  # type: ignore[misc]
         sentinel_forward_proxy_url: str | None = None,
         timeout_s: float | None = None,
         page_tracker: _PageBudgetTracker | None = None,
+        pre_send_validator: Callable[[httpx.Request], Any] | None = None,
     ) -> None:
         self._policy = policy
         self._tenant_id = tenant_id
@@ -291,6 +292,7 @@ class SentinelTwscrapeHttpClient(HttpClient):  # type: ignore[misc]
             policy,
             provider_id=TWSCRAPE_PROVIDER_ID,
             tenant_id=tenant_id,
+            pre_send_validator=pre_send_validator,
         )
         effective_timeout = min(timeout_s, policy.max_timeout_s) if timeout_s is not None else policy.max_timeout_s
         self._client = httpx.AsyncClient(
@@ -348,6 +350,7 @@ class SentinelBoundAccount(Account):  # type: ignore[misc]
     sentinel_forward_proxy_url: str | None = field(default=None, repr=False, compare=False)
     timeout_s: float | None = field(default=None, repr=False, compare=False)
     page_tracker: _PageBudgetTracker | None = field(default=None, repr=False, compare=False)
+    pre_send_validator: Callable[[httpx.Request], Any] | None = field(default=None, repr=False, compare=False)
 
     def __repr__(self) -> str:
         return f"SentinelBoundAccount(username={self.username!r}, active={self.active!r}, tenant_id={self.tenant_id!r})"
@@ -376,6 +379,7 @@ class SentinelBoundAccount(Account):  # type: ignore[misc]
             sentinel_forward_proxy_url=self.sentinel_forward_proxy_url,
             timeout_s=self.timeout_s,
             page_tracker=self.page_tracker,
+            pre_send_validator=self.pre_send_validator,
         )
 
 
@@ -1119,9 +1123,13 @@ class TwscrapeProvider:
         sentinel_forward_proxy_url: str | None = None,
         api_factory: Callable[[InMemorySingleAccountPool], Any] | None = None,
         version: str = TWSCRAPE_PROVIDER_VERSION,
+        lease_acquirer: Callable[[XExecutionContext, str], Any] | None = None,
+        lease_validator: Callable[[Any, str, XExecutionContext], None] | None = None,
     ) -> None:
         harden_twscrape_runtime()
         self._credential_resolver = credential_resolver
+        self._lease_acquirer = lease_acquirer
+        self._lease_validator = lease_validator
         self._egress_policy = egress_policy if egress_policy is not None else SentinelEgressPolicy()
         self._inner_transport_factory = inner_transport_factory
         self._sentinel_forward_proxy_url = sentinel_forward_proxy_url
@@ -1168,6 +1176,7 @@ class TwscrapeProvider:
         *,
         timeout_s: float,
         page_tracker: _PageBudgetTracker,
+        pre_send_validator: Callable[[httpx.Request], Any] | None = None,
     ) -> tuple[InMemorySingleAccountPool, str]:
         username = make_synthetic_username(ctx.tenant_id, ctx.owner_id)
         account = SentinelBoundAccount(
@@ -1184,6 +1193,7 @@ class TwscrapeProvider:
             sentinel_forward_proxy_url=self._sentinel_forward_proxy_url,
             timeout_s=timeout_s,
             page_tracker=page_tracker,
+            pre_send_validator=pre_send_validator,
         )
         return InMemorySingleAccountPool(account), username
 
@@ -1195,8 +1205,8 @@ class TwscrapeProvider:
 
     async def verify_session(self, ctx: XExecutionContext) -> XConnectionStatus:
         ctx.check_run_fence()
-        creds = await self._resolve_credentials(ctx)
-        if creds is None or not has_required_cookies(creds.cookies):
+        resolved_creds = await self._resolve_credentials(ctx)
+        if resolved_creds is None or not has_required_cookies(resolved_creds.cookies):
             return XConnectionStatus(
                 provider_id=TWSCRAPE_PROVIDER_ID,
                 state=XConnectionState.LOGIN_REQUIRED,
@@ -1513,21 +1523,63 @@ class TwscrapeProvider:
                 )
             )
 
-        creds = await self._resolve_credentials(ctx)
-        if creds is None or not has_required_cookies(creds.cookies):
+        if self._lease_acquirer is not None:
+            async with self._lease_acquirer(ctx, "read") as active_lease:
+                creds = TwscrapeCredentials(cookies=dict(active_lease.get_cookies()))
+                if not has_required_cookies(creds.cookies):
+                    raise XProviderError(
+                        XErrorCode.LOGIN_REQUIRED,
+                        "twscrape session cookies (auth_token, ct0) are required",
+                        provider_id=TWSCRAPE_PROVIDER_ID,
+                        capability=query.capability,
+                    )
+
+                def _pre_send(_req: httpx.Request) -> None:
+                    ctx.check_run_fence()
+                    if ctx.is_cancelled():
+                        raise XProviderError(
+                            XErrorCode.CANCELLED,
+                            "twscrape execution cancelled before outbound HTTP send",
+                            provider_id=TWSCRAPE_PROVIDER_ID,
+                            capability=query.capability,
+                        )
+                    if self._lease_validator is not None:
+                        self._lease_validator(active_lease, query.purpose, ctx)
+                    elif getattr(active_lease, "released", False) or getattr(active_lease, "is_expired", False):
+                        raise XProviderError(
+                            XErrorCode.LOGIN_REQUIRED,
+                            "Credential lease released or expired before outbound HTTP send",
+                            provider_id=TWSCRAPE_PROVIDER_ID,
+                            capability=query.capability,
+                        )
+
+                return await self._execute_with_creds(query, ctx, creds, pre_send_validator=_pre_send)
+
+        resolved_creds = await self._resolve_credentials(ctx)
+        if resolved_creds is None or not has_required_cookies(resolved_creds.cookies):
             raise XProviderError(
                 XErrorCode.LOGIN_REQUIRED,
                 "twscrape session cookies (auth_token, ct0) are required",
                 provider_id=TWSCRAPE_PROVIDER_ID,
                 capability=query.capability,
             )
+        return await self._execute_with_creds(query, ctx, resolved_creds, pre_send_validator=None)
 
+    async def _execute_with_creds(
+        self,
+        query: XResearchQuery,
+        ctx: XExecutionContext,
+        creds: TwscrapeCredentials,
+        *,
+        pre_send_validator: Callable[[httpx.Request], Any] | None = None,
+    ) -> XQueryResult:
         page_tracker = _PageBudgetTracker(max_pages=query.budget.max_pages)
         pool, synthetic_username = self._build_isolated_pool(
             ctx,
             creds,
             timeout_s=query.budget.timeout_s,
             page_tracker=page_tracker,
+            pre_send_validator=pre_send_validator,
         )
         api = self._make_api(pool)
         retrieved_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
