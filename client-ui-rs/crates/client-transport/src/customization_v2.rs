@@ -732,7 +732,8 @@ pub fn verify_capability_receipt_json(
                     })
                 }
                 Some("IN_PROGRESS") => Ok(VerifiedCapabilityReceiptOutcome::InProgress),
-                Some("COMMITTED_SUCCESS") | None => {
+                None => Err("receipt COMMITTED missing outcomeClassification".to_string()),
+                Some("COMMITTED_SUCCESS") => {
                     if let Some(code) = http_status {
                         if code >= 400 {
                             return Ok(VerifiedCapabilityReceiptOutcome::CommittedFailure {
@@ -756,9 +757,21 @@ pub fn verify_capability_receipt_json(
                 Some(other) => Err(format!("unrecognized outcomeClassification '{other}'")),
             }
         }
-        "RECONCILED_NOT_EXECUTED" => Ok(VerifiedCapabilityReceiptOutcome::ReconciledNotExecuted {
-            reason: "receipt confirmed operation was not executed".to_string(),
-        }),
+        "RECONCILED_NOT_EXECUTED" => {
+            if !authoritative_proof {
+                return Err(
+                    "receipt RECONCILED_NOT_EXECUTED without authoritativeProof=true".to_string(),
+                );
+            }
+            if receipt_ext != Some(exp_ext) {
+                return Err(format!(
+                    "receipt RECONCILED_NOT_EXECUTED missing matching extensionId '{exp_ext}'"
+                ));
+            }
+            Ok(VerifiedCapabilityReceiptOutcome::ReconciledNotExecuted {
+                reason: "receipt confirmed operation was not executed".to_string(),
+            })
+        }
         "IN_PROGRESS" => Ok(VerifiedCapabilityReceiptOutcome::InProgress),
         "OUTCOME_UNKNOWN" => Ok(VerifiedCapabilityReceiptOutcome::OutcomeUnknown {
             reason: "receipt status is OUTCOME_UNKNOWN".to_string(),

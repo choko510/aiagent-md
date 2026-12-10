@@ -3881,15 +3881,21 @@ pub fn apply_receipt_reconciliation(
 
     match status.as_str() {
         "RECONCILED_NOT_EXECUTED" => {
+            if !receipt.authoritative_proof {
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                    "操作 '{logical_op_id}' のレシートは authoritativeProof=false のためロックを維持します"
+                ));
+                return ReconciliationUiStatus::UnknownLocked;
+            }
             if is_v2_cap
-                && let Some(ref ext) = receipt.extension_id
-                && let Some(ref exp) = op.v2_capability_expectation
-                && ext.trim() != exp.extension_id.trim()
+                && let Err(reason) = verify_v2_capability_receipt_strict(ctrl, &op, receipt)
             {
                 ctrl.state.workspace.safe_start.reconciliation_status =
                     ReconciliationUiStatus::UnknownLocked;
                 ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
-                    "操作 '{logical_op_id}' のレシート extensionId 不一致のためロックを維持します"
+                    "V2 機能操作 '{logical_op_id}' の厳格照合に失敗したためロックを維持します ({reason})"
                 ));
                 return ReconciliationUiStatus::UnknownLocked;
             }
@@ -4047,6 +4053,15 @@ pub fn apply_receipt_reconciliation(
                 return ReconciliationUiStatus::UnknownLocked;
             }
 
+            if is_v2_cap && outcome_cls.as_deref() != Some("COMMITTED_SUCCESS") {
+                let cls_label = outcome_cls.as_deref().unwrap_or("<missing>");
+                ctrl.state.workspace.safe_start.reconciliation_status =
+                    ReconciliationUiStatus::UnknownLocked;
+                ctrl.state.workspace.safe_start.reconciliation_detail = Some(format!(
+                    "V2 機能操作 '{logical_op_id}' のレシート分類 '{cls_label}' は確定成功ではないためロックを維持します"
+                ));
+                return ReconciliationUiStatus::UnknownLocked;
+            }
             if let Some(ref cls) = outcome_cls
                 && cls != "COMMITTED_SUCCESS"
             {

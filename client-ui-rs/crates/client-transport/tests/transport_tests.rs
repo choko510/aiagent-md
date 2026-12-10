@@ -775,4 +775,27 @@ fn r12_01_and_03_confirmation_preview_serde_and_idempotency_receipt_request() {
             ..
         }
     ));
+
+    // R12-Final review hardening: COMMITTED missing outcomeClassification MUST fail closed.
+    let mut missing_cls = ok_receipt.clone();
+    missing_cls.as_object_mut().unwrap().remove("outcomeClassification");
+    assert!(verify_capability_receipt_json(&missing_cls, "op-stable-123", "ext.context-meter").is_err());
+
+    // R12-Final review hardening: RECONCILED_NOT_EXECUTED MUST require authoritativeProof=true and matching extensionId.
+    let mut rne_no_proof = ok_receipt.clone();
+    rne_no_proof["status"] = serde_json::json!("RECONCILED_NOT_EXECUTED");
+    rne_no_proof["authoritativeProof"] = serde_json::json!(false);
+    assert!(verify_capability_receipt_json(&rne_no_proof, "op-stable-123", "ext.context-meter").is_err());
+
+    let mut rne_missing_ext = ok_receipt.clone();
+    rne_missing_ext["status"] = serde_json::json!("RECONCILED_NOT_EXECUTED");
+    rne_missing_ext.as_object_mut().unwrap().remove("extensionId");
+    assert!(verify_capability_receipt_json(&rne_missing_ext, "op-stable-123", "ext.context-meter").is_err());
+
+    let mut rne_ok = ok_receipt.clone();
+    rne_ok["status"] = serde_json::json!("RECONCILED_NOT_EXECUTED");
+    assert!(matches!(
+        verify_capability_receipt_json(&rne_ok, "op-stable-123", "ext.context-meter").unwrap(),
+        VerifiedCapabilityReceiptOutcome::ReconciledNotExecuted { .. }
+    ));
 }

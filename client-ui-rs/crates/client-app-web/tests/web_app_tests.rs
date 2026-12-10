@@ -5008,6 +5008,78 @@ fn r12_final_v2_capability_unified_idempotency_strict_receipt_and_v2_v3_isolatio
         );
     }
 
+    // 5b. R12-Final review hardening: RECONCILED_NOT_EXECUTED without authoritativeProof or
+    // strict V2 identity/scope match, and COMMITTED missing outcomeClassification, MUST stay UnknownLocked.
+    let (h_hard, exp_hard) = begin_v2_capability_idempotent_op(
+        &mut ctrl_reloaded,
+        "ext.compactor",
+        "context.compact.run",
+        &release_sha,
+        1,
+        &serde_json::json!({"mode": "strict-hardening"}),
+        t0 + 150,
+    )
+    .expect("begin hardening op");
+    settle_workspace_idempotent_op(
+        &mut ctrl_reloaded,
+        &h_hard,
+        &WorkspaceIdempotencySettlement::Unknown {
+            reason: "drop".to_owned(),
+        },
+        t0 + 151,
+    );
+    let hard_base = ReceiptLookupDto {
+        operation_key: h_hard.key.clone(),
+        operation_id: Some(h_hard.key.clone()),
+        payload_sha256: Some(exp_hard.payload_sha256.clone()),
+        ..base_valid_receipt.clone()
+    };
+    let hard_tamper_cases = vec![
+        ReceiptLookupDto {
+            status: "RECONCILED_NOT_EXECUTED".to_owned(),
+            authoritative_proof: false,
+            ..hard_base.clone()
+        },
+        ReceiptLookupDto {
+            status: "RECONCILED_NOT_EXECUTED".to_owned(),
+            extension_id: None,
+            ..hard_base.clone()
+        },
+        ReceiptLookupDto {
+            status: "RECONCILED_NOT_EXECUTED".to_owned(),
+            capability_id: Some("chat.messages.send".to_owned()),
+            ..hard_base.clone()
+        },
+        ReceiptLookupDto {
+            status: "RECONCILED_NOT_EXECUTED".to_owned(),
+            payload_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".to_owned()),
+            ..hard_base.clone()
+        },
+        ReceiptLookupDto {
+            status: "RECONCILED_NOT_EXECUTED".to_owned(),
+            scope: None,
+            ..hard_base.clone()
+        },
+        ReceiptLookupDto {
+            status: "COMMITTED".to_owned(),
+            outcome_classification: None,
+            http_status: None,
+            ..hard_base.clone()
+        },
+    ];
+    for case in &hard_tamper_cases {
+        let st = apply_receipt_reconciliation(&mut ctrl_reloaded, &h_hard.scoped_op, case, t0 + 152);
+        assert_eq!(
+            st,
+            ReconciliationUiStatus::UnknownLocked,
+            "hardening tamper receipt must fail closed: {case:?}"
+        );
+        assert!(matches!(
+            ctrl_reloaded.state.idempotency.get(&h_hard.scoped_op).unwrap().outcome,
+            OperationOutcome::UnknownNeedsReconciliation { .. }
+        ));
+    }
+
     // 6. v2 -> v3 Migration Account Isolation: Account A's legacy v2 state MUST NOT leak into Account B!
     let mut ctrl_a = authed_controller("tenant-a", "user-a", "ws-a");
     let scope_a = workspace_logical_scope(&ctrl_a).fingerprint();
