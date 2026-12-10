@@ -66,13 +66,22 @@
     },
     "r12": {
       "status": "COMPLETED"
+    },
+    "r12_final_hotfix": {
+      "status": "COMPLETED",
+      "items": [
+        "HF-01",
+        "HF-02"
+      ]
     }
   },
   "status": "R12_CODE_COMPLETE_WITH_EXTERNAL_GATES",
   "verdict": "R12_CODE_COMPLETE_WITH_EXTERNAL_GATES",
-  "codeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac",
+  "codeHead": "d6065efee9465a8c13eb36394b3afa7c078f2c86",
   "parent168Head": "5d1d5b6e509a7d6e5f3aad34b51d0bad1412a3b3",
   "prNumber": 171,
   "prUrl": "https://github.com/choko510/aiagent-md/pull/171",
-  "updatedAt": "2026-12-10"
+  "updatedAt": "2026-12-10",
+  "priorR12CodeHead": "06c76980e9c99aae096a7e0725c2b7c8dea69fac",
+  "priorR12EvidenceHead": "c2347248f815c6bde240c529bb3aacd6af6d499e"
 }
