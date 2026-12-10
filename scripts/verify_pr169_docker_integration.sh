@@ -13,7 +13,7 @@
 #
 # Usage:
 #   bash scripts/verify_pr169_docker_integration.sh \
-#     [--pr169-sha 731b594cc84a167b69b36a5682377fff854aa37a] \
+#     [--pr169-sha 2cf93109a749af98617a3e654f336300b7f21670] \
 #     [--out /tmp/pr169-docker-integration-report.json] \
 #     [--port 18089] \
 #     [--skip-docker]
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 PR168_SHA_ARG=""
-PR169_SHA="731b594cc84a167b69b36a5682377fff854aa37a"
+PR169_SHA="2cf93109a749af98617a3e654f336300b7f21670"
 OUT_JSON="/tmp/pr169-docker-integration-report.json"
 EDGE_PORT="18089"
 SKIP_DOCKER="0"

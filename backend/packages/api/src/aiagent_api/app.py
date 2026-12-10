@@ -708,9 +708,11 @@ def create_app(
 
     from .completion_routes import build_completion_router
     from .device_routes import build_device_router
+    from .idempotency_receipt_routes import build_idempotency_receipt_router
 
     app.include_router(build_device_router(get_db, scope))
     app.include_router(build_completion_router(get_db, scope))
+    app.include_router(build_idempotency_receipt_router(get_db, scope))
 
     app.include_router(
         build_router(
@@ -1096,6 +1098,7 @@ def create_app(
                 ).fetchall()
                 approvals = c.execute(
                     "SELECT a.id, a.tool_key, a.safe_summary, a.request_sha256, a.decision_code,"
+                    " a.decided_by_json,"
                     " a.record_version, a.goal_revision, a.expires_at, (a.expires_at < now()) AS expired,"
                     " a.requested_at, a.decided_at, i.risk_class, i.safe_arguments_json,"
                     " CASE WHEN a.tool_key='ntlint.scan' THEN i.safe_arguments_json ELSE NULL END AS disclosure_args"
@@ -1154,6 +1157,9 @@ def create_app(
                         "summary": redact_secrets(str(a["safe_summary"] or "")),
                         "requestSha256": a["request_sha256"],
                         "decision": a["decision_code"],
+                        "decidedBy": (
+                            a["decided_by_json"].get("id") if isinstance(a.get("decided_by_json"), dict) else None
+                        ),
                         "recordVersion": str(a["record_version"]),
                         "goalRevision": str(a["goal_revision"]),
                         "expiresAt": a["expires_at"].isoformat() if a["expires_at"] is not None else None,

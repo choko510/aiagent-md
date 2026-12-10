@@ -5,10 +5,11 @@
 
 use client_core::product_workspace::{
     BrowserSessionItem, CampaignItem, ConnectorItem, ConsoleSubTab,
-    ConsoleTaskSummary, DevCycleItem, DevProjectItem, DeviceSessionItem, EventDeliveryItem,
+    ConsoleTaskSummary, DevCycleItem, DevProjectItem, DeviceSessionItem, EmergencyStopStatus,
+    EventDeliveryItem,
     EventSubscriptionItem, ExtractionRecordItem, GeneratedArtifactItem, IntelligenceReportItem,
     MemoryConsentItem, MemoryItem, NotificationBindingItem, NotificationOutboxItem,
-    ProductWorkspaceState, RadarItem, TaskApprovalSummary, TaskDetailSnapshot,
+    ProductWorkspaceState, RadarItem, ReconciliationUiStatus, TaskApprovalSummary, TaskDetailSnapshot,
 };
 use client_transport::routes;
 use client_view_model::escape_html;
@@ -74,11 +75,30 @@ pub fn render_console_tab_html(ws: &ProductWorkspaceState) -> String {
         ConsoleSubTab::Development => render_development_subtab(ws),
     };
 
+    let (reconcile_attr, reconcile_label) = match ws.safe_start.reconciliation_status {
+        ReconciliationUiStatus::Idle => ("idle", "待機"),
+        ReconciliationUiStatus::Reconciling => ("reconciling", "照合中"),
+        ReconciliationUiStatus::ConfirmedCommitted => ("confirmed_committed", "確定済み"),
+        ReconciliationUiStatus::InProgress => ("in_progress", "処理中"),
+        ReconciliationUiStatus::UnknownLocked => ("unknown_locked", "未確認ロック"),
+        ReconciliationUiStatus::Unreconcilable => ("unreconcilable", "照合不能"),
+    };
+    let reconcile_detail = ws
+        .safe_start
+        .reconciliation_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| format!(" — {}", escape_html(d)))
+        .unwrap_or_default();
+
     format!(
         "<section id=\"v8-console-view\" aria-label=\"Agent Console\" data-subtab=\"{}\">\
            <nav class=\"v8-console-subtabs\" role=\"tablist\" aria-label=\"Console Subtabs\">{subtabs_html}</nav>\
            <div class=\"v8-toolbar\">\
              <button type=\"button\" class=\"v8-btn\" data-workspace-refresh=\"console\">現在のサブタブを再読込</button>\
+             <button id=\"v8-reconcile-unresolved-btn\" type=\"button\" class=\"v8-btn\" data-console-reconcile-unresolved=\"1\">未解決操作を照合</button>\
+             <span id=\"v8-reconciliation-status\" data-reconcile-status=\"{reconcile_attr}\">{reconcile_label}{reconcile_detail}</span>\
            </div>\
            {sub_body}\
          </section>",
@@ -526,10 +546,26 @@ fn render_device_subtab(ws: &ProductWorkspaceState) -> String {
             ));
         }
     }
+    let (estop_attr, estop_label) = match ws.safe_start.emergency_stop_status {
+        EmergencyStopStatus::Idle => ("idle", "Idle"),
+        EmergencyStopStatus::Requesting => ("requesting", "要求中"),
+        EmergencyStopStatus::Confirmed => ("confirmed", "停止確認済み"),
+        EmergencyStopStatus::Failed => ("failed", "停止失敗"),
+        EmergencyStopStatus::Unknown => ("unknown", "結果不明"),
+    };
+    let estop_detail = ws
+        .safe_start
+        .emergency_stop_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| format!(" — {}", escape_html(d)))
+        .unwrap_or_default();
     format!(
         "<div class=\"v8-panel\" id=\"v8-device-panel\">\
            <div class=\"v8-toolbar\">\
              <button type=\"button\" class=\"v8-emergency-stop\" data-console-device-estop=\"1\">デバイス緊急停止</button>\
+             <span id=\"v8-device-estop-status\" data-estop-status=\"{estop_attr}\">{estop_label}{estop_detail}</span>\
            </div>\
            <form id=\"v8-device-pair-form\" class=\"v8-inline-form\">\
              <input id=\"v8-device-name\" type=\"text\" placeholder=\"デバイス名 (例: MacBook-Pro)\" required />\

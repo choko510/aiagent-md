@@ -49,10 +49,10 @@ pub use extension_host::{
     RegisteredContribution, SlotRenderPlan, UserSlotPreferences, default_slot_visible_cap,
 };
 pub use idempotency::{
-    DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError, IdempotencyTracker, MAX_COMPLETED_GEN_ENTRIES,
-    MAX_SETTLED_ENTRIES, MAX_UNRESOLVED_OPERATIONS, OperationKind, OperationOutcome,
-    ReconciliationResult, SessionScopeKey, TrackedOperation, UnknownRecoveryPolicy,
-    UnresolvedOperationSnapshot,
+    ApprovalDecisionExpectation, DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError,
+    IdempotencyTracker, MAX_COMPLETED_GEN_ENTRIES, MAX_SETTLED_ENTRIES, MAX_UNRESOLVED_OPERATIONS,
+    OperationKind, OperationOutcome, ReconciliationResult, SessionScopeKey, TrackedOperation,
+    UnknownRecoveryPolicy, UnresolvedOperationSnapshot,
 };
 pub use navigation::{
     ChannelSummary, ComposerPlacement, HISTORY_HOVER_DELAY_MS, HistoryOverlayState,
@@ -94,7 +94,8 @@ pub use sync_v2::{
 pub use product_workspace::{
     CapabilityBadge, ConsoleSubTab, ConsoleTaskSummary, InstalledSkillItem, LegacyUrlRoute,
     MarketplaceCatalogItem, McpDiscoverySnapshot, McpProviderItem, McpUpgradeDraft,
-    MultimodalArtifactSummary, PendingWorkspaceConfirmation, ProductWorkspaceState, SafeStartState,
+    EmergencyStopStatus, MultimodalArtifactSummary, PendingWorkspaceConfirmation,
+    ProductWorkspaceState, ReconciliationUiStatus, SafeStartState,
     SkillReleaseSnapshot, SystemStatusSnapshot, WorkspaceOperationIntent, WorkspaceTab,
     migrate_legacy_safestart_json, parse_legacy_url_query,
 };

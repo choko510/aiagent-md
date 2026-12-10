@@ -1,11 +1,12 @@
 {
-  "campaign": "R11-Final-HF08",
+  "campaign": "R11-Final-Idempotency-And-Receipt-Contract-Closure",
   "kind": "isolated_pr169_integration_verification",
-  "verified_at": "2026-12-09T13:37:39+00:00",
-  "base_branch_head_sha": "34eb18269e0cfc0c537a659349155d30eb917462",
+  "verified_at": "2026-12-10T01:32:03+00:00",
+  "base_branch_head_sha": "8c12ad17024ef1c34420b1f7716d5b75a575f4c8",
   "pr169_ref": "refs/remotes/origin/pr-169",
-  "pr169_head_sha": "731b594cc84a167b69b36a5682377fff854aa37a",
-  "previous_pr169_head_sha": "f071ed6de7033cc5b9efc68efa90b4e465b1b71a",
+  "pr169_head_sha": "2cf93109a749af98617a3e654f336300b7f21670",
+  "previous_pr169_head_sha": "731b594cc84a167b69b36a5682377fff854aa37a",
+  "pr169_delta_summary": "731b594c..2cf93109 updates 8 documentation files under docs/10-infrastructure/docker-first/ (no runtime/code/migration changes).",
   "pr169_modified": false,
   "worktree_path": "/tmp/wt-pr169-docker-integ-*",
   "worktree_branch": "detached-ephemeral",
@@ -66,73 +67,20 @@
   "local_isolated_verification": {
     "environment": {
       "os": "linux-x86_64-sandbox",
-      "postgres": "PostgreSQL 15.20 (local ephemeral instance on 127.0.0.1:55432)",
       "docker_daemon_available": false
     },
     "runs": [
       {
-        "command": "python audit/cross-contract/check_no_react_product.py",
+        "command": "env -u BASH_ENV bash --norc scripts/verify_pr169_docker_integration.sh --skip-docker --pr169-sha 2cf93109a749af98617a3e654f336300b7f21670 --out /tmp/pr169-2cf93109-local.json",
         "exit_code": 0,
-        "summary": "PASS: Zero React product code, dependencies, fallbacks, or CI builds detected."
-      },
-      {
-        "command": "pytest backend/tests/test_rust_web_route.py backend/tests/test_docker_first_security.py backend/tests/test_docker_first_platform_ops.py backend/tests/test_docker_first_optimization.py backend/tests/test_docker_prod_e2e_harness.py -v",
-        "collected": 88,
-        "passed": 87,
-        "failed": 1,
-        "skipped": 0,
-        "breakdown": {
-          "test_rust_web_route.py": "2/2 passed",
-          "test_docker_first_security.py": "27/27 passed",
-          "test_docker_first_platform_ops.py": "31/31 passed",
-          "test_docker_first_optimization.py": "13/14 passed on earlier PR #169 f071ed6d (resolved upstream in PR #169 45321c1 / 731b594c where schema version assertion uses >= 62; re-verified 1/1 passed below)",
-          "test_docker_prod_e2e_harness.py": "14/14 passed"
-        }
-      },
-      {
-        "command": "pytest backend/tests/test_db_migrations.py backend/tests/test_deployment_ops.py backend/tests/test_r11_final_api_contracts.py backend/tests/test_wave8_security_reliability.py backend/tests/test_contracts.py backend/tests/test_control.py backend/tests/test_command_authority.py -v (against real local PG15)",
-        "collected": 89,
-        "passed": 89,
-        "failed": 0,
-        "skipped": 0
-      },
-      {
-        "command": "pytest backend/tests/test_gateways.py backend/tests/test_runtime_faults.py backend/tests/test_runtime_pause_revocation.py backend/tests/test_ui_chat_runtime_pg_e2e.py -v (against real local PG15)",
-        "collected": 67,
-        "passed": 66,
-        "failed": 1,
-        "skipped": 0,
-        "notes": "1 transient timing failure in test_t01_model_gateway_killed_after_provider_answer during combined run; re-ran standalone immediately after and passed (1/1 passed in 18.20s)."
-      },
-      {
-        "command": "pytest backend/tests/test_runtime_faults.py::test_t01_model_gateway_killed_after_provider_answer -vv",
-        "collected": 1,
-        "passed": 1,
-        "failed": 0,
-        "skipped": 0
-      },
-      {
-        "command": "ruff check on all 4 resolved + 4 auto-merged + PR #169 Docker-first modules and tests",
-        "exit_code": 0,
-        "summary": "All checks passed."
-      },
-      {
-        "command": "python3 -m json.tool deploy/docker/seccomp-cell.json && sh -n deploy/scripts/gen-secrets.sh deploy/scripts/install.sh deploy/docker/build.sh && python backend/tools/docker_soak_bench.py --profile core-2g --mode smoke --burst-tasks 50",
-        "exit_code": 0,
-        "summary": "PASS: seccomp JSON valid, all shell scripts syntax-valid, core-2g microbenchmark smoke passed (50 ops, p50=3.53ms, p95=3.73ms)."
-      },
-      {
-        "command": "bash scripts/verify_pr169_docker_integration.sh --skip-docker --out /tmp/pr169-docker-integration-report.json",
-        "exit_code": 0,
-        "pr168_head_sha": "34eb18269e0cfc0c537a659349155d30eb917462",
-        "pr169_head_sha": "731b594cc84a167b69b36a5682377fff854aa37a",
+        "pr169_head_sha": "2cf93109a749af98617a3e654f336300b7f21670",
         "schema_version_test_verified": {
           "py_compile": true,
           "discover_expected_schema_version": 65,
           "pytest_schema_version_executed": true,
-          "pytest_schema_version_result": "1 passed, 13 deselected"
+          "pytest_schema_version_result": "1 passed"
         },
-        "summary": "PASS: Isolated worktree fetch of 731b594c, merge, 4-file conflict resolution, migration 0001..0062 invariance check, Zero-React guard, py_compile + discover_expected_schema_version==65 + pytest -k schema_version (1/1 passed), and worktree cleanup verified."
+        "summary": "PASS: Isolated worktree fetch of 2cf93109a749af98617a3e654f336300b7f21670, merge, 4-file conflict resolution, migration 0001..0062 invariance check, Zero-React guard, py_compile + discover_expected_schema_version==65 + pytest -k schema_version (1/1 passed), and worktree cleanup verified."
       }
     ],
     "status": "PASSED_CLEAN"
@@ -140,46 +88,33 @@
   "real_docker_ci_verification": {
     "status": "PASSED",
     "runner": "ubuntu-latest",
-    "run_id": "48329102370",
-    "job_id": "148400091272",
+    "run_id": "48458415878",
+    "job_id": "148852333451",
+    "artifact_id": "16355489470",
+    "started_at": "2026-12-10T01:26:14Z",
+    "finished_at": "2026-12-10T01:32:03Z",
     "verdict": "REAL_DOCKER_PR168_PR169_INTEGRATION_PASS",
-    "pr169HeadSha": "731b594cc84a167b69b36a5682377fff854aa37a",
+    "pr169HeadSha": "2cf93109a749af98617a3e654f336300b7f21670",
     "pg15SchemaVersion": 65,
-    "containers": 10,
+    "composeProfilesValidated": 7,
+    "wasmBytes": 2950436,
+    "servicesBeforeAndAfterRestartHealthy": [
+      "sentinel",
+      "runtime",
+      "relay",
+      "cell"
+    ],
     "revokedTaskAdmissionRejected": true,
-    "anthropicApiKeyLocalFixtureVerified": true,
-    "secureCookieVerified": true,
+    "zeroReactGuardPass": true,
+    "previousVerifiedRun": {
+      "run_id": "48329102370",
+      "job_id": "148400091272",
+      "pr169HeadSha": "731b594cc84a167b69b36a5682377fff854aa37a",
+      "verdict": "REAL_DOCKER_PR168_PR169_INTEGRATION_PASS"
+    },
     "verification_script": "scripts/verify_pr169_docker_integration.sh",
     "ci_workflow": ".github/workflows/rust-mobile-client-ci.yml",
-    "ci_job": "docker-pr169-integration",
-    "ci_remediation_fixes_applied": [
-      "Exact PG15 migrations table: query aiagent_meta.schema_migrations (MAX(version)=65 and COUNT(*)=65)",
-      "Root-owned secrets cleanup: sudo rm -rf deploy/compose/secrets + sudo rm -rf fallback + git worktree prune",
-      "Workflow YAML quoting: quoted job and step names containing #168/#169 to prevent YAML comment truncation",
-      "Attestation phase enum: AttestationPhase.FULL_RUNTIME_VERIFIED.value",
-      "Readable verification key: chmod 0644 on both attestation_signing_key and attestation_verify_key in ephemeral /tmp worktree",
-      "Valid POST /v1/tasks payload (schemaVersion 1.0 + goal) and headers (X-CSRF-Token + Idempotency-Key)",
-      "NDJSON and JSON-array dc ps parser, fail-closed sentinel healthy gate, running/healthy assertions for sentinel/runtime/relay/cell before and after restart, and fail-closed HTTP 403/503 ATTESTATION_REQUIRED rejection on POST /v1/tasks during revocation",
-      "Patched/reconciled test_docker_first_optimization.py verification (py_compile, discover_expected_schema_version==65, pytest -k schema_version)",
-      "Local anthropic_api_key secret fixture + Secure session cookie verification under real-Docker CI"
-    ],
-    "verified_checks": [
-      "Read-only fetch of pinned PR #169 commit 731b594cc84a167b69b36a5682377fff854aa37a into isolated temp worktree",
-      "Clean merge + 4-file conflict resolution + schema-version test verification (py_compile, discover_expected_schema_version==65, pytest -k schema_version)",
-      "docker compose config validation across all 7 PR #169 profiles",
-      "Real Docker image build & entrypoint checks (api, runtime, gateways, sentinel, migrate, cell) + Rust/WASM dist build",
-      "Real PG15 container migrations 0001..0065 (aiagent_meta.schema_migrations max=65, count=65)",
-      "Production fail-closed empty attestation rejection + real Ed25519 signed Docker isolation attestation (FULL_RUNTIME_VERIFIED) + live atomic revocation (POST /v1/tasks fail-closed 403/503 ATTESTATION_REQUIRED) & recovery",
-      "Real Production Compose stack startup with fail-closed sentinel healthy gate and running/healthy liveness checks for sentinel, runtime, relay, cell before and after restart",
-      "GET / Rust/WASM delivery with strict CSP ('wasm-unsafe-eval', no 'unsafe-eval', zero React)",
-      "Authenticated POST /v1/tasks (schemaVersion 1.0 + Idempotency-Key header) and SSE stream check (/v1/tasks/{task_id}/events/stream -> text/event-stream)",
-      "Container restart persistence (docker compose restart api runtime -> session, chat messages, and service liveness preserved)",
-      "Local anthropic_api_key fixture + Secure cookie verification on authenticated API session"
-    ]
+    "ci_job": "docker-pr169-integration"
   },
-  "rebase_followups_for_pr169": [
-    "Resolved in PR #169 commit 45321c1 (included in 731b594c): `backend/tests/test_docker_first_optimization.py` now asserts `>= 62` for dynamic schema version discovery; script retains backwards-compatible `62 -> 65` patch for older SHAs.",
-    "In `deploy/compose/compose.yaml`, optionally wire `AIAGENT_RUST_WEB_DIST_DIR` and read-only Rust/WASM dist mount on `api` once PR #168 lands."
-  ],
   "verdict": "REAL_DOCKER_PR168_PR169_INTEGRATION_PASS"
 }

@@ -1,64 +1,53 @@
-# R11-Final — Executable Feature Closure, Remaining Issues Closure & Final Acceptance
+# R11-Final — Executable Feature Closure, Last Safety Hotfix & Idempotency / Receipt Contract Closure
 
-## 1. 基準リビジョン & スキーマ整合
+## 1. 基準リビジョン & スキーマ・並行 PR 整合
 
 | 項目 | 値 |
 | --- | --- |
 | リポジトリ | `https://github.com/choko510/aiagent-md` |
 | 対象PR | `#168` (`integration/rust-mobile-r5-final` -> `main`, `Draft / OPEN` 維持) |
 | 最新 `origin/main` | `9bf0036d8b773752c3c511004e8341acfdc53393` (Schema Version **62**) |
-| PR `#168` Schema Version | **65** (`0063`–`0065` のみ追加、既適用 `0001`–`0062` は無変更) |
+| PR `#168` Schema Version | **65** (`0063`–`0065` のみ追加、既適用 `0001`–`0062` および `0063`–`0065` は無変更、新規 Migration 追加なし) |
 | 固定比較 HEAD (React削除前) | `fc233984087634fbbaafdb8491576db7b00517ec` |
-| R10 完了時 HEAD | `08c8169ec002080392e91491052452cca2cb8005` |
-| R11 完了時 HEAD | `61b53ecfdc52387872747facd51b7b557815a959` |
-| R11-Final Hotfix 完了時 HEAD (今回基準) | `07f88d9a32986d589752060e628a95b694826060` |
-| 並行開発 PR `#169` (統合検証固定 HEAD) | `731b594cc84a167b69b36a5682377fff854aa37a` (Schema 62、無断変更なし) |
+| R11-Final Last Safety Hotfix 完了 HEAD (今回基準) | `1b2783320352d9fad29364146d01eb6d0722b147` |
+| R11-Final Idempotency & Receipt Closure 検証済み製品コード HEAD | `8c12ad17024ef1c34420b1f7716d5b75a575f4c8` |
+| 並行 PR `#169` (`integration/docker-first-selfhosting`) | `2cf93109a749af98617a3e654f336300b7f21670` (Schema 62、無断変更なし、`app.py` 競合は `GET /v1/system/status` に限定) |
+| 並行 PR `#170` (`integration/device-native-exec-fastsh`) | `1583968c0193c567c9a6b584bd5245f4350ca3c7` (`device_routes.py` 等、今回変更と非重複・無断変更なし) |
+| 並行 PR `#171` (`integration/customization-platform-v2`) | `45c63b4a23c9a6f123d7e28e68719fc9cbbb5ad3` (Migration `0066` 使用、今回新規 Migration ゼロにより番号競合ゼロ、Customization UI/機能無変更) |
 
-## 2. 主要 API 契約・実行系是正 (R11-Final Round 1 -> Hotfix)
+## 2. R11-Final Idempotency & Receipt Contract Closure (基準 HEAD `1b278332` 以降の是正)
 
-1. **Skill Lifecycle & Marketplace 契約 (`workspace_contracts.rs`, `marketplace.rs`)**
-   - `POST /v1/extensions/skills/approvals`: `targetId`, `action`, `contentDigest` (`Sha256Hex`) を厳格検証し必須送信。
-   - `POST /v1/extensions/skills/install`, `enable`, `disable`, `update`, `rollback`: `expectedRecordVersion`, `contentDigest`, `approvalId` を必須化し、暗黙フォールバックおよび cross-skill 混入を fail-closed 拒否。
-   - `POST /v1/extensions/skills/ingest`: GitHub (`sourceUrl`) / ClawHub (`publisherHandle` + `skillSlug`) のソース契約を厳格化。
-2. **MCP Lifecycle 契約 (`workspace_contracts.rs`, `marketplace.rs`, `browser_executor.rs`)**
-   - `discover`, `register`, `approve`, `enable`, `pin`, `disable`, `upgrade`, `bind_credential`, `revoke` の全ライフサイクルを決定論的ローカル HTTP MCP サーバ (`/mcp`, `/mcp-v2`) E2E で実証。
-3. **Multimodal & Task Handoff (`workspace_contracts.rs`, `browser_executor.rs`)**
-   - `POST /v1/multimodal/jobs` へ `idempotencyKey` + `deadlineAt` を付与し、`POST /v1/tasks` は `TaskSubmitCommandV1` (`extra="forbid"`) 準拠。
-4. **Console Tasks, Approvals, Artifacts & Immutable Confirmation (`console.rs`, `workspace/mod.rs`, `lib.rs`)**
-   - 型付き `PendingWorkspaceConfirmation`（`WorkspaceOperationIntent`, `payload_sha256`, `captured_session_epoch`, `captured_request_generation`）による TOCTOU 防止。
-   - すべての `.await` 後での `fence_alive` / `(session_epoch, active_request_generation)` 検証。
-5. **機械的クロス言語契約検証 (`test_r11_final_api_contracts.py`)**
-   - 厳密 18 件 `EXPECTED_OPERATION_IDS` 一致 + 6 種 Response Envelope 契約 + `BindMcpCredentialRequest` 契約を Rust 実出力 JSON で検証。
+1. **アカウント間の未解決操作上書き防止 (P1 — CLOSED)**
+   - `PersistedIdempotencyState` を `version: 3` へ拡張し、未解決スナップショットの永続化・復元・マージ・削除・照合キーを複合キー `(scope_fingerprint, logical_op_id)` へ統一（`browser_executor.rs::merge_and_encode_unresolved_snapshots_at`）。
+   - `completed_gen`・`completed_gen_updated_at_ms`・`generation_floor` を `scoped_completed_gen: BTreeMap<String, ScopedGenerationState>` でアカウント単位に完全分離。
+   - 既存 v1（bare array）および v2（unscoped `completed_gen`）からの安全な後方互換移行を実装。同一アカウント再ログイン時は未解決ロックを維持し、別アカウントの操作記録を上書き・削除しないことを 2 アカウント交互ログイン / Multi-tab / Reload / 片方決済の回帰テストで検証。
+2. **`completedGen` の世代番号巻き戻り防止 (P2 — CLOSED)**
+   - 単純な上限引き上げを行わず、スコープ単位の単調増加ウォーターマーク `generation_floor: u64`（+ `generation_floor_updated_at_ms`）を `client-core/src/idempotency.rs` および `PersistedIdempotencyState` v3 に導入。
+   - 512 件上限で保持期限内のエントリが退避される際、`generation_floor = max(generation_floor, evicted.generation)` を更新し、`current_generation(base_id)` が `max(map[base_id], generation_floor)` を返すことで、512 件超・2048 件超の長時間利用・Reload・Multi-tab でも O(1) 空間計算量のまま世代番号巻き戻りおよびキー再利用をゼロ化（期限切れエントリは `generation_floor` を進めず安全に刈り込み、未解決操作は一切削除しない）。
+3. **汎用 Backend Receipt API 実装 (`GET /v1/idempotency/receipts/{operation_key}` — CLOSED)**
+   - 新規読み取り専用ルータ `backend/packages/api/src/aiagent_api/idempotency_receipt_routes.py` を追加（新規 Migration なし、`app.py` への最小マウントのみ）。
+   - 権威的スコープ `(tenant_id, actor_user_id, operation_name, operation_key)` を認証済みセッションと PostgreSQL RLS (`db.tx(tenant=s.tenant_id)` + `set_config('aiagent.owner_user_id', ...)`) で強制し、Cross-tenant / Cross-user 照会は常に `NOT_FOUND` を返却。シークレット・生ペイロードは一切返却しない。
+   - 既存権威テーブルを再利用して 9 ファミリ（`task.submit` / `api.idempotency`, `chat.send_message`, `space.proposal`, `skill.lifecycle`, `marketplace.job`, `multimodal.upload`, `multimodal.job`, `artifact.job`, `approval.decision`）の `COMMITTED` / `IN_PROGRESS` / `NOT_FOUND` / `EXPIRED` を返却。
+   - 期限切れ行が残存する場合のみ `EXPIRED` を返し、削除済み行は推測せず `NOT_FOUND` を返却。レスポンスに `"absenceProvesNotExecuted": false` を明示し、`NOT_FOUND` / `EXPIRED` を「未実行の証明」として扱わない契約を強制。
+4. **Rust クライアント Receipt 照合接続 (`IdempotencyTracker::reconcile_outcome` — CLOSED)**
+   - `client-transport/src/routes.rs` に `idempotency_receipt(operation_key, operation_name)` を追加。
+   - `ReconciliationUiStatus`（`Idle` / `Reconciling` / `ConfirmedCommitted` / `InProgress` / `UnknownLocked` / `Unreconcilable`）と UI コントロール（`#v8-reconcile-unresolved-btn`, `#v8-reconciliation-status`）を導入し、照合中・完了・処理中・結果不明・照合不能を明確に区別。
+   - 全 Mutation ファミリを対応する Backend Receipt `operationName` へマッピングし、専用 Receipt テーブルを持たないファミリは推測せず `Unreconcilable` としてロック維持。`IN_PROGRESS` / `NOT_FOUND` / `EXPIRED` では絶対に自動アンロックや新規キー再実行を行わない。緊急停止の独立安全経路（`spawn_device_emergency_stop`）は完全維持。
+5. **Approval 照合の厳密化 (P2 — CLOSED)**
+   - `GET /v1/tasks/{task_id}` の approval DTO および `approval.decision` Receipt に `decidedBy`（`decided_by_json->>'id'`）を追加（後方互換）。
+   - `ApprovalDecisionExpectation`（`approval_id`, `requested_decision`, `expected_record_version`, `request_sha256`, `actor_user_id`）を未解決 Approval 操作に保持し、`reconcile_unresolved_from_task_approvals` および `apply_receipt_reconciliation` 双方で Decision 一致・Actor 一致・Digest 一致・`record_version == expected + 1` を厳密検証。
+   - 不一致・別ユーザー決済は `APPROVAL_DECISION_CONFLICT`（`ConfirmedFailedDefinitive`）、期限切れは `APPROVAL_EXPIRED`、失効は `APPROVAL_REVOKED`、`PENDING` および期待情報のない旧スナップショットは結果不明ロック維持とし、自身の操作成功との誤認を完全防止。
 
-## 3. R11-Final Remaining Issues Closure (基準 HEAD `07f88d9a` 以降の残存解消 & Round 1 是正)
-
-1. **P1 冪等性ロックの迂回防止 (`browser_executor.rs`, `idempotency.rs`, `reducer.rs`, `lib.rs`, `test_r11_idempotency_lock_e2e.py`)**
-   - 論理操作 ID から `boot_nonce` / `workspace_boot_nonce` / `request_generation` / `session_epoch` / `now_ms()` を完全分離し、純粋な論理 ID ビルダーへ統一（UI 世代管理は非同期フェンス専用に維持）。
-   - `spawn_create_console_task_resilient` や Approval / Thread / Note / Watch / Notification / Development / Browser Takeover を含む全 Mutation を単一の `ws_idem_begin` / `ws_idem_settle` 経路へ統合し、送信前永続化を徹底。
-   - シークレットを含まない未解決操作スナップショットおよび `completed_gen` 世代番号（`PersistedIdempotencyState` v2）を永続化・復元し、起動・ログイン・SSE 再接続・Multi-tab `storage` イベント監視・送信前検証へ接続（ログアウトおよび 401 失効時は `clear_unresolved_storage()` で消去）。
-   - Round 2 および外部レビュー指摘（P1-01 / P1-02）を受け、① Reload 後の `completed_gen` 復元＋プレフィックス単位の未解決ガード、② 未解決 256 件上限到達時の切り捨て廃止（fail-closed で新規変更を拒否）、③ ストレージ読み書き失敗・破損 JSON の fail-closed 遮断、④ ストレージ消失による未解決ロック解除の廃止、⑤ Chat `SubmitDraft`/`PostMessage` および残り 11 件の Mutation ハンドラと `spawn_create_console_task_resilient` のエポックフェンスを完全是正（なお、全 Mutation 横断の汎用 Backend Receipt 照合 API は別バックエンド契約タスクとして切り出し、クライアント側は明示的 `reconcile_outcome` 照合に対応）。
-   - Backend Commit 後の Response Lost、画面遷移、Reload、二重クリック、Multi-tab、および正当な新規操作の継続を実 PG15 + Chromium ブラウザ E2E を含む `backend/tests/test_r11_idempotency_lock_e2e.py`（4 件）および Rust 単体・統合テストで回帰検証。
-2. **旧回帰テスト 9 件の完全回復 (`MISSING_COVERAGE = 0`) (`test_r11_legacy_regression_recovery_pg_e2e.py`, `r11-hf06-legacy-regression-ledger.md`)**
-   - 正本台帳 [`evidence/r11-hf06-legacy-regression-ledger.md`](evidence/r11-hf06-legacy-regression-ledger.md) の `MISSING_COVERAGE` 9 件すべてを、不足していた製品 UI 機能実装とあわせて実 PG15 + Chromium E2E（9 件）で完全回復。
-   - Round 1 レビュー指摘を受け、Campaign SSE の `ReadableStreamDefaultReader` 増分ストリーミング化、Notification/Watch DOM ID 整合、`ACTIVE_TASK_SSE` リーダ解放、`patch_dom()` フォーカス中入力保持、`validate_segment` / `.await` 後エポックフェンス、および `gatewayConnected=false` 時の不要な `selected_model` 送信による 503 防止を修正。
-   - 最終集計: 全 20 件中 `COVERED_BY_RUST_E2E = 12`, `COVERED_BY_BACKEND_TEST = 5`, `COVERED_BY_RUST_UNIT_TEST = 2`, `RETIRED_REACT_INTERNAL_ONLY = 1`, **`MISSING_COVERAGE = 0`**。
-3. **P2 Cursor なし Run イベントの安全性 (`client-core/src/chat.rs`, `client-transport/src/sse_client.rs`, `browser_executor.rs`)**
-   - 終了済み Run 履歴（Layer-2 上限 256 件 FIFO）から押し出しが発生したことを記録する `has_evicted_finalized_runs: bool` および `apply_run_state_with_cursor` / `apply_run_state_with_epoch_and_cursor` を導入し、`ChatSseEvent::RunState` から `cursor` を実際にパース・配線。
-   - Round 2 および外部レビュー指摘（P2-01）を受け、`SseEventKind::RunState` の `cursor` を `client-core`/`client-runtime`/Android/iOS 全経路へ配線し、Layer-2 退避後に未知の Cursor なし `run.state` が到着した場合は `active_streams` へ無条件投入せず（ゾンビ復活を防止したまま）`NeedsAuthoritativeSnapshot` を返して権威的スナップショット再同期を発火させ、新規 `RUNNING` Run の正常表示と履歴 256 件上限を両立することを Rust テストで検証。
-4. **最終 60 分 Soak Test (`SKIPPED_BY_USER_REQUEST`)**
-   - ユーザー明示指示（2026-12-09: `「もうごめん60分soakは飛ばして」`）により、最終 HEAD での 60 分連続 Soak 本番実行は **`SKIPPED_BY_USER_REQUEST`** として実施省略。
-   - 既存の履歴証跡（`evidence/r11-final-soak-60m.json`, `evidence/r11-hf07-soak-verify.json`）は改変せず保全し、20 秒検証を 60 分 Soak 合格の代替としては扱わない。
-5. **PR `#169` (`731b594c`) との統合準備 & 実 Docker 統合試験 (`scripts/verify_pr169_docker_integration.sh`, `.github/workflows/rust-mobile-client-ci.yml`, `evidence/r11-hf08-pr169-integration.json`)**
-   - 最新 PR `#168` + PR `#169` (`731b594cc84a167b69b36a5682377fff854aa37a`) の隔離統合を検証（競合解決、Migration `0001..0062` バイト一致、`0063..0065` PG15 適用、Schema Version `== 62` -> `== 65` 整合、PR `#169` 本体・`main` 無変更）。
-   - Round 1 レビューおよび CI ログに基づき、`aiagent_meta.schema_migrations` 参照修正、`AttestationPhase.FULL_RUNTIME_VERIFIED` 整合、署名鍵パーミッション・Secrets クリーンアップ修正、有効な `POST /v1/tasks` ペイロード + `Idempotency-Key`、NDJSON/配列両対応の `dc ps` 検証、`sentinel/runtime/relay/cell` 稼働確認、および失効時 fail-closed 403/503 プローブを実装。
-   - 無料 `ubuntu-latest` 上で実 Docker Compose + 本番 Compose + Runtime Attestation / Admission Control + Worker / Gateway / SSE + Rust WASM `/` 配信 + コンテナ再起動永続化を検証する CI ジョブ `docker-pr169-integration` を実行。
-
-## 4. 最終検証結果サマリ
+## 3. 最終検証結果サマリ
 
 - **Rust Clippy (`--workspace --all-targets --locked -- -D warnings` & `wasm32-unknown-unknown`)**: PASS (0 warnings)
-- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **277 passed, 0 failed, 0 ignored**
-- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,752,585` B / gzip `662,113` B / SHA-256 `01fd576faac5ba41fa9a203dbe38a54c71c55f406a4aa408c4cb2c7c75069e0f`
-- **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: **21 passed, 0 failed, 0 skipped**（CI fail-closed 下限 `min_tests = 20`）
+- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **291 passed, 0 failed, 0 ignored**
+- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,950,436` B / gzip `709,364` B / SHA-256 `a2845e8fc4351f8702fd689c8db635fc6f369490909f038a087f87c0367ce4a4`
+- **Backend Receipt API PG15 契約テスト (`backend/tests/test_idempotency_receipt_api.py`)**: **7 passed, 0 failed, 0 skipped**
+- **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: **PASS**（CI Run `48458415878` / Job `148852333485`、全 28 件 PASS）
+- **PR `#168` + PR `#169` (`2cf93109a749af98617a3e654f336300b7f21670`) 実 Docker 統合試験**: **PASS**（CI Run `48458415878` / Job `148852333451`）
+- **全必須 PR CI チェック (`8c12ad17024ef1c34420b1f7716d5b75a575f4c8`)**: **21/21 PASS**（全 8 ワークフロー成功、有料 opt-in Windows/iOS 2 ジョブは `skipped` 維持）
+- **独立コードレビュー**: Round 1 (`NEEDS_FIX`: 2 P1 + 2 P2) -> Round 2 (`NEEDS_FIX`: 1 P2) -> Round 3 **PASS (0 P0, 0 P1, 0 P2)** on `8c12ad17024ef1c34420b1f7716d5b75a575f4c8`
 - **Zero-React 監査 (`audit/cross-contract/check_no_react_product.py`)**: PASS
-- **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`
-- **Guardrails**: `Cargo.toml` / `Cargo.lock` / `backend/migrations/0001..0062` / React 不在 / PR `#169` 無変更 / `main` 無変更 / 有料 OS ランナー不発火すべて遵守。
+- **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`（未検証として記録維持、再実行なし）
+- **Guardrails**: `Cargo.toml` / `Cargo.lock` / `backend/migrations/0001..0065` 無変更 / React 不在 / PR `#169`・`#170`・`#171`・`main` 無変更 / 有料 OS ランナー不発火すべて遵守。

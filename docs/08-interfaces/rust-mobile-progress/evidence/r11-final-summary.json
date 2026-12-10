@@ -1,5 +1,5 @@
 {
-  "campaign": "R11-Final-Remaining-Issues-Closure",
+  "campaign": "R11-Final-Idempotency-And-Receipt-Contract-Closure",
   "repository": "https://github.com/choko510/aiagent-md",
   "prNumber": 168,
   "branch": "integration/rust-mobile-r5-final",
@@ -9,134 +9,107 @@
     "originMain": 62,
     "pr168": 65,
     "pr169": 62,
-    "appliedMigrationsModified": 0
+    "pr171": 66,
+    "appliedMigrationsModified": 0,
+    "newMigrationsAddedInClosure": 0
   },
   "revisions": {
     "originMain": "9bf0036d8b773752c3c511004e8341acfdc53393",
     "reactPreRemovalFixed": "fc233984087634fbbaafdb8491576db7b00517ec",
-    "r10Head": "08c8169ec002080392e91491052452cca2cb8005",
-    "r11Head": "61b53ecfdc52387872747facd51b7b557815a959",
-    "r11FinalClosureBaseline": "07f88d9a32986d589752060e628a95b694826060",
-    "closureRound1Commit": "34eb18269e0cfc0c537a659349155d30eb917462",
-    "pr169Head": "731b594cc84a167b69b36a5682377fff854aa37a"
+    "r11FinalLastSafetyHotfixHead": "1b2783320352d9fad29364146d01eb6d0722b147",
+    "pr169Head": "2cf93109a749af98617a3e654f336300b7f21670",
+    "pr170Head": "1583968c0193c567c9a6b584bd5245f4350ca3c7",
+    "pr171Head": "45c63b4a23c9a6f123d7e28e68719fc9cbbb5ad3",
+    "verifiedProductCodeHead": "8c12ad17024ef1c34420b1f7716d5b75a575f4c8"
   },
   "wasmBundle": {
     "path": "client-ui-rs/dist/rust-web/pkg/client_app_web_bg.wasm",
-    "rawBytes": 2752585,
-    "gzipBytes": 662113,
-    "sha256": "01fd576faac5ba41fa9a203dbe38a54c71c55f406a4aa408c4cb2c7c75069e0f"
+    "rawBytes": 2950436,
+    "gzipBytes": 709364,
+    "sha256": "a2845e8fc4351f8702fd689c8db635fc6f369490909f038a087f87c0367ce4a4"
   },
   "verification": {
     "cargoClippyWasm": "PASS",
     "cargoClippyWorkspace": "PASS",
     "cargoTestWorkspaceLocked": {
       "status": "PASS",
-      "passed": 277,
+      "passed": 291,
       "failed": 0,
       "ignored": 0
     },
     "ruffCheckAndFormat": "PASS",
     "zeroReactProductAudit": "PASS",
-    "r11ContractIdempotencyParityAndLegacyE2E": {
-      "passed": 21,
+    "backendReceiptApiPg15Tests": {
+      "status": "PASS",
+      "file": "backend/tests/test_idempotency_receipt_api.py",
+      "passed": 7,
       "failed": 0,
-      "skipped": 0,
-      "ciFailClosedMinTests": 20,
-      "suites": {
-        "test_r11_final_api_contracts.py": 6,
-        "test_r11_idempotency_lock_e2e.py": 4,
-        "test_r11_product_parity_pg_e2e.py": 2,
-        "test_r11_legacy_regression_recovery_pg_e2e.py": 9
-      },
-      "requiredFlows": 19
+      "skipped": 0
     },
-    "idempotencyLockBypassClosure": {
+    "idempotencyAndReceiptClosure": {
       "status": "CLOSED",
-      "uiGenerationSeparatedFromLogicalOperationId": true,
-      "restoreUnresolvedSnapshotsWired": true,
-      "clearUnresolvedStorageOnLogoutAnd401": true,
-      "secretsPersisted": false,
-      "multiTabAndReloadCovered": true,
-      "completedGenPersistedAndRestoredAcrossReload": true,
-      "prefixUnresolvedGuard": true,
-      "failClosedAt256CapNoEviction": true,
-      "failClosedOnStorageFaultOrCorruptJson": true,
-      "missingStorageNeverUnlocksInMemoryOp": true,
-      "chatSubmitDraftAndAll11RemainingMutationsWrapped": true,
-      "crossFamilyBackendReceiptLookupApiNote": "Client supports explicit reconcile_outcome settlement; generic cross-family backend receipt-lookup API is a separate backend contract follow-up.",
-      "chatSubmitDraftRepeatedMessageGenerationProgression": true,
-      "preDispatchStorageSyncBeforeSubmitDraft": true,
-      "deadClearStaleUnknownNotInStorageRemoved": true,
-      "postAwaitSettleEpochFenced": true
-    },
-    "cursorlessRunStateClosure": {
-      "status": "CLOSED",
-      "evictionTracked": true,
-      "sseCursorParsedAndWired": true,
-      "historyBoundedAt": 256,
-      "delayedCursorlessResurrectionBlocked": true,
-      "sseRunStateCursorWiredAcrossCoreRuntimeAndroidIos": true,
-      "unknownCursorlessAfterEvictionTriggersAuthoritativeSnapshot": true,
-      "webLiveSseNeedsAuthoritativeSnapshotWired": true
-    },
-    "legacyRegressionLedger": {
-      "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf06-legacy-regression-ledger.md",
-      "deletedTestFunctionsAudited": 20,
-      "coveredByRustE2e": 12,
-      "coveredByBackendTest": 5,
-      "coveredByRustUnitTest": 2,
-      "retiredReactOnly": 1,
-      "missingCoverage": 0
-    },
-    "pr169IsolatedIntegration": {
-      "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf08-pr169-integration.json",
-      "script": "scripts/verify_pr169_docker_integration.sh",
-      "ciJob": "docker-pr169-integration",
-      "pr169Head": "731b594cc84a167b69b36a5682377fff854aa37a",
-      "pr169BranchModified": false,
-      "mainBranchModified": false,
-      "localPg15Suites": {
-        "dockerFirstAndOps": "87/88 (sole failure is PR #169 hardcoded schema == 62 vs 65; patched isolated worktree schema test PASS 1/1)",
-        "migrationsRlsContracts": "89/89",
-        "runtimeGatewayChatE2e": "67/67",
-        "dockerSoakBench": "PASS (p50=3.53ms, p95=3.73ms)"
+      "accountIsolatedCompositeKey": "(scope_fingerprint, logical_op_id)",
+      "persistedStateVersion": 3,
+      "v1AndV2BackwardCompatibleMigration": true,
+      "scopedCompletedGenAndGenerationFloor": true,
+      "monotonicGenerationFloorPreventsRollbackBeyond512And2048": true,
+      "genericReceiptApiImplemented": "GET /v1/idempotency/receipts/{operation_key}?operationName=<name>",
+      "supportedOperationFamilies": [
+        "task.submit",
+        "api.idempotency",
+        "chat.send_message",
+        "space.proposal",
+        "skill.lifecycle",
+        "marketplace.job",
+        "multimodal.upload",
+        "multimodal.job",
+        "artifact.job",
+        "approval.decision"
+      ],
+      "absenceProvesNotExecuted": false,
+      "strictApprovalReconciliation": {
+        "checksDecisionActorDigestVersion": true,
+        "decidedByExposedOnTaskApprovalsDto": true,
+        "distinguishesConflictExpiredRevokedPending": true,
+        "legacySnapshotWithoutExpectationStaysLocked": true
       },
-      "realDockerCiStatus": "PASS",
-      "realDockerCiRun": {
-        "runner": "ubuntu-latest",
-        "runId": "48329102370",
-        "jobId": "148400091272",
-        "verdict": "REAL_DOCKER_PR168_PR169_INTEGRATION_PASS",
-        "pr169HeadSha": "731b594cc84a167b69b36a5682377fff854aa37a",
-        "pg15SchemaVersion": 65,
-        "containers": 10,
-        "revokedTaskAdmissionRejected": true,
-        "anthropicApiKeyLocalFixtureVerified": true,
-        "secureCookieVerified": true
-      }
+      "emergencyStopIndependentPathPreserved": true
     },
     "soak": {
       "full60mOnFinalHead": "SKIPPED_BY_USER_REQUEST",
-      "skipNote": "Explicitly skipped by user on 2026-12-09; 20s runner verification is not substituted for a 60m soak PASS.",
-      "legacy60mArtifact": {
-        "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-final-soak-60m.json",
-        "preservedUntouched": true,
-        "summaryPassedFlag": false,
-        "rootCause": "Pre-login GET /v1/auth/session probe returned expected HTTP 401 before login submit; 0 post-login errors across 1457 cycles / 3600s"
+      "skipNote": "Explicitly skipped by user; preserved as unverified without re-running."
+    },
+    "ciVerifiedOnProductHead": {
+      "headSha": "8c12ad17024ef1c34420b1f7716d5b75a575f4c8",
+      "requiredPrChecksPassed": 21,
+      "requiredPrChecksFailed": 0,
+      "optInPaidChecksSkipped": 2,
+      "runs": {
+        "rustMobileClientCiPr": "48458415878",
+        "rustMobileClientCiPush": "48458408097",
+        "backend": "48458415950",
+        "uiSpacesV8": "48458415925",
+        "agentRuntimeConformance": "48458415840",
+        "devFreeAiOffline": "48458415952",
+        "marketplaceMkt1": "48458415852",
+        "specificationAndContractAudits": "48458415953"
       },
-      "reproducibleRunnerVerify": {
-        "runner": "client-ui-rs/scripts/run_r11_soak.py",
-        "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf07-soak-verify.json",
-        "headSha": "de465d9f05612a0a42e2647c12ddde45223b2ee8",
-        "durationSec": 20.77,
-        "verdict": "PASS"
+      "keyJobsInRun48458415878": {
+        "webRustWasmRealPg15ChromiumE2e": "148852333485",
+        "isolatedPr168Pr169RealDockerIntegration": "148852333451",
+        "cleanSelfHostingDockerSmoke": "148852333479",
+        "rustCoreDesktopLinux": "148852333500",
+        "dockerWasmBuilderArtifactCheck": "148852333616",
+        "androidJniGradleDebugApk": "148852333271",
+        "windowsReleaseOptInSkipped": "148852334968",
+        "iosCffiOptInSkipped": "148852395743"
       }
     }
   },
   "independentReview": {
-    "closureRound1": "NEEDS_FIX (all P0/P1/P2 findings remediated)",
-    "closureRound2": "NEEDS_FIX + external P1-01/P1-02/P2-01 (all findings remediated)",
-    "closureRound3": "NEEDS_FIX (1 P1 + 5 P2 findings remediated)",
-    "closureRound4": "PENDING_CI_GREEN"
+    "lastSafetyHotfix": "PASS (0 P0, 0 P1, 0 P2)",
+    "idempotencyAndReceiptClosureRound1": "NEEDS_FIX (2 P1, 2 P2 — all closed in 831814a3)",
+    "idempotencyAndReceiptClosureRound2": "NEEDS_FIX (1 P2 Pending-eviction edge case — closed in 8c12ad17)",
+    "idempotencyAndReceiptClosureRound3": "PASS (0 P0, 0 P1, 0 P2 on 8c12ad17024ef1c34420b1f7716d5b75a575f4c8)"
   }
 }

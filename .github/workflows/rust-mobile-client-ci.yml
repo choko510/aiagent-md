@@ -142,7 +142,7 @@ jobs:
           uv run playwright install chromium --with-deps
           uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
           uv run pytest tests/test_rust_web_v2_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-v2-pg-e2e.xml
-          uv run pytest tests/test_r11_final_api_contracts.py tests/test_r11_idempotency_lock_e2e.py tests/test_r11_product_parity_pg_e2e.py tests/test_r11_legacy_regression_recovery_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
+          uv run pytest tests/test_idempotency_receipt_api.py tests/test_r11_final_api_contracts.py tests/test_r11_idempotency_lock_e2e.py tests/test_r11_product_parity_pg_e2e.py tests/test_r11_legacy_regression_recovery_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
           uv run python - << 'PYEOF'
           import json
           import pathlib
@@ -427,7 +427,7 @@ jobs:
       - name: "Run isolated PR #168 + PR #169 real-Docker integration"
         run: |
           bash scripts/verify_pr169_docker_integration.sh \
-            --pr169-sha 731b594cc84a167b69b36a5682377fff854aa37a \
+            --pr169-sha 2cf93109a749af98617a3e654f336300b7f21670 \
             --out /tmp/pr169-docker-integration-report.json
       - name: "Upload PR #169 Docker integration JSON report"
         if: always()

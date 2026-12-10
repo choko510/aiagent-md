@@ -3909,6 +3909,12 @@ mod wasm_entry {
             wasm_net::spawn_device_emergency_stop(with_controller, patch_dom);
             return;
         }
+        if btn.get_attribute("data-console-reconcile-unresolved").is_some()
+            || btn.id() == "v8-reconcile-unresolved-btn"
+        {
+            wasm_net::spawn_reconcile_unresolved_operations(with_controller, patch_dom);
+            return;
+        }
         if btn.get_attribute("data-ws-confirm-cancel").is_some() {
             CONTROLLER.with(|c| {
                 c.borrow_mut().state.workspace.pending_confirmation = None;
