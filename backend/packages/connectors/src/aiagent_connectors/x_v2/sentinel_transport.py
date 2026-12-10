@@ -76,6 +76,32 @@ class SentinelEgressPolicy:
                 provider_id=provider_id,
             )
 
+        if parsed.username or parsed.password:
+            self._record(provider_id, tenant_id, upper_method, host, path, None, False, "userinfo_denied")
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                "Sentinel denied URL containing embedded userinfo credentials",
+                provider_id=provider_id,
+            )
+
+        try:
+            port = parsed.port
+        except ValueError:
+            self._record(provider_id, tenant_id, upper_method, host, path, None, False, "invalid_port")
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                "Sentinel denied URL with invalid port",
+                provider_id=provider_id,
+            ) from None
+
+        if port not in (None, 443):
+            self._record(provider_id, tenant_id, upper_method, host, path, None, False, f"port_not_allowed:{port}")
+            raise XProviderError(
+                XErrorCode.SENTINEL_DENIED,
+                f"Sentinel denied non-443 egress port: {port}",
+                provider_id=provider_id,
+            )
+
         # Block raw IP literals (including private / loopback / metadata ranges).
         try:
             ipaddress.ip_address(host)
@@ -204,12 +230,17 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
             location = response.headers.get("location")
             if location:
                 target = str(request.url.join(location))
-                self._policy.validate_url(
-                    target,
-                    "GET",
-                    provider_id=self._provider_id,
-                    tenant_id=self._tenant_id,
-                )
+                redirect_method = request.method.upper() if response.status_code in {307, 308} else "GET"
+                try:
+                    self._policy.validate_url(
+                        target,
+                        redirect_method,
+                        provider_id=self._provider_id,
+                        tenant_id=self._tenant_id,
+                    )
+                except BaseException:
+                    await response.aclose()
+                    raise
 
         # Enforce hard response byte cap.
         content_length_hdr = response.headers.get("content-length")
@@ -238,25 +269,34 @@ class SentinelHttpxTransport(httpx.AsyncBaseTransport):
                     http_status=response.status_code,
                 )
 
-        body = await response.aread()
-        if len(body) > self._policy.max_response_bytes:
-            self._policy._record(
-                self._provider_id,
-                self._tenant_id,
-                request.method.upper(),
-                host,
-                path,
-                response.status_code,
-                False,
-                "response_too_large",
-                len(body),
-            )
-            raise XProviderError(
-                XErrorCode.BUDGET_EXCEEDED,
-                f"Response body size {len(body)} exceeds limit {self._policy.max_response_bytes}",
-                provider_id=self._provider_id,
-                http_status=response.status_code,
-            )
+        chunks: list[bytes] = []
+        total_bytes = 0
+        try:
+            async for chunk in response.aiter_bytes():
+                total_bytes += len(chunk)
+                if total_bytes > self._policy.max_response_bytes:
+                    await response.aclose()
+                    self._policy._record(
+                        self._provider_id,
+                        self._tenant_id,
+                        request.method.upper(),
+                        host,
+                        path,
+                        response.status_code,
+                        False,
+                        "response_too_large",
+                        total_bytes,
+                    )
+                    raise XProviderError(
+                        XErrorCode.BUDGET_EXCEEDED,
+                        f"Response body size {total_bytes} exceeds limit {self._policy.max_response_bytes}",
+                        provider_id=self._provider_id,
+                        http_status=response.status_code,
+                    )
+                chunks.append(chunk)
+        finally:
+            await response.aclose()
+        body = b"".join(chunks)
 
         self._policy._record(
             self._provider_id,

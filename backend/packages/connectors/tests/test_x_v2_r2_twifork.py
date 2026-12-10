@@ -30,6 +30,7 @@ from aiagent_connectors.x_v2.twifork_adapter import (
     TwiForkProvider,
     classify_twifork_error,
 )
+from aiagent_core.logging import redact as redact_core_secrets
 from twikit import errors as twikit_errors
 from twikit.tweet import Tweet
 from twikit.user import User
@@ -738,3 +739,98 @@ async def test_write_helper_gated_by_enable_write_capabilities(monkeypatch: pyte
         _make_ctx(write_scope_granted=True),
     )
     assert res == {"post_id": "1900000000000000999", "capability": "write_create_post"}
+
+@pytest.mark.asyncio
+async def test_p1_2_twifork_registers_cookies_with_core_secret_redactor() -> None:
+    unique_auth = "twifork_auth_secret_p1_2_xyz987"
+    unique_ct0 = "twifork_ct0_secret_p1_2_abc654"
+    provider = TwiForkProvider(
+        cookie_provider=lambda ctx: {"auth_token": unique_auth, "ct0": unique_ct0},
+        egress_policy=_make_policy(),
+        inner_transport_factory=lambda: httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+    )
+    cookies = await provider._load_cookies(_make_ctx(), capability=XCapability.SEARCH_POSTS)
+    assert cookies["auth_token"] == unique_auth
+    redacted = redact_core_secrets(f"leak auth={unique_auth} ct0={unique_ct0}")
+    assert unique_auth not in redacted
+    assert unique_ct0 not in redacted
+
+
+@pytest.mark.asyncio
+async def test_p1_5_p1_6_p2_5_twifork_cancelled_generic_errors_write_attestation_and_verify_fence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. P1-5: CancelledError -> CANCELLED
+    cancelled = classify_twifork_error(asyncio.CancelledError(), capability=XCapability.SEARCH_POSTS)
+    assert cancelled.code == XErrorCode.CANCELLED
+
+    # 2. P1-5: Generic TwitterException inspects message for 403 / 429 / challenge / captcha
+    assert (
+        classify_twifork_error(twikit_errors.TwitterException("status 403 forbidden by WAF")).code
+        == XErrorCode.FORBIDDEN
+    )
+    assert (
+        classify_twifork_error(twikit_errors.TwitterException("HTTP 429 rate limit hit")).code
+        == XErrorCode.RATE_LIMITED
+    )
+    assert (
+        classify_twifork_error(twikit_errors.TwitterException("Cloudflare captcha challenge required")).code
+        == XErrorCode.CHALLENGE_OR_CAPTCHA
+    )
+
+    # 3. P1-6: execute_write enforces written_permission_attested and user_consent_attested
+    provider_rw = TwiForkProvider(
+        cookie_provider=lambda ctx: VALID_COOKIES,
+        egress_policy=_make_policy(),
+        inner_transport_factory=lambda: httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+        enable_write_capabilities=True,
+    )
+    ctx_no_perm = XExecutionContext(
+        tenant_id="tenant-r2",
+        owner_id="owner-1",
+        written_permission_attested=False,
+        user_consent_attested=True,
+        read_scope_granted=True,
+        write_scope_granted=True,
+    )
+    with pytest.raises(XProviderError) as err_perm:
+        await provider_rw.execute_write(XCapability.WRITE_CREATE_POST, {"text": "hi"}, ctx_no_perm)
+    assert err_perm.value.code == XErrorCode.BLOCKED_POLICY
+
+    ctx_no_consent = XExecutionContext(
+        tenant_id="tenant-r2",
+        owner_id="owner-1",
+        written_permission_attested=True,
+        user_consent_attested=False,
+        read_scope_granted=True,
+        write_scope_granted=True,
+    )
+    with pytest.raises(XProviderError) as err_consent:
+        await provider_rw.execute_write(XCapability.WRITE_CREATE_POST, {"text": "hi"}, ctx_no_consent)
+    assert err_consent.value.code == XErrorCode.BLOCKED_POLICY
+
+    # 4. P2-5: Post-request run fence check in verify_session
+    fence_calls = 0
+
+    class _PostStaleCtx(XExecutionContext):
+        def check_run_fence(self) -> None:
+            nonlocal fence_calls
+            fence_calls += 1
+            if fence_calls >= 2:
+                raise XProviderError(XErrorCode.STALE_RUN_FENCE, "lease superseded mid-verify")
+
+    async def fake_user(self: Any) -> Any:
+        return SimpleNamespace(id="9007199254740993", screen_name="alice_dev")
+
+    monkeypatch.setattr(twikit.Client, "user", fake_user)
+    post_stale_ctx = _PostStaleCtx(
+        tenant_id="tenant-r2",
+        owner_id="owner-1",
+        written_permission_attested=True,
+        user_consent_attested=True,
+        read_scope_granted=True,
+    )
+    with pytest.raises(XProviderError) as err_fence:
+        await provider_rw.verify_session(post_stale_ctx)
+    assert err_fence.value.code == XErrorCode.STALE_RUN_FENCE
+    assert fence_calls == 2

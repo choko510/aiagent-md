@@ -27,7 +27,7 @@ from aiagent_connectors.x_v2.contracts import (
     XResearchQuery,
 )
 from aiagent_connectors.x_v2.port import XProviderPort
-from aiagent_connectors.x_v2.sentinel_transport import SentinelEgressPolicy
+from aiagent_connectors.x_v2.sentinel_transport import SentinelEgressPolicy, SentinelHttpxTransport
 from aiagent_connectors.x_v2.twscrape_adapter import (
     InMemorySingleAccountPool,
     SentinelBoundAccount,
@@ -41,6 +41,7 @@ from aiagent_connectors.x_v2.twscrape_adapter import (
     make_synthetic_username,
     map_twscrape_exception,
 )
+from aiagent_core.logging import redact as redact_core_secrets
 from twscrape.http import ConnectError, HttpStatusError, NetworkError, Response
 from twscrape.models import (
     Media,
@@ -57,7 +58,7 @@ from twscrape.models import (
     UserParseError,
     UserRef,
 )
-from twscrape.queue_client import GqlFeaturesOutdatedError, QueueClient, XClIdGenStore
+from twscrape.queue_client import AbortReqError, GqlFeaturesOutdatedError, QueueClient, XClIdGenStore
 from twscrape.xclid import XClIdGen, XClIdParseError
 
 _COOKIE_SENTINEL = "_"
@@ -462,11 +463,13 @@ async def test_tenant_isolation_and_xclid_store_cleanup() -> None:
 
     assert len(seen_pools) == 2
     assert seen_pools[0] is not seen_pools[1]
-    assert seen_pools[0].account.username == "t_alpha_u1"
-    assert seen_pools[1].account.username == "t_beta_u2"
+    u_a = seen_pools[0].account.username
+    u_b = seen_pools[1].account.username
+    assert u_a.startswith("t_") and u_b.startswith("t_")
+    assert u_a != u_b
     # Both synthetic usernames must be evicted from XClIdGenStore.items after execution
-    assert "t_alpha_u1" not in XClIdGenStore.items
-    assert "t_beta_u2" not in XClIdGenStore.items
+    assert u_a not in XClIdGenStore.items
+    assert u_b not in XClIdGenStore.items
 
 
 # ---------------------------------------------------------------------------
@@ -513,8 +516,11 @@ async def test_sentinel_egress_blocks_disallowed_hosts_on_account_and_xclid() ->
             await clt.get("https://x.com/redirect-evil")
         assert err_redir.value.code == XErrorCode.SENTINEL_DENIED
 
-    # 2. twscrape.xclid._make_client scoped via _scoped_xclid_client routes through Sentinel
-    orig_xclid_make_client = tws_xclid._make_client
+    # 2. twscrape.xclid._make_client is permanently bound to Sentinel (ContextVar-backed) and fails closed unbound
+    with pytest.raises(XProviderError) as err_unbound:
+        tws_xclid._make_client()
+    assert err_unbound.value.code == XErrorCode.SENTINEL_DENIED
+
     deny_policy = SentinelEgressPolicy(permit_verifier=lambda t, m, h, p: False)
     async with _scoped_xclid_client(
         policy=deny_policy,
@@ -523,21 +529,25 @@ async def test_sentinel_egress_blocks_disallowed_hosts_on_account_and_xclid() ->
         sentinel_forward_proxy_url=None,
         timeout_s=5.0,
     ):
-        assert tws_xclid._make_client is not orig_xclid_make_client
         with pytest.raises(XProviderError) as err_xclid:
             await XClIdGen.create(cookies={"auth_token": "tok", "ct0": "csrf"})
         assert err_xclid.value.code == XErrorCode.SENTINEL_DENIED
-    # Original function must be restored after context exit
-    assert tws_xclid._make_client is orig_xclid_make_client
 
-    # 3. Optional sentinel_forward_proxy_url mode still enforces SentinelEgressPolicy before CurlClient
+    # ContextVar is reset after context exit -> fails closed again
+    with pytest.raises(XProviderError) as err_unbound_after:
+        tws_xclid._make_client()
+    assert err_unbound_after.value.code == XErrorCode.SENTINEL_DENIED
+
+    # 3. Optional sentinel_forward_proxy_url routes through httpx + SentinelHttpxTransport (never CurlClient)
     proxy_clt = SentinelTwscrapeHttpClient(
         policy=policy,
         tenant_id="t_sent",
         sentinel_forward_proxy_url="http://127.0.0.1:8888",
     )
     try:
-        assert proxy_clt.backend == "curl"
+        assert proxy_clt.backend == "httpx"
+        assert isinstance(proxy_clt._client._transport, SentinelHttpxTransport)
+        assert isinstance(proxy_clt._client._transport._inner, httpx.AsyncHTTPTransport)
         with pytest.raises(XProviderError) as err_proxy:
             await proxy_clt.get("https://evil.example.com/blocked")
         assert err_proxy.value.code == XErrorCode.SENTINEL_DENIED
@@ -897,3 +907,161 @@ async def test_budget_max_posts_enforced() -> None:
     assert len(res.posts) == 2
     assert res.coverage.partial is True
     assert res.coverage.truncated_reason == "max_posts_reached"
+
+@pytest.mark.asyncio
+async def test_p0_1_forward_proxy_enforces_redirects_byte_cap_twimg_stripping_and_audit_log() -> None:
+    seen_twimg_headers: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "abs.twimg.com":
+            seen_twimg_headers.update({k.lower(): v for k, v in request.headers.items()})
+            return httpx.Response(200, content=b"ok")
+        if request.url.path == "/redirect-evil":
+            return httpx.Response(302, headers={"location": "https://evil.example.com/steal"})
+        if request.url.path == "/huge":
+            return httpx.Response(200, content=b"a" * 512)
+        return httpx.Response(200, json={"ok": True})
+
+    policy = SentinelEgressPolicy(max_response_bytes=128, permit_verifier=lambda t, m, h, p: True)
+    clt = SentinelTwscrapeHttpClient(
+        policy=policy,
+        tenant_id="t_p01",
+        headers={"authorization": "Bearer secret_tok", "x-csrf-token": "secret_ct0"},
+        cookies={"auth_token": "tok_p01", "ct0": "ct0_p01"},
+        inner_transport=httpx.MockTransport(handler),
+        sentinel_forward_proxy_url="http://127.0.0.1:8888",
+    )
+    try:
+        assert clt.backend == "httpx"
+        # .twimg.com strips sensitive headers
+        resp = await clt.get("https://abs.twimg.com/main.js")
+        assert resp.status_code == 200
+        assert "authorization" not in seen_twimg_headers
+        assert "x-csrf-token" not in seen_twimg_headers
+        assert "cookie" not in seen_twimg_headers
+
+        # Redirect to disallowed host is blocked
+        with pytest.raises(XProviderError) as err_r:
+            await clt.get("https://x.com/redirect-evil")
+        assert err_r.value.code == XErrorCode.SENTINEL_DENIED
+
+        # Byte cap enforced
+        with pytest.raises(XProviderError) as err_b:
+            await clt.get("https://x.com/huge")
+        assert err_b.value.code == XErrorCode.BUDGET_EXCEEDED
+
+        # Audit log recorded all hops
+        assert len(policy.audit_log) >= 3
+    finally:
+        await clt.aclose()
+
+
+def test_p0_2_xclid_challenge_and_abort_req_waf_classification() -> None:
+    cap = XCapability.SEARCH_POSTS
+
+    # XClIdParseError with cloudflare/challenge/captcha -> CHALLENGE_OR_CAPTCHA (never PROVIDER_CHANGED)
+    for msg in (
+        "Failed to parse xclid: Cloudflare challenge page",
+        "CAPTCHA verification required",
+        "Challenge interstitial returned",
+    ):
+        mapped = map_twscrape_exception(XClIdParseError(msg), capability=cap)
+        assert mapped.code == XErrorCode.CHALLENGE_OR_CAPTCHA
+        assert mapped.allow_provider_fallback is False
+
+    # AbortReqError WAF/HTML 403/401/429 blocks never downgrade to UPSTREAM_ERROR or allow failover
+    for exc, expected_code in (
+        (AbortReqError("HTTP 403 Forbidden HTML response"), XErrorCode.FORBIDDEN),
+        (AbortReqError("Request blocked by WAF"), XErrorCode.FORBIDDEN),
+        (AbortReqError("HTTP 401 session invalid"), XErrorCode.NEEDS_REAUTH),
+        (AbortReqError("HTTP 429 Too Many Requests"), XErrorCode.RATE_LIMITED),
+    ):
+        mapped = map_twscrape_exception(exc, capability=cap)
+        assert mapped.code == expected_code
+        assert mapped.allow_provider_fallback is False
+
+
+@pytest.mark.asyncio
+async def test_p1_2_twscrape_secret_redaction_repr_and_register_secret() -> None:
+    cap = XCapability.SEARCH_POSTS
+    leaky = RuntimeError(
+        "Failed headers: auth_token=my_auth_val_123; ct0=my_ct0_val_456 "
+        "x-csrf-token: csrf_val_789 cookie: sess_val_111 authorization: Bearer bearer_val_222"
+    )
+    mapped = map_twscrape_exception(leaky, capability=cap)
+    for secret in ("my_auth_val_123", "my_ct0_val_456", "csrf_val_789", "sess_val_111", "bearer_val_222"):
+        assert secret not in mapped.message
+
+    acc = SentinelBoundAccount(
+        username="t_repr_test",
+        password="super_secret_password",  # noqa: S106
+        email="user@example.com",
+        email_password="super_secret_email_pwd",  # noqa: S106
+        user_agent="@chrome",
+        active=True,
+        cookies={"auth_token": "cookie_auth_secret", "ct0": "cookie_ct0_secret"},
+        headers={"authorization": "Bearer hdr_secret"},
+        tenant_id="t_repr",
+    )
+    rep = repr(acc)
+    for leaked in (
+        "super_secret_password",
+        "super_secret_email_pwd",
+        "cookie_auth_secret",
+        "cookie_ct0_secret",
+        "hdr_secret",
+    ):
+        assert leaked not in rep
+
+    unique_auth = "tws_auth_reg_secret_9911"
+    unique_ct0 = "tws_ct0_reg_secret_8822"
+    provider = TwscrapeProvider(
+        credential_resolver=lambda _ctx: {"auth_token": unique_auth, "ct0": unique_ct0},
+    )
+    creds = await provider._resolve_credentials(_make_ctx())
+    assert creds is not None
+    redacted = redact_core_secrets(f"log auth={unique_auth} ct0={unique_ct0}")
+    assert unique_auth not in redacted
+    assert unique_ct0 not in redacted
+
+
+@pytest.mark.asyncio
+async def test_p1_4_p2_3_concurrent_xclid_contextvar_collision_free_username_and_noop_telemetry() -> None:
+    # 1. Telemetry capture & flush are no-ops
+    harden_twscrape_runtime()
+    assert tws_telemetry.capture("test_event", {"a": 1}) is None
+    assert tws_telemetry.flush() is None
+
+    # 2. Collision-free synthetic usernames across delimiter-ambiguous inputs & repeated calls
+    u1 = make_synthetic_username("a_b", "c")
+    u2 = make_synthetic_username("a", "b_c")
+    assert u1.split("_")[1] != u2.split("_")[1]  # Distinct SHA-256 prefixes
+    u_same_1 = make_synthetic_username("t1", "u1")
+    u_same_2 = make_synthetic_username("t1", "u1")
+    assert u_same_1 != u_same_2  # Distinct per-invocation uuid4 nonce
+
+    # 3. Concurrent _scoped_xclid_client tasks execute in parallel without global lock serialization
+    both_entered = asyncio.Event()
+    entered_count = 0
+
+    async def _task(tenant: str) -> str:
+        nonlocal entered_count
+        pol = SentinelEgressPolicy(permit_verifier=lambda t, m, h, p: True)
+        async with _scoped_xclid_client(
+            policy=pol,
+            tenant_id=tenant,
+            inner_transport_factory=lambda: httpx.MockTransport(lambda req: httpx.Response(200)),
+            sentinel_forward_proxy_url=None,
+            timeout_s=5.0,
+        ):
+            entered_count += 1
+            if entered_count == 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+            clt = tws_xclid._make_client()
+            assert isinstance(clt, SentinelTwscrapeHttpClient)
+            await clt.aclose()
+            return clt._tenant_id
+
+    t_a, t_b = await asyncio.gather(_task("tenant_one"), _task("tenant_two"))
+    assert (t_a, t_b) == ("tenant_one", "tenant_two")

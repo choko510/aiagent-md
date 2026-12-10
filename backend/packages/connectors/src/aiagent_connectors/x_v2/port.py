@@ -61,7 +61,7 @@ class _CircuitState:
 
 
 class CapabilityCircuitBreaker:
-    """Per-(provider, capability) circuit breaker and health tracker (R1 / R9)."""
+    """Per-(tenant, provider, capability) circuit breaker and health tracker (R1 / R9)."""
 
     def __init__(
         self,
@@ -73,32 +73,44 @@ class CapabilityCircuitBreaker:
         self._failure_threshold = failure_threshold
         self._cooldown_s = cooldown_s
         self._clock = clock
-        self._states: dict[tuple[XProviderId, XCapability], _CircuitState] = {}
+        self._states: dict[tuple[str, XProviderId, XCapability], _CircuitState] = {}
 
-    def _get(self, provider_id: XProviderId, capability: XCapability) -> _CircuitState:
-        key = (provider_id, capability)
+    def _get(
+        self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global"
+    ) -> _CircuitState:
+        key = (tenant_id, provider_id, capability)
         st = self._states.get(key)
         if st is None:
             st = _CircuitState()
             self._states[key] = st
         return st
 
-    def is_open(self, provider_id: XProviderId, capability: XCapability) -> bool:
-        st = self._get(provider_id, capability)
+    def is_open(
+        self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global"
+    ) -> bool:
+        st = self._get(provider_id, capability, tenant_id=tenant_id)
         if st.health == XCapabilityHealth.DISABLED:
             return True
         return bool(st.opened_until > 0.0 and self._clock() < st.opened_until)
 
-    def record_success(self, provider_id: XProviderId, capability: XCapability) -> None:
-        st = self._get(provider_id, capability)
+    def record_success(
+        self, provider_id: XProviderId, capability: XCapability, tenant_id: str = "global"
+    ) -> None:
+        st = self._get(provider_id, capability, tenant_id=tenant_id)
         st.consecutive_failures = 0
         st.opened_until = 0.0
         st.last_error_code = None
         if st.health != XCapabilityHealth.DISABLED:
             st.health = XCapabilityHealth.HEALTHY
 
-    def record_failure(self, provider_id: XProviderId, capability: XCapability, code: XErrorCode) -> None:
-        st = self._get(provider_id, capability)
+    def record_failure(
+        self,
+        provider_id: XProviderId,
+        capability: XCapability,
+        code: XErrorCode,
+        tenant_id: str = "global",
+    ) -> None:
+        st = self._get(provider_id, capability, tenant_id=tenant_id)
         st.consecutive_failures += 1
         st.last_error_code = code.value
         if code in {XErrorCode.PROVIDER_CHANGED, XErrorCode.PARSE_ERROR}:
@@ -110,16 +122,25 @@ class CapabilityCircuitBreaker:
         else:
             st.health = XCapabilityHealth.DEGRADED
 
-    def set_health(self, provider_id: XProviderId, capability: XCapability, health: XCapabilityHealth) -> None:
-        st = self._get(provider_id, capability)
+    def set_health(
+        self,
+        provider_id: XProviderId,
+        capability: XCapability,
+        health: XCapabilityHealth,
+        tenant_id: str = "global",
+    ) -> None:
+        st = self._get(provider_id, capability, tenant_id=tenant_id)
         st.health = health
 
     def health_map(
-        self, provider_id: XProviderId, capabilities: frozenset[XCapability]
+        self,
+        provider_id: XProviderId,
+        capabilities: frozenset[XCapability],
+        tenant_id: str = "global",
     ) -> dict[str, XCapabilityHealth]:
         out: dict[str, XCapabilityHealth] = {}
         for cap in sorted(capabilities, key=lambda c: c.value):
-            st = self._states.get((provider_id, cap))
+            st = self._states.get((tenant_id, provider_id, cap))
             out[cap.value] = st.health if st is not None else XCapabilityHealth.HEALTHY
         return out
 
@@ -220,11 +241,11 @@ class XProviderRegistry:
             return frozenset()
         return provider.supported_capabilities()
 
-    def capability_matrix(self) -> dict[str, dict[str, str]]:
+    def capability_matrix(self, tenant_id: str = "global") -> dict[str, dict[str, str]]:
         matrix: dict[str, dict[str, str]] = {}
         for pid, provider in self._providers.items():
             caps = provider.supported_capabilities()
-            health = self.circuit_breaker.health_map(pid, caps)
+            health = self.circuit_breaker.health_map(pid, caps, tenant_id=tenant_id)
             matrix[pid] = {cap.value: health[cap.value].value for cap in sorted(caps, key=lambda c: c.value)}
         return matrix
 
@@ -337,7 +358,7 @@ class XProviderRouter:
 
             self._assert_policy_gates(provider, query, ctx)
 
-            if self._registry.circuit_breaker.is_open(pid, query.capability):
+            if self._registry.circuit_breaker.is_open(pid, query.capability, tenant_id=ctx.tenant_id):
                 last_error = XProviderError(
                     XErrorCode.CIRCUIT_OPEN,
                     f"Circuit open for {pid}:{query.capability.value}",
@@ -356,7 +377,9 @@ class XProviderRouter:
                     timeout=query.budget.timeout_s,
                 )
             except TimeoutError as exc:
-                self._registry.circuit_breaker.record_failure(pid, query.capability, XErrorCode.TIMEOUT)
+                self._registry.circuit_breaker.record_failure(
+                    pid, query.capability, XErrorCode.TIMEOUT, tenant_id=ctx.tenant_id
+                )
                 raise XProviderError(
                     XErrorCode.TIMEOUT,
                     f"X provider {pid} timed out after {query.budget.timeout_s}s",
@@ -375,7 +398,9 @@ class XProviderRouter:
                 if exc.code == XErrorCode.RATE_LIMITED:
                     self._registry.rate_budget.record_upstream_rate_limit(ctx.tenant_id, pid)
                 elif exc.code in {XErrorCode.PROVIDER_CHANGED, XErrorCode.PARSE_ERROR, XErrorCode.UPSTREAM_ERROR}:
-                    self._registry.circuit_breaker.record_failure(pid, query.capability, exc.code)
+                    self._registry.circuit_breaker.record_failure(
+                        pid, query.capability, exc.code, tenant_id=ctx.tenant_id
+                    )
 
                 # Strict no-bypass rule: NEVER fail over on 403/429/auth/policy/captcha/write errors!
                 if (
@@ -388,7 +413,7 @@ class XProviderRouter:
                 continue
 
             ctx.check_run_fence()
-            self._registry.circuit_breaker.record_success(pid, query.capability)
+            self._registry.circuit_breaker.record_success(pid, query.capability, tenant_id=ctx.tenant_id)
             return result
 
         if last_error is not None:
@@ -430,6 +455,14 @@ class OfficialXApiV2Provider:
         return frozenset({XCapability.SESSION_VERIFY, XCapability.SEARCH_POSTS})
 
     async def verify_session(self, ctx: XExecutionContext) -> XConnectionStatus:
+        ctx.check_run_fence()
+        if ctx.is_cancelled():
+            raise XProviderError(
+                XErrorCode.CANCELLED,
+                "Official X API session verification cancelled",
+                provider_id="official_x_api",
+                capability=XCapability.SESSION_VERIFY,
+            )
         if not ctx.credential_ref:
             return XConnectionStatus(
                 provider_id="official_x_api",
@@ -445,6 +478,14 @@ class OfficialXApiV2Provider:
         )
 
     async def execute(self, query: XResearchQuery, ctx: XExecutionContext) -> XQueryResult:
+        ctx.check_run_fence()
+        if ctx.is_cancelled():
+            raise XProviderError(
+                XErrorCode.CANCELLED,
+                "Official X API execution cancelled",
+                provider_id="official_x_api",
+                capability=query.capability,
+            )
         if query.capability == XCapability.SESSION_VERIFY:
             await self.verify_session(ctx)
             return XQueryResult(
@@ -483,6 +524,14 @@ class OfficialXApiV2Provider:
         raw_payload = self._transport_fetch(query, ctx)
         if hasattr(raw_payload, "__await__"):
             raw_payload = await raw_payload
+        ctx.check_run_fence()
+        if ctx.is_cancelled():
+            raise XProviderError(
+                XErrorCode.CANCELLED,
+                "Official X API execution cancelled",
+                provider_id="official_x_api",
+                capability=query.capability,
+            )
 
         retrieved_at = datetime.now(UTC).isoformat()
         data_items = raw_payload.get("data", []) if isinstance(raw_payload, dict) else []

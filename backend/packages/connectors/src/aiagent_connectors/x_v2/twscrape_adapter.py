@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import os
 import re
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 # Enforce hardened environment BEFORE importing twscrape so telemetry is disabled at import time.
 os.environ["TWS_TELEMETRY"] = "0"
@@ -31,14 +33,16 @@ os.environ["DO_NOT_TRACK"] = "1"
 import httpx
 import twscrape.models as _twscrape_models
 import twscrape.queue_client as _twscrape_queue_client
+import twscrape.telemetry as _twscrape_telemetry
 import twscrape.xclid as _twscrape_xclid
+from aiagent_core.logging import redact as _redact_registered_secrets
+from aiagent_core.logging import register_secret
 from twscrape import API, Account, AccountsPool
 from twscrape.account import TOKEN as _TWS_BEARER_TOKEN
 from twscrape.account import has_required_cookies
 from twscrape.accounts_pool import AccountInfo, NoAccountError
 from twscrape.http import (
     ConnectError,
-    CurlClient,
     HttpClient,
     HttpMethod,
     HttpStatusError,
@@ -108,9 +112,31 @@ TWSCRAPE_SUPPORTED_CAPABILITIES: frozenset[XCapability] = frozenset(
     }
 )
 
-_XCLID_CLIENT_LOCK = asyncio.Lock()
 _VOLUME_RE = re.compile(r"([\d,.]+)\s*([KMBkmb])?")
 _COOKIE_ONLY_SENTINEL = "_"
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(auth_token|ct0|x-csrf-token|cookie|authorization)\b(\s*[=:]\s*)(?:Bearer\s+)?['\"]?[^\s;,'\"\r\n]+['\"]?"
+)
+
+
+def _sanitize_twscrape_message(message: str) -> str:
+    """Redact sensitive header/cookie values and registered secrets from error messages."""
+    sanitized = _redact_registered_secrets(message)
+    return _SECRET_KV_RE.sub(r"\1\2[REDACTED]", sanitized)
+
+
+@dataclass(frozen=True)
+class _XClIdClientContext:
+    policy: SentinelEgressPolicy
+    tenant_id: str
+    inner_transport_factory: Callable[[], httpx.AsyncBaseTransport] | None
+    sentinel_forward_proxy_url: str | None
+    timeout_s: float | None
+
+
+_XCLID_CLIENT_CTX: contextvars.ContextVar[_XClIdClientContext | None] = contextvars.ContextVar(
+    "_xclid_client_ctx", default=None
+)
 
 
 def _noop_write_dump(kind: str, e: Exception, x: dict[str, Any], obj: dict[str, Any]) -> None:
@@ -123,12 +149,50 @@ def _noop_dump_rep(rep: Response) -> None:
     _ = rep
 
 
+def _noop_telemetry_capture(event: str, properties: dict[str, Any] | None = None) -> None:
+    """Neutralized replacement for twscrape.telemetry.capture."""
+    _ = (event, properties)
+
+
+def _noop_telemetry_flush() -> None:
+    """Neutralized replacement for twscrape.telemetry.flush."""
+    return None
+
+
+def _sentinel_xclid_make_client(
+    proxy: str | None = None,
+    cookies: dict[str, str] | None = None,
+) -> HttpClient:
+    """ContextVar-backed twscrape.xclid._make_client wrapper; fails closed when no Sentinel context is bound."""
+    _ = proxy
+    ctx = _XCLID_CLIENT_CTX.get()
+    if ctx is None:
+        raise _SentinelAbortError(
+            XErrorCode.SENTINEL_DENIED,
+            "twscrape xclid client requested without an active Sentinel egress context (fail-closed)",
+            provider_id=TWSCRAPE_PROVIDER_ID,
+        )
+    inner = ctx.inner_transport_factory() if ctx.inner_transport_factory is not None else None
+    return SentinelTwscrapeHttpClient(
+        policy=ctx.policy,
+        tenant_id=ctx.tenant_id,
+        headers={"user-agent": "@chrome"},
+        cookies=dict(cookies or {}),
+        inner_transport=inner,
+        sentinel_forward_proxy_url=ctx.sentinel_forward_proxy_url,
+        timeout_s=ctx.timeout_s,
+    )
+
+
 def harden_twscrape_runtime() -> None:
-    """Idempotently disable PostHog telemetry and neutralize all /tmp/twscrape disk dumps."""
+    """Idempotently disable PostHog telemetry, neutralize disk dumps, and bind xclid to Sentinel."""
     os.environ["TWS_TELEMETRY"] = "0"
     os.environ["DO_NOT_TRACK"] = "1"
     _twscrape_models._write_dump = _noop_write_dump
     _twscrape_queue_client.dump_rep = _noop_dump_rep
+    _twscrape_telemetry.capture = _noop_telemetry_capture
+    _twscrape_telemetry.flush = _noop_telemetry_flush
+    _twscrape_xclid._make_client = _sentinel_xclid_make_client
 
 
 # Apply hardening immediately on module import.
@@ -215,79 +279,41 @@ class SentinelTwscrapeHttpClient(HttpClient):  # type: ignore[misc]
         ua_string, _ = _resolve_browser(resolved_headers.get("user-agent"), seed=seed)
         resolved_headers["user-agent"] = ua_string
 
-        self._curl_client: CurlClient | None = None
-        self._client: httpx.AsyncClient | None = None
-
-        if sentinel_forward_proxy_url:
-            self.backend = "curl"
-            self._curl_client = CurlClient(proxy=sentinel_forward_proxy_url, headers=resolved_headers)
-            for name, value in (cookies or {}).items():
-                self._curl_client.cookies.set(name, value, domain=".x.com")
+        self.backend = "httpx"
+        if inner_transport is not None:
+            base_inner: httpx.AsyncBaseTransport = inner_transport
+        elif sentinel_forward_proxy_url:
+            base_inner = httpx.AsyncHTTPTransport(proxy=sentinel_forward_proxy_url, retries=0)
         else:
-            self.backend = "httpx"
-            base_inner = inner_transport if inner_transport is not None else httpx.AsyncHTTPTransport(retries=0)
-            sentinel_transport = SentinelHttpxTransport(
-                base_inner,
-                policy,
-                provider_id=TWSCRAPE_PROVIDER_ID,
-                tenant_id=tenant_id,
-            )
-            effective_timeout = min(timeout_s, policy.max_timeout_s) if timeout_s is not None else policy.max_timeout_s
-            self._client = httpx.AsyncClient(
-                transport=sentinel_transport,
-                headers=resolved_headers,
-                follow_redirects=True,
-                timeout=effective_timeout,
-            )
-            for name, value in (cookies or {}).items():
-                self._client.cookies.set(name, value, domain=".x.com")
+            base_inner = httpx.AsyncHTTPTransport(retries=0)
+        sentinel_transport = SentinelHttpxTransport(
+            base_inner,
+            policy,
+            provider_id=TWSCRAPE_PROVIDER_ID,
+            tenant_id=tenant_id,
+        )
+        effective_timeout = min(timeout_s, policy.max_timeout_s) if timeout_s is not None else policy.max_timeout_s
+        self._client = httpx.AsyncClient(
+            transport=sentinel_transport,
+            headers=resolved_headers,
+            follow_redirects=True,
+            timeout=effective_timeout,
+        )
+        for name, value in (cookies or {}).items():
+            self._client.cookies.set(name, value, domain=".x.com")
 
     @property
     def cookies(self) -> Any:
-        if self._curl_client is not None:
-            return self._curl_client.cookies
-        assert self._client is not None
         return self._client.cookies
 
     @property
     def headers(self) -> Any:
-        if self._curl_client is not None:
-            return self._curl_client.headers
-        assert self._client is not None
         return self._client.headers
 
     async def request(self, method: HttpMethod, url: str, **kwargs: Any) -> Response:
         if self._page_tracker is not None:
             self._page_tracker.record_request(url)
 
-        if self._curl_client is not None:
-            try:
-                host, path = self._policy.validate_url(
-                    url,
-                    method,
-                    provider_id=TWSCRAPE_PROVIDER_ID,
-                    tenant_id=self._tenant_id,
-                )
-                await self._policy.verify_permit(
-                    tenant_id=self._tenant_id,
-                    provider_id=TWSCRAPE_PROVIDER_ID,
-                    method=method.upper(),
-                    host=host,
-                    path=path,
-                )
-            except XProviderError as exc:
-                raise _SentinelAbortError(
-                    exc.code,
-                    exc.message,
-                    provider_id=exc.provider_id or TWSCRAPE_PROVIDER_ID,
-                    capability=exc.capability,
-                    http_status=exc.http_status,
-                    rate_limit_reset=exc.rate_limit_reset,
-                    retryable=exc.retryable,
-                ) from exc
-            return cast(Response, await self._curl_client.request(method, url, **kwargs))
-
-        assert self._client is not None
         try:
             raw_resp = await self._client.request(method, url, **kwargs)
             return Response(raw_resp)
@@ -307,10 +333,7 @@ class SentinelTwscrapeHttpClient(HttpClient):  # type: ignore[misc]
             raise NetworkError(str(exc)) from exc
 
     async def aclose(self) -> None:
-        if self._curl_client is not None:
-            await self._curl_client.aclose()
-        if self._client is not None:
-            await self._client.aclose()
+        await self._client.aclose()
 
 
 @dataclass
@@ -325,6 +348,12 @@ class SentinelBoundAccount(Account):  # type: ignore[misc]
     sentinel_forward_proxy_url: str | None = field(default=None, repr=False, compare=False)
     timeout_s: float | None = field(default=None, repr=False, compare=False)
     page_tracker: _PageBudgetTracker | None = field(default=None, repr=False, compare=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"SentinelBoundAccount(username={self.username!r}, "
+            f"active={self.active!r}, tenant_id={self.tenant_id!r})"
+        )
 
     def make_client(self, proxy: str | None = None) -> HttpClient:
         # Ignore arbitrary proxy overrides; only explicit sentinel_forward_proxy_url is permitted.
@@ -354,8 +383,9 @@ class SentinelBoundAccount(Account):  # type: ignore[misc]
 
 
 def make_synthetic_username(tenant_id: str, owner_id: str) -> str:
-    """Construct a tenant/owner-scoped synthetic username for RAM-only account isolation."""
-    return f"t_{tenant_id}_{owner_id}"
+    """Construct a collision-free, per-invocation tenant/owner synthetic username for RAM-only isolation."""
+    digest = hashlib.sha256(f"{len(tenant_id)}:{tenant_id}:{owner_id}".encode()).hexdigest()[:16]
+    return f"t_{digest}_{uuid.uuid4().hex[:8]}"
 
 
 class InMemorySingleAccountPool(AccountsPool):  # type: ignore[misc]
@@ -524,31 +554,21 @@ async def _scoped_xclid_client(
     sentinel_forward_proxy_url: str | None,
     timeout_s: float | None,
 ) -> AsyncIterator[None]:
-    """Scope twscrape.xclid._make_client under an async lock so XClIdGen.create() routes through Sentinel."""
-    async with _XCLID_CLIENT_LOCK:
-        original_make_client = _twscrape_xclid._make_client
-
-        def _sentinel_xclid_make_client(
-            proxy: str | None = None,
-            cookies: dict[str, str] | None = None,
-        ) -> HttpClient:
-            _ = proxy
-            inner = inner_transport_factory() if inner_transport_factory is not None else None
-            return SentinelTwscrapeHttpClient(
-                policy=policy,
-                tenant_id=tenant_id,
-                headers={"user-agent": "@chrome"},
-                cookies=dict(cookies or {}),
-                inner_transport=inner,
-                sentinel_forward_proxy_url=sentinel_forward_proxy_url,
-                timeout_s=timeout_s,
-            )
-
-        _twscrape_xclid._make_client = _sentinel_xclid_make_client
-        try:
-            yield
-        finally:
-            _twscrape_xclid._make_client = original_make_client
+    """Bind a ContextVar Sentinel egress context so concurrent XClIdGen.create() calls route through Sentinel."""
+    harden_twscrape_runtime()
+    token = _XCLID_CLIENT_CTX.set(
+        _XClIdClientContext(
+            policy=policy,
+            tenant_id=tenant_id,
+            inner_transport_factory=inner_transport_factory,
+            sentinel_forward_proxy_url=sentinel_forward_proxy_url,
+            timeout_s=timeout_s,
+        )
+    )
+    try:
+        yield
+    finally:
+        _XCLID_CLIENT_CTX.reset(token)
 
 
 def _dt_to_utc_iso(value: datetime | None) -> str | None:
@@ -882,20 +902,21 @@ def map_twscrape_exception(
     capability: XCapability,
     partial_result: XQueryResult | None = None,
 ) -> XProviderError:
-    """Map twscrape/httpx/pool exceptions to normalized XProviderError taxonomy."""
+    """Map twscrape/httpx/pool exceptions to normalized XProviderError taxonomy without leaking secrets."""
     if isinstance(exc, XProviderError):
-        if partial_result is not None and exc.partial_result is None:
-            return XProviderError(
-                exc.code,
-                exc.message,
-                provider_id=exc.provider_id or TWSCRAPE_PROVIDER_ID,
-                capability=exc.capability or capability,
-                http_status=exc.http_status,
-                rate_limit_reset=exc.rate_limit_reset,
-                retryable=exc.retryable,
-                partial_result=partial_result,
-            )
-        return exc
+        clean_msg = _sanitize_twscrape_message(exc.message)
+        if clean_msg == exc.message and not (partial_result is not None and exc.partial_result is None):
+            return exc
+        return XProviderError(
+            exc.code,
+            clean_msg,
+            provider_id=exc.provider_id or TWSCRAPE_PROVIDER_ID,
+            capability=exc.capability or capability,
+            http_status=exc.http_status,
+            rate_limit_reset=exc.rate_limit_reset,
+            retryable=exc.retryable,
+            partial_result=exc.partial_result if exc.partial_result is not None else partial_result,
+        )
 
     if isinstance(exc, asyncio.CancelledError):
         return XProviderError(
@@ -906,10 +927,12 @@ def map_twscrape_exception(
             partial_result=partial_result,
         )
 
+    safe_msg = _sanitize_twscrape_message(str(exc))
+
     if isinstance(exc, TimeoutError):
         return XProviderError(
             XErrorCode.TIMEOUT,
-            f"twscrape execution timed out: {exc}",
+            f"twscrape execution timed out: {safe_msg}",
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
             retryable=True,
@@ -921,7 +944,7 @@ def map_twscrape_exception(
         if exc.reason == "rate_limited":
             return XProviderError(
                 XErrorCode.RATE_LIMITED,
-                str(exc),
+                safe_msg,
                 provider_id=TWSCRAPE_PROVIDER_ID,
                 capability=capability,
                 http_status=429,
@@ -932,7 +955,7 @@ def map_twscrape_exception(
         if exc.reason == "restricted":
             return XProviderError(
                 XErrorCode.ACCOUNT_SUSPENDED,
-                str(exc),
+                safe_msg,
                 provider_id=TWSCRAPE_PROVIDER_ID,
                 capability=capability,
                 partial_result=partial_result,
@@ -949,7 +972,7 @@ def map_twscrape_exception(
                 status = 401
             return XProviderError(
                 code,
-                str(exc),
+                safe_msg,
                 provider_id=TWSCRAPE_PROVIDER_ID,
                 capability=capability,
                 http_status=status,
@@ -957,7 +980,7 @@ def map_twscrape_exception(
             )
         return XProviderError(
             XErrorCode.LOGIN_REQUIRED,
-            str(exc),
+            safe_msg,
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
             partial_result=partial_result,
@@ -966,7 +989,7 @@ def map_twscrape_exception(
     if isinstance(exc, NoAccountError):
         return XProviderError(
             XErrorCode.LOGIN_REQUIRED,
-            str(exc),
+            safe_msg,
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
             partial_result=partial_result,
@@ -975,16 +998,34 @@ def map_twscrape_exception(
     if isinstance(exc, (ParseError, UserParseError)):
         return XProviderError(
             XErrorCode.PARSE_ERROR,
-            str(exc),
+            safe_msg,
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
             partial_result=partial_result,
         )
 
-    if isinstance(exc, (GqlFeaturesOutdatedError, XClIdParseError)):
+    if isinstance(exc, XClIdParseError):
+        msg_l = str(exc).lower()
+        if "cloudflare" in msg_l or "challenge" in msg_l or "captcha" in msg_l:
+            return XProviderError(
+                XErrorCode.CHALLENGE_OR_CAPTCHA,
+                safe_msg,
+                provider_id=TWSCRAPE_PROVIDER_ID,
+                capability=capability,
+                partial_result=partial_result,
+            )
         return XProviderError(
             XErrorCode.PROVIDER_CHANGED,
-            str(exc),
+            safe_msg,
+            provider_id=TWSCRAPE_PROVIDER_ID,
+            capability=capability,
+            partial_result=partial_result,
+        )
+
+    if isinstance(exc, GqlFeaturesOutdatedError):
+        return XProviderError(
+            XErrorCode.PROVIDER_CHANGED,
+            safe_msg,
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
             partial_result=partial_result,
@@ -993,7 +1034,7 @@ def map_twscrape_exception(
     if isinstance(exc, XClIdAccountError):
         return XProviderError(
             XErrorCode.NEEDS_REAUTH,
-            str(exc),
+            safe_msg,
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
             http_status=401,
@@ -1014,7 +1055,7 @@ def map_twscrape_exception(
             code, retryable = XErrorCode.UPSTREAM_ERROR, bool(status_code and status_code >= 500)
         return XProviderError(
             code,
-            str(exc),
+            safe_msg,
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
             http_status=status_code,
@@ -1024,21 +1065,28 @@ def map_twscrape_exception(
 
     if isinstance(exc, (ApiError, AbortReqError)):
         msg_l = str(exc).lower()
+        http_status: int | None = None
         if "cloudflare" in msg_l or "challenge" in msg_l or "captcha" in msg_l:
             code = XErrorCode.CHALLENGE_OR_CAPTCHA
         elif "(64)" in msg_l or "suspended" in msg_l:
             code = XErrorCode.ACCOUNT_SUSPENDED
-        elif "(32)" in msg_l or "authenticate" in msg_l:
-            code = XErrorCode.NEEDS_REAUTH
-        elif "(88)" in msg_l or "rate limit" in msg_l:
+        elif "(88)" in msg_l or "rate limit" in msg_l or re.search(r"(?<!\d)429(?!\d)", msg_l):
             code = XErrorCode.RATE_LIMITED
+            http_status = 429
+        elif "(32)" in msg_l or "authenticate" in msg_l or re.search(r"(?<!\d)401(?!\d)", msg_l):
+            code = XErrorCode.NEEDS_REAUTH
+            http_status = 401
+        elif "forbidden" in msg_l or "blocked by" in msg_l or re.search(r"(?<!\d)403(?!\d)", msg_l):
+            code = XErrorCode.FORBIDDEN
+            http_status = 403
         else:
             code = XErrorCode.UPSTREAM_ERROR
         return XProviderError(
             code,
-            str(exc),
+            safe_msg,
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
+            http_status=http_status,
             retryable=code in {XErrorCode.RATE_LIMITED, XErrorCode.UPSTREAM_ERROR},
             partial_result=partial_result,
         )
@@ -1046,7 +1094,7 @@ def map_twscrape_exception(
     if isinstance(exc, (NetworkError, ConnectError, httpx.HTTPError)):
         return XProviderError(
             XErrorCode.UPSTREAM_ERROR,
-            str(exc),
+            safe_msg,
             provider_id=TWSCRAPE_PROVIDER_ID,
             capability=capability,
             retryable=True,
@@ -1055,7 +1103,7 @@ def map_twscrape_exception(
 
     return XProviderError(
         XErrorCode.UPSTREAM_ERROR,
-        f"Unexpected twscrape error ({type(exc).__name__}): {exc}",
+        f"Unexpected twscrape error ({type(exc).__name__}): {safe_msg}",
         provider_id=TWSCRAPE_PROVIDER_ID,
         capability=capability,
         partial_result=partial_result,
@@ -1104,11 +1152,17 @@ class TwscrapeProvider:
             raw = await raw
         if raw is None:
             return None
+        creds: TwscrapeCredentials | None = None
         if isinstance(raw, TwscrapeCredentials):
-            return raw
-        if isinstance(raw, dict):
-            return TwscrapeCredentials(cookies=dict(raw))
-        return None
+            creds = raw
+        elif isinstance(raw, dict):
+            creds = TwscrapeCredentials(cookies=dict(raw))
+        if creds is not None:
+            for key in ("auth_token", "ct0"):
+                secret_val = creds.cookies.get(key)
+                if secret_val:
+                    register_secret(secret_val)
+        return creds
 
     def _build_isolated_pool(
         self,

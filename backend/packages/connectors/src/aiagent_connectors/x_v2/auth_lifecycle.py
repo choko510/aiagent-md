@@ -1038,15 +1038,21 @@ class XAccountLifecycleManager:
                 peer = self._get_or_create_record(tenant_id, owner_id, workspace_id, peer_pid)
                 if peer.ct0_conflict_detected:
                     continue
+                peer_write_enabled = False if peer_pid == "twscrape" else grant_write
+                peer_state = (
+                    XConnectionState.CONNECTED_READ_WRITE
+                    if peer_write_enabled
+                    else XConnectionState.CONNECTED_READ_ONLY
+                )
                 peer.connected_account_id = verified_account_id
                 peer.connected_username = verified_status.connected_username
                 peer.credential_ref = vault_entry.credential_ref
                 peer.credential_version = vault_entry.secret_version
                 peer.session_mode = "shared_serialized"
                 peer.read_enabled = True
-                peer.write_enabled = grant_write
+                peer.write_enabled = peer_write_enabled
                 peer.last_validated_at = validated_at
-                peer.state = target_state
+                peer.state = peer_state
                 peer.reason_code = None
 
         self.handoff_service.consume_handoff(handoff_id)
@@ -1088,73 +1094,83 @@ class XAccountLifecycleManager:
                     provider_id=provider_id,
                 )
 
-            self._assert_record_leasable(record, scope=scope)
-            assert record.connected_account_id is not None
-
-            lock = self._lock_for(
-                tenant_id=tenant_id,
-                owner_id=owner_id,
-                workspace_id=workspace_id,
-                connected_account_id=record.connected_account_id,
-                provider_id=provider_id,
-                session_mode=record.session_mode,
-            )
-            await lock.acquire()
-            try:
-                # Re-validate after acquiring single-flight lock (state may have changed while waiting).
+            while True:
                 self._assert_record_leasable(record, scope=scope)
-                active_ref = credential_ref or record.credential_ref
-                if not active_ref:
-                    raise XProviderError(
-                        XErrorCode.LOGIN_REQUIRED,
-                        "Missing credential_ref for active X connection",
-                        provider_id=provider_id,
-                    )
-                if credential_ref is not None and record.credential_ref != credential_ref:
-                    raise XProviderError(
-                        XErrorCode.TENANT_ISOLATION_VIOLATION,
-                        "Requested credential_ref does not match connection binding",
-                        provider_id=provider_id,
-                    )
+                assert record.connected_account_id is not None
+                observed_mode = record.session_mode
+                observed_account_id = record.connected_account_id
 
-                vault_entry, material = self._unseal_from_vault(
+                lock = self._lock_for(
                     tenant_id=tenant_id,
                     owner_id=owner_id,
                     workspace_id=workspace_id,
-                    credential_ref=active_ref,
+                    connected_account_id=observed_account_id,
                     provider_id=provider_id,
+                    session_mode=observed_mode,
                 )
-                now = self._clock()
-                effective_ttl = self._lease_ttl_s if ttl_s is None else ttl_s
-                expires_dt = now + timedelta(seconds=effective_ttl)
-                lease_id = f"xlease_{uuid7()}"
-                # Extract cookies strictly from sealed SecretMaterial JSON roundtrip.
-                cookies = dict(material._cookies)
-                lease = XCredentialLease(
-                    lease_id=lease_id,
-                    tenant_id=tenant_id,
-                    owner_id=owner_id,
-                    workspace_id=workspace_id,
-                    provider_id=provider_id,
-                    connected_account_id=record.connected_account_id,
-                    credential_ref=vault_entry.credential_ref,
-                    credential_version=vault_entry.secret_version,
-                    scope=scope,
-                    session_mode=record.session_mode,
-                    issued_at=_iso_utc(now),
-                    expires_at=_iso_utc(expires_dt),
-                    expires_at_dt=expires_dt,
-                    cookies=cookies,
-                    lock=lock,
-                    on_release=lambda lid: self._active_leases.pop(lid, None),
-                    clock=self._clock,
-                )
-                self._active_leases[lease_id] = lease
-                return lease
-            except BaseException:
-                if lock.locked():
-                    lock.release()
-                raise
+                await lock.acquire()
+                try:
+                    # Re-validate after acquiring single-flight lock (state may have changed while waiting).
+                    self._assert_record_leasable(record, scope=scope)
+                    if (
+                        record.session_mode != observed_mode
+                        or record.connected_account_id != observed_account_id
+                    ):
+                        lock.release()
+                        continue
+
+                    active_ref = credential_ref or record.credential_ref
+                    if not active_ref:
+                        raise XProviderError(
+                            XErrorCode.LOGIN_REQUIRED,
+                            "Missing credential_ref for active X connection",
+                            provider_id=provider_id,
+                        )
+                    if credential_ref is not None and record.credential_ref != credential_ref:
+                        raise XProviderError(
+                            XErrorCode.TENANT_ISOLATION_VIOLATION,
+                            "Requested credential_ref does not match connection binding",
+                            provider_id=provider_id,
+                        )
+
+                    vault_entry, material = self._unseal_from_vault(
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        credential_ref=active_ref,
+                        provider_id=provider_id,
+                    )
+                    now = self._clock()
+                    effective_ttl = self._lease_ttl_s if ttl_s is None else ttl_s
+                    expires_dt = now + timedelta(seconds=effective_ttl)
+                    lease_id = f"xlease_{uuid7()}"
+                    # Extract cookies strictly from sealed SecretMaterial JSON roundtrip.
+                    cookies = dict(material._cookies)
+                    lease = XCredentialLease(
+                        lease_id=lease_id,
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        provider_id=provider_id,
+                        connected_account_id=observed_account_id,
+                        credential_ref=vault_entry.credential_ref,
+                        credential_version=vault_entry.secret_version,
+                        scope=scope,
+                        session_mode=observed_mode,
+                        issued_at=_iso_utc(now),
+                        expires_at=_iso_utc(expires_dt),
+                        expires_at_dt=expires_dt,
+                        cookies=cookies,
+                        lock=lock,
+                        on_release=lambda lid: self._active_leases.pop(lid, None),
+                        clock=self._clock,
+                    )
+                    self._active_leases[lease_id] = lease
+                    return lease
+                except BaseException:
+                    if lock.locked():
+                        lock.release()
+                    raise
 
         return _LeaseAcquisition(_acquire)
 

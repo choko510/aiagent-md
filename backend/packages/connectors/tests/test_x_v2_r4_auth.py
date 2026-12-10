@@ -511,3 +511,93 @@ async def test_disconnect_revoke_wipes_credentials_and_triggers_monitoring_stop_
     # Monitoring stop callbacks were invoked for both sync and async listeners
     assert any(ev.new_state == XConnectionState.REVOKED and ev.provider_id == "twifork" for ev in sync_events)
     assert any(ev.new_state == XConnectionState.REVOKED and ev.provider_id == "twifork" for ev in async_events)
+
+@pytest.mark.asyncio
+async def test_p1_7_acquire_lease_reacquires_updated_lock_when_session_mode_changes() -> None:
+    mgr = XAccountLifecycleManager(crypto=_make_crypto())
+    tf_provider = _FakeVerifyProvider("twifork", account_id="1900000000000000777")
+
+    handoff = mgr.begin_handoff(
+        "t1",
+        "u1",
+        provider_id="twifork",
+        written_permission_attested=True,
+        user_consent_attested=True,
+    )
+    await mgr.complete_handoff_and_validate(
+        handoff_id=handoff.handoff_id,
+        tenant_id="t1",
+        owner_id="u1",
+        provider=tf_provider,
+        storage_state=_sample_storage_state(),
+    )
+
+    # Hold the shared_serialized lock via lease1
+    lease1 = await mgr.acquire_provider_lease("t1", "u1", "twifork")
+    assert lease1.session_mode == "shared_serialized"
+
+    # Start lease2 waiter which blocks on the shared_serialized lock
+    waiter = asyncio.create_task(mgr.acquire_provider_lease("t1", "u1", "twifork").__aenter__())
+    await asyncio.sleep(0.02)
+
+    # While waiter is blocked on the shared lock, ct0 conflict separates twifork to separated_per_provider
+    await mgr.report_ct0_conflict("t1", "u1", "twscrape")
+    assert mgr.get_session_mode("t1", "u1", "twifork") == "separated_per_provider"
+
+    # Release lease1 so waiter wakes up, detects session_mode change, releases stale lock, and acquires separated lock
+    lease1.release()
+    lease2 = await asyncio.wait_for(waiter, timeout=2.0)
+    try:
+        assert lease2.session_mode == "separated_per_provider"
+        expected_sep_lock = mgr._lock_for(
+            tenant_id="t1",
+            owner_id="u1",
+            workspace_id="default",
+            connected_account_id="1900000000000000777",
+            provider_id="twifork",
+            session_mode="separated_per_provider",
+        )
+        assert lease2._lock is expected_sep_lock
+        assert expected_sep_lock.locked() is True
+    finally:
+        lease2.release()
+
+
+@pytest.mark.asyncio
+async def test_p2_4_shared_serialized_never_enables_write_on_twscrape_peer() -> None:
+    mgr = XAccountLifecycleManager(crypto=_make_crypto())
+    tf_provider = _FakeVerifyProvider(
+        "twifork",
+        account_id="1900000000000000888",
+        state=XConnectionState.CONNECTED_READ_WRITE,
+    )
+
+    handoff = mgr.begin_handoff(
+        "t1",
+        "u1",
+        provider_id="twifork",
+        written_permission_attested=True,
+        user_consent_attested=True,
+        requested_scope="read_write",
+    )
+    tf_status = await mgr.complete_handoff_and_validate(
+        handoff_id=handoff.handoff_id,
+        tenant_id="t1",
+        owner_id="u1",
+        provider=tf_provider,
+        storage_state=_sample_storage_state(),
+        write_scope_granted=True,
+    )
+    assert tf_status.state == XConnectionState.CONNECTED_READ_WRITE
+    assert tf_status.write_enabled is True
+
+    # twscrape peer MUST remain strictly CONNECTED_READ_ONLY with write_enabled=False
+    ts_status = mgr.get_ui_status("t1", "u1", "twscrape")
+    assert ts_status.state == XConnectionState.CONNECTED_READ_ONLY
+    assert ts_status.read_enabled is True
+    assert ts_status.write_enabled is False
+
+    with pytest.raises(XProviderError) as err_w:
+        async with mgr.acquire_provider_lease("t1", "u1", "twscrape", scope="read_write"):
+            pass
+    assert err_w.value.code == XErrorCode.BLOCKED_POLICY

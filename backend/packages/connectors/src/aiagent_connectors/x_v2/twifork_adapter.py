@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
@@ -11,6 +12,7 @@ from typing import Any, Literal, cast
 
 import httpx
 import twikit
+from aiagent_core.logging import register_secret
 from twikit import errors as twikit_errors
 
 from aiagent_connectors.x_v2.contracts import (
@@ -449,6 +451,14 @@ def classify_twifork_error(
     cookies: dict[str, str] | None = None,
 ) -> XProviderError:
     """Map twikit / httpx / parsing exceptions into normalized XProviderError without leaking secrets."""
+    if isinstance(exc, asyncio.CancelledError):
+        return XProviderError(
+            XErrorCode.CANCELLED,
+            "TwiFork execution cancelled",
+            provider_id="twifork",
+            capability=capability,
+        )
+
     if isinstance(exc, XProviderError):
         clean_msg = _sanitize_error_message(exc.message, cookies)
         if clean_msg == exc.message and exc.provider_id is not None and (
@@ -561,6 +571,32 @@ def classify_twifork_error(
             capability=capability,
         )
     if isinstance(exc, twikit_errors.TwitterException):
+        msg_l = raw_msg.lower()
+        if "challenge" in msg_l or "captcha" in msg_l or "cloudflare" in msg_l:
+            return XProviderError(
+                XErrorCode.CHALLENGE_OR_CAPTCHA,
+                f"TwiFork challenge or captcha required: {raw_msg}",
+                provider_id="twifork",
+                capability=capability,
+                http_status=403,
+            )
+        if re.search(r"(?<!\d)429(?!\d)", msg_l) or "rate limit" in msg_l or "too many requests" in msg_l:
+            return XProviderError(
+                XErrorCode.RATE_LIMITED,
+                f"TwiFork rate limited: {raw_msg}",
+                provider_id="twifork",
+                capability=capability,
+                http_status=429,
+                retryable=True,
+            )
+        if re.search(r"(?<!\d)403(?!\d)", msg_l) or "forbidden" in msg_l:
+            return XProviderError(
+                XErrorCode.FORBIDDEN,
+                f"TwiFork forbidden: {raw_msg}",
+                provider_id="twifork",
+                capability=capability,
+                http_status=403,
+            )
         return XProviderError(
             XErrorCode.UPSTREAM_ERROR,
             f"TwiFork upstream error: {raw_msg}",
@@ -657,6 +693,8 @@ class TwiForkProvider:
                 provider_id="twifork",
                 capability=capability,
             )
+        register_secret(cookies["auth_token"])
+        register_secret(cookies["ct0"])
         return cookies
 
     def _build_client(self, ctx: XExecutionContext, cookies: dict[str, str]) -> twikit.Client:
@@ -702,6 +740,7 @@ class TwiForkProvider:
         client = self._build_client(ctx, cookies)
         try:
             user = await client.user()
+            ctx.check_run_fence()
             write_enabled = bool(self._enable_write_capabilities and ctx.write_scope_granted)
             state = (
                 XConnectionState.CONNECTED_READ_WRITE
@@ -1560,6 +1599,20 @@ class TwiForkProvider:
             raise XProviderError(
                 XErrorCode.BLOCKED_POLICY,
                 "TwiFork write capabilities are disabled by default",
+                provider_id="twifork",
+                capability=capability,
+            )
+        if not ctx.written_permission_attested:
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                "TwiFork write requires verified X written permission (fail-closed)",
+                provider_id="twifork",
+                capability=capability,
+            )
+        if not ctx.user_consent_attested:
+            raise XProviderError(
+                XErrorCode.BLOCKED_POLICY,
+                "TwiFork write requires explicit user consent attestation (fail-closed)",
                 provider_id="twifork",
                 capability=capability,
             )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 from aiagent_connectors.x_v2 import (
@@ -27,6 +29,7 @@ from aiagent_connectors.x_v2 import (
     filter_posts_utc_half_open,
     is_valid_x_snowflake_id,
 )
+from aiagent_connectors.x_v2.contracts import NO_FALLBACK_ERROR_CODES
 
 
 class _StubProvider:
@@ -219,7 +222,9 @@ async def test_router_purpose_selection_and_allowed_sdk_failover() -> None:
     assert tf.calls == 1
     assert res.coverage.provider_id == "twifork"
     assert (
-        reg.circuit_breaker.health_map("twscrape", frozenset({XCapability.SEARCH_POSTS}))["search_posts"]
+        reg.circuit_breaker.health_map("twscrape", frozenset({XCapability.SEARCH_POSTS}), tenant_id="t1")[
+            "search_posts"
+        ]
         == XCapabilityHealth.PROVIDER_CHANGED
     )
 
@@ -282,3 +287,181 @@ async def test_sentinel_httpx_transport_blocks_disallowed_hosts_and_redirects() 
         with pytest.raises(XProviderError) as err3:
             await client.get("https://x.com/redirect-evil")
         assert err3.value.code == XErrorCode.SENTINEL_DENIED
+
+@pytest.mark.asyncio
+async def test_p1_1_sentinel_streaming_byte_cap_aborts_mid_stream_and_closes() -> None:
+    chunks_yielded = 0
+    stream_closed = False
+
+    class _ChunkedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            nonlocal chunks_yielded
+            for _ in range(10):
+                chunks_yielded += 1
+                yield b"x" * 100
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # No Content-Length header; streaming response exceeds 250-byte cap on 3rd chunk.
+        return httpx.Response(200, stream=_ChunkedStream(), request=request)
+
+    policy = SentinelEgressPolicy(max_response_bytes=250, permit_verifier=lambda t, m, h, p: True)
+    transport = SentinelHttpxTransport(httpx.MockTransport(handler), policy, provider_id="twifork", tenant_id="t1")
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(XProviderError) as err:
+            await client.get("https://api.x.com/stream")
+    assert err.value.code == XErrorCode.BUDGET_EXCEEDED
+    assert chunks_yielded == 3  # Aborted immediately on 3rd chunk (300 > 250), never read all 10
+    assert stream_closed is True
+
+
+@pytest.mark.asyncio
+async def test_p2_1_sentinel_rejects_ports_userinfo_and_closes_redirect_preserving_307_method() -> None:
+    closed_streams: list[str] = []
+
+    class _TrackedStream(httpx.AsyncByteStream):
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            yield b""
+
+        async def aclose(self) -> None:
+            closed_streams.append(self._tag)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/redir-307":
+            return httpx.Response(
+                307,
+                headers={"location": "https://evil.example.com/steal"},
+                stream=_TrackedStream("redir-307"),
+                request=request,
+            )
+        if request.url.path == "/redir-308":
+            return httpx.Response(
+                308,
+                headers={"location": "https://evil.example.com/steal"},
+                stream=_TrackedStream("redir-308"),
+                request=request,
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    policy = SentinelEgressPolicy(permit_verifier=lambda t, m, h, p: True)
+    transport = SentinelHttpxTransport(httpx.MockTransport(handler), policy, provider_id="twifork", tenant_id="t1")
+    async with httpx.AsyncClient(transport=transport) as client:
+        # Port 443 allowed; non-443 ports denied
+        ok_443 = await client.get("https://x.com:443/ok")
+        assert ok_443.status_code == 200
+
+        with pytest.raises(XProviderError) as err_port:
+            await client.get("https://x.com:8443/bad-port")
+        assert err_port.value.code == XErrorCode.SENTINEL_DENIED
+
+        # Embedded userinfo denied
+        with pytest.raises(XProviderError) as err_userinfo:
+            await client.get("https://user:pass@x.com/userinfo")
+        assert err_userinfo.value.code == XErrorCode.SENTINEL_DENIED
+
+        # 307/308 redirect validation failure closes response stream and preserves original POST method
+        with pytest.raises(XProviderError) as err_307:
+            await client.post("https://x.com/redir-307")
+        assert err_307.value.code == XErrorCode.SENTINEL_DENIED
+        assert "redir-307" in closed_streams
+        assert policy.audit_log[-1].method == "POST"
+
+        with pytest.raises(XProviderError) as err_308:
+            await client.post("https://x.com/redir-308")
+        assert err_308.value.code == XErrorCode.SENTINEL_DENIED
+        assert "redir-308" in closed_streams
+        assert policy.audit_log[-1].method == "POST"
+
+
+@pytest.mark.asyncio
+async def test_p1_3_p2_5_tenant_scoped_circuit_breaker_budget_no_fallback_and_official_fence() -> None:
+    # 1. Tenant-scoped circuit breaker isolation
+    reg = XProviderRegistry()
+    ts_fail_a = _StubProvider(
+        "twscrape",
+        caps=frozenset({XCapability.SEARCH_POSTS}),
+        exc=XProviderError(XErrorCode.PROVIDER_CHANGED, "drift", provider_id="twscrape"),
+    )
+    tf_ok = _StubProvider("twifork", caps=frozenset({XCapability.SEARCH_POSTS}))
+    reg.register(ts_fail_a, enabled_by_default=True)
+    reg.register(tf_ok, enabled_by_default=True)
+    router = XProviderRouter(reg)
+
+    ctx_a = XExecutionContext(
+        tenant_id="tenant_a",
+        owner_id="u1",
+        written_permission_attested=True,
+        user_consent_attested=True,
+        read_scope_granted=True,
+    )
+    await router.execute(XResearchQuery(capability=XCapability.SEARCH_POSTS, query="q", purpose="deep_research"), ctx_a)
+
+    assert reg.circuit_breaker.is_open("twscrape", XCapability.SEARCH_POSTS, tenant_id="tenant_a") is True
+    assert reg.circuit_breaker.is_open("twscrape", XCapability.SEARCH_POSTS, tenant_id="tenant_b") is False
+    assert (
+        reg.circuit_breaker.health_map("twscrape", frozenset({XCapability.SEARCH_POSTS}), tenant_id="tenant_b")[
+            "search_posts"
+        ]
+        == XCapabilityHealth.HEALTHY
+    )
+
+    # 2. BUDGET_EXCEEDED MUST NOT trigger provider failover
+    assert XErrorCode.BUDGET_EXCEEDED in NO_FALLBACK_ERROR_CODES
+    reg2 = XProviderRegistry()
+    tf_budget = _StubProvider(
+        "twifork",
+        caps=frozenset({XCapability.SEARCH_POSTS}),
+        exc=XProviderError(XErrorCode.BUDGET_EXCEEDED, "cap hit", provider_id="twifork"),
+    )
+    ts_backup = _StubProvider("twscrape", caps=frozenset({XCapability.SEARCH_POSTS}))
+    reg2.register(tf_budget, enabled_by_default=True)
+    reg2.register(ts_backup, enabled_by_default=True)
+    router2 = XProviderRouter(reg2)
+    with pytest.raises(XProviderError) as err_b:
+        await router2.execute(XResearchQuery(capability=XCapability.SEARCH_POSTS, query="q", purpose="chat"), ctx_a)
+    assert err_b.value.code == XErrorCode.BUDGET_EXCEEDED
+    assert tf_budget.calls == 1
+    assert ts_backup.calls == 0
+
+    # 3. OfficialXApiV2Provider enforces run fence and cancellation in verify_session & execute
+    official = OfficialXApiV2Provider(transport_fetch=lambda q, c: {"data": []})
+    stale_ctx = XExecutionContext(
+        tenant_id="t1",
+        owner_id="u1",
+        user_consent_attested=True,
+        read_scope_granted=True,
+        credential_ref="cred_1",
+        run_lease_epoch=1,
+        expected_lease_epoch=2,
+    )
+    with pytest.raises(XProviderError) as err_sf1:
+        await official.verify_session(stale_ctx)
+    assert err_sf1.value.code == XErrorCode.STALE_RUN_FENCE
+
+    with pytest.raises(XProviderError) as err_sf2:
+        await official.execute(XResearchQuery(capability=XCapability.SEARCH_POSTS, query="q"), stale_ctx)
+    assert err_sf2.value.code == XErrorCode.STALE_RUN_FENCE
+
+    cancel_ev = asyncio.Event()
+    cancel_ev.set()
+    cancelled_ctx = XExecutionContext(
+        tenant_id="t1",
+        owner_id="u1",
+        user_consent_attested=True,
+        read_scope_granted=True,
+        credential_ref="cred_1",
+        cancel_event=cancel_ev,
+    )
+    with pytest.raises(XProviderError) as err_c1:
+        await official.verify_session(cancelled_ctx)
+    assert err_c1.value.code == XErrorCode.CANCELLED
+
+    with pytest.raises(XProviderError) as err_c2:
+        await official.execute(XResearchQuery(capability=XCapability.SEARCH_POSTS, query="q"), cancelled_ctx)
+    assert err_c2.value.code == XErrorCode.CANCELLED

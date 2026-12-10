@@ -149,6 +149,7 @@ NO_FALLBACK_ERROR_CODES: frozenset[XErrorCode] = frozenset(
         XErrorCode.TENANT_ISOLATION_VIOLATION,
         XErrorCode.STALE_RUN_FENCE,
         XErrorCode.CANCELLED,
+        XErrorCode.BUDGET_EXCEEDED,
         XErrorCode.UNKNOWN_EFFECT,
     }
 )

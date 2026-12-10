@@ -3095,6 +3095,21 @@ def create_app(
         connector_permit_issuer=eff_connector_permit_issuer,
     )
 
+    from aiagent_connectors.credentials import CredentialVaultCrypto
+    from aiagent_connectors.x_v2 import OfficialXApiV2Provider, XAccountLifecycleManager, XProviderRegistry
+    from .x_connector_routes import register_x_connector_routes
+
+    _x_v2_registry = XProviderRegistry()
+    _x_v2_registry.register(OfficialXApiV2Provider(), enabled_by_default=True)
+    import secrets as _secrets
+
+    try:
+        _x_v2_vault = CredentialVaultCrypto.from_env()
+    except Exception:
+        _x_v2_vault = CredentialVaultCrypto(keys={"ephemeral": _secrets.token_bytes(32)}, active_key_id="ephemeral")
+    _x_v2_lifecycle = XAccountLifecycleManager(crypto=_x_v2_vault)
+    register_x_connector_routes(app, registry=_x_v2_registry, lifecycle=_x_v2_lifecycle)
+
     from .change_routes import register_change_routes
 
     register_change_routes(app, get_db=get_db, scope_dep=scope)
