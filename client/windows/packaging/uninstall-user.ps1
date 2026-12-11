@@ -92,44 +92,39 @@ if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
 }
 
 # 4. Remove binaries and package metadata (preserve user data unless -PurgeData is passed)
+function Move-OutOfDirectory([string]$TargetDir) {
+    $ParentDir = Split-Path -Parent $TargetDir
+    $SafeDir = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE) -and (Test-Path $env:USERPROFILE)) {
+        (Get-Item -LiteralPath $env:USERPROFILE).FullName
+    } elseif (-not [string]::IsNullOrWhiteSpace($ParentDir) -and (Test-Path $ParentDir)) {
+        (Get-Item -LiteralPath $ParentDir).FullName
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path $env:TEMP)) {
+        (Get-Item -LiteralPath $env:TEMP).FullName
+    } else {
+        $null
+    }
+    if (-not [string]::IsNullOrWhiteSpace($SafeDir) -and (Test-Path $SafeDir)) {
+        Set-Location -LiteralPath $SafeDir
+        [System.Environment]::CurrentDirectory = $SafeDir
+    }
+}
+
 if ($PurgeData) {
     if (Test-Path $InstallDir) {
-        # Ensure current working directory is outside $InstallDir so Windows does not hold a directory lock
-        # when uninstall-user.ps1 -PurgeData is invoked from inside $InstallDir.
-        $ResolvedInstall = (Resolve-Path -Path $InstallDir).Path.TrimEnd('\', '/')
-        $CurrentLoc = (Get-Location).Path.TrimEnd('\', '/')
-        if ($CurrentLoc.Equals($ResolvedInstall, [System.StringComparison]::OrdinalIgnoreCase) -or
-            $CurrentLoc.StartsWith("$ResolvedInstall\", [System.StringComparison]::OrdinalIgnoreCase)) {
-            $SafeDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path $env:TEMP)) {
-                $env:TEMP
-            } else {
-                Split-Path -Parent $ResolvedInstall
-            }
-            if (-not [string]::IsNullOrWhiteSpace($SafeDir) -and (Test-Path $SafeDir)) {
-                Set-Location -Path $SafeDir
-            }
-        }
+        # Move both PowerShell location and Win32 process CurrentDirectory outside $InstallDir
+        # (including 8.3 short-path aliases like RUNNER~1) so Windows releases any directory handle.
+        $ResolvedInstall = (Get-Item -LiteralPath $InstallDir).FullName.TrimEnd('\', '/')
+        Move-OutOfDirectory $ResolvedInstall
         Write-Host "[uninstall-user] -PurgeData specified: removing binaries AND user data under $InstallDir..."
-        Remove-Item -Path $ResolvedInstall -Recurse -Force
+        Remove-Item -LiteralPath $ResolvedInstall -Recurse -Force
     }
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         $LegacyMockDir = Join-Path $env:LOCALAPPDATA "aiagent-device-mock"
         if (Test-Path $LegacyMockDir) {
-            $ResolvedLegacy = (Resolve-Path -Path $LegacyMockDir).Path.TrimEnd('\', '/')
-            $CurrentLoc = (Get-Location).Path.TrimEnd('\', '/')
-            if ($CurrentLoc.Equals($ResolvedLegacy, [System.StringComparison]::OrdinalIgnoreCase) -or
-                $CurrentLoc.StartsWith("$ResolvedLegacy\", [System.StringComparison]::OrdinalIgnoreCase)) {
-                $SafeDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path $env:TEMP)) {
-                    $env:TEMP
-                } else {
-                    Split-Path -Parent $ResolvedLegacy
-                }
-                if (-not [string]::IsNullOrWhiteSpace($SafeDir) -and (Test-Path $SafeDir)) {
-                    Set-Location -Path $SafeDir
-                }
-            }
+            $ResolvedLegacy = (Get-Item -LiteralPath $LegacyMockDir).FullName.TrimEnd('\', '/')
+            Move-OutOfDirectory $ResolvedLegacy
             Write-Host "[uninstall-user] -PurgeData specified: removing legacy data directory $LegacyMockDir..."
-            Remove-Item -Path $ResolvedLegacy -Recurse -Force
+            Remove-Item -LiteralPath $ResolvedLegacy -Recurse -Force
         }
     }
     Write-Host "[uninstall-user] Complete uninstall (including user data purge) finished."
