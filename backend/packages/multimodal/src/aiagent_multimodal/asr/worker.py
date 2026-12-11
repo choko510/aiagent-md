@@ -12,6 +12,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import inspect
 import json
 import os
 import signal
@@ -26,6 +27,7 @@ from typing import Any
 from aiagent_core.rpc import Endpoint, RpcServer, parse_keys
 from aiagent_domain.rpcwire import RpcError
 
+from aiagent_multimodal.asr.admission import AsrAdmissionController
 from aiagent_multimodal.asr.config import (
     DYNAMIC_CONFIG_FIELDS,
     PERSISTABLE_OVERRIDE_FIELDS,
@@ -34,6 +36,7 @@ from aiagent_multimodal.asr.config import (
     AsrConfig,
     AsrResourcePreset,
     detect_available_cpus,
+    load_runtime_overrides,
     save_runtime_overrides,
 )
 from aiagent_multimodal.asr.contracts import (
@@ -56,11 +59,12 @@ from aiagent_multimodal.asr.preprocessor import SUPPORTED_MEDIA_EXTENSIONS
 from aiagent_multimodal.asr.realtime import RealtimeAsrEvent, RealtimeAsrSessionManager
 from aiagent_multimodal.asr.scheduler import AsrInferenceScheduler
 from aiagent_multimodal.asr.service import TranscriptionService, VideoTranscriptionResult, VideoTranscriptionService
-from aiagent_multimodal.asr.vad import SileroVadOnnx
+from aiagent_multimodal.asr.vad import SharedSileroVadModel
 
 DEFAULT_WORKER_HOST: str = "127.0.0.1"
 DEFAULT_WORKER_PORT: int = 9111
 DEFAULT_UPLOAD_CHUNK_BYTES: int = 1024 * 1024
+_MAX_TRACKED_JOBS: int = 1024
 
 
 def _env_enabled() -> bool:
@@ -150,9 +154,7 @@ def _serialize_video_result(result: VideoTranscriptionResult) -> dict[str, Any]:
         ],
         "untrusted_data": result.untrusted_data,
         "transcription": (
-            _serialize_transcription_result(result.transcription)
-            if result.transcription is not None
-            else None
+            _serialize_transcription_result(result.transcription) if result.transcription is not None else None
         ),
         "annotated_segments": [
             {
@@ -196,6 +198,11 @@ def _serialize_rt_event(event: RealtimeAsrEvent) -> dict[str, Any]:
     }
 
 
+def _append_chunk_sync(path: Path, data: bytes) -> None:
+    with path.open("ab") as handle:
+        handle.write(data)
+
+
 @dataclass
 class _UploadSession:
     upload_id: str
@@ -203,6 +210,7 @@ class _UploadSession:
     user_id: str
     path: Path
     expected_bytes: int
+    reserved_bytes: int = 0
     received_bytes: int = 0
     next_seq: int = 0
     created_at: float = field(default_factory=time.monotonic)
@@ -219,6 +227,7 @@ class _WorkerJobEntry:
     created_at: float = field(default_factory=time.monotonic)
     updated_at: float = field(default_factory=time.monotonic)
     result: dict[str, Any] | None = None
+    result_bytes: int = 0
     error: dict[str, Any] | None = None
     task: asyncio.Task[None] | None = None
     idempotency_key: str | None = None
@@ -254,10 +263,12 @@ class AsrWorkerRuntime:
         self._spool_dir.mkdir(parents=True, exist_ok=True)
 
         self._metrics = AsrMetrics()
+        self._admission = AsrAdmissionController(config=self._config)
         self._model_manager = AsrModelManager(
             self._config.model_cache_dir,
             offline_mode=self._config.offline_mode,
         )
+        self._shared_vad = SharedSileroVadModel(self._model_manager, config=self._config)
         self._kanaria = KanariaAsrProvider(self._config, self._model_manager)
         self._registry = AsrProviderRegistry()
         self._registry.register(self._kanaria)
@@ -268,6 +279,7 @@ class AsrWorkerRuntime:
             scheduler=self._scheduler,
             model_manager=self._model_manager,
             metrics=self._metrics,
+            admission=self._admission,
             allowed_media_root=self._spool_dir,
             enabled=self._enabled,
         )
@@ -278,6 +290,7 @@ class AsrWorkerRuntime:
         self._realtime_manager = RealtimeAsrSessionManager(
             self._scheduler,
             config=self._config,
+            admission=self._admission,
             max_concurrent_sessions=max(1, self._config.max_tenant_realtime_sessions * 4),
             enabled=self._enabled,
         )
@@ -285,14 +298,15 @@ class AsrWorkerRuntime:
         self._state_lock = threading.RLock()
         self._config_generation: int = 1
         self._config_state: ConfigGenerationState = ConfigGenerationState.ACTIVE
-        self._persisted_overrides: dict[str, Any] = {}
+        self._persisted_overrides: dict[str, Any] = (
+            load_runtime_overrides(self._config.config_state_path) if self._config.config_state_path is not None else {}
+        )
 
         self._uploads: dict[str, _UploadSession] = {}
         self._spool_bytes: int = 0
         self._jobs: dict[str, _WorkerJobEntry] = {}
         self._idempotency_map: dict[tuple[str, str, str], str] = {}
         self._rt_owners: dict[str, tuple[str, str]] = {}
-        self._vad_backends: list[SileroVadOnnx] = []
 
         self._rpc_server: RpcServer | None = None
         self._health_server: ThreadingHTTPServer | None = None
@@ -308,6 +322,10 @@ class AsrWorkerRuntime:
     @property
     def metrics(self) -> AsrMetrics:
         return self._metrics
+
+    @property
+    def admission(self) -> AsrAdmissionController:
+        return self._admission
 
     @property
     def scheduler(self) -> AsrInferenceScheduler:
@@ -480,15 +498,16 @@ class AsrWorkerRuntime:
             self._health_server = None
 
         # Step 2: Drain/cancel active transcription jobs.
-        with self._state_lock:
-            jobs = list(self._jobs.values())
         tasks: list[asyncio.Task[None]] = []
-        for entry in jobs:
-            if not entry.state.is_terminal:
-                entry.cancel_token.cancel("ASR worker shutting down")
-                entry.state = AsrJobState.CANCELLING
-            if entry.task is not None and not entry.task.done():
-                tasks.append(entry.task)
+        with self._state_lock:
+            now = time.monotonic()
+            for entry in self._jobs.values():
+                if not entry.state.is_terminal:
+                    entry.cancel_token.cancel("ASR worker shutting down")
+                    entry.state = AsrJobState.CANCELLING
+                    entry.updated_at = now
+                if entry.task is not None and not entry.task.done():
+                    tasks.append(entry.task)
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=min(grace_seconds, 5.0))
             for pending_task in pending:
@@ -496,19 +515,20 @@ class AsrWorkerRuntime:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
 
-        # Step 3: Close all realtime sessions.
-        self._realtime_manager.close_all()
+        # Step 3: Shut down all realtime sessions and their VAD executor.
+        rt_shutdown_fn: Any = self._realtime_manager.shutdown
+        rt_shutdown = rt_shutdown_fn()
+        if inspect.isawaitable(rt_shutdown):
+            await rt_shutdown
         with self._state_lock:
             self._rt_owners.clear()
 
         # Step 4: Shutdown transcription service (cancels active preprocessing/FFmpeg).
         await self._transcription_service.shutdown(wait=True)
 
-        # Step 5: Unload tracked VAD backends.
-        for vad in self._vad_backends:
-            with contextlib.suppress(Exception):
-                vad.unload()
-        self._vad_backends.clear()
+        # Step 5: Unload shared Silero VAD model.
+        with contextlib.suppress(Exception):
+            self._shared_vad.unload(force=True)
 
         # Step 6: Unload Kanaria provider sessions.
         with contextlib.suppress(Exception):
@@ -546,26 +566,48 @@ class AsrWorkerRuntime:
         with self._state_lock:
             session = self._uploads.pop(upload_id, None)
             if session is not None:
-                self._spool_bytes = max(0, self._spool_bytes - session.received_bytes)
+                self._spool_bytes = max(0, self._spool_bytes - session.reserved_bytes)
         if session is None:
             return False
         with contextlib.suppress(OSError):
             session.path.unlink(missing_ok=True)
         return True
 
-    def _prune_expired_jobs(self) -> None:
+    def _evict_terminal_jobs(self) -> None:
         ttl = self._config.job_result_ttl_seconds
+        max_cache_bytes = self._config.max_result_cache_bytes
         now = time.monotonic()
         with self._state_lock:
             expired_ids = [
-                jid
-                for jid, entry in self._jobs.items()
-                if entry.state.is_terminal and (now - entry.updated_at) > ttl
+                jid for jid, entry in self._jobs.items() if entry.state.is_terminal and (now - entry.updated_at) > ttl
             ]
             for jid in expired_ids:
                 entry = self._jobs.pop(jid, None)
                 if entry is not None and entry.idempotency_key is not None:
                     self._idempotency_map.pop((entry.tenant_id, entry.user_id, entry.idempotency_key), None)
+
+            terminal_entries = sorted(
+                (entry for entry in self._jobs.values() if entry.state.is_terminal),
+                key=lambda item: item.updated_at,
+            )
+            total_result_bytes = sum(entry.result_bytes for entry in terminal_entries)
+
+            for entry in terminal_entries:
+                if len(self._jobs) <= _MAX_TRACKED_JOBS and total_result_bytes <= max_cache_bytes:
+                    break
+                removed = self._jobs.pop(entry.job_id, None)
+                if removed is not None:
+                    total_result_bytes = max(0, total_result_bytes - removed.result_bytes)
+                    if removed.idempotency_key is not None:
+                        self._idempotency_map.pop(
+                            (removed.tenant_id, removed.user_id, removed.idempotency_key),
+                            None,
+                        )
+
+            self._admission.update_result_cache_bytes(total_result_bytes)
+
+    def _prune_expired_jobs(self) -> None:
+        self._evict_terminal_jobs()
 
     # --- RPC Handlers ---
 
@@ -621,7 +663,8 @@ class AsrWorkerRuntime:
                 )
             )
 
-        unknown_keys = sorted(k for k in patch if k not in PERSISTABLE_OVERRIDE_FIELDS)
+        allowed_keys = PERSISTABLE_OVERRIDE_FIELDS | {"enabled"}
+        unknown_keys = sorted(k for k in patch if k not in allowed_keys)
         if unknown_keys:
             raise _to_rpc_error(
                 AsrError(
@@ -648,8 +691,29 @@ class AsrWorkerRuntime:
                         retryable=True,
                     )
                 )
+            old_config = self._config
+            old_enabled = self._enabled
             self._config_state = ConfigGenerationState.APPLYING
-            candidate = copy.deepcopy(self._config)
+            candidate = copy.deepcopy(old_config)
+            new_enabled = old_enabled
+
+        async def _rollback_config() -> None:
+            with contextlib.suppress(Exception):
+                self._admission.apply_config(old_config)
+            with contextlib.suppress(Exception):
+                self._model_manager.set_offline_mode(old_config.offline_mode)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self._kanaria.apply_config, old_config)
+            with contextlib.suppress(Exception):
+                self._scheduler.apply_config(old_config)
+            with contextlib.suppress(Exception):
+                self._transcription_service.apply_config(old_config, enabled=old_enabled)
+            with contextlib.suppress(Exception):
+                self._realtime_manager.apply_config(old_config, enabled=old_enabled)
+            with self._state_lock:
+                self._config = old_config
+                self._enabled = old_enabled
+                self._config_state = ConfigGenerationState.ACTIVE
 
         try:
             if "preset" in patch:
@@ -657,7 +721,11 @@ class AsrWorkerRuntime:
             for key, raw_val in patch.items():
                 if key == "preset":
                     continue
-                if key == "precision":
+                if key == "enabled":
+                    if not isinstance(raw_val, bool):
+                        raise ValueError("enabled must be a boolean")
+                    new_enabled = raw_val
+                elif key == "precision":
                     candidate.precision = AsrPrecision(str(raw_val).strip().lower())
                 elif key == "decoding_mode":
                     candidate.decoding_mode = AsrDecodingMode(str(raw_val).strip().lower())
@@ -685,13 +753,16 @@ class AsrWorkerRuntime:
             candidate.encoder_threads = min(candidate.encoder_threads, max_enc)
             candidate.validate()
 
+            self._admission.apply_config(candidate)
             self._model_manager.set_offline_mode(candidate.offline_mode)
-            reloaded = False
-            if any(k in RELOAD_CONFIG_FIELDS for k in patch):
-                reloaded = await asyncio.to_thread(self._kanaria.apply_config, candidate)
+            reloaded = await asyncio.to_thread(self._kanaria.apply_config, candidate)
+            self._scheduler.apply_config(candidate)
+            self._transcription_service.apply_config(candidate, enabled=new_enabled)
+            self._realtime_manager.apply_config(candidate, enabled=new_enabled)
 
             with self._state_lock:
                 self._config = candidate
+                self._enabled = new_enabled
                 self._persisted_overrides.update(
                     {k: v for k, v in patch.items() if k in (DYNAMIC_CONFIG_FIELDS | RELOAD_CONFIG_FIELDS)}
                 )
@@ -706,15 +777,11 @@ class AsrWorkerRuntime:
                     "reloaded": reloaded,
                 }
         except AsrError as exc:
-            with self._state_lock:
-                self._config_state = ConfigGenerationState.ACTIVE
+            await _rollback_config()
             raise _to_rpc_error(exc) from exc
         except Exception as exc:
-            with self._state_lock:
-                self._config_state = ConfigGenerationState.ACTIVE
-            raise _to_rpc_error(
-                AsrError(AsrErrorCode.INVALID_AUDIO, f"Invalid configuration update: {exc}")
-            ) from exc
+            await _rollback_config()
+            raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, f"Invalid configuration update: {exc}")) from exc
 
     async def _rpc_list_models(self, _caller: str, body: dict[str, Any]) -> dict[str, Any]:
         check_hashes = bool(body.get("check_hashes", False))
@@ -786,12 +853,14 @@ class AsrWorkerRuntime:
             if not spool_path.is_relative_to(self._spool_dir):
                 raise _to_rpc_error(AsrError(AsrErrorCode.PATH_TRAVERSAL, "Invalid upload path"))
             spool_path.touch(mode=0o600, exist_ok=False)
+            self._spool_bytes += total_bytes
             self._uploads[upload_id] = _UploadSession(
                 upload_id=upload_id,
                 tenant_id=tenant_id,
                 user_id=user_id,
                 path=spool_path,
                 expected_bytes=total_bytes,
+                reserved_bytes=total_bytes,
             )
 
         return {"upload_id": upload_id, "chunk_size_bytes": DEFAULT_UPLOAD_CHUNK_BYTES}
@@ -807,6 +876,7 @@ class AsrWorkerRuntime:
         except Exception as exc:
             raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Invalid base64 upload chunk")) from exc
 
+        extra_bytes = 0
         with self._state_lock:
             session = self._uploads.get(upload_id)
             if session is None or session.committed:
@@ -815,21 +885,31 @@ class AsrWorkerRuntime:
                 raise _to_rpc_error(
                     AsrError(AsrErrorCode.INVALID_AUDIO, f"Out-of-order upload chunk: expected {session.next_seq}")
                 )
-            if session.received_bytes + len(raw) > self._config.max_input_bytes:
+            new_received = session.received_bytes + len(raw)
+            if new_received > self._config.max_input_bytes:
                 raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Upload exceeded max_input_bytes"))
-            if self._spool_bytes + len(raw) > self._config.max_spool_bytes:
+            extra_bytes = max(0, new_received - session.reserved_bytes)
+            if extra_bytes > 0 and self._spool_bytes + extra_bytes > self._config.max_spool_bytes:
                 raise _to_rpc_error(
                     AsrError(AsrErrorCode.DISK_FULL, "ASR upload spool capacity exceeded", retryable=True)
                 )
+            if extra_bytes > 0:
+                self._spool_bytes += extra_bytes
+                session.reserved_bytes += extra_bytes
             spool_path = session.path
 
-        with spool_path.open("ab") as handle:
-            handle.write(raw)
+        try:
+            await asyncio.to_thread(_append_chunk_sync, spool_path, raw)
+        except Exception:
+            if extra_bytes > 0:
+                with self._state_lock:
+                    self._spool_bytes = max(0, self._spool_bytes - extra_bytes)
+                    session.reserved_bytes = max(0, session.reserved_bytes - extra_bytes)
+            raise
 
         with self._state_lock:
             session.received_bytes += len(raw)
             session.next_seq += 1
-            self._spool_bytes += len(raw)
             return {"upload_id": upload_id, "received_bytes": session.received_bytes}
 
     async def _rpc_upload_abort(self, _caller: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -879,45 +959,49 @@ class AsrWorkerRuntime:
             if session.tenant_id != tenant_id or session.user_id != user_id:
                 raise _to_rpc_error(AsrError(AsrErrorCode.PERMISSION_DENIED, "Upload ownership mismatch"))
 
-            active_tenant = sum(
-                1 for j in self._jobs.values() if not j.state.is_terminal and j.tenant_id == tenant_id
-            )
-            active_user = sum(
-                1
-                for j in self._jobs.values()
-                if not j.state.is_terminal and j.tenant_id == tenant_id and j.user_id == user_id
-            )
-            if active_tenant >= self._config.max_tenant_concurrent_jobs:
-                raise _to_rpc_error(
-                    AsrError(AsrErrorCode.RATE_LIMITED, "Tenant concurrent ASR job limit reached", retryable=True)
-                )
-            if active_user >= self._config.max_user_concurrent_jobs:
-                raise _to_rpc_error(
-                    AsrError(AsrErrorCode.RATE_LIMITED, "User concurrent ASR job limit reached", retryable=True)
-                )
+            try:
+                self._admission.acquire_job(tenant_id, user_id)
+            except AsrError as exc:
+                raise _to_rpc_error(exc) from exc
 
-            session.committed = True
-            spool_path = session.path
+            try:
+                session.committed = True
+                spool_path = session.path
 
-            job_id = f"job-{uuid.uuid4().hex[:16]}"
-            cancel_token = CancellationToken()
-            entry = _WorkerJobEntry(
-                job_id=job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                state=AsrJobState.ACCEPTED,
-                cancel_token=cancel_token,
-                idempotency_key=idempotency_key,
-            )
-            self._jobs[job_id] = entry
-            if idempotency_key is not None:
-                self._idempotency_map[(tenant_id, user_id, idempotency_key)] = job_id
+                job_id = f"job-{uuid.uuid4().hex[:16]}"
+                cancel_token = CancellationToken()
+                entry = _WorkerJobEntry(
+                    job_id=job_id,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    state=AsrJobState.ACCEPTED,
+                    cancel_token=cancel_token,
+                    idempotency_key=idempotency_key,
+                )
+                self._jobs[job_id] = entry
+                if idempotency_key is not None:
+                    self._idempotency_map[(tenant_id, user_id, idempotency_key)] = job_id
+            except Exception:
+                self._admission.release_job(tenant_id, user_id)
+                raise
 
         async def _run_job() -> None:
+            slot_held = True
             try:
                 with self._state_lock:
                     entry.state = AsrJobState.PREPROCESSING
                     entry.updated_at = time.monotonic()
+
+                if getattr(self._transcription_service, "_default_vad_backend", None) is None:
+                    job_vad: Any | None = self._shared_vad.create_session()
+                    owns_vad = True
+                else:
+                    job_vad = None
+                    owns_vad = False
+                # Hand off admission slot cleanly to TranscriptionService.transcribe() on the
+                # same shared AsrAdmissionController to avoid double-counting a single job.
+                self._admission.release_job(tenant_id, user_id)
+                slot_held = False
 
                 if is_video:
                     video_res = await self._video_service.transcribe_video(
@@ -930,6 +1014,8 @@ class AsrWorkerRuntime:
                         priority=AsrJobPriority.BATCH,
                         tenant_id=tenant_id,
                         user_id=user_id,
+                        vad_backend=job_vad,
+                        owns_vad=owns_vad,
                         cancel_token=cancel_token,
                         job_id=job_id,
                     )
@@ -951,20 +1037,32 @@ class AsrWorkerRuntime:
                         tenant_id=tenant_id,
                         user_id=user_id,
                         audio_track_index=audio_track_index,
+                        vad_backend=job_vad,
+                        owns_vad=owns_vad,
                         cancel_token=cancel_token,
                         job_id=job_id,
                     )
                     serialized = _serialize_transcription_result(tx_res)
 
+                serialized_bytes = len(json.dumps(serialized, ensure_ascii=False).encode("utf-8"))
                 with self._state_lock:
-                    entry.result = serialized
-                    entry.state = AsrJobState.COMPLETED
-                    entry.updated_at = time.monotonic()
+                    if entry.state is AsrJobState.CANCELLING or entry.cancel_token.is_cancelled:
+                        entry.state = AsrJobState.CANCELLED
+                        entry.result = None
+                        entry.result_bytes = 0
+                        entry.error = AsrError(
+                            AsrErrorCode.CANCELLED,
+                            entry.cancel_token.reason or "ASR job cancelled",
+                        ).to_public_dict()
+                        entry.updated_at = time.monotonic()
+                    else:
+                        entry.result = serialized
+                        entry.result_bytes = serialized_bytes
+                        entry.state = AsrJobState.COMPLETED
+                        entry.updated_at = time.monotonic()
             except AsrError as exc:
                 with self._state_lock:
-                    entry.state = (
-                        AsrJobState.CANCELLED if exc.code is AsrErrorCode.CANCELLED else AsrJobState.FAILED
-                    )
+                    entry.state = AsrJobState.CANCELLED if exc.code is AsrErrorCode.CANCELLED else AsrJobState.FAILED
                     entry.error = exc.to_public_dict()
                     entry.updated_at = time.monotonic()
             except asyncio.CancelledError:
@@ -983,9 +1081,17 @@ class AsrWorkerRuntime:
                     entry.error = safe_err.to_public_dict()
                     entry.updated_at = time.monotonic()
             finally:
+                if slot_held:
+                    self._admission.release_job(tenant_id, user_id)
                 self._cleanup_upload(upload_id)
+                self._evict_terminal_jobs()
 
-        entry.task = asyncio.create_task(_run_job(), name=f"asr-job-{job_id}")
+        try:
+            entry.task = asyncio.create_task(_run_job(), name=f"asr-job-{job_id}")
+        except Exception:
+            self._admission.release_job(tenant_id, user_id)
+            self._cleanup_upload(upload_id)
+            raise
         return {"job_id": job_id, "state": entry.state.value, "worker_pid": os.getpid()}
 
     async def _rpc_get_job(self, _caller: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -1026,7 +1132,7 @@ class AsrWorkerRuntime:
     def _resolve_rt_owner(self, session_id: str, tenant_id: str, user_id: str) -> tuple[str, str]:
         with self._state_lock:
             owner = self._rt_owners.get(session_id)
-        if owner is None or owner[0] != tenant_id or (user_id and owner[1] != user_id):
+        if owner is None or owner[0] != tenant_id or not user_id or owner[1] != user_id:
             raise _to_rpc_error(AsrError(AsrErrorCode.PERMISSION_DENIED, "Realtime ASR session not found"))
         return owner
 
@@ -1053,8 +1159,7 @@ class AsrWorkerRuntime:
                     AsrError(AsrErrorCode.RATE_LIMITED, "User realtime session limit reached", retryable=True)
                 )
 
-        vad = SileroVadOnnx(self._model_manager, config=self._config)
-        self._vad_backends.append(vad)
+        vad = self._shared_vad.create_session()
         try:
             session, started = self._realtime_manager.create_session(
                 tenant_id=tenant_id,
@@ -1065,7 +1170,13 @@ class AsrWorkerRuntime:
                 decoding_mode=decoding_mode,
             )
         except AsrError as exc:
+            with contextlib.suppress(Exception):
+                vad.close()
             raise _to_rpc_error(exc) from exc
+        except Exception:
+            with contextlib.suppress(Exception):
+                vad.close()
+            raise
 
         with self._state_lock:
             self._rt_owners[session.session_id] = (tenant_id, user_id)

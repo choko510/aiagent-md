@@ -47,7 +47,14 @@ from aiagent_multimodal.asr.preprocessor import (
     validate_media_path,
 )
 from aiagent_multimodal.asr.scheduler import AsrInferenceScheduler
-from aiagent_multimodal.asr.vad import VAD_CHUNK_SAMPLES, SileroVadOnnx, VadBackend, VadSegmenter, VadUtterance
+from aiagent_multimodal.asr.vad import (
+    VAD_CHUNK_SAMPLES,
+    SileroVadOnnx,
+    SileroVadSession,
+    VadBackend,
+    VadSegmenter,
+    VadUtterance,
+)
 
 _HASH_CHUNK_BYTES: int = 1024 * 1024
 _DEFAULT_JOB_RESULT_TTL_SECONDS: float = 3600.0
@@ -110,6 +117,14 @@ def _close_vad_safely(vad: VadBackend | None) -> None:
             unload_fn()
         except Exception:
             pass
+
+
+def _should_close_vad(vad: VadBackend | None, owns_vad: bool | None) -> bool:
+    if vad is None:
+        return False
+    if owns_vad is not None:
+        return bool(owns_vad)
+    return isinstance(vad, SileroVadSession)
 
 
 def _sha256_file(path: Path) -> str:
@@ -716,36 +731,39 @@ class TranscriptionService:
         cleanup_path: Path | None = None,
     ) -> AsrJobRecord:
         """Admit an async transcription job, spawn background execution, and return job snapshot immediately."""
-        if not self.enabled:
-            raise AsrError(
-                AsrErrorCode.PROVIDER_UNAVAILABLE,
-                "Native ASR is disabled by configuration.",
-            )
-
-        provider = self._registry.resolve(
-            request.language,
-            requested_provider_id=request.provider_id,
-            allow_external_fallback=request.allow_external_fallback or self._config.allow_external_fallback,
-        )
-
+        acquired_job = False
+        handed_off = False
         eff_tenant = tenant_id if tenant_id is not None else str(request.metadata.get("tenant_id", ""))
         eff_user = user_id if user_id is not None else str(request.metadata.get("user_id", ""))
-        timeout_seconds = (
-            request.timeout_seconds if request.timeout_seconds is not None else self._config.timeout_seconds
-        )
-        if timeout_seconds <= 0.0:
-            raise AsrError(AsrErrorCode.TIMEOUT, "timeout_seconds must be > 0.")
-
-        token = (
-            cancel_token
-            if cancel_token is not None
-            else (request.cancellation_token if request.cancellation_token is not None else CancellationToken())
-        )
-        cb = progress_callback if progress_callback is not None else request.progress_callback
-        jid = job_id or f"tx-{uuid.uuid4().hex[:12]}"
-
-        self._admission.acquire_job(eff_tenant, eff_user)
         try:
+            if not self.enabled:
+                raise AsrError(
+                    AsrErrorCode.PROVIDER_UNAVAILABLE,
+                    "Native ASR is disabled by configuration.",
+                )
+
+            provider = self._registry.resolve(
+                request.language,
+                requested_provider_id=request.provider_id,
+                allow_external_fallback=request.allow_external_fallback or self._config.allow_external_fallback,
+            )
+
+            timeout_seconds = (
+                request.timeout_seconds if request.timeout_seconds is not None else self._config.timeout_seconds
+            )
+            if timeout_seconds <= 0.0:
+                raise AsrError(AsrErrorCode.TIMEOUT, "timeout_seconds must be > 0.")
+
+            token = (
+                cancel_token
+                if cancel_token is not None
+                else (request.cancellation_token if request.cancellation_token is not None else CancellationToken())
+            )
+            cb = progress_callback if progress_callback is not None else request.progress_callback
+            jid = job_id or f"tx-{uuid.uuid4().hex[:12]}"
+
+            self._admission.acquire_job(eff_tenant, eff_user)
+            acquired_job = True
             job_entry = self._register_job(jid, eff_tenant, eff_user, token, initial_state=_state_accepted())
             self._transition_state(job_entry, AsrJobState.QUEUED, stage="queued")
             snapshot = job_entry.snapshot()
@@ -777,13 +795,18 @@ class TranscriptionService:
                         await self._run_in_io(cleanup_path.unlink, True)
 
             task = asyncio.create_task(_runner(), name=f"asr-job-{jid}")
+            handed_off = True
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
             return snapshot
-        except Exception:
-            self._admission.release_job(eff_tenant, eff_user)
-            if cleanup_path is not None:
-                cleanup_path.unlink(missing_ok=True)
+        except BaseException:
+            if not handed_off:
+                if acquired_job:
+                    self._admission.release_job(eff_tenant, eff_user)
+                if cleanup_path is not None:
+                    cleanup_path.unlink(missing_ok=True)
+                if _should_close_vad(vad_backend, owns_vad):
+                    _close_vad_safely(vad_backend)
             raise
 
     async def transcribe(
@@ -800,38 +823,42 @@ class TranscriptionService:
         job_id: str | None = None,
     ) -> TranscriptionResult:
         """Transcribe in-memory PCM samples, raw audio bytes, or a streaming audio/video file."""
-        if not self.enabled:
-            raise AsrError(
-                AsrErrorCode.PROVIDER_UNAVAILABLE,
-                "Native ASR is disabled by configuration.",
-            )
-
-        provider = self._registry.resolve(
-            request.language,
-            requested_provider_id=request.provider_id,
-            allow_external_fallback=request.allow_external_fallback or self._config.allow_external_fallback,
-        )
-
+        acquired_job = False
+        handed_off = False
         eff_tenant = tenant_id if tenant_id is not None else str(request.metadata.get("tenant_id", ""))
         eff_user = user_id if user_id is not None else str(request.metadata.get("user_id", ""))
-        timeout_seconds = (
-            request.timeout_seconds if request.timeout_seconds is not None else self._config.timeout_seconds
-        )
-        if timeout_seconds <= 0.0:
-            raise AsrError(AsrErrorCode.TIMEOUT, "timeout_seconds must be > 0.")
-
-        token = (
-            cancel_token
-            if cancel_token is not None
-            else (request.cancellation_token if request.cancellation_token is not None else CancellationToken())
-        )
-        cb = progress_callback if progress_callback is not None else request.progress_callback
-        jid = job_id or f"tx-{uuid.uuid4().hex[:12]}"
-
-        self._admission.acquire_job(eff_tenant, eff_user)
         try:
+            if not self.enabled:
+                raise AsrError(
+                    AsrErrorCode.PROVIDER_UNAVAILABLE,
+                    "Native ASR is disabled by configuration.",
+                )
+
+            provider = self._registry.resolve(
+                request.language,
+                requested_provider_id=request.provider_id,
+                allow_external_fallback=request.allow_external_fallback or self._config.allow_external_fallback,
+            )
+
+            timeout_seconds = (
+                request.timeout_seconds if request.timeout_seconds is not None else self._config.timeout_seconds
+            )
+            if timeout_seconds <= 0.0:
+                raise AsrError(AsrErrorCode.TIMEOUT, "timeout_seconds must be > 0.")
+
+            token = (
+                cancel_token
+                if cancel_token is not None
+                else (request.cancellation_token if request.cancellation_token is not None else CancellationToken())
+            )
+            cb = progress_callback if progress_callback is not None else request.progress_callback
+            jid = job_id or f"tx-{uuid.uuid4().hex[:12]}"
+
+            self._admission.acquire_job(eff_tenant, eff_user)
+            acquired_job = True
             job_entry = self._register_job(jid, eff_tenant, eff_user, token, initial_state=_state_accepted())
             self._transition_state(job_entry, AsrJobState.QUEUED, stage="queued")
+            handed_off = True
             return await self._execute_job(
                 request=request,
                 provider=provider,
@@ -846,8 +873,13 @@ class TranscriptionService:
                 timeout_seconds=timeout_seconds,
                 is_video=False,
             )
+        except BaseException:
+            if not handed_off and _should_close_vad(vad_backend, owns_vad):
+                _close_vad_safely(vad_backend)
+            raise
         finally:
-            self._admission.release_job(eff_tenant, eff_user)
+            if acquired_job:
+                self._admission.release_job(eff_tenant, eff_user)
 
     async def _execute_job(
         self,
@@ -873,8 +905,8 @@ class TranscriptionService:
         t_wall_start = time.monotonic()
         deadline = t_wall_start + timeout_seconds
         temp_path: Path | None = None
-        active_vad: VadBackend | None = None
-        should_close_vad: bool = False
+        active_vad: VadBackend | None = vad_backend
+        should_close_vad: bool = _should_close_vad(vad_backend, owns_vad)
 
         try:
             token.raise_if_cancelled()
@@ -923,6 +955,7 @@ class TranscriptionService:
                         probe_media,
                         resolved_path,
                         timeout_seconds=min(15.0, timeout_seconds),
+                        use_default_semaphore=False,
                     )
                 if not probe.audio_streams:
                     if is_video:
@@ -999,6 +1032,7 @@ class TranscriptionService:
                         probe_media,
                         resolved_path,
                         timeout_seconds=min(15.0, timeout_seconds),
+                        use_default_semaphore=False,
                     )
                 if not probe.audio_streams:
                     raise AsrError(AsrErrorCode.INVALID_AUDIO, "Audio payload contains no audio streams.")
@@ -1067,7 +1101,7 @@ class TranscriptionService:
 
             if vad_backend is not None:
                 active_vad = vad_backend
-                should_close_vad = bool(owns_vad) if owns_vad is not None else False
+                should_close_vad = _should_close_vad(vad_backend, owns_vad)
             elif self._default_vad_backend is not None:
                 active_vad = self._default_vad_backend
                 should_close_vad = False
@@ -1182,6 +1216,7 @@ class TranscriptionService:
                         audio_track_index=eff_track_index,
                         cancel_token=token,
                         timeout_seconds=max(1.0, deadline - time.monotonic()),
+                        use_default_semaphore=False,
                     )
                     try:
                         while True:
@@ -1370,78 +1405,87 @@ class VideoTranscriptionService:
         job_id: str | None = None,
     ) -> VideoTranscriptionResult:
         """Probe and transcribe a video file's audio track and align optional frame annotations."""
-        if not self._transcription_service.enabled:
-            raise AsrError(
-                AsrErrorCode.PROVIDER_UNAVAILABLE,
-                "Native ASR is disabled by configuration.",
+        handed_off = False
+        try:
+            if not self._transcription_service.enabled:
+                raise AsrError(
+                    AsrErrorCode.PROVIDER_UNAVAILABLE,
+                    "Native ASR is disabled by configuration.",
+                )
+
+            cfg = self._transcription_service.config
+            resolved = validate_media_path(
+                video_path,
+                allowed_root=self._allowed_media_root,
+                max_bytes=cfg.max_input_bytes,
+            )
+            async with self._transcription_service.admission.async_ffmpeg_slot(timeout_seconds=5.0):
+                probe = await self._transcription_service._run_in_io(
+                    probe_media,
+                    resolved,
+                    use_default_semaphore=False,
+                )
+
+            if probe.duration_ms is not None and (probe.duration_ms / 1000.0) > cfg.max_audio_duration_seconds:
+                raise AsrError(
+                    AsrErrorCode.AUDIO_TOO_LONG,
+                    (
+                        f"Video duration ({probe.duration_ms / 1000.0:.1f}s) exceeds maximum "
+                        f"({cfg.max_audio_duration_seconds:.1f}s)."
+                    ),
+                )
+
+            if not probe.audio_streams:
+                if _should_close_vad(vad_backend, owns_vad):
+                    _close_vad_safely(vad_backend)
+                return VideoTranscriptionResult(
+                    has_audio_track=False,
+                    audio_track_index=None,
+                    probe_info=probe,
+                    transcription=None,
+                    annotated_segments=(),
+                    untrusted_data=True,
+                )
+
+            selected_track = 0 if audio_track_index is None else audio_track_index
+            if selected_track < 0 or selected_track >= len(probe.audio_streams):
+                raise AsrError(
+                    AsrErrorCode.INVALID_AUDIO,
+                    (
+                        f"Requested audio_track_index={selected_track} out of range "
+                        f"(found {len(probe.audio_streams)} audio stream(s))."
+                    ),
+                    details={"audio_track_index": selected_track, "available_tracks": len(probe.audio_streams)},
+                )
+
+            req = TranscriptionRequest(
+                audio_path=resolved,
+                language=language,
+                provider_id=provider_id,
+                decoding_mode=decoding_mode,
+                priority=priority,
+                allow_external_fallback=allow_external_fallback,
+                timeout_seconds=timeout_seconds,
+                cancellation_token=cancel_token,
+                progress_callback=progress_callback,
             )
 
-        cfg = self._transcription_service.config
-        resolved = validate_media_path(
-            video_path,
-            allowed_root=self._allowed_media_root,
-            max_bytes=cfg.max_input_bytes,
-        )
-        async with self._transcription_service.admission.async_ffmpeg_slot(timeout_seconds=5.0):
-            probe = await self._transcription_service._run_in_io(probe_media, resolved)
-
-        if probe.duration_ms is not None and (probe.duration_ms / 1000.0) > cfg.max_audio_duration_seconds:
-            raise AsrError(
-                AsrErrorCode.AUDIO_TOO_LONG,
-                (
-                    f"Video duration ({probe.duration_ms / 1000.0:.1f}s) exceeds maximum "
-                    f"({cfg.max_audio_duration_seconds:.1f}s)."
-                ),
+            handed_off = True
+            tx_result = await self._transcription_service.transcribe(
+                req,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                audio_track_index=selected_track,
+                cancel_token=cancel_token,
+                progress_callback=progress_callback,
+                vad_backend=vad_backend,
+                owns_vad=owns_vad,
+                job_id=job_id,
             )
-
-        if not probe.audio_streams:
-            if owns_vad and vad_backend is not None:
+        except BaseException:
+            if not handed_off and _should_close_vad(vad_backend, owns_vad):
                 _close_vad_safely(vad_backend)
-            return VideoTranscriptionResult(
-                has_audio_track=False,
-                audio_track_index=None,
-                probe_info=probe,
-                transcription=None,
-                annotated_segments=(),
-                untrusted_data=True,
-            )
-
-        selected_track = 0 if audio_track_index is None else audio_track_index
-        if selected_track < 0 or selected_track >= len(probe.audio_streams):
-            if owns_vad and vad_backend is not None:
-                _close_vad_safely(vad_backend)
-            raise AsrError(
-                AsrErrorCode.INVALID_AUDIO,
-                (
-                    f"Requested audio_track_index={selected_track} out of range "
-                    f"(found {len(probe.audio_streams)} audio stream(s))."
-                ),
-                details={"audio_track_index": selected_track, "available_tracks": len(probe.audio_streams)},
-            )
-
-        req = TranscriptionRequest(
-            audio_path=resolved,
-            language=language,
-            provider_id=provider_id,
-            decoding_mode=decoding_mode,
-            priority=priority,
-            allow_external_fallback=allow_external_fallback,
-            timeout_seconds=timeout_seconds,
-            cancellation_token=cancel_token,
-            progress_callback=progress_callback,
-        )
-
-        tx_result = await self._transcription_service.transcribe(
-            req,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            audio_track_index=selected_track,
-            cancel_token=cancel_token,
-            progress_callback=progress_callback,
-            vad_backend=vad_backend,
-            owns_vad=owns_vad,
-            job_id=job_id,
-        )
+            raise
 
         annotations = tuple(frame_annotations) if frame_annotations else ()
         annotated: list[AnnotatedTranscriptSegment] = []

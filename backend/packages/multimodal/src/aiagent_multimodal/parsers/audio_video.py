@@ -98,6 +98,14 @@ def _translate_asr_exception(exc: Exception) -> MmiError:
     return MmiError("PARSER_CRASH", f"ASR backend failed ({type(exc).__name__})")
 
 
+def _pick_first_present(sources: tuple[Mapping[str, Any], ...], keys: tuple[str, ...]) -> tuple[bool, Any]:
+    for src in sources:
+        for key in keys:
+            if key in src:
+                return True, src[key]
+    return False, None
+
+
 def _normalize_transcription_payload(raw: Any) -> dict[str, Any]:
     """Normalize either a ``TranscriptionResult`` dataclass or an RPC dict payload."""
     if isinstance(raw, Mapping):
@@ -136,15 +144,46 @@ def _normalize_transcription_payload(raw: Any) -> dict[str, Any]:
                         "text": str(getattr(seg, "text", "")),
                     }
                 )
-        duration_s = float(data.get("duration_seconds", data.get("durationSeconds", 0.0)))
-        duration_ms = max(0, int(data["durationMs"])) if "durationMs" in data else max(0, round(duration_s * 1000.0))
-        metadata = dict(data.get("metadata") or {})
+
+        metadata: dict[str, Any] = {}
+        raw_outer_meta = outer.get("metadata")
+        if isinstance(raw_outer_meta, Mapping):
+            metadata.update({str(k): v for k, v in raw_outer_meta.items()})
+        raw_data_meta = data.get("metadata")
+        if isinstance(raw_data_meta, Mapping):
+            metadata.update({str(k): v for k, v in raw_data_meta.items()})
+
+        lookup_sources: tuple[Mapping[str, Any], ...] = (outer, data, metadata)
+
+        found_has_audio, raw_has_audio = _pick_first_present(lookup_sources, ("has_audio_track", "hasAudioTrack"))
+        if found_has_audio and raw_has_audio is not None:
+            metadata["has_audio_track"] = bool(raw_has_audio)
+
+        found_track, raw_track_idx = _pick_first_present(lookup_sources, ("audio_track_index", "audioTrackIndex"))
+        if found_track and raw_track_idx is not None:
+            metadata["audio_track_index"] = int(raw_track_idx)
+
+        found_dur_ms, raw_dur_ms = _pick_first_present(lookup_sources, ("durationMs", "duration_ms"))
+        found_dur_s, raw_dur_s = _pick_first_present(lookup_sources, ("duration_seconds", "durationSeconds"))
+        if found_dur_ms and raw_dur_ms is not None:
+            duration_ms = max(0, int(raw_dur_ms))
+        elif found_dur_s and raw_dur_s is not None:
+            duration_ms = max(0, round(float(raw_dur_s) * 1000.0))
+        else:
+            duration_ms = 0
+
         return {
             "text": str(data.get("text", "")),
-            "language": str(data.get("language", "ja")),
-            "provider_id": str(data.get("provider_id", data.get("providerId", "asr"))),
-            "model_id": str(data.get("model_id", data.get("modelId", ""))),
+            "language": str(data.get("language", outer.get("language", "ja"))),
+            "provider_id": str(
+                data.get(
+                    "provider_id", data.get("providerId", outer.get("provider_id", outer.get("providerId", "asr")))
+                )
+            ),
+            "model_id": str(data.get("model_id", data.get("modelId", outer.get("model_id", outer.get("modelId", ""))))),
             "duration_ms": duration_ms,
+            "has_audio_track": bool(metadata.get("has_audio_track", True)),
+            "audio_track_index": metadata.get("audio_track_index"),
             "segments": segments,
             "metadata": metadata,
         }
@@ -236,7 +275,7 @@ class AudioVideoAsrParser(BaseParser):
                     tenant_id=call_kwargs["tenant_id"],
                     user_id=call_kwargs["user_id"],
                     language=call_kwargs["language"],
-                    decoding_mode=call_kwargs["decoding_mode"],
+                    decoding_mode=call_kwargs.get("decoding_mode", inp.options.get("decoding_mode")),
                     is_video=call_kwargs["is_video"],
                     audio_track_index=call_kwargs["audio_track_index"],
                     idempotency_key=call_kwargs["idempotency_key"],

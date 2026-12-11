@@ -147,9 +147,7 @@ class RemoteAsrClient:
         self._timeout_seconds = max(1.0, float(timeout_seconds))
         self._upload_chunk_bytes = max(64 * 1024, min(int(upload_chunk_bytes), 2 * 1024 * 1024))
         self._client: Any = (
-            rpc_client
-            if rpc_client is not None
-            else RpcClient(endpoint, caller, key, timeout_s=self._timeout_seconds)
+            rpc_client if rpc_client is not None else RpcClient(endpoint, caller, key, timeout_s=self._timeout_seconds)
         )
         self._executor = ThreadPoolExecutor(max_workers=max(1, int(max_sync_workers)), thread_name_prefix="asr-rpc")
         self._closed = False
@@ -409,8 +407,10 @@ class RemoteAsrClient:
         tenant_id: str,
         pcm_b64: str,
         *,
-        user_id: str = "",
+        user_id: str,
     ) -> dict[str, Any]:
+        if not user_id or not user_id.strip():
+            raise ValueError("user_id is required for rt_push")
         return await self._call(
             "asr.rt_push",
             {
@@ -426,8 +426,10 @@ class RemoteAsrClient:
         session_id: str,
         tenant_id: str,
         *,
-        user_id: str = "",
+        user_id: str,
     ) -> dict[str, Any]:
+        if not user_id or not user_id.strip():
+            raise ValueError("user_id is required for rt_reset")
         return await self._call(
             "asr.rt_reset",
             {"session_id": session_id, "tenant_id": tenant_id, "user_id": user_id},
@@ -438,8 +440,10 @@ class RemoteAsrClient:
         session_id: str,
         tenant_id: str,
         *,
-        user_id: str = "",
+        user_id: str,
     ) -> dict[str, Any]:
+        if not user_id or not user_id.strip():
+            raise ValueError("user_id is required for rt_finish")
         return await self._call(
             "asr.rt_finish",
             {"session_id": session_id, "tenant_id": tenant_id, "user_id": user_id},
@@ -450,8 +454,10 @@ class RemoteAsrClient:
         session_id: str,
         tenant_id: str,
         *,
-        user_id: str = "",
+        user_id: str,
     ) -> dict[str, Any]:
+        if not user_id or not user_id.strip():
+            raise ValueError("user_id is required for rt_close")
         return await self._call(
             "asr.rt_close",
             {"session_id": session_id, "tenant_id": tenant_id, "user_id": user_id},

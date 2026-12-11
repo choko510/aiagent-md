@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 import uuid
@@ -349,15 +350,16 @@ class RealtimeAsrSession:
             load_fn()
 
         for chunk in chunks:
-            with self._lock:
+            slot_cm = (
+                self._admission.vad_slot(timeout_seconds=2.0)
+                if self._admission is not None
+                else contextlib.nullcontext()
+            )
+            with slot_cm, self._lock:
                 if self._closed or self._epoch != capture_epoch or self._generation != capture_generation:
                     break
                 was_in_speech = self._segmenter.in_speech
-                if self._admission is not None:
-                    with self._admission.vad_slot(timeout_seconds=2.0):
-                        utts = self._segmenter.process_chunk(chunk)
-                else:
-                    utts = self._segmenter.process_chunk(chunk)
+                utts = self._segmenter.process_chunk(chunk)
                 now_in_speech = self._segmenter.in_speech
                 ts_ms = self._current_timestamp_ms()
 
@@ -392,17 +394,16 @@ class RealtimeAsrSession:
         events: list[RealtimeAsrEvent] = []
         utterances_out: list[VadUtterance] = []
 
-        with self._lock:
+        slot_cm = (
+            self._admission.vad_slot(timeout_seconds=2.0) if self._admission is not None else contextlib.nullcontext()
+        )
+        with slot_cm, self._lock:
             if self._closed or self._epoch != capture_epoch or self._generation != capture_generation:
                 return events, utterances_out
 
             if residual.size > 0:
                 was_in_speech = self._segmenter.in_speech
-                if self._admission is not None:
-                    with self._admission.vad_slot(timeout_seconds=2.0):
-                        utterances_out.extend(self._segmenter.process_chunk(residual))
-                else:
-                    utterances_out.extend(self._segmenter.process_chunk(residual))
+                utterances_out.extend(self._segmenter.process_chunk(residual))
                 now_in_speech = self._segmenter.in_speech
                 if not was_in_speech and now_in_speech:
                     events.append(
@@ -415,11 +416,7 @@ class RealtimeAsrSession:
                     )
 
             was_in_speech = self._segmenter.in_speech
-            if self._admission is not None:
-                with self._admission.vad_slot(timeout_seconds=2.0):
-                    flushed = self._segmenter.flush()
-            else:
-                flushed = self._segmenter.flush()
+            flushed = self._segmenter.flush()
             if was_in_speech:
                 events.append(
                     RealtimeAsrEvent(

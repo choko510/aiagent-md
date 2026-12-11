@@ -46,6 +46,7 @@ from aiagent_multimodal.asr.config import (
     AsrConfig,
     AsrResourcePreset,
     detect_available_cpus,
+    load_runtime_overrides,
     save_runtime_overrides,
 )
 from aiagent_multimodal.asr.contracts import (
@@ -476,7 +477,10 @@ class AsrRuntimeContainer:
         self._ticket_store = _RealtimeTicketStore()
         self._generation: int = 1
         self._config_state: ConfigGenerationState = ConfigGenerationState.ACTIVE
-        self._persisted_overrides: dict[str, Any] = {}
+        self._persisted_overrides: dict[str, Any] = (
+            load_runtime_overrides(self._config.config_state_path) if self._config.config_state_path is not None else {}
+        )
+        self._spool_release_tasks: set[asyncio.Task[None]] = set()
         self._shutdown_done: bool = False
 
     @property
@@ -809,6 +813,30 @@ class AsrRuntimeContainer:
                 "modelInstalled": installed,
             }
 
+    def track_async_spool_release(
+        self,
+        job_id: str,
+        tenant_id: str,
+        user_id: str,
+        spooled_bytes: int,
+    ) -> None:
+        """Release reserved spool bytes once an in-process async job reaches a terminal state."""
+        if spooled_bytes <= 0:
+            return
+
+        async def _wait_and_release() -> None:
+            try:
+                async for _evt in self.transcription_service.subscribe_job_events(job_id, tenant_id, user_id):
+                    pass
+            except Exception:
+                pass
+            finally:
+                self._admission.release_spool_bytes(spooled_bytes)
+
+        task = asyncio.create_task(_wait_and_release(), name=f"asr-spool-release-{job_id}")
+        self._spool_release_tasks.add(task)
+        task.add_done_callback(self._spool_release_tasks.discard)
+
     async def transcribe_bytes(
         self,
         audio_bytes: bytes,
@@ -820,6 +848,7 @@ class AsrRuntimeContainer:
         is_video: bool = False,
         audio_track_index: int | None = None,
         decoding_mode: AsrDecodingMode | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Unified helper used by MultimodalService AudioVideoAsrParser in worker or in-process mode."""
         if self.is_worker_mode:
@@ -833,6 +862,7 @@ class AsrRuntimeContainer:
                 decoding_mode=decoding_mode,
                 is_video=is_video,
                 audio_track_index=audio_track_index,
+                idempotency_key=idempotency_key,
             )
             return _worker_job_to_dict(job).get("result") or {}
 
@@ -842,7 +872,7 @@ class AsrRuntimeContainer:
         try:
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
                 tmp_path = Path(tf.name)
-                tf.write(audio_bytes)
+                await asyncio.to_thread(tf.write, audio_bytes)
             if is_video:
                 video_res = await self.video_service.transcribe_video(
                     tmp_path,
@@ -853,6 +883,7 @@ class AsrRuntimeContainer:
                     tenant_id=tenant_id,
                     user_id=user_id,
                     vad_backend=self.create_vad_backend(),
+                    owns_vad=True,
                     job_id=job_id,
                 )
                 if not video_res.has_audio_track or video_res.transcription is None:
@@ -880,6 +911,7 @@ class AsrRuntimeContainer:
                 user_id=user_id,
                 audio_track_index=audio_track_index,
                 vad_backend=self.create_vad_backend(),
+                owns_vad=True,
                 job_id=job_id,
             )
             return _result_to_dict(res, job_id=job_id)
@@ -899,13 +931,24 @@ class AsrRuntimeContainer:
             shared_vad = self._shared_vad
             kanaria = self._kanaria
             scheduler = self._scheduler
+            spool_tasks = list(self._spool_release_tasks)
 
+        for task in spool_tasks:
+            task.cancel()
+        if spool_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*spool_tasks, return_exceptions=True),
+                    timeout=min(timeout_s, 2.0),
+                )
         if remote is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(remote.close(), timeout=timeout_s)
         if rt_mgr is not None:
             with contextlib.suppress(Exception):
-                rt_mgr.close_all()
+                rt_shutdown = rt_mgr.shutdown()
+                if inspect.isawaitable(rt_shutdown):
+                    await asyncio.wait_for(rt_shutdown, timeout=timeout_s)
         if tx_svc is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(tx_svc.shutdown(wait=True), timeout=timeout_s)
@@ -1013,7 +1056,7 @@ def build_asr_router(
                             )
                         rt.admission.reserve_spool_bytes(len(chunk))
                         spooled_bytes += len(chunk)
-                        tf.write(chunk)
+                        await asyncio.to_thread(tf.write, chunk)
 
             if spooled_bytes == 0:
                 raise HTTPException(
@@ -1024,9 +1067,11 @@ def build_asr_router(
         except Exception:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+            if spooled_bytes > 0:
+                rt.admission.release_spool_bytes(spooled_bytes)
             raise
         finally:
-            rt.admission.release_upload(spooled_bytes)
+            rt.admission.release_upload(0)
 
     @router.get("/capabilities")
     async def get_capabilities(
@@ -1035,9 +1080,7 @@ def build_asr_router(
         if rt.is_worker_mode:
             try:
                 raw = await rt.require_remote_client().capabilities()
-                providers = [
-                    _worker_capability_to_dict(c) for c in raw.get("providers", []) if isinstance(c, dict)
-                ]
+                providers = [_worker_capability_to_dict(c) for c in raw.get("providers", []) if isinstance(c, dict)]
                 return {
                     "enabled": rt.enabled,
                     "defaultProvider": AsrProviderRegistry.DEFAULT_JAPANESE_PROVIDER_ID,
@@ -1191,21 +1234,24 @@ def build_asr_router(
         audio_track_index: int | None,
         idempotency_key: str | None = None,
     ) -> JSONResponse:
-        audio_bytes, tmp_path, _size = await _read_upload_with_admission(file, is_video=is_video)
+        audio_bytes, tmp_path, spooled_bytes = await _read_upload_with_admission(file, is_video=is_video)
         if rt.is_worker_mode:
             assert audio_bytes is not None
-            submitted = await rt.require_remote_client().submit_transcription_job(
-                audio_bytes=audio_bytes,
-                filename=file.filename or ("upload.mp4" if is_video else "upload.wav"),
-                tenant_id=tenant_id,
-                user_id=user_id,
-                language=language,
-                decoding_mode=parsed_decoding,
-                is_video=is_video,
-                audio_track_index=audio_track_index,
-                idempotency_key=idempotency_key,
-                provider_id=provider_id,
-            )
+            try:
+                submitted = await rt.require_remote_client().submit_transcription_job(
+                    audio_bytes=audio_bytes,
+                    filename=file.filename or ("upload.mp4" if is_video else "upload.wav"),
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    language=language,
+                    decoding_mode=parsed_decoding,
+                    is_video=is_video,
+                    audio_track_index=audio_track_index,
+                    idempotency_key=idempotency_key,
+                    provider_id=provider_id,
+                )
+            finally:
+                rt.admission.release_spool_bytes(spooled_bytes)
             return JSONResponse(
                 status_code=202,
                 content={
@@ -1233,13 +1279,16 @@ def build_asr_router(
                 user_id=user_id,
                 audio_track_index=audio_track_index,
                 vad_backend=rt.create_vad_backend(),
+                owns_vad=True,
                 job_id=job_id,
                 is_video=is_video,
                 cleanup_path=tmp_path,
             )
         except Exception:
             tmp_path.unlink(missing_ok=True)
+            rt.admission.release_spool_bytes(spooled_bytes)
             raise
+        rt.track_async_spool_release(record.job_id, tenant_id, user_id, spooled_bytes)
         return JSONResponse(
             status_code=202,
             content={
@@ -1321,9 +1370,9 @@ def build_asr_router(
         user_id = str(s.user_id)
 
         if rt.is_worker_mode:
-            client = rt.require_remote_client()
             # Verify ownership before opening SSE stream
             try:
+                client = rt.require_remote_client()
                 initial = await client.get_job(job_id, tenant_id, user_id)
             except AsrError as exc:
                 if exc.code is AsrErrorCode.MODEL_NOT_FOUND:
@@ -1381,10 +1430,17 @@ def build_asr_router(
                     raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"}) from None
                 raise _asr_error_to_http(exc) from None
 
-        cancelled = rt.transcription_service.cancel_job(job_id, str(s.tenant_id), str(s.user_id))
-        if not cancelled:
+        tenant_id = str(s.tenant_id)
+        user_id = str(s.user_id)
+        record = rt.transcription_service.get_job(job_id, tenant_id, user_id)
+        if record is None:
             raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"})
-        return {"jobId": job_id, "cancelled": True}
+        if record.state.is_terminal:
+            return {"jobId": job_id, "cancelled": False, "state": record.state.value}
+        cancelled = rt.transcription_service.cancel_job(job_id, tenant_id, user_id)
+        updated = rt.transcription_service.get_job(job_id, tenant_id, user_id)
+        state_val = updated.state.value if updated is not None else record.state.value
+        return {"jobId": job_id, "cancelled": bool(cancelled), "state": state_val}
 
     @router.post("/transcriptions")
     async def create_transcription(
@@ -1436,9 +1492,10 @@ def build_asr_router(
                 await file.close()
 
         tmp_path: Path | None = None
+        spooled_bytes = 0
         job_id = f"tx-{uuid.uuid4().hex[:12]}"
         try:
-            audio_bytes, tmp_path, _size = await _read_upload_with_admission(file, is_video=is_video)
+            audio_bytes, tmp_path, spooled_bytes = await _read_upload_with_admission(file, is_video=is_video)
 
             if rt.is_worker_mode:
                 assert audio_bytes is not None
@@ -1473,6 +1530,7 @@ def build_asr_router(
                     tenant_id=tenant_id,
                     user_id=user_id,
                     vad_backend=rt.create_vad_backend(),
+                    owns_vad=True,
                     job_id=job_id,
                 )
                 if not video_res.has_audio_track or video_res.transcription is None:
@@ -1503,6 +1561,7 @@ def build_asr_router(
                 user_id=user_id,
                 audio_track_index=audio_track_index,
                 vad_backend=rt.create_vad_backend(),
+                owns_vad=True,
                 job_id=job_id,
             )
             return _result_to_dict(result, job_id=job_id)
@@ -1512,6 +1571,8 @@ def build_asr_router(
             await file.close()
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+            if spooled_bytes > 0:
+                rt.admission.release_spool_bytes(spooled_bytes)
 
     @router.get("/transcriptions/{job_id}")
     async def get_transcription_job(
@@ -1668,13 +1729,12 @@ def build_asr_router(
                         action = str(control.get("type", "")).lower() if isinstance(control, dict) else ""
                         if action == "finish":
                             # Drain queued audio before finishing
-                            await audio_queue.put(None)
-                            await pump_task
+                            if not pump_task.done():
+                                await audio_queue.put(None)
+                                await pump_task
                             if rt.is_worker_mode:
                                 assert session_id is not None
-                                res = await rt.require_remote_client().rt_finish(
-                                    session_id, tenant_id, user_id=user_id
-                                )
+                                res = await rt.require_remote_client().rt_finish(session_id, tenant_id, user_id=user_id)
                                 for evt in res.get("events", []):
                                     await _send_safe(_realtime_event_to_dict(evt))
                             else:
@@ -1690,16 +1750,12 @@ def build_asr_router(
                                     audio_queue.get_nowait()
                             if rt.is_worker_mode:
                                 assert session_id is not None
-                                res = await rt.require_remote_client().rt_reset(
-                                    session_id, tenant_id, user_id=user_id
-                                )
+                                res = await rt.require_remote_client().rt_reset(session_id, tenant_id, user_id=user_id)
                                 new_epoch = int(res.get("epoch", 0))
                             else:
                                 assert local_session is not None
                                 new_epoch = local_session.reset_epoch()
-                            await _send_safe(
-                                {"eventKind": "epoch_reset", "sessionId": session_id, "epoch": new_epoch}
-                            )
+                            await _send_safe({"eventKind": "epoch_reset", "sessionId": session_id, "epoch": new_epoch})
                         elif action == "close":
                             break
             finally:

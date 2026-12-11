@@ -2403,3 +2403,391 @@ class TestR11HardeningAndIntegration:
             assert "/tmp/" not in resp.text
             assert "secret-spool" not in resp.text
         asyncio.run(container.shutdown())
+
+
+# ============================================================================
+# Stage F Independent Review Remediation Regression Tests
+# ============================================================================
+
+
+class TestStageFRegressions:
+    def test_audio_video_parser_wired_to_runtime_container_and_nested_video_payloads(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from aiagent_multimodal.parsers.audio_video import AudioVideoAsrParser
+        from aiagent_multimodal.parsers.base import ParseInput
+
+        cfg = AsrConfig(
+            model_cache_dir=tmp_path,
+            vad_min_speech_ms=96,
+            vad_min_silence_ms=128,
+            vad_speech_pad_ms=32,
+        )
+        provider = _StubProvider(provider_id="kanaria", text="パーサー統合テスト")
+        reg = AsrProviderRegistry()
+        reg.register(provider)
+        scheduler = AsrInferenceScheduler(provider, config=cfg)
+        container = AsrRuntimeContainer(
+            config=cfg,
+            enabled=True,
+            registry=reg,
+            scheduler=scheduler,
+            vad_backend_factory=lambda: EnergyVad(energy_threshold=0.02),
+        )
+
+        try:
+            parser = AudioVideoAsrParser(backend=container)
+            wav_bytes = _make_wav_bytes(_make_speech_sandwich_f32())
+
+            # 1. Audio directly through AsrRuntimeContainer.transcribe_bytes (no decoding_mode in options!)
+            audio_doc = parser.parse(
+                ParseInput(
+                    source_artifact_id="art-audio",
+                    source_sha256="a" * 64,
+                    format="wav",
+                    data=wav_bytes,
+                    parser_revision="1",
+                    build_digest="b" * 64,
+                    policy_revision="1",
+                    options={"language": "ja", "tenant_id": "t1", "user_id": "u1", "filename": "voice.wav"},
+                )
+            )
+            audio_text = "\n".join(b.text for sec in audio_doc.sections for b in sec.blocks)
+            assert "パーサー統合テスト" in audio_text
+            assert audio_doc.metadata["asr"]["untrustedData"] is True
+
+            # 2. Video with nested transcription payload + audioTrackIndex=1
+            async def _nested_video_backend(**_kwargs: Any) -> dict[str, Any]:
+                return {
+                    "jobId": "vid-1",
+                    "hasAudioTrack": True,
+                    "audioTrackIndex": 1,
+                    "durationSeconds": 4.5,
+                    "transcription": {
+                        "text": "トラック1の音声",
+                        "language": "ja",
+                        "providerId": "kanaria",
+                        "durationSeconds": 4.5,
+                        "segments": [
+                            {"text": "トラック1の音声", "startSeconds": 0.2, "endSeconds": 1.8},
+                        ],
+                    },
+                }
+
+            monkeypatch.setattr(container, "transcribe_bytes", _nested_video_backend)
+            video_doc = parser.parse(
+                ParseInput(
+                    source_artifact_id="art-video",
+                    source_sha256="c" * 64,
+                    format="mp4",
+                    data=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32,
+                    parser_revision="1",
+                    build_digest="b" * 64,
+                    policy_revision="1",
+                    options={"language": "ja", "audio_track_index": 1, "filename": "clip.mp4"},
+                )
+            )
+            video_blocks = [b for sec in video_doc.sections for b in sec.blocks]
+            video_text = "\n".join(b.text for b in video_blocks)
+            assert video_doc.metadata["media"]["hasAudioTrack"] is True
+            assert video_doc.metadata["media"]["audioTrackIndex"] == 1
+            assert "トラック1の音声" in video_text
+            assert any("00:00" in b.text for b in video_blocks)
+
+            # 3. Silent video (hasAudioTrack=False, transcription=None) -> VIDEO_NO_AUDIO_TRACK
+            async def _silent_video_backend(**_kwargs: Any) -> dict[str, Any]:
+                return {
+                    "jobId": "vid-silent",
+                    "hasAudioTrack": False,
+                    "audioTrackIndex": None,
+                    "durationSeconds": 2.0,
+                    "transcription": None,
+                }
+
+            monkeypatch.setattr(container, "transcribe_bytes", _silent_video_backend)
+            silent_doc = parser.parse(
+                ParseInput(
+                    source_artifact_id="art-silent",
+                    source_sha256="d" * 64,
+                    format="mp4",
+                    data=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32,
+                    parser_revision="1",
+                    build_digest="b" * 64,
+                    policy_revision="1",
+                    options={"language": "ja", "filename": "silent.mp4"},
+                )
+            )
+            assert silent_doc.metadata["media"]["hasAudioTrack"] is False
+            assert any("VIDEO_NO_AUDIO_TRACK" in str(w) for w in silent_doc.warnings)
+            assert any("video_no_audio_track" in b.flags for sec in silent_doc.sections for b in sec.blocks)
+        finally:
+            asyncio.run(container.shutdown())
+
+    def test_worker_rpc_update_config_propagates_and_rolls_back_offline_mode(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from aiagent_multimodal.asr.worker import AsrWorkerRuntime
+
+        cfg = AsrConfig(
+            model_cache_dir=tmp_path,
+            offline_mode=False,
+            vad_threshold=0.5,
+            beam_width=1,
+            max_queue_size=32,
+            max_user_realtime_sessions=8,
+        )
+        worker = AsrWorkerRuntime(
+            config=cfg,
+            rpc_keys={"api": b"k" * 32},
+            enabled=True,
+        )
+
+        async def _run() -> None:
+            # 1. Valid update propagates to transcription_service, scheduler, and realtime_manager
+            res = await worker._rpc_update_config(
+                "api",
+                {
+                    "patch": {
+                        "vad_threshold": 0.65,
+                        "beam_width": 3,
+                        "max_queue_size": 16,
+                        "max_user_realtime_sessions": 4,
+                        "offline_mode": True,
+                    },
+                    "expected_generation": 1,
+                },
+            )
+            assert res["generation"] == 2
+            assert worker._transcription_service.config.vad_threshold == pytest.approx(0.65)
+            assert worker._transcription_service.config.beam_width == 3
+            assert worker._scheduler._config.max_queue_size == 16
+            assert worker._realtime_manager._config.max_user_realtime_sessions == 4
+            assert worker._model_manager.offline_mode is True
+
+            # 2. Failure during apply rolls back offline_mode and config state cleanly
+            def _boom(_cfg: AsrConfig) -> None:
+                raise RuntimeError("injected apply_config failure")
+
+            monkeypatch.setattr(worker._transcription_service, "apply_config", _boom)
+            with pytest.raises(Exception):
+                await worker._rpc_update_config(
+                    "api",
+                    {
+                        "patch": {"offline_mode": False, "vad_threshold": 0.4},
+                        "expected_generation": 2,
+                    },
+                )
+            assert worker._model_manager.offline_mode is True
+            assert worker._config.offline_mode is True
+            assert worker._config.vad_threshold == pytest.approx(0.65)
+            assert worker._config_generation == 2
+
+        asyncio.run(_run())
+
+    def test_worker_resolve_rt_owner_rejects_empty_user_and_cross_user(self, tmp_path: Path) -> None:
+        from aiagent_multimodal.asr.worker import AsrWorkerRuntime, RpcError
+
+        cfg = AsrConfig(model_cache_dir=tmp_path)
+        worker = AsrWorkerRuntime(config=cfg, rpc_keys={"api": b"k" * 32}, enabled=True)
+        worker._rt_owners["sess-1"] = ("tenant-a", "user-1")
+
+        assert worker._resolve_rt_owner("sess-1", "tenant-a", "user-1") == ("tenant-a", "user-1")
+
+        # Empty user_id must be rejected
+        with pytest.raises(RpcError) as exc_empty:
+            worker._resolve_rt_owner("sess-1", "tenant-a", "")
+        assert exc_empty.value.code == AsrErrorCode.PERMISSION_DENIED.value
+
+        # Cross-user access in the same tenant must be rejected
+        with pytest.raises(RpcError) as exc_other_user:
+            worker._resolve_rt_owner("sess-1", "tenant-a", "user-2")
+        assert exc_other_user.value.code == AsrErrorCode.PERMISSION_DENIED.value
+
+        # Cross-tenant access must be rejected
+        with pytest.raises(RpcError) as exc_other_tenant:
+            worker._resolve_rt_owner("sess-1", "tenant-b", "user-1")
+        assert exc_other_tenant.value.code == AsrErrorCode.PERMISSION_DENIED.value
+
+    def test_persisted_config_overrides_preserved_across_restart_and_second_patch(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        override_path = tmp_path / "asr_overrides.json"
+        base_env = {
+            "AIAGENT_ASR_MODEL_CACHE_DIR": str(tmp_path),
+            "AIAGENT_ASR_CONFIG_STATE_PATH": str(override_path),
+        }
+
+        cfg1 = AsrConfig.from_env(base_env)
+        c1 = AsrRuntimeContainer(config=cfg1, enabled=True)
+        c1.update_config({"vad_threshold": 0.72})
+        assert override_path.exists()
+        asyncio.run(c1.shutdown())
+
+        # Simulate restart: fresh container loads persisted vad_threshold=0.72, then receives a 2nd PATCH
+        cfg2 = AsrConfig.from_env(base_env)
+        c2 = AsrRuntimeContainer(config=cfg2, enabled=True)
+        assert c2.config.vad_threshold == pytest.approx(0.72)
+        c2.update_config({"beam_width": 4})
+        assert c2.config.vad_threshold == pytest.approx(0.72)
+        assert c2.config.beam_width == 4
+        asyncio.run(c2.shutdown())
+
+        # Third restart confirms BOTH persisted overrides survived the second PATCH
+        cfg3 = AsrConfig.from_env(base_env)
+        c3 = AsrRuntimeContainer(config=cfg3, enabled=True)
+        assert c3.config.vad_threshold == pytest.approx(0.72)
+        assert c3.config.beam_width == 4
+        asyncio.run(c3.shutdown())
+
+    def test_cancel_already_terminal_job_returns_200_cancelled_false_in_process(self, tmp_path: Path) -> None:
+        cfg = AsrConfig(
+            model_cache_dir=tmp_path,
+            vad_min_speech_ms=96,
+            vad_min_silence_ms=128,
+            vad_speech_pad_ms=32,
+        )
+        provider = _StubProvider(provider_id="kanaria", text="完了済み")
+        reg = AsrProviderRegistry()
+        reg.register(provider)
+        scheduler = AsrInferenceScheduler(provider, config=cfg)
+        container = AsrRuntimeContainer(
+            config=cfg,
+            enabled=True,
+            registry=reg,
+            scheduler=scheduler,
+            vad_backend_factory=lambda: EnergyVad(energy_threshold=0.02),
+        )
+        scope = _StubScope(tenant_id="tenant-a", user_id="user-1", is_operator=True)
+
+        def _scope_dep() -> _StubScope:
+            return scope
+
+        app = FastAPI()
+        app.include_router(build_asr_router(_scope_dep, container=container))
+        wav_bytes = _make_wav_bytes(_make_speech_sandwich_f32())
+
+        try:
+            with TestClient(app) as client:
+                r_sub = client.post(
+                    "/v1/asr/jobs",
+                    files={"file": ("fast.wav", wav_bytes, "audio/wav")},
+                    data={"language": "ja"},
+                )
+                assert r_sub.status_code == 202
+                job_id = r_sub.json()["jobId"]
+
+                # Poll until terminal COMPLETED state
+                deadline = time.monotonic() + 5.0
+                final_state = ""
+                while time.monotonic() < deadline:
+                    r_poll = client.get(f"/v1/asr/jobs/{job_id}")
+                    assert r_poll.status_code == 200
+                    final_state = r_poll.json()["state"]
+                    if final_state in {"completed", "failed", "cancelled"}:
+                        break
+                    time.sleep(0.02)
+                assert final_state == "completed"
+
+                # Cancelling an already-terminal job returns 200 with cancelled=False
+                r_cancel = client.post(f"/v1/asr/jobs/{job_id}/cancel")
+                assert r_cancel.status_code == 200
+                payload = r_cancel.json()
+                assert payload["jobId"] == job_id
+                assert payload["cancelled"] is False
+                assert payload["state"] == "completed"
+        finally:
+            asyncio.run(container.shutdown())
+
+    def test_shared_silero_vad_active_sessions_zero_after_http_and_early_error(self, tmp_path: Path) -> None:
+        from aiagent_multimodal.asr.vad import SharedSileroVadModel
+
+        class _StubSharedSileroVadModel(SharedSileroVadModel):
+            def infer_chunk(
+                self,
+                audio_chunk_f32: np.ndarray,
+                state: np.ndarray,
+                context: np.ndarray,
+            ) -> tuple[float, np.ndarray, np.ndarray]:
+                rms = float(np.sqrt(np.mean(np.square(audio_chunk_f32)))) if audio_chunk_f32.size else 0.0
+                prob = 0.9 if rms >= 0.02 else 0.01
+                return prob, state, context
+
+        cfg = AsrConfig(
+            model_cache_dir=tmp_path,
+            max_audio_duration_seconds=5.0,
+            vad_min_speech_ms=96,
+            vad_min_silence_ms=128,
+            vad_speech_pad_ms=32,
+        )
+        shared_vad = _StubSharedSileroVadModel(config=cfg)
+        provider = _StubProvider(provider_id="kanaria", text="VADセッション解放")
+        reg = AsrProviderRegistry()
+        reg.register(provider)
+        scheduler = AsrInferenceScheduler(provider, config=cfg)
+        container = AsrRuntimeContainer(
+            config=cfg,
+            enabled=True,
+            registry=reg,
+            scheduler=scheduler,
+        )
+        container._shared_vad = shared_vad
+
+        scope = _StubScope(tenant_id="tenant-a", user_id="user-1", is_operator=True)
+
+        def _scope_dep() -> _StubScope:
+            return scope
+
+        app = FastAPI()
+        app.include_router(build_asr_router(_scope_dep, container=container))
+        wav_bytes = _make_wav_bytes(_make_speech_sandwich_f32())
+
+        try:
+            with TestClient(app) as client:
+                r_ok = client.post(
+                    "/v1/asr/transcriptions",
+                    files={"file": ("ok.wav", wav_bytes, "audio/wav")},
+                    data={"language": "ja"},
+                )
+                assert r_ok.status_code == 200, r_ok.text
+                assert shared_vad.active_sessions == 0
+
+            # Also verify B-01: early error (AUDIO_TOO_LONG / timeout<=0) with owns_vad=None closes SileroVadSession
+            async def _check_early_error() -> None:
+                sess = shared_vad.create_session()
+                assert shared_vad.active_sessions == 1
+                with pytest.raises(AsrError) as exc_info:
+                    await container.transcription_service.transcribe(
+                        TranscriptionRequest(
+                            audio_samples=_make_speech_sandwich_f32(),
+                            sample_rate=16000,
+                            timeout_seconds=0.0,
+                        ),
+                        tenant_id="tenant-a",
+                        user_id="user-1",
+                        vad_backend=sess,
+                    )
+                assert exc_info.value.code is AsrErrorCode.TIMEOUT
+                assert shared_vad.active_sessions == 0
+
+                # Early error inside _execute_job (AUDIO_TOO_LONG) with owns_vad=None
+                sess2 = shared_vad.create_session()
+                assert shared_vad.active_sessions == 1
+                too_long = np.zeros(16000 * 10, dtype=np.float32)
+                with pytest.raises(AsrError) as exc_long:
+                    await container.transcription_service.transcribe(
+                        TranscriptionRequest(audio_samples=too_long, sample_rate=16000),
+                        tenant_id="tenant-a",
+                        user_id="user-1",
+                        vad_backend=sess2,
+                    )
+                assert exc_long.value.code is AsrErrorCode.AUDIO_TOO_LONG
+                assert shared_vad.active_sessions == 0
+
+            asyncio.run(_check_early_error())
+        finally:
+            asyncio.run(container.shutdown())

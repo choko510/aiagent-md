@@ -530,9 +530,7 @@ class KanariaAsrProvider:
             enc_sess = ort.InferenceSession(
                 str(model_dir / encoder_filename), sess_options=enc_opts, providers=providers
             )
-            dec_sess = ort.InferenceSession(
-                str(model_dir / "decoder.onnx"), sess_options=dec_opts, providers=providers
-            )
+            dec_sess = ort.InferenceSession(str(model_dir / "decoder.onnx"), sess_options=dec_opts, providers=providers)
             join_sess = ort.InferenceSession(
                 str(model_dir / "joiner.onnx"), sess_options=join_opts, providers=providers
             )

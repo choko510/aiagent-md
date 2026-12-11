@@ -205,6 +205,7 @@ def probe_media(
     *,
     timeout_seconds: float = 15.0,
     ffmpeg_semaphore: threading.Semaphore | None = None,
+    use_default_semaphore: bool = True,
 ) -> MediaProbeInfo:
     """Inspect a WAV file via stdlib ``wave`` or compressed audio/video via ``ffprobe``."""
     resolved = validate_media_path(path)
@@ -257,14 +258,19 @@ def probe_media(
         str(resolved),
     ]
 
-    sem = ffmpeg_semaphore if ffmpeg_semaphore is not None else _DEFAULT_FFMPEG_SEMAPHORE
-    deadline = time.monotonic() + max(0.0, timeout_seconds)
-    _acquire_semaphore_with_deadline(
-        sem,
-        deadline=deadline,
-        cancel_token=None,
-        timeout_message=f"ffprobe timed out after {timeout_seconds}s.",
+    sem = (
+        ffmpeg_semaphore
+        if ffmpeg_semaphore is not None
+        else (_DEFAULT_FFMPEG_SEMAPHORE if use_default_semaphore else None)
     )
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    if sem is not None:
+        _acquire_semaphore_with_deadline(
+            sem,
+            deadline=deadline,
+            cancel_token=None,
+            timeout_message=f"ffprobe timed out after {timeout_seconds}s.",
+        )
     try:
         remaining = max(0.05, deadline - time.monotonic())
         try:
@@ -289,7 +295,8 @@ def probe_media(
                 "Failed to execute ffprobe for media inspection.",
             ) from exc
     finally:
-        sem.release()
+        if sem is not None:
+            sem.release()
 
     if completed.returncode != 0:
         stderr = (completed.stderr or "").strip()
@@ -498,6 +505,7 @@ def _stream_ffmpeg_pcm_16k_mono(
     cancel_token: CancellationToken | None,
     deadline: float,
     ffmpeg_semaphore: threading.Semaphore | None = None,
+    use_default_semaphore: bool = True,
 ) -> Iterator[NDArray[np.float32]]:
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
@@ -535,13 +543,18 @@ def _stream_ffmpeg_pcm_16k_mono(
         "pipe:1",
     ]
 
-    sem = ffmpeg_semaphore if ffmpeg_semaphore is not None else _DEFAULT_FFMPEG_SEMAPHORE
-    _acquire_semaphore_with_deadline(
-        sem,
-        deadline=deadline,
-        cancel_token=cancel_token,
-        timeout_message="FFmpeg audio decoding timed out.",
+    sem = (
+        ffmpeg_semaphore
+        if ffmpeg_semaphore is not None
+        else (_DEFAULT_FFMPEG_SEMAPHORE if use_default_semaphore else None)
     )
+    if sem is not None:
+        _acquire_semaphore_with_deadline(
+            sem,
+            deadline=deadline,
+            cancel_token=cancel_token,
+            timeout_message="FFmpeg audio decoding timed out.",
+        )
 
     proc: subprocess.Popen[bytes] | None = None
     stderr_thread: threading.Thread | None = None
@@ -681,7 +694,8 @@ def _stream_ffmpeg_pcm_16k_mono(
                     proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     pass
-        sem.release()
+        if sem is not None:
+            sem.release()
 
 
 def stream_pcm_16k_mono(
@@ -692,6 +706,7 @@ def stream_pcm_16k_mono(
     cancel_token: CancellationToken | None = None,
     timeout_seconds: float = 600.0,
     ffmpeg_semaphore: threading.Semaphore | None = None,
+    use_default_semaphore: bool = True,
 ) -> Iterator[NDArray[np.float32]]:
     """Stream 16 kHz mono float32 PCM chunks from audio or video in O(1) RAM."""
     if chunk_samples <= 0:
@@ -740,6 +755,7 @@ def stream_pcm_16k_mono(
         cancel_token=cancel_token,
         deadline=deadline,
         ffmpeg_semaphore=ffmpeg_semaphore,
+        use_default_semaphore=use_default_semaphore,
     )
 
 

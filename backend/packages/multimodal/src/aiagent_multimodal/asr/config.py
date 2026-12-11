@@ -172,9 +172,7 @@ def save_runtime_overrides(path: str | Path, overrides: Mapping[str, Any]) -> No
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
     filtered = {
-        key: _serialize_override_value(val)
-        for key, val in overrides.items()
-        if key in PERSISTABLE_OVERRIDE_FIELDS
+        key: _serialize_override_value(val) for key, val in overrides.items() if key in PERSISTABLE_OVERRIDE_FIELDS
     }
     payload = json.dumps(filtered, sort_keys=True, indent=2).encode("utf-8")
 
