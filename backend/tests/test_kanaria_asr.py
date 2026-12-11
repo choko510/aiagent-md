@@ -3017,6 +3017,7 @@ class TestR12ProductionHardening:
                 await worker._rpc_submit_job("api", {"upload_id": uid, "tenant_id": "tenant-a", "user_id": "user-a"})
 
         asyncio.run(_verify_worker())
+
     def test_r12_model_manager_supports_readonly_cache_dir(self, tmp_path: Path) -> None:
         """Hardened Docker containers mount /var/lib/aiagent/asr-models:ro; _model_lock must fall back cleanly."""
         cache_dir = tmp_path / "ro-models"
