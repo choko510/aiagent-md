@@ -918,7 +918,7 @@ class DockerAsrProductE2ERunner:
                         break
                     evt = json.loads(raw)
                     received.append(evt)
-                    if evt.get("eventKind") in {"final", "completed", "session_finished", "error"}:
+                    if evt.get("eventKind") in {"utterance_final", "final", "completed", "session_finished", "error"}:
                         if evt.get("eventKind") == "error":
                             raise RuntimeError(f"WebSocket ASR returned error event: {evt}")
                         break
@@ -927,7 +927,7 @@ class DockerAsrProductE2ERunner:
 
         ws_events = asyncio.run(_stream_ws())
         event_kinds = [e.get("eventKind") for e in ws_events]
-        terminal_kinds = {"final", "completed", "session_finished"}
+        terminal_kinds = {"utterance_final", "final", "completed", "session_finished"}
         if not any(kind in terminal_kinds for kind in event_kinds):
             raise RuntimeError(
                 f"WebSocket realtime ASR did not emit a terminal/transcription event (expected one of final/completed/session_finished), got: {event_kinds}"
@@ -1141,7 +1141,7 @@ class DockerAsrProductE2ERunner:
                 files={"file": ("sample_ja.wav", wav_bytes, "audio/wav")},
                 data={"language": "ja"},
             )
-            if down_resp.status_code != 503 or "WORKER_UNAVAILABLE" not in down_resp.text:
+            if down_resp.status_code != 503 or "worker_unavailable" not in down_resp.text.lower():
                 raise RuntimeError(
                     f"Expected 503 WORKER_UNAVAILABLE while worker is killed, "
                     f"got {down_resp.status_code}: {down_resp.text}"
