@@ -392,7 +392,7 @@ async def _run_rust_client_flow(
     )
 
     # Step 7: Real Pairing Start -> Real Rust WSS ATTACH -> Real 8-digit CODE -> Real API Approve
-    origin = "https://agent.example.com"
+    origin = wss_base.replace("wss://", "https://", 1)
     code_ps, _, body_ps = _http_request(
         f"{api_base}/v1/devices/pair/start",
         method="POST",
