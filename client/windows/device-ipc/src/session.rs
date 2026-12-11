@@ -232,6 +232,21 @@ impl LeaseManager {
         self.active_lease.take().is_some()
     }
 
+    /// Releases the active controller lease if and only if it belongs to `session_id`.
+    /// Returns `true` if a matching lease was released.
+    pub fn release_for_session(&mut self, session_id: &str) -> bool {
+        let matches_session = self
+            .active_lease
+            .as_ref()
+            .is_some_and(|lease| lease.owner_session_id == session_id);
+        if matches_session {
+            self.active_lease = None;
+            true
+        } else {
+            false
+        }
+    }
+
     fn evict_if_expired(&mut self, now_epoch_ms: u64) {
         if let Some(lease) = &self.active_lease {
             if lease.is_expired(now_epoch_ms) {
@@ -311,7 +326,12 @@ impl SessionFence {
     }
 }
 
-/// Validates a client `HandshakeHello` against protocol version and transport-verified peer PID.
+/// Validates a client `HandshakeHello` against protocol version, transport-verified peer PID,
+/// and `account_scope` syntax.
+///
+/// An empty `account_scope` is permitted at the handshake syntax layer for unpaired/bootstrap
+/// sessions; enrolled daemons MUST still reject empty or mismatched scopes against their active
+/// bound account scope.
 pub fn validate_handshake_hello(
     hello: &HandshakeHello,
     verified_peer_pid: u32,
@@ -330,9 +350,15 @@ pub fn validate_handshake_hello(
             ),
         });
     }
-    if hello.account_scope.trim().is_empty() {
-        return Err(IpcError::HandshakeFailed(
-            "account_scope must not be empty".to_string(),
+    if hello.account_scope.len() > 512 || hello.account_scope.chars().any(char::is_control) {
+        return Err(IpcError::InvalidScope(
+            "account_scope must be <= 512 chars and contain no control characters".to_string(),
+        ));
+    }
+    let scope = hello.account_scope.trim();
+    if scope.eq_ignore_ascii_case("default") {
+        return Err(IpcError::InvalidScope(
+            "forbidden sentinel account_scope 'default' rejected".to_string(),
         ));
     }
     Ok(())
@@ -425,4 +451,66 @@ pub fn verify_handshake_ack(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hello(account_scope: &str) -> HandshakeHello {
+        HandshakeHello {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            client_pid: 4242,
+            client_nonce: SecretNonce::generate().expect("generate nonce"),
+            request_controller_lease: true,
+            account_scope: account_scope.to_string(),
+        }
+    }
+
+    #[test]
+    fn validate_handshake_hello_allows_empty_scope_for_unpaired_and_rejects_default_or_invalid() {
+        assert!(validate_handshake_hello(&sample_hello(""), 4242).is_ok());
+        assert!(validate_handshake_hello(&sample_hello("   "), 4242).is_ok());
+        assert!(validate_handshake_hello(
+            &sample_hello("https://spaces.example.com|tenant|user|dev|id"),
+            4242
+        )
+        .is_ok());
+
+        assert!(matches!(
+            validate_handshake_hello(&sample_hello("default"), 4242),
+            Err(IpcError::InvalidScope(_))
+        ));
+        assert!(matches!(
+            validate_handshake_hello(&sample_hello("DEFAULT"), 4242),
+            Err(IpcError::InvalidScope(_))
+        ));
+        assert!(matches!(
+            validate_handshake_hello(&sample_hello(&"a".repeat(513)), 4242),
+            Err(IpcError::InvalidScope(_))
+        ));
+        assert!(matches!(
+            validate_handshake_hello(&sample_hello("scope\nwith-newline"), 4242),
+            Err(IpcError::InvalidScope(_))
+        ));
+    }
+
+    #[test]
+    fn lease_manager_release_for_session_only_releases_matching_owner() {
+        let mut lm = LeaseManager::new(30_000);
+        let lease = lm.acquire("sess-a", 1001, 1_000).expect("acquire sess-a");
+        assert_eq!(lease.owner_session_id, "sess-a");
+
+        // Mismatched session must NOT release the active lease.
+        assert!(!lm.release_for_session("sess-b"));
+        assert!(lm.active_summary(1_100).is_some());
+
+        // Matching session releases the active lease cleanly.
+        assert!(lm.release_for_session("sess-a"));
+        assert!(lm.active_summary(1_100).is_none());
+
+        // Subsequent controller can acquire immediately without LeaseContention.
+        let next = lm.acquire("sess-b", 1002, 1_200).expect("acquire sess-b");
+        assert_eq!(next.owner_session_id, "sess-b");
+    }
 }

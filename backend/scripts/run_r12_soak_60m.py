@@ -7,7 +7,7 @@ PG15 database) exercising:
   - Real PostgreSQL 15 + Real FastAPI backend serving compiled Rust/WASM bundle
   - Real Playwright Chromium session(s) on `/rust-web`
   - HTTP API connect/reconnect & auth session continuity
-  - Real SSE streaming (`/v1/ui/channels/{channel_id}/stream`) connect, event
+  - Real SSE streaming (`/v1/tasks/{task_id}/events/stream`) connect, event
     receipt, disconnect & reconnect with Last-Event-ID resumption
   - Real WebSocket relay/session (`/v1/soak/ws/relay`) connect, heartbeat &
     message roundtrip, disconnect & reconnect
@@ -482,6 +482,13 @@ async def _ensure_chat_view(page: Any) -> None:
     await page.locator("#v8-input").wait_for(state="visible", timeout=10_000)
 
 
+async def _start_fresh_chat(page: Any) -> None:
+    await page.locator("#btn-home").click()
+    await page.locator("#v8-history-overlay:not([hidden])").wait_for(timeout=5_000)
+    await page.locator("#btn-new-chat").click()
+    await page.locator("#v8-input").wait_for(state="visible", timeout=10_000)
+
+
 # ---------------------------------------------------------------------------
 # Main integrated soak runner
 # ---------------------------------------------------------------------------
@@ -555,6 +562,7 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
     iterations = 0
     chat_messages_sent = 0
     reloads_verified = 0
+    chat_rotations = 0
     transient_reconnect_errors = 0
 
     pre_login_console_errors: list[dict[str, str]] = []
@@ -672,7 +680,7 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
         if not ipc_sock_path.exists():
             raise RuntimeError("IPC bridge Unix socket did not appear within 10s")
 
-        # 3. Establish authenticated HTTP API session + create dedicated soak channel
+        # 3. Establish authenticated HTTP API session
         async def _open_http_client() -> tuple[httpx.AsyncClient, str, str]:
             client = httpx.AsyncClient(base_url=base_url, timeout=20.0)
             r = await client.post("/v1/auth/session", json={"token": token})
@@ -689,25 +697,6 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
 
         http_client, csrf_token, session_cookie = await _open_http_client()
         connect_count += 1
-
-        chat_resp = await http_client.post(
-            "/v1/ui/chats",
-            json={"title": "R12-06 60m Soak Channel"},
-            headers={"X-CSRF-Token": csrf_token},
-        )
-        if chat_resp.status_code != 201:
-            raise RuntimeError(f"POST /v1/ui/chats failed: {chat_resp.status_code} {chat_resp.text[:200]}")
-        chat_obj = chat_resp.json().get("chat") or chat_resp.json()
-        soak_channel_id = str(chat_obj["defaultChannelId"])
-
-        # Seed initial message so SSE stream has events immediately
-        seed_msg = await http_client.post(
-            f"/v1/ui/channels/{soak_channel_id}/messages",
-            json={"content": "R12-06 soak bootstrap event"},
-            headers={"X-CSRF-Token": csrf_token},
-        )
-        if seed_msg.status_code != 201:
-            raise RuntimeError(f"Initial soak message failed: {seed_msg.status_code}")
 
         last_sse_event_id: str | None = None
         post_login_phase = False
@@ -771,10 +760,7 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                     timeout=10_000,
                 )
                 await page.locator("#v8-model-select").select_option("fake-gateway")
-                await page.locator("#btn-home").click()
-                await page.locator("#v8-history-overlay:not([hidden])").wait_for(timeout=5_000)
-                await page.locator("#btn-new-chat").click()
-                await page.locator("#v8-input").wait_for(state="visible", timeout=10_000)
+                await _start_fresh_chat(page)
 
                 soak_t0 = time.monotonic()
                 deadline = soak_t0 + target_duration_seconds
@@ -802,6 +788,7 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                             "ipc_errors": ipc_errors,
                             "chat_messages_sent": chat_messages_sent,
                             "reloads_verified": reloads_verified,
+                            "chat_rotations": chat_rotations,
                         },
                         "errors": {
                             "post_login_console_errors": len(post_login_console_errors),
@@ -838,9 +825,9 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                         raise RuntimeError(f"SSE probe task POST failed: {r_task.status_code} {r_task.text[:160]}")
                     task_id = r_task.json()["taskId"]
 
-                    received_this_cycle = 0
+                    conn1_events = 0
                     cycle_last_id: str | None = None
-                    # 1st connection: read initial event(s), then intentionally disconnect
+                    # 1st connection: read initial event, then intentionally disconnect
                     async with http_client.stream(
                         "GET",
                         f"/v1/tasks/{task_id}/events/stream",
@@ -856,15 +843,27 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                                     cycle_last_id = val
                                     last_sse_event_id = val
                             elif raw_line.startswith("data:"):
-                                received_this_cycle += 1
+                                conn1_events += 1
                                 sse_events_received += 1
-                                if received_this_cycle >= 1:
+                                if conn1_events >= 1:
                                     break
 
+                    if cycle_last_id is None:
+                        raise RuntimeError(f"SSE initial stream yielded no event id on cycle {cycle_idx}")
+                    try:
+                        baseline_event_id = int(cycle_last_id)
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            f"SSE initial stream yielded non-integer event id {cycle_last_id!r} on cycle {cycle_idx}"
+                        ) from exc
+
                     # 2nd connection: reconnect with Last-Event-ID to verify resumable SSE stream
-                    reconn_headers: dict[str, str] = {"Accept": "text/event-stream"}
-                    if cycle_last_id:
-                        reconn_headers["Last-Event-ID"] = cycle_last_id
+                    reconn_events = 0
+                    reconn_event_ids: list[int] = []
+                    reconn_headers: dict[str, str] = {
+                        "Accept": "text/event-stream",
+                        "Last-Event-ID": cycle_last_id,
+                    }
                     async with http_client.stream(
                         "GET",
                         f"/v1/tasks/{task_id}/events/stream",
@@ -878,14 +877,26 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                                 val = raw_line[3:].strip()
                                 if val:
                                     last_sse_event_id = val
+                                    if val.isdigit():
+                                        reconn_event_ids.append(int(val))
                             elif raw_line.startswith("data:"):
-                                received_this_cycle += 1
+                                reconn_events += 1
                                 sse_events_received += 1
-                                if received_this_cycle >= 2:
+                                if reconn_events >= 1:
                                     break
 
-                    if received_this_cycle == 0:
-                        raise RuntimeError(f"SSE stream yielded 0 data events on cycle {cycle_idx}")
+                    if conn1_events == 0:
+                        raise RuntimeError(f"SSE initial stream yielded 0 data events on cycle {cycle_idx}")
+                    if reconn_events < 1:
+                        raise RuntimeError(
+                            f"SSE Last-Event-ID reconnect yielded {reconn_events} data events on cycle {cycle_idx} "
+                            f"(last_id={cycle_last_id})"
+                        )
+                    if not any(eid > baseline_event_id for eid in reconn_event_ids):
+                        raise RuntimeError(
+                            f"SSE Last-Event-ID reconnect did not advance event id on cycle {cycle_idx} "
+                            f"(baseline={baseline_event_id}, resumed_ids={reconn_event_ids})"
+                        )
                     sse_reconnects += 1
                     reconnect_count += 1
 
@@ -1033,6 +1044,18 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                             )
                             reloads_verified += 1
                             reconnect_count += 1
+                            # Re-pin model selection after reload so subsequent sends stay deterministic
+                            await page.wait_for_function(
+                                """() => document.querySelectorAll('#v8-model-select option[value="fake-gateway"]').length > 0""",
+                                timeout=10_000,
+                            )
+                            await page.locator("#v8-model-select").select_option("fake-gateway")
+                            # Rotate to a fresh chat every 4 iterations so the active channel never
+                            # exceeds the virtualized #v8-message-list viewport (~14-18 msgs) or
+                            # backend default limit=50 page over a 60m+ soak.
+                            if iterations % 4 == 0:
+                                await _start_fresh_chat(page)
+                                chat_rotations += 1
 
                         action_latencies_ms.append(round((time.perf_counter() - cycle_t0) * 1000.0, 2))
                     except Exception as exc:
@@ -1170,6 +1193,7 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                 "ipc_errors": ipc_errors,
                 "chat_messages_sent": chat_messages_sent,
                 "reloads_verified": reloads_verified,
+                "chat_rotations": chat_rotations,
             },
             "errors": {
                 "total_error_count": total_error_count,

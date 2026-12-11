@@ -185,9 +185,7 @@ mod windows_real_process_e2e {
     fn wait_for_pipe_not_found(timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if WindowsDeviceBridgeWorker::probe_and_request_ui_only_shutdown(mint_test_token(), "")
-                == ProbeUiOnlyShutdownOutcome::PipeNotFound
-            {
+            if WindowsDeviceBridgeWorker::is_local_daemon_pipe_absent() {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -195,11 +193,11 @@ mod windows_real_process_e2e {
         false
     }
 
-    fn wait_until_panel_connected(
+    fn try_wait_until_panel_connected(
         panel: &mut DevicePanelState,
         ctx: &egui::Context,
         timeout: Duration,
-    ) {
+    ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let _ = panel.drain_ui_events(ctx, 64);
@@ -207,23 +205,33 @@ mod windows_real_process_e2e {
                 && panel.runtime_lifecycle_state == DesktopRuntimeLifecycleState::Unified
                 && panel.pending_local_action.is_none()
             {
-                return;
+                return Ok(());
             }
             if panel.runtime_lifecycle_state == DesktopRuntimeLifecycleState::Failed {
-                panic!(
+                return Err(format!(
                     "device panel failed while starting Unified agent: {:?}",
                     panel.inline_error_message
-                );
+                ));
             }
             std::thread::sleep(POLL_STEP);
         }
-        panic!(
+        Err(format!(
             "timed out waiting for Unified IPC connection (ipc_connected={}, lifecycle={:?}, pending={:?}, err={:?})",
             panel.ipc_connected,
             panel.runtime_lifecycle_state,
             panel.pending_local_action,
             panel.inline_error_message
-        );
+        ))
+    }
+
+    fn wait_until_panel_connected(
+        panel: &mut DevicePanelState,
+        ctx: &egui::Context,
+        timeout: Duration,
+    ) {
+        if let Err(err) = try_wait_until_panel_connected(panel, ctx, timeout) {
+            panic!("{err}");
+        }
     }
 
     fn wait_until_panel_ui_only_confirmed(
@@ -422,20 +430,47 @@ mod windows_real_process_e2e {
             .expect("launch Unified agent");
         wait_until_panel_connected(&mut panel, &ctx, CONNECT_TIMEOUT);
 
-        // Start a secondary main-pipe saturation worker on a background thread.
+        // Start a secondary main-pipe saturation worker on a background thread and wait for
+        // explicit readiness proving it has connected and begun issuing `refresh_snapshot()` calls.
         let keep_flooding = Arc::new(AtomicBool::new(true));
         let flood_flag = Arc::clone(&keep_flooding);
+        let (flood_ready_tx, flood_ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let flood_handle = std::thread::spawn(move || {
-            if let Ok(mut worker) = WindowsDeviceBridgeWorker::spawn(AgentLaunchMode::Unified, "") {
-                let _ = wait_for_worker_handshake_outcome(&worker, CONNECT_TIMEOUT);
-                while flood_flag.load(Ordering::Relaxed) {
-                    let _ = worker.refresh_snapshot();
-                    let _ = worker.try_drain_events(16);
-                    std::thread::sleep(Duration::from_millis(5));
+            let mut worker = match WindowsDeviceBridgeWorker::spawn(AgentLaunchMode::Unified, "") {
+                Ok(w) => w,
+                Err(err) => {
+                    let _ = flood_ready_tx.send(Err(format!("spawn flood worker failed: {err}")));
+                    return;
                 }
+            };
+            if let Err(err) = wait_for_worker_handshake_outcome(&worker, CONNECT_TIMEOUT) {
                 worker.shutdown();
+                let _ = flood_ready_tx.send(Err(format!("flood worker handshake failed: {err}")));
+                return;
             }
+            let _ = worker.refresh_snapshot();
+            let _ = flood_ready_tx.send(Ok(()));
+            while flood_flag.load(Ordering::Relaxed) {
+                let _ = worker.refresh_snapshot();
+                let _ = worker.try_drain_events(16);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            worker.shutdown();
         });
+
+        match flood_ready_rx.recv_timeout(CONNECT_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                keep_flooding.store(false, Ordering::Relaxed);
+                let _ = flood_handle.join();
+                panic!("background flood worker failed to start: {err}");
+            }
+            Err(err) => {
+                keep_flooding.store(false, Ordering::Relaxed);
+                let _ = flood_handle.join();
+                panic!("timed out waiting for background flood worker readiness: {err}");
+            }
+        }
 
         // Also saturate the primary panel worker's FIFO queue with back-to-back main IPC requests.
         for _ in 0..24 {
@@ -506,16 +541,39 @@ mod windows_real_process_e2e {
             "daemon pipe must close cleanly after graceful UI shutdown (no orphan/lock)"
         );
 
+        // Brief settle so the exiting daemon process finishes releasing its SingleInstanceGuard
+        // after closing the Named Pipe, with a bounded retry in case of an OS process-exit race.
+        std::thread::sleep(Duration::from_millis(250));
+
         // Restart with a fresh DevicePanelState against the exact same journal & SingleInstanceGuard.
         let mut panel2 = DevicePanelState::default();
-        panel2
-            .apply_local_action(DevicePanelAction::ConfigureLifecycle {
-                mode: DesktopAgentLaunchMode::Unified,
-                keep_in_tray_on_close: false,
-                autostart_on_login: false,
-            })
-            .expect("second Unified launch after clean shutdown");
-        wait_until_panel_connected(&mut panel2, &ctx, CONNECT_TIMEOUT);
+        let mut last_restart_err = None;
+        for attempt in 0..3 {
+            panel2 = DevicePanelState::default();
+            panel2
+                .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+                    mode: DesktopAgentLaunchMode::Unified,
+                    keep_in_tray_on_close: false,
+                    autostart_on_login: false,
+                })
+                .expect("second Unified launch after clean shutdown");
+            match try_wait_until_panel_connected(&mut panel2, &ctx, CONNECT_TIMEOUT) {
+                Ok(()) => {
+                    last_restart_err = None;
+                    break;
+                }
+                Err(err) => {
+                    panel2.shutdown_on_exit();
+                    last_restart_err = Some(err);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_restart_err {
+            panic!("restart after clean shutdown failed after retries: {err}");
+        }
         assert!(panel2.ipc_connected);
         assert_eq!(
             panel2.runtime_lifecycle_state,

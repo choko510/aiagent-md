@@ -308,6 +308,23 @@ impl WindowsDeviceBridgeWorker {
         }
     }
 
+    /// Passively checks whether the current user's local device IPC Named Pipe is absent
+    /// (`ERROR_FILE_NOT_FOUND`), without spawning `aiagent-device.exe` or sending any IPC commands.
+    pub fn is_local_daemon_pipe_absent() -> bool {
+        match WindowsPipeClient::connect_current_user() {
+            Ok(mut stream) => {
+                let _ = stream.close();
+                false
+            }
+            Err(IpcError::Io(ref io_err))
+                if io_err.raw_os_error() == Some(WIN32_ERROR_FILE_NOT_FOUND) =>
+            {
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Signals the background worker to shut down with a bounded wait (`<= 500 ms`),
     /// detaching if stalled so the egui UI render thread NEVER deadlocks (R11-02).
     pub fn shutdown(&mut self) {
@@ -463,19 +480,48 @@ fn run_worker_loop(
                 let _ = event_tx.send(WindowsWorkerEvent::LifecycleStateChanged(
                     RuntimeLifecycleState::DisableRequested,
                 ));
-                let ack_res = if bridge.is_connected() {
-                    bridge.dispatch_privileged(
-                        &token,
-                        PrivilegedCommand::ConfigureLifecycleExtended {
-                            mode: AgentLaunchMode::UiOnly,
-                            autostart_on_login: false,
-                            persist_in_background_on_ui_close: false,
-                            tray_enabled: false,
-                        },
-                    )
+                let ui_only_cmd = || PrivilegedCommand::ConfigureLifecycleExtended {
+                    mode: AgentLaunchMode::UiOnly,
+                    autostart_on_login: false,
+                    persist_in_background_on_ui_close: false,
+                    tray_enabled: false,
+                };
+                let mut ack_res = if bridge.is_connected() {
+                    bridge.dispatch_privileged(&token, ui_only_cmd())
                 } else {
                     Err(BridgeError::NotConnected)
                 };
+                // If out-of-band Emergency Stop preempted the controller lease (or the existing
+                // session dropped), reconnect a fresh Named Pipe session to acquire a new
+                // controller lease and retry `ConfigureLifecycleExtended(UiOnly)` once.
+                if let Err(ref err) = ack_res {
+                    if should_reconnect_for_lifecycle_retry(err) {
+                        bridge.disconnect();
+                        match WindowsPipeClient::connect_current_user() {
+                            Ok(pipe) => {
+                                match bridge.connect(pipe, std::process::id(), true, &account_scope)
+                                {
+                                    Ok(_) => {
+                                        ack_res = bridge.dispatch_privileged(&token, ui_only_cmd());
+                                    }
+                                    Err(reconnect_err) => {
+                                        ack_res = Err(reconnect_err);
+                                    }
+                                }
+                            }
+                            Err(IpcError::Io(ref io_err))
+                                if io_err.raw_os_error() == Some(WIN32_ERROR_FILE_NOT_FOUND) =>
+                            {
+                                ack_res = Ok(CommandAck::Accepted {
+                                    message: "daemon pipe already closed".to_string(),
+                                });
+                            }
+                            Err(pipe_err) => {
+                                ack_res = Err(BridgeError::Ipc(pipe_err));
+                            }
+                        }
+                    }
+                }
                 bridge.disconnect();
 
                 match ack_res {
@@ -508,21 +554,41 @@ fn run_worker_loop(
                 keep_in_tray,
                 done_tx,
             }) => {
-                let res = if bridge.is_connected() {
-                    bridge
-                        .dispatch_privileged(
-                            &token,
-                            PrivilegedCommand::UiClosing {
-                                ui_instance_id,
-                                keep_in_tray,
-                            },
-                        )
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                let mut res = if bridge.is_connected() {
+                    bridge.dispatch_privileged(
+                        &token,
+                        PrivilegedCommand::UiClosing {
+                            ui_instance_id: ui_instance_id.clone(),
+                            keep_in_tray,
+                        },
+                    )
                 } else {
-                    Ok(())
+                    Err(BridgeError::NotConnected)
                 };
-                let _ = done_tx.send(res);
+                if let Err(ref err) = res {
+                    if should_reconnect_for_lifecycle_retry(err) {
+                        bridge.disconnect();
+                        if let Ok(pipe) = WindowsPipeClient::connect_current_user() {
+                            if bridge
+                                .connect(pipe, std::process::id(), true, &account_scope)
+                                .is_ok()
+                            {
+                                res = bridge.dispatch_privileged(
+                                    &token,
+                                    PrivilegedCommand::UiClosing {
+                                        ui_instance_id,
+                                        keep_in_tray,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                let final_res = match res {
+                    Ok(_) | Err(BridgeError::NotConnected) => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = done_tx.send(final_res);
                 if !keep_in_tray {
                     bridge.disconnect();
                     break;
@@ -553,6 +619,24 @@ fn run_worker_loop(
     }
 }
 
+fn should_reconnect_for_lifecycle_retry(err: &BridgeError) -> bool {
+    match err {
+        BridgeError::NotConnected => true,
+        BridgeError::Ipc(
+            IpcError::LeaseExpired { .. }
+            | IpcError::LeaseContention { .. }
+            | IpcError::SessionMismatch { .. }
+            | IpcError::LeaseOwnerMismatch { .. }
+            | IpcError::Closed,
+        ) => true,
+        BridgeError::CommandRejected { code, .. } => matches!(
+            code.as_str(),
+            "LEASE_EXPIRED" | "LEASE_CONTENTION" | "SESSION_MISMATCH" | "LEASE_OWNER_MISMATCH"
+        ),
+        _ => false,
+    }
+}
+
 fn confirm_daemon_shutdown(spawned_child: &mut Option<Child>, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -560,18 +644,7 @@ fn confirm_daemon_shutdown(spawned_child: &mut Option<Child>, timeout: Duration)
             Some(child) => matches!(child.try_wait(), Ok(Some(_))),
             None => true,
         };
-        let pipe_gone = match WindowsPipeClient::connect_current_user() {
-            Ok(mut stream) => {
-                let _ = stream.close();
-                false
-            }
-            Err(IpcError::Io(ref io_err))
-                if io_err.raw_os_error() == Some(WIN32_ERROR_FILE_NOT_FOUND) =>
-            {
-                true
-            }
-            Err(_) => false,
-        };
+        let pipe_gone = WindowsDeviceBridgeWorker::is_local_daemon_pipe_absent();
         if child_exited && pipe_gone {
             *spawned_child = None;
             return true;

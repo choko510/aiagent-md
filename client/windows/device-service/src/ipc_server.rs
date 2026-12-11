@@ -238,6 +238,21 @@ pub struct DeviceIpcServer {
     shutdown_notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// RAII guard ensuring a connection's controller lease is released on every exit path
+/// of `DeviceIpcServer::serve_connection` (including client disconnect `IpcError::Closed`).
+struct ConnectionLeaseGuard<'a> {
+    lease_manager: &'a Mutex<LeaseManager>,
+    session_id: String,
+}
+
+impl Drop for ConnectionLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut lm) = self.lease_manager.lock() {
+            lm.release_for_session(&self.session_id);
+        }
+    }
+}
+
 impl DeviceIpcServer {
     pub fn new(
         service: Arc<DeviceService>,
@@ -767,6 +782,11 @@ impl DeviceIpcServer {
             }
         };
 
+        if hello.account_scope.len() > 512 || hello.account_scope.chars().any(char::is_control) {
+            return Err(IpcError::InvalidScope(
+                "account_scope must be <= 512 chars and contain no control characters".to_owned(),
+            ));
+        }
         let requested_scope = hello.account_scope.trim();
         if requested_scope.eq_ignore_ascii_case("default") {
             return Err(IpcError::InvalidScope(
@@ -801,6 +821,10 @@ impl DeviceIpcServer {
             )?
         };
         let session_id = ack.session_id.clone();
+        let _lease_guard = ConnectionLeaseGuard {
+            lease_manager: &self.lease_manager,
+            session_id: session_id.clone(),
+        };
         self.ipc_session_generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut lm) = self.lifecycle.lock() {
             lm.mark_ui_attached();
@@ -1933,5 +1957,268 @@ impl DeviceIpcServer {
             request_id: req.request_id.clone(),
             result: self.err_result(code, message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::{
+        AtomicSessionProbe, InMemoryAutostartBackend, InteractiveSessionState, LifecycleConfig,
+    };
+    use aiagent_device_ipc::{InMemoryEndpoint, IpcClientSession};
+    use std::path::PathBuf;
+    use std::thread;
+    use tempfile::TempDir;
+
+    fn make_unit_test_server(dir: &TempDir) -> Arc<DeviceIpcServer> {
+        let svc = Arc::new(DeviceService::open_in(&dir.path().join("journal.db")).unwrap());
+        let autostart = Arc::new(InMemoryAutostartBackend::new());
+        let lifecycle = Arc::new(Mutex::new(LifecycleManager::new(
+            LifecycleConfig {
+                mode: LifecycleMode::Unified,
+                persist_in_background_on_ui_close: false,
+                autostart_on_login: false,
+            },
+            autostart,
+            Some(PathBuf::from(
+                r"C:\Program Files\AiAgent\aiagent-device.exe",
+            )),
+        )));
+        let probe = Arc::new(AtomicSessionProbe::new(
+            InteractiveSessionState::Interactive,
+        ));
+        let guard = Arc::new(InteractiveSessionGuard::with_probe(probe));
+        Arc::new(DeviceIpcServer::new(svc, lifecycle, guard, 9999))
+    }
+
+    #[test]
+    fn empty_account_scope_allowed_when_unpaired_and_rejected_when_enrolled() {
+        let dir = TempDir::new().unwrap();
+        let server = make_unit_test_server(&dir);
+
+        // 1. Unpaired daemon (active_account_scope is empty) accepts empty account_scope.
+        let (client_ep, mut server_ep) = InMemoryEndpoint::pair(16, 1001, 9999);
+        let srv = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            let res = srv.serve_connection(&mut server_ep);
+            let _ = server_ep.close();
+            res
+        });
+
+        let mut session = IpcClientSession::connect(client_ep, 1001, true, "", 16)
+            .expect("empty account_scope must succeed while daemon is unpaired");
+        assert!(session.lease().is_some());
+        session.close().unwrap();
+        handle.join().unwrap().unwrap();
+
+        // 2. Bind active_account_scope (enrolled state) and verify empty & mismatched scopes fail.
+        let enrolled_scope = "https://spaces.example.com|tenant-a|user-a|dev-1|id-1";
+        *server.active_account_scope.lock().unwrap() = enrolled_scope.to_owned();
+
+        let (client_ep2, mut server_ep2) = InMemoryEndpoint::pair(16, 1002, 9999);
+        let srv2 = Arc::clone(&server);
+        let handle2 = thread::spawn(move || {
+            let res = srv2.serve_connection(&mut server_ep2);
+            let _ = server_ep2.close();
+            res
+        });
+        let client_res = IpcClientSession::connect(client_ep2, 1002, true, "", 16);
+        assert!(
+            client_res.is_err(),
+            "empty account_scope must be rejected when daemon is enrolled"
+        );
+        let server_res = handle2.join().unwrap();
+        assert!(
+            matches!(server_res, Err(IpcError::InvalidScope(_))),
+            "expected InvalidScope from server, got {server_res:?}"
+        );
+
+        // 3. Exact matching enrolled scope succeeds.
+        let (client_ep3, mut server_ep3) = InMemoryEndpoint::pair(16, 1003, 9999);
+        let srv3 = Arc::clone(&server);
+        let handle3 = thread::spawn(move || {
+            let res = srv3.serve_connection(&mut server_ep3);
+            let _ = server_ep3.close();
+            res
+        });
+        let mut session3 = IpcClientSession::connect(client_ep3, 1003, true, enrolled_scope, 16)
+            .expect("matching enrolled account_scope must succeed");
+        assert!(session3.lease().is_some());
+        session3.close().unwrap();
+        handle3.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn controller_lease_is_released_on_client_disconnect() {
+        let dir = TempDir::new().unwrap();
+        let server = make_unit_test_server(&dir);
+
+        // Client 1 acquires controller lease.
+        let (client1_ep, mut server1_ep) = InMemoryEndpoint::pair(16, 2001, 9999);
+        let srv1 = Arc::clone(&server);
+        let handle1 = thread::spawn(move || {
+            let res = srv1.serve_connection(&mut server1_ep);
+            let _ = server1_ep.close();
+            res
+        });
+        let mut session1 =
+            IpcClientSession::connect(client1_ep, 2001, true, "", 16).expect("client 1 handshake");
+        let lease1 = session1.lease().expect("client 1 must hold lease").clone();
+
+        // While client 1 is connected, an observer connects and disconnects;
+        // observer disconnect must NOT release client 1's lease.
+        let (obs_ep, mut server_obs_ep) = InMemoryEndpoint::pair(16, 2002, 9999);
+        let srv_obs = Arc::clone(&server);
+        let handle_obs = thread::spawn(move || {
+            let res = srv_obs.serve_connection(&mut server_obs_ep);
+            let _ = server_obs_ep.close();
+            res
+        });
+        let mut obs_session =
+            IpcClientSession::connect(obs_ep, 2002, true, "", 16).expect("observer handshake");
+        assert!(
+            obs_session.lease().is_none(),
+            "observer must not steal active controller lease"
+        );
+        obs_session.close().unwrap();
+        handle_obs.join().unwrap().unwrap();
+
+        assert_eq!(
+            server
+                .lease_manager
+                .lock()
+                .unwrap()
+                .active_summary(now_epoch_ms())
+                .map(|l| l.lease_id),
+            Some(lease1.lease_id),
+            "observer disconnect must not clear client 1's lease"
+        );
+
+        // Now disconnect client 1 (transport closed).
+        session1.close().unwrap();
+        handle1.join().unwrap().unwrap();
+
+        assert!(
+            server
+                .lease_manager
+                .lock()
+                .unwrap()
+                .active_summary(now_epoch_ms())
+                .is_none(),
+            "controller lease must be released when client 1 disconnects"
+        );
+
+        // Client 2 immediately acquires the controller lease without LEASE_CONTENTION.
+        let (client2_ep, mut server2_ep) = InMemoryEndpoint::pair(16, 2003, 9999);
+        let srv2 = Arc::clone(&server);
+        let handle2 = thread::spawn(move || {
+            let res = srv2.serve_connection(&mut server2_ep);
+            let _ = server2_ep.close();
+            res
+        });
+        let mut session2 =
+            IpcClientSession::connect(client2_ep, 2003, true, "", 16).expect("client 2 handshake");
+        assert!(
+            session2.lease().is_some(),
+            "client 2 must acquire controller lease cleanly after client 1 disconnected"
+        );
+        let resp = session2
+            .send_command(
+                "req-pause-1",
+                IpcCommand::Pause {
+                    reason: Some("lease-check".to_owned()),
+                },
+            )
+            .expect("mutating command from client 2");
+        assert!(
+            matches!(resp.result, CommandResult::Ok(CommandAck::Accepted { .. })),
+            "expected Accepted from client 2, got {:?}",
+            resp.result
+        );
+        session2.close().unwrap();
+        handle2.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn reconnected_controller_can_configure_ui_only_after_out_of_band_estop() {
+        let dir = TempDir::new().unwrap();
+        let server = make_unit_test_server(&dir);
+
+        // Client 1 connects and holds controller lease.
+        let (client1_ep, mut server1_ep) = InMemoryEndpoint::pair(16, 3001, 9999);
+        let srv1 = Arc::clone(&server);
+        let handle1 = thread::spawn(move || {
+            let res = srv1.serve_connection(&mut server1_ep);
+            let _ = server1_ep.close();
+            res
+        });
+        let mut session1 =
+            IpcClientSession::connect(client1_ep, 3001, true, "", 16).expect("client 1 handshake");
+        assert!(session1.lease().is_some());
+
+        // Out-of-band Emergency Stop preempts the controller lease.
+        let estop_ack = server.handle_emergency_stop_request(&EmergencyStopRequest {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            client_pid: 3001,
+            request_id: "estop-unit-1".to_owned(),
+            reason: "unit-test-estop".to_owned(),
+        });
+        assert!(estop_ack.stopped_at_epoch_ms > 0);
+
+        // Client 1's existing session now sees LEASE_EXPIRED for mutating commands.
+        let stale_resp = session1
+            .send_command(
+                "req-ui-only-stale",
+                IpcCommand::ConfigureLifecycle {
+                    mode: LifecycleMode::UiOnly,
+                    autostart_on_login: false,
+                    persist_in_background_on_ui_close: false,
+                    tray_enabled: false,
+                },
+            )
+            .expect("send stale ConfigureLifecycle");
+        assert!(
+            matches!(
+                stale_resp.result,
+                CommandResult::Err(ref err) if err.code == "LEASE_EXPIRED"
+            ),
+            "expected LEASE_EXPIRED on preempted session, got {:?}",
+            stale_resp.result
+        );
+        session1.close().unwrap();
+        handle1.join().unwrap().unwrap();
+
+        // Freshly reconnected same-user controller acquires a new lease and succeeds with UiOnly.
+        let (client2_ep, mut server2_ep) = InMemoryEndpoint::pair(16, 3001, 9999);
+        let srv2 = Arc::clone(&server);
+        let handle2 = thread::spawn(move || {
+            let res = srv2.serve_connection(&mut server2_ep);
+            let _ = server2_ep.close();
+            res
+        });
+        let mut session2 = IpcClientSession::connect(client2_ep, 3001, true, "", 16)
+            .expect("reconnected client 2 handshake");
+        assert!(session2.lease().is_some());
+
+        let resp = session2
+            .send_command(
+                "req-ui-only-fresh",
+                IpcCommand::ConfigureLifecycle {
+                    mode: LifecycleMode::UiOnly,
+                    autostart_on_login: false,
+                    persist_in_background_on_ui_close: false,
+                    tray_enabled: false,
+                },
+            )
+            .expect("send fresh ConfigureLifecycle(UiOnly)");
+        assert!(
+            matches!(resp.result, CommandResult::Ok(CommandAck::Accepted { .. })),
+            "expected Accepted for UiOnly after estop reconnect, got {:?}",
+            resp.result
+        );
+        assert!(server.is_shutdown_requested());
+        session2.close().unwrap();
+        handle2.join().unwrap().unwrap();
     }
 }
