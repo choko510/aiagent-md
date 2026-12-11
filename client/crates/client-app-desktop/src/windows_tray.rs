@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -401,11 +401,8 @@ impl WindowsTrayController {
     /// Non-blocking drain of pending tray context menu actions for the egui render loop.
     pub fn try_drain_actions(&self) -> Vec<TrayMenuAction> {
         let mut out = Vec::new();
-        loop {
-            match self.action_rx.try_recv() {
-                Ok(act) => out.push(act),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
+        while let Ok(act) = self.action_rx.try_recv() {
+            out.push(act);
         }
         out
     }

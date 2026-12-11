@@ -207,7 +207,6 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(PROJECT_DIR)/../crates/client-app-ios/include",
 				);
 				INFOPLIST_FILE = AiAgentSpaces/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -222,7 +221,6 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_INCLUDE_PATHS = (
 					"$(inherited)",
-					"$(PROJECT_DIR)/../crates/client-app-ios/include",
 				);
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -241,7 +239,6 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(PROJECT_DIR)/../crates/client-app-ios/include",
 				);
 				INFOPLIST_FILE = AiAgentSpaces/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -256,7 +253,6 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_INCLUDE_PATHS = (
 					"$(inherited)",
-					"$(PROJECT_DIR)/../crates/client-app-ios/include",
 				);
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};

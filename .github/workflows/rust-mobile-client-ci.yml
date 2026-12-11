@@ -578,6 +578,7 @@ jobs:
                   }
 
           xcfw_candidates = [
+              Path("ios/Frameworks/ClientAppIosFFI.xcframework"),
               Path("dist/ios/ClientAppIosFFI.xcframework"),
               Path("ios/ClientAppIosFFI.xcframework"),
               Path("dist/ClientAppIosFFI.xcframework"),
