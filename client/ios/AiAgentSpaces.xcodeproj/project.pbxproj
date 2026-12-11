@@ -14,6 +14,7 @@
 		A10000050000000000000005 /* KeychainSecretStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000005 /* KeychainSecretStore.swift */; };
 		A10000070000000000000007 /* IosTransportAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000090000000000000009 /* IosTransportAdapter.swift */; };
 		A10000080000000000000008 /* NativeAuthView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A000000000000000A /* NativeAuthView.swift */; };
+		A10000090000000000000009 /* AttachmentStagingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000B000000000000000B /* AttachmentStagingStore.swift */; };
 		A10000060000000000000006 /* ClientAppIosFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000070000000000000007 /* ClientAppIosFFI.xcframework */; };
 /* End PBXBuildFile section */
 
@@ -25,6 +26,7 @@
 		A20000050000000000000005 /* KeychainSecretStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainSecretStore.swift; sourceTree = "<group>"; };
 		A20000090000000000000009 /* IosTransportAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosTransportAdapter.swift; sourceTree = "<group>"; };
 		A200000A000000000000000A /* NativeAuthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeAuthView.swift; sourceTree = "<group>"; };
+		A200000B000000000000000B /* AttachmentStagingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentStagingStore.swift; sourceTree = "<group>"; };
 		A20000060000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000070000000000000007 /* ClientAppIosFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = ClientAppIosFFI.xcframework; path = Frameworks/ClientAppIosFFI.xcframework; sourceTree = "<group>"; };
 		A20000080000000000000008 /* AiAgentSpaces.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AiAgentSpaces.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -61,6 +63,7 @@
 				A20000050000000000000005 /* KeychainSecretStore.swift */,
 				A20000090000000000000009 /* IosTransportAdapter.swift */,
 				A200000A000000000000000A /* NativeAuthView.swift */,
+				A200000B000000000000000B /* AttachmentStagingStore.swift */,
 				A20000060000000000000006 /* Info.plist */,
 			);
 			path = AiAgentSpaces;
@@ -158,6 +161,7 @@
 				A10000050000000000000005 /* KeychainSecretStore.swift in Sources */,
 				A10000070000000000000007 /* IosTransportAdapter.swift in Sources */,
 				A10000080000000000000008 /* NativeAuthView.swift in Sources */,
+				A10000090000000000000009 /* AttachmentStagingStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

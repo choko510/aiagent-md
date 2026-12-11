@@ -480,6 +480,10 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
 
     // Push rapid snapshot updates + UNKNOWN operation through non-blocking queue
     let ctx = egui::Context::default();
+    // Drain any prior Windows worker startup/IPC error events queued during the preceding
+    // apply_local_action() calls so the coalescing + 3-event drain assertion is deterministic
+    // on both Linux and Windows runners.
+    let _ = state.drain_ui_events(&ctx, 64);
     for seq in 1..=5u64 {
         state.push_ui_event(DeviceUiEvent::SnapshotUpdated(DeviceUiSnapshotEvent {
             status: LocalDeviceStatusBadge::Paused,
