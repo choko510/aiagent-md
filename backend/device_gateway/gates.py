@@ -33,8 +33,13 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "authorization",
     "cookie",
     "private_key",
+    "privatekey",
     "signing_key",
+    "signingkey",
     "rpc_key",
+    "rpckey",
+    "api_key",
+    "apikey",
     "hmac",
 )
 
