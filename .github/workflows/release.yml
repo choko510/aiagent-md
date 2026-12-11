@@ -1,16 +1,13 @@
 name: Release Build & Publish
 
 on:
-  schedule:
-    # Weekly Monday 03:00 JST (Sunday 18:00 UTC)
-    - cron: "0 18 * * 0"
   push:
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (blank = weekly-YYYYMMDD)"
+        description: "Release tag (blank = build-YYYYMMDD)"
         required: false
         default: ""
       prerelease:
@@ -51,11 +48,11 @@ jobs:
             WITH_ASR="false"
           elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG="${{ inputs.tag }}"
-            [[ -z "${TAG}" ]] && TAG="weekly-${DATE_STR}"
+            [[ -z "${TAG}" ]] && TAG="build-${DATE_STR}"
             IS_PRE="${{ inputs.prerelease }}"
             WITH_ASR="${{ inputs.with_asr }}"
           else
-            TAG="weekly-${DATE_STR}"
+            TAG="build-${DATE_STR}"
             IS_PRE="true"
             WITH_ASR="false"
           fi
