@@ -151,18 +151,7 @@ jobs:
             fi
           elif [[ "$TEST_SUITE" == "core" ]]; then
             # Deterministically shard core tests into 2 parallel halves (shard 0 here, shard 1 in integration-core-2).
-            mapfile -t all_core < <(python3 -c '
-              import pathlib, sys
-              full_gates, py_ver, *e2e_paths = sys.argv[1:]
-              ignored = {"tests/test_runtime_faults.py", "tests/test_compose_isolation.py", "tests/test_cell_e2e.py", *e2e_paths}
-              files = [
-                  p.as_posix() for p in sorted(pathlib.Path("tests").rglob("test_*.py"))
-                  if p.as_posix() not in ignored
-                  and not p.as_posix().startswith("tests/linux/")
-                  and not (py_ver == "3.13" and full_gates == "true" and p.as_posix().startswith("tests/host_verification/"))
-              ]
-              print("\n".join(f for i, f in enumerate(files) if i % 2 == 0))
-            ' "$FULL_GATES" "$TEST_PYTHON" "${selected[@]}")
+            mapfile -t all_core < <(python3 -c 'import pathlib, sys; fg, pv, *ep = sys.argv[1:]; ign = {"tests/test_runtime_faults.py", "tests/test_compose_isolation.py", "tests/test_cell_e2e.py", *ep}; fs = [p.as_posix() for p in sorted(pathlib.Path("tests").rglob("test_*.py")) if p.as_posix() not in ign and not p.as_posix().startswith("tests/linux/") and not (pv == "3.13" and fg == "true" and p.as_posix().startswith("tests/host_verification/"))]; print("\n".join(f for i, f in enumerate(fs) if i % 2 == 0))' "$FULL_GATES" "$TEST_PYTHON" "${selected[@]}")
             targets=("${all_core[@]}")
           else
             echo "Unknown test suite: $TEST_SUITE" >&2
@@ -262,18 +251,7 @@ jobs:
             if [[ -f "$path" ]]; then selected+=("$path"); fi
           done
           mapfile -t selected < <(printf '%s\n' "${selected[@]}" | LC_ALL=C sort -u)
-          mapfile -t shard_files < <(python3 -c '
-            import pathlib, sys
-            full_gates, py_ver, *e2e_paths = sys.argv[1:]
-            ignored = {"tests/test_runtime_faults.py", "tests/test_compose_isolation.py", "tests/test_cell_e2e.py", *e2e_paths}
-            files = [
-                p.as_posix() for p in sorted(pathlib.Path("tests").rglob("test_*.py"))
-                if p.as_posix() not in ignored
-                and not p.as_posix().startswith("tests/linux/")
-                and not (py_ver == "3.13" and full_gates == "true" and p.as_posix().startswith("tests/host_verification/"))
-            ]
-            print("\n".join(f for i, f in enumerate(files) if i % 2 == 1))
-          ' "$FULL_GATES" "$TEST_PYTHON" "${selected[@]}")
+          mapfile -t shard_files < <(python3 -c 'import pathlib, sys; fg, pv, *ep = sys.argv[1:]; ign = {"tests/test_runtime_faults.py", "tests/test_compose_isolation.py", "tests/test_cell_e2e.py", *ep}; fs = [p.as_posix() for p in sorted(pathlib.Path("tests").rglob("test_*.py")) if p.as_posix() not in ign and not p.as_posix().startswith("tests/linux/") and not (pv == "3.13" and fg == "true" and p.as_posix().startswith("tests/host_verification/"))]; print("\n".join(f for i, f in enumerate(fs) if i % 2 == 1))' "$FULL_GATES" "$TEST_PYTHON" "${selected[@]}")
           uv run --python "$TEST_PYTHON" pytest -q -rA -p no:cacheprovider --durations=25 "${shard_files[@]}"
 
   context-worker-e2e:
