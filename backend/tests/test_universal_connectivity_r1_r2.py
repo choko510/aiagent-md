@@ -510,16 +510,15 @@ def test_r1_r2_compose_and_preset_invariants() -> None:
     class _ComposeLoader(yaml.SafeLoader):
         pass
 
-    _ComposeLoader.add_constructor(
-        "!reset",
-        lambda loader, node: (
-            loader.construct_sequence(node)
-            if isinstance(node, yaml.SequenceNode)
-            else loader.construct_mapping(node)
-            if isinstance(node, yaml.MappingNode)
-            else loader.construct_scalar(node)
-        ),
-    )
+    def _compose_tag_ctor(loader: yaml.Loader, node: yaml.Node) -> Any:
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node)
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node)
+        return loader.construct_scalar(node)
+
+    _ComposeLoader.add_constructor("!reset", _compose_tag_ctor)
+    _ComposeLoader.add_constructor("!override", _compose_tag_ctor)
 
     # Compose overlays parse cleanly and honor security/resource invariants
     edge_l7 = yaml.load((compose_dir / "compose.edge-l7.yaml").read_text(encoding="utf-8"), Loader=_ComposeLoader)

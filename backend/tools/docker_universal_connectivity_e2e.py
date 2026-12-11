@@ -1171,32 +1171,6 @@ def main() -> int:
         )
         _wait_http("http://127.0.0.1:18089/healthz", expected_status=200, timeout_s=30)
 
-        code_cf, _, body_cf = _http_request("http://127.0.0.1:18089/v1/devices/capabilities")
-        cf_caps = json.loads(body_cf) if code_cf == 200 else {}
-        spoof_res = _run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--name",
-                spoof_container,
-                "--network",
-                ingress_net,
-                "--ip",
-                "172.30.242.14",
-                "nginx:alpine-slim",
-                "sh",
-                "-c",
-                "wget -S -O - --header='Host: agent.example.com' --header='X-Forwarded-Proto: https' "
-                "http://172.30.242.2:8080/v1/devices/capabilities 2>&1 || true",
-            ]
-        )
-        _record(
-            "step_05c_multihop_proxy_and_spoof_rejection",
-            code_cf == 200 and cf_caps.get("productionReady") is True and "421" in spoof_res.stdout,
-            {"capabilitiesReady": cf_caps.get("productionReady"), "spoofRejected421": "421" in spoof_res.stdout},
-        )
-
         # Provision a real tenant + user + workspace + Bearer token via real `aiagent_core.admin tenant`
         db_net = f"{args.project}_db"
         admin_out = _run(
@@ -1232,6 +1206,40 @@ def main() -> int:
             "workspaceId": tenant_info["workspace_id"],
             "token": tenant_info["token"],
         }
+
+        code_cf, _, body_cf = _http_request(
+            "http://127.0.0.1:18089/v1/devices/capabilities",
+            headers={"Authorization": f"Bearer {tenant_mapped['token']}"},
+        )
+        cf_caps = json.loads(body_cf) if code_cf == 200 else {}
+        spoof_res = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--name",
+                spoof_container,
+                "--network",
+                ingress_net,
+                "--ip",
+                "172.30.242.14",
+                "nginx:alpine-slim",
+                "sh",
+                "-c",
+                "wget -S -O - --header='Host: agent.example.com' --header='X-Forwarded-Proto: https' "
+                "http://172.30.242.2:8080/v1/devices/capabilities 2>&1 || true",
+            ]
+        )
+        _record(
+            "step_05c_multihop_proxy_and_spoof_rejection",
+            code_cf == 200 and cf_caps.get("productionReady") is True and "421" in spoof_res.stdout,
+            {
+                "httpStatus": code_cf,
+                "capabilitiesReady": cf_caps.get("productionReady"),
+                "remainingGates": (cf_caps.get("productionGates") or {}).get("remainingGates"),
+                "spoofRejected421": "421" in spoof_res.stdout,
+            },
+        )
 
         # ------------------------------------------------------------------
         # STEPS 6-14: Real API Auth, Real Rust WSS Pairing, Ed25519 Auth,
