@@ -2,7 +2,7 @@
   "campaign": "universal-connectivity-r10",
   "base_main_head": "74e1dcbf4cfc0a965572292237e0d9e6c8cbe190",
   "branch": "integration/universal-connectivity",
-  "verdict": "UNIVERSAL_CONNECTIVITY_R10_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "verdict": "UNIVERSAL_CONNECTIVITY_R10_MERGE_READY_WITH_EXTERNAL_GATES",
   "phases": {
     "R0": {
       "status": "PASS",
@@ -52,6 +52,11 @@
     "R9": {
       "status": "PASS",
       "notes": "3-reviewer independent audit dispatched, external gates & acceptance ledger recorded, cumulative Draft PR created"
+    },
+    "R10_final_ci_packaging_hotfix": {
+      "status": "PASS",
+      "commit": "0eb11dc598709172d17d4faa45012a31058530ce",
+      "notes": "Aligned backend tests with py3.12/3.13 CI working directory (backend/pyproject.toml pythonpath=['.']), extracted PyNaCl-free GatewayDeviceRegistry to backend/device_gateway/registry.py, removed module-level pytest.importorskip('aiagent_api') and split R6 tests across device_gateway/backend boundaries (0 skips), added mechanical byte-for-byte SHA-256 mirror enforcement (backend/tools/verify_device_gates_sync.py) in backend.yml and ai06-device-windows.yml"
     }
   },
   "external_gates": {
@@ -62,15 +67,18 @@
     "ios_android_physical_device_e2e": "BLOCKED_EXTERNAL"
   },
   "pr_url": "https://github.com/choko510/aiagent-md/pull/177",
-  "origin_main_head": "e362c00ba76db1b34df75dcbc43dbc35f2de4c12",
+  "origin_main_head": "21793b311b04465560d9b9919a0dfd0d77277f47",
   "r9_head": "9c39f26a82a30d69786e94f198d9eb6b85bb2476",
-  "final_code_head": "e00269cdb4de62c9341a896362cf59e203b6f8f0",
+  "final_code_head": "0eb11dc598709172d17d4faa45012a31058530ce",
   "independent_review_final": {
     "reviewer_a": "PASS (0 P0, 0 P1, 0 P2)",
     "reviewer_b": "PASS (0 P0, 0 P1, 0 P2)",
     "reviewer_c": "PASS (0 P0, 0 P1, 0 P2)",
     "open_p0": 0,
     "open_p1": 0,
-    "open_p2": 0
-  }
+    "open_p2": 0,
+    "post_hotfix_reaudit_e00269cd_to_0eb11dc5": "PASS (0 P0, 0 P1, 0 P2)"
+  },
+  "round2_approved_code_head": "e00269cdb4de62c9341a896362cf59e203b6f8f0",
+  "device_gates_mirror_sha256": "8d971a97dbf1388273c8e5ac6bcd9f139e4987af7140ed55cf279df7665430cf"
 }

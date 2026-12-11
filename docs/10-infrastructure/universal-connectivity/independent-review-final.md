@@ -24,3 +24,12 @@
 
 ## Final Verdict
 **`UNIVERSAL_CONNECTIVITY_R10_CODE_ACCEPTED_WITH_EXTERNAL_GATES`**
+
+## Post-Hotfix Independent Re-Audit (`e00269cd..0eb11dc5`)
+- **Audited Commit Range**: `e00269cdb4de62c9341a896362cf59e203b6f8f0..0eb11dc598709172d17d4faa45012a31058530ce`
+- **Initial Re-Audit (`c2b1eb51`)**: Detected 1 P1 (`pytest.importorskip("aiagent_api")` in `backend/device_gateway/tests/test_r6_production_device_gateway.py:27` silently skipping 11 R6 tests in `ai06-device-windows.yml`).
+- **Post-Remediation Re-Audit (`0eb11dc598709172d17d4faa45012a31058530ce`)**: **`PASS (0 P0, 0 P1, 0 P2)`**
+  - Isolated `backend/device_gateway/tests/`: `63 tests collected, 0 skips, 0 errors`; `test_r6_production_device_gateway.py` (10/10) + `test_dispatch_wss_unit.py` (7/7) = `17 passed, 0 skipped`.
+  - Backend workspace `backend/tests/test_r6_production_device_api_and_executor.py`: `8 passed, 0 skipped`.
+  - `verify_device_gates_sync.py`: `OK (sha256=8d971a97dbf1388273c8e5ac6bcd9f139e4987af7140ed55cf279df7665430cf, 22142 bytes)`.
+  - Zero regressions in Production Ed25519 Signing Authority, RPC Caller-Scoped Auth, Production Device Gateway Gates, or Packaging/Authorization Paths.
