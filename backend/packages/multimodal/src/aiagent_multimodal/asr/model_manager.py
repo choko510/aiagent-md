@@ -372,11 +372,14 @@ class AsrModelManager:
         dns_resolver: Callable[..., list[Any]] | None = None,
     ) -> None:
         self._cache_dir = cache_dir.expanduser().resolve()
-        self._offline_mode = offline_mode
+        self._state_lock = threading.RLock()
+        self._offline_mode = bool(offline_mode)
+        self._offline_abort_event = threading.Event()
+        if self._offline_mode:
+            self._offline_abort_event.set()
         self._manifests: dict[str, ModelManifest] = dict(PINNED_MODELS if manifests is None else manifests)
         self._download_timeout = download_timeout_seconds
         self._dns_resolver = dns_resolver
-        self._state_lock = threading.RLock()
         self._model_locks: dict[str, threading.RLock] = {}
         self._lock_depths: dict[str, int] = {}
         self._refcounts: dict[str, int] = {}
@@ -384,6 +387,30 @@ class AsrModelManager:
     @property
     def cache_dir(self) -> Path:
         return self._cache_dir
+
+    @property
+    def offline_mode(self) -> bool:
+        with self._state_lock:
+            return self._offline_mode
+
+    def set_offline_mode(self, enabled: bool) -> None:
+        """Dynamically toggle offline mode and abort any in-flight model downloads when enabled."""
+        flag = bool(enabled)
+        with self._state_lock:
+            self._offline_mode = flag
+            if flag:
+                self._offline_abort_event.set()
+            else:
+                self._offline_abort_event.clear()
+
+    def _check_not_offline_for_download(self, *, model_id: str, offline_override: bool | None) -> None:
+        is_offline = self.offline_mode if offline_override is None else offline_override
+        if is_offline or (offline_override is None and self._offline_abort_event.is_set()):
+            raise AsrError(
+                AsrErrorCode.OFFLINE_MODEL_MISSING,
+                f"Model '{model_id}' download blocked because offline mode is enabled",
+                details={"model_id": model_id},
+            )
 
     def get_manifest(self, model_id: str) -> ModelManifest:
         manifest = self._manifests.get(model_id)
@@ -545,6 +572,8 @@ class AsrModelManager:
         spec: ModelFileSpec,
         target_dir: Path,
         *,
+        model_id: str = "",
+        offline_override: bool | None = None,
         progress_callback: Callable[[str, int, int], None] | None = None,
     ) -> None:
         final_path = _safe_join(target_dir, spec.filename)
@@ -568,6 +597,8 @@ class AsrModelManager:
             else:
                 part_path.unlink(missing_ok=True)
 
+        self._check_not_offline_for_download(model_id=model_id or spec.filename, offline_override=offline_override)
+
         response, status = self._open_validated_stream(spec.url, range_start=existing_bytes)
         try:
             if existing_bytes > 0 and status == 206:
@@ -579,9 +610,17 @@ class AsrModelManager:
 
             with part_path.open(mode) as handle:
                 while True:
+                    self._check_not_offline_for_download(
+                        model_id=model_id or spec.filename,
+                        offline_override=offline_override,
+                    )
                     chunk = response.read(DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
+                    self._check_not_offline_for_download(
+                        model_id=model_id or spec.filename,
+                        offline_override=offline_override,
+                    )
                     written += len(chunk)
                     if written > spec.size_bytes:
                         handle.close()
@@ -635,7 +674,6 @@ class AsrModelManager:
         progress_callback: Callable[[str, int, int], None] | None = None,
     ) -> Path:
         manifest = self.get_manifest(model_id)
-        is_offline = self._offline_mode if offline is None else offline
         target_dir = self.model_dir(model_id)
 
         with self._model_lock(model_id):
@@ -643,6 +681,7 @@ class AsrModelManager:
             if verification.is_valid:
                 return target_dir
 
+            is_offline = self.offline_mode if offline is None else offline
             if is_offline:
                 raise AsrError(
                     AsrErrorCode.OFFLINE_MODEL_MISSING,
@@ -658,7 +697,14 @@ class AsrModelManager:
             self._check_disk_headroom(manifest, target_dir)
 
             for spec in manifest.files:
-                self._download_file(spec, target_dir, progress_callback=progress_callback)
+                self._check_not_offline_for_download(model_id=model_id, offline_override=offline)
+                self._download_file(
+                    spec,
+                    target_dir,
+                    model_id=model_id,
+                    offline_override=offline,
+                    progress_callback=progress_callback,
+                )
 
             final_check = self.verify_model(model_id, check_hashes=True)
             if not final_check.is_valid:

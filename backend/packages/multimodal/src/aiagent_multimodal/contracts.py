@@ -23,12 +23,33 @@ from .errors import MmiError
 SOURCE_KINDS: Final[frozenset[str]] = frozenset(
     {"user_upload", "authorized_fetch", "authorized_connector", "authorized_artifact"}
 )
-FORMATS: Final[frozenset[str]] = frozenset({"pdf", "png", "jpeg", "webp", "csv", "tsv", "xlsx", "docx", "pptx"})
+FORMATS: Final[frozenset[str]] = frozenset(
+    {
+        "pdf",
+        "png",
+        "jpeg",
+        "webp",
+        "csv",
+        "tsv",
+        "xlsx",
+        "docx",
+        "pptx",
+        "wav",
+        "mp3",
+        "m4a",
+        "flac",
+        "ogg",
+        "webm",
+        "mp4",
+        "mkv",
+        "mov",
+    }
+)
 VALUE_STATES: Final[frozenset[str]] = frozenset({"observed", "derived", "estimated", "unknown"})
 VERIFICATION_STATES: Final[frozenset[str]] = frozenset({"anchored", "unverified", "contradicted"})
 OUTCOME_STATUSES: Final[frozenset[str]] = frozenset({"complete", "partial", "unknown", "rejected", "cancelled"})
-EXTRACTION_METHODS: Final[frozenset[str]] = frozenset({"native", "csv", "xlsx", "ooxml", "ocr", "vision"})
-LOCATOR_KINDS: Final[frozenset[str]] = frozenset({"pdf", "image", "sheet", "csv", "office"})
+EXTRACTION_METHODS: Final[frozenset[str]] = frozenset({"native", "csv", "xlsx", "ooxml", "ocr", "vision", "asr"})
+LOCATOR_KINDS: Final[frozenset[str]] = frozenset({"pdf", "image", "sheet", "csv", "office", "media_time"})
 LAYERS: Final[frozenset[str]] = frozenset({"native", "ocr", "vision"})
 
 
@@ -152,6 +173,9 @@ class MmiSourceLocator:
     slide1: int | None = None
     shape_id: str | None = None
     physical_page: str | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    audio_track_index: int | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in LOCATOR_KINDS:
@@ -205,6 +229,13 @@ class MmiSourceLocator:
             _part(self.part_name)
             if self.physical_page != "unknown":
                 raise ValueError("office locator must keep physicalPage='unknown'")
+        elif self.kind == "media_time":
+            media_start = _optional_int(self.start_ms, "startMs", 0)
+            media_end = _optional_int(self.end_ms, "endMs", 0)
+            if media_start is None or media_end is None or media_end < media_start:
+                raise ValueError("media_time locator requires 0 <= startMs <= endMs")
+            if self.audio_track_index is not None:
+                _optional_int(self.audio_track_index, "audioTrackIndex", 0)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"kind": self.kind, "artifactId": self.artifact_id, "sourceSha256": self.source_sha256}
@@ -241,6 +272,9 @@ class MmiSourceLocator:
             ("slide1", self.slide1),
             ("shapeId", self.shape_id),
             ("physicalPage", self.physical_page),
+            ("startMs", self.start_ms),
+            ("endMs", self.end_ms),
+            ("audioTrackIndex", self.audio_track_index),
         ):
             if value is not None:
                 out[name] = list(value) if isinstance(value, tuple) else value
@@ -288,6 +322,9 @@ class MmiSourceLocator:
             slide1=payload.get("slide1"),
             shape_id=payload.get("shapeId"),
             physical_page=payload.get("physicalPage"),
+            start_ms=payload.get("startMs"),
+            end_ms=payload.get("endMs"),
+            audio_track_index=payload.get("audioTrackIndex"),
         )
 
 

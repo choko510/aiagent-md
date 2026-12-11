@@ -177,6 +177,27 @@ class _BeamHypothesis:
     log_prob: float
 
 
+@dataclass(frozen=True, slots=True)
+class _LoadedRuntimeSnapshot:
+    model_id: str
+    beam_width: int
+    encoder_session: Any
+    decoder_session: Any
+    joiner_session: Any
+    encoder_input_names: tuple[str, ...]
+    encoder_output_names: tuple[str, ...]
+    decoder_input_name: str
+    decoder_output_name: str
+    joiner_input_names: tuple[str, ...]
+    joiner_output_name: str
+    tokens: tuple[str, ...]
+    blank_id: int
+    unk_id: int
+    sos_eos_id: int
+    decoder_initial_context: tuple[int, ...]
+    max_symbols_per_frame: int
+
+
 class KanariaAsrProvider:
     """Local Japanese RNN-T ASR provider backed by `Parakeet-Inc/kanaria` ONNX models."""
 
@@ -207,8 +228,11 @@ class KanariaAsrProvider:
             snip_edges=False,
         )
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._in_flight: int = 0
+        self._unloading: bool = False
         self._loaded = False
-        self._model_acquired = False
+        self._acquired_model_id: str | None = None
 
         self._encoder_session: Any | None = None
         self._decoder_session: Any | None = None
@@ -234,6 +258,8 @@ class KanariaAsrProvider:
 
     @property
     def capabilities(self) -> AsrCapabilityDescriptor:
+        with self._lock:
+            max_dur = self._config.max_audio_duration_seconds
         return AsrCapabilityDescriptor(
             provider_id=KANARIA_PROVIDER_ID,
             display_name="Kanaria Local Japanese ASR",
@@ -243,7 +269,7 @@ class KanariaAsrProvider:
             supported_precisions=(AsrPrecision.INT8, AsrPrecision.FP32),
             supports_streaming=False,
             supports_timestamps=False,
-            max_audio_duration_seconds=self._config.max_audio_duration_seconds,
+            max_audio_duration_seconds=max_dur,
             requires_network=False,
             model_version="v1.0",
         )
@@ -251,6 +277,30 @@ class KanariaAsrProvider:
     def is_loaded(self) -> bool:
         with self._lock:
             return self._loaded
+
+    def apply_config(self, new_config: AsrConfig) -> bool:
+        """Apply updated AsrConfig; returns True if ONNX sessions were unloaded/reloaded."""
+        new_config.validate()
+        needs_session_reload = False
+        was_loaded = False
+        with self._cond:
+            old = self._config
+            needs_session_reload = (
+                old.model_id != new_config.model_id
+                or old.encoder_threads != new_config.encoder_threads
+                or old.decoder_threads != new_config.decoder_threads
+                or old.joiner_threads != new_config.joiner_threads
+                or old.inter_op_threads != new_config.inter_op_threads
+                or old.enable_encoder_mem_arena != new_config.enable_encoder_mem_arena
+                or old.enable_encoder_mem_pattern != new_config.enable_encoder_mem_pattern
+            )
+            was_loaded = self._loaded
+            self._config = new_config
+            if needs_session_reload and was_loaded:
+                self._unload_locked()
+                if self._model_manager.verify_model(new_config.model_id, check_hashes=False).is_valid:
+                    self._load_locked()
+        return needs_session_reload and was_loaded
 
     def _encoder_filename(self) -> str:
         manifest = self._model_manager.get_manifest(self._config.model_id)
@@ -269,7 +319,8 @@ class KanariaAsrProvider:
         except OSError as exc:
             raise AsrError(
                 AsrErrorCode.MODEL_CORRUPT,
-                f"Failed to read tokens.txt: {exc}",
+                "Failed to read model vocabulary file",
+                details={"exception_type": type(exc).__name__},
             ) from exc
 
         token_map: dict[int, str] = {}
@@ -281,7 +332,7 @@ class KanariaAsrProvider:
             if len(parts) != 2:
                 raise AsrError(
                     AsrErrorCode.MODEL_CORRUPT,
-                    f"Malformed entry in tokens.txt: {line!r}",
+                    "Malformed entry in tokens.txt",
                 )
             token_text, idx_raw = parts
             try:
@@ -289,7 +340,7 @@ class KanariaAsrProvider:
             except ValueError as exc:
                 raise AsrError(
                     AsrErrorCode.MODEL_CORRUPT,
-                    f"Non-integer token id in tokens.txt: {idx_raw!r}",
+                    "Non-integer token id in tokens.txt",
                 ) from exc
             if idx in token_map:
                 raise AsrError(
@@ -412,145 +463,206 @@ class KanariaAsrProvider:
         )
         return initial_context, max_symbols
 
-    def load(self) -> None:
-        with self._lock:
-            if self._loaded:
-                return
+    def _load_locked(self) -> None:
+        if self._loaded:
+            return
 
-            ort = _import_onnxruntime()
-            model_dir = self._model_manager.acquire_model(self._config.model_id)
-            self._model_acquired = True
+        ort = _import_onnxruntime()
+        target_model_id = self._config.model_id
+        model_dir = self._model_manager.acquire_model(target_model_id)
+        self._acquired_model_id = target_model_id
 
+        try:
+            model_json_path = model_dir / "model.json"
             try:
-                model_json_path = model_dir / "model.json"
-                try:
-                    model_meta = json.loads(model_json_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
+                model_meta = json.loads(model_json_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise AsrError(
+                    AsrErrorCode.MODEL_CORRUPT,
+                    "Failed to parse model.json metadata",
+                    details={"exception_type": type(exc).__name__},
+                ) from exc
+
+            if not isinstance(model_meta, dict):
+                raise AsrError(AsrErrorCode.MODEL_CORRUPT, "model.json root must be a JSON object")
+
+            raw_rnnt_meta = model_meta.get("rnnt")
+            rnnt_sub: dict[str, Any] = raw_rnnt_meta if isinstance(raw_rnnt_meta, dict) else {}
+            raw_dec_meta = model_meta.get("decoding")
+            dec_sub: dict[str, Any] = raw_dec_meta if isinstance(raw_dec_meta, dict) else {}
+            for key, expected in (("vocab_size", EXPECTED_VOCAB_SIZE), ("blank_id", EXPECTED_BLANK_ID)):
+                for container in (model_meta, rnnt_sub, dec_sub):
+                    if key in container and container[key] is not None:
+                        val = container[key]
+                        if isinstance(val, bool) or not isinstance(val, int) or val != expected:
+                            raise AsrError(
+                                AsrErrorCode.MODEL_CORRUPT,
+                                f"model.json {key} mismatch: expected {expected}, got {val!r}",
+                            )
+
+            tokens = self._load_and_validate_tokens(model_dir / "tokens.txt")
+            initial_context, max_symbols = self._parse_decoding_meta(model_meta)
+
+            encoder_filename = self._encoder_filename()
+            enc_opts = _build_session_options(
+                ort,
+                intra_op_threads=self._config.encoder_threads,
+                inter_op_threads=self._config.inter_op_threads,
+                enable_mem_arena=self._config.enable_encoder_mem_arena,
+                enable_mem_pattern=self._config.enable_encoder_mem_pattern,
+            )
+            dec_opts = _build_session_options(
+                ort,
+                intra_op_threads=self._config.decoder_threads,
+                inter_op_threads=self._config.inter_op_threads,
+                enable_mem_arena=False,
+                enable_mem_pattern=False,
+            )
+            join_opts = _build_session_options(
+                ort,
+                intra_op_threads=self._config.joiner_threads,
+                inter_op_threads=self._config.inter_op_threads,
+                enable_mem_arena=False,
+                enable_mem_pattern=False,
+            )
+
+            providers = ["CPUExecutionProvider"]
+            enc_sess = ort.InferenceSession(
+                str(model_dir / encoder_filename), sess_options=enc_opts, providers=providers
+            )
+            dec_sess = ort.InferenceSession(
+                str(model_dir / "decoder.onnx"), sess_options=dec_opts, providers=providers
+            )
+            join_sess = ort.InferenceSession(
+                str(model_dir / "joiner.onnx"), sess_options=join_opts, providers=providers
+            )
+
+            enc_in, enc_out = self._validate_session_io(enc_sess, filename=encoder_filename, model_meta=model_meta)
+            dec_in, dec_out = self._validate_session_io(dec_sess, filename="decoder.onnx", model_meta=model_meta)
+            join_in, join_out = self._validate_session_io(join_sess, filename="joiner.onnx", model_meta=model_meta)
+
+            if len(enc_in) < 1 or len(enc_out) < 1:
+                raise AsrError(AsrErrorCode.MODEL_CORRUPT, "Encoder ONNX session has empty inputs or outputs")
+            if len(dec_in) != 1 or len(dec_out) != 1:
+                raise AsrError(AsrErrorCode.MODEL_CORRUPT, "Decoder ONNX session must have 1 input and 1 output")
+            if len(join_in) != 2 or len(join_out) != 1:
+                raise AsrError(AsrErrorCode.MODEL_CORRUPT, "Joiner ONNX session must have 2 inputs and 1 output")
+
+            def _check_static_dim(shape: Any, axis: int, expected_dim: int, label: str) -> None:
+                if not isinstance(shape, (list, tuple)) or len(shape) <= axis:
+                    return
+                dim_val = shape[axis]
+                if isinstance(dim_val, int) and not isinstance(dim_val, bool) and dim_val != expected_dim:
                     raise AsrError(
                         AsrErrorCode.MODEL_CORRUPT,
-                        f"Failed to parse model.json: {exc}",
-                    ) from exc
+                        f"ONNX static dimension mismatch for {label} axis {axis}: "
+                        f"expected {expected_dim}, got {dim_val}",
+                    )
 
-                if not isinstance(model_meta, dict):
-                    raise AsrError(AsrErrorCode.MODEL_CORRUPT, "model.json root must be a JSON object")
+            _check_static_dim(enc_sess.get_inputs()[0].shape, 2, 80, f"{encoder_filename} input[0]")
+            _check_static_dim(dec_sess.get_inputs()[0].shape, 1, len(initial_context), "decoder.onnx input[0]")
+            _check_static_dim(join_sess.get_inputs()[0].shape, 1, 512, "joiner.onnx input[0]")
+            _check_static_dim(join_sess.get_inputs()[1].shape, 1, 512, "joiner.onnx input[1]")
+            _check_static_dim(join_sess.get_outputs()[0].shape, 1, EXPECTED_VOCAB_SIZE, "joiner.onnx output[0]")
 
-                raw_rnnt_meta = model_meta.get("rnnt")
-                rnnt_sub: dict[str, Any] = raw_rnnt_meta if isinstance(raw_rnnt_meta, dict) else {}
-                raw_dec_meta = model_meta.get("decoding")
-                dec_sub: dict[str, Any] = raw_dec_meta if isinstance(raw_dec_meta, dict) else {}
-                for key, expected in (("vocab_size", EXPECTED_VOCAB_SIZE), ("blank_id", EXPECTED_BLANK_ID)):
-                    for container in (model_meta, rnnt_sub, dec_sub):
-                        if key in container and container[key] is not None:
-                            val = container[key]
-                            if isinstance(val, bool) or not isinstance(val, int) or val != expected:
-                                raise AsrError(
-                                    AsrErrorCode.MODEL_CORRUPT,
-                                    f"model.json {key} mismatch: expected {expected}, got {val!r}",
-                                )
+            self._encoder_session = enc_sess
+            self._decoder_session = dec_sess
+            self._joiner_session = join_sess
+            self._encoder_input_names = enc_in
+            self._encoder_output_names = enc_out
+            self._decoder_input_name = dec_in[0]
+            self._decoder_output_name = dec_out[0]
+            self._joiner_input_names = join_in
+            self._joiner_output_name = join_out[0]
+            self._tokens = tokens
+            self._decoder_initial_context = initial_context
+            self._max_symbols_per_frame = max_symbols
+            self._loaded = True
+        except AsrError:
+            self._unload_locked()
+            raise
+        except Exception as exc:
+            self._unload_locked()
+            raise AsrError(
+                AsrErrorCode.INFERENCE_FAILED,
+                "Failed to load Kanaria ONNX runtime sessions",
+                retryable=False,
+                details={"exception_type": type(exc).__name__},
+            ) from exc
 
-                tokens = self._load_and_validate_tokens(model_dir / "tokens.txt")
-                initial_context, max_symbols = self._parse_decoding_meta(model_meta)
-
-                encoder_filename = self._encoder_filename()
-                enc_opts = _build_session_options(
-                    ort,
-                    intra_op_threads=self._config.encoder_threads,
-                    inter_op_threads=self._config.inter_op_threads,
-                    enable_mem_arena=self._config.enable_encoder_mem_arena,
-                    enable_mem_pattern=self._config.enable_encoder_mem_pattern,
-                )
-                dec_opts = _build_session_options(
-                    ort,
-                    intra_op_threads=self._config.decoder_threads,
-                    inter_op_threads=self._config.inter_op_threads,
-                    enable_mem_arena=False,
-                    enable_mem_pattern=False,
-                )
-                join_opts = _build_session_options(
-                    ort,
-                    intra_op_threads=self._config.joiner_threads,
-                    inter_op_threads=self._config.inter_op_threads,
-                    enable_mem_arena=False,
-                    enable_mem_pattern=False,
-                )
-
-                providers = ["CPUExecutionProvider"]
-                enc_sess = ort.InferenceSession(
-                    str(model_dir / encoder_filename), sess_options=enc_opts, providers=providers
-                )
-                dec_sess = ort.InferenceSession(
-                    str(model_dir / "decoder.onnx"), sess_options=dec_opts, providers=providers
-                )
-                join_sess = ort.InferenceSession(
-                    str(model_dir / "joiner.onnx"), sess_options=join_opts, providers=providers
-                )
-
-                enc_in, enc_out = self._validate_session_io(enc_sess, filename=encoder_filename, model_meta=model_meta)
-                dec_in, dec_out = self._validate_session_io(dec_sess, filename="decoder.onnx", model_meta=model_meta)
-                join_in, join_out = self._validate_session_io(join_sess, filename="joiner.onnx", model_meta=model_meta)
-
-                if len(enc_in) < 1 or len(enc_out) < 1:
-                    raise AsrError(AsrErrorCode.MODEL_CORRUPT, "Encoder ONNX session has empty inputs or outputs")
-                if len(dec_in) != 1 or len(dec_out) != 1:
-                    raise AsrError(AsrErrorCode.MODEL_CORRUPT, "Decoder ONNX session must have 1 input and 1 output")
-                if len(join_in) != 2 or len(join_out) != 1:
-                    raise AsrError(AsrErrorCode.MODEL_CORRUPT, "Joiner ONNX session must have 2 inputs and 1 output")
-
-                def _check_static_dim(shape: Any, axis: int, expected_dim: int, label: str) -> None:
-                    if not isinstance(shape, (list, tuple)) or len(shape) <= axis:
-                        return
-                    dim_val = shape[axis]
-                    if isinstance(dim_val, int) and not isinstance(dim_val, bool) and dim_val != expected_dim:
-                        raise AsrError(
-                            AsrErrorCode.MODEL_CORRUPT,
-                            f"ONNX static dimension mismatch for {label} axis {axis}: "
-                            f"expected {expected_dim}, got {dim_val}",
-                        )
-
-                _check_static_dim(enc_sess.get_inputs()[0].shape, 2, 80, f"{encoder_filename} input[0]")
-                _check_static_dim(dec_sess.get_inputs()[0].shape, 1, len(initial_context), "decoder.onnx input[0]")
-                _check_static_dim(join_sess.get_inputs()[0].shape, 1, 512, "joiner.onnx input[0]")
-                _check_static_dim(join_sess.get_inputs()[1].shape, 1, 512, "joiner.onnx input[1]")
-                _check_static_dim(join_sess.get_outputs()[0].shape, 1, EXPECTED_VOCAB_SIZE, "joiner.onnx output[0]")
-
-                self._encoder_session = enc_sess
-                self._decoder_session = dec_sess
-                self._joiner_session = join_sess
-                self._encoder_input_names = enc_in
-                self._encoder_output_names = enc_out
-                self._decoder_input_name = dec_in[0]
-                self._decoder_output_name = dec_out[0]
-                self._joiner_input_names = join_in
-                self._joiner_output_name = join_out[0]
-                self._tokens = tokens
-                self._decoder_initial_context = initial_context
-                self._max_symbols_per_frame = max_symbols
-                self._loaded = True
-            except Exception:
-                self.unload()
-                raise
-
-    def unload(self) -> None:
-        with self._lock:
+    def _unload_locked(self) -> None:
+        self._unloading = True
+        try:
+            while self._in_flight > 0:
+                self._cond.wait()
             self._encoder_session = None
             self._decoder_session = None
             self._joiner_session = None
             self._tokens = []
             self._loaded = False
-            if self._model_acquired:
-                self._model_manager.release_model(self._config.model_id)
-                self._model_acquired = False
+            if self._acquired_model_id is not None:
+                self._model_manager.release_model(self._acquired_model_id)
+                self._acquired_model_id = None
             gc.collect()
             _trim_linux_heap()
+        finally:
+            self._unloading = False
+            self._cond.notify_all()
 
-    def _run_encoder(self, features: NDArray[np.float32]) -> NDArray[np.float32]:
-        assert self._encoder_session is not None
+    def load(self) -> None:
+        with self._cond:
+            while self._unloading:
+                self._cond.wait()
+            self._load_locked()
+
+    def unload(self) -> None:
+        with self._cond:
+            self._unload_locked()
+
+    def _acquire_runtime_snapshot(self) -> _LoadedRuntimeSnapshot:
+        with self._cond:
+            while self._unloading:
+                self._cond.wait()
+            if not self._loaded:
+                self._load_locked()
+            self._in_flight += 1
+            return _LoadedRuntimeSnapshot(
+                model_id=self._acquired_model_id or self._config.model_id,
+                beam_width=self._config.beam_width,
+                encoder_session=self._encoder_session,
+                decoder_session=self._decoder_session,
+                joiner_session=self._joiner_session,
+                encoder_input_names=self._encoder_input_names,
+                encoder_output_names=self._encoder_output_names,
+                decoder_input_name=self._decoder_input_name,
+                decoder_output_name=self._decoder_output_name,
+                joiner_input_names=self._joiner_input_names,
+                joiner_output_name=self._joiner_output_name,
+                tokens=tuple(self._tokens),
+                blank_id=self._blank_id,
+                unk_id=self._unk_id,
+                sos_eos_id=self._sos_eos_id,
+                decoder_initial_context=self._decoder_initial_context,
+                max_symbols_per_frame=self._max_symbols_per_frame,
+            )
+
+    def _release_runtime_snapshot(self) -> None:
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            if self._in_flight == 0:
+                self._cond.notify_all()
+
+    @staticmethod
+    def _run_encoder_with_snapshot(
+        snap: _LoadedRuntimeSnapshot,
+        features: NDArray[np.float32],
+    ) -> NDArray[np.float32]:
         x = np.ascontiguousarray(features[None, :, :], dtype=np.float32)
-        feed: dict[str, Any] = {self._encoder_input_names[0]: x}
-        if len(self._encoder_input_names) >= 2:
-            feed[self._encoder_input_names[1]] = np.array([features.shape[0]], dtype=np.int64)
+        feed: dict[str, Any] = {snap.encoder_input_names[0]: x}
+        if len(snap.encoder_input_names) >= 2:
+            feed[snap.encoder_input_names[1]] = np.array([features.shape[0]], dtype=np.int64)
 
-        outputs = self._encoder_session.run(list(self._encoder_output_names), feed)
+        outputs = snap.encoder_session.run(list(snap.encoder_output_names), feed)
         enc_out = np.asarray(outputs[0], dtype=np.float32)
         if enc_out.ndim == 3:
             enc_out = enc_out[0]
@@ -568,22 +680,22 @@ class KanariaAsrProvider:
 
         return enc_out
 
-    def _run_joiner(
-        self,
+    @staticmethod
+    def _run_joiner_with_snapshot(
+        snap: _LoadedRuntimeSnapshot,
         enc_frame: NDArray[np.float32],
         dec_out: NDArray[np.float32],
     ) -> NDArray[np.float32]:
-        assert self._joiner_session is not None
         feed = {
-            self._joiner_input_names[0]: enc_frame,
-            self._joiner_input_names[1]: dec_out,
+            snap.joiner_input_names[0]: enc_frame,
+            snap.joiner_input_names[1]: dec_out,
         }
-        outputs = self._joiner_session.run([self._joiner_output_name], feed)
+        outputs = snap.joiner_session.run([snap.joiner_output_name], feed)
         logits = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
-        if logits.shape[0] != len(self._tokens):
+        if logits.shape[0] != len(snap.tokens):
             raise AsrError(
                 AsrErrorCode.INFERENCE_FAILED,
-                f"Joiner logits length {logits.shape[0]} does not match vocab size {len(self._tokens)}",
+                f"Joiner logits length {logits.shape[0]} does not match vocab size {len(snap.tokens)}",
             )
         if not bool(np.all(np.isfinite(logits))):
             raise AsrError(
@@ -592,18 +704,19 @@ class KanariaAsrProvider:
             )
         return logits
 
-    def _decode_greedy(
-        self,
+    @classmethod
+    def _decode_greedy_with_snapshot(
+        cls,
+        snap: _LoadedRuntimeSnapshot,
         encoder_out: NDArray[np.float32],
         cancel_token: CancellationToken | None,
     ) -> list[int]:
-        assert self._decoder_session is not None
         cache = PredictorCache(
-            self._decoder_session,
-            self._decoder_input_name,
-            self._decoder_output_name,
+            snap.decoder_session,
+            snap.decoder_input_name,
+            snap.decoder_output_name,
         )
-        context: tuple[int, ...] = self._decoder_initial_context
+        context: tuple[int, ...] = snap.decoder_initial_context
         emitted: list[int] = []
         num_frames = int(encoder_out.shape[0])
 
@@ -611,34 +724,35 @@ class KanariaAsrProvider:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             enc_frame = encoder_out[t : t + 1]
-            for _ in range(self._max_symbols_per_frame):
+            for _ in range(snap.max_symbols_per_frame):
                 dec_out = cache.get(context)
-                logits = self._run_joiner(enc_frame, dec_out)
+                logits = cls._run_joiner_with_snapshot(snap, enc_frame, dec_out)
                 token_id = int(np.argmax(logits))
-                if token_id == self._blank_id:
+                if token_id == snap.blank_id:
                     break
                 emitted.append(token_id)
                 context = (*context[1:], token_id)
 
         return emitted
 
-    def _decode_beam_search(
-        self,
+    @classmethod
+    def _decode_beam_search_with_snapshot(
+        cls,
+        snap: _LoadedRuntimeSnapshot,
         encoder_out: NDArray[np.float32],
         beam_width: int,
         cancel_token: CancellationToken | None,
     ) -> list[int]:
-        assert self._decoder_session is not None
         width = max(1, beam_width)
         cache = PredictorCache(
-            self._decoder_session,
-            self._decoder_input_name,
-            self._decoder_output_name,
+            snap.decoder_session,
+            snap.decoder_input_name,
+            snap.decoder_output_name,
         )
         beam: list[_BeamHypothesis] = [
             _BeamHypothesis(
                 tokens=(),
-                context=self._decoder_initial_context,
+                context=snap.decoder_initial_context,
                 log_prob=0.0,
             )
         ]
@@ -652,16 +766,15 @@ class KanariaAsrProvider:
             active: list[_BeamHypothesis] = beam
             next_map: dict[tuple[int, ...], _BeamHypothesis] = {}
 
-            for step in range(self._max_symbols_per_frame):
+            for step in range(snap.max_symbols_per_frame):
                 expanded_map: dict[tuple[int, ...], _BeamHypothesis] = {}
-                is_last_step = step == self._max_symbols_per_frame - 1
+                is_last_step = step == snap.max_symbols_per_frame - 1
 
                 for hyp in active:
                     dec_out = cache.get(hyp.context)
-                    log_probs = _log_softmax(self._run_joiner(enc_frame, dec_out))
+                    log_probs = _log_softmax(cls._run_joiner_with_snapshot(snap, enc_frame, dec_out))
 
-                    # Blank transition advances to next frame
-                    blank_lp = hyp.log_prob + float(log_probs[self._blank_id])
+                    blank_lp = hyp.log_prob + float(log_probs[snap.blank_id])
                     existing_next = next_map.get(hyp.tokens)
                     if existing_next is None:
                         next_map[hyp.tokens] = _BeamHypothesis(
@@ -672,7 +785,6 @@ class KanariaAsrProvider:
                     else:
                         existing_next.log_prob = _log_add_exp(existing_next.log_prob, blank_lp)
 
-                    # Top non-blank token expansions
                     k = min(width + 1, int(log_probs.shape[0]))
                     top_indices = np.argpartition(log_probs, -k)[-k:]
                     top_sorted = top_indices[np.argsort(log_probs[top_indices])[::-1]]
@@ -680,7 +792,7 @@ class KanariaAsrProvider:
                     added = 0
                     for raw_idx in top_sorted:
                         tok_id = int(raw_idx)
-                        if tok_id == self._blank_id:
+                        if tok_id == snap.blank_id:
                             continue
                         new_tokens = (*hyp.tokens, tok_id)
                         new_context = (*hyp.context[1:], tok_id)
@@ -710,6 +822,17 @@ class KanariaAsrProvider:
         if not beam:
             return []
         return list(beam[0].tokens)
+
+    @staticmethod
+    def _detokenize_with_snapshot(snap: _LoadedRuntimeSnapshot, token_ids: list[int]) -> str:
+        pieces: list[str] = []
+        skip_ids = {snap.blank_id, snap.unk_id, snap.sos_eos_id}
+        for idx in token_ids:
+            if idx in skip_ids:
+                continue
+            if 0 <= idx < len(snap.tokens):
+                pieces.append(snap.tokens[idx])
+        return "".join(pieces).replace("\u2581", " ").strip()
 
     def _detokenize(self, token_ids: list[int]) -> str:
         pieces: list[str] = []
@@ -758,18 +881,23 @@ class KanariaAsrProvider:
                 "Audio waveform contains NaN or Inf values",
             )
 
+        with self._lock:
+            max_dur = self._config.max_audio_duration_seconds
+            default_decoding_mode = self._config.decoding_mode
+            current_model_id = self._config.model_id
+
         duration_seconds = float(waveform.size) / float(EXPECTED_SAMPLE_RATE)
-        if duration_seconds > self._config.max_audio_duration_seconds:
+        if duration_seconds > max_dur:
             raise AsrError(
                 AsrErrorCode.AUDIO_TOO_LONG,
-                f"Audio duration {duration_seconds:.2f}s exceeds limit {self._config.max_audio_duration_seconds:.2f}s",
+                f"Audio duration {duration_seconds:.2f}s exceeds limit {max_dur:.2f}s",
                 details={
                     "duration_seconds": duration_seconds,
-                    "max_audio_duration_seconds": self._config.max_audio_duration_seconds,
+                    "max_audio_duration_seconds": max_dur,
                 },
             )
 
-        decoding_mode = request.decoding_mode if request.decoding_mode is not None else self._config.decoding_mode
+        decoding_mode = request.decoding_mode if request.decoding_mode is not None else default_decoding_mode
 
         # Silence fast-path: skip fbank and ONNX inference completely.
         if waveform.size == 0 or float(np.sqrt(np.mean(waveform * waveform, dtype=np.float64))) < SILENCE_RMS_THRESHOLD:
@@ -779,7 +907,7 @@ class KanariaAsrProvider:
                 language="ja",
                 provider_id=self.provider_id,
                 provider_kind=AsrProviderKind.LOCAL,
-                model_id=self._config.model_id,
+                model_id=current_model_id,
                 duration_seconds=duration_seconds,
                 processing_seconds=elapsed,
                 decoding_mode=decoding_mode,
@@ -796,7 +924,7 @@ class KanariaAsrProvider:
                 language="ja",
                 provider_id=self.provider_id,
                 provider_kind=AsrProviderKind.LOCAL,
-                model_id=self._config.model_id,
+                model_id=current_model_id,
                 duration_seconds=duration_seconds,
                 processing_seconds=elapsed,
                 decoding_mode=decoding_mode,
@@ -814,35 +942,37 @@ class KanariaAsrProvider:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
 
-        with self._lock:
-            if not self._loaded:
-                self.load()
-
+        snap = self._acquire_runtime_snapshot()
+        try:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
 
             try:
-                encoder_out = self._run_encoder(features)
+                encoder_out = self._run_encoder_with_snapshot(snap, features)
                 if decoding_mode is AsrDecodingMode.BEAM_SEARCH:
-                    token_ids = self._decode_beam_search(encoder_out, self._config.beam_width, cancel_token)
+                    token_ids = self._decode_beam_search_with_snapshot(snap, encoder_out, snap.beam_width, cancel_token)
                 else:
-                    token_ids = self._decode_greedy(encoder_out, cancel_token)
+                    token_ids = self._decode_greedy_with_snapshot(snap, encoder_out, cancel_token)
             except AsrError:
                 raise
             except MemoryError as exc:
                 raise AsrError(
                     AsrErrorCode.OUT_OF_MEMORY,
-                    f"Out of memory during Kanaria inference: {exc}",
+                    "Out of memory during Kanaria inference",
                     retryable=True,
+                    details={"exception_type": type(exc).__name__},
                 ) from exc
             except Exception as exc:
                 raise AsrError(
                     AsrErrorCode.INFERENCE_FAILED,
-                    f"Kanaria ONNX inference failed: {exc}",
+                    "Kanaria ONNX inference failed",
                     retryable=False,
+                    details={"exception_type": type(exc).__name__},
                 ) from exc
 
-            text = self._detokenize(token_ids)
+            text = self._detokenize_with_snapshot(snap, token_ids)
+        finally:
+            self._release_runtime_snapshot()
 
         elapsed = time.perf_counter() - started
         segments = (TranscriptionSegment(text=text, start_seconds=0.0, end_seconds=duration_seconds),) if text else ()
@@ -864,7 +994,7 @@ class KanariaAsrProvider:
             language="ja",
             provider_id=self.provider_id,
             provider_kind=AsrProviderKind.LOCAL,
-            model_id=self._config.model_id,
+            model_id=snap.model_id,
             duration_seconds=duration_seconds,
             processing_seconds=elapsed,
             decoding_mode=decoding_mode,

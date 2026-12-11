@@ -28,7 +28,9 @@ class _QueuedJob:
     cancel_token: CancellationToken
     future: asyncio.Future[TranscriptionResult]
     enqueued_at: float
+    in_flight: bool = False
     timed_out: bool = False
+    metric_finalized: bool = False
 
 
 class AsrInferenceScheduler:
@@ -36,20 +38,11 @@ class AsrInferenceScheduler:
 
     Features:
     - Bounded priority queue (`INTERACTIVE` > `BATCH` with 3:1 starvation fairness).
-    - Bounded concurrency semaphore (`config.max_concurrency`).
+    - Dynamically adjustable concurrency target (`apply_config`) without corrupting in-flight slots.
     - Lazy model loading on first inference job.
     - Background idle-unload timer (`config.idle_unload_seconds > 0`).
-    - Cooperative cancellation with immediate queued-job eviction and discard/cleanup guarantee.
-
-    Cooperative Cancellation Caveat:
-        ONNX Runtime's C++ `InferenceSession.run()` call is non-preemptible once
-        entered. Cancellation is checked before enqueueing, immediately evicts
-        still-queued jobs, and is re-checked before starting inference and between
-        RNN-T decoding frames. If cancellation or timeout fires while an ORT C++
-        call is in flight, the scheduler immediately resolves the caller with
-        `CANCELLED` / `TIMEOUT`, discards the late result when the worker thread
-        finishes, and releases concurrency slots, metrics counters, and idle-unload
-        tracking cleanly.
+    - Cooperative cancellation with immediate queued-job eviction and prompt in-flight caller
+      resolution while holding the concurrency slot until the worker thread actually exits.
     """
 
     def __init__(
@@ -69,7 +62,7 @@ class AsrInferenceScheduler:
         self._active_count: int = 0
         self._closed: bool = False
 
-        self._semaphore = asyncio.Semaphore(self._config.max_concurrency)
+        self._max_concurrency: int = max(1, int(self._config.max_concurrency))
         self._worker_tasks: set[asyncio.Task[None]] = set()
         self._idle_task: asyncio.Task[None] | None = None
         self._load_lock = asyncio.Lock()
@@ -79,12 +72,30 @@ class AsrInferenceScheduler:
         return self._metrics
 
     @property
+    def config(self) -> AsrConfig:
+        return self._config
+
+    @property
     def queued_count(self) -> int:
         return len(self._interactive_queue) + len(self._batch_queue)
 
     @property
     def active_count(self) -> int:
         return self._active_count
+
+    def apply_config(self, new_config: AsrConfig) -> None:
+        """Dynamically update scheduler limits and idle-unload settings without disrupting in-flight jobs."""
+        new_config.validate()
+        old_idle = self._config.idle_unload_seconds
+        self._config = new_config
+        self._max_concurrency = max(1, int(new_config.max_concurrency))
+
+        if new_config.idle_unload_seconds != old_idle:
+            self._cancel_idle_timer()
+            self._maybe_schedule_idle_unload()
+
+        # If concurrency target increased while work is queued, spawn additional workers.
+        self._schedule_dispatch()
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_task is not None and not self._idle_task.done():
@@ -100,6 +111,10 @@ class AsrInferenceScheduler:
             return
 
         self._cancel_idle_timer()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
         self._idle_task = asyncio.create_task(self._idle_unload_worker())
 
     async def _idle_unload_worker(self) -> None:
@@ -145,7 +160,11 @@ class AsrInferenceScheduler:
     def _schedule_dispatch(self) -> None:
         if self._closed:
             return
-        while len(self._worker_tasks) < self._config.max_concurrency and self.queued_count > 0:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        while len(self._worker_tasks) < self._max_concurrency and self.queued_count > 0:
             task = asyncio.create_task(self._run_worker_slot())
             self._worker_tasks.add(task)
             task.add_done_callback(self._worker_tasks.discard)
@@ -159,89 +178,97 @@ class AsrInferenceScheduler:
                 self._metrics.record_model_load()
 
     async def _run_worker_slot(self) -> None:
-        async with self._semaphore:
-            while not self._closed:
-                job = self._pop_next_job()
-                if job is None:
-                    self._maybe_schedule_idle_unload()
-                    break
-                self._metrics.record_dequeue()
+        while not self._closed:
+            # Respect dynamically lowered concurrency target cleanly between jobs.
+            if len(self._worker_tasks) > self._max_concurrency:
+                break
 
-                if job.cancel_token.is_cancelled or job.future.done():
-                    if not job.timed_out:
-                        self._metrics.record_cancel(from_active=False)
+            job = self._pop_next_job()
+            if job is None:
+                self._maybe_schedule_idle_unload()
+                break
+            self._metrics.record_dequeue()
+
+            if job.cancel_token.is_cancelled or job.future.done():
+                if not job.timed_out and not job.metric_finalized:
+                    job.metric_finalized = True
+                    self._metrics.record_cancel(from_active=False)
+                if not job.future.done():
+                    job.future.set_exception(
+                        AsrError(
+                            AsrErrorCode.CANCELLED,
+                            job.cancel_token.reason or "Transcription cancelled while queued",
+                        )
+                    )
+                continue
+
+            self._cancel_idle_timer()
+            job.in_flight = True
+            self._active_count += 1
+            self._metrics.record_start()
+
+            try:
+                if job.request.progress_callback is not None:
+                    job.request.progress_callback(TranscriptionProgress(state=AsrJobState.RUNNING))
+
+                await self._ensure_provider_loaded()
+                job.cancel_token.raise_if_cancelled()
+
+                effective_request = replace(job.request, cancellation_token=job.cancel_token)
+                # Hold this worker slot until the underlying ORT thread actually exits.
+                result = await asyncio.to_thread(self._provider.transcribe, effective_request)
+
+                if job.timed_out:
+                    job.metric_finalized = True
+                elif job.cancel_token.is_cancelled or job.future.done():
+                    if not job.metric_finalized:
+                        job.metric_finalized = True
+                        self._metrics.record_cancel(from_active=True)
                     if not job.future.done():
                         job.future.set_exception(
                             AsrError(
                                 AsrErrorCode.CANCELLED,
-                                job.cancel_token.reason or "Transcription cancelled while queued",
+                                job.cancel_token.reason or "Transcription cancelled",
                             )
                         )
-                    continue
-
-                self._cancel_idle_timer()
-                self._active_count += 1
-                self._metrics.record_start()
-                metric_recorded = False
-
-                try:
-                    if job.request.progress_callback is not None:
-                        job.request.progress_callback(TranscriptionProgress(state=AsrJobState.RUNNING))
-
-                    await self._ensure_provider_loaded()
-                    job.cancel_token.raise_if_cancelled()
-
-                    effective_request = replace(job.request, cancellation_token=job.cancel_token)
-                    result = await asyncio.to_thread(self._provider.transcribe, effective_request)
-
-                    if job.timed_out:
-                        # Timeout already recorded from active in submit(); discard late result.
-                        metric_recorded = True
-                    elif job.cancel_token.is_cancelled or job.future.done():
-                        # Discard late result from non-preemptible ORT C++ execution.
-                        self._metrics.record_cancel(from_active=True)
-                        metric_recorded = True
-                        if not job.future.done():
-                            job.future.set_exception(
-                                AsrError(
-                                    AsrErrorCode.CANCELLED,
-                                    job.cancel_token.reason or "Transcription cancelled",
-                                )
-                            )
-                    else:
-                        self._metrics.record_complete(
-                            duration_seconds=result.duration_seconds,
-                            processing_seconds=result.processing_seconds,
-                        )
-                        metric_recorded = True
-                        job.future.set_result(result)
-                except AsrError as exc:
-                    if job.timed_out:
-                        metric_recorded = True
-                    elif exc.code is AsrErrorCode.CANCELLED:
-                        self._metrics.record_cancel(from_active=True)
-                        metric_recorded = True
-                    else:
-                        self._metrics.record_error(exc.code, from_active=True)
-                        metric_recorded = True
-                    if not job.future.done():
-                        job.future.set_exception(exc)
-                except Exception as exc:
-                    err = AsrError(
-                        AsrErrorCode.INFERENCE_FAILED,
-                        f"Unexpected ASR worker failure: {exc}",
-                        retryable=False,
+                else:
+                    job.metric_finalized = True
+                    self._metrics.record_complete(
+                        duration_seconds=result.duration_seconds,
+                        processing_seconds=result.processing_seconds,
                     )
-                    if not job.timed_out:
-                        self._metrics.record_error(err.code, from_active=True)
-                    metric_recorded = True
-                    if not job.future.done():
-                        job.future.set_exception(err)
-                finally:
-                    if not metric_recorded and not job.timed_out:
+                    job.future.set_result(result)
+            except AsrError as exc:
+                if job.timed_out:
+                    job.metric_finalized = True
+                elif exc.code is AsrErrorCode.CANCELLED:
+                    if not job.metric_finalized:
+                        job.metric_finalized = True
                         self._metrics.record_cancel(from_active=True)
-                    self._active_count = max(0, self._active_count - 1)
-                    self._maybe_schedule_idle_unload()
+                elif not job.metric_finalized:
+                    job.metric_finalized = True
+                    self._metrics.record_error(exc.code, from_active=True)
+                if not job.future.done():
+                    job.future.set_exception(exc)
+            except Exception as exc:
+                # Sanitize error message so raw paths/tracebacks are never exposed.
+                err = AsrError(
+                    AsrErrorCode.INFERENCE_FAILED,
+                    f"Unexpected ASR worker failure ({type(exc).__name__}).",
+                    retryable=False,
+                )
+                if not job.timed_out and not job.metric_finalized:
+                    job.metric_finalized = True
+                    self._metrics.record_error(err.code, from_active=True)
+                if not job.future.done():
+                    job.future.set_exception(err)
+            finally:
+                if not job.metric_finalized and not job.timed_out:
+                    job.metric_finalized = True
+                    self._metrics.record_cancel(from_active=True)
+                job.in_flight = False
+                self._active_count = max(0, self._active_count - 1)
+                self._maybe_schedule_idle_unload()
 
     async def submit(self, request: TranscriptionRequest) -> TranscriptionResult:
         if self._closed:
@@ -260,7 +287,7 @@ class AsrInferenceScheduler:
                 AsrErrorCode.QUEUE_FULL,
                 f"ASR inference queue is full (max_queue_size={self._config.max_queue_size})",
                 retryable=True,
-                details={"max_queue_size": self._config.max_queue_size},
+                details={"max_queue_size": self._config.max_queue_size, "retry_after_seconds": 1.0},
             )
 
         loop = asyncio.get_running_loop()
@@ -279,10 +306,11 @@ class AsrInferenceScheduler:
             self._interactive_queue.append(job)
         self._metrics.record_submit()
 
-        def _evict_if_queued() -> None:
+        def _handle_cancel_on_loop() -> None:
             if self._remove_queued_job(job):
                 self._metrics.record_dequeue()
-                if not job.timed_out:
+                if not job.timed_out and not job.metric_finalized:
+                    job.metric_finalized = True
                     self._metrics.record_cancel(from_active=False)
                 if not job.future.done():
                     job.future.set_exception(
@@ -292,10 +320,21 @@ class AsrInferenceScheduler:
                         )
                     )
                 self._maybe_schedule_idle_unload()
+                return
+
+            # If already in-flight inside a non-preemptible ORT thread, resolve caller
+            # promptly while the worker slot remains held until the thread exits.
+            if job.in_flight and not job.timed_out and not job.future.done():
+                job.future.set_exception(
+                    AsrError(
+                        AsrErrorCode.CANCELLED,
+                        job.cancel_token.reason or "Transcription cancelled",
+                    )
+                )
 
         def _on_cancel() -> None:
             if not loop.is_closed():
-                loop.call_soon_threadsafe(_evict_if_queued)
+                loop.call_soon_threadsafe(_handle_cancel_on_loop)
 
         cancel_token.register_callback(_on_cancel)
 
@@ -312,8 +351,11 @@ class AsrInferenceScheduler:
             was_queued = self._remove_queued_job(job)
             if was_queued:
                 self._metrics.record_dequeue()
-                self._metrics.record_timeout(from_active=False)
-            else:
+                if not job.metric_finalized:
+                    job.metric_finalized = True
+                    self._metrics.record_timeout(from_active=False)
+            elif not job.metric_finalized:
+                job.metric_finalized = True
                 self._metrics.record_timeout(from_active=True)
             cancel_token.cancel(f"Transcription timed out after {timeout:.1f}s")
             timeout_err = AsrError(
@@ -324,13 +366,16 @@ class AsrInferenceScheduler:
             )
             if not future.done():
                 future.set_exception(timeout_err)
+                future.exception()
             if was_queued:
                 self._maybe_schedule_idle_unload()
             raise timeout_err from exc
         except asyncio.CancelledError:
             if self._remove_queued_job(job):
                 self._metrics.record_dequeue()
-                self._metrics.record_cancel(from_active=False)
+                if not job.metric_finalized:
+                    job.metric_finalized = True
+                    self._metrics.record_cancel(from_active=False)
                 if not future.done():
                     future.set_exception(AsrError(AsrErrorCode.CANCELLED, "Caller task cancelled"))
                 self._maybe_schedule_idle_unload()
@@ -346,7 +391,8 @@ class AsrInferenceScheduler:
                 job = queue.popleft()
                 self._metrics.record_dequeue()
                 job.cancel_token.cancel("ASR scheduler shutting down")
-                if not job.timed_out:
+                if not job.timed_out and not job.metric_finalized:
+                    job.metric_finalized = True
                     self._metrics.record_cancel(from_active=False)
                 if not job.future.done():
                     job.future.set_exception(

@@ -224,6 +224,12 @@ def citation_label(citation: Mapping[str, Any]) -> str:
         return f"paragraph {loc.get('paragraph1')}"
     if kind == "image":
         return "image region"
+    if kind == "media_time":
+        start_ms = max(0, int(loc.get("startMs") or 0))
+        end_ms = max(start_ms, int(loc.get("endMs") or start_ms))
+        start_s = start_ms // 1000
+        end_s = end_ms // 1000
+        return f"[{start_s // 60:02d}:{start_s % 60:02d}-{end_s // 60:02d}:{end_s % 60:02d}]"
     return "document"
 
 

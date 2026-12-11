@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -29,10 +30,30 @@ class AsrJobPriority(StrEnum):
 
 
 class AsrJobState(StrEnum):
+    ACCEPTED = "accepted"
+    PREPROCESSING = "preprocessing"
     QUEUED = "queued"
     RUNNING = "running"
+    CANCELLING = "cancelling"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
+    FAILED = "failed"
+    EXPIRED = "expired"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {
+            AsrJobState.COMPLETED,
+            AsrJobState.FAILED,
+            AsrJobState.CANCELLED,
+            AsrJobState.EXPIRED,
+        }
+
+
+class ConfigGenerationState(StrEnum):
+    ACTIVE = "active"
+    APPLYING = "applying"
+    DRAINING = "draining"
     FAILED = "failed"
 
 
@@ -57,6 +78,54 @@ class AsrErrorCode(StrEnum):
     PROVIDER_UNAVAILABLE = "provider_unavailable"
     SSRF_BLOCKED = "ssrf_blocked"
     PATH_TRAVERSAL = "path_traversal"
+    WORKER_UNAVAILABLE = "WORKER_UNAVAILABLE"
+    RATE_LIMITED = "RATE_LIMITED"
+    CONFIG_RESTART_REQUIRED = "CONFIG_RESTART_REQUIRED"
+    CONFIG_GENERATION_CONFLICT = "CONFIG_GENERATION_CONFLICT"
+
+
+_PATH_LEAK_RE = re.compile(
+    r"(?:(?:/(?:tmp|var|etc|home|usr|opt|root|proc|sys|run|app|working_dir)/[^\s'\"`]+)|(?:[A-Za-z]:\\[^\s'\"`]+))"
+)
+_TRACEBACK_RE = re.compile(r"Traceback\s*\(most recent call last\)|File\s+\"[^\"]+\",\s+line\s+\d+", re.IGNORECASE)
+
+_SAFE_DEFAULT_MESSAGES: dict[AsrErrorCode, str] = {
+    AsrErrorCode.MODEL_NOT_FOUND: "Requested ASR model was not found.",
+    AsrErrorCode.MODEL_CORRUPT: "ASR model integrity verification failed.",
+    AsrErrorCode.OFFLINE_MODEL_MISSING: "Required ASR model is not installed in offline mode.",
+    AsrErrorCode.DISK_FULL: "Insufficient storage space for ASR operation.",
+    AsrErrorCode.INVALID_AUDIO: "Invalid or corrupted audio input.",
+    AsrErrorCode.AUDIO_TOO_SHORT: "Audio input is too short to transcribe.",
+    AsrErrorCode.AUDIO_TOO_LONG: "Audio input exceeds the maximum allowed duration.",
+    AsrErrorCode.UNSUPPORTED_FORMAT: "Unsupported audio or media format.",
+    AsrErrorCode.UNSUPPORTED_LANGUAGE: "Requested language is not supported by the selected ASR provider.",
+    AsrErrorCode.QUEUE_FULL: "ASR processing queue is full; please retry later.",
+    AsrErrorCode.TIMEOUT: "ASR operation timed out.",
+    AsrErrorCode.CANCELLED: "ASR operation was cancelled.",
+    AsrErrorCode.OUT_OF_MEMORY: "ASR worker ran out of memory; please retry later.",
+    AsrErrorCode.INFERENCE_FAILED: "ASR inference failed.",
+    AsrErrorCode.EXTERNAL_FALLBACK_FORBIDDEN: "External ASR fallback is disabled.",
+    AsrErrorCode.DEPENDENCY_MISSING: "Required ASR runtime dependency is not available.",
+    AsrErrorCode.PERMISSION_DENIED: "Operation is not permitted.",
+    AsrErrorCode.PROVIDER_UNAVAILABLE: "ASR provider is currently unavailable.",
+    AsrErrorCode.SSRF_BLOCKED: "Blocked disallowed download destination.",
+    AsrErrorCode.PATH_TRAVERSAL: "Invalid path rejected.",
+    AsrErrorCode.WORKER_UNAVAILABLE: "ASR worker is currently unavailable; please retry later.",
+    AsrErrorCode.RATE_LIMITED: "Too many ASR requests; please retry later.",
+    AsrErrorCode.CONFIG_RESTART_REQUIRED: "Configuration change requires an ASR worker restart.",
+    AsrErrorCode.CONFIG_GENERATION_CONFLICT: "Configuration update conflict; please retry.",
+}
+
+
+def _sanitize_public_message(code: AsrErrorCode, raw_message: str) -> str:
+    cleaned = raw_message.strip()
+    if not cleaned:
+        return _SAFE_DEFAULT_MESSAGES.get(code, "ASR request failed.")
+    if "\n" in cleaned or _TRACEBACK_RE.search(cleaned) or _PATH_LEAK_RE.search(cleaned):
+        return _SAFE_DEFAULT_MESSAGES.get(code, "ASR request failed.")
+    if len(cleaned) > 240:
+        return _SAFE_DEFAULT_MESSAGES.get(code, "ASR request failed.")
+    return cleaned
 
 
 class AsrError(Exception):
@@ -76,6 +145,11 @@ class AsrError(Exception):
         self.retryable: bool = retryable
         self.details: dict[str, Any] = dict(details) if details is not None else {}
 
+    @property
+    def public_message(self) -> str:
+        """Return a sanitized client-safe message without raw paths, tracebacks, or stderr."""
+        return _sanitize_public_message(self.code, self.message)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "code": self.code.value,
@@ -83,6 +157,18 @@ class AsrError(Exception):
             "retryable": self.retryable,
             "details": dict(self.details),
         }
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Return a sanitized client-safe error payload."""
+        payload: dict[str, Any] = {
+            "code": self.code.value,
+            "message": self.public_message,
+            "retryable": self.retryable,
+        }
+        retry_after = self.details.get("retryAfterSeconds", self.details.get("retry_after_seconds"))
+        if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and retry_after > 0:
+            payload["retryAfterSeconds"] = float(retry_after)
+        return payload
 
 
 def normalize_language_code(language: str) -> str:

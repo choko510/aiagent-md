@@ -61,7 +61,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import ValidationError
 
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
-from aiagent_api.asr_routes import build_asr_router
+from aiagent_api.asr_routes import AsrRuntimeContainer, build_asr_router
 from aiagent_api.extraction_routes import build_extraction_router
 from aiagent_api.intelligence_routes import build_intelligence_router
 from aiagent_api.model_routes import build_model_router, fetch_model_catalog, query_task_usage, validate_requested_model
@@ -586,6 +586,32 @@ def create_app(
     supervisor_box: dict[str, Any] = {"event": None}
     governor = resource_governor or ResourceGovernor()
 
+    from aiagent_multimodal.asr.config import AsrConfig as _AsrConfig
+    from aiagent_multimodal.asr.rpc_client import RemoteAsrClient as _RemoteAsrClient
+
+    _asr_cfg = _AsrConfig.from_env()
+    _asr_remote: _RemoteAsrClient | None = None
+    if _asr_cfg.worker_endpoint:
+        _asr_rpc_sec = config.secret("AIAGENT_API_ASR_RPC_KEY", required=False)
+        if _asr_rpc_sec is not None:
+            _asr_key_hex = _asr_rpc_sec.reveal().strip()
+            if _asr_key_hex:
+                with contextlib.suppress(ValueError):
+                    _asr_key = bytes.fromhex(_asr_key_hex)
+                    if len(_asr_key) >= 32:
+                        _asr_remote = _RemoteAsrClient(
+                            _asr_cfg.worker_endpoint,
+                            _asr_key,
+                            timeout_seconds=_asr_cfg.timeout_seconds,
+                        )
+    asr_container = AsrRuntimeContainer(_asr_cfg, remote_client=_asr_remote)
+    with contextlib.suppress(Exception):
+        from aiagent_multimodal import parsers as _mm_parsers
+
+        _set_default_asr = getattr(_mm_parsers, "set_default_asr_backend", None)
+        if callable(_set_default_asr):
+            _set_default_asr(asr_container)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if storage_key_ring is None and config.profile() == "production":
@@ -669,6 +695,7 @@ def create_app(
             if event_supervisor is not None and auto_worker_task is not None:
                 await event_supervisor.shutdown(auto_worker_task, drain_timeout_seconds=10.0)
                 supervisor_box["event"] = None
+            await asr_container.shutdown(timeout_s=10.0)
             if db is None:
                 state["db"].close()
 
@@ -716,7 +743,7 @@ def create_app(
     app.include_router(build_device_router(get_db, scope))
     app.include_router(build_completion_router(get_db, scope))
     app.include_router(build_idempotency_receipt_router(get_db, scope))
-    app.include_router(build_asr_router(scope))
+    app.include_router(build_asr_router(scope, container=asr_container))
 
     app.include_router(
         build_router(

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Final
 
 from .archive_gate import entry_names, read_entry
+from .contracts import FORMATS
 from .errors import MmiError
 from .limits import MmiLimits
 from .xml_gate import parse_xml
@@ -29,6 +30,15 @@ _EXTENSION: Final[dict[str, str]] = {
     ".xlsx": "xlsx",
     ".docx": "docx",
     ".pptx": "pptx",
+    ".wav": "wav",
+    ".mp3": "mp3",
+    ".m4a": "m4a",
+    ".flac": "flac",
+    ".ogg": "ogg",
+    ".webm": "webm",
+    ".mp4": "mp4",
+    ".mkv": "mkv",
+    ".mov": "mov",
 }
 _ACTIVE_EXTENSION: Final[dict[str, str]] = {
     ".xlsm": "UNSUPPORTED_ACTIVE_CONTENT",
@@ -51,6 +61,15 @@ _MIME: Final[dict[str, frozenset[str]]] = {
     "xlsx": frozenset({"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/zip"}),
     "docx": frozenset({"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/zip"}),
     "pptx": frozenset({"application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/zip"}),
+    "wav": frozenset({"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"}),
+    "mp3": frozenset({"audio/mpeg", "audio/mp3", "audio/x-mpeg"}),
+    "m4a": frozenset({"audio/mp4", "audio/x-m4a", "audio/m4a", "audio/aac"}),
+    "flac": frozenset({"audio/flac", "audio/x-flac"}),
+    "ogg": frozenset({"audio/ogg", "application/ogg", "video/ogg"}),
+    "webm": frozenset({"audio/webm", "video/webm"}),
+    "mp4": frozenset({"video/mp4", "audio/mp4", "application/mp4"}),
+    "mkv": frozenset({"video/x-matroska", "audio/x-matroska"}),
+    "mov": frozenset({"video/quicktime"}),
 }
 _OOXML_MAIN: Final[dict[str, str]] = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml": "docx",
@@ -100,7 +119,7 @@ def detect(data: bytes, declared: DeclaredInput, limits: MmiLimits) -> Detection
     if extension in _ACTIVE_EXTENSION:
         raise MmiError(_ACTIVE_EXTENSION[extension], "macro-enabled or legacy Office format is not parsed")
     hint = (declared.format_hint or "").strip().lower() or None
-    if hint is not None and hint not in {"pdf", "png", "jpeg", "webp", "csv", "tsv", "xlsx", "docx", "pptx"}:
+    if hint is not None and hint not in FORMATS:
         raise MmiError("UNSUPPORTED_FORMAT", "unsupported format hint")
 
     magic, zip_names = _sniff(data, limits)
@@ -108,7 +127,21 @@ def detect(data: bytes, declared: DeclaredInput, limits: MmiLimits) -> Detection
     if magic == "zip":
         actual = _classify_ooxml(data, zip_names, limits)
         evidence.append(f"ooxml={actual}")
-    elif magic in {"pdf", "png", "jpeg", "webp"}:
+    elif magic in {
+        "pdf",
+        "png",
+        "jpeg",
+        "webp",
+        "wav",
+        "mp3",
+        "m4a",
+        "flac",
+        "ogg",
+        "webm",
+        "mp4",
+        "mkv",
+        "mov",
+    }:
         actual = magic
     else:
         actual, text_meta = _classify_text(data, declared)
@@ -138,8 +171,30 @@ def _sniff(data: bytes, limits: MmiLimits) -> tuple[str, tuple[str, ...]]:
         return "png", ()
     if head.startswith(b"\xff\xd8\xff"):
         return "jpeg", ()
-    if head.startswith(b"RIFF") and len(head) >= 12 and head[8:12] == b"WEBP":
-        return "webp", ()
+    if head.startswith(b"RIFF") and len(head) >= 12:
+        if head[8:12] == b"WEBP":
+            return "webp", ()
+        if head[8:12] == b"WAVE":
+            return "wav", ()
+    if head.startswith(b"fLaC"):
+        return "flac", ()
+    if head.startswith(b"OggS"):
+        return "ogg", ()
+    if head.startswith(b"ID3") or (
+        len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0 and not head.startswith(b"\xff\xfe")
+    ):
+        return "mp3", ()
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in {b"M4A ", b"M4B ", b"M4P "}:
+            return "m4a", ()
+        if brand == b"qt  ":
+            return "mov", ()
+        return "mp4", ()
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        if b"webm" in head[:64].lower():
+            return "webm", ()
+        return "mkv", ()
     if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
         return "zip", entry_names(data, limits)
     if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
@@ -287,4 +342,13 @@ def _mime_for(fmt: str) -> str:
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "wav": "audio/wav",
+        "mp3": "audio/mpeg",
+        "m4a": "audio/mp4",
+        "flac": "audio/flac",
+        "ogg": "audio/ogg",
+        "webm": "video/webm",
+        "mp4": "video/mp4",
+        "mkv": "video/x-matroska",
+        "mov": "video/quicktime",
     }[fmt]

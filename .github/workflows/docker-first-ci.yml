@@ -6,6 +6,7 @@ on:
       - "deploy/**"
       - ".dockerignore"
       - "backend/packages/core/src/aiagent_core/**"
+      - "backend/packages/multimodal/**"
       - "backend/packages/sandbox/**"
       - "backend/packages/sentinel/**"
       - "backend/packages/browser/**"
@@ -105,10 +106,11 @@ jobs:
       - name: Generate temporary secrets & egress config for Compose validation
         run: |
           sudo sh deploy/scripts/gen-secrets.sh
+          sudo sh -c 'k=$(openssl rand -hex 32); printf "%s" "$k" > deploy/compose/secrets/api_asr_rpc_key; printf "api=%s" "$k" > deploy/compose/secrets/asr_worker_rpc_keys; chown 0:10001 deploy/compose/secrets/api_asr_rpc_key deploy/compose/secrets/asr_worker_rpc_keys; chmod 0440 deploy/compose/secrets/api_asr_rpc_key deploy/compose/secrets/asr_worker_rpc_keys'
           cp deploy/compose/egress.json.example deploy/compose/egress.json
           mkdir -p deploy/compose/attestation
           touch deploy/compose/isolation.json
-      - name: Validate Compose profiles (Production, Core 2G, Standard 4G, Expanded 8G, Legacy KVM, Dev, Prod-E2E)
+      - name: Validate Compose profiles (Production, Core 2G, Standard 4G, Expanded 8G, Legacy KVM, Dev, Prod-E2E, ASR)
         working-directory: deploy/compose
         run: |
           docker compose -f compose.yaml config --quiet
@@ -118,6 +120,7 @@ jobs:
           docker compose -f compose.yaml -f compose.kvm-legacy.yaml config --quiet
           docker compose -f compose.yaml -f compose.dev.yaml config --quiet
           docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.prod-e2e.test.yaml config --quiet
+          docker compose -f compose.yaml -f compose.asr.yaml config --quiet
       - name: Validate seccomp-cell.json & install.sh dry-run
         run: |
           python3 -m json.tool deploy/docker/seccomp-cell.json >/dev/null
@@ -189,6 +192,221 @@ jobs:
             /tmp/r2-05-installer-e2e-report.json
             /tmp/r1-07-compose-bench.json
           if-no-files-found: warn
+
+  docker-asr-product-e2e:
+    name: Docker ASR Product E2E (Worker RPC + Real Kanaria INT8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build & Entrypoint-Verify Images with ASR (--with-asr --verify-entrypoints)
+        run: |
+          TAG=ci AIAGENT_IMAGE_PREFIX=aiagent sh deploy/docker/build.sh --with-asr --verify-entrypoints
+          docker images --format "table {{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}" | grep "^aiagent/"
+          docker run --rm --network none --entrypoint python aiagent/api:ci -c \
+            "import importlib.util; assert importlib.util.find_spec('onnxruntime') is None, 'onnxruntime must not be installed in api image'"
+      - name: Cache Kanaria INT8 & Silero VAD model weights
+        uses: actions/cache@v4
+        with:
+          path: /tmp/asr-model-cache
+          key: asr-models-kanaria-v1.0-int8-silero-v6.3
+      - name: Prepare SHA-256 verified models, ephemeral HMAC keys, and Japanese WAV fixture
+        run: |
+          mkdir -p /tmp/asr-model-cache /tmp/asr-e2e/secrets
+          sudo chown -R 10001:10001 /tmp/asr-model-cache
+          docker run --rm \
+            -v /tmp/asr-model-cache:/var/lib/aiagent/asr-models:rw \
+            --entrypoint python aiagent/asr:ci -c "
+          from aiagent_multimodal.asr.model_manager import AsrModelManager
+          mgr = AsrModelManager('/var/lib/aiagent/asr-models', offline_mode=False)
+          for mid in ('kanaria-v1.0-int8', 'silero-vad-v6.3'):
+              mgr.ensure_model(mid)
+              ver = mgr.verify_model(mid, check_hashes=True)
+              assert ver.is_valid, f'{mid} verification failed: {ver}'
+          print('Models verified with SHA-256:', ['kanaria-v1.0-int8', 'silero-vad-v6.3'])
+          "
+          API_KEY=$(openssl rand -hex 32)
+          printf '%s' "$API_KEY" > /tmp/asr-e2e/secrets/api_asr_rpc_key
+          printf 'api=%s' "$API_KEY" > /tmp/asr-e2e/secrets/asr_worker_rpc_keys
+          sudo chown 0:10001 /tmp/asr-e2e/secrets/api_asr_rpc_key /tmp/asr-e2e/secrets/asr_worker_rpc_keys
+          sudo chmod 0440 /tmp/asr-e2e/secrets/api_asr_rpc_key /tmp/asr-e2e/secrets/asr_worker_rpc_keys
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends espeak-ng
+          espeak-ng -v ja -w /tmp/asr-e2e/sample_ja.wav "こんにちは、カナリア音声認識のテストです"
+          chmod 0644 /tmp/asr-e2e/sample_ja.wav
+      - name: Start hardened asr-worker container on internal network
+        run: |
+          docker network create --internal asr-e2e-net
+          docker run -d \
+            --name asr-e2e-worker \
+            --network asr-e2e-net \
+            --cpus=2 \
+            --memory=768m \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:size=64m,mode=1777 \
+            --tmpfs /var/lib/aiagent/asr-spool:size=128m,mode=0750,uid=10001,gid=10001 \
+            -v /tmp/asr-model-cache:/var/lib/aiagent/asr-models:rw \
+            -v /tmp/asr-e2e/secrets/asr_worker_rpc_keys:/run/secrets/asr_worker_rpc_keys:ro \
+            -e AIAGENT_ASR_ENABLED=1 \
+            -e AIAGENT_ASR_OFFLINE_MODE=1 \
+            -e AIAGENT_ASR_PRESET=low_resource \
+            -e AIAGENT_ASR_ENCODER_THREADS=1 \
+            -e AIAGENT_ASR_MAX_CONCURRENCY=1 \
+            -e AIAGENT_ASR_WORKER_RPC_KEYS_FILE=/run/secrets/asr_worker_rpc_keys \
+            -e AIAGENT_ASR_CONFIG_STATE_PATH=/var/lib/aiagent/asr-models/runtime-config.json \
+            aiagent/asr:ci
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' asr-e2e-worker 2>/dev/null || echo starting)
+            echo "asr-e2e-worker health ($i/30): $status"
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+          [ "$(docker inspect -f '{{.State.Health.Status}}' asr-e2e-worker)" = "healthy" ]
+      - name: Run Real Docker ASR Product E2E from aiagent/api:ci (RPC, Auth, Memory, Failover & Recovery)
+        run: |
+          run_api_probe() {
+            phase="$1"
+            docker run --rm \
+              --network asr-e2e-net \
+              --read-only \
+              --cap-drop=ALL \
+              --security-opt=no-new-privileges:true \
+              --tmpfs /tmp:size=64m,mode=1777 \
+              -v /tmp/asr-e2e/secrets/api_asr_rpc_key:/run/secrets/api_asr_rpc_key:ro \
+              -v /tmp/asr-e2e/sample_ja.wav:/tmp/sample_ja.wav:ro \
+              -e AIAGENT_ASR_EXECUTION_MODE=worker \
+              -e AIAGENT_ASR_WORKER_ENDPOINT=tcp:asr-e2e-worker:9110 \
+              -e AIAGENT_ASR_OFFLINE_MODE=1 \
+              -e AIAGENT_API_ASR_RPC_KEY_FILE=/run/secrets/api_asr_rpc_key \
+              -e E2E_PHASE="$phase" \
+              --entrypoint python aiagent/api:ci - <<'PYEOF'
+          import asyncio
+          import importlib.util
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          from aiagent_core.rpc import RpcClient
+          from aiagent_domain.rpcwire import RpcAuthError
+          from aiagent_multimodal.asr.contracts import AsrError, AsrErrorCode
+          from aiagent_multimodal.asr.rpc_client import RemoteAsrClient, load_rpc_key_from_env
+
+          assert "onnxruntime" not in sys.modules, "onnxruntime must not be loaded in api container"
+          assert importlib.util.find_spec("onnxruntime") is None, "onnxruntime must not be installed in api container"
+
+          endpoint = os.environ["AIAGENT_ASR_WORKER_ENDPOINT"]
+          key = load_rpc_key_from_env()
+          wav_bytes = Path("/tmp/sample_ja.wav").read_bytes()
+          phase = os.environ["E2E_PHASE"]
+
+          async def main() -> None:
+              client = RemoteAsrClient(endpoint, key, timeout_seconds=120.0)
+              try:
+                  if phase == "online":
+                      # 1. Verify unauthenticated / wrong-key RPC calls are rejected.
+                      bad_raw = RpcClient(endpoint, "api", b"\x00" * 32, timeout_s=10.0)
+                      try:
+                          bad_raw.call("asr.health", {})
+                          raise AssertionError("Unauthenticated RPC call unexpectedly succeeded")
+                      except RpcAuthError:
+                          print("[e2e] Unauthenticated RPC rejected with RpcAuthError")
+
+                      # 2. Verify authenticated health & separate worker PID.
+                      health = await client.health()
+                      assert health.get("status") == "ready", f"Unexpected worker health: {health}"
+                      assert health.get("pid") != os.getpid(), "Worker must run in a separate PID"
+                      print("[e2e] Worker health:", json.dumps(health))
+
+                      # 3. Real Japanese WAV transcription via HMAC-SHA256 RPC -> Kanaria INT8 + Silero VAD.
+                      job = await client.transcribe_sync(
+                          wav_bytes,
+                          "sample_ja.wav",
+                          tenant_id="ci-tenant",
+                          user_id="ci-user",
+                          language="ja",
+                      )
+                      assert job.get("state") == "completed", f"Unexpected job result: {job}"
+                      res = job.get("result") or {}
+                      assert res.get("model_id") == "kanaria-v1.0-int8", f"Unexpected model_id: {res}"
+                      assert float(res.get("duration_seconds", 0.0)) > 0.0, f"Invalid duration: {res}"
+                      print("[e2e] Transcription completed:", json.dumps(res, ensure_ascii=False))
+                  elif phase == "offline":
+                      # Stopping worker must fail closed with WORKER_UNAVAILABLE (no in-process fallback).
+                      try:
+                          await client.transcribe_sync(
+                              wav_bytes,
+                              "sample_ja.wav",
+                              tenant_id="ci-tenant",
+                              user_id="ci-user",
+                              language="ja",
+                              timeout_seconds=10.0,
+                          )
+                          raise AssertionError("Expected WORKER_UNAVAILABLE when asr-worker is stopped")
+                      except AsrError as exc:
+                          assert exc.code is AsrErrorCode.WORKER_UNAVAILABLE, f"Expected WORKER_UNAVAILABLE, got {exc.code}"
+                          print(f"[e2e] Worker stopped -> {exc.code.value} (no in-process fallback)")
+                  elif phase == "recovered":
+                      health = await client.health()
+                      assert health.get("status") == "ready", f"Worker did not recover: {health}"
+                      job = await client.transcribe_sync(
+                          wav_bytes,
+                          "sample_ja.wav",
+                          tenant_id="ci-tenant",
+                          user_id="ci-user",
+                          language="ja",
+                      )
+                      assert job.get("state") == "completed", f"Recovery transcription failed: {job}"
+                      print("[e2e] Worker recovered cleanly after restart")
+                  else:
+                      raise ValueError(f"Unknown phase: {phase}")
+              finally:
+                  await client.close()
+
+              assert "onnxruntime" not in sys.modules, "onnxruntime leaked into api sys.modules"
+
+          asyncio.run(main())
+          PYEOF
+          }
+
+          # Phase 1: Online transcription + auth rejection
+          run_api_probe online
+
+          # Record cgroup memory usage & verify within 768 MiB limit
+          docker exec asr-e2e-worker python -c "
+          from pathlib import Path
+          cur = int(Path('/sys/fs/cgroup/memory.current').read_text().strip())
+          peak_p = Path('/sys/fs/cgroup/memory.peak')
+          peak = int(peak_p.read_text().strip()) if peak_p.is_file() else cur
+          limit = 768 * 1024 * 1024
+          print(f'[e2e] asr-worker cgroup memory: current={cur / (1024*1024):.1f} MiB, peak={peak / (1024*1024):.1f} MiB, limit=768.0 MiB')
+          assert cur <= limit and peak <= limit, f'Memory exceeded 768 MiB limit: current={cur}, peak={peak}'
+          "
+
+          # Phase 2: Stop worker -> api must return WORKER_UNAVAILABLE (no in-process fallback)
+          docker stop asr-e2e-worker
+          run_api_probe offline
+
+          # Phase 3: Restart worker -> clean recovery
+          docker start asr-e2e-worker
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' asr-e2e-worker 2>/dev/null || echo starting)
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+          [ "$(docker inspect -f '{{.State.Health.Status}}' asr-e2e-worker)" = "healthy" ]
+          run_api_probe recovered
+      - name: Cleanup ASR E2E containers and network
+        if: always()
+        run: |
+          docker rm -f asr-e2e-worker 2>/dev/null || true
+          docker network rm asr-e2e-net 2>/dev/null || true
 
   docker-first-build-arm64:
     name: Docker Cross-Build Verification (linux/arm64, no-push)

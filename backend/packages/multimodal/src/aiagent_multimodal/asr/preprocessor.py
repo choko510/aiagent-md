@@ -1,8 +1,9 @@
-"""Streaming O(1)-RAM audio/video decoder and media validation for native ASR (Waves 4 & 5)."""
+"""Streaming O(1)-RAM audio/video decoder and media validation for native ASR (Waves 4, 5 & R11-04)."""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import selectors
 import shutil
@@ -22,7 +23,18 @@ from numpy.typing import NDArray
 
 from aiagent_multimodal.asr.contracts import AsrError, AsrErrorCode, CancellationToken
 
+logger = logging.getLogger(__name__)
+
 TARGET_SAMPLE_RATE_HZ: int = 16000
+DEFAULT_FFMPEG_MAX_CONCURRENCY: int = 2
+
+_DEFAULT_FFMPEG_SEMAPHORE = threading.Semaphore(DEFAULT_FFMPEG_MAX_CONCURRENCY)
+
+
+def get_ffmpeg_semaphore() -> threading.Semaphore:
+    """Return the module-level bounded semaphore limiting concurrent ffmpeg/ffprobe subprocesses."""
+    return _DEFAULT_FFMPEG_SEMAPHORE
+
 
 SUPPORTED_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -73,6 +85,24 @@ class MediaProbeInfo:
     format_name: str
 
 
+def _acquire_semaphore_with_deadline(
+    semaphore: threading.Semaphore,
+    *,
+    deadline: float,
+    cancel_token: CancellationToken | None,
+    timeout_message: str,
+) -> None:
+    """Acquire a semaphore while honoring cancellation tokens and monotonic deadlines."""
+    while True:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise AsrError(AsrErrorCode.TIMEOUT, timeout_message, retryable=True)
+        if semaphore.acquire(timeout=min(0.1, remaining)):
+            return
+
+
 def validate_media_path(
     path: str | Path,
     *,
@@ -110,9 +140,10 @@ def validate_media_path(
     try:
         resolved = raw_path.resolve(strict=True)
     except OSError as exc:
+        logger.warning("Media file path resolution failed: %s", exc)
         raise AsrError(
             AsrErrorCode.INVALID_AUDIO,
-            f"Media file not accessible: {exc}",
+            "Media file is not accessible.",
         ) from exc
 
     if allowed_root is not None:
@@ -126,9 +157,10 @@ def validate_media_path(
     try:
         st = resolved.stat()
     except OSError as exc:
+        logger.warning("Unable to stat media file: %s", exc)
         raise AsrError(
             AsrErrorCode.INVALID_AUDIO,
-            f"Unable to stat media file: {exc}",
+            "Unable to inspect media file metadata.",
         ) from exc
 
     if not stat.S_ISREG(st.st_mode):
@@ -168,7 +200,12 @@ def _parse_optional_int(raw: Any) -> int | None:
         return None
 
 
-def probe_media(path: Path, *, timeout_seconds: float = 15.0) -> MediaProbeInfo:
+def probe_media(
+    path: Path,
+    *,
+    timeout_seconds: float = 15.0,
+    ffmpeg_semaphore: threading.Semaphore | None = None,
+) -> MediaProbeInfo:
     """Inspect a WAV file via stdlib ``wave`` or compressed audio/video via ``ffprobe``."""
     resolved = validate_media_path(path)
     ext = resolved.suffix.lower()
@@ -215,45 +252,64 @@ def probe_media(path: Path, *, timeout_seconds: float = 15.0) -> MediaProbeInfo:
         "-show_format",
         "-show_streams",
         "-protocol_whitelist",
-        "file,pipe",
+        "file",
         "-i",
         str(resolved),
     ]
 
+    sem = ffmpeg_semaphore if ffmpeg_semaphore is not None else _DEFAULT_FFMPEG_SEMAPHORE
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    _acquire_semaphore_with_deadline(
+        sem,
+        deadline=deadline,
+        cancel_token=None,
+        timeout_message=f"ffprobe timed out after {timeout_seconds}s.",
+    )
     try:
-        completed = subprocess.run(  # noqa: S603
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            shell=False,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise AsrError(
-            AsrErrorCode.TIMEOUT,
-            f"ffprobe timed out after {timeout_seconds}s.",
-            retryable=True,
-        ) from exc
-    except OSError as exc:
-        raise AsrError(
-            AsrErrorCode.INVALID_AUDIO,
-            f"Failed to execute ffprobe: {exc}",
-        ) from exc
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            completed = subprocess.run(  # noqa: S603
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+                shell=False,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AsrError(
+                AsrErrorCode.TIMEOUT,
+                f"ffprobe timed out after {timeout_seconds}s.",
+                retryable=True,
+            ) from exc
+        except OSError as exc:
+            logger.warning("Failed to execute ffprobe: %s", exc)
+            raise AsrError(
+                AsrErrorCode.INVALID_AUDIO,
+                "Failed to execute ffprobe for media inspection.",
+            ) from exc
+    finally:
+        sem.release()
 
     if completed.returncode != 0:
         stderr = (completed.stderr or "").strip()
+        logger.warning(
+            "ffprobe failed to inspect media file (exit=%s): %s",
+            completed.returncode,
+            stderr,
+        )
         raise AsrError(
             AsrErrorCode.INVALID_AUDIO,
-            f"ffprobe failed to inspect media file: {stderr or f'exit code {completed.returncode}'}",
+            f"ffprobe failed to inspect media file (exit code {completed.returncode}).",
         )
 
     try:
         payload: dict[str, Any] = json.loads(completed.stdout or "{}")
     except json.JSONDecodeError as exc:
+        logger.warning("ffprobe returned invalid JSON: %s", exc)
         raise AsrError(
             AsrErrorCode.INVALID_AUDIO,
-            f"ffprobe returned invalid JSON: {exc}",
+            "ffprobe returned invalid media metadata.",
         ) from exc
 
     fmt_raw = payload.get("format")
@@ -441,6 +497,7 @@ def _stream_ffmpeg_pcm_16k_mono(
     audio_track_index: int | None,
     cancel_token: CancellationToken | None,
     deadline: float,
+    ffmpeg_semaphore: threading.Semaphore | None = None,
 ) -> Iterator[NDArray[np.float32]]:
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
@@ -456,9 +513,12 @@ def _stream_ffmpeg_pcm_16k_mono(
     cmd = [
         ffmpeg_bin,
         "-nostdin",
+        "-nostats",
         "-hide_banner",
         "-loglevel",
         "error",
+        "-threads",
+        "1",
         "-protocol_whitelist",
         "file,pipe",
         "-i",
@@ -475,40 +535,53 @@ def _stream_ffmpeg_pcm_16k_mono(
         "pipe:1",
     ]
 
-    try:
-        proc = subprocess.Popen(  # noqa: S603
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            start_new_session=True,
-        )
-    except OSError as exc:
-        raise AsrError(AsrErrorCode.INVALID_AUDIO, f"Failed to launch ffmpeg: {exc}") from exc
+    sem = ffmpeg_semaphore if ffmpeg_semaphore is not None else _DEFAULT_FFMPEG_SEMAPHORE
+    _acquire_semaphore_with_deadline(
+        sem,
+        deadline=deadline,
+        cancel_token=cancel_token,
+        timeout_message="FFmpeg audio decoding timed out.",
+    )
 
-    bytes_per_chunk = chunk_samples * 4
-    leftover = bytearray()
-    yielded_any = False
-    stderr_tail = bytearray()
-    stderr_limit = 4096
-
-    def _drain_stderr(stream: Any) -> None:
-        try:
-            while True:
-                data = stream.read(4096)
-                if not data:
-                    break
-                stderr_tail.extend(data)
-                if len(stderr_tail) > stderr_limit:
-                    del stderr_tail[: len(stderr_tail) - stderr_limit]
-        except Exception:
-            pass
-
+    proc: subprocess.Popen[bytes] | None = None
     stderr_thread: threading.Thread | None = None
     selector: selectors.BaseSelector | None = None
 
     try:
+        try:
+            proc = subprocess.Popen(  # noqa: S603
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            logger.warning("Failed to launch ffmpeg: %s", exc)
+            raise AsrError(
+                AsrErrorCode.INVALID_AUDIO,
+                "Failed to launch ffmpeg for audio decoding.",
+            ) from exc
+
+        bytes_per_chunk = chunk_samples * 4
+        leftover = bytearray()
+        yielded_any = False
+        stderr_tail = bytearray()
+        stderr_limit = 4096
+
+        def _drain_stderr(stream: Any) -> None:
+            try:
+                while True:
+                    data = stream.read(4096)
+                    if not data:
+                        break
+                    stderr_tail.extend(data)
+                    if len(stderr_tail) > stderr_limit:
+                        del stderr_tail[: len(stderr_tail) - stderr_limit]
+            except Exception:
+                pass
+
         assert proc.stdout is not None
         assert proc.stderr is not None
 
@@ -571,9 +644,15 @@ def _stream_ffmpeg_pcm_16k_mono(
         stderr_thread.join(timeout=2.0)
         if returncode != 0:
             stderr_msg = bytes(stderr_tail).decode("utf-8", errors="replace").strip()
+            logger.warning(
+                "FFmpeg failed to decode audio track %d (exit=%s): %s",
+                track_idx,
+                returncode,
+                stderr_msg,
+            )
             raise AsrError(
                 AsrErrorCode.INVALID_AUDIO,
-                f"FFmpeg failed to decode audio track {track_idx}: {stderr_msg or f'exit code {returncode}'}",
+                f"FFmpeg failed to decode audio track {track_idx} (exit code {returncode}).",
             )
         if not yielded_any:
             raise AsrError(
@@ -581,7 +660,7 @@ def _stream_ffmpeg_pcm_16k_mono(
                 f"No audio samples decoded from track {track_idx}.",
             )
     except BaseException:
-        if proc.poll() is None:
+        if proc is not None and proc.poll() is None:
             _kill_process_group(proc)
             try:
                 proc.wait(timeout=5.0)
@@ -591,16 +670,18 @@ def _stream_ffmpeg_pcm_16k_mono(
     finally:
         if selector is not None:
             selector.close()
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
-        if proc.poll() is None:
-            _kill_process_group(proc)
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
+        if proc is not None:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            if proc.poll() is None:
+                _kill_process_group(proc)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        sem.release()
 
 
 def stream_pcm_16k_mono(
@@ -610,6 +691,7 @@ def stream_pcm_16k_mono(
     audio_track_index: int | None = None,
     cancel_token: CancellationToken | None = None,
     timeout_seconds: float = 600.0,
+    ffmpeg_semaphore: threading.Semaphore | None = None,
 ) -> Iterator[NDArray[np.float32]]:
     """Stream 16 kHz mono float32 PCM chunks from audio or video in O(1) RAM."""
     if chunk_samples <= 0:
@@ -657,16 +739,19 @@ def stream_pcm_16k_mono(
         audio_track_index=audio_track_index,
         cancel_token=cancel_token,
         deadline=deadline,
+        ffmpeg_semaphore=ffmpeg_semaphore,
     )
 
 
 __all__ = [
+    "DEFAULT_FFMPEG_MAX_CONCURRENCY",
     "SUPPORTED_AUDIO_EXTENSIONS",
     "SUPPORTED_MEDIA_EXTENSIONS",
     "SUPPORTED_VIDEO_EXTENSIONS",
     "TARGET_SAMPLE_RATE_HZ",
     "AudioStreamInfo",
     "MediaProbeInfo",
+    "get_ffmpeg_semaphore",
     "probe_media",
     "resample_linear_f32",
     "stream_pcm_16k_mono",

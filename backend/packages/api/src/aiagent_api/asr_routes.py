@@ -1,4 +1,9 @@
-"""FastAPI routes for native Kanaria ASR (Waves 5, 6 & 9).
+"""FastAPI routes for native Kanaria ASR (Waves 5, 6, 9 & R11).
+
+ZERO top-level ``numpy`` or ``onnxruntime`` imports: only pure-Python ASR modules
+(``contracts``, ``config``, ``observability``, ``rpc_client``, ``admission``,
+``agent_bridge``) are imported at module load time. Local inference engines are
+imported lazily only when ``execution_mode == "in_process"``.
 
 All HTTP routes require the authenticated ``scope`` dependency and enforce strict
 tenant/user isolation. Privileged operational routes require explicit operator
@@ -11,11 +16,15 @@ are never logged.
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import copy
 import hashlib
 import hmac
 import inspect
 import json
+import logging
+import math
 import os
 import secrets
 import tempfile
@@ -23,37 +32,77 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Annotated, Any
 
+from aiagent_multimodal.asr.admission import AsrAdmissionController
 from aiagent_multimodal.asr.agent_bridge import format_transcript_for_agent
-from aiagent_multimodal.asr.config import AsrConfig, AsrResourcePreset
+from aiagent_multimodal.asr.config import (
+    DYNAMIC_CONFIG_FIELDS,
+    PERSISTABLE_OVERRIDE_FIELDS,
+    RELOAD_CONFIG_FIELDS,
+    RESTART_REQUIRED_FIELDS,
+    AsrConfig,
+    AsrResourcePreset,
+    detect_available_cpus,
+    save_runtime_overrides,
+)
 from aiagent_multimodal.asr.contracts import (
     AsrCapabilityDescriptor,
     AsrDecodingMode,
     AsrError,
     AsrErrorCode,
     AsrJobPriority,
+    AsrPrecision,
+    AsrProviderKind,
     AsrProviderRegistry,
+    ConfigGenerationState,
     TranscriptionRequest,
     TranscriptionResult,
+    TranscriptionSegment,
 )
-from aiagent_multimodal.asr.kanaria import KanariaAsrProvider
-from aiagent_multimodal.asr.model_manager import AsrModelManager
 from aiagent_multimodal.asr.observability import AsrMetrics
-from aiagent_multimodal.asr.preprocessor import SUPPORTED_MEDIA_EXTENSIONS
-from aiagent_multimodal.asr.realtime import RealtimeAsrEvent, RealtimeAsrSessionManager
-from aiagent_multimodal.asr.scheduler import AsrInferenceScheduler
-from aiagent_multimodal.asr.service import AsrJobRecord, TranscriptionService, VideoTranscriptionService
-from aiagent_multimodal.asr.vad import SileroVadOnnx, VadBackend
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from aiagent_multimodal.asr.rpc_client import RemoteAsrClient, load_rpc_key_from_env
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import JSONResponse, StreamingResponse
+
+_log = logging.getLogger("aiagent_api.asr_routes")
 
 _UPLOAD_CHUNK_BYTES: int = 64 * 1024
 _MAX_WS_FRAME_BYTES: int = 262_144
 _WS_TICKET_TTL_SECONDS: float = 60.0
 _WS_TICKET_PROTOCOL_PREFIX: str = "asr-ticket."
 _FORBIDDEN_WS_QUERY_PARAMS: frozenset[str] = frozenset({"tenant_id", "user_id", "ticket"})
+_SUPPORTED_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".wav",
+        ".mp3",
+        ".m4a",
+        ".aac",
+        ".flac",
+        ".ogg",
+        ".opus",
+        ".wma",
+        ".webm",
+        ".mp4",
+        ".mkv",
+        ".mov",
+        ".avi",
+        ".m4v",
+        ".ts",
+    }
+)
 
 _ERROR_HTTP_STATUS: dict[AsrErrorCode, int] = {
     AsrErrorCode.MODEL_NOT_FOUND: 404,
@@ -66,6 +115,7 @@ _ERROR_HTTP_STATUS: dict[AsrErrorCode, int] = {
     AsrErrorCode.UNSUPPORTED_FORMAT: 415,
     AsrErrorCode.UNSUPPORTED_LANGUAGE: 400,
     AsrErrorCode.QUEUE_FULL: 429,
+    AsrErrorCode.RATE_LIMITED: 429,
     AsrErrorCode.TIMEOUT: 504,
     AsrErrorCode.CANCELLED: 409,
     AsrErrorCode.OUT_OF_MEMORY: 503,
@@ -74,8 +124,11 @@ _ERROR_HTTP_STATUS: dict[AsrErrorCode, int] = {
     AsrErrorCode.DEPENDENCY_MISSING: 503,
     AsrErrorCode.PERMISSION_DENIED: 403,
     AsrErrorCode.PROVIDER_UNAVAILABLE: 503,
+    AsrErrorCode.WORKER_UNAVAILABLE: 503,
     AsrErrorCode.SSRF_BLOCKED: 403,
     AsrErrorCode.PATH_TRAVERSAL: 400,
+    AsrErrorCode.CONFIG_RESTART_REQUIRED: 409,
+    AsrErrorCode.CONFIG_GENERATION_CONFLICT: 409,
 }
 
 
@@ -86,9 +139,31 @@ def _env_asr_enabled() -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _load_operator_token() -> str:
+    """Load operator token via aiagent_core.config.secret (supporting *_FILE), falling back to os.environ."""
+    try:
+        from aiagent_core import config as core_config
+
+        sec = core_config.secret("AIAGENT_ASR_OPERATOR_TOKEN", required=False)
+        if sec is not None:
+            revealed = sec.reveal().strip()
+            if revealed:
+                return revealed
+    except Exception:
+        pass
+    return os.environ.get("AIAGENT_ASR_OPERATOR_TOKEN", "").strip()
+
+
 def _asr_error_to_http(exc: AsrError) -> HTTPException:
     status = _ERROR_HTTP_STATUS.get(exc.code, 500)
-    return HTTPException(status_code=status, detail=exc.to_dict())
+    detail = exc.to_public_dict()
+    headers: dict[str, str] | None = None
+    retry_after = detail.get("retryAfterSeconds")
+    if isinstance(retry_after, (int, float)) and retry_after > 0:
+        headers = {"Retry-After": str(max(1, math.ceil(float(retry_after))))}
+    elif status == 429:
+        headers = {"Retry-After": "1"}
+    return HTTPException(status_code=status, detail=detail, headers=headers)
 
 
 def _capability_to_dict(cap: AsrCapabilityDescriptor) -> dict[str, Any]:
@@ -104,6 +179,22 @@ def _capability_to_dict(cap: AsrCapabilityDescriptor) -> dict[str, Any]:
         "maxAudioDurationSeconds": cap.max_audio_duration_seconds,
         "requiresNetwork": cap.requires_network,
         "modelVersion": cap.model_version,
+    }
+
+
+def _worker_capability_to_dict(cap: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "providerId": cap.get("provider_id", ""),
+        "displayName": cap.get("display_name", ""),
+        "kind": cap.get("kind", "local"),
+        "supportedLanguages": list(cap.get("supported_languages", [])),
+        "supportedDecodingModes": list(cap.get("supported_decoding_modes", [])),
+        "supportedPrecisions": list(cap.get("supported_precisions", [])),
+        "supportsStreaming": bool(cap.get("supports_streaming", False)),
+        "supportsTimestamps": bool(cap.get("supports_timestamps", False)),
+        "maxAudioDurationSeconds": cap.get("max_audio_duration_seconds"),
+        "requiresNetwork": bool(cap.get("requires_network", False)),
+        "modelVersion": str(cap.get("model_version", "")),
     }
 
 
@@ -133,10 +224,54 @@ def _result_to_dict(result: TranscriptionResult, *, job_id: str) -> dict[str, An
     }
 
 
-def _job_record_to_dict(record: AsrJobRecord) -> dict[str, Any]:
+def _worker_result_to_dict(raw: dict[str, Any], *, job_id: str, is_video: bool = False) -> dict[str, Any]:
+    if is_video and "has_audio_track" in raw:
+        tx_raw = raw.get("transcription")
+        if not raw.get("has_audio_track") or not isinstance(tx_raw, dict):
+            return {
+                "jobId": job_id,
+                "untrustedData": True,
+                "hasAudioTrack": False,
+                "audioTrackIndex": None,
+                "text": "",
+                "segments": [],
+                "agentPayload": None,
+            }
+        payload = _worker_result_to_dict(tx_raw, job_id=job_id, is_video=False)
+        payload["hasAudioTrack"] = True
+        payload["audioTrackIndex"] = raw.get("audio_track_index")
+        return payload
+
+    segs = tuple(
+        TranscriptionSegment(
+            text=str(seg.get("text", "")),
+            start_seconds=float(seg.get("start_seconds", 0.0)),
+            end_seconds=float(seg.get("end_seconds", 0.0)),
+        )
+        for seg in raw.get("segments", [])
+        if isinstance(seg, dict)
+    )
+    tx_result = TranscriptionResult(
+        text=str(raw.get("text", "")),
+        language=str(raw.get("language", "ja")),
+        provider_id=str(raw.get("provider_id", "kanaria")),
+        provider_kind=AsrProviderKind(str(raw.get("provider_kind", "local"))),
+        model_id=str(raw.get("model_id", "")),
+        duration_seconds=float(raw.get("duration_seconds", 0.0)),
+        processing_seconds=float(raw.get("processing_seconds", 0.0)),
+        decoding_mode=AsrDecodingMode(str(raw.get("decoding_mode", "greedy"))),
+        segments=segs,
+        untrusted_data=True,
+    )
+    return _result_to_dict(tx_result, job_id=job_id)
+
+
+def _job_record_to_dict(record: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "jobId": record.job_id,
         "state": record.state.value,
+        "status": record.state.value,
+        "isTerminal": record.state.is_terminal,
         "createdAtMs": record.created_at_ms,
         "updatedAtMs": record.updated_at_ms,
         "untrustedData": True,
@@ -152,12 +287,58 @@ def _job_record_to_dict(record: AsrJobRecord) -> dict[str, Any]:
     if record.result is not None:
         payload["result"] = _result_to_dict(record.result, job_id=record.job_id)
     if record.error is not None:
-        payload["error"] = record.error.to_dict()
+        payload["error"] = record.error.to_public_dict()
     return payload
 
 
-def _realtime_event_to_dict(event: RealtimeAsrEvent) -> dict[str, Any]:
+def _worker_job_to_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    job_id = str(raw.get("job_id", ""))
+    state = str(raw.get("state", "queued"))
     payload: dict[str, Any] = {
+        "jobId": job_id,
+        "state": state,
+        "status": state,
+        "isTerminal": bool(raw.get("is_terminal", False)),
+        "untrustedData": True,
+    }
+    if "worker_pid" in raw:
+        payload["workerPid"] = raw["worker_pid"]
+    result_raw = raw.get("result")
+    if isinstance(result_raw, dict):
+        payload["result"] = _worker_result_to_dict(
+            result_raw,
+            job_id=job_id,
+            is_video="has_audio_track" in result_raw,
+        )
+    err_raw = raw.get("error")
+    if isinstance(err_raw, dict):
+        payload["error"] = err_raw
+    return payload
+
+
+def _realtime_event_to_dict(event: Any) -> dict[str, Any]:
+    if isinstance(event, dict):
+        payload: dict[str, Any] = {
+            "eventKind": str(event.get("event_kind", "")),
+            "sessionId": str(event.get("session_id", "")),
+            "epoch": int(event.get("epoch", 0)),
+            "mode": str(event.get("mode", "utterance_final")),
+            "timestampMs": int(event.get("timestamp_ms", 0)),
+            "untrustedData": True,
+        }
+        msg = event.get("message")
+        if msg:
+            payload["message"] = str(msg)
+        seg = event.get("segment")
+        if isinstance(seg, dict):
+            payload["segment"] = {
+                "text": str(seg.get("text", "")),
+                "startSeconds": float(seg.get("start_seconds", 0.0)),
+                "endSeconds": float(seg.get("end_seconds", 0.0)),
+            }
+        return payload
+
+    payload = {
         "eventKind": event.event_kind.value,
         "sessionId": event.session_id,
         "epoch": event.epoch,
@@ -179,7 +360,7 @@ def _realtime_event_to_dict(event: RealtimeAsrEvent) -> dict[str, Any]:
 def _safe_upload_extension(filename: str | None, *, is_video: bool) -> str:
     if filename:
         ext = Path(filename).suffix.lower()
-        if ext in SUPPORTED_MEDIA_EXTENSIONS:
+        if ext in _SUPPORTED_MEDIA_EXTENSIONS:
             return ext
     return ".mp4" if is_video else ".wav"
 
@@ -223,6 +404,13 @@ class _RealtimeTicketStore:
         for k in expired:
             self._tickets.pop(k, None)
 
+    @property
+    def size(self) -> int:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            return len(self._tickets)
+
     def mint(self, tenant_id: str, user_id: str) -> str:
         raw_token = secrets.token_urlsafe(32)
         digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
@@ -249,19 +437,21 @@ class _RealtimeTicketStore:
 
 
 class AsrRuntimeContainer:
-    """Lazy ASR runtime container: zero model load on startup, zero crash if model missing."""
+    """Lazy ASR runtime container supporting authenticated Worker RPC mode and in-process dev/test mode."""
 
     def __init__(
         self,
         config: AsrConfig | None = None,
         *,
         enabled: bool | None = None,
-        model_manager: AsrModelManager | None = None,
+        remote_client: RemoteAsrClient | None = None,
+        model_manager: Any | None = None,
         registry: AsrProviderRegistry | None = None,
-        scheduler: AsrInferenceScheduler | None = None,
+        scheduler: Any | None = None,
         metrics: AsrMetrics | None = None,
-        vad_backend: VadBackend | None = None,
-        vad_backend_factory: Callable[[], VadBackend] | None = None,
+        vad_backend: Any | None = None,
+        vad_backend_factory: Callable[[], Any] | None = None,
+        admission: AsrAdmissionController | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._config = config if config is not None else AsrConfig.from_env()
@@ -270,17 +460,29 @@ class AsrRuntimeContainer:
             if enabled is not None
             else (bool(getattr(self._config, "enabled", True)) and _env_asr_enabled())
         )
+        self._remote_client: RemoteAsrClient | None = remote_client
         self._metrics = metrics
-        self._model_manager = model_manager
-        self._registry = registry
-        self._kanaria: KanariaAsrProvider | None = None
-        self._scheduler = scheduler
-        self._transcription_service: TranscriptionService | None = None
-        self._video_service: VideoTranscriptionService | None = None
-        self._realtime_manager: RealtimeAsrSessionManager | None = None
-        self._vad_backend = vad_backend
+        self._admission = admission if admission is not None else AsrAdmissionController(config=self._config)
+        self._model_manager: Any | None = model_manager
+        self._registry: AsrProviderRegistry | None = registry
+        self._kanaria: Any | None = None
+        self._scheduler: Any | None = scheduler
+        self._transcription_service: Any | None = None
+        self._video_service: Any | None = None
+        self._realtime_manager: Any | None = None
+        self._vad_backend: Any | None = vad_backend
         self._vad_backend_factory = vad_backend_factory
+        self._shared_vad: Any | None = None
         self._ticket_store = _RealtimeTicketStore()
+        self._generation: int = 1
+        self._config_state: ConfigGenerationState = ConfigGenerationState.ACTIVE
+        self._persisted_overrides: dict[str, Any] = {}
+        self._shutdown_done: bool = False
+
+    @property
+    def is_worker_mode(self) -> bool:
+        with self._lock:
+            return self._remote_client is not None or self._config.execution_mode == "worker"
 
     @property
     def config(self) -> AsrConfig:
@@ -293,6 +495,10 @@ class AsrRuntimeContainer:
             return self._enabled
 
     @property
+    def admission(self) -> AsrAdmissionController:
+        return self._admission
+
+    @property
     def metrics(self) -> AsrMetrics:
         with self._lock:
             if self._metrics is None:
@@ -300,9 +506,60 @@ class AsrRuntimeContainer:
             return self._metrics
 
     @property
-    def model_manager(self) -> AsrModelManager:
+    def ticket_store(self) -> _RealtimeTicketStore:
+        return self._ticket_store
+
+    def require_remote_client(self) -> RemoteAsrClient:
+        """Return configured RemoteAsrClient in worker mode, or fail closed with WORKER_UNAVAILABLE."""
+        with self._lock:
+            if self._remote_client is not None:
+                return self._remote_client
+            endpoint = self._config.worker_endpoint
+            if not endpoint:
+                raise AsrError(
+                    AsrErrorCode.WORKER_UNAVAILABLE,
+                    "ASR worker endpoint is not configured.",
+                    retryable=True,
+                )
+            key = self._load_api_rpc_key()
+            self._remote_client = RemoteAsrClient(
+                endpoint,
+                key,
+                timeout_seconds=self._config.timeout_seconds,
+            )
+            return self._remote_client
+
+    @staticmethod
+    def _load_api_rpc_key() -> bytes:
+        try:
+            from aiagent_core import config as core_config
+
+            sec = core_config.secret("AIAGENT_API_ASR_RPC_KEY", required=False)
+            if sec is not None:
+                raw = sec.reveal().strip()
+                if raw:
+                    key = bytes.fromhex(raw)
+                    if len(key) >= 32:
+                        return key
+        except Exception:
+            pass
+        return load_rpc_key_from_env("AIAGENT_API_ASR_RPC_KEY")
+
+    def _ensure_local_runtime(self) -> None:
+        if self.is_worker_mode:
+            raise AsrError(
+                AsrErrorCode.WORKER_UNAVAILABLE,
+                "In-process ASR runtime is disabled in worker execution mode.",
+                retryable=False,
+            )
+
+    @property
+    def model_manager(self) -> Any:
+        self._ensure_local_runtime()
         with self._lock:
             if self._model_manager is None:
+                from aiagent_multimodal.asr.model_manager import AsrModelManager
+
                 self._model_manager = AsrModelManager(
                     self._config.model_cache_dir,
                     offline_mode=self._config.offline_mode,
@@ -310,14 +567,18 @@ class AsrRuntimeContainer:
             return self._model_manager
 
     @property
-    def kanaria(self) -> KanariaAsrProvider:
+    def kanaria(self) -> Any:
+        self._ensure_local_runtime()
         with self._lock:
             if self._kanaria is None:
+                from aiagent_multimodal.asr.kanaria import KanariaAsrProvider
+
                 self._kanaria = KanariaAsrProvider(self._config, self.model_manager)
             return self._kanaria
 
     @property
     def registry(self) -> AsrProviderRegistry:
+        self._ensure_local_runtime()
         with self._lock:
             if self._registry is None:
                 reg = AsrProviderRegistry()
@@ -326,18 +587,24 @@ class AsrRuntimeContainer:
             return self._registry
 
     @property
-    def scheduler(self) -> AsrInferenceScheduler:
+    def scheduler(self) -> Any:
+        self._ensure_local_runtime()
         with self._lock:
             if self._scheduler is None:
+                from aiagent_multimodal.asr.scheduler import AsrInferenceScheduler
+
                 default_provider = self.registry.get(AsrProviderRegistry.DEFAULT_JAPANESE_PROVIDER_ID)
                 provider = default_provider if default_provider is not None else self.kanaria
                 self._scheduler = AsrInferenceScheduler(provider, self._config, self.metrics)
             return self._scheduler
 
     @property
-    def transcription_service(self) -> TranscriptionService:
+    def transcription_service(self) -> Any:
+        self._ensure_local_runtime()
         with self._lock:
             if self._transcription_service is None:
+                from aiagent_multimodal.asr.service import TranscriptionService
+
                 self._transcription_service = TranscriptionService(
                     self._config,
                     registry=self.registry,
@@ -349,92 +616,171 @@ class AsrRuntimeContainer:
                         if self._vad_backend is not None
                         else (self._vad_backend_factory() if self._vad_backend_factory is not None else None)
                     ),
+                    admission=self._admission,
                     enabled=self._enabled,
                 )
             return self._transcription_service
 
     @property
-    def video_service(self) -> VideoTranscriptionService:
+    def video_service(self) -> Any:
+        self._ensure_local_runtime()
         with self._lock:
             if self._video_service is None:
+                from aiagent_multimodal.asr.service import VideoTranscriptionService
+
                 self._video_service = VideoTranscriptionService(self.transcription_service)
             return self._video_service
 
     @property
-    def realtime_manager(self) -> RealtimeAsrSessionManager:
+    def realtime_manager(self) -> Any:
+        self._ensure_local_runtime()
         with self._lock:
             if self._realtime_manager is None:
+                from aiagent_multimodal.asr.realtime import RealtimeAsrSessionManager
+
                 self._realtime_manager = RealtimeAsrSessionManager(
                     self.scheduler,
                     config=self._config,
+                    admission=self._admission,
                     enabled=self._enabled,
                 )
             return self._realtime_manager
 
-    @property
-    def ticket_store(self) -> _RealtimeTicketStore:
-        return self._ticket_store
-
-    def create_vad_backend(self) -> VadBackend:
-        """Create a fresh per-session VAD backend so concurrent sessions never share mutable state."""
+    def create_vad_backend(self) -> Any:
+        """Create a fresh per-session VAD backend sharing a single SharedSileroVadModel."""
+        self._ensure_local_runtime()
         with self._lock:
             if self._vad_backend_factory is not None:
                 return self._vad_backend_factory()
             if self._vad_backend is not None:
                 return self._vad_backend
-            return SileroVadOnnx(self.model_manager, config=self._config)
+            from aiagent_multimodal.asr.vad import SharedSileroVadModel
+
+            if self._shared_vad is None:
+                self._shared_vad = SharedSileroVadModel(self.model_manager, config=self._config)
+            return self._shared_vad.create_session()
 
     def public_config(self) -> dict[str, Any]:
         with self._lock:
             data = self._config.to_public_dict()
             data["enabled"] = self._enabled
+            data["generation"] = self._generation
+            data["configState"] = self._config_state.value
             return data
 
-    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
-        """Atomically validate and apply mutable runtime ASR configuration updates."""
+    def update_config(
+        self,
+        patch: dict[str, Any],
+        *,
+        expected_generation: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically validate, apply, and propagate runtime ASR config updates in in-process mode."""
+        restart_keys = sorted(k for k in patch if k in RESTART_REQUIRED_FIELDS)
+        if restart_keys:
+            raise AsrError(
+                AsrErrorCode.CONFIG_RESTART_REQUIRED,
+                f"Fields require restart: {', '.join(restart_keys)}",
+                details={"restart_required_fields": restart_keys},
+            )
+
+        allowed_keys = PERSISTABLE_OVERRIDE_FIELDS | {"enabled"}
+        unknown_keys = sorted(k for k in patch if k not in allowed_keys)
+        if unknown_keys:
+            raise ValueError(f"Unknown or immutable config fields: {', '.join(unknown_keys)}")
+
         with self._lock:
-            candidate = copy.deepcopy(self._config)
-            new_enabled = self._enabled
+            if self._config_state is not ConfigGenerationState.ACTIVE:
+                raise AsrError(
+                    AsrErrorCode.CONFIG_GENERATION_CONFLICT,
+                    "Configuration update already in progress.",
+                    retryable=True,
+                )
+            if expected_generation is not None and int(expected_generation) != self._generation:
+                raise AsrError(
+                    AsrErrorCode.CONFIG_GENERATION_CONFLICT,
+                    f"Config generation mismatch: expected {expected_generation}, active {self._generation}.",
+                    retryable=True,
+                )
 
-            if "preset" in patch and patch["preset"] is not None:
-                preset = AsrResourcePreset(str(patch["preset"]).strip().lower())
-                candidate.apply_preset(preset)
-            if "decoding_mode" in patch and patch["decoding_mode"] is not None:
-                candidate.decoding_mode = AsrDecodingMode(str(patch["decoding_mode"]).strip().lower())
-            if "beam_width" in patch and patch["beam_width"] is not None:
-                candidate.beam_width = int(patch["beam_width"])
-            if "idle_unload_seconds" in patch and patch["idle_unload_seconds"] is not None:
-                candidate.idle_unload_seconds = float(patch["idle_unload_seconds"])
-            if "offline_mode" in patch and patch["offline_mode"] is not None:
-                candidate.offline_mode = bool(patch["offline_mode"])
-            if "allow_external_fallback" in patch and patch["allow_external_fallback"] is not None:
-                candidate.allow_external_fallback = bool(patch["allow_external_fallback"])
-            if "vad_threshold" in patch and patch["vad_threshold"] is not None:
-                candidate.vad_threshold = float(patch["vad_threshold"])
-            if "vad_min_speech_ms" in patch and patch["vad_min_speech_ms"] is not None:
-                candidate.vad_min_speech_ms = int(patch["vad_min_speech_ms"])
-            if "vad_min_silence_ms" in patch and patch["vad_min_silence_ms"] is not None:
-                candidate.vad_min_silence_ms = int(patch["vad_min_silence_ms"])
-            if "vad_speech_pad_ms" in patch and patch["vad_speech_pad_ms"] is not None:
-                candidate.vad_speech_pad_ms = int(patch["vad_speech_pad_ms"])
-            if "vad_max_utterance_ms" in patch and patch["vad_max_utterance_ms"] is not None:
-                candidate.vad_max_utterance_ms = int(patch["vad_max_utterance_ms"])
-            if "enabled" in patch and patch["enabled"] is not None:
-                new_enabled = bool(patch["enabled"])
+            old_config = self._config
+            old_enabled = self._enabled
+            self._config_state = ConfigGenerationState.APPLYING
 
-            # Validate candidate BEFORE mutating live state (atomic rollback on error).
-            candidate.validate()
+            try:
+                candidate = copy.deepcopy(old_config)
+                new_enabled = old_enabled
 
-            self._config = candidate
-            self._enabled = new_enabled
-            if self._transcription_service is not None:
-                self._transcription_service._config = candidate
-                self._transcription_service.enabled = new_enabled
-            if self._realtime_manager is not None:
-                self._realtime_manager._config = candidate
-                self._realtime_manager._enabled = new_enabled
+                if "preset" in patch and patch["preset"] is not None:
+                    preset = AsrResourcePreset(str(patch["preset"]).strip().lower())
+                    candidate.apply_preset(preset)
 
-            return self.public_config()
+                for key, raw_val in patch.items():
+                    if key == "preset" or raw_val is None:
+                        continue
+                    if key == "enabled":
+                        if not isinstance(raw_val, bool):
+                            raise ValueError("enabled must be a boolean")
+                        new_enabled = raw_val
+                    elif key == "precision":
+                        candidate.precision = AsrPrecision(str(raw_val).strip().lower())
+                    elif key == "decoding_mode":
+                        candidate.decoding_mode = AsrDecodingMode(str(raw_val).strip().lower())
+                    elif key == "model_id":
+                        candidate.model_id = str(raw_val).strip()
+                    else:
+                        current = getattr(candidate, key)
+                        if isinstance(current, bool):
+                            if not isinstance(raw_val, bool):
+                                raise ValueError(f"{key} must be a boolean")
+                            setattr(candidate, key, raw_val)
+                        elif isinstance(current, int):
+                            if isinstance(raw_val, bool):
+                                raise ValueError(f"{key} must be an integer")
+                            setattr(candidate, key, int(raw_val))
+                        elif isinstance(current, float):
+                            if isinstance(raw_val, bool):
+                                raise ValueError(f"{key} must be a float")
+                            setattr(candidate, key, float(raw_val))
+                        else:
+                            setattr(candidate, key, raw_val)
+
+                avail_cpu = max(1, detect_available_cpus())
+                max_enc = max(1, avail_cpu // max(1, candidate.max_concurrency))
+                candidate.encoder_threads = min(candidate.encoder_threads, max_enc)
+                candidate.validate()
+
+                # Propagate atomically across all initialized local components
+                self._admission.apply_config(candidate)
+                if self._model_manager is not None:
+                    self._model_manager.set_offline_mode(candidate.offline_mode)
+                if self._kanaria is not None and any(k in RELOAD_CONFIG_FIELDS for k in patch):
+                    self._kanaria.apply_config(candidate)
+                if self._scheduler is not None:
+                    self._scheduler.apply_config(candidate)
+                if self._transcription_service is not None:
+                    self._transcription_service.apply_config(candidate, enabled=new_enabled)
+                if self._realtime_manager is not None:
+                    self._realtime_manager.apply_config(candidate, enabled=new_enabled)
+
+                self._config = candidate
+                self._enabled = new_enabled
+                self._persisted_overrides.update(
+                    {k: v for k, v in patch.items() if k in (DYNAMIC_CONFIG_FIELDS | RELOAD_CONFIG_FIELDS)}
+                )
+                if candidate.config_state_path is not None:
+                    save_runtime_overrides(candidate.config_state_path, self._persisted_overrides)
+                self._generation += 1
+                self._config_state = ConfigGenerationState.ACTIVE
+                return self.public_config()
+            except Exception:
+                # Rollback state cleanly on failure
+                self._config = old_config
+                self._enabled = old_enabled
+                self._admission.apply_config(old_config)
+                if self._model_manager is not None:
+                    self._model_manager.set_offline_mode(old_config.offline_mode)
+                self._config_state = ConfigGenerationState.ACTIVE
+                raise
 
     def health_payload(self) -> dict[str, Any]:
         """Return safe operational health status without loading or downloading models."""
@@ -463,6 +809,116 @@ class AsrRuntimeContainer:
                 "modelInstalled": installed,
             }
 
+    async def transcribe_bytes(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "upload.wav",
+        tenant_id: str = "",
+        user_id: str = "",
+        language: str = "ja",
+        is_video: bool = False,
+        audio_track_index: int | None = None,
+        decoding_mode: AsrDecodingMode | None = None,
+    ) -> dict[str, Any]:
+        """Unified helper used by MultimodalService AudioVideoAsrParser in worker or in-process mode."""
+        if self.is_worker_mode:
+            client = self.require_remote_client()
+            job = await client.transcribe_sync(
+                audio_bytes=audio_bytes,
+                filename=filename,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                language=language,
+                decoding_mode=decoding_mode,
+                is_video=is_video,
+                audio_track_index=audio_track_index,
+            )
+            return _worker_job_to_dict(job).get("result") or {}
+
+        suffix = _safe_upload_extension(filename, is_video=is_video)
+        tmp_path: Path | None = None
+        job_id = f"tx-{uuid.uuid4().hex[:12]}"
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(audio_bytes)
+            if is_video:
+                video_res = await self.video_service.transcribe_video(
+                    tmp_path,
+                    language=language,
+                    audio_track_index=audio_track_index,
+                    decoding_mode=decoding_mode,
+                    priority=AsrJobPriority.BATCH,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    vad_backend=self.create_vad_backend(),
+                    job_id=job_id,
+                )
+                if not video_res.has_audio_track or video_res.transcription is None:
+                    return {
+                        "jobId": job_id,
+                        "untrustedData": True,
+                        "hasAudioTrack": False,
+                        "text": "",
+                        "segments": [],
+                    }
+                out = _result_to_dict(video_res.transcription, job_id=job_id)
+                out["hasAudioTrack"] = True
+                out["audioTrackIndex"] = video_res.audio_track_index
+                return out
+
+            req = TranscriptionRequest(
+                audio_path=tmp_path,
+                language=language,
+                decoding_mode=decoding_mode,
+                priority=AsrJobPriority.INTERACTIVE,
+            )
+            res = await self.transcription_service.transcribe(
+                req,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                audio_track_index=audio_track_index,
+                vad_backend=self.create_vad_backend(),
+                job_id=job_id,
+            )
+            return _result_to_dict(res, job_id=job_id)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    async def shutdown(self, timeout_s: float = 10.0) -> None:
+        """Gracefully shut down remote RPC client or local ASR runtime components."""
+        with self._lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
+            remote = self._remote_client
+            rt_mgr = self._realtime_manager
+            tx_svc = self._transcription_service
+            shared_vad = self._shared_vad
+            kanaria = self._kanaria
+            scheduler = self._scheduler
+
+        if remote is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(remote.close(), timeout=timeout_s)
+        if rt_mgr is not None:
+            with contextlib.suppress(Exception):
+                rt_mgr.close_all()
+        if tx_svc is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(tx_svc.shutdown(wait=True), timeout=timeout_s)
+        if shared_vad is not None:
+            with contextlib.suppress(Exception):
+                shared_vad.unload(force=True)
+        if kanaria is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(kanaria.unload)
+        if scheduler is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(scheduler.shutdown(wait=True), timeout=timeout_s)
+
 
 def build_asr_router(
     scope: Callable[..., Any],
@@ -480,12 +936,18 @@ def build_asr_router(
         s: Any = scope_dep,
     ) -> Any:
         if operator_auth is not None:
-            decision = operator_auth(s)
-            if inspect.isawaitable(decision):
-                decision = await decision
-            if decision is False:
-                raise HTTPException(status_code=403, detail={"error": "OPERATOR_REQUIRED"})
-            return s
+            try:
+                decision = operator_auth(s)
+                if inspect.isawaitable(decision):
+                    decision = await decision
+            except HTTPException:
+                raise
+            except Exception as exc:
+                _log.warning("ASR operator_auth callback raised %s; failing closed", type(exc).__name__)
+                raise HTTPException(status_code=403, detail={"error": "OPERATOR_REQUIRED"}) from None
+            if decision is True:
+                return s
+            raise HTTPException(status_code=403, detail={"error": "OPERATOR_REQUIRED"})
 
         if bool(getattr(s, "is_operator", False)):
             return s
@@ -494,7 +956,7 @@ def build_asr_router(
         if isinstance(role, str) and role.strip().lower() in {"admin", "operator"}:
             return s
 
-        expected_token = os.environ.get("AIAGENT_ASR_OPERATOR_TOKEN", "").strip()
+        expected_token = _load_operator_token()
         provided_token = (request.headers.get("x-asr-operator-token") or "").strip()
         if expected_token and provided_token and hmac.compare_digest(provided_token, expected_token):
             return s
@@ -503,10 +965,88 @@ def build_asr_router(
 
     operator_dep: Any = Depends(_operator_scope)
 
+    async def _read_upload_with_admission(
+        file: UploadFile,
+        *,
+        is_video: bool,
+    ) -> tuple[bytes | None, Path | None, int]:
+        """Read upload enforcing max_input_bytes and admission upload/spool budgets."""
+        max_bytes = rt.config.max_input_bytes
+        suffix = _safe_upload_extension(file.filename, is_video=is_video)
+        spooled_bytes = 0
+        tmp_path: Path | None = None
+        buf: bytearray | None = bytearray() if rt.is_worker_mode else None
+
+        rt.admission.acquire_upload(0)
+        try:
+            if rt.is_worker_mode:
+                assert buf is not None
+                while True:
+                    chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if spooled_bytes + len(chunk) > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail={
+                                "code": AsrErrorCode.AUDIO_TOO_LONG.value,
+                                "message": f"Uploaded file exceeds max_input_bytes ({max_bytes}).",
+                            },
+                        )
+                    rt.admission.reserve_spool_bytes(len(chunk))
+                    spooled_bytes += len(chunk)
+                    buf.extend(chunk)
+            else:
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                    while True:
+                        chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        if spooled_bytes + len(chunk) > max_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail={
+                                    "code": AsrErrorCode.AUDIO_TOO_LONG.value,
+                                    "message": f"Uploaded file exceeds max_input_bytes ({max_bytes}).",
+                                },
+                            )
+                        rt.admission.reserve_spool_bytes(len(chunk))
+                        spooled_bytes += len(chunk)
+                        tf.write(chunk)
+
+            if spooled_bytes == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": AsrErrorCode.INVALID_AUDIO.value, "message": "Uploaded media file is empty."},
+                )
+            return (bytes(buf) if buf is not None else None), tmp_path, spooled_bytes
+        except Exception:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
+        finally:
+            rt.admission.release_upload(spooled_bytes)
+
     @router.get("/capabilities")
     async def get_capabilities(
         _s: Any = scope_dep,
     ) -> dict[str, Any]:
+        if rt.is_worker_mode:
+            try:
+                raw = await rt.require_remote_client().capabilities()
+                providers = [
+                    _worker_capability_to_dict(c) for c in raw.get("providers", []) if isinstance(c, dict)
+                ]
+                return {
+                    "enabled": rt.enabled,
+                    "defaultProvider": AsrProviderRegistry.DEFAULT_JAPANESE_PROVIDER_ID,
+                    "providers": providers,
+                    "workerPid": raw.get("worker_pid"),
+                }
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
+
         providers = [_capability_to_dict(cap) for cap in rt.registry.list_providers()]
         return {
             "enabled": rt.enabled,
@@ -518,18 +1058,48 @@ def build_asr_router(
     async def get_health(
         _s: Any = scope_dep,
     ) -> dict[str, Any]:
+        if rt.is_worker_mode:
+            try:
+                raw = await rt.require_remote_client().health()
+                return {
+                    "status": raw.get("status", "ok"),
+                    "asrEnabled": bool(raw.get("asr_enabled", True)),
+                    "modelId": rt.config.model_id,
+                    "modelLoaded": bool(raw.get("model_loaded", False)),
+                    "modelInstalled": bool(raw.get("model_installed", False)),
+                    "workerPid": raw.get("pid"),
+                }
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
         return rt.health_payload()
 
     @router.get("/metrics")
     async def get_metrics(
         _s: Any = operator_dep,
     ) -> dict[str, Any]:
-        return rt.metrics.snapshot()
+        if rt.is_worker_mode:
+            try:
+                return await rt.require_remote_client().metrics()
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
+        snap = rt.metrics.snapshot()
+        snap["admission"] = rt.admission.snapshot()
+        return snap
 
     @router.get("/config")
     async def get_config(
         _s: Any = scope_dep,
     ) -> dict[str, Any]:
+        if rt.is_worker_mode:
+            try:
+                raw = await rt.require_remote_client().get_config()
+                cfg_data = dict(raw.get("config", {}))
+                cfg_data["enabled"] = rt.enabled
+                cfg_data["generation"] = raw.get("generation", 1)
+                cfg_data["configState"] = raw.get("state", "active")
+                return cfg_data
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
         return rt.public_config()
 
     @router.patch("/config")
@@ -543,8 +1113,25 @@ def build_asr_router(
             raise HTTPException(status_code=400, detail={"error": "INVALID_JSON"}) from exc
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail={"error": "INVALID_PAYLOAD"})
+
+        expected_gen_raw = body.pop("expected_generation", None)
+        expected_gen = int(expected_gen_raw) if expected_gen_raw is not None else None
+
+        if rt.is_worker_mode:
+            try:
+                raw = await rt.require_remote_client().update_config(body, expected_generation=expected_gen)
+                cfg_data = dict(raw.get("config", {}))
+                cfg_data["enabled"] = rt.enabled
+                cfg_data["generation"] = raw.get("generation", 1)
+                cfg_data["configState"] = raw.get("state", "active")
+                return cfg_data
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
+
         try:
-            return rt.update_config(body)
+            return rt.update_config(body, expected_generation=expected_gen)
+        except AsrError as exc:
+            raise _asr_error_to_http(exc) from None
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail={"error": "INVALID_CONFIG", "message": str(exc)}) from exc
 
@@ -552,16 +1139,26 @@ def build_asr_router(
     async def list_models(
         _s: Any = scope_dep,
     ) -> dict[str, Any]:
-        return rt.model_manager.get_status(check_hashes=False)
+        if rt.is_worker_mode:
+            try:
+                return await rt.require_remote_client().list_models(check_hashes=False)
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
+        return dict(rt.model_manager.get_status(check_hashes=False))
 
     @router.post("/models/{model_id}/download")
     async def download_model(
         model_id: str,
         _s: Any = operator_dep,
     ) -> dict[str, Any]:
+        if rt.is_worker_mode:
+            try:
+                return await rt.require_remote_client().download_model(model_id)
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
         try:
             await asyncio.to_thread(rt.model_manager.ensure_model, model_id)
-            return rt.model_manager.get_status(model_id, check_hashes=False)
+            return dict(rt.model_manager.get_status(model_id, check_hashes=False))
         except AsrError as exc:
             raise _asr_error_to_http(exc) from None
 
@@ -570,11 +1167,224 @@ def build_asr_router(
         model_id: str,
         _s: Any = operator_dep,
     ) -> dict[str, Any]:
+        if rt.is_worker_mode:
+            try:
+                res = await rt.require_remote_client().delete_model(model_id)
+                return {"modelId": model_id, "deleted": bool(res.get("deleted", False))}
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
         try:
             deleted = await asyncio.to_thread(rt.model_manager.delete_model, model_id)
             return {"modelId": model_id, "deleted": deleted}
         except AsrError as exc:
             raise _asr_error_to_http(exc) from None
+
+    async def _submit_async_job(
+        *,
+        file: UploadFile,
+        tenant_id: str,
+        user_id: str,
+        language: str,
+        provider_id: str | None,
+        parsed_decoding: AsrDecodingMode | None,
+        is_video: bool,
+        audio_track_index: int | None,
+        idempotency_key: str | None = None,
+    ) -> JSONResponse:
+        audio_bytes, tmp_path, _size = await _read_upload_with_admission(file, is_video=is_video)
+        if rt.is_worker_mode:
+            assert audio_bytes is not None
+            submitted = await rt.require_remote_client().submit_transcription_job(
+                audio_bytes=audio_bytes,
+                filename=file.filename or ("upload.mp4" if is_video else "upload.wav"),
+                tenant_id=tenant_id,
+                user_id=user_id,
+                language=language,
+                decoding_mode=parsed_decoding,
+                is_video=is_video,
+                audio_track_index=audio_track_index,
+                idempotency_key=idempotency_key,
+                provider_id=provider_id,
+            )
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "jobId": str(submitted["job_id"]),
+                    "status": "queued",
+                    "state": str(submitted.get("state", "accepted")),
+                    "workerPid": submitted.get("worker_pid"),
+                    "untrustedData": True,
+                },
+            )
+
+        assert tmp_path is not None
+        job_id = f"tx-{uuid.uuid4().hex[:12]}"
+        req = TranscriptionRequest(
+            audio_path=tmp_path,
+            language=language,
+            provider_id=provider_id,
+            decoding_mode=parsed_decoding,
+            priority=AsrJobPriority.BATCH if is_video else AsrJobPriority.INTERACTIVE,
+        )
+        try:
+            record = rt.transcription_service.submit_job(
+                req,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                audio_track_index=audio_track_index,
+                vad_backend=rt.create_vad_backend(),
+                job_id=job_id,
+                is_video=is_video,
+                cleanup_path=tmp_path,
+            )
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return JSONResponse(
+            status_code=202,
+            content={
+                "jobId": record.job_id,
+                "status": "queued",
+                "state": record.state.value,
+                "untrustedData": True,
+            },
+        )
+
+    @router.post("/jobs", status_code=202)
+    async def create_asr_job(
+        file: Annotated[UploadFile, File(...)],
+        s: Any = scope_dep,
+        language: Annotated[str, Form()] = "ja",
+        provider_id: Annotated[str | None, Form()] = None,
+        decoding_mode: Annotated[str | None, Form()] = None,
+        is_video: Annotated[bool, Form()] = False,
+        audio_track_index: Annotated[int | None, Form()] = None,
+        idempotency_key: Annotated[str | None, Form()] = None,
+    ) -> JSONResponse:
+        if not rt.enabled:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": AsrErrorCode.PROVIDER_UNAVAILABLE.value, "message": "Native ASR is disabled."},
+            )
+        parsed_decoding: AsrDecodingMode | None = None
+        if decoding_mode is not None and decoding_mode.strip():
+            try:
+                parsed_decoding = AsrDecodingMode(decoding_mode.strip().lower())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "INVALID_DECODING_MODE", "message": str(exc)},
+                ) from exc
+
+        try:
+            return await _submit_async_job(
+                file=file,
+                tenant_id=str(s.tenant_id),
+                user_id=str(s.user_id),
+                language=language,
+                provider_id=provider_id,
+                parsed_decoding=parsed_decoding,
+                is_video=is_video,
+                audio_track_index=audio_track_index,
+                idempotency_key=idempotency_key,
+            )
+        except AsrError as exc:
+            raise _asr_error_to_http(exc) from None
+        finally:
+            await file.close()
+
+    @router.get("/jobs/{job_id}")
+    async def get_asr_job(
+        job_id: str,
+        s: Any = scope_dep,
+    ) -> dict[str, Any]:
+        if rt.is_worker_mode:
+            try:
+                raw = await rt.require_remote_client().get_job(job_id, str(s.tenant_id), str(s.user_id))
+                return _worker_job_to_dict(raw)
+            except AsrError as exc:
+                if exc.code is AsrErrorCode.MODEL_NOT_FOUND:
+                    raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"}) from None
+                raise _asr_error_to_http(exc) from None
+
+        record = rt.transcription_service.get_job(job_id, str(s.tenant_id), str(s.user_id))
+        if record is None:
+            raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"})
+        return _job_record_to_dict(record)
+
+    @router.get("/jobs/{job_id}/events")
+    async def stream_asr_job_events(
+        job_id: str,
+        s: Any = scope_dep,
+    ) -> StreamingResponse:
+        tenant_id = str(s.tenant_id)
+        user_id = str(s.user_id)
+
+        if rt.is_worker_mode:
+            client = rt.require_remote_client()
+            # Verify ownership before opening SSE stream
+            try:
+                initial = await client.get_job(job_id, tenant_id, user_id)
+            except AsrError as exc:
+                if exc.code is AsrErrorCode.MODEL_NOT_FOUND:
+                    raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"}) from None
+                raise _asr_error_to_http(exc) from None
+
+            async def _worker_sse() -> AsyncIterator[str]:
+                current = initial
+                last_state = ""
+                while True:
+                    payload = _worker_job_to_dict(current)
+                    state_str = str(payload.get("state", ""))
+                    if state_str != last_state or payload.get("isTerminal"):
+                        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        last_state = state_str
+                    if payload.get("isTerminal"):
+                        break
+                    await asyncio.sleep(0.1)
+                    try:
+                        current = await client.get_job(job_id, tenant_id, user_id)
+                    except AsrError as exc:
+                        yield f"data: {json.dumps({'jobId': job_id, 'error': exc.to_public_dict()})}\n\n"
+                        break
+
+            return StreamingResponse(_worker_sse(), media_type="text/event-stream")
+
+        record = rt.transcription_service.get_job(job_id, tenant_id, user_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"})
+
+        async def _local_sse() -> AsyncIterator[str]:
+            try:
+                async for evt in rt.transcription_service.subscribe_job_events(job_id, tenant_id, user_id):
+                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+            except AsrError as exc:
+                yield f"data: {json.dumps({'jobId': job_id, 'error': exc.to_public_dict()})}\n\n"
+
+        return StreamingResponse(_local_sse(), media_type="text/event-stream")
+
+    @router.post("/jobs/{job_id}/cancel")
+    async def cancel_asr_job(
+        job_id: str,
+        s: Any = scope_dep,
+    ) -> dict[str, Any]:
+        if rt.is_worker_mode:
+            try:
+                res = await rt.require_remote_client().cancel_job(job_id, str(s.tenant_id), str(s.user_id))
+                return {
+                    "jobId": job_id,
+                    "cancelled": bool(res.get("cancelled", False)),
+                    "state": str(res.get("state", "")),
+                }
+            except AsrError as exc:
+                if exc.code is AsrErrorCode.MODEL_NOT_FOUND:
+                    raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"}) from None
+                raise _asr_error_to_http(exc) from None
+
+        cancelled = rt.transcription_service.cancel_job(job_id, str(s.tenant_id), str(s.user_id))
+        if not cancelled:
+            raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"})
+        return {"jobId": job_id, "cancelled": True}
 
     @router.post("/transcriptions")
     async def create_transcription(
@@ -585,7 +1395,9 @@ def build_asr_router(
         decoding_mode: Annotated[str | None, Form()] = None,
         is_video: Annotated[bool, Form()] = False,
         audio_track_index: Annotated[int | None, Form()] = None,
-    ) -> dict[str, Any]:
+        async_mode: Annotated[bool, Form()] = False,
+        idempotency_key: Annotated[str | None, Form()] = None,
+    ) -> Any:
         if not rt.enabled:
             raise HTTPException(
                 status_code=503,
@@ -602,38 +1414,54 @@ def build_asr_router(
                     detail={"error": "INVALID_DECODING_MODE", "message": str(exc)},
                 ) from exc
 
-        suffix = _safe_upload_extension(file.filename, is_video=is_video)
-        max_bytes = rt.config.max_input_bytes
-        tmp_path: Path | None = None
-        job_id = f"tx-{uuid.uuid4().hex[:12]}"
         tenant_id = str(s.tenant_id)
         user_id = str(s.user_id)
 
-        try:
-            written = 0
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
-                tmp_path = Path(tf.name)
-                while True:
-                    chunk = await file.read(_UPLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > max_bytes:
-                        raise HTTPException(
-                            status_code=413,
-                            detail={
-                                "code": AsrErrorCode.AUDIO_TOO_LONG.value,
-                                "message": f"Uploaded file exceeds max_input_bytes ({max_bytes}).",
-                            },
-                        )
-                    tf.write(chunk)
-
-            if written == 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail={"code": AsrErrorCode.INVALID_AUDIO.value, "message": "Uploaded media file is empty."},
+        if async_mode:
+            try:
+                return await _submit_async_job(
+                    file=file,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    language=language,
+                    provider_id=provider_id,
+                    parsed_decoding=parsed_decoding,
+                    is_video=is_video,
+                    audio_track_index=audio_track_index,
+                    idempotency_key=idempotency_key,
                 )
+            except AsrError as exc:
+                raise _asr_error_to_http(exc) from None
+            finally:
+                await file.close()
 
+        tmp_path: Path | None = None
+        job_id = f"tx-{uuid.uuid4().hex[:12]}"
+        try:
+            audio_bytes, tmp_path, _size = await _read_upload_with_admission(file, is_video=is_video)
+
+            if rt.is_worker_mode:
+                assert audio_bytes is not None
+                job = await rt.require_remote_client().transcribe_sync(
+                    audio_bytes=audio_bytes,
+                    filename=file.filename or ("upload.mp4" if is_video else "upload.wav"),
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    language=language,
+                    decoding_mode=parsed_decoding,
+                    is_video=is_video,
+                    audio_track_index=audio_track_index,
+                    idempotency_key=idempotency_key,
+                    provider_id=provider_id,
+                )
+                worker_job_id = str(job.get("job_id", job_id))
+                result_raw = job.get("result") or {}
+                out = _worker_result_to_dict(result_raw, job_id=worker_job_id, is_video=is_video)
+                if "worker_pid" in job:
+                    out["workerPid"] = job["worker_pid"]
+                return out
+
+            assert tmp_path is not None
             if is_video:
                 video_res = await rt.video_service.transcribe_video(
                     tmp_path,
@@ -690,20 +1518,14 @@ def build_asr_router(
         job_id: str,
         s: Any = scope_dep,
     ) -> dict[str, Any]:
-        record = rt.transcription_service.get_job(job_id, str(s.tenant_id), str(s.user_id))
-        if record is None:
-            raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"})
-        return _job_record_to_dict(record)
+        return await get_asr_job(job_id, s)
 
     @router.post("/transcriptions/{job_id}/cancel")
     async def cancel_transcription_job(
         job_id: str,
         s: Any = scope_dep,
     ) -> dict[str, Any]:
-        cancelled = rt.transcription_service.cancel_job(job_id, str(s.tenant_id), str(s.user_id))
-        if not cancelled:
-            raise HTTPException(status_code=404, detail={"error": "NOT_FOUND"})
-        return {"jobId": job_id, "cancelled": True}
+        return await cancel_asr_job(job_id, s)
 
     @router.post("/realtime/ticket")
     async def create_realtime_ticket(
@@ -714,6 +1536,14 @@ def build_asr_router(
                 status_code=503,
                 detail={"code": AsrErrorCode.PROVIDER_UNAVAILABLE.value, "message": "Native ASR is disabled."},
             )
+        try:
+            rt.admission.check_ticket_issue(
+                str(s.tenant_id),
+                str(s.user_id),
+                current_store_size=rt.ticket_store.size,
+            )
+        except AsrError as exc:
+            raise _asr_error_to_http(exc) from None
         ticket = rt.ticket_store.mint(str(s.tenant_id), str(s.user_id))
         return {"ticket": ticket, "expiresInSeconds": int(_WS_TICKET_TTL_SECONDS)}
 
@@ -751,64 +1581,148 @@ def build_asr_router(
             await websocket.accept()
 
         session_id: str | None = None
+        local_session: Any | None = None
+        audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=32)
+        send_lock = asyncio.Lock()
+        stop_event = asyncio.Event()
+
+        async def _send_safe(payload: dict[str, Any]) -> None:
+            async with send_lock:
+                await websocket.send_json(payload)
 
         try:
-            session, started_evt = rt.realtime_manager.create_session(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                vad_backend=rt.create_vad_backend(),
-                language=language,
-            )
-            session_id = session.session_id
-            await websocket.send_json(_realtime_event_to_dict(started_evt))
+            if rt.is_worker_mode:
+                client = rt.require_remote_client()
+                opened = await client.rt_open(tenant_id=tenant_id, user_id=user_id, language=language)
+                session_id = str(opened["session_id"])
+                await _send_safe(_realtime_event_to_dict(opened["event"]))
+            else:
+                local_session, started_evt = rt.realtime_manager.create_session(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    vad_backend=rt.create_vad_backend(),
+                    language=language,
+                )
+                session_id = local_session.session_id
+                await _send_safe(_realtime_event_to_dict(started_evt))
 
-            while True:
-                msg = await websocket.receive()
-                msg_type = msg.get("type")
-                if msg_type == "websocket.disconnect":
-                    break
-
-                raw_bytes = msg.get("bytes")
-                if raw_bytes is not None:
-                    if len(raw_bytes) > _MAX_WS_FRAME_BYTES:
-                        await websocket.close(code=1009)
-                        break
-                    events = await session.push_audio(raw_bytes)
-                    for evt in events:
-                        await websocket.send_json(_realtime_event_to_dict(evt))
-                    continue
-
-                raw_text = msg.get("text")
-                if raw_text is not None:
-                    if len(raw_text.encode("utf-8")) > _MAX_WS_FRAME_BYTES:
-                        await websocket.close(code=1009)
+            async def _audio_pump() -> None:
+                while not stop_event.is_set():
+                    frame = await audio_queue.get()
+                    if frame is None:
                         break
                     try:
-                        control = json.loads(raw_text)
-                    except json.JSONDecodeError:
-                        await websocket.send_json({"eventKind": "error", "message": "Invalid JSON control frame."})
-                        continue
-                    action = str(control.get("type", "")).lower() if isinstance(control, dict) else ""
-                    if action == "finish":
-                        for evt in await session.finish():
-                            await websocket.send_json(_realtime_event_to_dict(evt))
-                    elif action == "reset":
-                        new_epoch = session.reset_epoch()
-                        await websocket.send_json(
-                            {"eventKind": "epoch_reset", "sessionId": session.session_id, "epoch": new_epoch}
-                        )
-                    elif action == "close":
+                        if rt.is_worker_mode:
+                            assert session_id is not None
+                            pcm_b64 = base64.b64encode(frame).decode("ascii")
+                            res = await rt.require_remote_client().rt_push(
+                                session_id, tenant_id, pcm_b64, user_id=user_id
+                            )
+                            for evt in res.get("events", []):
+                                await _send_safe(_realtime_event_to_dict(evt))
+                        else:
+                            assert local_session is not None
+                            events = await local_session.push_audio(frame)
+                            for evt in events:
+                                await _send_safe(_realtime_event_to_dict(evt))
+                    except AsrError as exc:
+                        await _send_safe({"eventKind": "error", "error": exc.to_public_dict()})
+                    except Exception:
                         break
+
+            pump_task = asyncio.create_task(_audio_pump(), name=f"asr-ws-pump-{session_id}")
+            try:
+                while True:
+                    msg = await websocket.receive()
+                    msg_type = msg.get("type")
+                    if msg_type == "websocket.disconnect":
+                        break
+
+                    raw_bytes = msg.get("bytes")
+                    if raw_bytes is not None:
+                        if len(raw_bytes) > _MAX_WS_FRAME_BYTES:
+                            await websocket.close(code=1009)
+                            break
+                        try:
+                            audio_queue.put_nowait(raw_bytes)
+                        except asyncio.QueueFull:
+                            await _send_safe(
+                                {
+                                    "eventKind": "backpressure",
+                                    "sessionId": session_id,
+                                    "message": "Audio input queue is full; dropping frame.",
+                                }
+                            )
+                        continue
+
+                    raw_text = msg.get("text")
+                    if raw_text is not None:
+                        if len(raw_text.encode("utf-8")) > _MAX_WS_FRAME_BYTES:
+                            await websocket.close(code=1009)
+                            break
+                        try:
+                            control = json.loads(raw_text)
+                        except json.JSONDecodeError:
+                            await _send_safe({"eventKind": "error", "message": "Invalid JSON control frame."})
+                            continue
+                        action = str(control.get("type", "")).lower() if isinstance(control, dict) else ""
+                        if action == "finish":
+                            # Drain queued audio before finishing
+                            await audio_queue.put(None)
+                            await pump_task
+                            if rt.is_worker_mode:
+                                assert session_id is not None
+                                res = await rt.require_remote_client().rt_finish(
+                                    session_id, tenant_id, user_id=user_id
+                                )
+                                for evt in res.get("events", []):
+                                    await _send_safe(_realtime_event_to_dict(evt))
+                            else:
+                                assert local_session is not None
+                                for evt in await local_session.finish():
+                                    await _send_safe(_realtime_event_to_dict(evt))
+                            # Restart pump for any further audio after finish
+                            pump_task = asyncio.create_task(_audio_pump(), name=f"asr-ws-pump-{session_id}")
+                        elif action in {"reset", "cancel"}:
+                            # Drain any pending queued frames immediately
+                            while not audio_queue.empty():
+                                with contextlib.suppress(asyncio.QueueEmpty):
+                                    audio_queue.get_nowait()
+                            if rt.is_worker_mode:
+                                assert session_id is not None
+                                res = await rt.require_remote_client().rt_reset(
+                                    session_id, tenant_id, user_id=user_id
+                                )
+                                new_epoch = int(res.get("epoch", 0))
+                            else:
+                                assert local_session is not None
+                                new_epoch = local_session.reset_epoch()
+                            await _send_safe(
+                                {"eventKind": "epoch_reset", "sessionId": session_id, "epoch": new_epoch}
+                            )
+                        elif action == "close":
+                            break
+            finally:
+                stop_event.set()
+                with contextlib.suppress(asyncio.QueueFull):
+                    audio_queue.put_nowait(None)
+                if not pump_task.done():
+                    pump_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await pump_task
         except WebSocketDisconnect:
             pass
         except AsrError as exc:
-            try:
-                await websocket.send_json({"eventKind": "error", "error": exc.to_dict()})
-            except Exception:
-                pass
+            with contextlib.suppress(Exception):
+                await _send_safe({"eventKind": "error", "error": exc.to_public_dict()})
         finally:
             if session_id is not None:
-                rt.realtime_manager.close_session(tenant_id, user_id, session_id)
+                if rt.is_worker_mode:
+                    with contextlib.suppress(Exception):
+                        await rt.require_remote_client().rt_close(session_id, tenant_id, user_id=user_id)
+                else:
+                    with contextlib.suppress(Exception):
+                        rt.realtime_manager.close_session(tenant_id, user_id, session_id)
 
     return router
 
