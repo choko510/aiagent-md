@@ -28,7 +28,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-        with: {version: '0.12.3'}
+        with:
+          version: '0.12.3'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - name: Sync the locked backend environment (Python 3.12)
         run: cd backend && uv sync --locked --python 3.12
       - name: Offline tests (httpx.MockTransport only; no sockets)

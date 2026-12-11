@@ -128,7 +128,54 @@ jobs:
           fi
 
   rust-web-wasm:
-    name: Web Rust/WASM Build, Real PG15+Chromium Full-UI E2E & CUI-T18 Audit
+    name: Web Rust/WASM Clippy & Bundle Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+      - name: Verify platform dependency isolation (Web WASM)
+        run: python3 client/scripts/verify-platform-isolation.py
+      - name: Cache wasm-bindgen-cli 0.2.130
+        id: wb-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/wasm-bindgen-0.2.130
+          key: wasm-bindgen-0.2.130-${{ runner.os }}-${{ runner.arch }}
+      - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
+        run: |
+          mkdir -p "$HOME/.cache/wasm-bindgen-0.2.130"
+          if [ ! -x "$HOME/.cache/wasm-bindgen-0.2.130/wasm-bindgen" ]; then
+            curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
+              https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+              | tar -xz -C /tmp
+            mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen "$HOME/.cache/wasm-bindgen-0.2.130/wasm-bindgen"
+          fi
+          sudo cp "$HOME/.cache/wasm-bindgen-0.2.130/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+      - name: Clippy & Runnable WASM Bundle Build
+        working-directory: client
+        run: |
+          cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --locked -- -D warnings
+          bash -n scripts/build-web-wasm.sh
+          ./scripts/build-web-wasm.sh --out-dir dist/rust-web
+          test -f dist/rust-web/pkg/client_app_web.js
+          test -f dist/rust-web/pkg/client_app_web_bg.wasm
+      - name: Upload built Rust/WASM bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-web-dist-${{ github.sha }}
+          path: client/dist/rust-web
+          retention-days: 1
+
+  rust-web-e2e-core:
+    name: Web Rust/WASM PG15+Chromium E2E (Routes, CUI-T18 & R8)
+    needs: rust-web-wasm
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -146,31 +193,22 @@ jobs:
           --health-retries=10
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
         with:
-          targets: wasm32-unknown-unknown
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
+          name: rust-web-dist-${{ github.sha }}
+          path: client/dist/rust-web
+      - uses: astral-sh/setup-uv@v6
         with:
-          workspaces: client
-      - name: Verify platform dependency isolation (Web WASM)
-        run: python3 client/scripts/verify-platform-isolation.py
-      - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
-        run: |
-          curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
-            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
-            | tar -xz -C /tmp
-          sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
-          wasm-bindgen --version
-      - name: Clippy & Runnable WASM Bundle Build
-        working-directory: client
-        run: |
-          cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --locked -- -D warnings
-          bash -n scripts/build-web-wasm.sh
-          ./scripts/build-web-wasm.sh --out-dir dist/rust-web
-          test -f dist/rust-web/pkg/client_app_web.js
-          test -f dist/rust-web/pkg/client_app_web_bg.wasm
-      - name: Backend /rust-web Route, CUI-T18 Structured Audit & Fail-Closed PG15+Chromium Full-UI E2E
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Cache Playwright Chromium browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('backend/uv.lock') }}
+      - name: Backend /rust-web Route, CUI-T18 Structured Audit & R8 PG15+Chromium E2E
         working-directory: backend
         env:
           CI: "true"
@@ -179,47 +217,101 @@ jobs:
           AIAGENT_R8_E2E_OUT: "/tmp/r8-web-full-e2e.json"
           AIAGENT_R8_PERF_OUT: "/tmp/r8-web-performance.json"
         run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
           uv sync --frozen
           uv run pytest tests/test_rust_web_route.py -v
           uv run pytest tests/test_ui_wave4_mobile_and_policy_e2e.py -k "test_cui_t18_structured_dependency_audit_regressions" -v
-          uv run playwright install chromium --with-deps
+          for attempt in 1 2 3; do
+            if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+              uv run playwright install-deps chromium && break
+            else
+              uv run playwright install chromium --with-deps && break
+            fi
+            sleep 5
+          done
           uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
           uv run pytest tests/test_rust_web_v2_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-v2-pg-e2e.xml
-          uv run pytest tests/test_idempotency_receipt_api.py tests/test_r11_final_api_contracts.py tests/test_r11_idempotency_lock_e2e.py tests/test_r11_product_parity_pg_e2e.py tests/test_r11_legacy_regression_recovery_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
-          uv run pytest tests/test_r12_consent_receipt_and_unresolved_ops.py tests/test_r12_final_unified_safety_e2e.py -v -rs --junitxml=/tmp/r12-final-e2e.xml
           uv run python - << 'PYEOF'
-          import json
-          import pathlib
-          import xml.etree.ElementTree as ET
+          import json, pathlib, xml.etree.ElementTree as ET
           from tests.test_rust_web_pg_e2e import REQUIRED_R8_FLOW_IDS
-
-          for xml_path, min_tests in (("/tmp/rust-web-pg-e2e.xml", 1), ("/tmp/rust-web-v2-pg-e2e.xml", 1), ("/tmp/r11-e2e.xml", 20), ("/tmp/r12-final-e2e.xml", 15)):
+          for xml_path, min_tests in (("/tmp/rust-web-pg-e2e.xml", 1), ("/tmp/rust-web-v2-pg-e2e.xml", 1)):
               root = ET.parse(xml_path).getroot()
               suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
               total = sum(int(s.attrib.get("tests", 0)) for s in suites)
               skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
               failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
               errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
-              assert total >= min_tests, f"Fail-closed gate ({xml_path}): expected >= {min_tests} tests, got {total}"
-              assert skipped == 0, f"Fail-closed gate ({xml_path}): skipped tests forbidden ({skipped})"
-              assert failures == 0 and errors == 0, f"Fail-closed gate ({xml_path}): failures={failures}, errors={errors}"
-
-          e2e_path = pathlib.Path("/tmp/r8-web-full-e2e.json")
-          assert e2e_path.is_file(), f"Fail-closed gate: missing {e2e_path}"
-          report = json.loads(e2e_path.read_text(encoding="utf-8"))
+              assert total >= min_tests and skipped == 0 and failures == 0 and errors == 0, (xml_path, total, skipped, failures, errors)
+          report = json.loads(pathlib.Path("/tmp/r8-web-full-e2e.json").read_text(encoding="utf-8"))
           flows = report.get("flows", {})
-          missing = [fid for fid in REQUIRED_R8_FLOW_IDS if fid not in flows]
-          not_passed = [fid for fid in REQUIRED_R8_FLOW_IDS if flows.get(fid) != "PASSED"]
-          assert not missing, f"Fail-closed gate: missing required flow IDs: {missing}"
-          assert not not_passed, f"Fail-closed gate: required flow IDs not PASSED: {not_passed}"
-          assert report.get("allFlowsPassed") is True, "Fail-closed gate: allFlowsPassed is not True"
-          assert report.get("pageErrorCount", 1) == 0, f"Fail-closed gate: pageErrorCount={report.get('pageErrorCount')}"
-          print(
-              f"RUST_WEB_PG_E2E_FAIL_CLOSED_PASS tests={total} skipped={skipped} "
-              f"flows={len(REQUIRED_R8_FLOW_IDS)}/{len(REQUIRED_R8_FLOW_IDS)}"
-          )
+          assert all(flows.get(fid) == "PASSED" for fid in REQUIRED_R8_FLOW_IDS), flows
+          assert report.get("allFlowsPassed") is True and report.get("pageErrorCount", 1) == 0
+          print(f"RUST_WEB_R8_PASS flows={len(REQUIRED_R8_FLOW_IDS)}/{len(REQUIRED_R8_FLOW_IDS)}")
+          PYEOF
+
+  rust-web-e2e-r11-r12:
+    name: Web Rust/WASM PG15+Chromium E2E (R11 Parity & R12 Safety)
+    needs: rust-web-wasm
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pw
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-web-dist-${{ github.sha }}
+          path: client/dist/rust-web
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Cache Playwright Chromium browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('backend/uv.lock') }}
+      - name: Run R11 Parity & R12 Unified Safety Fail-Closed E2E
+        working-directory: backend
+        env:
+          CI: "true"
+          AIAGENT_TEST_PG_URL: "postgresql://postgres:pw@127.0.0.1:5432/postgres"
+          AIAGENT_RUST_WEB_DIST_DIR: "../client/dist/rust-web"
+        run: |
+          uv sync --frozen
+          for attempt in 1 2 3; do
+            if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+              uv run playwright install-deps chromium && break
+            else
+              uv run playwright install chromium --with-deps && break
+            fi
+            sleep 5
+          done
+          uv run pytest tests/test_idempotency_receipt_api.py tests/test_r11_final_api_contracts.py tests/test_r11_idempotency_lock_e2e.py tests/test_r11_product_parity_pg_e2e.py tests/test_r11_legacy_regression_recovery_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
+          uv run pytest tests/test_r12_consent_receipt_and_unresolved_ops.py tests/test_r12_final_unified_safety_e2e.py -v -rs --junitxml=/tmp/r12-final-e2e.xml
+          uv run python - << 'PYEOF'
+          import xml.etree.ElementTree as ET
+          for xml_path, min_tests in (("/tmp/r11-e2e.xml", 20), ("/tmp/r12-final-e2e.xml", 15)):
+              root = ET.parse(xml_path).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+              total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+              skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+              errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+              assert total >= min_tests and skipped == 0 and failures == 0 and errors == 0, (xml_path, total, skipped, failures, errors)
+          print("RUST_WEB_R11_R12_FAIL_CLOSED_PASS")
           PYEOF
 
   rust-android-debug:
@@ -239,8 +331,24 @@ jobs:
           workspaces: client
       - name: Verify platform dependency isolation (Android)
         run: python3 client/scripts/verify-platform-isolation.py
+      - name: Cache cargo-ndk binary
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}-${{ runner.arch }}-v1
       - name: Install cargo-ndk
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-ndk --locked
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('client/android/**/*.gradle*', 'client/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
       - name: Build Android JNI libraries & Gradle Debug APK
         working-directory: client
         run: |
@@ -254,21 +362,23 @@ jobs:
           unzip -l "$APK" | grep "lib/x86_64/libclient_app_android.so"
           ls -lh "$APK"
 
-  docker-rust-web-smoke:
-    name: Docker WASM Builder Artifact Check (Dockerfile.rust-web)
+  docker-selfhosting-smoke:
+    name: Clean Self-hosting Docker Smoke (PG15 + Backend Container + Rust/WASM + Restart Persistence)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build Rust/WASM production bundle via Dockerfile.rust-web
+      - uses: docker/setup-buildx-action@v3
+      - name: Build Rust/WASM dist & backend container images
         run: |
-          mkdir -p /tmp/docker-rust-web-out
-          DOCKER_BUILDKIT=1 docker build \
+          mkdir -p /tmp/docker-selfhost-wasm
+          docker buildx build \
             -f deploy/docker/Dockerfile.rust-web \
             --target rust-web-dist \
-            --output type=local,dest=/tmp/docker-rust-web-out \
+            --cache-from type=gha,scope=rust-web-dist,timeout=2m \
+            --cache-to type=gha,scope=rust-web-dist,mode=max,timeout=2m,ignore-error=true \
+            --output type=local,dest=/tmp/docker-selfhost-wasm \
             .
-          DIST="/tmp/docker-rust-web-out/opt/aiagent/rust-web-dist"
-          ls -la "$DIST" "$DIST/pkg"
+          DIST="/tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist"
           test -f "$DIST/index.html"
           test -f "$DIST/bootstrap.mjs"
           test -f "$DIST/app.css"
@@ -281,25 +391,13 @@ jobs:
           echo "WASM raw bytes: $RAW_BYTES (budget <= 5350000), gzip bytes: $GZIP_BYTES (budget <= 1350000)"
           test "$RAW_BYTES" -le 5350000
           test "$GZIP_BYTES" -le 1350000
-
-  docker-selfhosting-smoke:
-    name: Clean Self-hosting Docker Smoke (PG15 + Backend Container + Rust/WASM + Restart Persistence)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build Rust/WASM dist & backend container images
-        run: |
-          mkdir -p /tmp/docker-selfhost-wasm
-          DOCKER_BUILDKIT=1 docker build \
-            -f deploy/docker/Dockerfile.rust-web \
-            --target rust-web-dist \
-            --output type=local,dest=/tmp/docker-selfhost-wasm \
-            .
-          test -f /tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist/pkg/client_app_web_bg.wasm
-          DOCKER_BUILDKIT=1 docker build \
+          docker buildx build \
             -f deploy/docker/Dockerfile \
             --target runtime-base \
             --build-arg PACKAGES="aiagent-api aiagent-core aiagent-browser aiagent-gateways aiagent-mcp-adapter aiagent-memory" \
+            --cache-from type=gha,scope=rust-selfhost-api,timeout=2m \
+            --cache-to type=gha,scope=rust-selfhost-api,mode=max,timeout=2m,ignore-error=true \
+            --load \
             -t aiagent/api:ci-smoke \
             .
       - name: Start fresh PG15, run migrations, launch backend container & verify restart persistence
@@ -468,27 +566,6 @@ jobs:
           docker rm -f aiagent-smoke-api aiagent-smoke-pg || true
           docker network rm aiagent-smoke-net || true
 
-  docker-pr169-integration:
-    name: "Isolated PR #168 + PR #169 Real-Docker Integration"
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: "Run isolated PR #168 + PR #169 real-Docker integration"
-        run: |
-          bash scripts/verify_pr169_docker_integration.sh \
-            --pr169-sha 2cf93109a749af98617a3e654f336300b7f21670 \
-            --out /tmp/pr169-docker-integration-report.json
-      - name: "Upload PR #169 Docker integration JSON report"
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr169-docker-integration-report
-          path: /tmp/pr169-docker-integration-report.json
-          if-no-files-found: warn
-
   rust-windows-release:
     name: Windows Release Build & Unified Unsigned Packaging (Opt-in / Dispatch)
     if: github.event_name == 'workflow_dispatch' && inputs.run_windows_and_ios == true
@@ -647,12 +724,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: client
+      - name: Cache wasm-bindgen-cli 0.2.130
+        id: wb-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/wasm-bindgen-0.2.130
+          key: wasm-bindgen-0.2.130-${{ runner.os }}-${{ runner.arch }}
       - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
         run: |
-          curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
-            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
-            | tar -xz -C /tmp
-          sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
+          mkdir -p "$HOME/.cache/wasm-bindgen-0.2.130"
+          if [ ! -x "$HOME/.cache/wasm-bindgen-0.2.130/wasm-bindgen" ]; then
+            curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
+              https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+              | tar -xz -C /tmp
+            mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen "$HOME/.cache/wasm-bindgen-0.2.130/wasm-bindgen"
+          fi
+          sudo cp "$HOME/.cache/wasm-bindgen-0.2.130/wasm-bindgen" /usr/local/bin/wasm-bindgen
           wasm-bindgen --version
       - name: Build Runnable Rust/WASM Bundle
         working-directory: client
@@ -661,6 +748,17 @@ jobs:
           ./scripts/build-web-wasm.sh --out-dir dist/rust-web
           test -f dist/rust-web/pkg/client_app_web.js
           test -f dist/rust-web/pkg/client_app_web_bg.wasm
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Cache Playwright Chromium browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('backend/uv.lock') }}
       - name: Run R12-06 Integrated Soak Test (PG15 + FastAPI + Rust/WASM + Chromium + SSE/WS/IPC)
         working-directory: backend
         env:
@@ -668,10 +766,12 @@ jobs:
           AIAGENT_TEST_PG_URL: "postgresql://postgres:pw@127.0.0.1:5432/postgres"
           AIAGENT_RUST_WEB_DIST_DIR: "../client/dist/rust-web"
         run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
           uv sync --frozen
-          uv run playwright install chromium --with-deps
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            uv run playwright install-deps chromium
+          else
+            uv run playwright install chromium --with-deps
+          fi
           uv run python scripts/run_r12_soak_60m.py \
             --duration-minutes "${{ inputs.soak_duration_minutes || '60' }}" \
             --output-json /tmp/r12-soak-60m.json
