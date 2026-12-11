@@ -53,3 +53,34 @@ R11 外部レビューで指摘された **P1（7 件）+ P2（5 件）= 計 12 
 - `13-test-evidence.md` — 自動テスト・検証証跡
 - `14-known-limitations.md` — 既知の制限事項
 - `15-external-gates.md` — 外部ゲート一覧（R11 クローズ済み & 残存ゲート）
+
+## R12 Real Docker Product E2E & Production Hardening Verification (`72e7f402` → `29fabbeb`)
+
+- **R12 3/3 Independent Review PASS HEAD**: `8bc4d56cefe1ebc0bf1721adafe135beaa0305e3` (`PASS_0_P0_P1_P2` across Reviewers A, B, and C)
+- **R12 Real Docker CI 12/12 PASS HEAD**: `72e7f4028530d796503047b984159b43b967c11d` ([Job `149858823871`](https://github.com/choko510/aiagent-md/actions/runs/48748678106/job/149858823871), `6m51s`, `12/12 PASS`)
+- **R12 Final Code HEAD**: `29fabbeb86623ab930b3926bd33e7e704aae7dd3` (adds `APP_SCHEMA_VERSION = 68` + migration `0068` test alignment + `ruff format` fix)
+
+### Production Defects Caught & Fixed by Real Docker CI
+1. **Read-only model volume lock fallback (`232fa854`)**: `AsrModelManager._model_lock()` now falls back to `tempfile.gettempdir()/aiagent-asr-model-locks-<uid>/<digest>` when `/var/lib/aiagent/asr-models` is mounted `:ro` (`EROFS`/`EACCES`/`EPERM`). Covered by `test_r12_model_manager_supports_readonly_cache_dir`.
+2. **Production API WebSocket runtime dependency (`b1757771`)**: Added `"websockets>=14.0"` to `backend/packages/api/pyproject.toml` (already pinned at `17.4` in `backend/uv.lock`) so `/v1/asr/realtime` works inside `aiagent/api`.
+3. **PostgreSQL 16 `agent.mmi_artifacts` format constraint (`ce7aa635`, `29fabbeb`)**: Added reversible migration `0068_mmi_artifacts_audio_video_formats.{up,down}.sql` and bumped `APP_SCHEMA_VERSION = 68` so production PostgreSQL accepts `wav`, `mp3`, `m4a`, `flac`, `ogg`, `webm`, `mp4`, `mkv`, `mov` in `detected_format`.
+
+### Real Docker Product E2E (`12/12 PASS`, `--cpus=1 --memory=768m --memory-swap=768m --read-only`)
+- **Direct Worker RPC Probe**: Unauthenticated RPC rejected (`RpcAuthError`); 7.071s WAV transcribed in 1.4732s (`RTF 0.2083`); cgroup `current=466.4 MiB`, `peak=467.1 MiB`, `limit=768.0 MiB`; worker stop → `WORKER_UNAVAILABLE` (no in-process fallback); restart → recovered.
+- **Step 01 (`verify_images_and_api_isolation`, 0.23s)**: PASS (`apiOnnxruntimeAbsent: true`).
+- **Step 02 (`prepare_secrets_models_and_fixtures`, 2.34s)**: PASS (`sampleJaBytes: 316140`, `sampleLongStressSeconds: 180`).
+- **Step 03 (`boot_pg_migrate_worker_and_api`, 27.35s)**: PASS (PG16 + `aiagent/migrate` + `aiagent/api` in `AIAGENT_PROFILE=production` + hardened `aiagent/asr` PID 1 `ready`).
+- **Step 04 (`direct_rpc_auth_and_isolation_probe`, 0.79s)**: PASS (`unauthenticatedRpcRejected: true`, `apiContainerOnnxruntimeAbsent: true`).
+- **Step 05 (`authenticated_audio_and_video_uploads`, 2.34s)**: PASS (`unauthenticatedStatus: 401`, `wavModelId: kanaria-v1.0-int8`, `wavDurationSeconds: 9.877`, `videoHasAudioTrack: true`, `silentVideoHasAudioTrack: false`).
+- **Step 06 (`async_job_and_sse_progress`, 0.04s)**: PASS (`hasProgressFields: true`, `finalState: completed`).
+- **Step 07 (`mid_flight_cancellation`, 0.11s)**: PASS (`cancelled: true`, `cancelling` → `cancelled`).
+- **Step 08 (`websocket_realtime_streaming`, 1.06s)**: PASS (`eventCount: 4`: `session_started`, `speech_started`, `speech_ended`, `utterance_final`).
+- **Step 09 (`production_multimodal_and_agent_attachment`, 0.16s)**: PASS (`audioParseStatus: succeeded`, `contextChunkCount: 1`; non-ASR `.csv` rejected with `403 POLICY_DENIED`).
+- **Step 10 (`cross_tenant_access_denial`, 0.04s)**: PASS (`asrGetJob: 404`, `asrJobEvents: 404`, `asrCancelJob: 404`, `mmiGetArtifact: 403`, `mmiGetContext: 403`).
+- **Step 11 (`worker_crash_and_recovery`, 8.25s)**: PASS (`whileDownStatus: 503`, `postCrashJobState: failed`, `postCrashErrorCode: WORKER_RESTARTED`, `postCrashRetryable: true`, `recoveryStatus: 200`).
+- **Step 12 (`low_memory_768m_1vcpu_stress`, 13.78s)**: PASS (`longAudioSeconds: 180`, `burstStatuses: [202, 202]`, cgroup `memory.current = 379,764,736 B` (`362.17 MiB`), **`memory.peak = 501,161,984 B` (`477.95 MiB`, `290.05 MiB` headroom below `768 MiB`)**, `memory.max = 805,306,368 B`, **`oom = 0`, `oom_kill = 0`**).
+
+### Local Long-Form Low-Memory Benchmark (`tachibana.ogg`, `391.94 s`, 96 segments, 1,751 chars)
+- Pre-R12 (R11): Peak `VmHWM = 769.33 MiB` (exceeded `768 MiB`)
+- R12 1 vCPU (`taskset -c 0`): Peak `VmHWM = 546.55 MiB` (`221.45 MiB` headroom), Post-Job `VmRSS = 403.62 MiB`, Wall `43.80 s`, `RTF = 0.1118`
+- R12 2 vCPU (`taskset -c 0,1`): Peak `VmHWM = 562.43 MiB` (`205.57 MiB` headroom), Post-Job `VmRSS = 404.76 MiB`, Wall `43.93 s`, `RTF = 0.1121`
