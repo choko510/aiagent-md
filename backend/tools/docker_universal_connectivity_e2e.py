@@ -546,7 +546,9 @@ async def _run_rust_client_flow(
             f"{api_base}/v1/tasks",
             method="POST",
             headers=auth_hdrs,
-            body=json.dumps({"goal": "Read hello.txt on paired device for R11-Final E2E"}).encode("utf-8"),
+            body=json.dumps(
+                {"schemaVersion": "1.0", "goal": "Read hello.txt on paired device for R11-Final E2E"}
+            ).encode("utf-8"),
         )
         if code_task not in (200, 201):
             raise RuntimeError(f"POST /v1/tasks failed ({code_task}): {body_task}")
