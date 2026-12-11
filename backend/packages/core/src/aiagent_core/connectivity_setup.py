@@ -1,4 +1,4 @@
-"""R3: Provider-neutral installer & operator connectivity setup, diagnostics, and rollback."""
+"""R3/R11: Provider-neutral installer & operator connectivity setup, live Compose wiring, diagnostics, and rollback."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import socket
 import ssl
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,12 +26,17 @@ VALID_INGRESS_MODES = (
 
 CONNECTIVITY_STATE_FILENAME = ".aiagent-connectivity.json"
 CONNECTIVITY_BACKUP_FILENAME = ".aiagent-connectivity.json.bak"
+CONNECTIVITY_ENV_FILENAME = ".aiagent-connectivity.env"
+CONNECTIVITY_ENV_BACKUP_FILENAME = ".aiagent-connectivity.env.bak"
+
+# R11-04: Narrow default trusted proxy CIDRs (loopback + pinned L7 edge container IP on `web`).
+# Never trusts broad RFC1918 (/8, /12, /16) or wildcard /0 networks by default.
+DEFAULT_EDGE_WEB_IP = "172.30.241.10"
+DEFAULT_CLOUDFLARED_IP = "172.30.242.10"
 _DEFAULT_TRUSTED_PROXY_CIDRS = (
     "127.0.0.1/32",
     "::1/128",
-    "172.16.0.0/12",
-    "10.0.0.0/8",
-    "192.168.0.0/16",
+    f"{DEFAULT_EDGE_WEB_IP}/32",
 )
 
 
@@ -40,12 +46,13 @@ class ConnectivityConfigError(ValueError):
 
 @dataclass
 class ConnectivityConfig:
-    schemaVersion: str = "1.0"
+    schemaVersion: str = "1.1"
     ingressMode: str = "local_only"
     externalExposureEnabled: bool = False
     bindHost: str = "127.0.0.1"
     publicOrigin: str | None = None
     trustedProxyCidrs: list[str] = field(default_factory=lambda: list(_DEFAULT_TRUSTED_PROXY_CIDRS))
+    edgeTrustedProxyCidr: str | None = None
     l7EdgeEnabled: bool = True
     deviceGatewayEnabled: bool = False
     updatedAt: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -58,12 +65,13 @@ class ConnectivityConfig:
         if not isinstance(data, dict):
             raise ConnectivityConfigError("connectivity config must be a JSON object")
         return cls(
-            schemaVersion=str(data.get("schemaVersion", "1.0")),
+            schemaVersion=str(data.get("schemaVersion", "1.1")),
             ingressMode=str(data.get("ingressMode", "local_only")),
             externalExposureEnabled=bool(data.get("externalExposureEnabled", False)),
             bindHost=str(data.get("bindHost", "127.0.0.1")),
             publicOrigin=data.get("publicOrigin"),
             trustedProxyCidrs=list(data.get("trustedProxyCidrs", list(_DEFAULT_TRUSTED_PROXY_CIDRS))),
+            edgeTrustedProxyCidr=data.get("edgeTrustedProxyCidr"),
             l7EdgeEnabled=bool(data.get("l7EdgeEnabled", True)),
             deviceGatewayEnabled=bool(data.get("deviceGatewayEnabled", False)),
             updatedAt=str(data.get("updatedAt") or datetime.now(UTC).isoformat()),
@@ -78,6 +86,19 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False
+
+
+def _validate_cidr_entry(raw_cidr: str, *, field_name: str = "trustedProxyCidrs") -> str:
+    c = str(raw_cidr).strip()
+    if c == "*":
+        raise ConnectivityConfigError(f"wildcard '*' is forbidden in {field_name}")
+    try:
+        net = ipaddress.ip_network(c, strict=False)
+    except ValueError as exc:
+        raise ConnectivityConfigError(f"invalid CIDR in {field_name}: {c!r}") from exc
+    if net.prefixlen == 0:
+        raise ConnectivityConfigError(f"unrestricted '/0' CIDR is forbidden in {field_name}: {c!r}")
+    return str(net)
 
 
 def normalize_public_origin(raw: str | None) -> str | None:
@@ -132,22 +153,85 @@ def validate_connectivity_config(cfg: ConnectivityConfig) -> ConnectivityConfig:
         c = str(raw_cidr).strip()
         if not c:
             continue
-        if c == "*":
-            raise ConnectivityConfigError("wildcard '*' is forbidden in trustedProxyCidrs")
-        try:
-            net = ipaddress.ip_network(c, strict=False)
-        except ValueError as exc:
-            raise ConnectivityConfigError(f"invalid CIDR in trustedProxyCidrs: {c!r}") from exc
-        if net.prefixlen == 0:
-            raise ConnectivityConfigError(f"unrestricted '/0' CIDR is forbidden in trustedProxyCidrs: {c!r}")
-        cleaned_cidrs.append(str(net))
+        cleaned_cidrs.append(_validate_cidr_entry(c, field_name="trustedProxyCidrs"))
+    if not cleaned_cidrs:
+        cleaned_cidrs = list(_DEFAULT_TRUSTED_PROXY_CIDRS)
     cfg.trustedProxyCidrs = cleaned_cidrs
+
+    if cfg.edgeTrustedProxyCidr is not None and str(cfg.edgeTrustedProxyCidr).strip():
+        cfg.edgeTrustedProxyCidr = _validate_cidr_entry(
+            str(cfg.edgeTrustedProxyCidr), field_name="edgeTrustedProxyCidr"
+        )
+    elif cfg.ingressMode == "cloudflare_tunnel":
+        cfg.edgeTrustedProxyCidr = f"{DEFAULT_CLOUDFLARED_IP}/32"
+    else:
+        cfg.edgeTrustedProxyCidr = "127.0.0.1/32"
+
     cfg.updatedAt = datetime.now(UTC).isoformat()
     return cfg
 
 
+def resolve_connectivity_compose_plan(
+    cfg: ConnectivityConfig,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Derive exact Compose overlays, profiles, managed sidecars, and environment variables for `cfg`."""
+    validated = validate_connectivity_config(ConnectivityConfig.from_dict(cfg.to_dict()))
+    overlays: list[str] = []
+    profiles: list[str] = []
+    managed_sidecars: list[str] = []
+
+    needs_l7_edge = bool(validated.l7EdgeEnabled) and (
+        validated.ingressMode != "local_only" or validated.deviceGatewayEnabled
+    )
+    if needs_l7_edge:
+        overlays.append("deploy/compose/compose.edge-l7.yaml")
+
+    if validated.ingressMode == "cloudflare_tunnel":
+        overlays.append("deploy/ingress/cloudflare-tunnel/compose.cloudflared.yaml")
+        profiles.append("cloudflare")
+        managed_sidecars.append("cloudflared")
+
+    if validated.deviceGatewayEnabled:
+        overlays.append("deploy/compose/compose.device-gateway.yaml")
+        profiles.append("device")
+        managed_sidecars.append("device-gateway")
+
+    edge_cidr = validated.edgeTrustedProxyCidr or (
+        f"{DEFAULT_CLOUDFLARED_IP}/32" if validated.ingressMode == "cloudflare_tunnel" else "127.0.0.1/32"
+    )
+    env_map: dict[str, str] = {
+        "AIAGENT_INGRESS_MODE": validated.ingressMode,
+        "AIAGENT_EXTERNAL_EXPOSURE_ENABLED": "1" if validated.externalExposureEnabled else "0",
+        "AIAGENT_BIND_HOST": validated.bindHost,
+        "AIAGENT_PUBLIC_ORIGIN": validated.publicOrigin or "",
+        "AIAGENT_TRUSTED_PROXY_CIDRS": ",".join(validated.trustedProxyCidrs),
+        "AIAGENT_EDGE_TRUSTED_PROXY_CIDR": edge_cidr,
+        "AIAGENT_DEVICE_ENABLED": "1" if validated.deviceGatewayEnabled else "0",
+        "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED": "1" if validated.deviceGatewayEnabled else "0",
+        "AIAGENT_DEVICE_TRUSTED_PROXY_CIDRS": f"{DEFAULT_EDGE_WEB_IP}/32",
+        "COMPOSE_PROFILES": ",".join(profiles),
+    }
+
+    resolved_paths = [str((repo_root / rel).resolve()) if repo_root is not None else rel for rel in overlays]
+    return {
+        "ingressMode": validated.ingressMode,
+        "externalExposureEnabled": validated.externalExposureEnabled,
+        "overlays": overlays,
+        "resolvedOverlayPaths": resolved_paths,
+        "profiles": profiles,
+        "managedSidecars": managed_sidecars,
+        "env": env_map,
+    }
+
+
 def connectivity_state_path(compose_dir: Path) -> Path:
     return compose_dir / CONNECTIVITY_STATE_FILENAME
+
+
+def connectivity_env_path(compose_dir: Path) -> Path:
+    return compose_dir / CONNECTIVITY_ENV_FILENAME
 
 
 def load_connectivity_config(compose_dir: Path) -> ConnectivityConfig | None:
@@ -161,11 +245,81 @@ def load_connectivity_config(compose_dir: Path) -> ConnectivityConfig | None:
     return ConnectivityConfig.from_dict(data)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def parse_connectivity_env_file(compose_dir: Path) -> dict[str, str] | None:
+    env_path = connectivity_env_path(compose_dir)
+    if not env_path.is_file():
+        return None
+    parsed: dict[str, str] = {}
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, _, v = stripped.partition("=")
+        parsed[k.strip()] = v.strip()
+    return parsed
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
     os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+
+
+def write_connectivity_env_file(compose_dir: Path, cfg: ConnectivityConfig) -> Path:
+    plan = resolve_connectivity_compose_plan(cfg)
+    lines = ["# Managed by aiagent-ops connectivity (R11-03). Do not edit manually."]
+    for key in sorted(plan["env"]):
+        val = str(plan["env"][key]).replace("\r", "").replace("\n", "")
+        lines.append(f"{key}={val}")
+    env_path = connectivity_env_path(compose_dir)
+    _atomic_write_text(env_path, "\n".join(lines) + "\n", mode=0o600)
+    return env_path
+
+
+def detect_connectivity_drift(
+    compose_dir: Path,
+    *,
+    running_services: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Detect mismatches between `.aiagent-connectivity.json`, `.aiagent-connectivity.env`, and live services."""
+    cfg = load_connectivity_config(compose_dir) or ConnectivityConfig()
+    plan = resolve_connectivity_compose_plan(cfg)
+    drifts: list[str] = []
+
+    env_map = parse_connectivity_env_file(compose_dir)
+    if env_map is None:
+        drifts.append("MISSING_CONNECTIVITY_ENV_FILE")
+    else:
+        for key, expected in plan["env"].items():
+            actual = env_map.get(key)
+            if actual != expected:
+                drifts.append(f"ENV_DRIFT:{key}:expected={expected!r},actual={actual!r}")
+
+    if running_services is not None:
+        running = {s.strip() for s in running_services if s and s.strip()}
+        if "cloudflared" in running and cfg.ingressMode != "cloudflare_tunnel":
+            drifts.append("UNEXPECTED_SIDECAR_RUNNING:cloudflared")
+        if cfg.ingressMode == "cloudflare_tunnel" and "cloudflared" not in running:
+            drifts.append("REQUIRED_SIDECAR_NOT_RUNNING:cloudflared")
+        if "device-gateway" in running and not cfg.deviceGatewayEnabled:
+            drifts.append("UNEXPECTED_SERVICE_RUNNING:device-gateway")
+        if cfg.deviceGatewayEnabled and "device-gateway" not in running:
+            drifts.append("REQUIRED_SERVICE_NOT_RUNNING:device-gateway")
+
+    return {
+        "inSync": len(drifts) == 0,
+        "drifts": drifts,
+        "expectedPlan": plan,
+    }
 
 
 def save_connectivity_config_with_rollback(
@@ -176,23 +330,32 @@ def save_connectivity_config_with_rollback(
 ) -> dict[str, Any]:
     path = connectivity_state_path(compose_dir)
     bak_path = compose_dir / CONNECTIVITY_BACKUP_FILENAME
-    had_existing = path.is_file()
-    prior_raw = path.read_bytes() if had_existing else None
+    env_path = connectivity_env_path(compose_dir)
+    env_bak_path = compose_dir / CONNECTIVITY_ENV_BACKUP_FILENAME
+
+    prior_raw = path.read_bytes() if path.is_file() else None
+    prior_env_raw = env_path.read_bytes() if env_path.is_file() else None
 
     if prior_raw is not None:
         bak_path.write_bytes(prior_raw)
+    if prior_env_raw is not None:
+        env_bak_path.write_bytes(prior_env_raw)
 
     try:
         validated = validate_connectivity_config(new_cfg)
         _atomic_write_json(path, validated.to_dict())
+        write_connectivity_env_file(compose_dir, validated)
+        plan = resolve_connectivity_compose_plan(validated)
         apply_result = apply_fn(validated) if apply_fn is not None else None
-        if bak_path.is_file():
-            bak_path.unlink(missing_ok=True)
+        bak_path.unlink(missing_ok=True)
+        env_bak_path.unlink(missing_ok=True)
         return {
             "ok": True,
             "rolledBack": False,
             "configPath": str(path),
+            "envPath": str(env_path),
             "config": validated.to_dict(),
+            "composePlan": plan,
             "applyResult": apply_result,
         }
     except Exception as exc:
@@ -202,22 +365,34 @@ def save_connectivity_config_with_rollback(
             os.replace(tmp, path)
         elif path.is_file():
             path.unlink(missing_ok=True)
+        if prior_env_raw is not None:
+            tmp_env = env_path.with_name(f"{env_path.name}.rollback.{os.getpid()}")
+            tmp_env.write_bytes(prior_env_raw)
+            os.replace(tmp_env, env_path)
+        elif env_path.is_file():
+            env_path.unlink(missing_ok=True)
         bak_path.unlink(missing_ok=True)
+        env_bak_path.unlink(missing_ok=True)
         raise ConnectivityConfigError(f"connectivity configuration failed and was rolled back: {exc}") from exc
 
 
-def unpublish_connectivity(compose_dir: Path) -> dict[str, Any]:
+def unpublish_connectivity(
+    compose_dir: Path,
+    *,
+    apply_fn: Any | None = None,
+) -> dict[str, Any]:
     existing = load_connectivity_config(compose_dir) or ConnectivityConfig()
     reverted = ConnectivityConfig(
         ingressMode="local_only",
         externalExposureEnabled=False,
         bindHost="127.0.0.1",
         publicOrigin=None,
-        trustedProxyCidrs=existing.trustedProxyCidrs,
+        trustedProxyCidrs=list(_DEFAULT_TRUSTED_PROXY_CIDRS),
+        edgeTrustedProxyCidr="127.0.0.1/32",
         l7EdgeEnabled=existing.l7EdgeEnabled,
         deviceGatewayEnabled=existing.deviceGatewayEnabled,
     )
-    return save_connectivity_config_with_rollback(compose_dir, reverted)
+    return save_connectivity_config_with_rollback(compose_dir, reverted, apply_fn=apply_fn)
 
 
 def interactive_connectivity_prompt(existing: ConnectivityConfig | None = None) -> ConnectivityConfig:

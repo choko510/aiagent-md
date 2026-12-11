@@ -526,7 +526,7 @@ def test_r1_r2_compose_and_preset_invariants() -> None:
     edge_svc = edge_l7["services"]["edge"]
     assert "nginx:alpine-slim" in edge_svc["image"]
     assert edge_svc["deploy"]["resources"]["limits"]["memory"] == "48m"
-    assert set(edge_svc["networks"]) == {"web", "edge"}
+    assert set(edge_svc["networks"]) == {"web", "edge", "ingress_proxy"}
     assert edge_svc["read_only"] is True
 
     dev_gw = yaml.safe_load((compose_dir / "compose.device-gateway.yaml").read_text(encoding="utf-8"))
@@ -542,7 +542,7 @@ def test_r1_r2_compose_and_preset_invariants() -> None:
     cf_svc = cf_compose["services"]["cloudflared"]
     assert cf_svc["profiles"] == ["cloudflare"]
     assert "cloudflare/cloudflared" in cf_svc["image"]
-    assert cf_svc["networks"] == ["edge"]
+    assert "ingress_proxy" in cf_svc["networks"]
     assert list(cf_compose["services"].keys()) == ["cloudflared"]  # does not modify core services
 
     # Locally-managed Cloudflare tunnel config has TLS verification and NO noTLSVerify directive

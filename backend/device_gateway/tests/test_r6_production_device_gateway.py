@@ -403,6 +403,8 @@ def test_r6_all_gates_met_production_activation_capabilities_and_healthz_readyz(
     assert gw_status.remaining_gates == ()
     assert gw_status.transport_mode == "direct_tls"
 
+    # R11-02: device-gateway must not receive tool-gateway control signing key
+    monkeypatch.delenv("AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE", raising=False)
     # Server starts cleanly in production when all gates are met, serves /healthz and /readyz, and shuts down cleanly
     tls_ctx = build_tls_server_context(str(info["cert_path"]), str(info["key_path"]))
 
@@ -565,6 +567,8 @@ def test_r6_trusted_edge_hop_vs_untrusted_plain_ws_and_auth_security(
                 with pytest.raises(ConnectionClosed):
                     await ws.recv()
 
+        # R11-02: device-gateway must not receive tool-gateway control signing key
+        monkeypatch.delenv("AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE", raising=False)
         # C. Production DeviceGatewayServer in trusted_edge_proxy mode
         srv = DeviceGatewayServer(
             dsn=_DummyDb(),

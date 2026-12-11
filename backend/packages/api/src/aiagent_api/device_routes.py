@@ -53,7 +53,7 @@ ALLOWED_CAPABILITY_KINDS = frozenset(
 )
 
 MAX_PAIRING_FAILURES = 5
-PAIRING_TTL_MS = 300_000
+PAIRING_TTL_MS = 115_000
 PAIRING_PROOF_V2_DOMAIN = b"aiagent-device-pairing-proof-candidate-v2"
 PAIRING_SERVER_BINDING_DOMAIN = b"aiagent-device-server-binding-v1"
 
@@ -369,7 +369,7 @@ def build_device_router(
 
     def _require_non_production_management() -> None:
         if config.profile() == "production":
-            gate_status = evaluate_device_production_gates(profile="production")
+            gate_status = evaluate_device_production_gates(profile="production", service_role="api")
             if not gate_status.device_enabled:
                 raise HTTPException(
                     503,
@@ -390,9 +390,9 @@ def build_device_router(
     @router.get("/capabilities")
     def device_capabilities(_: S) -> dict[str, Any]:
         prof = config.profile()
-        gate_status = evaluate_device_production_gates(profile=prof)
-        flag_ok, flag_reason = device_real_drivers_enabled(profile=prof)
-        wired = device_gateway_wired()
+        gate_status = evaluate_device_production_gates(profile=prof, service_role="api")
+        flag_ok, flag_reason = device_real_drivers_enabled(profile=prof, service_role="api")
+        wired = device_gateway_wired(caller="api")
         if prof == "production":
             enabled = bool(gate_status.allowed and wired)
             management_available = bool(gate_status.allowed)
@@ -464,8 +464,8 @@ def build_device_router(
             c.execute(
                 "INSERT INTO agent.device_pairing_requests"
                 " (tenant_id, id, owner_user_id, workspace_id, identity_id, device_id, display_name, origin,"
-                "  token_digest, nonce, state, expires_at)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'WAITING_DEVICE',%s)",
+                "  token_digest, nonce, state, issued_at, expires_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'WAITING_DEVICE',%s,%s)",
                 (
                     s.tenant_id,
                     pairing_id,
@@ -477,6 +477,7 @@ def build_device_router(
                     body.origin,
                     token_digest,
                     nonce_raw,
+                    issued_at,
                     expires_at,
                 ),
             )

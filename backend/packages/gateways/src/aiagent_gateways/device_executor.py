@@ -110,20 +110,22 @@ def evaluate_device_production_gates(
     profile: str | None = None,
     env: Mapping[str, str] | None = None,
     require_signed_receipt: bool | None = None,
+    service_role: str = "all",
 ) -> Any:
-    """Evaluate all R6/R10 production activation gates fail-closed via canonical `device_gateway.gates`."""
+    """Evaluate all R6/R10/R11 production activation gates fail-closed via canonical `device_gateway.gates`."""
     e = env if env is not None else os.environ
     eff_profile = (profile if profile is not None else config.profile(e)).strip().lower()
     return _GATES.evaluate_device_production_gates(
         profile=eff_profile,
         env=e,
         require_signed_receipt=require_signed_receipt,
+        service_role=service_role,  # type: ignore[arg-type]
     )
 
 
-def device_real_drivers_enabled(*, profile: str | None = None) -> tuple[bool, str]:
-    """Return `(allowed, reason)`. Default-OFF everywhere; production requires explicit opt-in and all R6 gates."""
-    status = evaluate_device_production_gates(profile=profile)
+def device_real_drivers_enabled(*, profile: str | None = None, service_role: str = "tool_gateway") -> tuple[bool, str]:
+    """Return `(allowed, reason)`. Default-OFF everywhere; production requires explicit opt-in and all R6/R11 gates."""
+    status = evaluate_device_production_gates(profile=profile, service_role=service_role)
     if not status.real_drivers_enabled:
         return False, "DEVICE_REAL_DRIVERS_DISABLED"
     if status.profile != "production":
@@ -135,13 +137,13 @@ def device_real_drivers_enabled(*, profile: str | None = None) -> tuple[bool, st
     return True, "ok"
 
 
-def device_gateway_wired(*, env: Mapping[str, str] | None = None) -> bool:
-    """True only when cross-process Device Gateway relay endpoint + valid `tool_gateway` RPC key are configured."""
+def device_gateway_wired(*, env: Mapping[str, str] | None = None, caller: str = "tool_gateway") -> bool:
+    """True only when cross-process Device Gateway relay endpoint + valid caller RPC key are configured."""
     e = env if env is not None else os.environ
     if not is_valid_gateway_endpoint(e.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT")):
         return False
     try:
-        return resolve_rpc_key_for_caller("tool_gateway", env=e, required=True) is not None
+        return resolve_rpc_key_for_caller(caller, env=e, required=True) is not None
     except RpcKeyConfigError:
         return False
 

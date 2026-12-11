@@ -156,7 +156,7 @@ def test_r6_default_off_production_fail_closed_across_executor_and_routes(
     assert "AIAGENT_DEVICE_ENABLED" in body["remainingGates"]
     assert "AIAGENT_DEVICE_GATEWAY_ENDPOINT" in body["remainingGates"]
     assert "AIAGENT_DEVICE_GATEWAY_RPC_KEY" in body["remainingGates"]
-    assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY" in body["remainingGates"]
+    assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY" not in body["remainingGates"]  # R11-02: tool-gateway only
     assert "DEVICE_TRANSPORT_TLS_OR_TRUSTED_EDGE_PROXY" in body["remainingGates"]
 
     list_resp = client.get("/v1/devices")
@@ -187,16 +187,21 @@ def test_r6_missing_any_single_gate_fails_closed_in_api_and_executor(
 
     client = _make_capabilities_client()
     caps = client.get("/v1/devices/capabilities").json()
-    assert caps["enabled"] is False
-    assert caps["productionReady"] is False
-    assert caps["managementAvailable"] is False
-    assert caps["reason"] == "DEVICE_PRODUCTION_GATES_UNMET"
-    assert caps["remainingGates"] == [expected_gate]
+    if expected_gate == "AIAGENT_DEVICE_CONTROL_SIGNING_KEY":
+        # R11-02: API service does not hold or require the tool-gateway control signing key.
+        assert caps["enabled"] is True
+        assert caps["productionReady"] is True
+    else:
+        assert caps["enabled"] is False
+        assert caps["productionReady"] is False
+        assert caps["managementAvailable"] is False
+        assert caps["reason"] == "DEVICE_PRODUCTION_GATES_UNMET"
+        assert caps["remainingGates"] == [expected_gate]
 
-    list_resp = client.get("/v1/devices")
-    assert list_resp.status_code == 503
-    assert list_resp.json()["detail"]["error"] == "DEVICE_PRODUCTION_GATES_UNMET"
-    assert list_resp.json()["detail"]["remainingGates"] == [expected_gate]
+        list_resp = client.get("/v1/devices")
+        assert list_resp.status_code == 503
+        assert list_resp.json()["detail"]["error"] == "DEVICE_PRODUCTION_GATES_UNMET"
+        assert list_resp.json()["detail"]["remainingGates"] == [expected_gate]
 
 
 def test_r6_short_rpc_key_fails_closed_and_all_gates_ready_in_api(

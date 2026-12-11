@@ -31,6 +31,15 @@ from .connections import (
     Session,
     connection_proof_bytes,
 )
+from .pairing import (
+    MAX_FAILURES as PAIRING_MAX_FAILURES,
+)
+from .pairing import (
+    DeviceCode,
+    PairingRejected,
+    pairing_proof_v2,
+    server_binding_digest,
+)
 
 
 def _require_uuid(value: str) -> uuid.UUID:
@@ -465,3 +474,207 @@ class AgentPostgresDeviceStore:
             if len(pub) != 32 or not crypto_core_ed25519_is_valid_point(pub):
                 return None
             return pub
+
+
+class AgentPostgresPairingBridge:
+    """Production PostgreSQL pairing bridge unifying API Pairing (`agent.device_pairing_requests`)
+    and Device Gateway WSS Pairing (`/v1/device/pair`: ATTACH -> CODE -> API approve -> CONSUME -> PAIRED).
+    """
+
+    def __init__(self, dsn_or_db: str | Any) -> None:
+        if not isinstance(dsn_or_db, str) and not hasattr(dsn_or_db, "tx"):
+            raise ValueError("dsn_or_db must be a DSN string or Database instance")
+        mixed_order = bytes([0x95]) + bytes([0x99]) * 31
+        if crypto_core_ed25519_is_valid_point(bytes(32)) or crypto_core_ed25519_is_valid_point(mixed_order):
+            raise RuntimeError("UNSAFE_ED25519_BACKEND")
+        self._dsn = dsn_or_db if isinstance(dsn_or_db, str) else None
+        self._db = None if isinstance(dsn_or_db, str) else dsn_or_db
+
+    @contextmanager
+    def _tx(self, tenant: str, owner: str) -> Any:
+        try:
+            _require_uuid(tenant)
+            _require_uuid(owner)
+        except ConnectionRejected as exc:
+            raise PairingRejected() from exc
+        if self._db is not None:
+            with self._db.tx(tenant=tenant) as conn:
+                conn.execute("SELECT set_config('lock_timeout', '2s', true)")
+                conn.execute("SELECT set_config('statement_timeout', '5s', true)")
+                conn.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (tenant,))
+                conn.execute("SELECT set_config('aiagent.owner_id', %s, true)", (owner,))
+                yield conn
+        else:
+            assert self._dsn is not None
+            with (
+                psycopg.connect(self._dsn, autocommit=True, row_factory=dict_row, connect_timeout=5) as conn,
+                conn.transaction(),
+            ):
+                conn.execute("SELECT set_config('lock_timeout', '2s', true)")
+                conn.execute("SELECT set_config('statement_timeout', '5s', true)")
+                conn.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (tenant,))
+                conn.execute("SELECT set_config('aiagent.owner_id', %s, true)", (owner,))
+                yield conn
+
+    def attach(
+        self,
+        tenant: str,
+        owner: str,
+        request_id: uuid.UUID,
+        token: bytes,
+        public_key: bytes,
+        binding_digest: bytes,
+        signature: bytes,
+        local_commitment: bytes,
+    ) -> DeviceCode:
+        if (
+            not isinstance(request_id, uuid.UUID)
+            or request_id.int == 0
+            or not all(isinstance(v, bytes) and len(v) == 32 for v in (token, public_key, binding_digest, local_commitment))
+            or not isinstance(signature, bytes)
+            or len(signature) != 64
+        ):
+            raise PairingRejected()
+        token_digest = hashlib.sha256(token).digest()
+        code = f"{secrets.randbelow(100_000_000):08d}"
+        code_digest = hashlib.sha256(code.encode("utf-8")).digest()
+        rejected = False
+
+        with self._tx(tenant, owner) as conn:
+            row = conn.execute(
+                "SELECT id, identity_id, device_id, origin, token_digest, nonce, state, failures,"
+                " issued_at, expires_at, expires_at <= clock_timestamp() AS expired"
+                " FROM agent.device_pairing_requests"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s FOR UPDATE",
+                (tenant, owner, str(request_id)),
+            ).fetchone()
+            if (
+                row is None
+                or row["state"] == "LOCKED"
+                or int(row["failures"]) >= PAIRING_MAX_FAILURES
+                or row["expired"]
+                or row["state"] != "WAITING_DEVICE"
+            ):
+                raise PairingRejected()
+
+            def _record_failure() -> None:
+                nonlocal rejected
+                next_failures = min(int(row["failures"]) + 1, PAIRING_MAX_FAILURES)
+                next_state = "LOCKED" if next_failures >= PAIRING_MAX_FAILURES else str(row["state"])
+                conn.execute(
+                    "UPDATE agent.device_pairing_requests SET failures=%s, state=%s WHERE tenant_id=%s AND id=%s",
+                    (next_failures, next_state, tenant, str(request_id)),
+                )
+                rejected = True
+
+            if not hmac.compare_digest(bytes(row["token_digest"]), token_digest) or not crypto_core_ed25519_is_valid_point(public_key):
+                _record_failure()
+            else:
+                try:
+                    expected_binding = server_binding_digest(
+                        local_commitment,
+                        tenant,
+                        owner,
+                        str(row["identity_id"]),
+                        str(row["device_id"]),
+                        str(row["origin"]),
+                        0,
+                    )
+                    binding_ok = hmac.compare_digest(binding_digest, expected_binding)
+                except PairingRejected:
+                    binding_ok = False
+                if not binding_ok:
+                    _record_failure()
+                else:
+                    expires_ms = int(row["expires_at"].timestamp() * 1000)
+                    issued_ms = int(row["issued_at"].timestamp() * 1000)
+                    if expires_ms - issued_ms > 120_000:
+                        issued_ms = expires_ms - 120_000
+                    try:
+                        proof = pairing_proof_v2(
+                            request_id,
+                            binding_digest,
+                            public_key,
+                            bytes(row["nonce"]),
+                            issued_ms,
+                            expires_ms,
+                            tenant,
+                            owner,
+                            str(row["identity_id"]),
+                            str(row["device_id"]),
+                            str(row["origin"]),
+                            0,
+                        )
+                        VerifyKey(public_key).verify(proof, signature)
+                    except (PairingRejected, ValueError, BadSignatureError, CryptoError):
+                        _record_failure()
+                    else:
+                        conn.execute(
+                            "UPDATE agent.device_pairing_requests"
+                            " SET public_key=%s, binding_digest=%s, verification_code_digest=%s,"
+                            "     state='WAITING_APPROVAL'"
+                            " WHERE tenant_id=%s AND id=%s",
+                            (public_key, binding_digest, code_digest, tenant, str(request_id)),
+                        )
+
+        if rejected:
+            raise PairingRejected()
+        return DeviceCode(
+            code=code,
+            public_key_sha256=hashlib.sha256(public_key).hexdigest(),
+            binding_digest=binding_digest,
+        )
+
+    def consume(self, tenant: str, owner: str, request_id: uuid.UUID, token: bytes) -> tuple[uuid.UUID, uuid.UUID]:
+        if not isinstance(request_id, uuid.UUID) or request_id.int == 0 or not isinstance(token, bytes) or len(token) != 32:
+            raise PairingRejected()
+        token_digest = hashlib.sha256(token).digest()
+        result: tuple[uuid.UUID, uuid.UUID] | None = None
+        with self._tx(tenant, owner) as conn:
+            row = conn.execute(
+                "SELECT id, identity_id, device_id, token_digest, public_key, binding_digest, state,"
+                " wss_consumed_at, expires_at <= clock_timestamp() AS expired"
+                " FROM agent.device_pairing_requests"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s FOR UPDATE",
+                (tenant, owner, str(request_id)),
+            ).fetchone()
+            if (
+                row is None
+                or row["expired"]
+                or row["wss_consumed_at"] is not None
+                or row["state"] not in ("APPROVED", "CONSUMED")
+                or not hmac.compare_digest(bytes(row["token_digest"]), token_digest)
+                or row["public_key"] is None
+                or row["binding_digest"] is None
+            ):
+                raise PairingRejected()
+
+            identity = conn.execute(
+                "SELECT id, device_id, public_key, binding_digest, revoked, emergency_stopped"
+                " FROM agent.device_identities"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND device_id=%s FOR UPDATE",
+                (tenant, owner, str(row["device_id"])),
+            ).fetchone()
+            if (
+                identity is None
+                or identity["revoked"]
+                or identity["emergency_stopped"]
+                or identity["public_key"] is None
+                or identity["binding_digest"] is None
+                or not hmac.compare_digest(bytes(identity["public_key"]), bytes(row["public_key"]))
+                or not hmac.compare_digest(bytes(identity["binding_digest"]), bytes(row["binding_digest"]))
+            ):
+                raise PairingRejected()
+
+            conn.execute(
+                "UPDATE agent.device_pairing_requests"
+                " SET state='CONSUMED', consumed_at=COALESCE(consumed_at, now()), wss_consumed_at=now()"
+                " WHERE tenant_id=%s AND id=%s",
+                (tenant, str(request_id)),
+            )
+            ident_uuid = identity["id"] if isinstance(identity["id"], uuid.UUID) else uuid.UUID(str(identity["id"]))
+            dev_uuid = identity["device_id"] if isinstance(identity["device_id"], uuid.UUID) else uuid.UUID(str(identity["device_id"]))
+            result = (ident_uuid, dev_uuid)
+        if result is None:
+            raise PairingRejected()
+        return result

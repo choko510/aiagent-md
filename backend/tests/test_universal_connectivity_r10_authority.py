@@ -638,13 +638,19 @@ def test_r10_05_compose_device_gateway_default_off_and_opt_in_wiring() -> None:
     env = svc["environment"]
     assert env["AIAGENT_DEVICE_ENABLED"] == "${AIAGENT_DEVICE_ENABLED:-0}"
     assert env["AIAGENT_DEVICE_REAL_DRIVERS_ENABLED"] == "${AIAGENT_DEVICE_REAL_DRIVERS_ENABLED:-0}"
-    assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE" in env
+    assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE" not in env
     assert "AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE" in env
     assert "AIAGENT_DEVICE_TRUSTED_EDGE_PROXY" in env
     assert "AIAGENT_TRUSTED_PROXY_CIDRS" in env
     assert "AIAGENT_DEVICE_TLS_CERT_FILE" in env
     assert "AIAGENT_DEVICE_TLS_KEY_FILE" in env
-    assert "device_control_signing_key" in svc["secrets"]
+    assert "device_control_signing_key" not in svc["secrets"]
+    tg_svc = doc["services"]["tool-gateway"]
+    assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE" in tg_svc["environment"]
+    assert "device_control_signing_key" in tg_svc["secrets"]
+    api_svc = doc["services"]["api"]
+    assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE" not in api_svc["environment"]
+    assert "device_control_signing_key" not in api_svc["secrets"]
     assert "device_control_signing_key" in doc["secrets"]
 
 

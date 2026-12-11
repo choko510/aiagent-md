@@ -192,6 +192,30 @@ else
   write_secret_file sentinel_rpc_keys "tool_gateway=$TS,api=$API_SENTINEL"
 fi
 
+# 3b. Device Gateway caller-scoped RPC keys & Ed25519 control signing key (R11-02)
+if [ -f "$D/api_device_rpc_key" ]; then
+  PRESERVED=$((PRESERVED + 1))
+else
+  write_secret_file api_device_rpc_key "$(r)"
+fi
+if [ -f "$D/tool_device_rpc_key" ]; then
+  PRESERVED=$((PRESERVED + 1))
+else
+  write_secret_file tool_device_rpc_key "$(r)"
+fi
+if [ -f "$D/device_gateway_rpc_keys" ]; then
+  PRESERVED=$((PRESERVED + 1))
+else
+  TG_DEV=$(read_existing_or_fail tool_device_rpc_key)
+  API_DEV=$(read_existing_or_fail api_device_rpc_key)
+  write_secret_file device_gateway_rpc_keys "tool_gateway=$TG_DEV,api=$API_DEV"
+fi
+if [ -f "$D/device_control_signing_key" ]; then
+  PRESERVED=$((PRESERVED + 1))
+else
+  write_secret_file device_control_signing_key "$(r)"
+fi
+
 if [ -f "$D/egress_model_token" ]; then
   PRESERVED=$((PRESERVED + 1))
 else

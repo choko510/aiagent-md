@@ -13,6 +13,10 @@ on:
       - "backend/tools/**"
       - "backend/tests/test_docker_first_*.py"
       - "backend/tests/test_docker_prod_e2e_harness.py"
+      - "backend/tests/test_r11_production_deployment_wiring.py"
+      - "backend/device_gateway/**"
+      - "backend/packages/api/src/aiagent_api/**"
+      - "backend/packages/gateways/src/aiagent_gateways/**"
       - "docs/10-infrastructure/docker-first/**"
       - ".github/workflows/docker-first-ci.yml"
   workflow_dispatch:
@@ -71,11 +75,14 @@ jobs:
             tools/docker_compose_bench.py \
             tools/docker_prod_e2e.py \
             tools/docker_installer_e2e.py \
+            tools/docker_universal_connectivity_e2e.py \
             tools/mock_llm_provider.py \
             tests/test_docker_first_security.py \
             tests/test_docker_first_optimization.py \
             tests/test_docker_first_platform_ops.py \
-            tests/test_docker_prod_e2e_harness.py
+            tests/test_docker_prod_e2e_harness.py \
+            tests/test_r11_production_deployment_wiring.py \
+            tests/test_r11_production_deployment_wiring.py
       - name: Run Docker-first, Security, Ops, Migration & Regression Tests
         working-directory: backend
         env:
@@ -118,6 +125,9 @@ jobs:
           docker compose -f compose.yaml -f compose.kvm-legacy.yaml config --quiet
           docker compose -f compose.yaml -f compose.dev.yaml config --quiet
           docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.prod-e2e.test.yaml config --quiet
+          docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.edge-l7.yaml config --quiet
+          docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.edge-l7.yaml -f compose.device-gateway.yaml --profile device config --quiet
+          docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.edge-l7.yaml -f ../ingress/cloudflare-tunnel/compose.cloudflared.yaml --profile cloudflare config --quiet
       - name: Validate seccomp-cell.json & install.sh dry-run
         run: |
           python3 -m json.tool deploy/docker/seccomp-cell.json >/dev/null
@@ -139,7 +149,7 @@ jobs:
       - name: Allow unprivileged user namespaces for cell netns (Ubuntu 24.04 AppArmor)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: docker/setup-buildx-action@v3
-      - name: Build & Entrypoint-Verify All 7 Images (api, runtime, gateways, sentinel, migrate, cell, all)
+      - name: Build & Entrypoint-Verify All 8 Images (api, runtime, gateways, device-gateway, sentinel, migrate, cell, all)
         run: |
           TAG=ci AIAGENT_IMAGE_PREFIX=aiagent sh deploy/docker/build.sh --all --verify-entrypoints
           docker images --format "table {{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}" | grep "^aiagent/"
@@ -161,6 +171,16 @@ jobs:
             --port 18081 \
             --out /tmp/r2-05-installer-e2e-report.json
           cat /tmp/r2-05-installer-e2e-report.json
+      - name: Run Real Distribution Universal Connectivity E2E & core-2g Device Gateway Benchmark (R11-06 / R11-07)
+        run: |
+          backend/.venv/bin/python backend/tools/docker_universal_connectivity_e2e.py \
+            --image-prefix aiagent \
+            --tag ci \
+            --port 18082 \
+            --out /tmp/r11-product-e2e-report.json \
+            --bench-out /tmp/r11-resource-benchmark.json
+          cat /tmp/r11-product-e2e-report.json
+          cat /tmp/r11-resource-benchmark.json
       - name: Run Real Full-Stack Docker Compose Mixed-Workload Benchmark (R1-07 / R2-06)
         run: |
           sudo sh deploy/scripts/gen-secrets.sh
@@ -188,6 +208,8 @@ jobs:
             /tmp/r1-04-prod-e2e-report.json
             /tmp/r2-05-installer-e2e-report.json
             /tmp/r1-07-compose-bench.json
+            /tmp/r11-product-e2e-report.json
+            /tmp/r11-resource-benchmark.json
           if-no-files-found: warn
 
   docker-first-build-arm64:
@@ -202,5 +224,11 @@ jobs:
           docker buildx build --platform linux/arm64 \
             -f deploy/docker/Dockerfile --target runtime-base \
             --build-arg PACKAGES="aiagent-core" --build-arg INSTALL_BROWSER=0 \
+            --output type=cacheonly \
+            .
+      - name: Verify linux/arm64 build for aiagent/device-gateway (R11-01, push=false)
+        run: |
+          docker buildx build --platform linux/arm64 \
+            -f deploy/docker/Dockerfile.device-gateway \
             --output type=cacheonly \
             .

@@ -411,8 +411,9 @@ def evaluate_device_production_gates(
     rpc_keys_override: Mapping[str, bytes] | None = None,
     trusted_edge_proxy_override: bool | None = None,
     trusted_proxy_cidrs_override: str | list[str] | tuple[str, ...] | None = None,
+    service_role: Literal["all", "api", "tool_gateway", "device_gateway"] = "all",
 ) -> DeviceProductionGateStatus:
-    """Evaluate all R6/R10 production activation gates fail-closed."""
+    """Evaluate all R6/R10/R11 production activation gates fail-closed with per-service secret scoping."""
     e = env if env is not None else os.environ
     eff_profile = (profile if profile is not None else e.get("AIAGENT_PROFILE", "development")).strip().lower()
 
@@ -424,7 +425,13 @@ def evaluate_device_production_gates(
     )
     gateway_endpoint_valid = is_valid_gateway_endpoint(endpoint_val)
 
-    required_rpc_callers = {"tool_gateway", "api"}
+    if service_role == "api":
+        required_rpc_callers = {"api"}
+    elif service_role == "tool_gateway":
+        required_rpc_callers = {"tool_gateway"}
+    else:
+        required_rpc_callers = {"tool_gateway", "api"}
+
     if rpc_keys_override is not None:
         gateway_rpc_key_valid = required_rpc_callers.issubset(rpc_keys_override.keys()) and all(
             k in ALLOWED_RPC_CALLERS and isinstance(v, bytes) and len(v) >= 32 for k, v in rpc_keys_override.items()
@@ -436,10 +443,22 @@ def evaluate_device_production_gates(
         except RpcKeyConfigError:
             gateway_rpc_key_valid = False
 
-    try:
-        control_signing_key_valid = resolve_control_signing_key(env=e, required=True) is not None
-    except SigningKeyConfigError:
-        control_signing_key_valid = False
+    requires_signing_key = service_role in ("all", "tool_gateway")
+    has_signing_key_env = bool(
+        e.get("AIAGENT_DEVICE_CONTROL_SIGNING_KEY", "").strip()
+        or e.get("AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE", "").strip()
+    )
+    misplaced_secrets: list[str] = []
+    if (service_role == "device_gateway" and has_signing_key_env) or (service_role == "api" and is_truthy(e.get("AIAGENT_DEVICE_STRICT_SECRET_SCOPING", "0")) and has_signing_key_env):
+        misplaced_secrets.append("MISPLACED_SECRET:AIAGENT_DEVICE_CONTROL_SIGNING_KEY")
+
+    if requires_signing_key:
+        try:
+            control_signing_key_valid = resolve_control_signing_key(env=e, required=True) is not None
+        except SigningKeyConfigError:
+            control_signing_key_valid = False
+    else:
+        control_signing_key_valid = not misplaced_secrets
 
     if require_signed_receipt is not None:
         signed_receipt_ok = bool(require_signed_receipt)
@@ -486,8 +505,10 @@ def evaluate_device_production_gates(
         remaining.append("AIAGENT_DEVICE_GATEWAY_ENDPOINT")
     if not gateway_rpc_key_valid:
         remaining.append("AIAGENT_DEVICE_GATEWAY_RPC_KEY")
-    if not control_signing_key_valid:
+    if requires_signing_key and not control_signing_key_valid:
         remaining.append("AIAGENT_DEVICE_CONTROL_SIGNING_KEY")
+    for ms in misplaced_secrets:
+        remaining.append(ms)
     if not signed_receipt_ok:
         remaining.append("REQUIRE_SIGNED_RECEIPT")
     if not transport_security_valid:

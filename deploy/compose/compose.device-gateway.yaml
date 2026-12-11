@@ -1,88 +1,112 @@
-# Opt-in Device Gateway Compose overlay (R1 / R6 / R10 / ADR-046)
-# Default OFF in production (`profiles: [device]`, `AIAGENT_DEVICE_ENABLED=${AIAGENT_DEVICE_ENABLED:-0}`).
-# Never published directly to host; reached exclusively via Universal L7 Edge on the internal `web` network.
+# Optional Device Gateway Production Overlay (R6, R11-01, R11-02).
+# Default OFF: requires explicit `--profile device`, `AIAGENT_DEVICE_ENABLED=1`,
+# `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1`, caller-scoped RPC keys, and Ed25519 control signing key.
 #
-# Production opt-in requires ALL R6/R10 gates simultaneously:
-#   1. AIAGENT_DEVICE_ENABLED=1 and AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1
-#   2. AIAGENT_DEVICE_GATEWAY_ENDPOINT + AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE (caller=hexkey,...)
-#   3. AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE (32-byte Ed25519 seed/PEM secret file)
-#      and AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT=1
-#   4. Either direct TLS (AIAGENT_DEVICE_TLS_CERT_FILE + AIAGENT_DEVICE_TLS_KEY_FILE)
-#      OR trusted L7 edge hop (AIAGENT_DEVICE_TRUSTED_EDGE_PROXY=1 + non-empty, non-/0 AIAGENT_TRUSTED_PROXY_CIDRS)
+# Secret isolation (R11-02):
+# - `device-gateway`: receives ONLY `relay_dsn`, `device_gateway_rpc_keys`, `attestation_verify_key`
+#   (NEVER receives `device_control_signing_key`, `api_dsn`, or `pg_superuser_password`).
+# - `api`: receives ONLY `api_device_rpc_key` (NEVER receives `tool_device_rpc_key` or `device_control_signing_key`).
+# - `tool-gateway`: receives ONLY `tool_device_rpc_key` + `device_control_signing_key`
+#   (NEVER receives `api_device_rpc_key` or `device_gateway_rpc_keys`).
 #
-# Usage (trusted L7 edge hop):
-#   AIAGENT_DEVICE_ENABLED=1 \
-#   AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1 \
-#   AIAGENT_DEVICE_TRUSTED_EDGE_PROXY=1 \
-#   AIAGENT_TRUSTED_PROXY_CIDRS=172.16.0.0/12 \
-#   docker compose \
-#     -f deploy/compose/compose.yaml \
-#     -f deploy/compose/compose.edge-l7.yaml \
-#     -f deploy/compose/compose.device-gateway.yaml \
-#     --profile device up -d
+# Usage:
+#   AIAGENT_DEVICE_ENABLED=1 AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1 \
+#     docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.edge-l7.yaml \
+#     -f deploy/compose/compose.device-gateway.yaml --profile device up -d
+
+secrets:
+  api_device_rpc_key:
+    file: ./secrets/api_device_rpc_key
+  tool_device_rpc_key:
+    file: ./secrets/tool_device_rpc_key
+  device_gateway_rpc_keys:
+    file: ./secrets/device_gateway_rpc_keys
+  device_control_signing_key:
+    file: ./secrets/device_control_signing_key
 
 services:
+  api:
+    secrets:
+      - api_device_rpc_key
+    environment:
+      AIAGENT_DEVICE_ENABLED: "${AIAGENT_DEVICE_ENABLED:-0}"
+      AIAGENT_DEVICE_REAL_DRIVERS_ENABLED: "${AIAGENT_DEVICE_REAL_DRIVERS_ENABLED:-0}"
+      AIAGENT_DEVICE_GATEWAY_ENDPOINT: "tcp:device-gateway:7104"
+      AIAGENT_DEVICE_GATEWAY_RPC_KEY_FILE: /run/secrets/api_device_rpc_key
+      AIAGENT_DEVICE_TRUSTED_EDGE_PROXY: "1"
+      AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT: "1"
+      AIAGENT_DEVICE_STRICT_SECRET_SCOPING: "1"
+
+  tool-gateway:
+    secrets:
+      - tool_device_rpc_key
+      - device_control_signing_key
+    environment:
+      AIAGENT_DEVICE_ENABLED: "${AIAGENT_DEVICE_ENABLED:-0}"
+      AIAGENT_DEVICE_REAL_DRIVERS_ENABLED: "${AIAGENT_DEVICE_REAL_DRIVERS_ENABLED:-0}"
+      AIAGENT_DEVICE_GATEWAY_ENDPOINT: "tcp:device-gateway:7104"
+      AIAGENT_DEVICE_GATEWAY_RPC_KEY_FILE: /run/secrets/tool_device_rpc_key
+      AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE: /run/secrets/device_control_signing_key
+      AIAGENT_DEVICE_TRUSTED_EDGE_PROXY: "1"
+      AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT: "1"
+
   device-gateway:
-    profiles: [device]
-    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/gateways:${TAG:-dev}
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/device-gateway:${TAG:-dev}
+    profiles: ["device"]
+    restart: unless-stopped
     read_only: true
     user: "10001:10001"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
-    stop_grace_period: 20s
-    networks: [db, web, rpc]
+    tmpfs: ["/tmp:size=32m,mode=1777"]
+    networks: [db, rpc, web]
     depends_on:
-      migrate: {condition: service_completed_successfully}
-      tool-gateway: {condition: service_healthy}
+      migrate:
+        condition: service_completed_successfully
     secrets:
-      - tool_gateway_dsn
+      - relay_dsn
       - device_gateway_rpc_keys
-      - device_control_signing_key
       - attestation_verify_key
-    environment:
-      AIAGENT_PROFILE: ${AIAGENT_PROFILE:-production}
-      AIAGENT_DEPLOYMENT_MODE: ${AIAGENT_DEPLOYMENT_MODE:-docker}
-      AIAGENT_ATTESTATION_DIR: /run/aiagent/attestation
-      AIAGENT_ATTESTATION_VERIFY_KEY_FILE: /run/secrets/attestation_verify_key
-      AIAGENT_DEPLOYMENT_IDENTITY: ${AIAGENT_DEPLOYMENT_IDENTITY:-}
-      AIAGENT_COMPOSE_PROJECT: ${AIAGENT_COMPOSE_PROJECT:-aiagent}
-      AIAGENT_EFFECTIVE_COMPOSE_SHA256: ${AIAGENT_EFFECTIVE_COMPOSE_SHA256:-}
-      AIAGENT_ENGINE_IDENTITY: ${AIAGENT_ENGINE_IDENTITY:-}
-      AIAGENT_MIN_ATTESTATION_GENERATION: ${AIAGENT_MIN_ATTESTATION_GENERATION:-1}
-      AIAGENT_DEVICE_ENABLED: ${AIAGENT_DEVICE_ENABLED:-0}
-      AIAGENT_DEVICE_REAL_DRIVERS_ENABLED: ${AIAGENT_DEVICE_REAL_DRIVERS_ENABLED:-0}
-      AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT: ${AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT:-1}
-      AIAGENT_DEVICE_WSS_HOST: 0.0.0.0
-      AIAGENT_DEVICE_WSS_PORT: "8443"
-      AIAGENT_DEVICE_ALLOW_NON_LOOPBACK: "1"
-      AIAGENT_DEVICE_GATEWAY_ENDPOINT: tcp:0.0.0.0:7104
-      AIAGENT_TOOL_GATEWAY_DSN_FILE: /run/secrets/tool_gateway_dsn
-      AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE: ${AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE:-/run/secrets/device_gateway_rpc_keys}
-      AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE: ${AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE:-/run/secrets/device_control_signing_key}
-      AIAGENT_DEVICE_TRUSTED_EDGE_PROXY: ${AIAGENT_DEVICE_TRUSTED_EDGE_PROXY:-0}
-      AIAGENT_TRUSTED_PROXY_CIDRS: ${AIAGENT_TRUSTED_PROXY_CIDRS:-}
-      AIAGENT_DEVICE_TLS_CERT_FILE: ${AIAGENT_DEVICE_TLS_CERT_FILE:-}
-      AIAGENT_DEVICE_TLS_KEY_FILE: ${AIAGENT_DEVICE_TLS_KEY_FILE:-}
     volumes:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
-      # Optional direct-TLS mount when terminating TLS inside device-gateway instead of L7 edge:
-      # - ${AIAGENT_DEVICE_TLS_HOST_DIR:-./tls/device-gateway}:/run/aiagent/tls:ro
-    tmpfs:
-      - "/tmp:size=32m,mode=1777"
-    command: ["python", "-m", "device_gateway.server"]
+    environment:
+      AIAGENT_PROFILE: "${AIAGENT_PROFILE:-production}"
+      AIAGENT_DEVICE_ENABLED: "${AIAGENT_DEVICE_ENABLED:-0}"
+      AIAGENT_DEVICE_REAL_DRIVERS_ENABLED: "${AIAGENT_DEVICE_REAL_DRIVERS_ENABLED:-0}"
+      AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT: "1"
+      AIAGENT_DEVICE_GATEWAY_DSN_FILE: /run/secrets/relay_dsn
+      AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE: /run/secrets/device_gateway_rpc_keys
+      AIAGENT_DEVICE_GATEWAY_ENDPOINT: "tcp:0.0.0.0:7104"
+      AIAGENT_DEVICE_WSS_HOST: "0.0.0.0"
+      AIAGENT_DEVICE_WSS_PORT: "8443"
+      AIAGENT_DEVICE_TRUSTED_EDGE_PROXY: "${AIAGENT_DEVICE_TRUSTED_EDGE_PROXY:-1}"
+      AIAGENT_DEVICE_TLS_CERT_FILE: "${AIAGENT_DEVICE_TLS_CERT_FILE:-}"
+      AIAGENT_DEVICE_TLS_KEY_FILE: "${AIAGENT_DEVICE_TLS_KEY_FILE:-}"
+      AIAGENT_TRUSTED_PROXY_CIDRS: "${AIAGENT_DEVICE_TRUSTED_PROXY_CIDRS:-172.30.241.10/32}"
+      AIAGENT_DEVICE_RESTORE_INCARNATION: "${AIAGENT_DEVICE_RESTORE_INCARNATION:-0}"
+      AIAGENT_DEVICE_MAX_CONNECTIONS: "${AIAGENT_DEVICE_MAX_CONNECTIONS:-32}"
+      AIAGENT_HEALTH_HOST: "0.0.0.0"
+      AIAGENT_HEALTH_PORT: "9100"
+      AIAGENT_DOCKER_ISOLATION_REQUIRED: "${AIAGENT_DOCKER_ISOLATION_REQUIRED:-1}"
+      AIAGENT_ISOLATION_ATTESTATION_FILE: /run/aiagent/attestation/isolation.json
+      AIAGENT_ATTESTATION_VERIFY_KEY_FILE: /run/secrets/attestation_verify_key
+      AIAGENT_ENGINE_IDENTITY: "${AIAGENT_ENGINE_IDENTITY:-}"
+      AIAGENT_EFFECTIVE_COMPOSE_SHA256: "${AIAGENT_EFFECTIVE_COMPOSE_SHA256:-}"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128m
+          pids: 128
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8443), timeout=3).close()"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:9100/readyz', timeout=3); assert r.status == 200",
+        ]
       interval: 15s
       timeout: 5s
       retries: 6
-      start_period: 15s
-    deploy:
-      resources:
-        limits: {cpus: "0.25", memory: 128m, pids: 64}
-
-secrets:
-  device_gateway_rpc_keys:
-    file: ${AIAGENT_DEVICE_GATEWAY_RPC_KEYS_HOST_FILE:-./secrets/device_gateway_rpc_keys}
-  device_control_signing_key:
-    file: ${AIAGENT_DEVICE_CONTROL_SIGNING_KEY_HOST_FILE:-./secrets/device_control_signing_key}
+      start_period: 10s

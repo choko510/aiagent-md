@@ -1,36 +1,51 @@
-# Optional Cloudflare Named Tunnel sidecar for aiagent-md (R2 / ADR-046)
-# - Strictly opt-in via `profiles: [cloudflare]`; does NOT modify core services.
-# - Connects outbound to Cloudflare Edge and forwards traffic to `edge:8080` on the `edge` network.
-# - Never uses Cloudflare Quick Tunnels (`trycloudflare.com`), which lack SSE support and rotate hostnames.
-# - Never exposes DB, RPC, or Sandbox networks; holds only the tunnel connector token.
+# Optional Cloudflare Named Tunnel Sidecar Overlay (R2-02, R11-04).
+# Default OFF: requires explicit `--profile cloudflare` and `CLOUDFLARED_TUNNEL_TOKEN` secret.
+# NEVER uses ephemeral Quick Tunnels (trycloudflare.com does not support SSE).
+#
+# Security topology:
+# - `cloudflared` attaches ONLY to the dedicated `ingress_proxy` network at pinned IP 172.30.242.10
+#   (matching `AIAGENT_EDGE_TRUSTED_PROXY_CIDR=172.30.242.10/32` on `edge`).
+# - No direct access to `db`, `rpc`, `sandbox-rpc`, or `web` networks.
 #
 # Usage:
-#   export AIAGENT_PUBLIC_ORIGIN="https://ai.example.com"
-#   export AIAGENT_INGRESS_MODE="cloudflare_tunnel"
-#   export TUNNEL_TOKEN="<your-cloudflare-named-tunnel-token>"
 #   docker compose \
 #     -f deploy/compose/compose.yaml \
 #     -f deploy/compose/compose.edge-l7.yaml \
 #     -f deploy/ingress/cloudflare-tunnel/compose.cloudflared.yaml \
 #     --profile cloudflare up -d
 
+secrets:
+  cloudflared_tunnel_token:
+    file: ${AIAGENT_CLOUDFLARED_TOKEN_FILE:-../../compose/secrets/cloudflared_tunnel_token}
+
 services:
   cloudflared:
-    profiles: [cloudflare]
-    image: ${AIAGENT_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    image: ${AIAGENT_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.4.0}
+    profiles: ["cloudflare"]
+    restart: unless-stopped
     read_only: true
     user: "65532:65532"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
-    stop_grace_period: 15s
-    networks: [edge]
+    networks:
+      ingress_proxy:
+        ipv4_address: ${AIAGENT_CLOUDFLARED_IP:-172.30.242.10}
     depends_on:
-      edge: {condition: service_healthy}
-    environment:
-      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?Set TUNNEL_TOKEN for Cloudflare Named Tunnel}
-      NO_AUTOUPDATE: "true"
-    command: ["tunnel", "--no-autoupdate", "run"]
+      edge:
+        condition: service_healthy
+    secrets: [cloudflared_tunnel_token]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        TOKEN="$$(cat /run/secrets/cloudflared_tunnel_token | tr -d '\r\n')"
+        if [ -z "$$TOKEN" ]; then
+          echo "cloudflared_tunnel_token secret is empty; refusing to start" >&2
+          exit 2
+        fi
+        exec cloudflared tunnel --no-autoupdate --protocol http2 run --token "$$TOKEN"
     deploy:
       resources:
-        limits: {cpus: "0.25", memory: 64m, pids: 64}
+        limits:
+          cpus: "0.25"
+          memory: 96m
+          pids: 64

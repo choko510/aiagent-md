@@ -411,6 +411,12 @@ def validate_host_header(
     pub = public_origin if public_origin is not None else config.public_origin(env)
     allowed = config.allowed_hosts(env)
     if not pub and not allowed:
+        e = os.environ if env is None else env
+        explicit_mode = (e.get("AIAGENT_INGRESS_MODE") or "").strip().lower()
+        if explicit_mode == "local_only":
+            local_allowed = _INTERNAL_HEALTH_HOSTS | {"testserver", "testclient"}
+            if eff.host not in local_allowed:
+                return False, "LOCAL_ONLY_EXTERNAL_HOST_BLOCKED"
         return True, None
 
     if pub:

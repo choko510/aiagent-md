@@ -87,19 +87,10 @@ class _FakeConn:
             return _FakeResult([])
 
         if "INSERT INTO agent.device_pairing_requests" in q:
-            (
-                tid,
-                pid,
-                uid,
-                wid,
-                ident_id,
-                dev_id,
-                dname,
-                origin,
-                tok_dig,
-                nonce,
-                expires_at,
-            ) = params
+            if len(params) == 12:
+                tid, pid, uid, wid, ident_id, dev_id, dname, origin, tok_dig, nonce, _issued_at, expires_at = params
+            else:
+                tid, pid, uid, wid, ident_id, dev_id, dname, origin, tok_dig, nonce, expires_at = params
             self._db.pairings[str(pid)] = {
                 "tenant_id": str(tid),
                 "id": str(pid),
