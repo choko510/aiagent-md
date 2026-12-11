@@ -57,6 +57,16 @@ on:
         required: false
         default: false
         type: boolean
+      run_soak_60m:
+        description: "Run R12-06 60-minute integrated soak test (PG15 + FastAPI + Rust/WASM + Chromium + SSE/WS/IPC)"
+        required: false
+        default: false
+        type: boolean
+      soak_duration_minutes:
+        description: "Duration in minutes for the R12-06 soak test"
+        required: false
+        default: "60"
+        type: string
 
 permissions:
   contents: read
@@ -609,3 +619,66 @@ jobs:
           name: rust-ios-artifact-sizes-${{ github.sha }}
           path: client/dist/ios-artifact-sizes.json
           if-no-files-found: error
+
+  soak-60m:
+    name: R12-06 60-Minute Integrated Soak Test (Opt-in / Dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_soak_60m == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pw
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+      - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
+        run: |
+          curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C /tmp
+          sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+      - name: Build Runnable Rust/WASM Bundle
+        working-directory: client
+        run: |
+          bash -n scripts/build-web-wasm.sh
+          ./scripts/build-web-wasm.sh --out-dir dist/rust-web
+          test -f dist/rust-web/pkg/client_app_web.js
+          test -f dist/rust-web/pkg/client_app_web_bg.wasm
+      - name: Run R12-06 Integrated Soak Test (PG15 + FastAPI + Rust/WASM + Chromium + SSE/WS/IPC)
+        working-directory: backend
+        env:
+          CI: "true"
+          AIAGENT_TEST_PG_URL: "postgresql://postgres:pw@127.0.0.1:5432/postgres"
+          AIAGENT_RUST_WEB_DIST_DIR: "../client/dist/rust-web"
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv sync --frozen
+          uv run playwright install chromium --with-deps
+          uv run python scripts/run_r12_soak_60m.py \
+            --duration-minutes "${{ inputs.soak_duration_minutes || '60' }}" \
+            --output-json /tmp/r12-soak-60m.json
+      - name: Upload R12-06 Soak JSON Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r12-soak-60m-report
+          path: /tmp/r12-soak-60m.json
+          if-no-files-found: warn

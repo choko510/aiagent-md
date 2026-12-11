@@ -1542,6 +1542,13 @@ impl DevicePanelState {
             .unwrap_or_default()
     }
 
+    /// Returns `true` when the Windows Named Pipe IPC worker thread is currently active.
+    #[cfg(target_os = "windows")]
+    #[must_use]
+    pub fn has_active_windows_worker(&self) -> bool {
+        self.windows_worker.is_some()
+    }
+
     /// Notifies the local daemon over IPC that the desktop UI window is closing (R11-02/R11-06).
     pub fn notify_ui_closing(&mut self, ui_instance_id: &str, keep_in_tray: bool) {
         #[cfg(target_os = "windows")]

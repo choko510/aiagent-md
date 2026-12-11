@@ -75,6 +75,8 @@ jobs:
           -p aiagent-device-service
           -p client-app-desktop
           --all-targets --locked -- -D warnings
+      - name: Build aiagent-device.exe for desktop integration tests
+        run: cargo build -p aiagent-device-service --bin aiagent-device --locked
       - name: Windows Device Agent, IPC Bridge & Desktop unit/mock tests
         run: >-
           cargo test
@@ -204,6 +206,15 @@ jobs:
             Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "AiAgentDeviceService" -ErrorAction SilentlyContinue
             if (Test-Path $TempRoot) { Remove-Item -Path $TempRoot -Recurse -Force -ErrorAction SilentlyContinue }
           }
+      - name: R12-04 Windows Real-Process Product E2E (client-app-desktop <-> aiagent-device.exe)
+        working-directory: .
+        shell: pwsh
+        env:
+          AIAGENT_DEVICE_EXE: ${{ github.workspace }}\client\dist\aiagent-windows-x86_64\aiagent-device.exe
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --manifest-path client/Cargo.toml -p client-app-desktop --test r12_windows_real_process_e2e --locked -- --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Emit Windows artifact sizes JSON
         shell: pwsh
         run: |

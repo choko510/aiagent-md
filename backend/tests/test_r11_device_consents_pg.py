@@ -111,9 +111,7 @@ def test_r11_05_migration_0068_up_down_up_idempotency(pg: PgEnv) -> None:
         assert migrate.up(env.owner) == []
         with connect(env.owner) as c:
             migrate.check_compatible(c)
-            row = c.execute(
-                "SELECT version, name FROM aiagent_meta.schema_migrations WHERE version = 68"
-            ).fetchone()
+            row = c.execute("SELECT version, name FROM aiagent_meta.schema_migrations WHERE version = 68").fetchone()
             assert row is not None
             assert int(row["version"]) == 68
             assert str(row["name"]) == "device_consents_workspace_read_native"
@@ -323,8 +321,7 @@ def test_r11_05_native_readonly_consent_grant_permit_e2e_real_pg(
     # Confirm dispatch row was persisted and finalized in real PostgreSQL.
     with dbs["tool_gateway"].tx(tenant=tenant["tenantId"]) as c:
         drow = c.execute(
-            "SELECT status, receipt_ref, result_json FROM agent.device_dispatches"
-            " WHERE tenant_id=%s AND id=%s",
+            "SELECT status, receipt_ref, result_json FROM agent.device_dispatches WHERE tenant_id=%s AND id=%s",
             (tenant["tenantId"], env["dispatchId"]),
         ).fetchone()
     assert drow is not None
