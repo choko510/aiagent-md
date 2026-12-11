@@ -498,10 +498,11 @@ async def _run_rust_client_flow(
             headers={"Authorization": auth_hdrs["Authorization"]},
         )
         dev_json = json.loads(body_dev) if code_dev == 200 else {}
+        dev_obj = dev_json.get("device") or {}
         record_fn(
             "step_09_heartbeat_and_online_status",
-            code_dev == 200 and dev_json.get("status") == "ACTIVE",
-            {"status": dev_json.get("status"), "deviceId": device_id},
+            code_dev == 200 and dev_obj.get("online") is True and dev_obj.get("revoked") is False,
+            {"online": dev_obj.get("online"), "revoked": dev_obj.get("revoked"), "deviceId": device_id},
         )
 
         # Grant real device consent via API before Tool Gateway dispatch
@@ -526,10 +527,10 @@ async def _run_rust_client_flow(
         api_esc_script = (
             "import asyncio, json, os\n"
             "from pathlib import Path\n"
-            "from aiagent_core.rpc import Endpoint, RpcClient\n"
+            "from aiagent_core.rpc import RpcClient\n"
             "async def main():\n"
             "  key = bytes.fromhex(Path('/run/secrets/api_device_rpc_key').read_text().strip())\n"
-            "  cli = RpcClient(Endpoint(os.environ['AIAGENT_DEVICE_GATEWAY_ENDPOINT']), 'api', key)\n"
+            "  cli = RpcClient(os.environ['AIAGENT_DEVICE_GATEWAY_ENDPOINT'], 'api', key)\n"
             "  try:\n"
             "    await cli.call('device.dispatch', {'tenantId': 't', 'ownerUserId': 'u', 'deviceId': 'd', 'envelope': {}})\n"
             "    print(json.dumps({'rejected': False}))\n"
@@ -540,7 +541,7 @@ async def _run_rust_client_flow(
         esc_res = _run(["docker", "exec", api_cid, "python", "-c", api_esc_script])
         esc_json = json.loads(esc_res.stdout.strip().splitlines()[-1])
 
-        # Create a real task via live API to obtain an authentic DB-backed task_id / run_id / lease claim
+        # Create a real task via live API to obtain an authentic DB-backed task_id / run_id
         code_task, _, body_task = _http_request(
             f"{api_base}/v1/tasks",
             method="POST",
@@ -549,11 +550,27 @@ async def _run_rust_client_flow(
         )
         if code_task not in (200, 201):
             raise RuntimeError(f"POST /v1/tasks failed ({code_task}): {body_task}")
-        task_id = str(json.loads(body_task)["id"])
+        task_resp = json.loads(body_task)
+        task_id = str(task_resp.get("taskId") or task_resp["id"])
+        run_id = str(task_resp["runId"])
+        worker_ref = "r11-e2e-worker"
+        lease_epoch = 99
 
-        # Wait briefly for runtime claim or acquire real control claim in tool-gateway using real DB
+        # Claim the active run lease on real PostgreSQL so tool-gateway runs with its least-privilege DSN
+        lease_sql = (
+            f"UPDATE agent.runs SET status_code='RUNNING', lease_epoch={lease_epoch}, "
+            f"lease_owner_ref='{worker_ref}', lease_expires_at=clock_timestamp() + make_interval(mins => 5), "
+            f"cancel_requested=false, pause_requested=false "
+            f"WHERE tenant_id='{tenant_info['tenantId']}' AND id='{run_id}' AND task_id='{task_id}'; "
+            "SELECT restore_incarnation FROM agent.schema_control LIMIT 1;"
+        )
+        lease_out = _run(
+            ["docker", "exec", pg_cid, "psql", "-U", "postgres", "-d", "aiagent", "-tAc", lease_sql]
+        ).stdout.strip().splitlines()
+        restore_incarnation = int(lease_out[-1].strip()) if lease_out else 0
+
         tg_dispatch_script = (
-            "import asyncio, json, os\n"
+            "import asyncio, json\n"
             "from aiagent_core import control\n"
             "from aiagent_core.db import Database\n"
             "from aiagent_domain import uuid7\n"
@@ -570,26 +587,16 @@ async def _run_rust_client_flow(
             f"  owner_id = {tenant_info['userId']!r}\n"
             f"  ws_id = {tenant_info['workspaceId']!r}\n"
             f"  task_id = {task_id!r}\n"
+            f"  run_id = {run_id!r}\n"
+            f"  worker_ref = {worker_ref!r}\n"
+            f"  lease_epoch = {lease_epoch}\n"
+            f"  restore_incarnation = {restore_incarnation}\n"
             f"  device_id = {device_id!r}\n"
-            "  with db.tx(tenant=tenant_id) as c:\n"
-            "    row = c.execute(\n"
-            "      'SELECT id, owner_user_id, goal_revision, lease_epoch, lease_owner, active_run_id '\n"
-            "      'FROM agent.tasks WHERE tenant_id=%s AND id=%s', (tenant_id, task_id)\n"
-            "    ).fetchone()\n"
-            "    assert row is not None, 'task not found'\n"
-            "    run_id = str(row['active_run_id'] or uuid7())\n"
-            "    worker_ref = str(row['lease_owner'] or f'r11-e2e-worker-{uuid7()[:8]}')\n"
-            "    lease_epoch = int(row['lease_epoch'] or 1)\n"
-            "    if not row['active_run_id'] or not row['lease_owner']:\n"
-            "      c.execute(\n"
-            "        'UPDATE agent.tasks SET active_run_id=%s, lease_owner=%s, lease_epoch=%s, lease_expires_at=now() + interval '5 minutes' '\n"
-            "        'WHERE tenant_id=%s AND id=%s', (run_id, worker_ref, lease_epoch, tenant_id, task_id)\n"
-            "      )\n"
-            "    claim = control.Claim(\n"
-            "      tenant_id=tenant_id, task_id=task_id, owner_user_id=owner_id,\n"
-            "      run_id=run_id, lease_epoch=lease_epoch, goal_revision=int(row['goal_revision']),\n"
-            "      worker_ref=worker_ref, restore_incarnation=0,\n"
-            "    )\n"
+            "  claim = control.Claim(\n"
+            "    tenant_id=tenant_id, task_id=task_id, owner_user_id=owner_id,\n"
+            "    run_id=run_id, lease_epoch=lease_epoch, goal_revision=1,\n"
+            "    worker_ref=worker_ref, restore_incarnation=restore_incarnation,\n"
+            "  )\n"
             "  args = {'deviceId': device_id, 'operation': 'native_read_file', 'workspaceId': ws_id, 'nativePayload': {'op': 'read_file', 'path': 'hello.txt'}}\n"
             "  bound = dev_exec.bind_request('device_inspect_readonly', args, claim=claim)\n"
             "  intent_id = uuid7()\n"
@@ -597,7 +604,7 @@ async def _run_rust_client_flow(
             "  dev_exec.context[effect_key] = {\n"
             "    'tenant_id': tenant_id, 'task_id': task_id, 'owner_user_id': owner_id,\n"
             "    'run_id': claim.run_id, 'lease_epoch': claim.lease_epoch, 'goal_revision': claim.goal_revision,\n"
-            "    'worker_ref': claim.worker_ref, 'restore_incarnation': 0,\n"
+            "    'worker_ref': claim.worker_ref, 'restore_incarnation': restore_incarnation,\n"
             "    'intent_id': intent_id, 'attempt_id': uuid7(), 'bound_form': bound,\n"
             "  }\n"
             "  res = await dev_exec.execute(effect_key, args, permit=None)\n"
@@ -645,10 +652,10 @@ async def _run_rust_client_flow(
         disc_script = (
             "import asyncio, json, os\n"
             "from pathlib import Path\n"
-            "from aiagent_core.rpc import Endpoint, RpcClient\n"
+            "from aiagent_core.rpc import RpcClient\n"
             "async def main():\n"
             "  key = bytes.fromhex(Path('/run/secrets/api_device_rpc_key').read_text().strip())\n"
-            "  cli = RpcClient(Endpoint(os.environ['AIAGENT_DEVICE_GATEWAY_ENDPOINT']), 'api', key)\n"
+            "  cli = RpcClient(os.environ['AIAGENT_DEVICE_GATEWAY_ENDPOINT'], 'api', key)\n"
             f"  res = await cli.call('device.disconnect', {{'tenantId': {tenant_info['tenantId']!r}, 'ownerUserId': {tenant_info['userId']!r}, 'deviceId': {device_id!r}}})\n"
             "  print(json.dumps(res))\n"
             "asyncio.run(main())\n"
@@ -664,17 +671,27 @@ async def _run_rust_client_flow(
         )
 
         # Step 13: Real Emergency Stop (`POST /v1/devices/{id}/emergency-stop`)
-        code_stop, _, _body_stop = _http_request(
+        code_stop, _, body_stop = _http_request(
             f"{api_base}/v1/devices/{device_id}/emergency-stop",
             method="POST",
             headers=auth_hdrs,
             body=b"{}",
         )
-        stop_evt = await _read_event("REMOTE_CONTROL", timeout_s=15.0)
+        stop_json = json.loads(body_stop) if code_stop == 200 else {}
+        stop_dev = stop_json.get("device") or {}
+        stop_gw = stop_json.get("gatewayDisconnect") or {}
+        stop_evt = await _read_event("DISCONNECTED", timeout_s=15.0)
         record_fn(
             "step_13_emergency_stop",
-            code_stop == 200 and stop_evt.get("action") == "STOP",
-            {"status": code_stop, "rustEvent": stop_evt},
+            code_stop == 200
+            and stop_dev.get("emergencyStopped") is True
+            and stop_gw.get("disconnected") is True,
+            {
+                "status": code_stop,
+                "emergencyStopped": stop_dev.get("emergencyStopped"),
+                "gatewayDisconnect": stop_gw,
+                "rustEvent": stop_evt,
+            },
         )
 
         # Step 14: Real Revoke (`POST /v1/devices/{id}/revoke`)
@@ -685,10 +702,11 @@ async def _run_rust_client_flow(
             body=b"{}",
         )
         rev_json = json.loads(body_rev) if code_rev == 200 else {}
+        rev_dev = rev_json.get("device") or {}
         record_fn(
             "step_14_device_revoke",
-            code_rev == 200 and rev_json.get("status") == "REVOKED",
-            {"status": code_rev, "deviceStatus": rev_json.get("status")},
+            code_rev == 200 and rev_dev.get("revoked") is True,
+            {"status": code_rev, "revoked": rev_dev.get("revoked")},
         )
 
         return {"deviceId": device_id, "toolIntentId": intent_id}
@@ -1115,6 +1133,8 @@ def main() -> int:
             engine_identity=engine_id,
             effective_compose_sha=eff_compose_sha,
             compose_files=compose_full_files,
+            env=env_on,
+            profiles=("device",),
             generation=2,
         )
 
@@ -1333,10 +1353,10 @@ def main() -> int:
         rpc_exp_script = (
             "import asyncio, json, os\n"
             "from pathlib import Path\n"
-            "from aiagent_core.rpc import Endpoint, RpcClient\n"
+            "from aiagent_core.rpc import RpcClient\n"
             "async def main():\n"
             "  key = bytes.fromhex(Path('/run/secrets/tool_device_rpc_key').read_text().strip())\n"
-            "  cli = RpcClient(Endpoint(os.environ['AIAGENT_DEVICE_GATEWAY_ENDPOINT']), 'tool_gateway', key)\n"
+            "  cli = RpcClient(os.environ['AIAGENT_DEVICE_GATEWAY_ENDPOINT'], 'tool_gateway', key)\n"
             "  res = await cli.call('device.dispatch', {'tenantId': 't', 'ownerUserId': 'u', 'deviceId': 'd', 'envelope': {}})\n"
             "  print(json.dumps(res))\n"
             "asyncio.run(main())\n"
@@ -1407,10 +1427,10 @@ def main() -> int:
         gw_down_script = (
             "import asyncio, json, os\n"
             "from pathlib import Path\n"
-            "from aiagent_core.rpc import Endpoint, RpcClient\n"
+            "from aiagent_core.rpc import RpcClient\n"
             "async def main():\n"
             "  key = bytes.fromhex(Path('/run/secrets/tool_device_rpc_key').read_text().strip())\n"
-            "  cli = RpcClient(Endpoint(os.environ['AIAGENT_DEVICE_GATEWAY_ENDPOINT']), 'tool_gateway', key)\n"
+            "  cli = RpcClient(os.environ['AIAGENT_DEVICE_GATEWAY_ENDPOINT'], 'tool_gateway', key)\n"
             "  try:\n"
             "    await cli.call('device.is_online', {'tenantId': 't', 'ownerUserId': 'u', 'deviceId': 'd'})\n"
             "    print(json.dumps({'failedClosed': False}))\n"
