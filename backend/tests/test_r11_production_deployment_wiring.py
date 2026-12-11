@@ -162,7 +162,7 @@ def test_r11_02_compose_secret_isolation_and_gen_secrets_idempotency(tmp_path: P
 
 def test_r11_02_misplaced_secret_and_attestation_negative_gates(tmp_path: Path) -> None:
     _ensure_device_gateway_importable()
-    from device_gateway.server import verify_production_isolation_attestation
+    from device_gateway.attestation import verify_production_isolation_attestation
 
     rpc_file = tmp_path / "rpc_key"
     rpc_file.write_text("aa" * 32, encoding="utf-8")

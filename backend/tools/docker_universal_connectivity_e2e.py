@@ -659,7 +659,7 @@ def main() -> int:
             "-c",
             "import importlib.resources as r, device_gateway.schemas as s; "
             "files = sorted(p.name for p in r.files(s).iterdir() if p.name.endswith('.json')); "
-            "assert len(files) >= 3, files; print(','.join(files))",
+            "assert files == ['device-connection-v1.schema.json', 'device-pairing-v3.schema.json'], files; print(','.join(files))",
         ]
     )
     _record("step_01b_image_bundled_schemas", True, {"schemas": schema_res.stdout.strip().split(",")})
