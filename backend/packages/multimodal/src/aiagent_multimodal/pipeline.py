@@ -27,6 +27,7 @@ from .errors import MmiError
 from .extraction.fields import extract_candidates
 from .limits import MmiLimits
 from .parser_registry import DEFAULT_REGISTRY, ParserRegistry
+from .parsers.audio_video import AUDIO_VIDEO_FORMATS, AudioVideoAsrParser
 from .parsers.base import Document, ParseInput
 from .verification import VerificationResult, verify_candidates
 
@@ -73,6 +74,32 @@ class InProcessParserExecutor:
         return self.registry.parse(inp)
 
 
+class AsrWorkerOnlyParserExecutor:
+    """Production executor that permits ONLY isolated ASR audio/video ingestion via RPC."""
+
+    def __init__(self, parser: AudioVideoAsrParser | None = None) -> None:
+        self._parser = parser if parser is not None else AudioVideoAsrParser()
+
+    def execute(
+        self,
+        inp: ParseInput,
+        deadline_monotonic: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Document:
+        if cancel_event is not None and cancel_event.is_set():
+            raise MmiError("CANCELLED", "parse cancelled before start")
+        if time.monotonic() > deadline_monotonic:
+            raise MmiError("PARSE_TIMEOUT", "parse deadline expired before start")
+        if inp.format not in AUDIO_VIDEO_FORMATS:
+            raise MmiError(
+                "POLICY_DENIED",
+                "MMI_PRODUCTION_NON_ASR_DISABLED: only isolated ASR audio/video ingestion is enabled in production",
+                http_status=403,
+            )
+        return self._parser.parse(inp)
+
+
 @dataclass
 class Pipeline:
     limits: MmiLimits
@@ -100,6 +127,9 @@ class Pipeline:
         deadline_monotonic: float | None = None,
         owner_revoked: bool = False,
         cancel_event: threading.Event | None = None,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> ProcessResult:
         if owner_revoked:
             raise MmiError("OWNER_REVOKED", "owner revoked access before parse")
@@ -108,6 +138,13 @@ class Pipeline:
         if hashlib.sha256(raw).hexdigest() != source_sha256:
             raise MmiError("SOURCE_MISMATCH", "artifact bytes do not match the recorded digest")
         deadline = deadline_monotonic if deadline_monotonic is not None else time.monotonic() + 60.0
+        options: dict[str, Any] = {"run_ocr": bool(run_ocr)}
+        if tenant_id is not None and tenant_id.strip():
+            options["tenant_id"] = tenant_id.strip()
+        if user_id is not None and user_id.strip():
+            options["user_id"] = user_id.strip()
+        if workspace_id is not None and workspace_id.strip():
+            options["workspace_id"] = workspace_id.strip()
         inp = ParseInput(
             source_artifact_id=source_artifact_id,
             source_sha256=source_sha256,
@@ -117,7 +154,7 @@ class Pipeline:
             build_digest=self.registry.build_digest,
             policy_revision="mmi/1",
             limits=self.limits,
-            options={"run_ocr": bool(run_ocr)},
+            options=options,
             encoding=detection.encoding,
             delimiter=detection.delimiter,
             deadline_monotonic=deadline,

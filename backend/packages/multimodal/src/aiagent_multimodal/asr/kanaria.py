@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from aiagent_multimodal.asr.config import AsrConfig
+from aiagent_multimodal.asr.config import AsrConfig, AsrResourcePreset
 from aiagent_multimodal.asr.contracts import (
     AsrCapabilityDescriptor,
     AsrDecodingMode,
@@ -230,6 +230,7 @@ class KanariaAsrProvider:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._in_flight: int = 0
+        self._utterances_processed: int = 0
         self._unloading: bool = False
         self._loaded = False
         self._acquired_model_id: str | None = None
@@ -504,12 +505,16 @@ class KanariaAsrProvider:
             initial_context, max_symbols = self._parse_decoding_meta(model_meta)
 
             encoder_filename = self._encoder_filename()
+            max_mem_mb = getattr(self._config, "max_memory_mb", None)
+            is_low_mem = self._config.preset is AsrResourcePreset.LOW_RESOURCE or (
+                isinstance(max_mem_mb, (int, float)) and not isinstance(max_mem_mb, bool) and max_mem_mb <= 768
+            )
             enc_opts = _build_session_options(
                 ort,
                 intra_op_threads=self._config.encoder_threads,
                 inter_op_threads=self._config.inter_op_threads,
-                enable_mem_arena=self._config.enable_encoder_mem_arena,
-                enable_mem_pattern=self._config.enable_encoder_mem_pattern,
+                enable_mem_arena=False if is_low_mem else self._config.enable_encoder_mem_arena,
+                enable_mem_pattern=False if is_low_mem else self._config.enable_encoder_mem_pattern,
             )
             dec_opts = _build_session_options(
                 ort,
@@ -947,10 +952,12 @@ class KanariaAsrProvider:
 
             try:
                 encoder_out = self._run_encoder_with_snapshot(snap, features)
+                del features
                 if decoding_mode is AsrDecodingMode.BEAM_SEARCH:
                     token_ids = self._decode_beam_search_with_snapshot(snap, encoder_out, snap.beam_width, cancel_token)
                 else:
                     token_ids = self._decode_greedy_with_snapshot(snap, encoder_out, cancel_token)
+                del encoder_out
             except AsrError:
                 raise
             except MemoryError as exc:
@@ -971,6 +978,16 @@ class KanariaAsrProvider:
             text = self._detokenize_with_snapshot(snap, token_ids)
         finally:
             self._release_runtime_snapshot()
+            with self._lock:
+                self._utterances_processed += 1
+                utt_count = self._utterances_processed
+                max_mem_mb = getattr(self._config, "max_memory_mb", None)
+                low_mem_trim = self._config.preset is AsrResourcePreset.LOW_RESOURCE or (
+                    isinstance(max_mem_mb, (int, float)) and not isinstance(max_mem_mb, bool) and max_mem_mb <= 768
+                )
+            if low_mem_trim and (duration_seconds >= 8.0 or utt_count % 8 == 0):
+                gc.collect()
+                _trim_linux_heap()
 
         elapsed = time.perf_counter() - started
         segments = (TranscriptionSegment(text=text, start_seconds=0.0, end_seconds=duration_seconds),) if text else ()

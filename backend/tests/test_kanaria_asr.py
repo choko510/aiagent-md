@@ -1743,6 +1743,7 @@ class TestR11HardeningAndIntegration:
             build_digest=DEFAULT_REGISTRY.build_digest,
             policy_revision="mmi/1",
             limits=limits,
+            options={"tenant_id": "t-p102", "user_id": "u-p102"},
         )
         with pytest.raises(MmiError):
             DEFAULT_REGISTRY.parse(wav_inp)
@@ -1800,6 +1801,7 @@ class TestR11HardeningAndIntegration:
                 build_digest=DEFAULT_REGISTRY.build_digest,
                 policy_revision="mmi/1",
                 limits=limits,
+                options={"tenant_id": "t-p102", "user_id": "u-p102"},
             )
             vdoc = DEFAULT_REGISTRY.parse(mp4_inp)
             assert "VIDEO_NO_AUDIO_TRACK" in vdoc.warnings
@@ -2486,7 +2488,13 @@ class TestStageFRegressions:
                     parser_revision="1",
                     build_digest="b" * 64,
                     policy_revision="1",
-                    options={"language": "ja", "audio_track_index": 1, "filename": "clip.mp4"},
+                    options={
+                        "language": "ja",
+                        "audio_track_index": 1,
+                        "filename": "clip.mp4",
+                        "tenant_id": "t1",
+                        "user_id": "u1",
+                    },
                 )
             )
             video_blocks = [b for sec in video_doc.sections for b in sec.blocks]
@@ -2516,7 +2524,7 @@ class TestStageFRegressions:
                     parser_revision="1",
                     build_digest="b" * 64,
                     policy_revision="1",
-                    options={"language": "ja", "filename": "silent.mp4"},
+                    options={"language": "ja", "filename": "silent.mp4", "tenant_id": "t1", "user_id": "u1"},
                 )
             )
             assert silent_doc.metadata["media"]["hasAudioTrack"] is False
@@ -2791,3 +2799,221 @@ class TestStageFRegressions:
             asyncio.run(_check_early_error())
         finally:
             asyncio.run(container.shutdown())
+
+
+class TestR12ProductionHardening:
+    """R12 regression suite covering R12-01..R12-05."""
+
+    def test_r12_01_production_gate_and_asr_worker_only_executor(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from aiagent_api.multimodal_api import production_gate
+        from aiagent_multimodal.errors import MmiError
+        from aiagent_multimodal.limits import asr_worker_production_ready, mmi_availability_decision
+        from aiagent_multimodal.parsers.audio_video import set_default_asr_backend
+        from aiagent_multimodal.parsers.base import ParseInput
+        from aiagent_multimodal.pipeline import AsrWorkerOnlyParserExecutor
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        # Default production without worker stays fail-closed
+        monkeypatch.delenv("AIAGENT_ASR_ENABLED", raising=False)
+        monkeypatch.delenv("AIAGENT_ASR_EXECUTION_MODE", raising=False)
+        monkeypatch.delenv("AIAGENT_ASR_WORKER_ENDPOINT", raising=False)
+        monkeypatch.delenv("AIAGENT_API_ASR_RPC_KEY", raising=False)
+        monkeypatch.delenv("AIAGENT_API_ASR_RPC_KEY_FILE", raising=False)
+        assert asr_worker_production_ready() is False
+        assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
+
+        # Configure isolated ASR worker -> production allows OK_ASR_WORKER_ONLY
+        key_file = tmp_path / "api_asr_rpc_key"
+        key_file.write_text("0" * 64, encoding="utf-8")
+        monkeypatch.setenv("AIAGENT_ASR_ENABLED", "1")
+        monkeypatch.setenv("AIAGENT_ASR_EXECUTION_MODE", "worker")
+        monkeypatch.setenv("AIAGENT_ASR_WORKER_ENDPOINT", "tcp:asr-worker:9110")
+        monkeypatch.setenv("AIAGENT_API_ASR_RPC_KEY_FILE", str(key_file))
+        assert asr_worker_production_ready() is True
+        assert mmi_availability_decision(profile="production") == (True, "OK_ASR_WORKER_ONLY")
+
+        app = FastAPI()
+        app.middleware("http")(production_gate)
+
+        @app.get("/v1/multimodal/probe")
+        async def _probe() -> dict[str, bool]:
+            return {"ok": True}
+
+        with TestClient(app) as client:
+            assert client.get("/v1/multimodal/probe").status_code == 200
+
+        # Non-ASR formats stay rejected in AsrWorkerOnlyParserExecutor
+        executor = AsrWorkerOnlyParserExecutor()
+        txt_inp = ParseInput(
+            source_artifact_id="art-txt",
+            source_sha256="a" * 64,
+            format="txt",
+            data=b"hello",
+            parser_revision="1",
+            build_digest="b" * 64,
+            policy_revision="1",
+            options={"tenant_id": "t1", "user_id": "u1"},
+        )
+        with pytest.raises(MmiError) as exc_info:
+            executor.execute(txt_inp, time.monotonic() + 10.0)
+        assert exc_info.value.code == "POLICY_DENIED"
+        assert "MMI_PRODUCTION_NON_ASR_DISABLED" in (exc_info.value.detail or "")
+
+        # Audio format succeeds through AsrWorkerOnlyParserExecutor
+        class _StubBackend:
+            async def transcribe_sync(self, **kwargs: Any) -> dict[str, Any]:
+                assert kwargs["tenant_id"] == "t-prod"
+                assert kwargs["user_id"] == "u-prod"
+                return {
+                    "state": "completed",
+                    "result": {
+                        "text": "本番隔離ワーカーテスト",
+                        "language": "ja",
+                        "duration_seconds": 1.2,
+                        "segments": [{"start_seconds": 0.0, "end_seconds": 1.2, "text": "本番隔離ワーカーテスト"}],
+                    },
+                }
+
+        set_default_asr_backend(_StubBackend())
+        try:
+            wav_inp = ParseInput(
+                source_artifact_id="art-wav",
+                source_sha256="d" * 64,
+                format="wav",
+                data=b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32,
+                parser_revision="1",
+                build_digest="b" * 64,
+                policy_revision="1",
+                options={"tenant_id": "t-prod", "user_id": "u-prod", "workspace_id": "ws-prod"},
+            )
+            doc = executor.execute(wav_inp, time.monotonic() + 10.0)
+            assert doc.metadata["workspaceId"] == "ws-prod"
+            assert doc.metadata["asr"]["workspaceId"] == "ws-prod"
+            assert "本番隔離ワーカーテスト" in doc.blocks()[0].text
+        finally:
+            set_default_asr_backend(None)
+
+    def test_r12_02_audio_video_parser_fails_closed_without_principal(self) -> None:
+        from aiagent_multimodal.errors import MmiError
+        from aiagent_multimodal.parsers.audio_video import AudioVideoAsrParser, set_default_asr_backend
+        from aiagent_multimodal.parsers.base import ParseInput
+
+        class _NeverCalled:
+            async def transcribe_sync(self, **_kwargs: Any) -> dict[str, Any]:
+                raise AssertionError("Backend must not be invoked without authenticated principal")
+
+        set_default_asr_backend(_NeverCalled())
+        try:
+            parser = AudioVideoAsrParser()
+            for opts in ({}, {"tenant_id": "t1"}, {"user_id": "u1"}, {"tenant_id": "", "user_id": "u1"}):
+                inp = ParseInput(
+                    source_artifact_id="art-noauth",
+                    source_sha256="e" * 64,
+                    format="wav",
+                    data=b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32,
+                    parser_revision="1",
+                    build_digest="b" * 64,
+                    policy_revision="1",
+                    options=opts,
+                )
+                with pytest.raises(MmiError) as exc_info:
+                    parser.parse(inp)
+                assert exc_info.value.code == "POLICY_DENIED"
+                assert "AUTH_REQUIRED" in (exc_info.value.detail or "")
+        finally:
+            set_default_asr_backend(None)
+
+    def test_r12_05_job_journal_reconciliation_and_rpc_upload_integrity(self, tmp_path: Path) -> None:
+        from aiagent_multimodal.asr.job_journal import AsrJobJournal
+        from aiagent_multimodal.asr.worker import AsrWorkerRuntime
+
+        journal_path = tmp_path / "asr-job-journal.json"
+        j1 = AsrJobJournal(journal_path, worker_boot_id="boot-1")
+        j1.record(
+            {
+                "job_id": "job-inflight",
+                "tenant_id": "tenant-a",
+                "user_id": "user-a",
+                "state": "running",
+                "created_at": 100.0,
+                "updated_at": 101.0,
+            }
+        )
+        assert (journal_path.stat().st_mode & 0o777) == 0o600
+
+        # Restart with new boot ID -> reconciles to WORKER_RESTARTED, retryable=True, interrupted=True
+        j2 = AsrJobJournal(journal_path, worker_boot_id="boot-2")
+        reconciled = j2.reconcile_interrupted_jobs()
+        assert len(reconciled) == 1
+        rec = reconciled[0]
+        assert rec["job_id"] == "job-inflight"
+        assert rec["state"] == "failed"
+        assert rec["interrupted"] is True
+        assert rec["retryable"] is True
+        assert rec["error"]["code"] == "WORKER_RESTARTED"
+
+        # Orphan spool cleanup on worker startup
+        spool_dir = tmp_path / "spool"
+        spool_dir.mkdir()
+        orphan = spool_dir / "asr-upload-orphan123.wav"
+        orphan.write_bytes(b"stale")
+        cfg = AsrConfig(
+            model_cache_dir=tmp_path,
+            spool_dir=spool_dir,
+            config_state_path=tmp_path / "runtime-config.json",
+        )
+        worker = AsrWorkerRuntime(config=cfg, enabled=True, allow_insecure_test_key=True)
+        assert not orphan.exists()
+
+        # Verify reconciled job loaded into worker and enforces cross-tenant denial
+        async def _verify_worker() -> None:
+            ok = await worker._rpc_get_job(
+                "api", {"job_id": "job-inflight", "tenant_id": "tenant-a", "user_id": "user-a"}
+            )
+            assert ok["state"] == "failed"
+            assert ok["error"]["code"] == "WORKER_RESTARTED"
+            from aiagent_domain.rpcwire import RpcError
+
+            with pytest.raises(RpcError):
+                await worker._rpc_get_job(
+                    "api", {"job_id": "job-inflight", "tenant_id": "tenant-b", "user_id": "user-b"}
+                )
+
+            # Duplicate/conflicting/out-of-order upload chunk & abort integrity
+            beg = await worker._rpc_upload_begin(
+                "api", {"filename": "a.wav", "tenant_id": "tenant-a", "user_id": "user-a"}
+            )
+            uid = beg["upload_id"]
+            import base64
+            import hashlib
+
+            c0 = b"RIFF01234567"
+            h0 = hashlib.sha256(c0).hexdigest()
+            b0 = base64.b64encode(c0).decode("ascii")
+            r0 = await worker._rpc_upload_chunk(
+                "api", {"upload_id": uid, "chunk_index": 0, "data_b64": b0, "sha256": h0}
+            )
+            assert r0["received_bytes"] == len(c0)
+            # Exact duplicate is idempotent
+            r0_dup = await worker._rpc_upload_chunk(
+                "api", {"upload_id": uid, "chunk_index": 0, "data_b64": b0, "sha256": h0}
+            )
+            assert r0_dup.get("duplicate") is True
+            # Conflicting duplicate rejected
+            b_bad = base64.b64encode(b"DIFFERENT!!!").decode("ascii")
+            with pytest.raises(RpcError):
+                await worker._rpc_upload_chunk("api", {"upload_id": uid, "chunk_index": 0, "data_b64": b_bad})
+            # Out-of-order rejected
+            with pytest.raises(RpcError):
+                await worker._rpc_upload_chunk("api", {"upload_id": uid, "chunk_index": 5, "data_b64": b0})
+            # Abort releases spool & blocks subsequent submit
+            await worker._rpc_upload_abort("api", {"upload_id": uid})
+            with pytest.raises(RpcError):
+                await worker._rpc_submit_job("api", {"upload_id": uid, "tenant_id": "tenant-a", "user_id": "user-a"})
+
+        asyncio.run(_verify_worker())

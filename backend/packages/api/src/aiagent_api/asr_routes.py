@@ -300,10 +300,20 @@ def _worker_job_to_dict(raw: dict[str, Any]) -> dict[str, Any]:
         "state": state,
         "status": state,
         "isTerminal": bool(raw.get("is_terminal", False)),
+        "interrupted": bool(raw.get("interrupted", False)),
+        "retryable": bool(raw.get("retryable", False)),
         "untrustedData": True,
     }
     if "worker_pid" in raw:
         payload["workerPid"] = raw["worker_pid"]
+    progress_raw = raw.get("progress")
+    if isinstance(progress_raw, dict):
+        payload["progress"] = dict(progress_raw)
+        payload["processedSeconds"] = progress_raw.get("processedSeconds", 0.0)
+        payload["totalAudioSeconds"] = progress_raw.get("totalAudioSeconds")
+        payload["processedSegments"] = progress_raw.get("processedSegments", 0)
+        payload["totalSegments"] = progress_raw.get("totalSegments")
+        payload["progressPct"] = progress_raw.get("progressPct", 0.0)
     result_raw = raw.get("result")
     if isinstance(result_raw, dict):
         payload["result"] = _worker_result_to_dict(
@@ -1008,22 +1018,71 @@ def build_asr_router(
 
     operator_dep: Any = Depends(_operator_scope)
 
+    async def _stream_upload_to_worker(
+        file: UploadFile,
+        *,
+        tenant_id: str,
+        user_id: str,
+        is_video: bool,
+    ) -> tuple[str, int]:
+        """Stream UploadFile chunks directly to the ASR worker without full-file buffering in API RAM."""
+        max_bytes = rt.config.max_input_bytes
+        filename = file.filename or ("upload.mp4" if is_video else "upload.wav")
+        spooled_bytes = 0
+
+        async def _iter_chunks() -> AsyncIterator[bytes]:
+            nonlocal spooled_bytes
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if spooled_bytes + len(chunk) > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail={
+                            "code": AsrErrorCode.AUDIO_TOO_LONG.value,
+                            "message": f"Uploaded file exceeds max_input_bytes ({max_bytes}).",
+                        },
+                    )
+                rt.admission.reserve_spool_bytes(len(chunk))
+                spooled_bytes += len(chunk)
+                yield chunk
+            if spooled_bytes == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": AsrErrorCode.INVALID_AUDIO.value, "message": "Uploaded media file is empty."},
+                )
+
+        rt.admission.acquire_upload(0)
+        try:
+            return await rt.require_remote_client().upload_stream(
+                _iter_chunks(),
+                filename=filename,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                max_bytes=max_bytes,
+                chunk_size=_UPLOAD_CHUNK_BYTES,
+            )
+        finally:
+            if spooled_bytes > 0:
+                rt.admission.release_spool_bytes(spooled_bytes)
+            rt.admission.release_upload(0)
+
     async def _read_upload_with_admission(
         file: UploadFile,
         *,
         is_video: bool,
-    ) -> tuple[bytes | None, Path | None, int]:
-        """Read upload enforcing max_input_bytes and admission upload/spool budgets."""
+    ) -> tuple[Path, int]:
+        """Spool upload directly to a temporary file enforcing max_input_bytes and admission budgets."""
         max_bytes = rt.config.max_input_bytes
         suffix = _safe_upload_extension(file.filename, is_video=is_video)
         spooled_bytes = 0
         tmp_path: Path | None = None
-        buf: bytearray | None = bytearray() if rt.is_worker_mode else None
 
         rt.admission.acquire_upload(0)
         try:
-            if rt.is_worker_mode:
-                assert buf is not None
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                tmp_path = Path(tf.name)
                 while True:
                     chunk = await file.read(_UPLOAD_CHUNK_BYTES)
                     if not chunk:
@@ -1038,32 +1097,14 @@ def build_asr_router(
                         )
                     rt.admission.reserve_spool_bytes(len(chunk))
                     spooled_bytes += len(chunk)
-                    buf.extend(chunk)
-            else:
-                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
-                    tmp_path = Path(tf.name)
-                    while True:
-                        chunk = await file.read(_UPLOAD_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        if spooled_bytes + len(chunk) > max_bytes:
-                            raise HTTPException(
-                                status_code=413,
-                                detail={
-                                    "code": AsrErrorCode.AUDIO_TOO_LONG.value,
-                                    "message": f"Uploaded file exceeds max_input_bytes ({max_bytes}).",
-                                },
-                            )
-                        rt.admission.reserve_spool_bytes(len(chunk))
-                        spooled_bytes += len(chunk)
-                        await asyncio.to_thread(tf.write, chunk)
+                    await asyncio.to_thread(tf.write, chunk)
 
             if spooled_bytes == 0:
                 raise HTTPException(
                     status_code=400,
                     detail={"code": AsrErrorCode.INVALID_AUDIO.value, "message": "Uploaded media file is empty."},
                 )
-            return (bytes(buf) if buf is not None else None), tmp_path, spooled_bytes
+            return tmp_path, spooled_bytes
         except Exception:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
@@ -1234,24 +1275,24 @@ def build_asr_router(
         audio_track_index: int | None,
         idempotency_key: str | None = None,
     ) -> JSONResponse:
-        audio_bytes, tmp_path, spooled_bytes = await _read_upload_with_admission(file, is_video=is_video)
         if rt.is_worker_mode:
-            assert audio_bytes is not None
-            try:
-                submitted = await rt.require_remote_client().submit_transcription_job(
-                    audio_bytes=audio_bytes,
-                    filename=file.filename or ("upload.mp4" if is_video else "upload.wav"),
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    language=language,
-                    decoding_mode=parsed_decoding,
-                    is_video=is_video,
-                    audio_track_index=audio_track_index,
-                    idempotency_key=idempotency_key,
-                    provider_id=provider_id,
-                )
-            finally:
-                rt.admission.release_spool_bytes(spooled_bytes)
+            upload_id, _ = await _stream_upload_to_worker(
+                file,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                is_video=is_video,
+            )
+            submitted = await rt.require_remote_client().submit_job_uploaded(
+                upload_id=upload_id,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                language=language,
+                decoding_mode=parsed_decoding,
+                is_video=is_video,
+                audio_track_index=audio_track_index,
+                idempotency_key=idempotency_key,
+                provider_id=provider_id,
+            )
             return JSONResponse(
                 status_code=202,
                 content={
@@ -1263,7 +1304,7 @@ def build_asr_router(
                 },
             )
 
-        assert tmp_path is not None
+        tmp_path, spooled_bytes = await _read_upload_with_admission(file, is_video=is_video)
         job_id = f"tx-{uuid.uuid4().hex[:12]}"
         req = TranscriptionRequest(
             audio_path=tmp_path,
@@ -1381,13 +1422,20 @@ def build_asr_router(
 
             async def _worker_sse() -> AsyncIterator[str]:
                 current = initial
-                last_state = ""
+                last_fingerprint: tuple[Any, ...] | None = None
                 while True:
                     payload = _worker_job_to_dict(current)
-                    state_str = str(payload.get("state", ""))
-                    if state_str != last_state or payload.get("isTerminal"):
+                    fingerprint = (
+                        str(payload.get("state", "")),
+                        payload.get("processedSeconds"),
+                        payload.get("totalAudioSeconds"),
+                        payload.get("processedSegments"),
+                        payload.get("totalSegments"),
+                        payload.get("progressPct"),
+                    )
+                    if fingerprint != last_fingerprint or payload.get("isTerminal"):
                         yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                        last_state = state_str
+                        last_fingerprint = fingerprint
                     if payload.get("isTerminal"):
                         break
                     await asyncio.sleep(0.1)
@@ -1495,13 +1543,15 @@ def build_asr_router(
         spooled_bytes = 0
         job_id = f"tx-{uuid.uuid4().hex[:12]}"
         try:
-            audio_bytes, tmp_path, spooled_bytes = await _read_upload_with_admission(file, is_video=is_video)
-
             if rt.is_worker_mode:
-                assert audio_bytes is not None
-                job = await rt.require_remote_client().transcribe_sync(
-                    audio_bytes=audio_bytes,
-                    filename=file.filename or ("upload.mp4" if is_video else "upload.wav"),
+                upload_id, _ = await _stream_upload_to_worker(
+                    file,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    is_video=is_video,
+                )
+                job = await rt.require_remote_client().transcribe_uploaded_sync(
+                    upload_id=upload_id,
                     tenant_id=tenant_id,
                     user_id=user_id,
                     language=language,
@@ -1518,7 +1568,7 @@ def build_asr_router(
                     out["workerPid"] = job["worker_pid"]
                 return out
 
-            assert tmp_path is not None
+            tmp_path, spooled_bytes = await _read_upload_with_admission(file, is_video=is_video)
             if is_video:
                 video_res = await rt.video_service.transcribe_video(
                     tmp_path,

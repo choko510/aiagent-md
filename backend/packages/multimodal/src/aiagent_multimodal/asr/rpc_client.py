@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import inspect
 import json
 import os
 import time
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -221,6 +223,134 @@ class RemoteAsrClient:
     async def delete_model(self, model_id: str) -> dict[str, Any]:
         return await self._call("asr.delete_model", {"model_id": model_id})
 
+    async def upload_abort(self, upload_id: str) -> dict[str, Any]:
+        return await self._call("asr.upload_abort", {"upload_id": upload_id})
+
+    async def _best_effort_abort(self, upload_id: str) -> None:
+        try:
+            await self._call("asr.upload_abort", {"upload_id": upload_id})
+        except Exception:
+            pass
+
+    async def upload_stream(
+        self,
+        chunks: AsyncIterator[bytes],
+        filename: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        max_bytes: int,
+        chunk_size: int = DEFAULT_UPLOAD_CHUNK_BYTES,
+        on_bytes_reserved: Callable[[int], None] | None = None,
+    ) -> tuple[str, int]:
+        """Stream an async byte iterator directly to worker spool in bounded chunks without full buffering."""
+        safe_filename = Path(filename or "upload.wav").name or "upload.wav"
+        begin_res = await self._call(
+            "asr.upload_begin",
+            {
+                "filename": safe_filename,
+                "total_bytes": 0,
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+            },
+        )
+        upload_id = str(begin_res["upload_id"])
+        eff_chunk_size = max(
+            64 * 1024,
+            min(
+                int(chunk_size),
+                self._upload_chunk_bytes,
+                int(begin_res.get("chunk_size_bytes", self._upload_chunk_bytes)),
+            ),
+        )
+        pending = bytearray()
+        seq = 0
+        total_sent = 0
+
+        async def _flush_chunk(piece: bytes) -> None:
+            nonlocal seq
+            digest = hashlib.sha256(piece).hexdigest()
+            await self._call(
+                "asr.upload_chunk",
+                {
+                    "upload_id": upload_id,
+                    "seq": seq,
+                    "chunk_index": seq,
+                    "sha256": digest,
+                    "data_b64": base64.b64encode(piece).decode("ascii"),
+                },
+            )
+            seq += 1
+
+        try:
+            async for raw in chunks:
+                if not raw:
+                    continue
+                if total_sent + len(raw) > max_bytes:
+                    raise AsrError(
+                        AsrErrorCode.AUDIO_TOO_LONG,
+                        f"Uploaded file exceeds max_input_bytes ({max_bytes}).",
+                        retryable=False,
+                    )
+                if on_bytes_reserved is not None:
+                    on_bytes_reserved(len(raw))
+                total_sent += len(raw)
+                pending.extend(raw)
+                while len(pending) >= eff_chunk_size:
+                    piece = bytes(pending[:eff_chunk_size])
+                    del pending[:eff_chunk_size]
+                    await _flush_chunk(piece)
+
+            if pending:
+                piece = bytes(pending)
+                pending.clear()
+                await _flush_chunk(piece)
+
+            if total_sent == 0:
+                raise AsrError(
+                    AsrErrorCode.INVALID_AUDIO,
+                    "Uploaded media file is empty.",
+                    retryable=False,
+                )
+            return upload_id, total_sent
+        except BaseException:
+            await self._best_effort_abort(upload_id)
+            raise
+
+    async def submit_job_uploaded(
+        self,
+        upload_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        language: str = "ja",
+        decoding_mode: AsrDecodingMode | str | None = None,
+        is_video: bool = False,
+        audio_track_index: int | None = None,
+        idempotency_key: str | None = None,
+        timeout_seconds: float | None = None,
+        provider_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a transcription job for an already-uploaded ``upload_id``; aborts upload on any error."""
+        mode_val = decoding_mode.value if isinstance(decoding_mode, AsrDecodingMode) else decoding_mode
+        submit_body: dict[str, Any] = {
+            "upload_id": upload_id,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "language": language,
+            "decoding_mode": mode_val,
+            "is_video": bool(is_video),
+            "audio_track_index": audio_track_index,
+            "idempotency_key": idempotency_key,
+            "timeout_seconds": timeout_seconds,
+            "provider_id": provider_id,
+        }
+        try:
+            return await self._call("asr.submit_job", submit_body)
+        except BaseException:
+            await self._best_effort_abort(upload_id)
+            raise
+
     async def submit_transcription_job(
         self,
         audio_bytes: bytes,
@@ -261,30 +391,27 @@ class RemoteAsrClient:
                     {
                         "upload_id": upload_id,
                         "seq": seq,
+                        "chunk_index": seq,
+                        "sha256": hashlib.sha256(chunk).hexdigest(),
                         "data_b64": base64.b64encode(chunk).decode("ascii"),
                     },
                 )
-
-            mode_val = decoding_mode.value if isinstance(decoding_mode, AsrDecodingMode) else decoding_mode
-            submit_body: dict[str, Any] = {
-                "upload_id": upload_id,
-                "tenant_id": tenant_id,
-                "user_id": user_id,
-                "language": language,
-                "decoding_mode": mode_val,
-                "is_video": bool(is_video),
-                "audio_track_index": audio_track_index,
-                "idempotency_key": idempotency_key,
-                "timeout_seconds": timeout_seconds,
-                "provider_id": provider_id,
-            }
-            return await self._call("asr.submit_job", submit_body)
-        except Exception:
-            try:
-                await self._call("asr.upload_abort", {"upload_id": upload_id})
-            except Exception:
-                pass
+        except BaseException:
+            await self._best_effort_abort(upload_id)
             raise
+
+        return await self.submit_job_uploaded(
+            upload_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            language=language,
+            decoding_mode=decoding_mode,
+            is_video=is_video,
+            audio_track_index=audio_track_index,
+            idempotency_key=idempotency_key,
+            timeout_seconds=timeout_seconds,
+            provider_id=provider_id,
+        )
 
     async def get_job(self, job_id: str, tenant_id: str, user_id: str) -> dict[str, Any]:
         return await self._call(
@@ -298,45 +425,17 @@ class RemoteAsrClient:
             {"job_id": job_id, "tenant_id": tenant_id, "user_id": user_id},
         )
 
-    async def transcribe_sync(
+    async def _poll_job_until_terminal(
         self,
-        audio_bytes: bytes,
-        filename: str,
+        job_id: str,
+        *,
         tenant_id: str,
         user_id: str,
-        language: str = "ja",
-        decoding_mode: AsrDecodingMode | str | None = None,
-        is_video: bool = False,
-        audio_track_index: int | None = None,
-        idempotency_key: str | None = None,
-        *,
-        timeout_seconds: float | None = None,
-        provider_id: str | None = None,
-        cancel_token: CancellationToken | None = None,
-        poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+        eff_timeout: float,
+        cancel_token: CancellationToken | None,
+        poll_interval_seconds: float,
     ) -> dict[str, Any]:
-        """Submit a transcription job to the worker and poll until terminal state or timeout/cancel."""
-        if cancel_token is not None:
-            cancel_token.raise_if_cancelled()
-
-        eff_timeout = timeout_seconds if timeout_seconds is not None else self._timeout_seconds
         deadline = time.monotonic() + max(0.1, float(eff_timeout))
-
-        submitted = await self.submit_transcription_job(
-            audio_bytes=audio_bytes,
-            filename=filename,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            language=language,
-            decoding_mode=decoding_mode,
-            is_video=is_video,
-            audio_track_index=audio_track_index,
-            idempotency_key=idempotency_key,
-            timeout_seconds=eff_timeout,
-            provider_id=provider_id,
-        )
-        job_id = str(submitted["job_id"])
-
         while True:
             if cancel_token is not None and cancel_token.is_cancelled:
                 try:
@@ -379,6 +478,95 @@ class RemoteAsrClient:
                 raise AsrError(err_code, err_msg, retryable=retryable)
 
             await asyncio.sleep(max(0.01, float(poll_interval_seconds)))
+
+    async def transcribe_uploaded_sync(
+        self,
+        upload_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        language: str = "ja",
+        decoding_mode: AsrDecodingMode | str | None = None,
+        is_video: bool = False,
+        audio_track_index: int | None = None,
+        idempotency_key: str | None = None,
+        timeout_seconds: float | None = None,
+        provider_id: str | None = None,
+        cancel_token: CancellationToken | None = None,
+        poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    ) -> dict[str, Any]:
+        """Submit an already-uploaded ``upload_id`` and poll until terminal state or timeout/cancel."""
+        if cancel_token is not None and cancel_token.is_cancelled:
+            await self._best_effort_abort(upload_id)
+            cancel_token.raise_if_cancelled()
+
+        eff_timeout = timeout_seconds if timeout_seconds is not None else self._timeout_seconds
+        submitted = await self.submit_job_uploaded(
+            upload_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            language=language,
+            decoding_mode=decoding_mode,
+            is_video=is_video,
+            audio_track_index=audio_track_index,
+            idempotency_key=idempotency_key,
+            timeout_seconds=eff_timeout,
+            provider_id=provider_id,
+        )
+        job_id = str(submitted["job_id"])
+        return await self._poll_job_until_terminal(
+            job_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            eff_timeout=eff_timeout,
+            cancel_token=cancel_token,
+            poll_interval_seconds=poll_interval_seconds,
+        )
+
+    async def transcribe_sync(
+        self,
+        audio_bytes: bytes,
+        filename: str,
+        tenant_id: str,
+        user_id: str,
+        language: str = "ja",
+        decoding_mode: AsrDecodingMode | str | None = None,
+        is_video: bool = False,
+        audio_track_index: int | None = None,
+        idempotency_key: str | None = None,
+        *,
+        timeout_seconds: float | None = None,
+        provider_id: str | None = None,
+        cancel_token: CancellationToken | None = None,
+        poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    ) -> dict[str, Any]:
+        """Submit a transcription job to the worker and poll until terminal state or timeout/cancel."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        eff_timeout = timeout_seconds if timeout_seconds is not None else self._timeout_seconds
+        submitted = await self.submit_transcription_job(
+            audio_bytes=audio_bytes,
+            filename=filename,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            language=language,
+            decoding_mode=decoding_mode,
+            is_video=is_video,
+            audio_track_index=audio_track_index,
+            idempotency_key=idempotency_key,
+            timeout_seconds=eff_timeout,
+            provider_id=provider_id,
+        )
+        job_id = str(submitted["job_id"])
+        return await self._poll_job_until_terminal(
+            job_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            eff_timeout=eff_timeout,
+            cancel_token=cancel_token,
+            poll_interval_seconds=poll_interval_seconds,
+        )
 
     async def rt_open(
         self,

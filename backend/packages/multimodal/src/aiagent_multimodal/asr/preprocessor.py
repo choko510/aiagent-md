@@ -631,9 +631,10 @@ def _stream_ffmpeg_pcm_16k_mono(
 
             leftover.extend(raw)
             while len(leftover) >= bytes_per_chunk:
-                chunk_bytes = bytes(leftover[:bytes_per_chunk])
+                chunk_view = memoryview(leftover)[:bytes_per_chunk]
+                arr = np.frombuffer(chunk_view, dtype="<f4").copy()
+                chunk_view.release()
                 del leftover[:bytes_per_chunk]
-                arr = np.frombuffer(chunk_bytes, dtype="<f4").copy()
                 if not bool(np.all(np.isfinite(arr))):
                     raise AsrError(
                         AsrErrorCode.INVALID_AUDIO,

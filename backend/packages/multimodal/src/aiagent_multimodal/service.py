@@ -20,8 +20,9 @@ from .errors import MmiError
 from .ids import uuid7
 from .limits import MmiLimits
 from .parser_registry import parser_build_digest
+from .parsers.audio_video import AUDIO_VIDEO_FORMATS
 from .parsers.base import Document
-from .pipeline import ParserExecutor, Pipeline, citations_from_outcome
+from .pipeline import AsrWorkerOnlyParserExecutor, ParserExecutor, Pipeline, citations_from_outcome
 from .store import ArtifactRecord, JobRecord, Principal, Store, UploadSession
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
@@ -332,6 +333,15 @@ class MultimodalService:
             raise MmiError("POLICY_DENIED", "artifact expired")
         if request.source_artifact_id != artifact.id:
             raise MmiError("SOURCE_MISMATCH", "request source does not match artifact")
+        if (
+            isinstance(self.executor, AsrWorkerOnlyParserExecutor)
+            and artifact.detected_format not in AUDIO_VIDEO_FORMATS
+        ):
+            raise MmiError(
+                "POLICY_DENIED",
+                "MMI_PRODUCTION_NON_ASR_DISABLED: only isolated ASR audio/video ingestion is enabled in production",
+                http_status=403,
+            )
         parse_key = canonical_parse_key(
             tenant_id=principal.tenant_id,
             owner_id=principal.owner_user_id,
@@ -417,6 +427,15 @@ class MultimodalService:
                 )
                 if detection.format != artifact.detected_format:
                     raise MmiError("MIME_MISMATCH", "format changed since quarantine admission")
+                if (
+                    isinstance(self.executor, AsrWorkerOnlyParserExecutor)
+                    and detection.format not in AUDIO_VIDEO_FORMATS
+                ):
+                    raise MmiError(
+                        "POLICY_DENIED",
+                        "MMI_PRODUCTION_NON_ASR_DISABLED: only isolated ASR audio/video ingestion is enabled in production",
+                        http_status=403,
+                    )
                 budget = min(float(self.limits.wall_clock_seconds), float(self.config.lease_seconds), remaining)
                 deadline = time.monotonic() + max(0.001, budget)
                 result = self.pipeline.process(
@@ -428,6 +447,9 @@ class MultimodalService:
                     run_ocr=request.allow_local_ocr,
                     deadline_monotonic=deadline,
                     cancel_event=cancel_ev,
+                    tenant_id=principal.tenant_id,
+                    user_id=principal.owner_user_id,
+                    workspace_id=principal.workspace_id,
                 )
                 if _deadline_elapsed(request.deadline_at):
                     raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before commit", retryable=True)

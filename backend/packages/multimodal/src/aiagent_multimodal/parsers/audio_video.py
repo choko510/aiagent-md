@@ -236,10 +236,19 @@ class AudioVideoAsrParser(BaseParser):
         if fn is None and backend is None:
             raise _unavailable_error("no ASR backend is configured")
 
+        raw_tenant = inp.options.get("tenant_id")
+        raw_user = inp.options.get("user_id")
+        tenant_id = raw_tenant.strip() if isinstance(raw_tenant, str) else ""
+        user_id = raw_user.strip() if isinstance(raw_user, str) else ""
+        if not tenant_id or not user_id:
+            raise MmiError(
+                "POLICY_DENIED",
+                "AUTH_REQUIRED: authenticated tenant_id and user_id are required for ASR parsing",
+                http_status=403,
+            )
+
         is_video = inp.format in VIDEO_FORMATS
         filename = str(inp.options.get("file_name") or f"{inp.source_artifact_id}.{inp.format}")
-        tenant_id = str(inp.options.get("tenant_id") or "default")
-        user_id = str(inp.options.get("user_id") or "default")
         language = str(inp.options.get("language") or "ja")
         raw_track = inp.options.get("audio_track_index")
         audio_track_index = int(raw_track) if raw_track is not None else None
@@ -311,25 +320,33 @@ class AudioVideoAsrParser(BaseParser):
         audio_track_index = int(raw_track) if raw_track is not None else (0 if has_audio_track else None)
         duration_ms = int(normalized["duration_ms"])
 
+        raw_workspace = inp.options.get("workspace_id")
+        workspace_id = raw_workspace.strip() if isinstance(raw_workspace, str) and raw_workspace.strip() else None
+        asr_meta: dict[str, Any] = {
+            "providerId": normalized["provider_id"],
+            "modelId": normalized["model_id"],
+            "language": normalized["language"],
+            "durationMs": duration_ms,
+            "segmentCount": len(normalized["segments"]),
+            "untrustedData": True,
+        }
+        doc_metadata: dict[str, Any] = {
+            "media": {
+                "format": inp.format,
+                "isVideo": is_video,
+                "hasAudioTrack": has_audio_track,
+                "audioTrackIndex": audio_track_index,
+                "durationMs": duration_ms,
+            },
+            "asr": asr_meta,
+        }
+        if workspace_id is not None:
+            asr_meta["workspaceId"] = workspace_id
+            doc_metadata["workspaceId"] = workspace_id
+
         doc = self._document(
             inp,
-            metadata={
-                "media": {
-                    "format": inp.format,
-                    "isVideo": is_video,
-                    "hasAudioTrack": has_audio_track,
-                    "audioTrackIndex": audio_track_index,
-                    "durationMs": duration_ms,
-                },
-                "asr": {
-                    "providerId": normalized["provider_id"],
-                    "modelId": normalized["model_id"],
-                    "language": normalized["language"],
-                    "durationMs": duration_ms,
-                    "segmentCount": len(normalized["segments"]),
-                    "untrustedData": True,
-                },
-            },
+            metadata=doc_metadata,
         )
 
         section_locator = self._locator(

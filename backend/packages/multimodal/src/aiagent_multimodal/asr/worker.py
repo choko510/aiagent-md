@@ -12,6 +12,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -20,6 +21,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -49,9 +51,11 @@ from aiagent_multimodal.asr.contracts import (
     AsrProviderRegistry,
     CancellationToken,
     ConfigGenerationState,
+    TranscriptionProgress,
     TranscriptionRequest,
     TranscriptionResult,
 )
+from aiagent_multimodal.asr.job_journal import AsrJobJournal
 from aiagent_multimodal.asr.kanaria import KanariaAsrProvider
 from aiagent_multimodal.asr.model_manager import AsrModelManager
 from aiagent_multimodal.asr.observability import AsrMetrics
@@ -203,6 +207,12 @@ def _append_chunk_sync(path: Path, data: bytes) -> None:
         handle.write(data)
 
 
+class _UploadState(StrEnum):
+    OPEN = "open"
+    COMMITTED = "committed"
+    ABORTED = "aborted"
+
+
 @dataclass
 class _UploadSession:
     upload_id: str
@@ -214,7 +224,13 @@ class _UploadSession:
     received_bytes: int = 0
     next_seq: int = 0
     created_at: float = field(default_factory=time.monotonic)
-    committed: bool = False
+    state: _UploadState = _UploadState.OPEN
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    chunk_hashes: dict[int, str] = field(default_factory=dict)
+
+    @property
+    def committed(self) -> bool:
+        return self.state is _UploadState.COMMITTED
 
 
 @dataclass
@@ -226,9 +242,14 @@ class _WorkerJobEntry:
     cancel_token: CancellationToken
     created_at: float = field(default_factory=time.monotonic)
     updated_at: float = field(default_factory=time.monotonic)
+    created_wall_at: float = field(default_factory=time.time)
+    updated_wall_at: float = field(default_factory=time.time)
+    progress: dict[str, Any] | None = None
     result: dict[str, Any] | None = None
     result_bytes: int = 0
     error: dict[str, Any] | None = None
+    interrupted: bool = False
+    retryable: bool = False
     task: asyncio.Task[None] | None = None
     idempotency_key: str | None = None
 
@@ -246,6 +267,8 @@ class AsrWorkerRuntime:
         rpc_keys: dict[str, bytes] | None = None,
         allow_insecure_test_key: bool = False,
         enabled: bool | None = None,
+        job_journal_path: Path | None = None,
+        worker_boot_id: str | None = None,
     ) -> None:
         self._config = config if config is not None else AsrConfig.from_env()
         self._enabled = (
@@ -308,9 +331,34 @@ class AsrWorkerRuntime:
         self._idempotency_map: dict[tuple[str, str, str], str] = {}
         self._rt_owners: dict[str, tuple[str, str]] = {}
 
+        self._worker_boot_id: str = (
+            worker_boot_id.strip() if worker_boot_id and worker_boot_id.strip() else f"boot-{uuid.uuid4().hex[:12]}"
+        )
+        cfg_journal = getattr(self._config, "job_journal_path", None)
+        env_journal = os.environ.get("AIAGENT_ASR_JOB_JOURNAL_PATH", "").strip()
+        resolved_journal_path: Path | None
+        if job_journal_path is not None:
+            resolved_journal_path = Path(job_journal_path)
+        elif env_journal:
+            resolved_journal_path = Path(env_journal)
+        elif cfg_journal is not None:
+            resolved_journal_path = Path(cfg_journal)
+        elif self._config.config_state_path is not None:
+            resolved_journal_path = Path(self._config.config_state_path).parent / "asr-job-journal.json"
+        else:
+            resolved_journal_path = self._config.model_cache_dir / "asr-job-journal.json"
+        self._job_journal = AsrJobJournal(
+            resolved_journal_path,
+            worker_boot_id=self._worker_boot_id,
+            max_entries=_MAX_TRACKED_JOBS,
+        )
+        self._hydrate_jobs_from_journal()
+        self.sweep_orphan_spool_files(min_age_seconds=0.0)
+
         self._rpc_server: RpcServer | None = None
         self._health_server: ThreadingHTTPServer | None = None
         self._health_thread: threading.Thread | None = None
+        self._orphan_sweep_task: asyncio.Task[None] | None = None
         self._accepting: bool = True
         self._shutdown_started: bool = False
 
@@ -473,12 +521,108 @@ class AsrWorkerRuntime:
         self._health_thread = thread
         return server
 
+    def _hydrate_jobs_from_journal(self) -> None:
+        self._job_journal.reconcile_interrupted_jobs()
+        now_mono = time.monotonic()
+        with self._state_lock:
+            for snap in self._job_journal.list_jobs():
+                job_id = str(snap.get("job_id", "")).strip()
+                if not job_id:
+                    continue
+                try:
+                    state = AsrJobState(str(snap.get("state", "failed")))
+                except ValueError:
+                    state = AsrJobState.FAILED
+                result_val = snap.get("result") if isinstance(snap.get("result"), dict) else None
+                result_bytes = (
+                    len(json.dumps(result_val, ensure_ascii=False).encode("utf-8")) if result_val is not None else 0
+                )
+                entry = _WorkerJobEntry(
+                    job_id=job_id,
+                    tenant_id=str(snap.get("tenant_id", "")),
+                    user_id=str(snap.get("user_id", "")),
+                    state=state,
+                    cancel_token=CancellationToken(),
+                    created_at=now_mono,
+                    updated_at=now_mono,
+                    created_wall_at=float(snap.get("created_at", time.time())),
+                    updated_wall_at=float(snap.get("updated_at", time.time())),
+                    progress=snap.get("progress") if isinstance(snap.get("progress"), dict) else None,
+                    result=result_val,
+                    result_bytes=result_bytes,
+                    error=snap.get("error") if isinstance(snap.get("error"), dict) else None,
+                    interrupted=bool(snap.get("interrupted", False)),
+                    retryable=bool(snap.get("retryable", False)),
+                )
+                self._jobs[job_id] = entry
+
+    def _persist_job_entry(self, entry: _WorkerJobEntry) -> None:
+        with self._state_lock:
+            snap: dict[str, Any] = {
+                "job_id": entry.job_id,
+                "tenant_id": entry.tenant_id,
+                "user_id": entry.user_id,
+                "state": entry.state.value,
+                "progress": copy.deepcopy(entry.progress),
+                "retryable": entry.retryable,
+                "interrupted": entry.interrupted,
+                "error": copy.deepcopy(entry.error),
+                "result": copy.deepcopy(entry.result),
+                "created_at": entry.created_wall_at,
+                "updated_at": entry.updated_wall_at,
+                "worker_boot_id": self._worker_boot_id,
+            }
+        with contextlib.suppress(OSError):
+            self._job_journal.record(snap)
+
+    def sweep_orphan_spool_files(self, *, min_age_seconds: float = 0.0) -> int:
+        """Remove unreferenced ``asr-upload-*`` / ``up-*`` spool files from ``spool_dir``."""
+        with self._state_lock:
+            active_paths = {session.path.resolve() for session in self._uploads.values()}
+        removed = 0
+        now = time.time()
+        try:
+            candidates = list(self._spool_dir.iterdir())
+        except OSError:
+            return 0
+        for candidate in candidates:
+            name = candidate.name
+            if not (name.startswith("asr-upload-") or name.startswith("up-")):
+                continue
+            try:
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(self._spool_dir) or resolved in active_paths:
+                    continue
+                if min_age_seconds > 0.0:
+                    age = now - candidate.stat().st_mtime
+                    if age < min_age_seconds:
+                        continue
+                candidate.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
+    async def _orphan_sweep_loop(self, interval_seconds: float = 60.0) -> None:
+        while self._accepting:
+            await asyncio.sleep(interval_seconds)
+            if not self._accepting:
+                break
+            await asyncio.to_thread(self.sweep_orphan_spool_files, min_age_seconds=300.0)
+
     async def start(self, *, start_health_http: bool = True) -> None:
         """Start the authenticated RpcServer and optional local HTTP probe on the active event loop."""
+        self.sweep_orphan_spool_files(min_age_seconds=0.0)
         self._rpc_server = self._build_rpc_server()
         await self._rpc_server.start()
         if start_health_http:
             self._start_health_server()
+        self._orphan_sweep_task = asyncio.create_task(
+            self._orphan_sweep_loop(),
+            name="asr-worker-orphan-sweep",
+        )
 
     async def shutdown(self, *, grace_seconds: float = 10.0) -> None:
         """Idempotent 9-step graceful shutdown on the shared asyncio event loop."""
@@ -487,6 +631,13 @@ class AsrWorkerRuntime:
                 return
             self._shutdown_started = True
             self._accepting = False
+
+        # Step 0: Stop periodic orphan spool sweeper.
+        if self._orphan_sweep_task is not None:
+            self._orphan_sweep_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._orphan_sweep_task
+            self._orphan_sweep_task = None
 
         # Step 1: Stop accepting new RPC & health connections.
         if self._rpc_server is not None:
@@ -545,12 +696,18 @@ class AsrWorkerRuntime:
             self._cleanup_upload(uid)
 
         # Step 9: Finalize any non-terminal job states.
+        to_persist: list[_WorkerJobEntry] = []
         with self._state_lock:
             now = time.monotonic()
+            now_wall = time.time()
             for entry in self._jobs.values():
                 if not entry.state.is_terminal:
                     entry.state = AsrJobState.CANCELLED
                     entry.updated_at = now
+                    entry.updated_wall_at = now_wall
+                    to_persist.append(entry)
+        for entry in to_persist:
+            self._persist_job_entry(entry)
 
     def _ensure_accepting(self) -> None:
         if not self._accepting:
@@ -849,7 +1006,7 @@ class AsrWorkerRuntime:
                     )
                 )
             upload_id = f"up-{uuid.uuid4().hex[:16]}"
-            spool_path = (self._spool_dir / f"{upload_id}{ext}").resolve()
+            spool_path = (self._spool_dir / f"asr-upload-{upload_id}{ext}").resolve()
             if not spool_path.is_relative_to(self._spool_dir):
                 raise _to_rpc_error(AsrError(AsrErrorCode.PATH_TRAVERSAL, "Invalid upload path"))
             spool_path.touch(mode=0o600, exist_ok=False)
@@ -868,54 +1025,106 @@ class AsrWorkerRuntime:
     async def _rpc_upload_chunk(self, _caller: str, body: dict[str, Any]) -> dict[str, Any]:
         self._ensure_accepting()
         upload_id = str(body.get("upload_id", ""))
-        seq = int(body.get("seq", -1))
+        raw_index = body.get("chunk_index", body.get("seq", -1))
+        chunk_index = int(raw_index)
         data_b64 = str(body.get("data_b64", ""))
+        expected_sha256_raw = body.get("sha256")
+        expected_sha256 = (
+            str(expected_sha256_raw).strip().lower()
+            if expected_sha256_raw is not None and str(expected_sha256_raw).strip()
+            else None
+        )
 
         try:
             raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
         except Exception as exc:
             raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Invalid base64 upload chunk")) from exc
 
-        extra_bytes = 0
+        actual_sha256 = hashlib.sha256(raw).hexdigest()
+        if expected_sha256 is not None and actual_sha256 != expected_sha256:
+            raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Upload chunk sha256 checksum mismatch"))
+
         with self._state_lock:
             session = self._uploads.get(upload_id)
-            if session is None or session.committed:
-                raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Unknown or closed upload session"))
-            if seq != session.next_seq:
-                raise _to_rpc_error(
-                    AsrError(AsrErrorCode.INVALID_AUDIO, f"Out-of-order upload chunk: expected {session.next_seq}")
-                )
-            new_received = session.received_bytes + len(raw)
-            if new_received > self._config.max_input_bytes:
-                raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Upload exceeded max_input_bytes"))
-            extra_bytes = max(0, new_received - session.reserved_bytes)
-            if extra_bytes > 0 and self._spool_bytes + extra_bytes > self._config.max_spool_bytes:
-                raise _to_rpc_error(
-                    AsrError(AsrErrorCode.DISK_FULL, "ASR upload spool capacity exceeded", retryable=True)
-                )
-            if extra_bytes > 0:
-                self._spool_bytes += extra_bytes
-                session.reserved_bytes += extra_bytes
-            spool_path = session.path
+        if session is None:
+            raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Unknown or closed upload session"))
 
-        try:
-            await asyncio.to_thread(_append_chunk_sync, spool_path, raw)
-        except Exception:
-            if extra_bytes > 0:
-                with self._state_lock:
-                    self._spool_bytes = max(0, self._spool_bytes - extra_bytes)
-                    session.reserved_bytes = max(0, session.reserved_bytes - extra_bytes)
-            raise
+        async with session.lock:
+            extra_bytes = 0
+            with self._state_lock:
+                active_session = self._uploads.get(upload_id)
+                if active_session is not session or session.state is not _UploadState.OPEN:
+                    raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Unknown or closed upload session"))
+                existing_hash = session.chunk_hashes.get(chunk_index)
+                if existing_hash is not None:
+                    if existing_hash == actual_sha256:
+                        return {
+                            "upload_id": upload_id,
+                            "received_bytes": session.received_bytes,
+                            "chunk_index": chunk_index,
+                            "duplicate": True,
+                        }
+                    raise _to_rpc_error(
+                        AsrError(
+                            AsrErrorCode.INVALID_AUDIO,
+                            f"Conflicting duplicate upload chunk {chunk_index}",
+                        )
+                    )
+                if chunk_index != session.next_seq:
+                    raise _to_rpc_error(
+                        AsrError(
+                            AsrErrorCode.INVALID_AUDIO,
+                            f"Out-of-order upload chunk: expected {session.next_seq}, got {chunk_index}",
+                        )
+                    )
+                new_received = session.received_bytes + len(raw)
+                if new_received > self._config.max_input_bytes:
+                    raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Upload exceeded max_input_bytes"))
+                extra_bytes = max(0, new_received - session.reserved_bytes)
+                if extra_bytes > 0 and self._spool_bytes + extra_bytes > self._config.max_spool_bytes:
+                    raise _to_rpc_error(
+                        AsrError(AsrErrorCode.DISK_FULL, "ASR upload spool capacity exceeded", retryable=True)
+                    )
+                if extra_bytes > 0:
+                    self._spool_bytes += extra_bytes
+                    session.reserved_bytes += extra_bytes
+                spool_path = session.path
 
-        with self._state_lock:
-            session.received_bytes += len(raw)
-            session.next_seq += 1
-            return {"upload_id": upload_id, "received_bytes": session.received_bytes}
+            try:
+                await asyncio.to_thread(_append_chunk_sync, spool_path, raw)
+            except Exception:
+                if extra_bytes > 0:
+                    with self._state_lock:
+                        self._spool_bytes = max(0, self._spool_bytes - extra_bytes)
+                        session.reserved_bytes = max(0, session.reserved_bytes - extra_bytes)
+                raise
+
+            with self._state_lock:
+                session.received_bytes += len(raw)
+                session.next_seq += 1
+                session.chunk_hashes[chunk_index] = actual_sha256
+                return {
+                    "upload_id": upload_id,
+                    "received_bytes": session.received_bytes,
+                    "chunk_index": chunk_index,
+                    "duplicate": False,
+                }
 
     async def _rpc_upload_abort(self, _caller: str, body: dict[str, Any]) -> dict[str, Any]:
         upload_id = str(body.get("upload_id", ""))
-        aborted = self._cleanup_upload(upload_id)
-        return {"upload_id": upload_id, "aborted": aborted}
+        with self._state_lock:
+            session = self._uploads.get(upload_id)
+        if session is None:
+            return {"upload_id": upload_id, "aborted": False}
+
+        async with session.lock:
+            with self._state_lock:
+                active_session = self._uploads.get(upload_id)
+                if active_session is not session or session.state is not _UploadState.OPEN:
+                    return {"upload_id": upload_id, "aborted": False}
+                session.state = _UploadState.ABORTED
+            aborted = self._cleanup_upload(upload_id)
+            return {"upload_id": upload_id, "aborted": aborted}
 
     async def _rpc_submit_job(self, _caller: str, body: dict[str, Any]) -> dict[str, Any]:
         self._ensure_accepting()
@@ -945,52 +1154,112 @@ class AsrWorkerRuntime:
             if idempotency_key is not None:
                 existing_id = self._idempotency_map.get((tenant_id, user_id, idempotency_key))
                 if existing_id is not None and existing_id in self._jobs:
-                    self._cleanup_upload(upload_id)
                     existing = self._jobs[existing_id]
-                    return {
-                        "job_id": existing.job_id,
-                        "state": existing.state.value,
-                        "worker_pid": os.getpid(),
-                    }
+                    dup_session = self._uploads.get(upload_id)
+                else:
+                    existing = None
+                    dup_session = None
+            else:
+                existing = None
+                dup_session = None
+            session = self._uploads.get(upload_id) if existing is None else None
 
-            session = self._uploads.get(upload_id)
-            if session is None or session.committed:
-                raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Unknown or already-submitted upload"))
-            if session.tenant_id != tenant_id or session.user_id != user_id:
-                raise _to_rpc_error(AsrError(AsrErrorCode.PERMISSION_DENIED, "Upload ownership mismatch"))
+        if existing is not None:
+            if dup_session is not None:
+                async with dup_session.lock:
+                    with self._state_lock:
+                        if dup_session.state is _UploadState.OPEN:
+                            dup_session.state = _UploadState.ABORTED
+                    self._cleanup_upload(upload_id)
+            return {
+                "job_id": existing.job_id,
+                "state": existing.state.value,
+                "worker_pid": os.getpid(),
+            }
 
-            try:
-                self._admission.acquire_job(tenant_id, user_id)
-            except AsrError as exc:
-                raise _to_rpc_error(exc) from exc
+        if session is None:
+            raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Unknown or already-submitted upload"))
 
-            try:
-                session.committed = True
-                spool_path = session.path
+        async with session.lock:
+            with self._state_lock:
+                active_session = self._uploads.get(upload_id)
+                if active_session is not session or session.state is not _UploadState.OPEN:
+                    raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Unknown or already-submitted upload"))
+                if session.tenant_id != tenant_id or session.user_id != user_id:
+                    raise _to_rpc_error(AsrError(AsrErrorCode.PERMISSION_DENIED, "Upload ownership mismatch"))
 
-                job_id = f"job-{uuid.uuid4().hex[:16]}"
-                cancel_token = CancellationToken()
-                entry = _WorkerJobEntry(
-                    job_id=job_id,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    state=AsrJobState.ACCEPTED,
-                    cancel_token=cancel_token,
-                    idempotency_key=idempotency_key,
-                )
-                self._jobs[job_id] = entry
-                if idempotency_key is not None:
-                    self._idempotency_map[(tenant_id, user_id, idempotency_key)] = job_id
-            except Exception:
-                self._admission.release_job(tenant_id, user_id)
-                raise
+                try:
+                    self._admission.acquire_job(tenant_id, user_id)
+                except AsrError as exc:
+                    raise _to_rpc_error(exc) from exc
+
+                try:
+                    session.state = _UploadState.COMMITTED
+                    spool_path = session.path
+
+                    job_id = f"job-{uuid.uuid4().hex[:16]}"
+                    cancel_token = CancellationToken()
+                    entry = _WorkerJobEntry(
+                        job_id=job_id,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        state=AsrJobState.ACCEPTED,
+                        cancel_token=cancel_token,
+                        progress={
+                            "state": AsrJobState.ACCEPTED.value,
+                            "processedSeconds": 0.0,
+                            "totalAudioSeconds": None,
+                            "processedSegments": 0,
+                            "totalSegments": None,
+                            "progressPct": 0.0,
+                            "message": "accepted",
+                        },
+                        idempotency_key=idempotency_key,
+                    )
+                    self._jobs[job_id] = entry
+                    if idempotency_key is not None:
+                        self._idempotency_map[(tenant_id, user_id, idempotency_key)] = job_id
+                except Exception:
+                    self._admission.release_job(tenant_id, user_id)
+                    raise
+        self._persist_job_entry(entry)
+
+        def _on_progress(prog: TranscriptionProgress) -> None:
+            total_audio: float | None = round(prog.total_seconds, 3) if prog.total_seconds > 0.0 else None
+            processed_sec = round(prog.processed_seconds, 3)
+            pct = (
+                round(min(100.0, (prog.processed_seconds / prog.total_seconds) * 100.0), 2)
+                if prog.total_seconds > 0.0
+                else 0.0
+            )
+            with self._state_lock:
+                if entry.state.is_terminal:
+                    return
+                entry.progress = {
+                    "state": prog.state.value,
+                    "processedSeconds": processed_sec,
+                    "totalAudioSeconds": total_audio,
+                    "processedSegments": int(prog.completed_chunks),
+                    "totalSegments": None,
+                    "progressPct": pct,
+                    "message": prog.message,
+                }
+                entry.updated_at = time.monotonic()
+                entry.updated_wall_at = time.time()
 
         async def _run_job() -> None:
             slot_held = True
             try:
                 with self._state_lock:
+                    if entry.state is AsrJobState.CANCELLING or entry.cancel_token.is_cancelled:
+                        raise AsrError(
+                            AsrErrorCode.CANCELLED,
+                            entry.cancel_token.reason or "ASR job cancelled",
+                        )
                     entry.state = AsrJobState.PREPROCESSING
                     entry.updated_at = time.monotonic()
+                    entry.updated_wall_at = time.time()
+                self._persist_job_entry(entry)
 
                 if getattr(self._transcription_service, "_default_vad_backend", None) is None:
                     job_vad: Any | None = self._shared_vad.create_session()
@@ -1014,6 +1283,7 @@ class AsrWorkerRuntime:
                         priority=AsrJobPriority.BATCH,
                         tenant_id=tenant_id,
                         user_id=user_id,
+                        progress_callback=_on_progress,
                         vad_backend=job_vad,
                         owns_vad=owns_vad,
                         cancel_token=cancel_token,
@@ -1030,13 +1300,21 @@ class AsrWorkerRuntime:
                         cancellation_token=cancel_token,
                     )
                     with self._state_lock:
+                        if entry.state is AsrJobState.CANCELLING or entry.cancel_token.is_cancelled:
+                            raise AsrError(
+                                AsrErrorCode.CANCELLED,
+                                entry.cancel_token.reason or "ASR job cancelled",
+                            )
                         entry.state = AsrJobState.RUNNING
                         entry.updated_at = time.monotonic()
+                        entry.updated_wall_at = time.time()
+                    self._persist_job_entry(entry)
                     tx_res = await self._transcription_service.transcribe(
                         req,
                         tenant_id=tenant_id,
                         user_id=user_id,
                         audio_track_index=audio_track_index,
+                        progress_callback=_on_progress,
                         vad_backend=job_vad,
                         owns_vad=owns_vad,
                         cancel_token=cancel_token,
@@ -1045,6 +1323,16 @@ class AsrWorkerRuntime:
                     serialized = _serialize_transcription_result(tx_res)
 
                 serialized_bytes = len(json.dumps(serialized, ensure_ascii=False).encode("utf-8"))
+                tx_payload = serialized.get("transcription") if is_video else serialized
+                final_segments = (
+                    len(tx_payload.get("segments", []))
+                    if isinstance(tx_payload, dict) and isinstance(tx_payload.get("segments"), list)
+                    else 0
+                )
+                raw_dur = tx_payload.get("duration_seconds") if isinstance(tx_payload, dict) else None
+                final_dur: float | None = (
+                    round(float(raw_dur), 3) if isinstance(raw_dur, (int, float)) and float(raw_dur) > 0.0 else None
+                )
                 with self._state_lock:
                     if entry.state is AsrJobState.CANCELLING or entry.cancel_token.is_cancelled:
                         entry.state = AsrJobState.CANCELLED
@@ -1055,21 +1343,38 @@ class AsrWorkerRuntime:
                             entry.cancel_token.reason or "ASR job cancelled",
                         ).to_public_dict()
                         entry.updated_at = time.monotonic()
+                        entry.updated_wall_at = time.time()
                     else:
                         entry.result = serialized
                         entry.result_bytes = serialized_bytes
                         entry.state = AsrJobState.COMPLETED
+                        entry.progress = {
+                            "state": AsrJobState.COMPLETED.value,
+                            "processedSeconds": final_dur if final_dur is not None else 0.0,
+                            "totalAudioSeconds": final_dur,
+                            "processedSegments": final_segments,
+                            "totalSegments": final_segments,
+                            "progressPct": 100.0,
+                            "message": "completed",
+                        }
                         entry.updated_at = time.monotonic()
+                        entry.updated_wall_at = time.time()
+                self._persist_job_entry(entry)
             except AsrError as exc:
                 with self._state_lock:
                     entry.state = AsrJobState.CANCELLED if exc.code is AsrErrorCode.CANCELLED else AsrJobState.FAILED
                     entry.error = exc.to_public_dict()
+                    entry.retryable = bool(exc.retryable)
                     entry.updated_at = time.monotonic()
+                    entry.updated_wall_at = time.time()
+                self._persist_job_entry(entry)
             except asyncio.CancelledError:
                 with self._state_lock:
                     entry.state = AsrJobState.CANCELLED
                     entry.error = AsrError(AsrErrorCode.CANCELLED, "ASR job cancelled").to_public_dict()
                     entry.updated_at = time.monotonic()
+                    entry.updated_wall_at = time.time()
+                self._persist_job_entry(entry)
             except Exception as exc:
                 safe_err = AsrError(
                     AsrErrorCode.INFERENCE_FAILED,
@@ -1080,6 +1385,8 @@ class AsrWorkerRuntime:
                     entry.state = AsrJobState.FAILED
                     entry.error = safe_err.to_public_dict()
                     entry.updated_at = time.monotonic()
+                    entry.updated_wall_at = time.time()
+                self._persist_job_entry(entry)
             finally:
                 if slot_held:
                     self._admission.release_job(tenant_id, user_id)
@@ -1109,6 +1416,9 @@ class AsrWorkerRuntime:
                 "state": entry.state.value,
                 "is_terminal": entry.state.is_terminal,
                 "worker_pid": os.getpid(),
+                "progress": copy.deepcopy(entry.progress),
+                "interrupted": entry.interrupted,
+                "retryable": entry.retryable,
                 "result": entry.result,
                 "error": entry.error,
             }
@@ -1126,8 +1436,11 @@ class AsrWorkerRuntime:
                 return {"job_id": job_id, "cancelled": False, "state": entry.state.value}
             entry.state = AsrJobState.CANCELLING
             entry.updated_at = time.monotonic()
+            entry.updated_wall_at = time.time()
             entry.cancel_token.cancel("Cancelled by client")
-            return {"job_id": job_id, "cancelled": True, "state": entry.state.value}
+            state_val = entry.state.value
+        self._persist_job_entry(entry)
+        return {"job_id": job_id, "cancelled": True, "state": state_val}
 
     def _resolve_rt_owner(self, session_id: str, tenant_id: str, user_id: str) -> tuple[str, str]:
         with self._state_lock:

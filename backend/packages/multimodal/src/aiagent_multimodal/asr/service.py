@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import hashlib
+import sys
 import tempfile
 import threading
 import time
@@ -19,7 +22,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from aiagent_multimodal.asr.admission import AsrAdmissionController
-from aiagent_multimodal.asr.config import AsrConfig
+from aiagent_multimodal.asr.config import AsrConfig, AsrResourcePreset
 from aiagent_multimodal.asr.contracts import (
     AsrDecodingMode,
     AsrError,
@@ -99,6 +102,15 @@ def _estimate_result_bytes(result: TranscriptionResult | None) -> int:
     for seg in result.segments:
         total += len(seg.text.encode("utf-8", errors="ignore")) + 96
     return total
+
+
+def _trim_linux_heap() -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def _close_vad_safely(vad: VadBackend | None) -> None:
@@ -224,14 +236,23 @@ class _MutableJobEntry:
     def event_dict(self, *, message: str = "") -> dict[str, Any]:
         processed = self.progress.processed_seconds if self.progress is not None else 0.0
         total = self.progress.total_seconds if self.progress is not None else 0.0
+        total_audio: float | None = round(total, 3) if total > 0.0 else None
+        total_segments: int | None = self.segments_so_far if self.state is AsrJobState.COMPLETED else None
         return {
             "job_id": self.job_id,
+            "jobId": self.job_id,
             "stage": self.stage,
             "state": self.state.value,
             "progress_pct": round(self.progress_pct, 2),
+            "progressPct": round(self.progress_pct, 2),
             "processed_seconds": round(processed, 3),
+            "processedSeconds": round(processed, 3),
             "total_seconds": round(total, 3),
+            "totalAudioSeconds": total_audio,
             "segments_so_far": self.segments_so_far,
+            "processedSegments": self.segments_so_far,
+            "totalSegments": total_segments,
+            "isTerminal": self.state in _terminal_states(),
             "message": message,
             "updated_at_ms": self.updated_at_ms,
         }
@@ -1111,13 +1132,22 @@ class TranscriptionService:
 
             await self._run_in_io(active_vad.reset_state)
 
+            max_mem_mb = getattr(self._config, "max_memory_mb", None)
+            is_low_mem = self._config.preset is AsrResourcePreset.LOW_RESOURCE or (
+                isinstance(max_mem_mb, (int, float)) and not isinstance(max_mem_mb, bool) and max_mem_mb <= 768
+            )
+            eff_max_utterance_ms = (
+                min(int(self._config.vad_max_utterance_ms), 20000)
+                if is_low_mem
+                else int(self._config.vad_max_utterance_ms)
+            )
             segmenter = VadSegmenter(
                 active_vad,
                 threshold=self._config.vad_threshold,
                 min_speech_ms=self._config.vad_min_speech_ms,
                 min_silence_ms=self._config.vad_min_silence_ms,
                 speech_pad_ms=self._config.vad_speech_pad_ms,
-                max_utterance_ms=self._config.vad_max_utterance_ms,
+                max_utterance_ms=eff_max_utterance_ms,
                 sample_rate_hz=TARGET_SAMPLE_RATE_HZ,
             )
 
@@ -1195,8 +1225,10 @@ class TranscriptionService:
                         break
                     assert isinstance(nxt_pcm, np.ndarray)
                     utterances: list[VadUtterance] = await self._run_in_io(_process_chunk_sync, nxt_pcm)
+                    del nxt_pcm
                     for utt in utterances:
                         await _transcribe_utterance(utt.pcm_f32, utt.start_ms, utt.end_ms)
+                    utterances.clear()
                     if (
                         segmenter.sample_offset / float(TARGET_SAMPLE_RATE_HZ)
                     ) > self._config.max_audio_duration_seconds:
@@ -1232,8 +1264,10 @@ class TranscriptionService:
                                 break
                             assert isinstance(nxt, np.ndarray)
                             utterances_s: list[VadUtterance] = await self._run_in_io(_process_chunk_sync, nxt)
+                            del nxt
                             for utt in utterances_s:
                                 await _transcribe_utterance(utt.pcm_f32, utt.start_ms, utt.end_ms)
+                            utterances_s.clear()
                             if (
                                 segmenter.sample_offset / float(TARGET_SAMPLE_RATE_HZ)
                             ) > self._config.max_audio_duration_seconds:
@@ -1289,6 +1323,9 @@ class TranscriptionService:
                 raise AsrError(AsrErrorCode.CANCELLED, token.reason or "Transcription cancelled")
 
             self._cache_put(dedup_key, result)
+            if len(segments) >= 4 or final_duration_seconds >= 30.0:
+                await self._run_in_io(gc.collect)
+                await self._run_in_io(_trim_linux_heap)
             return result
 
         except AsrError as exc:

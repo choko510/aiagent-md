@@ -72,6 +72,7 @@ jobs:
             tools/docker_compose_bench.py \
             tools/docker_prod_e2e.py \
             tools/docker_installer_e2e.py \
+            tools/docker_asr_product_e2e.py \
             tools/mock_llm_provider.py \
             tests/test_docker_first_security.py \
             tests/test_docker_first_optimization.py \
@@ -194,11 +195,15 @@ jobs:
           if-no-files-found: warn
 
   docker-asr-product-e2e:
-    name: Docker ASR Product E2E (Worker RPC + Real Kanaria INT8)
+    name: Docker ASR Product E2E (Worker RPC + Real API + 768 MiB / 1 vCPU Stress)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync backend workspace (for R12 Docker ASR Product E2E harness)
+        working-directory: backend
+        run: uv sync --frozen
       - uses: docker/setup-buildx-action@v3
       - name: Build & Entrypoint-Verify Images with ASR (--with-asr --verify-entrypoints)
         run: |
@@ -218,9 +223,8 @@ jobs:
           docker run --rm \
             -v /tmp/asr-model-cache:/var/lib/aiagent/asr-models:rw \
             --entrypoint python aiagent/asr:ci -c "
-          from pathlib import Path
           from aiagent_multimodal.asr.model_manager import AsrModelManager
-          mgr = AsrModelManager(Path('/var/lib/aiagent/asr-models'), offline_mode=False)
+          mgr = AsrModelManager('/var/lib/aiagent/asr-models', offline_mode=False)
           for mid in ('kanaria-v1.0-int8', 'silero-vad-v6.3'):
               mgr.ensure_model(mid)
               ver = mgr.verify_model(mid, check_hashes=True)
@@ -235,14 +239,15 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends espeak-ng
           espeak-ng -v ja -w /tmp/asr-e2e/sample_ja.wav "こんにちは、カナリア音声認識のテストです"
           chmod 0644 /tmp/asr-e2e/sample_ja.wav
-      - name: Start hardened asr-worker container on internal network
+      - name: Start hardened asr-worker container on internal network (Direct RPC Probe)
         run: |
           docker network create --internal asr-e2e-net
           docker run -d \
             --name asr-e2e-worker \
             --network asr-e2e-net \
-            --cpus=2 \
+            --cpus=1 \
             --memory=768m \
+            --memory-swap=768m \
             --read-only \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
@@ -267,11 +272,11 @@ jobs:
             sleep 2
           done
           [ "$(docker inspect -f '{{.State.Health.Status}}' asr-e2e-worker)" = "healthy" ]
-      - name: Run Real Docker ASR Product E2E from aiagent/api:ci (RPC, Auth, Memory, Failover & Recovery)
+      - name: Run Direct Worker RPC Probe from aiagent/api:ci (Auth, Memory, Failover & Recovery)
         run: |
           run_api_probe() {
             phase="$1"
-            docker run --rm -i \
+            docker run --rm \
               --network asr-e2e-net \
               --read-only \
               --cap-drop=ALL \
@@ -309,21 +314,18 @@ jobs:
               client = RemoteAsrClient(endpoint, key, timeout_seconds=120.0)
               try:
                   if phase == "online":
-                      # 1. Verify unauthenticated / wrong-key RPC calls are rejected.
                       bad_raw = RpcClient(endpoint, "api", b"\x00" * 32, timeout_s=10.0)
                       try:
-                          await bad_raw.call("asr.health", {})
+                          bad_raw.call("asr.health", {})
                           raise AssertionError("Unauthenticated RPC call unexpectedly succeeded")
                       except RpcAuthError:
                           print("[e2e] Unauthenticated RPC rejected with RpcAuthError")
 
-                      # 2. Verify authenticated health & separate worker PID.
                       health = await client.health()
                       assert health.get("status") == "ready", f"Unexpected worker health: {health}"
-                      assert isinstance(health.get("pid"), int) and health["pid"] > 0, f"Invalid worker pid: {health}"
+                      assert health.get("pid") != os.getpid(), "Worker must run in a separate PID"
                       print("[e2e] Worker health:", json.dumps(health))
 
-                      # 3. Real Japanese WAV transcription via HMAC-SHA256 RPC -> Kanaria INT8 + Silero VAD.
                       job = await client.transcribe_sync(
                           wav_bytes,
                           "sample_ja.wav",
@@ -337,7 +339,6 @@ jobs:
                       assert float(res.get("duration_seconds", 0.0)) > 0.0, f"Invalid duration: {res}"
                       print("[e2e] Transcription completed:", json.dumps(res, ensure_ascii=False))
                   elif phase == "offline":
-                      # Stopping worker must fail closed with WORKER_UNAVAILABLE (no in-process fallback).
                       try:
                           await client.transcribe_sync(
                               wav_bytes,
@@ -374,10 +375,8 @@ jobs:
           PYEOF
           }
 
-          # Phase 1: Online transcription + auth rejection
           run_api_probe online
 
-          # Record cgroup memory usage & verify within 768 MiB limit
           docker exec asr-e2e-worker python -c "
           from pathlib import Path
           cur = int(Path('/sys/fs/cgroup/memory.current').read_text().strip())
@@ -388,11 +387,9 @@ jobs:
           assert cur <= limit and peak <= limit, f'Memory exceeded 768 MiB limit: current={cur}, peak={peak}'
           "
 
-          # Phase 2: Stop worker -> api must return WORKER_UNAVAILABLE (no in-process fallback)
           docker stop asr-e2e-worker
           run_api_probe offline
 
-          # Phase 3: Restart worker -> clean recovery
           docker start asr-e2e-worker
           for i in $(seq 1 30); do
             status=$(docker inspect -f '{{.State.Health.Status}}' asr-e2e-worker 2>/dev/null || echo starting)
@@ -403,6 +400,27 @@ jobs:
           done
           [ "$(docker inspect -f '{{.State.Health.Status}}' asr-e2e-worker)" = "healthy" ]
           run_api_probe recovered
+      - name: Teardown Direct RPC Probe worker before Full Product E2E
+        run: |
+          docker rm -f asr-e2e-worker 2>/dev/null || true
+          docker network rm asr-e2e-net 2>/dev/null || true
+      - name: Run True Docker Product API E2E & 768 MiB / 1 vCPU Stress (R12-03 & R12-04)
+        run: |
+          backend/.venv/bin/python backend/tools/docker_asr_product_e2e.py \
+            --image-prefix aiagent \
+            --tag ci \
+            --model-cache-dir /tmp/asr-model-cache \
+            --port 18090 \
+            --long-audio-seconds 180 \
+            --out /tmp/r12-docker-asr-product-e2e.json
+          cat /tmp/r12-docker-asr-product-e2e.json
+      - name: Upload R12 Docker ASR Product E2E Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r12-docker-asr-product-e2e-evidence
+          path: /tmp/r12-docker-asr-product-e2e.json
+          if-no-files-found: warn
       - name: Cleanup ASR E2E containers and network
         if: always()
         run: |
