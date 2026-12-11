@@ -108,6 +108,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null
 
           try {
+            $env:AIAGENT_DEVICE_JOURNAL_PATH = Join-Path $InstallDir "data\journal.db"
+
             # 1. Extract unified ZIP and run per-user installer with startup enabled
             Expand-Archive -Path "dist/aiagent-windows-x86_64.zip" -DestinationPath $ExtractDir -Force
             & (Join-Path $ExtractDir "install-user.ps1") -InstallDir $InstallDir -EnableStartup
@@ -197,6 +199,7 @@ jobs:
             if (Test-Path $InstallDir) { throw "uninstall-user.ps1 -PurgeData did not remove $InstallDir" }
             Write-Host "[r11-e2e] Real-Binary Windows Product E2E PASSED."
           } finally {
+            Remove-Item Env:AIAGENT_DEVICE_JOURNAL_PATH -ErrorAction SilentlyContinue
             Get-Process -Name "aiagent-device" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "AiAgentDeviceService" -ErrorAction SilentlyContinue
             if (Test-Path $TempRoot) { Remove-Item -Path $TempRoot -Recurse -Force -ErrorAction SilentlyContinue }

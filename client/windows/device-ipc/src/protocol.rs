@@ -250,6 +250,57 @@ pub struct EmergencyStopAck {
     pub server_pid: u32,
 }
 
+/// Validates an incoming `EmergencyStopRequest` against protocol version and transport-verified peer PID.
+pub fn validate_estop_request(
+    req: &EmergencyStopRequest,
+    verified_peer_pid: u32,
+) -> Result<(), IpcError> {
+    if req.protocol_version != IPC_PROTOCOL_VERSION {
+        return Err(IpcError::VersionMismatch {
+            client: req.protocol_version,
+            server: IPC_PROTOCOL_VERSION,
+        });
+    }
+    if req.client_pid != verified_peer_pid {
+        return Err(IpcError::UnauthorizedPeer {
+            reason: format!(
+                "estop request client_pid={} does not match verified peer_pid={verified_peer_pid}",
+                req.client_pid
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates an incoming `EmergencyStopAck` against protocol version, request_id, and verified server PID.
+pub fn validate_estop_ack(
+    ack: &EmergencyStopAck,
+    expected_request_id: &str,
+    verified_server_pid: u32,
+) -> Result<(), IpcError> {
+    if ack.protocol_version != IPC_PROTOCOL_VERSION {
+        return Err(IpcError::VersionMismatch {
+            client: IPC_PROTOCOL_VERSION,
+            server: ack.protocol_version,
+        });
+    }
+    if ack.request_id != expected_request_id {
+        return Err(IpcError::MalformedJson(format!(
+            "estop ack request_id '{}' does not match request_id '{expected_request_id}'",
+            ack.request_id
+        )));
+    }
+    if ack.server_pid != verified_server_pid {
+        return Err(IpcError::UnauthorizedPeer {
+            reason: format!(
+                "estop ack server_pid={} does not match verified pipe server_pid={verified_server_pid}",
+                ack.server_pid
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Local safety/policy configuration exposed over IPC (structured, bounded).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -28,6 +28,10 @@ pub enum StartupErrorKind {
     IdentityScopeMismatch {
         reason: String,
     },
+    LifecycleMismatch {
+        expected: String,
+        actual: String,
+    },
 }
 
 /// Errors returned by the thin client device bridge.

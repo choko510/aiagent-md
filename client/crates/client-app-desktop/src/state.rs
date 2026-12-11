@@ -1354,6 +1354,7 @@ impl DesktopAppState {
 
     /// Polls Windows system tray context-menu actions (no-op on non-Windows).
     pub fn poll_windows_tray_actions(&mut self, ctx: &egui::Context) {
+        self.device_panel.set_egui_context(ctx);
         #[cfg(target_os = "windows")]
         {
             let actions = self.device_panel.drain_windows_tray_actions();
@@ -1397,7 +1398,7 @@ impl DesktopAppState {
         if !self.device_panel.force_exit_requested
             && self.device_panel.should_hide_to_tray_on_close()
         {
-            self.device_panel.ensure_windows_tray();
+            self.device_panel.ensure_windows_tray(Some(ctx));
             self.device_panel
                 .notify_ui_closing(&format!("desktop-ui-{}", std::process::id()), true);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

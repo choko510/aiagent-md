@@ -112,6 +112,26 @@ if ($PurgeData) {
         Write-Host "[uninstall-user] -PurgeData specified: removing binaries AND user data under $InstallDir..."
         Remove-Item -Path $ResolvedInstall -Recurse -Force
     }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $LegacyMockDir = Join-Path $env:LOCALAPPDATA "aiagent-device-mock"
+        if (Test-Path $LegacyMockDir) {
+            $ResolvedLegacy = (Resolve-Path -Path $LegacyMockDir).Path.TrimEnd('\', '/')
+            $CurrentLoc = (Get-Location).Path.TrimEnd('\', '/')
+            if ($CurrentLoc.Equals($ResolvedLegacy, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $CurrentLoc.StartsWith("$ResolvedLegacy\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $SafeDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path $env:TEMP)) {
+                    $env:TEMP
+                } else {
+                    Split-Path -Parent $ResolvedLegacy
+                }
+                if (-not [string]::IsNullOrWhiteSpace($SafeDir) -and (Test-Path $SafeDir)) {
+                    Set-Location -Path $SafeDir
+                }
+            }
+            Write-Host "[uninstall-user] -PurgeData specified: removing legacy data directory $LegacyMockDir..."
+            Remove-Item -Path $ResolvedLegacy -Recurse -Force
+        }
+    }
     Write-Host "[uninstall-user] Complete uninstall (including user data purge) finished."
 } else {
     $BinDir = Join-Path $InstallDir "bin"

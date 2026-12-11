@@ -1034,6 +1034,17 @@ fn r11_ui_only_disallows_autostart_and_tracks_disable_requested_when_connected()
         state.runtime_lifecycle_state,
         DesktopRuntimeLifecycleState::DisableRequested
     );
+    // P3-1 Rev-B: DisableRequested must display pending status, never premature "Lifecycle updated".
+    let notice = state.inline_status_message.as_deref().unwrap_or("");
+    assert!(
+        !notice.contains("Lifecycle updated"),
+        "DisableRequested must not prematurely display Lifecycle updated: {notice}"
+    );
+    assert!(
+        notice.to_ascii_lowercase().contains("disable requested")
+            || notice.to_ascii_lowercase().contains("awaiting"),
+        "expected pending status message, got: {notice}"
+    );
 }
 
 #[test]
@@ -1075,6 +1086,7 @@ fn r11_pairing_started_verification_code_and_snapshot_hydration_round_trip() {
         local_policy: Some(LocalPolicySnapshotView {
             allow_file_read: true,
             allow_file_write: false,
+            allow_browser_relay: true,
             require_confirmation_for_destructive: true,
             allowed_workspace_roots: vec!["D:\repo".to_string()],
             allowed_desktop_apps: vec!["code.exe".to_string()],
@@ -1108,7 +1120,9 @@ fn r11_pairing_started_verification_code_and_snapshot_hydration_round_trip() {
     assert_eq!(state.target_windows, vec!["Notepad.exe".to_string()]);
     assert!(state.policy_draft.allow_screen_capture_opt_in);
     assert!(state.policy_draft.allow_desktop_input_opt_in);
+    assert!(state.policy_draft.allow_browser_relay);
     assert!(!state.policy_draft.allow_file_write);
+    assert_eq!(state.native_exec_draft.allowlisted_profiles_csv, "safe");
     assert_eq!(state.native_exec_draft.workspace_id, "ws-prod");
     assert_eq!(state.native_exec_draft.workspace_root, "D:\repo");
     assert!(!state.native_exec_draft.cache_enabled);
@@ -1159,4 +1173,26 @@ fn r11_legacy_button_enablement_guards() {
         assert!(!state.is_resume_button_enabled());
         assert!(!state.is_save_policy_button_enabled());
     }
+}
+
+#[test]
+fn r11_resolved_ipc_account_scope_never_falls_back_to_default_sentinel() {
+    let mut state = DevicePanelState::default();
+    assert_eq!(state.resolved_ipc_account_scope(), "");
+
+    state.sync_ui_identity(
+        Some("default".to_string()),
+        Some("https://spaces.example.com".to_string()),
+    );
+    assert_eq!(
+        state.resolved_ipc_account_scope(),
+        "",
+        "forbidden 'default' sentinel must never be emitted for IPC account_scope"
+    );
+
+    state.sync_ui_identity(
+        Some("usr_real_42".to_string()),
+        Some("https://spaces.example.com".to_string()),
+    );
+    assert_eq!(state.resolved_ipc_account_scope(), "usr_real_42");
 }

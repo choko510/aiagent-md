@@ -139,6 +139,7 @@ fn main() -> std::process::ExitCode {
             None
         }
     };
+    let both_pipes_bound = main_listener.is_some() && estop_listener.is_some();
 
     // 7. Spawn Dedicated Emergency Stop Named Pipe listener thread (independent of Main IPC).
     let estop_shutdown = Arc::clone(&shutdown_flag);
@@ -183,10 +184,20 @@ fn main() -> std::process::ExitCode {
                 };
 
                 while !estop_shutdown.load(Ordering::SeqCst) {
-                    let srv = Arc::clone(&estop_server_ref);
-                    match listener.accept_and_handle(|req| srv.handle_emergency_stop_request(&req))
-                    {
-                        Ok(()) => {}
+                    match listener.accept() {
+                        Ok(stream) => {
+                            let srv = Arc::clone(&estop_server_ref);
+                            let _ = std::thread::Builder::new()
+                                .name("aiagent-device-estop-conn".to_owned())
+                                .spawn(move || {
+                                    let _ = WindowsEstopPipeListener::handle_estop_stream(
+                                        stream,
+                                        move |req, _peer_pid| {
+                                            srv.handle_emergency_stop_request(&req)
+                                        },
+                                    );
+                                });
+                        }
                         Err(aiagent_device_ipc::IpcError::Cancelled) => break,
                         Err(err) => {
                             if !estop_shutdown.load(Ordering::SeqCst) {
@@ -275,8 +286,12 @@ fn main() -> std::process::ExitCode {
             .is_ok()
         })
         .unwrap_or(false);
-    if can_autostart_wss {
+    if both_pipes_bound && can_autostart_wss {
         service.try_autostart_enrolled_wss();
+    } else if !both_pipes_bound && can_autostart_wss {
+        eprintln!(
+            "WARN: skipping enrolled WSS autostart because Main or Estop Named Pipe failed initial bind"
+        );
     }
 
     // 10. Wait until either Ctrl+C or an IPC-triggered ordered shutdown (UiOnly/UiClosing/ShutdownService).

@@ -92,7 +92,7 @@ pub(crate) fn verify_file_owner_only_acl(file: &std::fs::File) -> Result<bool, S
 }
 
 #[cfg(windows)]
-pub(crate) fn current_user_sid() -> Result<String, String> {
+pub fn current_user_sid() -> Result<String, String> {
     windows_acl::current_user_sid_string()
 }
 

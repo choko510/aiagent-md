@@ -2323,7 +2323,10 @@ impl DeviceService {
                                 guard.audit.push(format!(
                                     "WSS_CONNECTED: generation={generation} epoch={epoch}"
                                 ));
-                                let _ = guard.persist_control();
+                                if let Err(err) = guard.persist_control() {
+                                    guard.control_persisted = false;
+                                    guard.audit.push(format!("CONTROL_PERSIST_FAILED: {err}"));
+                                }
                             }
                         }
                     }
@@ -2337,7 +2340,10 @@ impl DeviceService {
                             guard
                                 .audit
                                 .push(format!("WSS_DISCONNECTED: reason={reason}"));
-                            let _ = guard.persist_control();
+                            if let Err(err) = guard.persist_control() {
+                                guard.control_persisted = false;
+                                guard.audit.push(format!("CONTROL_PERSIST_FAILED: {err}"));
+                            }
                         }
                     }
                     WssRuntimeEvent::RemoteControl { action, .. } => match action.as_str() {
@@ -2368,7 +2374,10 @@ impl DeviceService {
                                             .audit
                                             .push(format!("REMOTE_REVOKE_KEY_PURGE_FAILED: {err}")),
                                     }
-                                    let _ = guard.persist_control();
+                                    if let Err(err) = guard.persist_control() {
+                                        guard.control_persisted = false;
+                                        guard.audit.push(format!("CONTROL_PERSIST_FAILED: {err}"));
+                                    }
                                 }
                             }
                         }
@@ -2403,7 +2412,10 @@ impl DeviceService {
                                 guard
                                     .audit
                                     .push(format!("WSS_RUNTIME_STOPPED: reason={reason}"));
-                                let _ = guard.persist_control();
+                                if let Err(err) = guard.persist_control() {
+                                    guard.control_persisted = false;
+                                    guard.audit.push(format!("CONTROL_PERSIST_FAILED: {err}"));
+                                }
                             }
                         }
                     }
@@ -2416,7 +2428,10 @@ impl DeviceService {
                                     guard
                                         .audit
                                         .push(format!("INTERACTIVE_SESSION_GUARD_BLOCKED: {err}"));
-                                    let _ = guard.persist_control();
+                                    if let Err(err) = guard.persist_control() {
+                                        guard.control_persisted = false;
+                                        guard.audit.push(format!("CONTROL_PERSIST_FAILED: {err}"));
+                                    }
                                 }
                             }
                         }
@@ -2549,9 +2564,9 @@ impl DeviceService {
         let snapshot = self.with_core(|c| {
             c.audit
                 .push("DEVICE_PAIRING_ATTACHED: オーナー承認コードを発行".into());
-            let _ = c.persist_control();
-            c.snapshot()
-        })?;
+            c.persist_control()?;
+            Ok(c.snapshot())
+        })??;
         Ok(PairingChallengeDto {
             verification_code,
             snapshot,
@@ -2591,9 +2606,9 @@ impl DeviceService {
         self.with_core(|c| {
             c.audit
                 .push("DEVICE_PAIRING_COMPLETED: 実WSS常駐接続を開始".into());
-            let _ = c.persist_control();
-            c.snapshot()
-        })
+            c.persist_control()?;
+            Ok(c.snapshot())
+        })?
     }
 
     pub fn connect_gateway(&self) -> Result<DeviceSnapshot, ServiceError> {

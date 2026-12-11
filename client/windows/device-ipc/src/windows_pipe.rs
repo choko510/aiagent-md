@@ -38,9 +38,8 @@ use windows_sys::Win32::Security::{
     TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
-    SECURITY_SQOS_PRESENT,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -59,8 +58,9 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 
 use crate::error::IpcError;
 use crate::protocol::{
-    decode_estop_frame, encode_estop_frame, EmergencyStopAck, EmergencyStopRequest,
-    FRAME_HEADER_BYTES, MAX_ESTOP_FRAME_BYTES, MAX_FRAME_BYTES,
+    decode_estop_frame, encode_estop_frame, validate_estop_ack, validate_estop_request,
+    EmergencyStopAck, EmergencyStopRequest, FRAME_HEADER_BYTES, MAX_ESTOP_FRAME_BYTES,
+    MAX_FRAME_BYTES,
 };
 use crate::security::derive_scoped_pipe_name;
 pub use crate::security::estop_pipe_name_for_sid;
@@ -510,9 +510,6 @@ impl WindowsPipeStream {
             }
             offset += transferred as usize;
         }
-        unsafe {
-            FlushFileBuffers(self.handle.0);
-        }
         Ok(())
     }
 
@@ -875,12 +872,9 @@ impl WindowsEstopPipeListener {
         &self.pipe_name
     }
 
-    /// Accepts a single Emergency Stop connection, reads the bounded `EmergencyStopRequest`
-    /// (`<= 4096` bytes, `500ms` timeout), invokes `handler`, and writes `EmergencyStopAck`.
-    pub fn accept_and_handle<F>(&mut self, handler: F) -> Result<(), IpcError>
-    where
-        F: FnOnce(EmergencyStopRequest, u32) -> EmergencyStopAck,
-    {
+    /// Accepts a single authenticated Emergency Stop client connection and immediately
+    /// creates the next listening instance so concurrent Estop requests are never starved.
+    pub fn accept(&mut self) -> Result<WindowsPipeStream, IpcError> {
         let handle = match self.pending_handle.take() {
             Some(h) => h,
             None => create_overlapped_pipe_instance(
@@ -927,33 +921,47 @@ impl WindowsEstopPipeListener {
             .ok();
         }
 
-        let mut stream = WindowsPipeStream::new(
+        WindowsPipeStream::new(
             handle,
             client_pid,
             true,
             Some(self.shutdown.clone()),
             ESTOP_IO_TIMEOUT_MS,
-        )?;
+        )
+    }
+
+    /// Serves an already-accepted Emergency Stop stream (safe to run on a short-lived worker thread):
+    /// reads the bounded `EmergencyStopRequest` (`<= 4096` bytes, `500ms` timeout), validates
+    /// `protocol_version` and `client_pid`, invokes `handler`, and writes `EmergencyStopAck`.
+    pub fn handle_estop_stream<F>(mut stream: WindowsPipeStream, handler: F) -> Result<(), IpcError>
+    where
+        F: FnOnce(EmergencyStopRequest, u32) -> EmergencyStopAck,
+    {
+        let client_pid = stream.peer_pid()?;
         let raw = stream.recv_raw_frame_bounded(
             MAX_ESTOP_FRAME_BYTES,
             ESTOP_IO_TIMEOUT_MS,
             ESTOP_IO_TIMEOUT_MS,
         )?;
         let (req, _) = decode_estop_frame::<EmergencyStopRequest>(&raw)?;
-        if req.client_pid != client_pid {
+        if let Err(err) = validate_estop_request(&req, client_pid) {
             let _ = stream.close();
-            return Err(IpcError::UnauthorizedPeer {
-                reason: format!(
-                    "estop request client_pid={} does not match verified peer_pid={client_pid}",
-                    req.client_pid
-                ),
-            });
+            return Err(err);
         }
         let ack = handler(req, client_pid);
         let ack_frame = encode_estop_frame(&ack)?;
         stream.write_all_bytes_with_timeout(&ack_frame, ESTOP_IO_TIMEOUT_MS)?;
         let _ = stream.close();
         Ok(())
+    }
+
+    /// Accepts a single Emergency Stop connection and handles it inline.
+    pub fn accept_and_handle<F>(&mut self, handler: F) -> Result<(), IpcError>
+    where
+        F: FnOnce(EmergencyStopRequest, u32) -> EmergencyStopAck,
+    {
+        let stream = self.accept()?;
+        Self::handle_estop_stream(stream, handler)
     }
 }
 
@@ -1089,15 +1097,7 @@ impl WindowsEstopPipeClient {
         let raw_ack =
             stream.recv_raw_frame_bounded(MAX_ESTOP_FRAME_BYTES, timeout_ms, timeout_ms)?;
         let (ack, _) = decode_estop_frame::<EmergencyStopAck>(&raw_ack)?;
-        if ack.server_pid != stream.peer_pid()? {
-            return Err(IpcError::UnauthorizedPeer {
-                reason: format!(
-                    "estop ack server_pid={} does not match verified pipe server_pid={}",
-                    ack.server_pid,
-                    stream.peer_pid()?
-                ),
-            });
-        }
+        validate_estop_ack(&ack, &req.request_id, stream.peer_pid()?)?;
         let _ = stream.close();
         Ok(ack)
     }

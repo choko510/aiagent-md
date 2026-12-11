@@ -28,13 +28,14 @@ pub use cli::{
 };
 pub use error::IpcError;
 pub use protocol::{
-    decode_estop_frame, decode_frame, encode_estop_frame, encode_frame, read_frame, write_frame,
-    AuditLogEntry, CommandAck, CommandErrorPayload, CommandRequest, CommandResponse, CommandResult,
-    DeviceConnectionState, DeviceStatusSnapshot, EmergencyStopAck, EmergencyStopRequest,
-    EventGapNotification, HandshakeAck, HandshakeHello, IpcCommand, IpcEvent, IpcEventEnvelope,
-    IpcIdentityBinding, IpcWireMessage, LeaseSummary, LifecycleMode, LocalPolicyConfig,
-    NativeExecConfig, PairingState, PendingUnknownOp, ReconcileAction, RuntimeLifecycleState,
-    FRAME_HEADER_BYTES, IPC_PROTOCOL_VERSION, MAX_ESTOP_FRAME_BYTES, MAX_FRAME_BYTES,
+    decode_estop_frame, decode_frame, encode_estop_frame, encode_frame, read_frame,
+    validate_estop_ack, validate_estop_request, write_frame, AuditLogEntry, CommandAck,
+    CommandErrorPayload, CommandRequest, CommandResponse, CommandResult, DeviceConnectionState,
+    DeviceStatusSnapshot, EmergencyStopAck, EmergencyStopRequest, EventGapNotification,
+    HandshakeAck, HandshakeHello, IpcCommand, IpcEvent, IpcEventEnvelope, IpcIdentityBinding,
+    IpcWireMessage, LeaseSummary, LifecycleMode, LocalPolicyConfig, NativeExecConfig, PairingState,
+    PendingUnknownOp, ReconcileAction, RuntimeLifecycleState, FRAME_HEADER_BYTES,
+    IPC_PROTOCOL_VERSION, MAX_ESTOP_FRAME_BYTES, MAX_FRAME_BYTES,
 };
 pub use security::{
     compute_handshake_digest, derive_estop_pipe_name, derive_scoped_pipe_name, generate_random_id,

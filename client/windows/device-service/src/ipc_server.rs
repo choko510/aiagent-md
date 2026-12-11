@@ -441,11 +441,16 @@ impl DeviceIpcServer {
         if let Ok(mut pending) = self.pending_pairing.lock() {
             *pending = None;
         }
+        if let Ok(mut lm) = self.lease_manager.lock() {
+            lm.preempt_all();
+        }
         self.set_runtime_lifecycle_state(RuntimeLifecycleState::Draining);
+        self.service.disconnect_local()?;
         self.service.shutdown_wss_runtime();
-        let _ = self.service.with_core(|c| {
+        self.service.with_core(|c| {
             c.audit.push(format!("ORDERED_SHUTDOWN: reason={reason}"));
-        });
+            c.persist_control()
+        })??;
         self.set_runtime_lifecycle_state(RuntimeLifecycleState::Stopping);
         self.set_runtime_lifecycle_state(target_state);
         Ok(())
@@ -1380,20 +1385,47 @@ impl DeviceIpcServer {
             }
 
             IpcCommand::ConfigureNativeExec(cfg) => {
-                let workspace_root = cfg.workspace_root.clone().or_else(|| {
-                    if cfg.enabled {
-                        self.ipc_local_policy
-                            .lock()
-                            .ok()
-                            .and_then(|p| p.allowed_workspace_roots.first().cloned())
-                    } else {
-                        None
-                    }
-                });
+                let workspace_root = cfg
+                    .workspace_root
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        if cfg.enabled {
+                            self.ipc_local_policy
+                                .lock()
+                                .ok()
+                                .and_then(|p| p.allowed_workspace_roots.first().cloned())
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        }
+                    });
+                let workspace_id = cfg
+                    .workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        workspace_root.as_deref().map(|root| {
+                            use sha2::{Digest, Sha256};
+                            let digest = Sha256::digest(root.as_bytes());
+                            let mut id = String::with_capacity(19);
+                            id.push_str("ws-");
+                            for b in &digest[..8] {
+                                use std::fmt::Write as _;
+                                let _ = write!(&mut id, "{b:02x}");
+                            }
+                            id
+                        })
+                    });
                 let input = NativeExecConfigInput {
                     enabled: cfg.enabled,
-                    workspace_id: cfg.workspace_id.clone(),
-                    workspace_root,
+                    workspace_id: workspace_id.clone(),
+                    workspace_root: workspace_root.clone(),
                     cache_enabled: cfg.cache_enabled,
                     max_cache_bytes: usize::try_from(cfg.cache_max_bytes).ok(),
                     allowed_operations: cfg.allowed_operations.clone(),
@@ -1408,7 +1440,10 @@ impl DeviceIpcServer {
                 match self.service.configure_native_exec(input) {
                     Ok(_) => {
                         if let Ok(mut slot) = self.ipc_native_exec.lock() {
-                            *slot = cfg.clone();
+                            let mut resolved = cfg.clone();
+                            resolved.workspace_id = workspace_id;
+                            resolved.workspace_root = workspace_root;
+                            *slot = resolved;
                         }
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![

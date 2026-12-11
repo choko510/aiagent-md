@@ -38,6 +38,7 @@ type BOOL = i32;
 type ATOM = u16;
 type WNDPROC = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
 
+const WM_NULL: UINT = 0x0000;
 const WM_DESTROY: UINT = 0x0002;
 const WM_CLOSE: UINT = 0x0010;
 const WM_COMMAND: UINT = 0x0111;
@@ -187,14 +188,29 @@ unsafe extern "system" {
     fn Shell_NotifyIconW(dw_message: DWORD, lp_data: *const NOTIFYICONDATAW) -> BOOL;
 }
 
-static TRAY_ACTION_TX: OnceLock<std::sync::Mutex<Option<Sender<TrayMenuAction>>>> = OnceLock::new();
+struct TrayCallbackChannel {
+    tx: Sender<TrayMenuAction>,
+    repaint_ctx: egui::Context,
+}
+
+static TRAY_ACTION_TX: OnceLock<std::sync::Mutex<Option<TrayCallbackChannel>>> = OnceLock::new();
+
+fn clear_tray_action_channel() {
+    if let Some(lock) = TRAY_ACTION_TX.get()
+        && let Ok(mut guard) = lock.lock()
+    {
+        *guard = None;
+    }
+}
 
 fn send_tray_action(action: TrayMenuAction) {
     if let Some(lock) = TRAY_ACTION_TX.get()
         && let Ok(guard) = lock.lock()
-        && let Some(tx) = guard.as_ref()
+        && let Some(channel) = guard.as_ref()
     {
-        let _ = tx.send(action);
+        let _ = channel.tx.send(action);
+        // Wake hidden/idle eframe event loop immediately on tray interaction (P1-1 Rev-B).
+        channel.repaint_ctx.request_repaint();
     }
 }
 
@@ -265,6 +281,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
             hwnd,
             null(),
         ) as usize;
+        // Win32 KB135788: force task switch so clicking outside properly dismisses popup menu.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(hmenu);
 
         match selected {
@@ -331,11 +349,17 @@ pub struct WindowsTrayController {
 
 impl WindowsTrayController {
     /// Starts the hidden Win32 tray message-loop thread and installs the system tray icon.
-    pub fn start() -> Result<Self, String> {
+    ///
+    /// Takes a cloned `egui::Context` so tray menu clicks immediately call `ctx.request_repaint()`
+    /// and wake a hidden/idle `eframe` window (P1-1 Rev-B).
+    pub fn start(repaint_ctx: egui::Context) -> Result<Self, String> {
         let (action_tx, action_rx) = mpsc::channel();
         let slot = TRAY_ACTION_TX.get_or_init(|| std::sync::Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
-            *guard = Some(action_tx);
+            *guard = Some(TrayCallbackChannel {
+                tx: action_tx,
+                repaint_ctx,
+            });
         }
 
         let hwnd_shared = Arc::new(AtomicIsize::new(0));
@@ -348,9 +372,13 @@ impl WindowsTrayController {
             .name("windows-system-tray".to_string())
             .spawn(move || {
                 run_tray_message_loop(hwnd_bg, ready_tx);
+                clear_tray_action_channel();
                 exited_bg.store(true, Ordering::Release);
             })
-            .map_err(|err| format!("failed to spawn Windows tray thread: {err}"))?;
+            .map_err(|err| {
+                clear_tray_action_channel();
+                format!("failed to spawn Windows tray thread: {err}")
+            })?;
 
         match ready_rx.recv_timeout(Duration::from_millis(1_000)) {
             Ok(Ok(())) => Ok(Self {
@@ -359,8 +387,14 @@ impl WindowsTrayController {
                 action_rx,
                 join_handle: Some(join_handle),
             }),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err("Windows tray initialization timed out".to_string()),
+            Ok(Err(err)) => {
+                clear_tray_action_channel();
+                Err(err)
+            }
+            Err(_) => {
+                clear_tray_action_channel();
+                Err("Windows tray initialization timed out".to_string())
+            }
         }
     }
 
@@ -378,6 +412,7 @@ impl WindowsTrayController {
 
     /// Removes the tray icon and stops the hidden Win32 message loop with a bounded wait.
     pub fn shutdown(&mut self) {
+        clear_tray_action_channel();
         let hwnd = self.hwnd.swap(0, Ordering::AcqRel);
         if hwnd != 0 {
             unsafe {

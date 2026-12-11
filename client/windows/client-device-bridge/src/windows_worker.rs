@@ -32,7 +32,7 @@ use aiagent_device_ipc::{
 
 use crate::bridge::{DeviceBridge, StopOutcome, DEFAULT_UI_EVENT_QUEUE_CAPACITY};
 use crate::error::{BridgeError, StartupErrorKind};
-use crate::lifecycle::AgentLaunchMode;
+use crate::lifecycle::{is_lifecycle_mode_compatible, AgentLaunchMode};
 use crate::trusted_shell::{PrivilegedCommand, TrustedShellToken};
 
 /// Default bounded startup readiness timeout (10 seconds per R11-01).
@@ -49,6 +49,18 @@ const UI_ONLY_SHUTDOWN_CONFIRM_TIMEOUT: Duration = Duration::from_millis(3_000);
 const WIN32_ERROR_FILE_NOT_FOUND: i32 = 2;
 
 static ESTOP_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Outcome of probing for an existing local daemon when transitioning to `UiOnly`
+/// while no UI-owned worker is currently attached (P2-1 Rev-B).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeUiOnlyShutdownOutcome {
+    /// Named Pipe returned `ERROR_FILE_NOT_FOUND` (2): no daemon is running.
+    PipeNotFound,
+    /// Existing daemon accepted `ConfigureLifecycle(UiOnly, autostart=false)` and pipe disappearance was confirmed.
+    Confirmed,
+    /// Existing daemon could not be reached, rejected the command, or did not exit within the bounded window.
+    Unreachable(String),
+}
 
 /// Events pushed from the background Windows Named Pipe IPC worker to the UI thread.
 #[derive(Debug, Clone)]
@@ -235,6 +247,65 @@ impl WindowsDeviceBridgeWorker {
         timeout: Duration,
     ) -> StopOutcome {
         send_direct_estop(reason.into(), timeout, true)
+    }
+
+    /// Probes the primary Named Pipe without spawning `aiagent-device.exe` when `UiOnly` is
+    /// requested with no active worker (P2-1 Rev-B).
+    ///
+    /// Returns `PipeNotFound` ONLY when the pipe returns `ERROR_FILE_NOT_FOUND` (2).
+    /// If an existing daemon is listening, connects, dispatches `ConfigureLifecycle(UiOnly, autostart=false)`,
+    /// and confirms pipe disappearance; otherwise returns `Unreachable`.
+    pub fn probe_and_request_ui_only_shutdown(
+        token: TrustedShellToken,
+        account_scope: &str,
+    ) -> ProbeUiOnlyShutdownOutcome {
+        let pipe = match WindowsPipeClient::connect_current_user() {
+            Ok(stream) => stream,
+            Err(IpcError::Io(ref io_err))
+                if io_err.raw_os_error() == Some(WIN32_ERROR_FILE_NOT_FOUND) =>
+            {
+                return ProbeUiOnlyShutdownOutcome::PipeNotFound;
+            }
+            Err(err) => {
+                return ProbeUiOnlyShutdownOutcome::Unreachable(format!(
+                    "failed to probe local device pipe for UiOnly shutdown: {err}"
+                ));
+            }
+        };
+
+        let mut bridge =
+            DeviceBridge::new(AgentLaunchMode::Headless, DEFAULT_UI_EVENT_QUEUE_CAPACITY);
+        if let Err(err) = bridge.connect(pipe, std::process::id(), true, account_scope) {
+            return ProbeUiOnlyShutdownOutcome::Unreachable(format!(
+                "existing daemon rejected UiOnly shutdown handshake: {err}"
+            ));
+        }
+
+        let ack_res = bridge.dispatch_privileged(
+            &token,
+            PrivilegedCommand::ConfigureLifecycleExtended {
+                mode: AgentLaunchMode::UiOnly,
+                autostart_on_login: false,
+                persist_in_background_on_ui_close: false,
+                tray_enabled: false,
+            },
+        );
+        bridge.disconnect();
+
+        match ack_res {
+            Ok(_) => {
+                if confirm_daemon_shutdown(&mut None, UI_ONLY_SHUTDOWN_CONFIRM_TIMEOUT) {
+                    ProbeUiOnlyShutdownOutcome::Confirmed
+                } else {
+                    ProbeUiOnlyShutdownOutcome::Unreachable(
+                        "existing daemon acknowledged UiOnly but pipe disappearance was not confirmed within 3000ms".to_string(),
+                    )
+                }
+            }
+            Err(err) => ProbeUiOnlyShutdownOutcome::Unreachable(format!(
+                "existing daemon failed to apply UiOnly shutdown: {err}"
+            )),
+        }
     }
 
     /// Signals the background worker to shut down with a bounded wait (`<= 500 ms`),
@@ -499,7 +570,7 @@ fn confirm_daemon_shutdown(spawned_child: &mut Option<Child>, timeout: Duration)
             {
                 true
             }
-            Err(_) => true,
+            Err(_) => false,
         };
         if child_exited && pipe_gone {
             *spawned_child = None;
@@ -620,6 +691,19 @@ fn connect_or_spawn(
     // Steps 4-7: Protocol version, authenticated handshake, lifecycle mode consistency, initial snapshot.
     match bridge.connect(pipe, std::process::id(), true, account_scope) {
         Ok(snapshot) => {
+            let expected_mode = LifecycleMode::from(launch_mode);
+            let actual_mode = snapshot.lifecycle_mode;
+            if !is_lifecycle_mode_compatible(expected_mode, actual_mode) {
+                bridge.disconnect();
+                emit_startup_error(
+                    event_tx,
+                    StartupErrorKind::LifecycleMismatch {
+                        expected: format!("{expected_mode:?}"),
+                        actual: format!("{actual_mode:?}"),
+                    },
+                );
+                return;
+            }
             let snap_clone = snapshot.clone();
             let _ = event_tx.send(WindowsWorkerEvent::Connected {
                 snapshot: Box::new(snap_clone),
@@ -695,6 +779,11 @@ fn emit_startup_error(event_tx: &Sender<WindowsWorkerEvent>, kind: StartupErrorK
         }
         StartupErrorKind::IdentityScopeMismatch { reason } => {
             format!("Identity scope mismatch during IPC handshake: {reason}")
+        }
+        StartupErrorKind::LifecycleMismatch { expected, actual } => {
+            format!(
+                "Lifecycle mode mismatch on IPC handshake: expected={expected}, actual={actual}"
+            )
         }
     };
     let _ = event_tx.send(WindowsWorkerEvent::LifecycleStateChanged(

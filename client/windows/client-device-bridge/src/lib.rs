@@ -19,10 +19,12 @@ pub use aiagent_device_ipc::{
 pub use bridge::{DeviceBridge, StopOutcome, DEFAULT_UI_EVENT_QUEUE_CAPACITY};
 pub use error::{BridgeError, StartupErrorKind};
 pub use event_queue::UiEventQueue;
-pub use lifecycle::AgentLaunchMode;
+pub use lifecycle::{is_lifecycle_mode_compatible, AgentLaunchMode};
 pub use trusted_shell::{
     parse_untrusted_query, PrivilegedCommand, TrustedShellAuthority, TrustedShellToken,
     UntrustedReadOnlyQuery,
 };
 #[cfg(target_os = "windows")]
-pub use windows_worker::{WindowsDeviceBridgeWorker, WindowsWorkerEvent};
+pub use windows_worker::{
+    ProbeUiOnlyShutdownOutcome, WindowsDeviceBridgeWorker, WindowsWorkerEvent,
+};

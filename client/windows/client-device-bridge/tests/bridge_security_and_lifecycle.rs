@@ -488,3 +488,39 @@ fn non_blocking_event_queue_detects_event_gap_and_resyncs_on_refresh() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn lifecycle_mode_compatibility_allows_headless_attach_and_rejects_mismatches() {
+    use client_device_bridge::{is_lifecycle_mode_compatible, LifecycleMode};
+
+    assert!(is_lifecycle_mode_compatible(
+        LifecycleMode::Unified,
+        LifecycleMode::Unified
+    ));
+    assert!(is_lifecycle_mode_compatible(
+        LifecycleMode::Headless,
+        LifecycleMode::Headless
+    ));
+    // Unified UI attaching to an existing Headless daemon is explicitly allowed by contract.
+    assert!(is_lifecycle_mode_compatible(
+        LifecycleMode::Unified,
+        LifecycleMode::Headless
+    ));
+    // Any other mismatch must fail closed with StartupErrorKind::LifecycleMismatch.
+    assert!(!is_lifecycle_mode_compatible(
+        LifecycleMode::Unified,
+        LifecycleMode::UiOnly
+    ));
+    assert!(!is_lifecycle_mode_compatible(
+        LifecycleMode::Headless,
+        LifecycleMode::UiOnly
+    ));
+    assert!(!is_lifecycle_mode_compatible(
+        LifecycleMode::Headless,
+        LifecycleMode::Unified
+    ));
+    assert!(!is_lifecycle_mode_compatible(
+        LifecycleMode::UiOnly,
+        LifecycleMode::Unified
+    ));
+}

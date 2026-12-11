@@ -537,6 +537,7 @@ pub struct LocalPolicyDraft {
     pub browser_origins_csv: String,
     pub allow_file_read: bool,
     pub allow_file_write: bool,
+    pub allow_browser_relay: bool,
     pub require_confirmation_for_destructive: bool,
     pub allow_screen_capture_opt_in: bool,
     pub allow_desktop_input_opt_in: bool,
@@ -550,6 +551,7 @@ impl Default for LocalPolicyDraft {
             browser_origins_csv: String::new(),
             allow_file_read: true,
             allow_file_write: true,
+            allow_browser_relay: false,
             require_confirmation_for_destructive: true,
             allow_screen_capture_opt_in: false,
             allow_desktop_input_opt_in: false,
@@ -687,6 +689,7 @@ pub struct InFlightOperationView {
 pub struct LocalPolicySnapshotView {
     pub allow_file_read: bool,
     pub allow_file_write: bool,
+    pub allow_browser_relay: bool,
     pub require_confirmation_for_destructive: bool,
     pub allowed_workspace_roots: Vec<String>,
     pub allowed_desktop_apps: Vec<String>,
@@ -1269,6 +1272,8 @@ pub struct DevicePanelState {
     windows_worker: Option<client_device_bridge::WindowsDeviceBridgeWorker>,
     #[cfg(target_os = "windows")]
     windows_tray: Option<crate::windows_tray::WindowsTrayController>,
+    #[cfg(target_os = "windows")]
+    egui_ctx: Option<egui::Context>,
 }
 
 impl Default for DevicePanelState {
@@ -1341,6 +1346,8 @@ impl Default for DevicePanelState {
             windows_worker: None,
             #[cfg(target_os = "windows")]
             windows_tray: None,
+            #[cfg(target_os = "windows")]
+            egui_ctx: None,
         }
     }
 }
@@ -1474,17 +1481,49 @@ impl DevicePanelState {
             && !self.is_ui_only()
     }
 
+    /// Caches the live `egui::Context` so Windows tray clicks can immediately wake
+    /// hidden/idle `eframe` windows via `ctx.request_repaint()` (P1-1 Rev-B).
+    pub fn set_egui_context(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        {
+            self.egui_ctx = Some(ctx.clone());
+            if self.tray_enabled && !self.is_ui_only() && self.windows_tray.is_none() {
+                self.ensure_windows_tray(Some(ctx));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = ctx;
+    }
+
     /// Ensures the Windows system tray icon is running (no-op on non-Windows).
-    pub fn ensure_windows_tray(&mut self) {
+    pub fn ensure_windows_tray(&mut self, ctx: Option<&egui::Context>) {
         #[cfg(target_os = "windows")]
         if self.windows_tray.is_none() {
-            match crate::windows_tray::WindowsTrayController::start() {
+            let Some(repaint_ctx) = ctx.cloned().or_else(|| self.egui_ctx.clone()) else {
+                return;
+            };
+            match crate::windows_tray::WindowsTrayController::start(repaint_ctx) {
                 Ok(ctrl) => self.windows_tray = Some(ctrl),
                 Err(err) => {
                     self.inline_error_message = Some(format!("Windows tray unavailable: {err}"));
                 }
             }
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = ctx;
+    }
+
+    /// Returns the IPC handshake `account_scope` for the current UI identity without
+    /// ever falling back to the forbidden `"default"` sentinel (R11-04 / P1-3 Rev-B).
+    #[must_use]
+    pub fn resolved_ipc_account_scope(&self) -> String {
+        self.account_binding
+            .ui_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .unwrap_or_default()
+            .to_string()
     }
 
     /// Stops and removes the Windows system tray icon (no-op on non-Windows).
@@ -1575,6 +1614,7 @@ impl DevicePanelState {
                             policy.allowed_browser_origins.join(", ");
                         self.policy_draft.allow_file_read = policy.allow_file_read;
                         self.policy_draft.allow_file_write = policy.allow_file_write;
+                        self.policy_draft.allow_browser_relay = policy.allow_browser_relay;
                         self.policy_draft.require_confirmation_for_destructive =
                             policy.require_confirmation_for_destructive;
                         self.policy_draft.allow_screen_capture_opt_in =
@@ -1738,11 +1778,7 @@ impl DevicePanelState {
             return Err("Local Device Agent is disabled (UiOnly mode).".to_string());
         }
         if self.windows_worker.is_none() {
-            let scope = self
-                .account_binding
-                .ui_account_id
-                .clone()
-                .unwrap_or_else(|| "default".to_string());
+            let scope = self.resolved_ipc_account_scope();
             self.agent_spawn_attempted = true;
             self.ipc_connect_attempted = true;
             let worker = client_device_bridge::WindowsDeviceBridgeWorker::spawn(
@@ -2071,12 +2107,30 @@ impl DevicePanelState {
                         }
                         self.pending_local_action = Some("ConfigureLifecycle(UiOnly)".to_string());
                     } else {
-                        self.stop_windows_tray();
-                        self.ipc_connected = false;
-                        self.pending_local_action = None;
-                        self.local_status = LocalDeviceStatusBadge::Offline;
-                        self.runtime_lifecycle_state =
-                            DesktopRuntimeLifecycleState::UiOnlyConfirmed;
+                        // P2-1 Rev-B: Probe Named Pipe without spawning aiagent-device.exe.
+                        // Only ERROR_FILE_NOT_FOUND or confirmed shutdown transitions to UiOnlyConfirmed.
+                        let token = self.trusted_shell_authority.mint_token();
+                        let scope = self.resolved_ipc_account_scope();
+                        match client_device_bridge::WindowsDeviceBridgeWorker::probe_and_request_ui_only_shutdown(
+                            token,
+                            &scope,
+                        ) {
+                            client_device_bridge::ProbeUiOnlyShutdownOutcome::PipeNotFound
+                            | client_device_bridge::ProbeUiOnlyShutdownOutcome::Confirmed => {
+                                self.stop_windows_tray();
+                                self.ipc_connected = false;
+                                self.pending_local_action = None;
+                                self.local_status = LocalDeviceStatusBadge::Offline;
+                                self.runtime_lifecycle_state =
+                                    DesktopRuntimeLifecycleState::UiOnlyConfirmed;
+                            }
+                            client_device_bridge::ProbeUiOnlyShutdownOutcome::Unreachable(reason) => {
+                                self.runtime_lifecycle_state =
+                                    DesktopRuntimeLifecycleState::Unreachable;
+                                self.inline_error_message = Some(reason.clone());
+                                return Err(reason);
+                            }
+                        }
                     }
                 }
                 #[cfg(not(target_os = "windows"))]
@@ -2097,7 +2151,7 @@ impl DevicePanelState {
                 #[cfg(target_os = "windows")]
                 {
                     if effective_tray_enabled {
-                        self.ensure_windows_tray();
+                        self.ensure_windows_tray(None);
                     } else {
                         self.stop_windows_tray();
                     }
@@ -2117,12 +2171,24 @@ impl DevicePanelState {
                 }
             }
             self.inline_error_message = None;
-            self.inline_status_message = Some(format!(
-                "Lifecycle updated: {} (tray={}, autostart={})",
-                mode.label(self.locale),
-                self.keep_in_tray_on_close,
-                self.autostart_on_login
-            ));
+            // P3-1 Rev-B: Never display "Lifecycle updated" prematurely while DisableRequested is pending.
+            if self.runtime_lifecycle_state == DesktopRuntimeLifecycleState::DisableRequested {
+                self.inline_status_message = Some(
+                    self.locale
+                        .text(
+                            "UiOnly disable requested (awaiting daemon shutdown confirmation)...",
+                            "UiOnly無効化を要求しました（デーモン停止確認を待機中）...",
+                        )
+                        .to_string(),
+                );
+            } else {
+                self.inline_status_message = Some(format!(
+                    "Lifecycle updated: {} (tray={}, autostart={})",
+                    mode.label(self.locale),
+                    self.keep_in_tray_on_close,
+                    self.autostart_on_login
+                ));
+            }
             self.dispatched_local_actions.push(action);
             return Ok(());
         }
@@ -2373,7 +2439,7 @@ impl DevicePanelState {
                     let cfg = client_device_bridge::LocalPolicyConfig {
                         allow_file_read: self.policy_draft.allow_file_read,
                         allow_file_write: self.policy_draft.allow_file_write,
-                        allow_browser_relay: !browser_origins.is_empty(),
+                        allow_browser_relay: self.policy_draft.allow_browser_relay,
                         require_confirmation_for_destructive: self
                             .policy_draft
                             .require_confirmation_for_destructive,
@@ -2472,11 +2538,7 @@ impl DevicePanelState {
                 #[cfg(target_os = "windows")]
                 {
                     self.ensure_windows_worker()?;
-                    let scope = self
-                        .account_binding
-                        .ui_account_id
-                        .clone()
-                        .unwrap_or_else(|| "default".to_string());
+                    let scope = self.resolved_ipc_account_scope();
                     if let Some(worker) = self.windows_worker.as_ref() {
                         worker.open_session(scope)?;
                     }
@@ -2583,6 +2645,7 @@ fn windows_snapshot_to_ui(
         local_policy: Some(LocalPolicySnapshotView {
             allow_file_read: snap.local_policy.allow_file_read,
             allow_file_write: snap.local_policy.allow_file_write,
+            allow_browser_relay: snap.local_policy.allow_browser_relay,
             require_confirmation_for_destructive: snap
                 .local_policy
                 .require_confirmation_for_destructive,
@@ -3247,6 +3310,10 @@ fn render_local_permissions_tab(
                 ),
             );
             ui.checkbox(
+                &mut state.policy_draft.allow_browser_relay,
+                locale.text("Allow browser relay", "ブラウザリレーを許可"),
+            );
+            ui.checkbox(
                 &mut state.policy_draft.require_confirmation_for_destructive,
                 locale.text(
                     "Require confirmation for destructive operations",
@@ -3346,6 +3413,15 @@ fn render_native_exec_tab(
                 ui.add(
                     egui::TextEdit::singleline(&mut state.native_exec_draft.allowed_operations_csv)
                         .desired_width(360.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(locale.text("Allowlisted Profiles (CSV):", "許可プロファイル (CSV):"));
+                ui.add(
+                    egui::TextEdit::singleline(
+                        &mut state.native_exec_draft.allowlisted_profiles_csv,
+                    )
+                    .desired_width(360.0),
                 );
             });
             ui.horizontal(|ui| {

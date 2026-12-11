@@ -132,6 +132,11 @@ fn r11_02_ordered_ui_only_and_ui_closing_shutdown() {
         server.runtime_lifecycle_state(),
         RuntimeLifecycleState::UiOnlyConfirmed
     );
+    let final_snap = server.build_snapshot(9999);
+    assert!(
+        final_snap.active_lease.is_none(),
+        "ordered shutdown must preempt active controller lease"
+    );
     assert!(autostart
         .query_user_login_entry(aiagent_device_service::WINDOWS_HKCU_RUN_VALUE_NAME)
         .unwrap()
@@ -412,4 +417,79 @@ fn r11_06_07_policy_and_native_exec_persist_across_restart_and_scope_switch() {
         .unwrap();
     assert!(!snap_b.active_permissions.desktop_input);
     assert!(snap_b.active_permissions.native_workspace_id.is_none());
+}
+
+#[test]
+fn r11_08_configure_native_exec_derives_deterministic_workspace_id_from_policy_root() {
+    let dir = TempDir::new().unwrap();
+    let ws_root = dir.path().join("ws-policy-fallback");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws_str = ws_root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let (_svc, server, _, _) = make_server(&dir, LifecycleMode::Unified);
+    let (client_ep, mut server_ep) = InMemoryEndpoint::pair(64, 4001, 8001);
+    let srv_clone = Arc::clone(&server);
+    let handle = thread::spawn(move || {
+        let _ = srv_clone.serve_connection(&mut server_ep);
+    });
+
+    use aiagent_device_ipc::{LocalPolicyConfig, NativeExecConfig};
+    let mut session = IpcClientSession::connect(client_ep, 4001, true, "unpaired-ui", 64).unwrap();
+
+    // First configure local policy with allowed_workspace_roots.
+    let r_pol = session
+        .send_command(
+            "req-pol",
+            IpcCommand::ConfigureLocalPolicy(LocalPolicyConfig {
+                allowed_workspace_roots: vec![ws_str.clone()],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert!(matches!(
+        r_pol.result,
+        CommandResult::Ok(CommandAck::Accepted { .. })
+    ));
+
+    // Enable native_exec without explicit workspace_id/workspace_root -> must derive deterministic ws-<hex> ID.
+    let r_exec = session
+        .send_command(
+            "req-exec",
+            IpcCommand::ConfigureNativeExec(NativeExecConfig {
+                enabled: true,
+                workspace_id: None,
+                workspace_root: None,
+                cache_enabled: false,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            r_exec.result,
+            CommandResult::Ok(CommandAck::Accepted { .. })
+        ),
+        "ConfigureNativeExec fallback should succeed, got {:?}",
+        r_exec.result
+    );
+
+    let snap = server.build_snapshot(2000);
+    assert!(snap.native_exec.enabled);
+    assert_eq!(
+        snap.native_exec.workspace_root.as_deref(),
+        Some(ws_str.as_str())
+    );
+    let derived_id = snap
+        .native_exec
+        .workspace_id
+        .as_deref()
+        .expect("derived workspace_id should be present");
+    assert!(derived_id.starts_with("ws-") && derived_id.len() == 19);
+
+    let _ = session.close();
+    handle.join().unwrap();
 }

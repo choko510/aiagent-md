@@ -764,3 +764,58 @@ fn estop_frame_codec_and_pipe_name_contract() {
     );
     assert_eq!(def_snap.identity_binding, IpcIdentityBinding::default());
 }
+
+#[test]
+fn estop_request_and_ack_validation_enforces_version_request_id_and_pid() {
+    use aiagent_device_ipc::{
+        validate_estop_ack, validate_estop_request, EmergencyStopAck, EmergencyStopRequest,
+        IpcError, IPC_PROTOCOL_VERSION,
+    };
+
+    let req = EmergencyStopRequest {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        client_pid: 4242,
+        request_id: "estop-req-1".into(),
+        reason: "panic".into(),
+    };
+    assert!(validate_estop_request(&req, 4242).is_ok());
+
+    let bad_ver_req = EmergencyStopRequest {
+        protocol_version: IPC_PROTOCOL_VERSION + 1,
+        ..req.clone()
+    };
+    assert!(matches!(
+        validate_estop_request(&bad_ver_req, 4242),
+        Err(IpcError::VersionMismatch { .. })
+    ));
+    assert!(matches!(
+        validate_estop_request(&req, 9999),
+        Err(IpcError::UnauthorizedPeer { .. })
+    ));
+
+    let ack = EmergencyStopAck {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        request_id: "estop-req-1".into(),
+        stopped_at_epoch_ms: 1_700_000_000_000,
+        control_persisted: true,
+        server_pid: 8888,
+    };
+    assert!(validate_estop_ack(&ack, "estop-req-1", 8888).is_ok());
+
+    let bad_ver_ack = EmergencyStopAck {
+        protocol_version: IPC_PROTOCOL_VERSION + 2,
+        ..ack.clone()
+    };
+    assert!(matches!(
+        validate_estop_ack(&bad_ver_ack, "estop-req-1", 8888),
+        Err(IpcError::VersionMismatch { .. })
+    ));
+    assert!(matches!(
+        validate_estop_ack(&ack, "estop-req-other", 8888),
+        Err(IpcError::MalformedJson(_))
+    ));
+    assert!(matches!(
+        validate_estop_ack(&ack, "estop-req-1", 7777),
+        Err(IpcError::UnauthorizedPeer { .. })
+    ));
+}

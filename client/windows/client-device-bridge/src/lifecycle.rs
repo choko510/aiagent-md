@@ -58,3 +58,14 @@ impl From<LifecycleMode> for AgentLaunchMode {
         }
     }
 }
+
+/// Verifies whether a daemon's reported `actual` lifecycle mode is compatible with
+/// the `expected` mode requested by the UI bridge (R11-01 / P2-2 Rev-B).
+///
+/// Exact matches are always compatible, and attaching a `Unified` UI session to an
+/// already-running `Headless` daemon is explicitly allowed by the lifecycle contract.
+/// Any other mismatch (e.g. daemon reporting `UiOnly`, or `Headless` expected while
+/// daemon reports `Unified`) is rejected fail-closed.
+pub fn is_lifecycle_mode_compatible(expected: LifecycleMode, actual: LifecycleMode) -> bool {
+    actual == expected || (expected == LifecycleMode::Unified && actual == LifecycleMode::Headless)
+}
