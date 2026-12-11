@@ -1762,16 +1762,26 @@ def apply_connectivity_lifecycle(
     def _exec(cmd: list[str], timeout: int = 90) -> subprocess.CompletedProcess[str]:
         return runner(cmd, eff_env, timeout) if runner is not None else _run_cmd(cmd, env=eff_env, timeout=timeout)
 
-    def _stop_and_remove_sidecar(overlay_path: Path, profile_name: str, service_name: str) -> bool:
+    def _stop_and_remove_sidecar(
+        overlay_path: Path,
+        profile_name: str,
+        service_name: str,
+        *,
+        prerequisite_overlays: tuple[Path, ...] = (),
+    ) -> bool:
         if not overlay_path.is_file():
             return False
+        stop_files = list(builder.compose_files)
+        for pre in prerequisite_overlays:
+            if pre.is_file() and pre not in stop_files:
+                stop_files.append(pre)
+        if overlay_path not in stop_files:
+            stop_files.append(overlay_path)
         stop_builder = DockerCommandBuilder(
             docker_bin=builder.docker_bin,
             docker_context=builder.docker_context,
             project=builder.project,
-            compose_files=(*builder.compose_files, overlay_path)
-            if overlay_path not in builder.compose_files
-            else builder.compose_files,
+            compose_files=tuple(stop_files),
         )
         stop_res = _exec(stop_builder.compose("--profile", profile_name, "stop", service_name), timeout=30)
         if stop_res.returncode != 0:
@@ -1796,7 +1806,13 @@ def apply_connectivity_lifecycle(
     # 2. Explicitly stop & remove managed tunnel sidecar using canonical `cloudflare` profile (HF-04)
     if stop_managed_tunnels or cfg.ingressMode != "cloudflare_tunnel":
         cf_overlay = paths.repo_root / "deploy" / "ingress" / "cloudflare-tunnel" / "compose.cloudflared.yaml"
-        if _stop_and_remove_sidecar(cf_overlay, "cloudflare", "cloudflared"):
+        edge_l7_overlay = paths.compose_file.parent / "compose.edge-l7.yaml"
+        if _stop_and_remove_sidecar(
+            cf_overlay,
+            "cloudflare",
+            "cloudflared",
+            prerequisite_overlays=(edge_l7_overlay,),
+        ):
             stopped_services.append("cloudflared")
 
     # 3. Explicitly stop & remove device-gateway when disabled

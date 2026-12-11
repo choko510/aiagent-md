@@ -564,9 +564,11 @@ async def _run_rust_client_flow(
             f"WHERE tenant_id='{tenant_info['tenantId']}' AND id='{run_id}' AND task_id='{task_id}'; "
             "SELECT restore_incarnation FROM agent.schema_control LIMIT 1;"
         )
-        lease_out = _run(
-            ["docker", "exec", pg_cid, "psql", "-U", "postgres", "-d", "aiagent", "-tAc", lease_sql]
-        ).stdout.strip().splitlines()
+        lease_out = (
+            _run(["docker", "exec", pg_cid, "psql", "-U", "postgres", "-d", "aiagent", "-tAc", lease_sql])
+            .stdout.strip()
+            .splitlines()
+        )
         restore_incarnation = int(lease_out[-1].strip()) if lease_out else 0
 
         tg_dispatch_script = (
@@ -683,9 +685,7 @@ async def _run_rust_client_flow(
         stop_evt = await _read_event("DISCONNECTED", timeout_s=15.0)
         record_fn(
             "step_13_emergency_stop",
-            code_stop == 200
-            and stop_dev.get("emergencyStopped") is True
-            and stop_gw.get("disconnected") is True,
+            code_stop == 200 and stop_dev.get("emergencyStopped") is True and stop_gw.get("disconnected") is True,
             {
                 "status": code_stop,
                 "emergencyStopped": stop_dev.get("emergencyStopped"),
