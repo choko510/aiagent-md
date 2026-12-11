@@ -1,0 +1,323 @@
+name: Release Build & Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (blank = build-YYYYMMDD)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Publish as pre-release"
+        type: boolean
+        default: true
+      with_asr:
+        description: "Also build & push ASR Docker image"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.calc.outputs.tag }}
+      version_name: ${{ steps.calc.outputs.version_name }}
+      version_code: ${{ steps.calc.outputs.version_code }}
+      docker_tag: ${{ steps.calc.outputs.docker_tag }}
+      is_prerelease: ${{ steps.calc.outputs.is_prerelease }}
+      with_asr: ${{ steps.calc.outputs.with_asr }}
+    steps:
+      - id: calc
+        shell: bash
+        run: |
+          DATE_STR="$(date -u +%Y%m%d)"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" == *"-"* ]]; then IS_PRE="true"; else IS_PRE="false"; fi
+            WITH_ASR="false"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+            [[ -z "${TAG}" ]] && TAG="build-${DATE_STR}"
+            IS_PRE="${{ inputs.prerelease }}"
+            WITH_ASR="${{ inputs.with_asr }}"
+          else
+            TAG="build-${DATE_STR}"
+            IS_PRE="true"
+            WITH_ASR="false"
+          fi
+          VER_NAME="${TAG#v}"
+          VER_CODE="$(date -u +%y%m%d)$(printf '%02d' $((GITHUB_RUN_NUMBER % 100)))"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "docker_tag=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "with_asr=${WITH_ASR}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x86_64
+            inno_arch: x64compatible
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+            inno_arch: arm64
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: v0.21.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-cargo-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('client/Cargo.lock') }}
+      - name: Package Windows unified ZIP & Installer EXE
+        shell: pwsh
+        run: |
+          $outDir = (Join-Path $PWD "dist/windows-${{ matrix.arch }}")
+          .\client\scripts\package-windows.ps1 `
+            -Target "${{ matrix.target }}" `
+            -OutDir $outDir
+          $zip = Get-ChildItem $outDir -Filter "aiagent-windows-*.zip" | Select-Object -First 1
+          Copy-Item $zip.FullName "dist/aiagent-windows-${{ matrix.arch }}-${{ needs.meta.outputs.tag }}-portable.zip"
+
+          $stageDir = Get-ChildItem $outDir -Directory | Select-Object -First 1
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          & $iscc `
+            "/DAppVersion=${{ needs.meta.outputs.version_name }}" `
+            "/DArchLabel=${{ matrix.arch }}" `
+            "/DArchMode=${{ matrix.inno_arch }}" `
+            "/DStageDir=$($stageDir.FullName)" `
+            "/DOutputDir=$(Join-Path $PWD 'dist')" `
+            "/DOutputBaseFilename=aiagent-windows-${{ matrix.arch }}-${{ needs.meta.outputs.tag }}-setup" `
+            "client\windows\packaging\aiagent-setup.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: |
+            dist/aiagent-windows-${{ matrix.arch }}-${{ needs.meta.outputs.tag }}-portable.zip
+            dist/aiagent-windows-${{ matrix.arch }}-${{ needs.meta.outputs.tag }}-setup.exe
+
+  build-web-wasm:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen-cli
+        run: |
+          WBG_VER=$(python3 -c 'import tomllib; d=tomllib.load(open("client/Cargo.lock","rb")); print(next(p["version"] for p in d["package"] if p["name"]=="wasm-bindgen"))')
+          cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+      - name: Build Web/WASM bundle
+        run: |
+          bash client/scripts/build-web-wasm.sh --out-dir dist/rust-web
+          tar -C dist -czf "dist/aiagent-rust-web-${{ needs.meta.outputs.tag }}.tar.gz" rust-web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-web-wasm
+          path: dist/aiagent-rust-web-${{ needs.meta.outputs.tag }}.tar.gz
+
+  build-android:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install --locked cargo-ndk
+      - name: Decode Keystore & Build Signed Release APK
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_NAME: ${{ needs.meta.outputs.version_name }}
+          ANDROID_VERSION_CODE: ${{ needs.meta.outputs.version_code }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/release.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+          export ANDROID_KEYSTORE_PATH="${KEYSTORE_FILE}"
+          bash client/scripts/build-android-apk.sh --release
+          mkdir -p dist
+          cp client/android/app/build/outputs/apk/release/app-release.apk \
+            "dist/aiagent-android-${{ needs.meta.outputs.tag }}.apk"
+          rm -f "${KEYSTORE_FILE}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/aiagent-android-${{ needs.meta.outputs.tag }}.apk
+
+  build-ios:
+    needs: meta
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Build Unsigned iOS IPA
+        run: |
+          mkdir -p dist
+          bash client/scripts/build-ios-ipa.sh \
+            "${PWD}/dist/aiagent-ios-${{ needs.meta.outputs.tag }}-unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: dist/aiagent-ios-${{ needs.meta.outputs.tag }}-unsigned.ipa
+
+  publish-docker:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & Push GHCR images
+        run: |
+          EXTRA_ARGS=""
+          if [[ "${{ needs.meta.outputs.with_asr }}" == "true" ]]; then
+            EXTRA_ARGS="--with-asr"
+          fi
+          sh deploy/docker/build.sh \
+            --prefix ghcr.io/choko510/aiagent \
+            --tag "${{ needs.meta.outputs.docker_tag }}" \
+            --platform linux/amd64,linux/arm64 \
+            ${EXTRA_ARGS} \
+            --push
+      - name: Package self-host deploy bundle
+        run: |
+          mkdir -p dist
+          tar -czf "dist/aiagent-selfhost-deploy-${{ needs.meta.outputs.tag }}.tar.gz" \
+            deploy/compose deploy/scripts deploy/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-selfhost
+          path: dist/aiagent-selfhost-deploy-${{ needs.meta.outputs.tag }}.tar.gz
+
+  publish-release:
+    needs: [meta, build-windows, build-web-wasm, build-android, build-ios, publish-docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate unified SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.zip
+            release-assets/*.exe
+            release-assets/*.apk
+            release-assets/*.ipa
+            release-assets/*.tar.gz
+      - name: Build release notes & commit log
+        id: notes
+        env:
+          CURRENT_TAG: ${{ needs.meta.outputs.tag }}
+          DOCKER_TAG: ${{ needs.meta.outputs.docker_tag }}
+        run: |
+          PREV_TAG="$(git tag --sort=-creatordate | grep -v "^${CURRENT_TAG}$" | head -n 1 || true)"
+          if [[ -n "${PREV_TAG}" ]]; then
+            RANGE="${PREV_TAG}..HEAD"
+            RANGE_LABEL="\`${PREV_TAG}\` -> \`${CURRENT_TAG}\`"
+          else
+            RANGE="-n 30 HEAD"
+            RANGE_LABEL="latest 30 commits"
+          fi
+
+          COMMITS="$(git log ${RANGE} --no-merges --pretty=format:'- %s (`%h`) by @%an' | head -n 50)"
+          [[ -z "${COMMITS}" ]] && COMMITS="- No new commits"
+
+          cat <<EOF > release-body.md
+          ### Docker Images (GHCR)
+          \`\`\`bash
+          AIAGENT_IMAGE_PREFIX=ghcr.io/choko510/aiagent TAG=${DOCKER_TAG} docker compose -f deploy/compose/compose.yaml pull
+          \`\`\`
+
+          ### Notes
+          - **Windows**: Both per-user installer (\`*-setup.exe\`, supports in-place upgrades and clean uninstall) and portable archive (\`*-portable.zip\`) are provided for \`x86_64\` and \`arm64\`.
+          - **iOS (\`.ipa\`)**: Unsigned build for self-signing / sideloading (e.g. LiveContainer, AltStore, SideStore).
+          - **Android (\`.apk\`)**: Signed Release APK.
+          - Verify checksums with \`SHA256SUMS.txt\` or build provenance with \`gh attestation verify <file> --repo choko510/aiagent-md\`.
+
+          <details>
+          <summary>Commits (${RANGE_LABEL})</summary>
+
+          ${COMMITS}
+
+          </details>
+          EOF
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: "aiagent-md ${{ needs.meta.outputs.tag }}"
+          prerelease: ${{ needs.meta.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: release-body.md
+          files: release-assets/*

@@ -1,0 +1,36 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking
+        - breaking-change
+    - title: New Features
+      labels:
+        - enhancement
+        - feature
+    - title: Client (Windows / Web / Android / iOS)
+      labels:
+        - client
+        - mobile
+        - windows
+    - title: Backend & Docker
+      labels:
+        - backend
+        - docker
+        - infra
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Security & Audit
+      labels:
+        - security
+        - audit
+    - title: Other Changes
+      labels:
+        - "*"
