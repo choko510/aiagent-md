@@ -1,0 +1,58 @@
+# Opt-in Device Gateway Compose overlay (R1 / ADR-046)
+# Default OFF in production (`profiles: [device]`, `AIAGENT_DEVICE_ENABLED=${AIAGENT_DEVICE_ENABLED:-0}`).
+# Never published directly to host; reached exclusively via Universal L7 Edge on the internal `web` network.
+#
+# Usage:
+#   AIAGENT_DEVICE_ENABLED=1 docker compose \
+#     -f deploy/compose/compose.yaml \
+#     -f deploy/compose/compose.edge-l7.yaml \
+#     -f deploy/compose/compose.device-gateway.yaml \
+#     --profile device up -d
+
+services:
+  device-gateway:
+    profiles: [device]
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/gateways:${TAG:-dev}
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    networks: [db, web, rpc]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      tool-gateway: {condition: service_healthy}
+    secrets: [tool_gateway_dsn, tool_gateway_rpc_keys, attestation_verify_key]
+    environment:
+      AIAGENT_PROFILE: ${AIAGENT_PROFILE:-production}
+      AIAGENT_DEPLOYMENT_MODE: ${AIAGENT_DEPLOYMENT_MODE:-docker}
+      AIAGENT_ATTESTATION_DIR: /run/aiagent/attestation
+      AIAGENT_ATTESTATION_VERIFY_KEY_FILE: /run/secrets/attestation_verify_key
+      AIAGENT_DEPLOYMENT_IDENTITY: ${AIAGENT_DEPLOYMENT_IDENTITY:-}
+      AIAGENT_COMPOSE_PROJECT: ${AIAGENT_COMPOSE_PROJECT:-aiagent}
+      AIAGENT_EFFECTIVE_COMPOSE_SHA256: ${AIAGENT_EFFECTIVE_COMPOSE_SHA256:-}
+      AIAGENT_ENGINE_IDENTITY: ${AIAGENT_ENGINE_IDENTITY:-}
+      AIAGENT_MIN_ATTESTATION_GENERATION: ${AIAGENT_MIN_ATTESTATION_GENERATION:-1}
+      AIAGENT_DEVICE_ENABLED: ${AIAGENT_DEVICE_ENABLED:-0}
+      AIAGENT_DEVICE_REAL_DRIVERS_ENABLED: ${AIAGENT_DEVICE_REAL_DRIVERS_ENABLED:-0}
+      AIAGENT_DEVICE_WSS_HOST: 0.0.0.0
+      AIAGENT_DEVICE_WSS_PORT: "8443"
+      AIAGENT_DEVICE_ALLOW_NON_LOOPBACK: "1"
+      AIAGENT_DEVICE_GATEWAY_ENDPOINT: tcp:0.0.0.0:7104
+      AIAGENT_TOOL_GATEWAY_DSN_FILE: /run/secrets/tool_gateway_dsn
+      AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE: /run/secrets/tool_gateway_rpc_keys
+    volumes:
+      - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
+    tmpfs:
+      - "/tmp:size=32m,mode=1777"
+    command: ["python", "-m", "device_gateway.server"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8443), timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    deploy:
+      resources:
+        limits: {cpus: "0.25", memory: 128m, pids: 64}

@@ -1,0 +1,50 @@
+# Universal L7 Edge (Caddy) template for aiagent-md (ADR-046, R1)
+# Use when you want Caddy as the L7 edge (optionally with automatic ACME TLS).
+# Set AIAGENT_EDGE_SITE_ADDR (e.g. ":8080" for internal HTTP or "ai.example.com" for auto-HTTPS).
+
+{
+	admin off
+	auto_https {$AIAGENT_CADDY_AUTO_HTTPS:off}
+}
+
+{$AIAGENT_EDGE_SITE_ADDR::8080} {
+	request_body {
+		max_size 64MB
+	}
+
+	# Device Gateway WebSocket endpoints (opt-in `device` profile)
+	@device_ws {
+		path /v1/device/connect /v1/device/pair
+	}
+	handle @device_ws {
+		reverse_proxy {$AIAGENT_DEVICE_GATEWAY_HOST:device-gateway:8443} {
+			flush_interval -1
+			header_up Host {http.request.host}
+			header_up X-Forwarded-For {http.request.remote.host}
+			header_up X-Forwarded-Proto {http.request.scheme}
+			header_up X-Forwarded-Host {http.request.host}
+			header_up -Forwarded
+			transport http {
+				read_timeout 300s
+				write_timeout 300s
+			}
+		}
+	}
+
+	# Main API, Web UI, SSE streams, and Browser Observe WebSockets
+	handle {
+		reverse_proxy {$AIAGENT_API_HOST:api:8080} {
+			flush_interval -1
+			header_up Host {http.request.host}
+			header_up X-Forwarded-For {http.request.remote.host}
+			header_up X-Forwarded-Proto {http.request.scheme}
+			header_up X-Forwarded-Host {http.request.host}
+			header_up -Forwarded
+			header_down X-Accel-Buffering no
+			transport http {
+				read_timeout 300s
+				write_timeout 300s
+			}
+		}
+	}
+}

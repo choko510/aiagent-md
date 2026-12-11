@@ -1,0 +1,42 @@
+# Locally-Managed Cloudflare Named Tunnel Configuration Example (R2 / ADR-046)
+#
+# Security requirements:
+# - ALWAYS use a Named Tunnel (never Quick Tunnels `trycloudflare.com`, which break SSE).
+# - NEVER set `noTLSVerify: true` in production; verify origin TLS with `originServerName` and `caPool`
+#   when terminating TLS at Universal Edge, or connect over the private Docker `edge` network (`http://edge:8080`).
+# - Keep `AIAGENT_PUBLIC_ORIGIN=https://ai.example.com` and `AIAGENT_INGRESS_MODE=cloudflare_tunnel`.
+
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
+
+# Optional: metrics endpoint bound to loopback only
+metrics: 127.0.0.1:20241
+
+ingress:
+  # Device Gateway WebSocket endpoints (routed through Universal L7 Edge)
+  - hostname: ai.example.com
+    path: ^/v1/device/(connect|pair)$
+    service: https://edge:8443
+    originRequest:
+      originServerName: edge.internal
+      caPool: /etc/cloudflared/origin-ca.pem
+      http2Origin: false
+      connectTimeout: 15s
+      keepAliveTimeout: 90s
+      tcpKeepAlive: 30s
+      disableChunkedEncoding: false
+
+  # Main API, Web UI, SSE streams (/events/stream), and Browser Observe WebSockets
+  - hostname: ai.example.com
+    service: https://edge:8443
+    originRequest:
+      originServerName: edge.internal
+      caPool: /etc/cloudflared/origin-ca.pem
+      connectTimeout: 15s
+      keepAliveTimeout: 90s
+      tcpKeepAlive: 30s
+      # SSE keepalive is <= 25s on api; ensure chunked responses stream without buffering
+      disableChunkedEncoding: false
+
+  # Required catch-all rule (fail closed)
+  - service: http_status:404

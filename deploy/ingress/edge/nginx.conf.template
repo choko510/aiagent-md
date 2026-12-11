@@ -1,0 +1,74 @@
+# Universal L7 Edge (Nginx) for aiagent-md (ADR-046, R1)
+# - Zero secrets; sits on [edge, web] networks only.
+# - Demultiplexes /v1/device/connect & /v1/device/pair (WSS) to device-gateway:8443.
+# - Routes all other HTTP/SSE/WS traffic to api:8080 with non-buffering SSE.
+# - Strips client-supplied X-Forwarded-* and Forwarded headers to prevent spoofing.
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 8080;
+    server_name _;
+
+    # Safely under Cloudflare's 100 MB ceiling (matches AIAGENT_MAX_REQUEST_BYTES=67108864)
+    client_max_body_size 64m;
+    server_tokens off;
+
+    # Dynamic DNS resolution inside Docker so edge starts cleanly even when optional
+    # device-gateway profile is disabled.
+    resolver 127.0.0.11 valid=30s ipv6=off;
+
+    # Device Gateway WebSocket endpoints (opt-in `device` profile)
+    location ~ ^/v1/device/(connect|pair)$ {
+        set $device_upstream "${AIAGENT_DEVICE_GATEWAY_UPSTREAM}";
+        proxy_pass $device_upstream;
+
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
+
+        # Overwrite forwarded headers (strip client-supplied spoofing attempts)
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header Forwarded "";
+
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    # Main API, Web UI, SSE streams, and Browser Observe WebSockets
+    location / {
+        set $api_upstream "${AIAGENT_API_UPSTREAM}";
+        proxy_pass $api_upstream;
+
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
+
+        # Overwrite forwarded headers (strip client-supplied spoofing attempts)
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header Forwarded "";
+
+        # Disable buffering & caching for SSE (/events/stream) and live streams
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        add_header X-Accel-Buffering "no" always;
+
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+}

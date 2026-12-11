@@ -1,0 +1,23 @@
+# WireGuard Point-to-Site / Mesh Example for aiagent-md (R2 / ADR-046)
+# Place on the aiagent-md server as /etc/wireguard/wg0.conf (chmod 600).
+# Pair with Caddy or Nginx bound to 10.66.0.1:443 -> http://127.0.0.1:8080 (Universal L7 Edge).
+#
+# Set on `api`:
+#   AIAGENT_PUBLIC_ORIGIN=https://ai.wg.internal
+#   AIAGENT_INGRESS_MODE=custom
+#   AIAGENT_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+
+[Interface]
+Address = 10.66.0.1/24
+ListenPort = 51820
+# Generate with: wg genkey | tee server.key | wg pubkey > server.pub
+PrivateKey = <REPLACE_WITH_SERVER_PRIVATE_KEY>
+SaveConfig = false
+
+# Example client peer (Windows / Android / iOS)
+[Peer]
+PublicKey = <REPLACE_WITH_CLIENT_PUBLIC_KEY>
+# Optional post-quantum / symmetric pre-shared key (`wg genpsk`)
+PresharedKey = <REPLACE_WITH_PRESHARED_KEY>
+AllowedIPs = 10.66.0.2/32
+PersistentKeepalive = 25

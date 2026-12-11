@@ -1,0 +1,33 @@
+# Caddy Reverse Proxy Preset for aiagent-md (R2 / ADR-046)
+# Provides automatic ACME TLS, non-buffering SSE, WebSocket Upgrade, and strict Forwarded header sanitization.
+#
+# Set AIAGENT_PUBLIC_ORIGIN=https://ai.example.com and AIAGENT_INGRESS_MODE=reverse_proxy on `api`.
+
+ai.example.com {
+	encode zstd gzip
+
+	request_body {
+		max_size 64MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Forward all traffic (API, SSE, Browser Observe WS, and /v1/device/* WSS) to Universal L7 Edge
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+		header_up Host {http.request.host}
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {http.request.host}
+		header_up -Forwarded
+		header_down X-Accel-Buffering no
+		transport http {
+			read_timeout 300s
+			write_timeout 300s
+		}
+	}
+}

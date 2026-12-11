@@ -1,0 +1,23 @@
+# frp Client (frpc) Example for aiagent-md (R2 / ADR-046)
+# Run on the aiagent-md host, forwarding to Universal L7 Edge on 127.0.0.1:8080.
+# Set AIAGENT_PUBLIC_ORIGIN=https://ai.example.com and AIAGENT_INGRESS_MODE=custom on `api`.
+
+serverAddr = "vps.example.com"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "<REPLACE_WITH_FRP_AUTH_TOKEN>"
+
+transport.tls.enable = true
+transport.tls.certFile = "/etc/frp/certs/frpc.crt"
+transport.tls.keyFile = "/etc/frp/certs/frpc.key"
+transport.tls.trustedCaFile = "/etc/frp/certs/ca.crt"
+transport.heartbeatInterval = 20
+transport.heartbeatTimeout = 60
+
+[[proxies]]
+name = "aiagent-edge"
+type = "http"
+localIP = "127.0.0.1"
+localPort = 8080
+customDomains = ["ai.example.com"]
