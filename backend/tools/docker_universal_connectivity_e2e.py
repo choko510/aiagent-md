@@ -1474,6 +1474,16 @@ def main() -> int:
         # ------------------------------------------------------------------
         # STEP 18: Real Transactional Rollback on Apply Failure (HF-04)
         # ------------------------------------------------------------------
+        # Persist the clean post-Step-16 baseline (local_only + deviceGatewayEnabled=False)
+        # so live rollback verifies zero drift against the actual stopped device-gateway state.
+        connectivity_setup.save_connectivity_config_with_rollback(
+            COMPOSE_DIR,
+            connectivity_setup.ConnectivityConfig(
+                ingressMode="local_only",
+                externalExposureEnabled=False,
+                deviceGatewayEnabled=False,
+            ),
+        )
         rollback_executed = False
 
         def _failing_live_apply(_cfg: connectivity_setup.ConnectivityConfig) -> None:
@@ -1481,7 +1491,6 @@ def main() -> int:
 
         def _real_live_rollback(prev_cfg: connectivity_setup.ConnectivityConfig) -> None:
             nonlocal rollback_executed
-            prev_cfg.deviceGatewayEnabled = False
             ops.apply_connectivity_lifecycle(
                 deploy_paths,
                 prev_cfg,
