@@ -7,8 +7,11 @@ dependencies = [
   "aiagent-core",
   "aiagent-domain",
   "cryptography==50.0.2",
+  "httpx>=0.28,<1",
   "jsonschema>=4.25,<5",
   "pydantic>=2.9,<3",
+  "twifork==2.5.0",
+  "twscrape==0.21.1",
 ]
 
 [build-system]

@@ -1030,6 +1030,54 @@ pub struct ConnectorItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct XProviderStatusItem {
+    pub provider_id: String,
+    pub registered: bool,
+    pub available: bool,
+    pub enabled: bool,
+    pub connection_state: String,
+    pub connected_account_id: Option<String>,
+    pub connected_username: Option<String>,
+    pub credential_version: i64,
+    pub session_mode: String,
+    pub read_enabled: bool,
+    pub write_enabled: bool,
+    pub last_validated_at: Option<String>,
+    pub reason_code: Option<String>,
+    pub permission_status: String,
+    pub permission_read_allowed: bool,
+    pub permission_write_allowed: bool,
+    pub permission_purpose: Option<String>,
+    pub permission_policy_revision: Option<i64>,
+    pub permission_allowed_hosts: Vec<String>,
+    pub permission_expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XHandoffActiveState {
+    pub handoff_id: String,
+    pub provider_id: String,
+    pub login_url: String,
+    pub browser_session_id: Option<String>,
+    pub state: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XMonitorItem {
+    pub subscription_id: String,
+    pub transport: String,
+    pub monitor_kind: String,
+    pub query: String,
+    pub state: String,
+    pub interval_s: i64,
+    pub provider_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IntelligenceReportItem {
     pub id: String,
     pub title: String,
@@ -1293,6 +1341,9 @@ pub struct ProductWorkspaceState {
     pub device_sessions: Vec<DeviceSessionItem>,
     // Console: Connectors
     pub connectors: Vec<ConnectorItem>,
+    pub x_providers: Vec<XProviderStatusItem>,
+    pub x_monitors: Vec<XMonitorItem>,
+    pub x_active_handoff: Option<XHandoffActiveState>,
     // Console: Intelligence & Radar
     pub intelligence_reports: Vec<IntelligenceReportItem>,
     pub radar_items: Vec<RadarItem>,
@@ -1405,6 +1456,9 @@ impl ProductWorkspaceState {
         self.extraction_records.clear();
         self.device_sessions.clear();
         self.connectors.clear();
+        self.x_providers.clear();
+        self.x_monitors.clear();
+        self.x_active_handoff = None;
         self.intelligence_reports.clear();
         self.radar_items.clear();
         self.watches.clear();

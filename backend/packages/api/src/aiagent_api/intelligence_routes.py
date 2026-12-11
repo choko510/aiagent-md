@@ -9,6 +9,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
+from aiagent_connectors.x_v2.contracts import XErrorCode, XExecutionContext, XProviderError, XProviderId
+from aiagent_connectors.x_v2.port import XProviderRouter
 from aiagent_domain import uuid7
 from aiagent_intelligence import (
     CanonicalEvidenceResolver,
@@ -23,6 +25,11 @@ from aiagent_intelligence import (
     SearchFetchRadarAdapter,
     SourceRecord,
     intelligence_availability_decision,
+)
+from aiagent_intelligence.x_research import (
+    XDeepResearchPipeline,
+    XExternalVerificationSource,
+    XResearchBudget,
 )
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -110,6 +117,50 @@ class RadarPlanRequest(_Strict):
     reference_records: list[dict[str, Any]] = Field(default_factory=list, alias="referenceRecords", max_length=50)
 
 
+class XResearchExternalSourceInput(_Strict):
+    source_id: str = Field(alias="sourceId", min_length=1, max_length=128)
+    url: str = Field(min_length=1, max_length=2048)
+    title: str = Field(min_length=1, max_length=512)
+    excerpt: str = ""
+    keywords: list[str] = Field(default_factory=list, max_length=32)
+    corroborates_post_ids: list[str] = Field(default_factory=list, alias="corroboratesPostIds", max_length=64)
+    published_at: str | None = Field(default=None, alias="publishedAt")
+
+
+class XResearchRequest(_Strict):
+    topic: str = Field(min_length=1, max_length=512)
+    sub_queries: list[str] = Field(default_factory=list, alias="subQueries", max_length=12)
+    max_queries: int = Field(default=4, alias="maxQueries", ge=1, le=12)
+    max_total_posts: int = Field(default=100, alias="maxTotalPosts", ge=1, le=500)
+    preferred_provider: XProviderId | None = Field(default=None, alias="preferredProvider")
+    start_time: str | None = Field(default=None, alias="startTime")
+    end_time: str | None = Field(default=None, alias="endTime")
+    expand_replies: bool = Field(default=False, alias="expandReplies")
+    expand_quotes: bool = Field(default=False, alias="expandQuotes")
+    written_permission_attested: bool = Field(default=False, alias="writtenPermissionAttested")
+    user_consent_attested: bool = Field(default=False, alias="userConsentAttested")
+    credential_ref: str | None = Field(default=None, alias="credentialRef", max_length=256)
+    external_sources: list[XResearchExternalSourceInput] = Field(
+        default_factory=list, alias="externalSources", max_length=32
+    )
+
+
+def _x_error_to_http(exc: XProviderError) -> HTTPException:
+    status_map = {
+        XErrorCode.BLOCKED_POLICY: 403,
+        XErrorCode.FORBIDDEN: 403,
+        XErrorCode.LOGIN_REQUIRED: 401,
+        XErrorCode.AUTH_EXPIRED: 401,
+        XErrorCode.NEEDS_REAUTH: 401,
+        XErrorCode.RATE_LIMITED: 429,
+        XErrorCode.BUDGET_EXCEEDED: 429,
+        XErrorCode.UNSUPPORTED_CAPABILITY: 501,
+        XErrorCode.UNSUPPORTED_TRANSPORT: 501,
+    }
+    code = status_map.get(exc.code, exc.http_status or 502)
+    return HTTPException(code, detail={"error": exc.code.value, "message": exc.message})
+
+
 def _to_http(exc: IntelligenceError) -> HTTPException:
     return HTTPException(exc.http_status, detail={"error": exc.code, "message": exc.detail})
 
@@ -138,6 +189,7 @@ def build_intelligence_router(
     service_factory: Callable[[], IntelligenceService] | None = None,
     web_artifact_store: Any = None,
     mmi_store: Any = None,
+    x_router: XProviderRouter | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/intelligence", tags=["intelligence"])
     lock = threading.Lock()
@@ -312,5 +364,57 @@ def build_intelligence_router(
             return await run_in_threadpool(svc.get_radar, principal, plan_id)
         except IntelligenceError as exc:
             raise _to_http(exc) from None
+
+    @router.post("/x-research")
+    async def run_x_research(body: XResearchRequest, principal: P) -> dict[str, Any]:
+        svc = _service()
+        if x_router is None:
+            raise HTTPException(503, detail={"error": "X_RESEARCH_ROUTER_UNCONFIGURED"})
+        x_ctx = XExecutionContext(
+            tenant_id=principal.tenant_id,
+            owner_id=principal.owner_user_id,
+            workspace_id=principal.workspace_id,
+            written_permission_attested=False,  # X-P03: ignore caller boolean; enforced by XPermissionAuthority
+            user_consent_attested=body.user_consent_attested,
+            read_scope_granted=True,
+            write_scope_granted=False,
+            credential_ref=body.credential_ref,
+        )
+        budget = XResearchBudget(
+            max_queries=body.max_queries,
+            max_total_posts=body.max_total_posts,
+            max_posts_per_query=body.max_total_posts,
+        )
+        ext_sources = [
+            XExternalVerificationSource(
+                source_id=s.source_id,
+                url=s.url,
+                title=s.title,
+                excerpt=s.excerpt,
+                keywords=tuple(s.keywords),
+                corroborates_post_ids=tuple(s.corroborates_post_ids),
+                published_at=s.published_at,
+            )
+            for s in body.external_sources
+        ]
+        pipeline = XDeepResearchPipeline(x_router, intelligence_service=svc)
+        try:
+            report = await pipeline.run(
+                body.topic,
+                x_ctx,
+                budget=budget,
+                sub_queries=body.sub_queries or None,
+                external_sources=ext_sources or None,
+                start_time=body.start_time,
+                end_time=body.end_time,
+                expand_replies=body.expand_replies,
+                expand_quotes=body.expand_quotes,
+                preferred_provider=body.preferred_provider,
+            )
+        except XProviderError as exc:
+            raise _x_error_to_http(exc) from None
+        except IntelligenceError as exc:
+            raise _to_http(exc) from None
+        return report.model_dump(mode="json")
 
     return router

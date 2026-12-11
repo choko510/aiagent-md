@@ -87,6 +87,11 @@ class RpcSentinel:
                     "method": dest.method,
                     "targetPath": dest.target_path or "/",
                     "bodySha256": dest.body_sha256 if dest.body_sha256 is not None else _EMPTY_BODY_SHA256,
+                    **(
+                        {"xRuntimeBinding": dest.x_runtime_binding}
+                        if getattr(dest, "x_runtime_binding", None) is not None
+                        else {}
+                    ),
                 },
             )
         )
@@ -322,6 +327,7 @@ class LocalSentinel:
                 dest.method,
                 dest.target_path or "/",
                 dest.body_sha256 if dest.body_sha256 is not None else _EMPTY_BODY_SHA256,
+                getattr(dest, "x_runtime_binding", None),
             )
         )
 
@@ -373,6 +379,7 @@ class SentinelConnectorPermitIssuer:
                 method=dest.method,
                 target_path=getattr(dest, "target_path", None),
                 body_sha256=getattr(dest, "body_sha256", None),
+                x_runtime_binding=getattr(dest, "x_runtime_binding", None),
             )
         )
         try:
