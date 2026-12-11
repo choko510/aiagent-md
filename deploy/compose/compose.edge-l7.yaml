@@ -17,28 +17,28 @@ services:
     image: ${AIAGENT_EDGE_NGINX_IMAGE:-nginx:alpine-slim}
     read_only: true
     user: "101:101"
-    cap_drop: !reset [ALL]
-    security_opt: !reset ["no-new-privileges:true"]
+    cap_drop: !override [ALL]
+    security_opt: !override ["no-new-privileges:true"]
     restart: unless-stopped
     stop_grace_period: 15s
-    networks: !reset
+    networks: !override
       web:
         ipv4_address: ${AIAGENT_EDGE_WEB_IP:-172.30.241.10}
       ingress_proxy:
         ipv4_address: ${AIAGENT_EDGE_INGRESS_IP:-172.30.242.2}
       edge: {}
-    ports: !reset ["${AIAGENT_BIND_HOST:-127.0.0.1}:${AIAGENT_PORT:-8080}:8080"]
+    ports: !override ["${AIAGENT_BIND_HOST:-127.0.0.1}:${AIAGENT_PORT:-8080}:8080"]
     depends_on:
       api: {condition: service_healthy}
     secrets: !reset []
-    environment: !reset
+    environment: !override
       AIAGENT_API_UPSTREAM: ${AIAGENT_API_UPSTREAM:-http://api:8080}
       AIAGENT_DEVICE_GATEWAY_UPSTREAM: ${AIAGENT_DEVICE_GATEWAY_UPSTREAM:-http://device-gateway:8443}
       AIAGENT_EDGE_TRUSTED_PROXY_CIDR: ${AIAGENT_EDGE_TRUSTED_PROXY_CIDR:-127.0.0.1/32}
       NGINX_ENVSUBST_FILTER: "^AIAGENT_"
-    volumes: !reset
+    volumes: !override
       - ../ingress/edge/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
-    tmpfs: !reset
+    tmpfs: !override
       - "/tmp:size=16m,mode=1777"
       - "/var/cache/nginx:size=16m,mode=1777"
       - "/var/run:size=4m,mode=1777"
