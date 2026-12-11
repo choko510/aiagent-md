@@ -101,13 +101,13 @@ def test_r11_05_migration_0068_up_down_up_idempotency(pg: PgEnv) -> None:
     del pg
     env = make_database("aiagent_r11_0068")
     try:
-        assert migrate.APP_SCHEMA_VERSION == 68
+        assert migrate.APP_SCHEMA_VERSION >= 68
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 67) == [68]
-        assert migrate.up(env.owner) == [68]
+        assert migrate.down(env.owner, 67) == list(range(migrate.APP_SCHEMA_VERSION, 67, -1))
+        assert migrate.up(env.owner) == list(range(68, migrate.APP_SCHEMA_VERSION + 1))
         # Repeat down+up to verify idempotent constraint replacement.
-        assert migrate.down(env.owner, 67) == [68]
-        assert migrate.up(env.owner) == [68]
+        assert migrate.down(env.owner, 67) == list(range(migrate.APP_SCHEMA_VERSION, 67, -1))
+        assert migrate.up(env.owner) == list(range(68, migrate.APP_SCHEMA_VERSION + 1))
         assert migrate.up(env.owner) == []
         with connect(env.owner) as c:
             migrate.check_compatible(c)

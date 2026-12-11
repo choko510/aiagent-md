@@ -14,6 +14,7 @@ from typing import Final
 
 from .contracts import FORMATS
 from .errors import MmiError
+from .parsers.audio_video import AudioVideoAsrParser
 from .parsers.base import Document, ParseInput, Parser
 from .parsers.csv import CsvParser
 from .parsers.docx import DocxParser
@@ -21,6 +22,8 @@ from .parsers.image import ImageParser
 from .parsers.pdf import PdfParser
 from .parsers.pptx import PptxParser
 from .parsers.xlsx import XlsxParser
+
+_AUDIO_VIDEO_PARSER: Final[AudioVideoAsrParser] = AudioVideoAsrParser()
 
 _KEY: Final[dict[str, Parser]] = {
     "pdf": PdfParser(),
@@ -32,6 +35,15 @@ _KEY: Final[dict[str, Parser]] = {
     "xlsx": XlsxParser(),
     "docx": DocxParser(),
     "pptx": PptxParser(),
+    "wav": _AUDIO_VIDEO_PARSER,
+    "mp3": _AUDIO_VIDEO_PARSER,
+    "m4a": _AUDIO_VIDEO_PARSER,
+    "flac": _AUDIO_VIDEO_PARSER,
+    "ogg": _AUDIO_VIDEO_PARSER,
+    "webm": _AUDIO_VIDEO_PARSER,
+    "mp4": _AUDIO_VIDEO_PARSER,
+    "mkv": _AUDIO_VIDEO_PARSER,
+    "mov": _AUDIO_VIDEO_PARSER,
 }
 
 

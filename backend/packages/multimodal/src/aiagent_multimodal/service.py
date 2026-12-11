@@ -20,12 +20,39 @@ from .errors import MmiError
 from .ids import uuid7
 from .limits import MmiLimits
 from .parser_registry import parser_build_digest
+from .parsers.audio_video import AUDIO_VIDEO_FORMATS
 from .parsers.base import Document
-from .pipeline import ParserExecutor, Pipeline, citations_from_outcome
+from .pipeline import AsrWorkerOnlyParserExecutor, ParserExecutor, Pipeline, citations_from_outcome
 from .store import ArtifactRecord, JobRecord, Principal, Store, UploadSession
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _CHUNK_MAX = 1 << 20
+_ASR_UPLOAD_EXTENSIONS = frozenset(f".{fmt}" for fmt in AUDIO_VIDEO_FORMATS)
+_ASR_ALLOWED_GENERIC_MIMES = frozenset(
+    {
+        "",
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/unknown",
+        "unknown",
+        "application/ogg",
+        "application/mp4",
+    }
+)
+_ASR_ONLY_DENIED_MSG = (
+    "MMI_PRODUCTION_NON_ASR_DISABLED: only isolated ASR audio/video ingestion is enabled in production"
+)
+
+
+def _validate_asr_only_upload_declaration(original_filename: str, declared_media_type: str) -> None:
+    display_name = safe_display_name(original_filename)
+    dot = display_name.rfind(".")
+    ext = display_name[dot:].lower() if dot > 0 else ""
+    if ext and ext not in _ASR_UPLOAD_EXTENSIONS:
+        raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
+    mime = declared_media_type.split(";", 1)[0].strip().lower()
+    if mime and not (mime.startswith("audio/") or mime.startswith("video/") or mime in _ASR_ALLOWED_GENERIC_MIMES):
+        raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
 
 
 def _now() -> str:
@@ -106,6 +133,8 @@ class MultimodalService:
             raise MmiError("MAX_INPUT", "contentSha256 must be lowercase hex SHA-256")
         if not idempotency_key or len(idempotency_key) > 256:
             raise MmiError("POLICY_DENIED", "idempotency key is required")
+        if isinstance(self.executor, AsrWorkerOnlyParserExecutor):
+            _validate_asr_only_upload_declaration(original_filename, declared_media_type)
         session = self.store.create_upload(
             principal,
             upload_id=uuid7(),
@@ -219,15 +248,21 @@ class MultimodalService:
         )
         try:
             raw = self.blobs.read(stored.storage_key, stored.sha256, stored.byte_length)
-            detection = (
-                self.pipeline.detect(
-                    raw,
-                    file_name=session.original_filename,
-                    declared_mime=session.declared_media_type,
+            asr_only = isinstance(self.executor, AsrWorkerOnlyParserExecutor)
+            if asr_only:
+                detection = _detect(raw, session, self.limits, asr_only=True)
+                if detection.format not in AUDIO_VIDEO_FORMATS:
+                    raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
+            else:
+                detection = (
+                    self.pipeline.detect(
+                        raw,
+                        file_name=session.original_filename,
+                        declared_mime=session.declared_media_type,
+                    )
+                    if self.pipeline is not None
+                    else _detect(raw, session, self.limits)
                 )
-                if self.pipeline is not None
-                else _detect(raw, session, self.limits)
-            )
             # From this point the DB may have committed even if the client loses the ACK. Never
             # delete the final blob on an exception: an orphan is recoverable, a referenced blob is
             # not. A duplicate finalizer that loses the race gets the existing artifact and removes
@@ -332,6 +367,15 @@ class MultimodalService:
             raise MmiError("POLICY_DENIED", "artifact expired")
         if request.source_artifact_id != artifact.id:
             raise MmiError("SOURCE_MISMATCH", "request source does not match artifact")
+        if (
+            isinstance(self.executor, AsrWorkerOnlyParserExecutor)
+            and artifact.detected_format not in AUDIO_VIDEO_FORMATS
+        ):
+            raise MmiError(
+                "POLICY_DENIED",
+                "MMI_PRODUCTION_NON_ASR_DISABLED: only isolated ASR audio/video ingestion is enabled in production",
+                http_status=403,
+            )
         parse_key = canonical_parse_key(
             tenant_id=principal.tenant_id,
             owner_id=principal.owner_user_id,
@@ -417,6 +461,15 @@ class MultimodalService:
                 )
                 if detection.format != artifact.detected_format:
                     raise MmiError("MIME_MISMATCH", "format changed since quarantine admission")
+                if (
+                    isinstance(self.executor, AsrWorkerOnlyParserExecutor)
+                    and detection.format not in AUDIO_VIDEO_FORMATS
+                ):
+                    raise MmiError(
+                        "POLICY_DENIED",
+                        "MMI_PRODUCTION_NON_ASR_DISABLED: only isolated ASR audio/video ingestion is enabled in production",
+                        http_status=403,
+                    )
                 budget = min(float(self.limits.wall_clock_seconds), float(self.config.lease_seconds), remaining)
                 deadline = time.monotonic() + max(0.001, budget)
                 result = self.pipeline.process(
@@ -428,6 +481,9 @@ class MultimodalService:
                     run_ocr=request.allow_local_ocr,
                     deadline_monotonic=deadline,
                     cancel_event=cancel_ev,
+                    tenant_id=principal.tenant_id,
+                    user_id=principal.owner_user_id,
+                    workspace_id=principal.workspace_id,
                 )
                 if _deadline_elapsed(request.deadline_at):
                     raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before commit", retryable=True)
@@ -595,13 +651,14 @@ class MultimodalService:
         )
 
 
-def _detect(raw: bytes, session: UploadSession, limits: MmiLimits) -> Detection:
+def _detect(raw: bytes, session: UploadSession, limits: MmiLimits, *, asr_only: bool = False) -> Detection:
     from .detection import DeclaredInput, detect
 
     return detect(
         raw,
         DeclaredInput(file_name=session.original_filename, declared_mime=session.declared_media_type),
         limits,
+        asr_only=asr_only,
     )
 
 

@@ -303,7 +303,7 @@ def test_r12_05_real_path_pg_gateway_rust_native_exec_e2e(
 
     from backend.device_gateway.server import DeviceGatewayServer
 
-    assert migrate.APP_SCHEMA_VERSION == 68
+    assert migrate.APP_SCHEMA_VERSION >= 68
     with dbs["owner"].conn() as c:
         mig_row = c.execute("SELECT version, name FROM aiagent_meta.schema_migrations WHERE version = 68").fetchone()
     assert mig_row is not None

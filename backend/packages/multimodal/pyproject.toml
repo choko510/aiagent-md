@@ -10,6 +10,7 @@ pdf = ["pdfplumber>=0.11.10,<0.12"]
 image = ["Pillow>=12.2,<14"]
 xlsx = []
 office = []
+asr = ["numpy>=2.0,<3", "onnxruntime>=1.24.4"]
 
 [build-system]
 requires = ["setuptools>=70"]
