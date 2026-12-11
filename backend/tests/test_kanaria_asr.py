@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import shutil
 import socket
 import subprocess
 import threading
@@ -718,6 +719,10 @@ class TestVadPreprocessorServiceAndVideo:
 
         await service.shutdown()
 
+    @pytest.mark.skipif(
+        shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+        reason="ffmpeg/ffprobe not installed in CI runner",
+    )
     @pytest.mark.asyncio
     async def test_video_transcription_silent_and_audio_mp4(self, tmp_path: Path) -> None:
         silent_mp4 = tmp_path / "silent.mp4"
