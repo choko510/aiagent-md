@@ -21,7 +21,16 @@
         "client/windows/client-device-bridge/src/windows_worker.rs:385-398",
         "client/windows/device-service/src/bin/aiagent-device.rs:27-39"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F02",
@@ -34,7 +43,16 @@
         "client/windows/client-device-bridge/src/windows_worker.rs:329-342,395",
         "client/windows/device-service/src/bin/aiagent-device.rs:82-125"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F03",
@@ -48,7 +66,16 @@
         "client/windows/device-service/src/ipc_server.rs:1040-1045",
         "client/windows/device-service/src/bin/aiagent-device.rs:116,184-189"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F04",
@@ -62,7 +89,16 @@
         "client/windows/client-device-bridge/src/windows_worker.rs:171-178",
         "client/crates/client-app-desktop/src/main.rs:82-168"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F05",
@@ -75,7 +111,16 @@
         "client/windows/client-device-bridge/src/windows_worker.rs:71,131-168,210-299",
         "client/windows/device-ipc/src/windows_pipe.rs:258-308,444-570"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F06",
@@ -87,7 +132,16 @@
       "locations": [
         "client/windows/device-ipc/src/windows_pipe.rs:64,362-386,448,514-515"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F07",
@@ -100,7 +154,16 @@
         "client/windows/device-service/src/ipc_server.rs:425-452,903-908",
         "client/windows/device-service/src/service.rs:1737-1784"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F08",
@@ -112,7 +175,16 @@
       "locations": [
         "client/crates/client-app-desktop/src/state.rs:413-416"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F09",
@@ -124,7 +196,16 @@
       "locations": [
         "client/crates/client-app-desktop/src/device_panel.rs:269-322,1950"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F10",
@@ -137,7 +218,16 @@
         "client/crates/client-app-desktop/src/device_panel.rs:285-332,1102-1111",
         "client/crates/client-app-desktop/src/state.rs:413-416,989,1149,1313"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F11",
@@ -151,7 +241,16 @@
         "client/windows/device-service/src/ipc_server.rs:67-115,168,203,340-356,578-585",
         "client/windows/device-ipc/src/protocol.rs:258"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F12",
@@ -164,7 +263,16 @@
         "backend/migrations/0033_device_gateway_authority.up.sql:63-67",
         "backend/packages/api/src/aiagent_api/device_routes.py:29-43,419-428"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F13",
@@ -177,7 +285,16 @@
         "client/windows/device-service/src/dto.rs:93-109",
         "client/windows/device-service/src/service.rs:1431-1459"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F14",
@@ -191,7 +308,16 @@
         "client/crates/client-app-desktop/src/device_panel.rs:1514-1519",
         "client/windows/device-service/src/ipc_server.rs:1018"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F15",
@@ -206,7 +332,16 @@
         "client/windows/device-service/src/ipc_server.rs:961,963,993,1030,1044",
         "client/windows/device-service/src/service.rs:1750,1776,1780"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F16",
@@ -219,7 +354,16 @@
         "client/windows/device-service/src/store.rs:259",
         "client/windows/packaging/install-user.ps1:82-84,112,116,148"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F17",
@@ -233,7 +377,16 @@
         "client/windows/device-service/src/ipc_server.rs:760-833",
         "client/windows/device-service/src/store.rs:59-106"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F18",
@@ -246,7 +399,16 @@
         "client/windows/device-service/src/service.rs:919-945",
         "client/windows/device-drivers/src/gateway_dispatch.rs:505-518"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F19",
@@ -259,7 +421,16 @@
         "client/crates/client-app-desktop/src/device_panel.rs:1738-1744,2472-2480",
         "client/windows/device-service/src/ipc_server.rs:541-554,624-627"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F20",
@@ -272,7 +443,16 @@
         "client/windows/device-service/src/ipc_server.rs:491-519",
         "client/windows/device-service/src/bin/aiagent-device.rs:82-90"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F21",
@@ -285,7 +465,16 @@
         "client/crates/client-app-desktop/src/device_panel.rs:1911-1955",
         "client/windows/device-ipc/src/protocol.rs:238-252"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F22",
@@ -297,7 +486,16 @@
       "locations": [
         ".github/workflows/ai06-device-windows.yml:92-160"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F23",
@@ -310,7 +508,16 @@
         "client/windows/packaging/package-unified-windows.ps1:40-51",
         ".github/workflows/rust-mobile-client-ci.yml:482-515"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     },
     {
       "id": "R11-F24",
@@ -322,7 +529,18 @@
       "locations": [
         "client/crates/client-app-desktop/src/device_panel.rs:1669-1676,2296-2362,2565-2570"
       ],
-      "status": "open"
+      "status": "FIXED_AND_VERIFIED",
+      "resolved_in_commits": [
+        "bd07487d0cca293915596fc0576e5cd1bd1df03a",
+        "62c64ed130cdd518fe6eadda2d4089cd3cf9033c",
+        "cbd825e1ab8b6f4ec2f9120bcb2c325fd0934cdd",
+        "ca2822265a85767b24fcab812dc084ed43cc1976",
+        "a8cc8617ae5ac3924979f39b30ee309ee383bd78",
+        "e6b1c1afc4705c025df7454f81bc1bc43efd835b",
+        "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
+      ]
     }
-  ]
+  ],
+  "updated_at": "2026-12-11T15:45:00+09:00",
+  "verified_code_head": "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b"
 }

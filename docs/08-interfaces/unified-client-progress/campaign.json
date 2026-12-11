@@ -5,10 +5,10 @@
   "pr_url": "https://github.com/choko510/aiagent-md/pull/173",
   "branch": "integration/unified-rust-client",
   "base_sha": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
-  "current_phase": "R10",
+  "current_phase": "R11",
   "status": "COMPLETED",
-  "verdict": "UNIFIED_CLIENT_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
-  "updated_at": "2026-12-11T13:00:00+09:00",
+  "verdict": "R11_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "updated_at": "2026-12-11T15:45:00+09:00",
   "phases": {
     "R0": "COMPLETED",
     "R1": "COMPLETED",
@@ -20,7 +20,8 @@
     "R7": "COMPLETED",
     "R8": "COMPLETED",
     "R9": "COMPLETED",
-    "R10": "COMPLETED"
+    "R10": "COMPLETED",
+    "R11": "COMPLETED"
   },
   "workspace_verification": {
     "crates_total": 19,
@@ -45,5 +46,10 @@
     "windows_authenticode_ev_code_signing",
     "physical_ios_android_signed_device_e2e",
     "production_60min_soak_and_live_cloudflare_tunnel"
-  ]
+  ],
+  "verified_code_head": "d7c8fb7c93ad24ade8edbe2b8e6579a3428c8e8b",
+  "r11_ci_runs": {
+    "ai06_device_windows": 48729441126,
+    "rust_mobile_client_ci_dispatch": 48727757719
+  }
 }

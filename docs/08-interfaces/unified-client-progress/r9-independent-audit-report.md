@@ -46,3 +46,8 @@
 - `PinnedWebPkiVerifier` pins presented leaf/intermediate SPKI/DER fail-closed (A P3-B).
 - Remaining English-only inline status strings in `device_panel.rs` `apply_local_action`, `--locked` on `ui-spaces-v8.yml:59` WASM clippy, and future IPC schema fields for optional host-driver opt-ins (B P3-A/B/C).
 - Production default data directory `%LOCALAPPDATA%\aiagent-device-mock` intentionally retained for seamless R7 in-place migration compatibility (C P3-1).
+## R11 Addendum — 3-Party Independent Re-Audit (`62c64ed1` / `d7c8fb7c`)
+
+- **Round 1 (`bd07487d`)**: Reviewer A `CHANGES_REQUESTED` (`P0: 1, P1: 3, P2: 3`), Reviewer B `CHANGES_REQUESTED` (`P0: 0, P1: 3, P2: 4, P3: 1`), Reviewer C `APPROVED` (`P0: 0, P1: 0, P2: 0, P3: 2`).
+- **Final Re-Audit (`62c64ed1`)**: Reviewer A `APPROVED` (`P0: 0, P1: 0, P2: 0, P3: 1`), Reviewer B `APPROVED` (`P0: 0, P1: 0, P2: 0, P3: 0`), Reviewer C `APPROVED` (`P0: 0, P1: 0, P2: 0, P3: 0`).
+- Full details recorded in `docs/08-interfaces/unified-client-progress/r11/{independent-review-round1.md,remediation-log.md,independent-review-final.md}`.

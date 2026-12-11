@@ -75,3 +75,11 @@ Verified via both `cargo metadata --filter-platform <triple>` and `cargo tree --
 - **Authenticode / EV Code Signing & SmartScreen**: Unified Windows package is explicitly tagged `UNSIGNED_LOCAL_TEST_ONLY` (`BLOCKED_EXTERNAL` — no signing certificate/HSM in sandbox).
 - **Physical Android / iOS Device Testing & App Store / Play Store Signing**: Android APK builds in CI; iOS Xcode/macOS physical signing & device E2E are `NOT_RUN` / `BLOCKED_EXTERNAL`.
 - **60-Minute Production Soak & Real Cloudflare Tunnel Live Test**: `NOT_RUN` / `BLOCKED_EXTERNAL`.
+## R11 Addendum — Real-Binary Windows E2E, iOS XCFramework & Updated Artifact Sizes (`d7c8fb7c`)
+
+- **Platform Isolation (`verify-platform-isolation.py`)**: **8/8 PASS** (`leaked=[]`, `missing=[]`).
+- **Web WASM (`client_app_web.wasm` pre-bindgen vs R0)**: `5,131,070` B raw (`+40,019` B, `+0.786%` — **PASS**) / `1,204,352` B gzip (`+7,150` B, `+0.597%` — **PASS**); post-bindgen `client_app_web_bg.wasm`: `4,300,394` B raw / `1,011,008` B gzip.
+- **Linux Desktop (`client-app-desktop` release)**: `23,343,328` B (`+394,384` B, `+1.72%`).
+- **Windows Unified Package (CI `48729441126`)**: `aiagent.exe` `12,975,104` B, `aiagent-device.exe` `9,954,304` B, `aiagent-windows-x86_64.zip` `9,874,804` B; **Real-Binary Windows Product E2E PASS**.
+- **iOS XCFramework & Unsigned Simulator (CI `48727757719`)**: `ClientAppIosFFI.xcframework` `112,072,755` B (`aarch64-apple-ios` `56,008,144` B + `aarch64-apple-ios-sim` `56,040,232` B) — **PASS**.
+- **60-Minute Chromium Soak (`r11/soak-60m.json`)**: `NOT_RUN` (`BLOCKED_EXTERNAL` due to sandbox Chromium `URLBlocklist` on `127.0.0.1`/`localhost`).

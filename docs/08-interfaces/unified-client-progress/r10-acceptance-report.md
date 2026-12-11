@@ -34,3 +34,9 @@ Before promoting Draft PR `#173` to production release (`UNIFIED_CLIENT_RELEASE_
 3. **Physical Mobile Device Verification & Store Signing (`NOT_RUN` / `BLOCKED_EXTERNAL`)**: Run signed Android APK / iOS XCFramework on physical devices against a live gateway to verify server-mediated `/v1/devices/*` remote PC management end-to-end.
 4. **60-Minute Production Soak & Live Cloudflare Tunnel Verification (`NOT_RUN` / `BLOCKED_EXTERNAL`)**: Validate sustained WSS reconnect/heartbeat stability, memory ceiling, and reverse-proxy/tunnel traversal.
 5. **Follow-Up Additive DB Migration (`0067+`, Out-of-Scope for PR #173)**: Add `'workspace_read_native'` to `agent.device_consents.capability_kind` `CHECK` constraint in a separate migration PR (preserving immutability of `0001`–`0066`).
+## R11 Addendum — Final Remediation Campaign Acceptance (`d7c8fb7c`)
+
+- **R11 Verdict**: **`R11_CODE_ACCEPTED_WITH_EXTERNAL_GATES`**
+- All 8 known independent-review findings and all newly discovered product-path P0/P1/P2 findings resolved and independently re-audited (`0 P0 / 0 P1 / 0 P2`, 3/3 `APPROVED`).
+- Real-Binary Windows Product E2E (`48729441126`) and 8/8 `Rust-first / Mobile Client CI` including iOS XCFramework + Simulator (`48727757719`) verified GREEN.
+- See `docs/08-interfaces/unified-client-progress/r11/final-acceptance-report.md` for complete R11 evidence index (27 files).
