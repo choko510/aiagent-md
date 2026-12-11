@@ -530,7 +530,9 @@ class AgentPostgresPairingBridge:
         if (
             not isinstance(request_id, uuid.UUID)
             or request_id.int == 0
-            or not all(isinstance(v, bytes) and len(v) == 32 for v in (token, public_key, binding_digest, local_commitment))
+            or not all(
+                isinstance(v, bytes) and len(v) == 32 for v in (token, public_key, binding_digest, local_commitment)
+            )
             or not isinstance(signature, bytes)
             or len(signature) != 64
         ):
@@ -567,7 +569,9 @@ class AgentPostgresPairingBridge:
                 )
                 rejected = True
 
-            if not hmac.compare_digest(bytes(row["token_digest"]), token_digest) or not crypto_core_ed25519_is_valid_point(public_key):
+            if not hmac.compare_digest(
+                bytes(row["token_digest"]), token_digest
+            ) or not crypto_core_ed25519_is_valid_point(public_key):
                 _record_failure()
             else:
                 try:
@@ -626,7 +630,12 @@ class AgentPostgresPairingBridge:
         )
 
     def consume(self, tenant: str, owner: str, request_id: uuid.UUID, token: bytes) -> tuple[uuid.UUID, uuid.UUID]:
-        if not isinstance(request_id, uuid.UUID) or request_id.int == 0 or not isinstance(token, bytes) or len(token) != 32:
+        if (
+            not isinstance(request_id, uuid.UUID)
+            or request_id.int == 0
+            or not isinstance(token, bytes)
+            or len(token) != 32
+        ):
             raise PairingRejected()
         token_digest = hashlib.sha256(token).digest()
         result: tuple[uuid.UUID, uuid.UUID] | None = None
@@ -673,7 +682,11 @@ class AgentPostgresPairingBridge:
                 (tenant, str(request_id)),
             )
             ident_uuid = identity["id"] if isinstance(identity["id"], uuid.UUID) else uuid.UUID(str(identity["id"]))
-            dev_uuid = identity["device_id"] if isinstance(identity["device_id"], uuid.UUID) else uuid.UUID(str(identity["device_id"]))
+            dev_uuid = (
+                identity["device_id"]
+                if isinstance(identity["device_id"], uuid.UUID)
+                else uuid.UUID(str(identity["device_id"]))
+            )
             result = (ident_uuid, dev_uuid)
         if result is None:
             raise PairingRejected()

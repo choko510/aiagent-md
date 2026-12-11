@@ -243,7 +243,9 @@ class DeviceGatewayAttestationGuard:
         try:
             att = json.loads(att_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            res = AttestationCheckResult(ok=False, reason="attestation_unreadable", failures=("attestation_unreadable",))
+            res = AttestationCheckResult(
+                ok=False, reason="attestation_unreadable", failures=("attestation_unreadable",)
+            )
             self._last_result = res
             return res
 
@@ -294,7 +296,11 @@ class DeviceGatewayAttestationGuard:
                 with self._lock:
                     self._max_seen_generation = max(self._max_seen_generation, att_gen_int)
             reason_suffix = str(att.get("revokedReason") or "").strip()
-            fails = ("attestation_revoked", f"revoked_reason:{reason_suffix}") if reason_suffix else ("attestation_revoked",)
+            fails = (
+                ("attestation_revoked", f"revoked_reason:{reason_suffix}")
+                if reason_suffix
+                else ("attestation_revoked",)
+            )
             res = AttestationCheckResult(
                 ok=False,
                 reason="attestation_revoked",

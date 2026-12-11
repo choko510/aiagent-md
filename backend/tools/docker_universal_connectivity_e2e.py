@@ -287,7 +287,9 @@ async def _run_rust_client_flow(
 
     # Step 6: Verify real API auth (unauthenticated -> 401, authenticated -> 200)
     code_unauth, _, _ = _http_request(f"{api_base}/v1/devices")
-    code_auth, _, _body_auth = _http_request(f"{api_base}/v1/devices", headers={"Authorization": auth_hdrs["Authorization"]})
+    code_auth, _, _body_auth = _http_request(
+        f"{api_base}/v1/devices", headers={"Authorization": auth_hdrs["Authorization"]}
+    )
     record_fn(
         "step_06_real_api_authentication",
         code_unauth == 401 and code_auth == 200,
@@ -485,7 +487,7 @@ async def _run_rust_client_flow(
             "    lease_epoch = int(row['lease_epoch'] or 1)\n"
             "    if not row['active_run_id'] or not row['lease_owner']:\n"
             "      c.execute(\n"
-            "        'UPDATE agent.tasks SET active_run_id=%s, lease_owner=%s, lease_epoch=%s, lease_expires_at=now() + interval \'5 minutes\' '\n"
+            "        'UPDATE agent.tasks SET active_run_id=%s, lease_owner=%s, lease_epoch=%s, lease_expires_at=now() + interval '5 minutes' '\n"
             "        'WHERE tenant_id=%s AND id=%s', (run_id, worker_ref, lease_epoch, tenant_id, task_id)\n"
             "      )\n"
             "    claim = control.Claim(\n"
@@ -616,7 +618,9 @@ def main() -> int:
     args = ap.parse_args()
 
     rust_bin_str = os.environ.get("AIAGENT_RUST_WSS_CLIENT", "").strip()
-    rust_bin = Path(rust_bin_str) if rust_bin_str else (REPO_ROOT / "client/windows/target/debug/examples/device_wss_client")
+    rust_bin = (
+        Path(rust_bin_str) if rust_bin_str else (REPO_ROOT / "client/windows/target/debug/examples/device_wss_client")
+    )
     if not rust_bin.is_file():
         raise RuntimeError(f"Real Rust device_wss_client binary missing at {rust_bin}; build it before running E2E")
 
@@ -637,7 +641,11 @@ def main() -> int:
     img_inspect = _run(["docker", "image", "inspect", dg_image, "--format", "{{.Size}}"])
     dg_size_mb = round(int(img_inspect.stdout.strip()) / (1024 * 1024), 1)
     uid_res = _run(["docker", "run", "--rm", "--read-only", "--entrypoint", "id", dg_image, "-u"])
-    _record("step_01a_image_non_root_uid_10001", uid_res.stdout.strip() == "10001", {"image": dg_image, "sizeMB": dg_size_mb})
+    _record(
+        "step_01a_image_non_root_uid_10001",
+        uid_res.stdout.strip() == "10001",
+        {"image": dg_image, "sizeMB": dg_size_mb},
+    )
 
     schema_res = _run(
         [
@@ -656,7 +664,9 @@ def main() -> int:
     )
     _record("step_01b_image_bundled_schemas", True, {"schemas": schema_res.stdout.strip().split(",")})
 
-    default_off = _run(["docker", "run", "--rm", "--read-only", "-e", "AIAGENT_PROFILE=production", dg_image], check=False)
+    default_off = _run(
+        ["docker", "run", "--rm", "--read-only", "-e", "AIAGENT_PROFILE=production", dg_image], check=False
+    )
     _record(
         "step_01c_image_default_off_fail_closed",
         default_off.returncode == 2 and "DEVICE_PRODUCTION_DISABLED" in default_off.stderr,
@@ -664,17 +674,37 @@ def main() -> int:
     )
 
     sec_dir = COMPOSE_DIR / "secrets"
-    _run(["sudo", "sh", str(REPO_ROOT / "deploy" / "scripts" / "gen-secrets.sh")], env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)})
-    secret_names = ["api_device_rpc_key", "tool_device_rpc_key", "device_gateway_rpc_keys", "device_control_signing_key"]
+    _run(
+        ["sudo", "sh", str(REPO_ROOT / "deploy" / "scripts" / "gen-secrets.sh")],
+        env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)},
+    )
+    secret_names = [
+        "api_device_rpc_key",
+        "tool_device_rpc_key",
+        "device_gateway_rpc_keys",
+        "device_control_signing_key",
+    ]
     hashes_before = {n: _run(["sudo", "sha256sum", str(sec_dir / n)]).stdout.split()[0] for n in secret_names}
-    _run(["sudo", "sh", str(REPO_ROOT / "deploy" / "scripts" / "gen-secrets.sh")], env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)})
+    _run(
+        ["sudo", "sh", str(REPO_ROOT / "deploy" / "scripts" / "gen-secrets.sh")],
+        env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)},
+    )
     hashes_after = {n: _run(["sudo", "sha256sum", str(sec_dir / n)]).stdout.split()[0] for n in secret_names}
     _record("step_01d_secret_generation_idempotent", hashes_before == hashes_after, {"secretsCount": len(secret_names)})
 
     # HF-01: Official cloudflare/cloudflared:2026.11.2 Distroless CLI, ENTRYPOINT, UID 65532 --token-file & Compose relative path check
     cf_token_file = sec_dir / "cloudflared_tunnel_token"
-    dummy_cf_token = base64.b64encode(json.dumps({"a": "0" * 32, "t": str(uuid.uuid4()), "s": base64.b64encode(b"0" * 32).decode()}).encode()).decode()
-    _run(["sudo", "sh", "-c", f"printf '%s' '{dummy_cf_token}' > '{cf_token_file}' && chown 0:65532 '{cf_token_file}' && chmod 0440 '{cf_token_file}'"])
+    dummy_cf_token = base64.b64encode(
+        json.dumps({"a": "0" * 32, "t": str(uuid.uuid4()), "s": base64.b64encode(b"0" * 32).decode()}).encode()
+    ).decode()
+    _run(
+        [
+            "sudo",
+            "sh",
+            "-c",
+            f"printf '%s' '{dummy_cf_token}' > '{cf_token_file}' && chown 0:65532 '{cf_token_file}' && chmod 0440 '{cf_token_file}'",
+        ]
+    )
     cf_compose_cfg = _run(
         [
             "docker",
@@ -692,7 +722,16 @@ def main() -> int:
         check=False,
     )
     cf_ver = _run(
-        ["docker", "run", "--rm", "--read-only", "--user", "65532:65532", "cloudflare/cloudflared:2026.11.2", "--version"],
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--read-only",
+            "--user",
+            "65532:65532",
+            "cloudflare/cloudflared:2026.11.2",
+            "--version",
+        ],
         check=False,
     )
     cf_token_run = _run(
@@ -727,7 +766,10 @@ def main() -> int:
     )
     _record(
         "step_01e_hf01_cloudflared_distroless_token_file_uid65532",
-        cf_compose_cfg.returncode == 0 and cf_ver.returncode == 0 and "2026.11.2" in (cf_ver.stdout + cf_ver.stderr) and cf_read_ok,
+        cf_compose_cfg.returncode == 0
+        and cf_ver.returncode == 0
+        and "2026.11.2" in (cf_ver.stdout + cf_ver.stderr)
+        and cf_read_ok,
         {
             "composeConfigRc": cf_compose_cfg.returncode,
             "versionRc": cf_ver.returncode,
@@ -768,8 +810,21 @@ def main() -> int:
     }
 
     compose_base_files = (COMPOSE_DIR / "compose.yaml", COMPOSE_DIR / "compose.core-2g.yaml")
-    compose_full_files = (*compose_base_files, COMPOSE_DIR / "compose.edge-l7.yaml", COMPOSE_DIR / "compose.device-gateway.yaml")
-    compose_base = ["docker", "compose", "-p", args.project, "-f", str(compose_base_files[0]), "-f", str(compose_base_files[1])]
+    compose_full_files = (
+        *compose_base_files,
+        COMPOSE_DIR / "compose.edge-l7.yaml",
+        COMPOSE_DIR / "compose.device-gateway.yaml",
+    )
+    compose_base = [
+        "docker",
+        "compose",
+        "-p",
+        args.project,
+        "-f",
+        str(compose_base_files[0]),
+        "-f",
+        str(compose_base_files[1]),
+    ]
     compose_full = [
         *compose_base,
         "-f",
@@ -831,7 +886,11 @@ def main() -> int:
         rss_off = _collect_container_rss_mib(args.project)
         total_off = round(sum(rss_off.values()), 2)
         bench["deviceGatewayOff"] = {"containersMiB": rss_off, "totalMiB": total_off}
-        _record("step_20a_core_2g_rss_device_gateway_off", total_off < 2048.0, {"totalMiB": total_off, "containers": rss_off})
+        _record(
+            "step_20a_core_2g_rss_device_gateway_off",
+            total_off < 2048.0,
+            {"totalMiB": total_off, "containers": rss_off},
+        )
 
         # ------------------------------------------------------------------
         # STEP 3 & 4: Exposure Mode Switch + Canonical FULL_RUNTIME_VERIFIED Attestation
@@ -863,7 +922,11 @@ def main() -> int:
         # Start control plane & edge first, then issue canonical FULL_RUNTIME_VERIFIED attestation, then activate device-gateway
         _run([*compose_full, "up", "-d", "--no-deps", "api", "tool-gateway", "edge"], env=env_on, timeout=180)
         _wait_http(f"http://127.0.0.1:{args.port}/healthz", expected_status=200, timeout_s=90)
-        _record("step_03_exposure_mode_switch", True, {"ingressMode": "reverse_proxy", "effectiveComposeSha256": eff_compose_sha[:16]})
+        _record(
+            "step_03_exposure_mode_switch",
+            True,
+            {"ingressMode": "reverse_proxy", "effectiveComposeSha256": eff_compose_sha[:16]},
+        )
 
         att_gen1 = _write_canonical_full_runtime_attestation(
             att_dir=att_dir,
@@ -879,7 +942,8 @@ def main() -> int:
         )
         _record(
             "step_04_canonical_full_runtime_attestation",
-            att_gen1.get("attestationPhase") == "FULL_RUNTIME_VERIFIED" and str(att_gen1.get("signature", "")).startswith("ed25519:"),
+            att_gen1.get("attestationPhase") == "FULL_RUNTIME_VERIFIED"
+            and str(att_gen1.get("signature", "")).startswith("ed25519:"),
             {"generation": att_gen1["attestationGeneration"], "phase": att_gen1["attestationPhase"]},
         )
 
@@ -908,7 +972,9 @@ def main() -> int:
             time.sleep(1.5)
         _record(
             "step_05a_device_gateway_activated_with_canonical_attestation",
-            readyz_json.get("ready") is True and readyz_json.get("attestationOk") is True and readyz_json.get("pairingEnabled") is True,
+            readyz_json.get("ready") is True
+            and readyz_json.get("attestationOk") is True
+            and readyz_json.get("pairingEnabled") is True,
             {"readyz": readyz_json},
         )
 
@@ -1217,7 +1283,9 @@ def main() -> int:
         gw_down_json = json.loads(gw_down_res.stdout.strip().splitlines()[-1])
         _record(
             "step_16_live_unpublish_and_gateway_down_fail_closed",
-            unpub_res.get("liveApplied") is True and unpub_res.get("scope") == "live_and_config" and gw_down_json.get("failedClosed") is True,
+            unpub_res.get("liveApplied") is True
+            and unpub_res.get("scope") == "live_and_config"
+            and gw_down_json.get("failedClosed") is True,
             {"unpublishScope": unpub_res.get("scope"), "gatewayDown": gw_down_json},
         )
 
@@ -1280,7 +1348,11 @@ def main() -> int:
             and restored_cfg is not None
             and restored_cfg.ingressMode == "local_only"
             and code_post_rb == 421,
-            {"rollbackRaised": rollback_raised, "rollbackExecuted": rollback_executed, "restoredMode": restored_cfg.ingressMode if restored_cfg else None},
+            {
+                "rollbackRaised": rollback_raised,
+                "rollbackExecuted": rollback_executed,
+                "restoredMode": restored_cfg.ingressMode if restored_cfg else None,
+            },
         )
 
         # ------------------------------------------------------------------
@@ -1288,13 +1360,19 @@ def main() -> int:
         # ------------------------------------------------------------------
         _run([*compose_base, "restart", "api", "tool-gateway"], env=env_local, timeout=120)
         _wait_http(f"http://127.0.0.1:{args.port}/healthz", expected_status=200, timeout_s=60)
-        _run(["sudo", "sh", str(REPO_ROOT / "deploy" / "scripts" / "gen-secrets.sh")], env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)})
+        _run(
+            ["sudo", "sh", str(REPO_ROOT / "deploy" / "scripts" / "gen-secrets.sh")],
+            env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)},
+        )
         hashes_final = {n: _run(["sudo", "sha256sum", str(sec_dir / n)]).stdout.split()[0] for n in secret_names}
         persisted_cfg = connectivity_setup.load_connectivity_config(COMPOSE_DIR)
         _record(
             "step_19_restart_upgrade_config_and_key_persistence",
             hashes_final == hashes_before and persisted_cfg is not None and persisted_cfg.ingressMode == "local_only",
-            {"secretHashesPreserved": hashes_final == hashes_before, "persistedMode": persisted_cfg.ingressMode if persisted_cfg else None},
+            {
+                "secretHashesPreserved": hashes_final == hashes_before,
+                "persistedMode": persisted_cfg.ingressMode if persisted_cfg else None,
+            },
         )
 
         report = {
@@ -1311,7 +1389,11 @@ def main() -> int:
         return 0
     finally:
         _run(["docker", "rm", "-f", proxy_container, spoof_container], check=False)
-        _run([*compose_full, "--profile", "device", "--profile", "cloudflare", "down", "-v", "--remove-orphans"], env=base_env, check=False)
+        _run(
+            [*compose_full, "--profile", "device", "--profile", "cloudflare", "down", "-v", "--remove-orphans"],
+            env=base_env,
+            check=False,
+        )
         shutil.rmtree(tmp_nginx_dir, ignore_errors=True)
         for cleanup_f in (
             COMPOSE_DIR / connectivity_setup.CONNECTIVITY_STATE_FILENAME,

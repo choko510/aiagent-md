@@ -128,7 +128,13 @@ def test_r11_02_compose_secret_isolation_and_gen_secrets_idempotency(tmp_path: P
     # Run gen-secrets.sh twice to verify idempotency and format
     sec_dir = tmp_path / "secrets"
     gen_script = REPO_ROOT / "deploy" / "scripts" / "gen-secrets.sh"
-    res1 = subprocess.run(["sh", str(gen_script)], env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)}, capture_output=True, text=True, check=True)
+    res1 = subprocess.run(
+        ["sh", str(gen_script)],
+        env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     assert res1.returncode == 0
 
     api_key = (sec_dir / "api_device_rpc_key").read_text(encoding="utf-8").strip()
@@ -141,7 +147,13 @@ def test_r11_02_compose_secret_isolation_and_gen_secrets_idempotency(tmp_path: P
     assert gw_keys == f"tool_gateway={tool_key},api={api_key}"
 
     # Second run must NOT overwrite existing secrets
-    res2 = subprocess.run(["sh", str(gen_script)], env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)}, capture_output=True, text=True, check=True)
+    res2 = subprocess.run(
+        ["sh", str(gen_script)],
+        env={**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     assert res2.returncode == 0
     assert (sec_dir / "api_device_rpc_key").read_text(encoding="utf-8").strip() == api_key
     assert (sec_dir / "tool_device_rpc_key").read_text(encoding="utf-8").strip() == tool_key
@@ -424,7 +436,9 @@ def test_r11_03_04_connectivity_lifecycle_rollback_drift_and_local_only_host_blo
     assert drift_ok["inSync"] is True
 
     # Manual edit causes drift detection
-    iso_env_file.write_text(iso_env_file.read_text(encoding="utf-8") + "\nAIAGENT_INGRESS_MODE=tampered\n", encoding="utf-8")
+    iso_env_file.write_text(
+        iso_env_file.read_text(encoding="utf-8") + "\nAIAGENT_INGRESS_MODE=tampered\n", encoding="utf-8"
+    )
     drift_bad = connectivity_setup.detect_connectivity_drift(iso_compose_dir)
     assert drift_bad["inSync"] is False
     assert any("AIAGENT_INGRESS_MODE" in str(d) for d in drift_bad.get("drifts", []))
@@ -638,7 +652,9 @@ async def _rpc_call(
     params: dict[str, Any],
 ) -> dict[str, Any]:
     def _canon(obj: Any) -> bytes:
-        return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
 
     env = {
         "v": 1,
@@ -845,10 +861,16 @@ def test_r11_05_real_pg_and_real_rust_client_15_step_production_pairing_e2e(
 
             # Negative test: Pairing replay MUST fail closed (single-use wss_consumed_at)
             from device_gateway.agent_store import AgentPostgresPairingBridge
+
             bridge = srv.wss._pairing
             assert isinstance(bridge, AgentPostgresPairingBridge)
             with pytest.raises(Exception):
-                bridge.consume(tenant["tenantId"], tenant["userId"], uuid.UUID(ps["pairingId"]), bytes.fromhex(ps["pairingTokenHex"]))
+                bridge.consume(
+                    tenant["tenantId"],
+                    tenant["userId"],
+                    uuid.UUID(ps["pairingId"]),
+                    bytes.fromhex(ps["pairingTokenHex"]),
+                )
 
             # Step 10: Heartbeat / Status via caller-scoped RPC (`api` caller allowed for status)
             st = await _rpc_call(
@@ -942,7 +964,9 @@ def test_r11_05_real_pg_and_real_rust_client_15_step_production_pairing_e2e(
                     "envelope": envelope,
                 },
             )
-            assert disp_after_stop.get("type") == "error" or disp_after_stop.get("data", {}).get("outcome") != "COMPLETED", disp_after_stop
+            assert (
+                disp_after_stop.get("type") == "error" or disp_after_stop.get("data", {}).get("outcome") != "COMPLETED"
+            ), disp_after_stop
 
             # Step 15: Revoke via API -> disconnects & blocks stale connection dispatch fail-closed
             r_rev = client.post(f"/v1/devices/{ps['deviceId']}/revoke", json={"reason": "r11-revoke"})
@@ -963,7 +987,9 @@ def test_r11_05_real_pg_and_real_rust_client_15_step_production_pairing_e2e(
                     "envelope": envelope,
                 },
             )
-            assert stale_res.get("type") == "error" or stale_res.get("data", {}).get("outcome") != "COMPLETED", stale_res
+            assert stale_res.get("type") == "error" or stale_res.get("data", {}).get("outcome") != "COMPLETED", (
+                stale_res
+            )
         finally:
             if "proc" in locals() and proc.returncode is None:
                 proc.terminate()

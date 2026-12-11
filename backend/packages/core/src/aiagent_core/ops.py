@@ -6039,7 +6039,9 @@ def main(argv: list[str] | None = None) -> int:
                     "kind": "ops_connectivity_status",
                     "configured": existing_conn is not None,
                     "config": eff_conn.to_dict(),
-                    "composePlan": connectivity_setup.resolve_connectivity_compose_plan(eff_conn, repo_root=paths.repo_root),
+                    "composePlan": connectivity_setup.resolve_connectivity_compose_plan(
+                        eff_conn, repo_root=paths.repo_root
+                    ),
                     "drift": drift,
                 }
             elif args.conn_action == "validate":
@@ -6055,7 +6057,9 @@ def main(argv: list[str] | None = None) -> int:
                     "kind": "ops_connectivity_validate",
                     "ok": True,
                     "config": validated.to_dict(),
-                    "composePlan": connectivity_setup.resolve_connectivity_compose_plan(validated, repo_root=paths.repo_root),
+                    "composePlan": connectivity_setup.resolve_connectivity_compose_plan(
+                        validated, repo_root=paths.repo_root
+                    ),
                 }
             elif args.conn_action == "diagnose":
                 target = args.public_origin or (existing_conn.publicOrigin if existing_conn else None)
@@ -6071,28 +6075,32 @@ def main(argv: list[str] | None = None) -> int:
                     out = {"kind": "ops_connectivity_unpublish", "dryRun": True, "ingressMode": "local_only"}
                 else:
                     apply_cb = (
-                        (lambda c: apply_connectivity_lifecycle(
-                            paths,
-                            c,
-                            profile=prof,
-                            state=saved_state,
-                            project=eff_project,
-                            docker_context=eff_cfg["dockerContext"],
-                            stop_managed_tunnels=True,
-                        ))
+                        (
+                            lambda c: apply_connectivity_lifecycle(
+                                paths,
+                                c,
+                                profile=prof,
+                                state=saved_state,
+                                project=eff_project,
+                                docker_context=eff_cfg["dockerContext"],
+                                stop_managed_tunnels=True,
+                            )
+                        )
                         if bool(args.apply)
                         else None
                     )
                     rollback_cb = (
-                        (lambda prev_c: apply_connectivity_lifecycle(
-                            paths,
-                            prev_c,
-                            profile=prof,
-                            state=saved_state,
-                            project=eff_project,
-                            docker_context=eff_cfg["dockerContext"],
-                            is_rollback=True,
-                        ))
+                        (
+                            lambda prev_c: apply_connectivity_lifecycle(
+                                paths,
+                                prev_c,
+                                profile=prof,
+                                state=saved_state,
+                                project=eff_project,
+                                docker_context=eff_cfg["dockerContext"],
+                                is_rollback=True,
+                            )
+                        )
                         if bool(args.apply)
                         else None
                     )
@@ -6152,31 +6160,37 @@ def main(argv: list[str] | None = None) -> int:
                         "kind": "ops_connectivity_setup",
                         "dryRun": True,
                         "config": validated.to_dict(),
-                        "composePlan": connectivity_setup.resolve_connectivity_compose_plan(validated, repo_root=paths.repo_root),
+                        "composePlan": connectivity_setup.resolve_connectivity_compose_plan(
+                            validated, repo_root=paths.repo_root
+                        ),
                     }
                 else:
                     apply_cb = (
-                        (lambda c: apply_connectivity_lifecycle(
-                            paths,
-                            c,
-                            profile=prof,
-                            state=saved_state,
-                            project=eff_project,
-                            docker_context=eff_cfg["dockerContext"],
-                        ))
+                        (
+                            lambda c: apply_connectivity_lifecycle(
+                                paths,
+                                c,
+                                profile=prof,
+                                state=saved_state,
+                                project=eff_project,
+                                docker_context=eff_cfg["dockerContext"],
+                            )
+                        )
                         if bool(args.apply)
                         else None
                     )
                     rollback_cb = (
-                        (lambda prev_c: apply_connectivity_lifecycle(
-                            paths,
-                            prev_c,
-                            profile=prof,
-                            state=saved_state,
-                            project=eff_project,
-                            docker_context=eff_cfg["dockerContext"],
-                            is_rollback=True,
-                        ))
+                        (
+                            lambda prev_c: apply_connectivity_lifecycle(
+                                paths,
+                                prev_c,
+                                profile=prof,
+                                state=saved_state,
+                                project=eff_project,
+                                docker_context=eff_cfg["dockerContext"],
+                                is_rollback=True,
+                            )
+                        )
                         if bool(args.apply)
                         else None
                     )

@@ -132,7 +132,11 @@ class DeviceGatewayServer:
             raise ValueError("development-only loopback required unless explicitly allowed")
 
         eff_guard = attestation_guard
-        if eff_guard is None and profile == "production" and is_truthy(os.environ.get("AIAGENT_DOCKER_ISOLATION_REQUIRED", "0")):
+        if (
+            eff_guard is None
+            and profile == "production"
+            and is_truthy(os.environ.get("AIAGENT_DOCKER_ISOLATION_REQUIRED", "0"))
+        ):
             eff_guard = DeviceGatewayAttestationGuard(expected_restore_incarnation=restore_incarnation)
         if eff_guard is not None:
             init_att = eff_guard.check()
@@ -145,7 +149,9 @@ class DeviceGatewayServer:
 
         self.registry = GatewayDeviceRegistry()
         self.store = AgentPostgresDeviceStore(dsn, restore_incarnation=restore_incarnation)
-        effective_pairing = pairing if pairing is not None else (AgentPostgresPairingBridge(dsn) if enable_pairing else None)
+        effective_pairing = (
+            pairing if pairing is not None else (AgentPostgresPairingBridge(dsn) if enable_pairing else None)
+        )
         self.pairing = effective_pairing
         self.wss = DeviceWss(
             self.store,

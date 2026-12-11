@@ -449,7 +449,9 @@ def evaluate_device_production_gates(
         or e.get("AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE", "").strip()
     )
     misplaced_secrets: list[str] = []
-    if (service_role == "device_gateway" and has_signing_key_env) or (service_role == "api" and is_truthy(e.get("AIAGENT_DEVICE_STRICT_SECRET_SCOPING", "0")) and has_signing_key_env):
+    if (service_role == "device_gateway" and has_signing_key_env) or (
+        service_role == "api" and is_truthy(e.get("AIAGENT_DEVICE_STRICT_SECRET_SCOPING", "0")) and has_signing_key_env
+    ):
         misplaced_secrets.append("MISPLACED_SECRET:AIAGENT_DEVICE_CONTROL_SIGNING_KEY")
 
     if requires_signing_key:

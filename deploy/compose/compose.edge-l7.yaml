@@ -17,8 +17,8 @@ services:
     image: ${AIAGENT_EDGE_NGINX_IMAGE:-nginx:alpine-slim}
     read_only: true
     user: "101:101"
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    cap_drop: !reset [ALL]
+    security_opt: !reset ["no-new-privileges:true"]
     restart: unless-stopped
     stop_grace_period: 15s
     networks: !reset
@@ -27,7 +27,7 @@ services:
       ingress_proxy:
         ipv4_address: ${AIAGENT_EDGE_INGRESS_IP:-172.30.242.2}
       edge: {}
-    ports: ["${AIAGENT_BIND_HOST:-127.0.0.1}:${AIAGENT_PORT:-8080}:8080"]
+    ports: !reset ["${AIAGENT_BIND_HOST:-127.0.0.1}:${AIAGENT_PORT:-8080}:8080"]
     depends_on:
       api: {condition: service_healthy}
     secrets: !reset []
@@ -38,7 +38,7 @@ services:
       NGINX_ENVSUBST_FILTER: "^AIAGENT_"
     volumes: !reset
       - ../ingress/edge/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
-    tmpfs:
+    tmpfs: !reset
       - "/tmp:size=16m,mode=1777"
       - "/var/cache/nginx:size=16m,mode=1777"
       - "/var/run:size=4m,mode=1777"

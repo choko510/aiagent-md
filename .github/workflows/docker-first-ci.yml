@@ -394,9 +394,10 @@ jobs:
         working-directory: backend
         run: uv sync --frozen
       - name: Install Rust toolchain & build real device_wss_client binary
-        working-directory: client/windows
+        working-directory: client
         run: |
-          cargo build --package aiagent-device-drivers --features integration-fixture --example device_wss_client --locked
+          cargo build --target-dir /tmp/r11-cargo-target --package aiagent-device-drivers --features integration-fixture --example device_wss_client --locked
+          test -x /tmp/r11-cargo-target/debug/examples/device_wss_client
       - name: Allow unprivileged user namespaces for cell netns (Ubuntu 24.04 AppArmor)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: docker/setup-buildx-action@v3
@@ -415,7 +416,7 @@ jobs:
           push: false
       - name: Run Mandatory 20-Step Real Product Universal Connectivity E2E (HF-01..HF-05)
         env:
-          AIAGENT_RUST_WSS_CLIENT: ${{ github.workspace }}/client/windows/target/debug/examples/device_wss_client
+          AIAGENT_RUST_WSS_CLIENT: /tmp/r11-cargo-target/debug/examples/device_wss_client
           AIAGENT_REQUIRE_RUST_WSS_CLIENT: "1"
         run: |
           backend/.venv/bin/python backend/tools/docker_universal_connectivity_e2e.py \
