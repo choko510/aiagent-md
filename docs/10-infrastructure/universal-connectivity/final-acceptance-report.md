@@ -1,15 +1,26 @@
-# Final Acceptance Report — Universal Connectivity & Remote Access (R0–R9)
+# Universal Connectivity & R10 Production Hardening — Final Acceptance Report
 
+- **Verdict**: **`UNIVERSAL_CONNECTIVITY_R10_CODE_ACCEPTED_WITH_EXTERNAL_GATES`**
 - **Repository**: `https://github.com/choko510/aiagent-md`
-- **Base `main` HEAD**: `74e1dcbf4cfc0a965572292237e0d9e6c8cbe190`
-- **Branch**: `integration/universal-connectivity`
-- **Verdict**: `UNIVERSAL_CONNECTIVITY_CODE_COMPLETE_WITH_EXTERNAL_GATES`
+- **Draft PR**: `https://github.com/choko510/aiagent-md/pull/177` (Branch: `integration/universal-connectivity`, kept Draft)
+- **Base `main` HEAD**: `74e1dcbf4cfc0a965572292237e0d9e6c8cbe190` (`origin/main` latest: `e362c00ba76db1b34df75dcbc43dbc35f2de4c12`)
+- **R9 Baseline HEAD**: `9c39f26a82a30d69786e94f198d9eb6b85bb2476`
+- **Final Code HEAD**: `e00269cdb4de62c9341a896362cf59e203b6f8f0`
 
-## Summary of Verification
-- **R1/R2 Ingress & Connectivity**: `pytest tests/test_universal_connectivity_r1_r2.py tests/test_docker_first_security.py tests/test_docker_first_optimization.py` -> **54 passed**.
-- **R3 Installer & Connectivity Setup**: `pytest tests/test_universal_connectivity_r3.py tests/test_deployment_ops.py` -> **11 passed**.
-- **R4/R5/R7 Unified Rust Client**: `cargo test -p client-transport -p client-runtime -p client-app-desktop -p client-app-android -p client-app-ios` -> **189 passed**; `universal_connectivity_runtime_tests` -> **3 passed**; `wasm32-unknown-unknown` & `aarch64-apple-ios` `cargo check` -> **PASS**.
-- **R6/R7 Production Device Gateway & Windows Agent**: `device_gateway/tests/` -> **31 passed, 31 skipped**; `test_r6_production_device_gateway.py` + `device_executor` -> **28 passed**; Windows Rust crates -> **149 passed**.
-- **R8 Real E2E & 23 Security Negative Vectors**: `test_universal_connectivity_r8_e2e_security.py` (PostgreSQL 15 + TLS + Nginx 1.22.1 + FastAPI + SSE + DeviceGateway WSS + 23 negative vectors) -> **2 passed**.
-- **R8 Resource Benchmark (`core-2g`)**: Idle PSS `23,875,584` B, Post-workload RSS `24,637,440` B (`-12,288` B vs R0 baseline), p50 `1.7849` ms, p95 `2.1976` ms; Compose `core-2g` budget `2000 MiB` (`48 MiB` headroom, `edge` `48 MiB`).
-- **PR Conflict Check**: Open PR #174 (`docs/18-specification-product-audit/**`) and PR #175 (`integration/kanaria-native-asr`) remain untouched; shared `app.py` changes kept minimal and additive.
+## Independent Audit Closure
+- **Round 1**: `0 P0, 3 P1, 12 P2` detected across Reviewers A, B, C -> **all 15 CLOSED**.
+- **Round 2**: `0 P0, 1 P1, 4 P2` newly detected by Reviewers A & B -> **all 5 remediated, regression-tested, and re-verified CLOSED**.
+- **Final Independent Review Sign-Off (`e00269cdb4de62c9341a896362cf59e203b6f8f0`)**:
+  - Reviewer A: **`PASS (0 P0, 0 P1, 0 P2)`**
+  - Reviewer B: **`PASS (0 P0, 0 P1, 0 P2)`**
+  - Reviewer C: **`PASS (0 P0, 0 P1, 0 P2)`**
+
+## Automated Verification Summary
+- **Backend**: **110 passed, 0 failed** (including multi-hop Nginx TLS Proxy -> Nginx Edge -> FastAPI + PG15 E2E, Pydantic chunked 413, production middleware ordering, canonical Ed25519 signing key & HMAC RPC key contracts, PG pairing lockout); `ruff check` **0 errors**.
+- **Rust Workspace (9 crates)**: **357 passed, 0 failed**; `cargo fmt --all -- --check` PASS; `cargo clippy --all-targets -- -D warnings` **0 warnings**; `wasm32-unknown-unknown` (`client-app-web`) & `aarch64-apple-ios` (`client-app-ios`) PASS.
+- **Resource Budget (`core-2g`)**: Verified `<= 2000 MiB` (`48 MiB` headroom under 2 GiB), zero soak regression vs R0 baseline (`resource-benchmark.json`).
+
+## External Gates (`BLOCKED_EXTERNAL` — Preserved Honestly)
+- Live Cloudflare Named Tunnel / Zero Trust Access verification (requires external Cloudflare account/DNS/credentials).
+- Live Tailscale Serve/Funnel verification (requires external tailnet credentials).
+- Physical Android/iOS device E2E and signed Windows installer hardware verification (code-level builds/tests verified; hardware/signing external).
