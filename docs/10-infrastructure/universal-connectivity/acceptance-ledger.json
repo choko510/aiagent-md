@@ -1,0 +1,25 @@
+{
+  "campaign": "universal-connectivity",
+  "base_main_head": "74e1dcbf4cfc0a965572292237e0d9e6c8cbe190",
+  "branch": "integration/universal-connectivity",
+  "verdict": "UNIVERSAL_CONNECTIVITY_CODE_COMPLETE_WITH_EXTERNAL_GATES",
+  "phases": {
+    "R0": {"status": "PASS", "commit": "17d1ad0f", "notes": "10 audit deliverables, baseline benchmarks, 10-provider matrix"},
+    "R1": {"status": "PASS", "commit": "6f9a1c56", "notes": "Universal Edge, Trusted Proxy CIDR, Host 421, Same-Origin, Discovery /.well-known/aiagent-md, SSE <=25s keepalive"},
+    "R2": {"status": "PASS", "commit": "6f9a1c56", "notes": "Provider-neutral ingress presets (Cloudflare Named Tunnel, Caddy, Nginx, Traefik, Tailscale, Headscale, WireGuard, LAN, frp, Pangolin); Quick Tunnel excluded"},
+    "R3": {"status": "PASS", "commit": "8bca82d6", "notes": "connectivity_setup.py, ops.py connectivity, install.sh/install.ps1 integration, atomic rollback"},
+    "R4": {"status": "PASS", "commit": "6f77ffc9", "notes": "rustls-tls-native-roots, TlsTrustPolicy, split HTTP/SSE timeouts, URL normalization, per-origin secret scoping"},
+    "R5": {"status": "PASS", "commit": "6f77ffc9", "notes": "ServerProfile, PairingQrPayload, RuntimeCommand profile CRUD, Android/iOS per-origin credential isolation"},
+    "R6": {"status": "PASS", "commit": "192a4e58", "notes": "AIAGENT_DEVICE_ENABLED=0 default OFF, 4-gate fail-closed production readiness, trusted_edge_proxy + CIDR validation"},
+    "R7": {"status": "PASS", "commit": "6f77ffc9+192a4e58", "notes": "Condvar SSE reconnect, NetworkCallback/NWPathMonitor triggers, Device Agent SPKI pinning & jittered backoff"},
+    "R8": {"status": "PASS", "commit": "f3feb5b9", "notes": "Real Nginx TLS + PG15 + FastAPI + SSE + DeviceGateway WSS E2E (2/2), 23 security negative vectors, core-2g/standard-4g/expanded-8g soak benchmarks"},
+    "R9": {"status": "PASS", "notes": "3-reviewer independent audit dispatched, external gates & acceptance ledger recorded, cumulative Draft PR created"}
+  },
+  "external_gates": [
+    "EXT-01: Cloudflare Named Tunnel live E2E (BLOCKED_EXTERNAL)",
+    "EXT-02: Cloudflare Access live IdP E2E (BLOCKED_EXTERNAL)",
+    "EXT-03: Tailscale Serve/Funnel live E2E (BLOCKED_EXTERNAL)",
+    "EXT-04: aarch64-pc-windows-msvc cross-compile (NOT_RUN - no clang/Windows SDK in Linux sandbox)",
+    "EXT-05: Physical Android/iOS device pairing (NOT_RUN - no mobile hardware in sandbox)"
+  ]
+}
