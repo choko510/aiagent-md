@@ -207,6 +207,7 @@ class DockerAsrProductE2ERunner:
         self.secrets_dir: Path | None = None
         self.att_dir: Path | None = None
         self.fixtures_dir: Path | None = None
+        self.asr_state_dir: Path | None = None
 
         self.token_a: str = ""
         self.token_b: str = ""
@@ -306,9 +307,28 @@ class DockerAsrProductE2ERunner:
         self.secrets_dir = self.workdir / "secrets"
         self.att_dir = self.workdir / "attestation"
         self.fixtures_dir = self.workdir / "fixtures"
-        for d in (self.secrets_dir, self.att_dir, self.fixtures_dir):
+        self.asr_state_dir = self.workdir / "asr-state"
+        for d in (self.secrets_dir, self.att_dir, self.fixtures_dir, self.asr_state_dir):
             d.mkdir(parents=True, exist_ok=True)
             d.chmod(0o755)
+        _run(
+            [
+                self.docker_bin,
+                "run",
+                "--rm",
+                "-u",
+                "0",
+                "-v",
+                f"{self.asr_state_dir}:/var/lib/aiagent/asr-state:rw",
+                "--entrypoint",
+                "chown",
+                self._img("asr"),
+                "-R",
+                "10001:10001",
+                "/var/lib/aiagent/asr-state",
+            ],
+            timeout_s=30,
+        )
 
         pg_pw = secrets.token_hex(24)
         api_db_pw = secrets.token_hex(24)
@@ -410,7 +430,7 @@ class DockerAsrProductE2ERunner:
             ],
             timeout_s=120,
         )
-        (self.fixtures_dir / "sample_text.txt").write_text("non-asr plain text document\n", encoding="utf-8")
+        (self.fixtures_dir / "sample_non_asr.csv").write_text("item,amount\napple,100\n", encoding="utf-8")
 
         return {
             "speechSource": speech_source,
@@ -420,7 +440,7 @@ class DockerAsrProductE2ERunner:
         }
 
     def step_03_boot_pg_migrate_worker_and_api(self) -> dict[str, Any]:
-        assert self.secrets_dir is not None and self.att_dir is not None
+        assert self.secrets_dir is not None and self.att_dir is not None and self.asr_state_dir is not None
 
         _run([self.docker_bin, "network", "create", "--internal", self.network_name], timeout_s=30)
 
@@ -533,7 +553,9 @@ class DockerAsrProductE2ERunner:
                 "--tmpfs",
                 "/var/lib/aiagent/asr-spool:size=128m,mode=0750,uid=10001,gid=10001",
                 "-v",
-                f"{self.model_cache_dir}:/var/lib/aiagent/asr-models:rw",
+                f"{self.model_cache_dir}:/var/lib/aiagent/asr-models:ro",
+                "-v",
+                f"{self.asr_state_dir}:/var/lib/aiagent/asr-state:rw",
                 "-v",
                 f"{self.secrets_dir / 'asr_worker_rpc_keys'}:/run/secrets/asr_worker_rpc_keys:ro",
                 "-e",
@@ -555,7 +577,9 @@ class DockerAsrProductE2ERunner:
                 "-e",
                 "AIAGENT_ASR_WORKER_RPC_KEYS_FILE=/run/secrets/asr_worker_rpc_keys",
                 "-e",
-                "AIAGENT_ASR_CONFIG_STATE_PATH=/var/lib/aiagent/asr-models/runtime-config.json",
+                "AIAGENT_ASR_CONFIG_STATE_PATH=/var/lib/aiagent/asr-state/runtime-config.json",
+                "-e",
+                "AIAGENT_ASR_JOB_JOURNAL_PATH=/var/lib/aiagent/asr-state/asr-job-journal.json",
                 self._img("asr"),
             ],
             timeout_s=60,
@@ -635,18 +659,23 @@ class DockerAsrProductE2ERunner:
         }
 
     def step_04_direct_rpc_auth_and_isolation_probe(self) -> dict[str, Any]:
-        probe_py = (
-            "import importlib.util, os, sys; "
-            "from aiagent_core.rpc import RpcClient; "
-            "from aiagent_domain.rpcwire import RpcAuthError; "
-            "assert 'onnxruntime' not in sys.modules and importlib.util.find_spec('onnxruntime') is None; "
-            "ep = os.environ['AIAGENT_ASR_WORKER_ENDPOINT']; "
-            "bad = RpcClient(ep, 'api', b'\\x00' * 32, timeout_s=10.0); "
-            "try:\n"
-            "    bad.call('asr.health', {})\n"
-            "    raise AssertionError('unauthenticated RPC succeeded')\n"
-            "except RpcAuthError:\n"
-            "    print('AUTH_REJECTED_OK')"
+        probe_py = "\n".join(
+            [
+                "import asyncio",
+                "import importlib.util",
+                "import os",
+                "import sys",
+                "from aiagent_core.rpc import RpcClient",
+                "from aiagent_domain.rpcwire import RpcAuthError",
+                "assert 'onnxruntime' not in sys.modules and importlib.util.find_spec('onnxruntime') is None",
+                "ep = os.environ['AIAGENT_ASR_WORKER_ENDPOINT']",
+                "bad = RpcClient(ep, 'api', b'\\x00' * 32, timeout_s=10.0)",
+                "try:",
+                "    asyncio.run(bad.call('asr.health', {}))",
+                "    raise AssertionError('unauthenticated RPC succeeded')",
+                "except RpcAuthError:",
+                "    print('AUTH_REJECTED_OK')",
+            ]
         )
         proc = _run([self.docker_bin, "exec", self.api_container, "python", "-c", probe_py], timeout_s=30)
         if "AUTH_REJECTED_OK" not in proc.stdout:
@@ -845,8 +874,9 @@ class DockerAsrProductE2ERunner:
                 await ws.send(json.dumps({"type": "finish"}))
                 finish_deadline = time.monotonic() + 30.0
                 while time.monotonic() < finish_deadline:
+                    remaining = max(1.0, finish_deadline - time.monotonic())
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=min(15.0, remaining))
                     except TimeoutError:
                         break
                     evt = json.loads(raw)
@@ -859,17 +889,21 @@ class DockerAsrProductE2ERunner:
             return received
 
         ws_events = asyncio.run(_stream_ws())
-        if not ws_events:
-            raise RuntimeError("WebSocket realtime ASR returned zero events")
+        event_kinds = [e.get("eventKind") for e in ws_events]
+        terminal_kinds = {"final", "completed", "session_finished"}
+        if not any(kind in terminal_kinds for kind in event_kinds):
+            raise RuntimeError(
+                f"WebSocket realtime ASR did not emit a terminal/transcription event (expected one of final/completed/session_finished), got: {event_kinds}"
+            )
         return {
             "eventCount": len(ws_events),
-            "eventKinds": [e.get("eventKind") for e in ws_events],
+            "eventKinds": event_kinds,
         }
 
     def step_09_production_multimodal_and_agent_attachment(self) -> dict[str, Any]:
         assert self.fixtures_dir is not None
         wav_bytes = (self.fixtures_dir / "sample_ja.wav").read_bytes()
-        txt_bytes = (self.fixtures_dir / "sample_text.txt").read_bytes()
+        csv_bytes = (self.fixtures_dir / "sample_non_asr.csv").read_bytes()
 
         with httpx.Client(timeout=120.0) as client:
             # 1. Upload audio attachment via /v1/multimodal/uploads -> chunks -> complete
@@ -926,85 +960,93 @@ class DockerAsrProductE2ERunner:
             )
             if run_resp.status_code != 200:
                 raise RuntimeError(f"MMI audio parse job run failed ({run_resp.status_code}): {run_resp.text}")
+            run_data = run_resp.json()
+            if run_data.get("status") != "succeeded":
+                raise RuntimeError(f"Expected MMI audio parse job status == succeeded, got: {run_data}")
 
             ctx_resp = client.get(
                 f"{self.base_url}/v1/multimodal/artifacts/{artifact_id}/context",
                 headers=self._headers(self.token_a),
-                params={"q": "カナリア", "limit": 8},
+                params={"q": "", "limit": 8},
             )
             if ctx_resp.status_code != 200:
                 raise RuntimeError(f"MMI artifact context retrieval failed ({ctx_resp.status_code}): {ctx_resp.text}")
+            ctx_data = ctx_resp.json()
+            chunks = ctx_data.get("chunks") or []
+            has_transcript_text = any(
+                isinstance(ch, dict) and str(ch.get("text") or ch.get("content") or "").strip() for ch in chunks
+            )
+            if not chunks or not has_transcript_text:
+                raise RuntimeError(f"MMI artifact context returned no non-empty transcript chunks: {ctx_data}")
 
-            # 3. Verify non-ASR format (.txt) stays rejected in production (MMI_PRODUCTION_NON_ASR_DISABLED)
-            txt_sha = hashlib.sha256(txt_bytes).hexdigest()
+            # 3. Verify valid non-ASR format (.csv) stays rejected in production (HTTP 403 POLICY_DENIED)
+            csv_sha = hashlib.sha256(csv_bytes).hexdigest()
             non_asr_rejected_code = ""
             non_asr_status = 0
-            u_txt = client.post(
+            u_csv = client.post(
                 f"{self.base_url}/v1/multimodal/uploads",
                 headers=self._headers(self.token_a),
                 json={
-                    "fileName": "sample_text.txt",
-                    "declaredMediaType": "text/plain",
-                    "byteLength": len(txt_bytes),
-                    "sha256": txt_sha,
-                    "idempotencyKey": f"r12-txt-{self.run_id}",
+                    "fileName": "sample_non_asr.csv",
+                    "declaredMediaType": "text/csv",
+                    "byteLength": len(csv_bytes),
+                    "sha256": csv_sha,
+                    "idempotencyKey": f"r12-csv-{self.run_id}",
                 },
             )
-            if u_txt.status_code != 201:
-                non_asr_status = u_txt.status_code
-                non_asr_rejected_code = u_txt.text
+            if u_csv.status_code != 201:
+                non_asr_status = u_csv.status_code
+                non_asr_rejected_code = u_csv.text
             else:
-                txt_up_id = str(u_txt.json()["uploadId"])
+                csv_up_id = str(u_csv.json()["uploadId"])
                 client.put(
-                    f"{self.base_url}/v1/multimodal/uploads/{txt_up_id}/chunks/0",
-                    headers={**self._headers(self.token_a), "X-Chunk-Sha256": txt_sha},
-                    content=txt_bytes,
+                    f"{self.base_url}/v1/multimodal/uploads/{csv_up_id}/chunks/0",
+                    headers={**self._headers(self.token_a), "X-Chunk-Sha256": csv_sha},
+                    content=csv_bytes,
                 )
-                txt_comp = client.post(
-                    f"{self.base_url}/v1/multimodal/uploads/{txt_up_id}/complete",
+                csv_comp = client.post(
+                    f"{self.base_url}/v1/multimodal/uploads/{csv_up_id}/complete",
                     headers=self._headers(self.token_a),
                 )
-                if txt_comp.status_code != 200:
-                    non_asr_status = txt_comp.status_code
-                    non_asr_rejected_code = txt_comp.text
+                if csv_comp.status_code != 200:
+                    non_asr_status = csv_comp.status_code
+                    non_asr_rejected_code = csv_comp.text
                 else:
-                    txt_art_id = str(txt_comp.json()["artifactId"])
-                    txt_job = client.post(
-                        f"{self.base_url}/v1/multimodal/artifacts/{txt_art_id}/jobs",
+                    csv_art_id = str(csv_comp.json()["artifactId"])
+                    csv_job = client.post(
+                        f"{self.base_url}/v1/multimodal/artifacts/{csv_art_id}/jobs",
                         headers=self._headers(self.token_a),
                         json={
-                            "requestedFields": ["summary"],
+                            "requestedFields": ["amount"],
                             "allowLocalOcr": False,
-                            "idempotencyKey": f"r12-txt-parse-{self.run_id}",
+                            "idempotencyKey": f"r12-csv-parse-{self.run_id}",
                         },
                     )
-                    if txt_job.status_code != 202:
-                        non_asr_status = txt_job.status_code
-                        non_asr_rejected_code = txt_job.text
+                    if csv_job.status_code != 202:
+                        non_asr_status = csv_job.status_code
+                        non_asr_rejected_code = csv_job.text
                     else:
-                        txt_run = client.post(
-                            f"{self.base_url}/v1/multimodal/jobs/{txt_job.json()['id']}/run",
+                        csv_run = client.post(
+                            f"{self.base_url}/v1/multimodal/jobs/{csv_job.json()['id']}/run",
                             headers=self._headers(self.token_a),
                         )
-                        non_asr_status = txt_run.status_code
-                        non_asr_rejected_code = txt_run.text
+                        non_asr_status = csv_run.status_code
+                        non_asr_rejected_code = csv_run.text
 
-            if non_asr_status != 403 or (
-                "POLICY_DENIED" not in non_asr_rejected_code
-                and "MMI_PRODUCTION_NON_ASR_DISABLED" not in non_asr_rejected_code
-            ):
+            if non_asr_status != 403 or "POLICY_DENIED" not in non_asr_rejected_code:
                 raise RuntimeError(
-                    f"Expected HTTP 403 POLICY_DENIED / MMI_PRODUCTION_NON_ASR_DISABLED for .txt in production, "
+                    f"Expected HTTP 403 POLICY_DENIED for sample_non_asr.csv in production, "
                     f"got HTTP {non_asr_status}: {non_asr_rejected_code}"
                 )
 
         return {
             "audioArtifactId": artifact_id,
             "audioParseJobId": mmi_job_id,
-            "audioParseStatus": run_resp.json().get("status"),
-            "contextKeys": sorted(ctx_resp.json().keys()),
+            "audioParseStatus": run_data.get("status"),
+            "contextChunkCount": len(chunks),
+            "contextKeys": sorted(ctx_data.keys()),
             "nonAsrRejectedStatus": non_asr_status,
-            "nonAsrRejectedCode": "MMI_PRODUCTION_NON_ASR_DISABLED",
+            "nonAsrRejectedCode": "POLICY_DENIED",
         }
 
     def step_10_cross_tenant_access_denial(self) -> dict[str, Any]:

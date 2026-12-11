@@ -228,7 +228,10 @@ class RemoteAsrClient:
 
     async def _best_effort_abort(self, upload_id: str) -> None:
         try:
-            await self._call("asr.upload_abort", {"upload_id": upload_id})
+            await asyncio.wait_for(
+                self._call("asr.upload_abort", {"upload_id": upload_id}),
+                timeout=5.0,
+            )
         except Exception:
             pass
 

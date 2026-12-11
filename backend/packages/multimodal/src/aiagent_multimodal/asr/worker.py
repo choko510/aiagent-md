@@ -527,7 +527,9 @@ class AsrWorkerRuntime:
         with self._state_lock:
             for snap in self._job_journal.list_jobs():
                 job_id = str(snap.get("job_id", "")).strip()
-                if not job_id:
+                tenant_id = str(snap.get("tenant_id", "")).strip()
+                user_id = str(snap.get("user_id", "")).strip()
+                if not job_id or not tenant_id or not user_id:
                     continue
                 try:
                     state = AsrJobState(str(snap.get("state", "failed")))
@@ -539,8 +541,8 @@ class AsrWorkerRuntime:
                 )
                 entry = _WorkerJobEntry(
                     job_id=job_id,
-                    tenant_id=str(snap.get("tenant_id", "")),
-                    user_id=str(snap.get("user_id", "")),
+                    tenant_id=tenant_id,
+                    user_id=user_id,
                     state=state,
                     cancel_token=CancellationToken(),
                     created_at=now_mono,
@@ -973,8 +975,12 @@ class AsrWorkerRuntime:
         self._ensure_accepting()
         filename = str(body.get("filename", "upload.wav"))
         total_bytes = int(body.get("total_bytes", 0))
-        tenant_id = str(body.get("tenant_id", ""))
-        user_id = str(body.get("user_id", ""))
+        tenant_id = str(body.get("tenant_id", "")).strip()
+        user_id = str(body.get("user_id", "")).strip()
+        if not tenant_id or not user_id:
+            raise _to_rpc_error(
+                AsrError(AsrErrorCode.PERMISSION_DENIED, "Authenticated tenant_id and user_id are required")
+            )
 
         if total_bytes < 0 or total_bytes > self._config.max_input_bytes:
             raise _to_rpc_error(
@@ -1131,8 +1137,12 @@ class AsrWorkerRuntime:
         self._prune_expired_jobs()
 
         upload_id = str(body.get("upload_id", ""))
-        tenant_id = str(body.get("tenant_id", ""))
-        user_id = str(body.get("user_id", ""))
+        tenant_id = str(body.get("tenant_id", "")).strip()
+        user_id = str(body.get("user_id", "")).strip()
+        if not tenant_id or not user_id:
+            raise _to_rpc_error(
+                AsrError(AsrErrorCode.PERMISSION_DENIED, "Authenticated tenant_id and user_id are required")
+            )
         language = str(body.get("language", "ja"))
         raw_mode = body.get("decoding_mode")
         decoding_mode = AsrDecodingMode(str(raw_mode)) if raw_mode else None
@@ -1167,10 +1177,13 @@ class AsrWorkerRuntime:
         if existing is not None:
             if dup_session is not None:
                 async with dup_session.lock:
+                    should_cleanup = False
                     with self._state_lock:
-                        if dup_session.state is _UploadState.OPEN:
+                        if self._uploads.get(upload_id) is dup_session and dup_session.state is _UploadState.OPEN:
                             dup_session.state = _UploadState.ABORTED
-                    self._cleanup_upload(upload_id)
+                            should_cleanup = True
+                    if should_cleanup:
+                        self._cleanup_upload(upload_id)
             return {
                 "job_id": existing.job_id,
                 "state": existing.state.value,
@@ -1181,6 +1194,8 @@ class AsrWorkerRuntime:
             raise _to_rpc_error(AsrError(AsrErrorCode.INVALID_AUDIO, "Unknown or already-submitted upload"))
 
         async with session.lock:
+            raced_existing: _WorkerJobEntry | None = None
+            should_cleanup_raced = False
             with self._state_lock:
                 active_session = self._uploads.get(upload_id)
                 if active_session is not session or session.state is not _UploadState.OPEN:
@@ -1188,40 +1203,56 @@ class AsrWorkerRuntime:
                 if session.tenant_id != tenant_id or session.user_id != user_id:
                     raise _to_rpc_error(AsrError(AsrErrorCode.PERMISSION_DENIED, "Upload ownership mismatch"))
 
-                try:
-                    self._admission.acquire_job(tenant_id, user_id)
-                except AsrError as exc:
-                    raise _to_rpc_error(exc) from exc
+                if idempotency_key is not None:
+                    raced_id = self._idempotency_map.get((tenant_id, user_id, idempotency_key))
+                    if raced_id is not None and raced_id in self._jobs:
+                        raced_existing = self._jobs[raced_id]
+                        session.state = _UploadState.ABORTED
+                        should_cleanup_raced = True
 
-                try:
-                    session.state = _UploadState.COMMITTED
-                    spool_path = session.path
+                if raced_existing is None:
+                    try:
+                        self._admission.acquire_job(tenant_id, user_id)
+                    except AsrError as exc:
+                        raise _to_rpc_error(exc) from exc
 
-                    job_id = f"job-{uuid.uuid4().hex[:16]}"
-                    cancel_token = CancellationToken()
-                    entry = _WorkerJobEntry(
-                        job_id=job_id,
-                        tenant_id=tenant_id,
-                        user_id=user_id,
-                        state=AsrJobState.ACCEPTED,
-                        cancel_token=cancel_token,
-                        progress={
-                            "state": AsrJobState.ACCEPTED.value,
-                            "processedSeconds": 0.0,
-                            "totalAudioSeconds": None,
-                            "processedSegments": 0,
-                            "totalSegments": None,
-                            "progressPct": 0.0,
-                            "message": "accepted",
-                        },
-                        idempotency_key=idempotency_key,
-                    )
-                    self._jobs[job_id] = entry
-                    if idempotency_key is not None:
-                        self._idempotency_map[(tenant_id, user_id, idempotency_key)] = job_id
-                except Exception:
-                    self._admission.release_job(tenant_id, user_id)
-                    raise
+                    try:
+                        session.state = _UploadState.COMMITTED
+                        spool_path = session.path
+
+                        job_id = f"job-{uuid.uuid4().hex[:16]}"
+                        cancel_token = CancellationToken()
+                        entry = _WorkerJobEntry(
+                            job_id=job_id,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            state=AsrJobState.ACCEPTED,
+                            cancel_token=cancel_token,
+                            progress={
+                                "state": AsrJobState.ACCEPTED.value,
+                                "processedSeconds": 0.0,
+                                "totalAudioSeconds": None,
+                                "processedSegments": 0,
+                                "totalSegments": None,
+                                "progressPct": 0.0,
+                                "message": "accepted",
+                            },
+                            idempotency_key=idempotency_key,
+                        )
+                        self._jobs[job_id] = entry
+                        if idempotency_key is not None:
+                            self._idempotency_map[(tenant_id, user_id, idempotency_key)] = job_id
+                    except Exception:
+                        self._admission.release_job(tenant_id, user_id)
+                        raise
+            if raced_existing is not None:
+                if should_cleanup_raced:
+                    self._cleanup_upload(upload_id)
+                return {
+                    "job_id": raced_existing.job_id,
+                    "state": raced_existing.state.value,
+                    "worker_pid": os.getpid(),
+                }
         self._persist_job_entry(entry)
 
         def _on_progress(prog: TranscriptionProgress) -> None:
@@ -1329,7 +1360,11 @@ class AsrWorkerRuntime:
                     if isinstance(tx_payload, dict) and isinstance(tx_payload.get("segments"), list)
                     else 0
                 )
-                raw_dur = tx_payload.get("duration_seconds") if isinstance(tx_payload, dict) else None
+                raw_dur = (
+                    tx_payload.get("duration_seconds")
+                    if isinstance(tx_payload, dict)
+                    else serialized.get("duration_seconds")
+                )
                 final_dur: float | None = (
                     round(float(raw_dur), 3) if isinstance(raw_dur, (int, float)) and float(raw_dur) > 0.0 else None
                 )
@@ -1404,8 +1439,12 @@ class AsrWorkerRuntime:
     async def _rpc_get_job(self, _caller: str, body: dict[str, Any]) -> dict[str, Any]:
         self._prune_expired_jobs()
         job_id = str(body.get("job_id", ""))
-        tenant_id = str(body.get("tenant_id", ""))
-        user_id = str(body.get("user_id", ""))
+        tenant_id = str(body.get("tenant_id", "")).strip()
+        user_id = str(body.get("user_id", "")).strip()
+        if not tenant_id or not user_id:
+            raise _to_rpc_error(
+                AsrError(AsrErrorCode.PERMISSION_DENIED, "Authenticated tenant_id and user_id are required")
+            )
 
         with self._state_lock:
             entry = self._jobs.get(job_id)
@@ -1425,8 +1464,12 @@ class AsrWorkerRuntime:
 
     async def _rpc_cancel_job(self, _caller: str, body: dict[str, Any]) -> dict[str, Any]:
         job_id = str(body.get("job_id", ""))
-        tenant_id = str(body.get("tenant_id", ""))
-        user_id = str(body.get("user_id", ""))
+        tenant_id = str(body.get("tenant_id", "")).strip()
+        user_id = str(body.get("user_id", "")).strip()
+        if not tenant_id or not user_id:
+            raise _to_rpc_error(
+                AsrError(AsrErrorCode.PERMISSION_DENIED, "Authenticated tenant_id and user_id are required")
+            )
 
         with self._state_lock:
             entry = self._jobs.get(job_id)

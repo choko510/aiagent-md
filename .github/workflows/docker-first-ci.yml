@@ -218,8 +218,8 @@ jobs:
           key: asr-models-kanaria-v1.0-int8-silero-v6.3
       - name: Prepare SHA-256 verified models, ephemeral HMAC keys, and Japanese WAV fixture
         run: |
-          mkdir -p /tmp/asr-model-cache /tmp/asr-e2e/secrets
-          sudo chown -R 10001:10001 /tmp/asr-model-cache
+          mkdir -p /tmp/asr-model-cache /tmp/asr-e2e/secrets /tmp/asr-e2e/state
+          sudo chown -R 10001:10001 /tmp/asr-model-cache /tmp/asr-e2e/state
           docker run --rm \
             -v /tmp/asr-model-cache:/var/lib/aiagent/asr-models:rw \
             --entrypoint python aiagent/asr:ci -c "
@@ -253,7 +253,8 @@ jobs:
             --security-opt=no-new-privileges:true \
             --tmpfs /tmp:size=64m,mode=1777 \
             --tmpfs /var/lib/aiagent/asr-spool:size=128m,mode=0750,uid=10001,gid=10001 \
-            -v /tmp/asr-model-cache:/var/lib/aiagent/asr-models:rw \
+            -v /tmp/asr-model-cache:/var/lib/aiagent/asr-models:ro \
+            -v /tmp/asr-e2e/state:/var/lib/aiagent/asr-state:rw \
             -v /tmp/asr-e2e/secrets/asr_worker_rpc_keys:/run/secrets/asr_worker_rpc_keys:ro \
             -e AIAGENT_ASR_ENABLED=1 \
             -e AIAGENT_ASR_OFFLINE_MODE=1 \
@@ -261,7 +262,8 @@ jobs:
             -e AIAGENT_ASR_ENCODER_THREADS=1 \
             -e AIAGENT_ASR_MAX_CONCURRENCY=1 \
             -e AIAGENT_ASR_WORKER_RPC_KEYS_FILE=/run/secrets/asr_worker_rpc_keys \
-            -e AIAGENT_ASR_CONFIG_STATE_PATH=/var/lib/aiagent/asr-models/runtime-config.json \
+            -e AIAGENT_ASR_CONFIG_STATE_PATH=/var/lib/aiagent/asr-state/runtime-config.json \
+            -e AIAGENT_ASR_JOB_JOURNAL_PATH=/var/lib/aiagent/asr-state/asr-job-journal.json \
             aiagent/asr:ci
           for i in $(seq 1 30); do
             status=$(docker inspect -f '{{.State.Health.Status}}' asr-e2e-worker 2>/dev/null || echo starting)
@@ -276,7 +278,7 @@ jobs:
         run: |
           run_api_probe() {
             phase="$1"
-            docker run --rm \
+            docker run --rm -i \
               --network asr-e2e-net \
               --read-only \
               --cap-drop=ALL \
@@ -316,14 +318,14 @@ jobs:
                   if phase == "online":
                       bad_raw = RpcClient(endpoint, "api", b"\x00" * 32, timeout_s=10.0)
                       try:
-                          bad_raw.call("asr.health", {})
+                          await bad_raw.call("asr.health", {})
                           raise AssertionError("Unauthenticated RPC call unexpectedly succeeded")
                       except RpcAuthError:
                           print("[e2e] Unauthenticated RPC rejected with RpcAuthError")
 
                       health = await client.health()
                       assert health.get("status") == "ready", f"Unexpected worker health: {health}"
-                      assert health.get("pid") != os.getpid(), "Worker must run in a separate PID"
+                      assert isinstance(health.get("pid"), int) and health["pid"] > 0, f"Invalid worker pid: {health}"
                       print("[e2e] Worker health:", json.dumps(health))
 
                       job = await client.transcribe_sync(

@@ -81,6 +81,10 @@ _REQUIRED_PART: Final[dict[str, str]] = {
     "xlsx": "xl/workbook.xml",
     "pptx": "ppt/presentation.xml",
 }
+_ASR_ONLY_FORMATS: Final[frozenset[str]] = frozenset({"wav", "mp3", "m4a", "flac", "ogg", "webm", "mp4", "mkv", "mov"})
+_ASR_ONLY_DENIED_MSG: Final[str] = (
+    "MMI_PRODUCTION_NON_ASR_DISABLED: only isolated ASR audio/video ingestion is enabled in production"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,17 +116,23 @@ class Detection:
         return self.format in {"csv", "tsv"}
 
 
-def detect(data: bytes, declared: DeclaredInput, limits: MmiLimits) -> Detection:
+def detect(data: bytes, declared: DeclaredInput, limits: MmiLimits, *, asr_only: bool = False) -> Detection:
     if not data:
         raise MmiError("MAX_INPUT", "empty file")
     extension = declared.extension()
     if extension in _ACTIVE_EXTENSION:
+        if asr_only:
+            raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
         raise MmiError(_ACTIVE_EXTENSION[extension], "macro-enabled or legacy Office format is not parsed")
     hint = (declared.format_hint or "").strip().lower() or None
     if hint is not None and hint not in FORMATS:
         raise MmiError("UNSUPPORTED_FORMAT", "unsupported format hint")
+    if asr_only and hint is not None and hint not in _ASR_ONLY_FORMATS:
+        raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
 
-    magic, zip_names = _sniff(data, limits)
+    magic, zip_names = _sniff(data, limits, asr_only=asr_only)
+    if asr_only and magic not in _ASR_ONLY_FORMATS:
+        raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
     evidence: list[str] = [f"magic={magic}"]
     if magic == "zip":
         actual = _classify_ooxml(data, zip_names, limits)
@@ -163,16 +173,24 @@ def detect(data: bytes, declared: DeclaredInput, limits: MmiLimits) -> Detection
     return Detection(format=actual, mime=_mime_for(actual), evidence=tuple(evidence))
 
 
-def _sniff(data: bytes, limits: MmiLimits) -> tuple[str, tuple[str, ...]]:
+def _sniff(data: bytes, limits: MmiLimits, *, asr_only: bool = False) -> tuple[str, tuple[str, ...]]:
     head = data[:4096]
     if head.startswith(b"%PDF-"):
+        if asr_only:
+            raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
         return "pdf", ()
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        if asr_only:
+            raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
         return "png", ()
     if head.startswith(b"\xff\xd8\xff"):
+        if asr_only:
+            raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
         return "jpeg", ()
     if head.startswith(b"RIFF") and len(head) >= 12:
         if head[8:12] == b"WEBP":
+            if asr_only:
+                raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
             return "webp", ()
         if head[8:12] == b"WAVE":
             return "wav", ()
@@ -196,9 +214,15 @@ def _sniff(data: bytes, limits: MmiLimits) -> tuple[str, tuple[str, ...]]:
             return "webm", ()
         return "mkv", ()
     if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        if asr_only:
+            raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
         return "zip", entry_names(data, limits)
     if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        if asr_only:
+            raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
         raise MmiError("UNSUPPORTED_FORMAT", "legacy OLE compound document is not parsed")
+    if asr_only:
+        raise MmiError("POLICY_DENIED", _ASR_ONLY_DENIED_MSG, http_status=403)
     return "text", ()
 
 
