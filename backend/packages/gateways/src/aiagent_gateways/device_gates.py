@@ -252,7 +252,7 @@ def _derive_ed25519_public_key(seed_32: bytes) -> bytes:
         sk = Ed25519PrivateKey.from_private_bytes(seed_32)
         return sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     except ImportError:
-        from nacl.signing import SigningKey
+        from nacl.signing import SigningKey  # type: ignore[import-not-found]
 
         return bytes(SigningKey(seed_32).verify_key)
 

@@ -75,7 +75,7 @@ def validate_ed25519_public_key(public_key: bytes) -> bool:
     if not isinstance(public_key, bytes) or len(public_key) != 32 or public_key in _FORBIDDEN_ED25519_POINTS:
         return False
     try:
-        from nacl.bindings import crypto_core_ed25519_is_valid_point
+        from nacl.bindings import crypto_core_ed25519_is_valid_point  # type: ignore[import-not-found]
 
         mixed_order = bytes([0x95]) + bytes([0x99]) * 31
         if crypto_core_ed25519_is_valid_point(bytes(32)) or crypto_core_ed25519_is_valid_point(mixed_order):
@@ -169,8 +169,8 @@ def _verify_ed25519_pop(public_key: bytes, message: bytes, signature: bytes) -> 
     if len(signature) != 64 or not validate_ed25519_public_key(public_key):
         return False
     try:
-        from nacl.exceptions import BadSignatureError, CryptoError
-        from nacl.signing import VerifyKey
+        from nacl.exceptions import BadSignatureError, CryptoError  # type: ignore[import-not-found]
+        from nacl.signing import VerifyKey  # type: ignore[import-not-found]
 
         try:
             VerifyKey(public_key).verify(message, signature)

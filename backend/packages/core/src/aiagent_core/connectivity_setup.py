@@ -289,9 +289,10 @@ def run_connectivity_diagnostics(
             with socket.create_connection((host, port), timeout=timeout_s) as sock:
                 with ctx.wrap_socket(sock, server_hostname=host) as ssock:
                     cert = ssock.getpeercert()
+                    cipher_info = ssock.cipher()
                     report["tls"] = {
                         "ok": True,
-                        "cipher": ssock.cipher()[0] if ssock.cipher() else None,
+                        "cipher": cipher_info[0] if cipher_info is not None else None,
                         "version": ssock.version(),
                         "notAfter": cert.get("notAfter") if cert else None,
                     }

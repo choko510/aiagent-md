@@ -31,7 +31,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -516,8 +516,8 @@ class SlidingWindowRateLimiter:
                     # Table saturated exclusively by active offending keys (high-cardinality IP flood): fail closed.
                     return False, max(1, int(self._window_s))
 
-            q: deque[float] = deque([ts])
-            self._buckets[key] = q
+            new_bucket: deque[float] = deque([ts])
+            self._buckets[key] = new_bucket
             return True, 0
 
     def reset(self) -> None:
@@ -678,9 +678,9 @@ class ConnectivityASGIMiddleware:
 
     async def __call__(
         self,
-        scope: dict[str, Any],
-        receive: Callable[[], Awaitable[dict[str, Any]]],
-        send: Callable[[dict[str, Any]], Awaitable[None]],
+        scope: MutableMapping[str, Any],
+        receive: Callable[[], Awaitable[MutableMapping[str, Any]]],
+        send: Callable[[MutableMapping[str, Any]], Awaitable[None]],
     ) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
@@ -728,7 +728,7 @@ class ConnectivityASGIMiddleware:
         response_started = False
         payload_too_large = False
 
-        async def bounded_receive() -> dict[str, Any]:
+        async def bounded_receive() -> MutableMapping[str, Any]:
             nonlocal received_bytes, payload_too_large
             message = await receive()
             if message.get("type") == "http.request":
@@ -739,7 +739,7 @@ class ConnectivityASGIMiddleware:
                     raise _PayloadTooLargeError(max_bytes)
             return message
 
-        async def tracking_send(message: dict[str, Any]) -> None:
+        async def tracking_send(message: MutableMapping[str, Any]) -> None:
             nonlocal response_started
             if payload_too_large and not response_started:
                 # Suppress inner framework fallback responses (e.g., FastAPI body-parser 400)
