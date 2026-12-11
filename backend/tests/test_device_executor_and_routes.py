@@ -1,4 +1,3 @@
-
 """Unit tests for AI-03 local device executor, Ed25519 grant/permit signing, and /v1/devices routes."""
 
 from __future__ import annotations

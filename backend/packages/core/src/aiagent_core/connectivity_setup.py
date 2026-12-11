@@ -116,9 +116,7 @@ def normalize_public_origin(raw: str | None) -> str | None:
 
 def validate_connectivity_config(cfg: ConnectivityConfig) -> ConnectivityConfig:
     if cfg.ingressMode not in VALID_INGRESS_MODES:
-        raise ConnectivityConfigError(
-            f"invalid ingressMode {cfg.ingressMode!r}; expected one of {VALID_INGRESS_MODES}"
-        )
+        raise ConnectivityConfigError(f"invalid ingressMode {cfg.ingressMode!r}; expected one of {VALID_INGRESS_MODES}")
     cfg.publicOrigin = normalize_public_origin(cfg.publicOrigin)
     if cfg.ingressMode == "local_only":
         cfg.externalExposureEnabled = False
@@ -330,7 +328,5 @@ def run_connectivity_diagnostics(
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
         report["http"] = {"ok": False, "error": str(exc)}
 
-    report["overallOk"] = bool(
-        report["dns"].get("ok") and report["tls"].get("ok") and report["http"].get("ok")
-    )
+    report["overallOk"] = bool(report["dns"].get("ok") and report["tls"].get("ok") and report["http"].get("ok"))
     return report

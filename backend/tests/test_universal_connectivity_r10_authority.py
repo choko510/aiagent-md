@@ -115,7 +115,9 @@ def test_r10_02_signing_key_resolver_negative_and_format_cases(tmp_path: Path) -
     legacy_seed = secrets.token_bytes(32).hex()
     with pytest.raises(SigningKeyConfigError, match="DEVICE_CONTROL_SIGNING_KEY_REQUIRED"):
         resolve_control_signing_key(env={"AIAGENT_DEVICE_AUTHORITY_SIGNING_KEY": legacy_seed}, required=True)
-    assert resolve_control_signing_key(env={"AIAGENT_DEVICE_AUTHORITY_SIGNING_KEY": legacy_seed}, required=False) is None
+    assert (
+        resolve_control_signing_key(env={"AIAGENT_DEVICE_AUTHORITY_SIGNING_KEY": legacy_seed}, required=False) is None
+    )
 
     # Corrupt hex / wrong length / invalid PEM -> never leak secret material in exception message
     corrupt_secret = "deadbeef" * 3 + "zzzz"
@@ -136,7 +138,9 @@ def test_r10_02_signing_key_resolver_negative_and_format_cases(tmp_path: Path) -
 
     # Valid 64-byte NaCl key -> accepted and repr hides seed
     good_nacl_hex = (bytes(sk) + bytes(sk.verify_key)).hex()
-    resolved_nacl = resolve_control_signing_key(env={"AIAGENT_DEVICE_CONTROL_SIGNING_KEY": good_nacl_hex}, required=True)
+    resolved_nacl = resolve_control_signing_key(
+        env={"AIAGENT_DEVICE_CONTROL_SIGNING_KEY": good_nacl_hex}, required=True
+    )
     assert resolved_nacl is not None
     assert resolved_nacl.public_key_bytes == bytes(sk.verify_key)
     assert bytes(sk).hex() not in repr(resolved_nacl)
@@ -206,7 +210,9 @@ def test_r10_02_device_executor_and_executors_production_signing_enforcement(
     monkeypatch.setenv("AIAGENT_DEVICE_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "tcp:127.0.0.1:7104")
-    monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEYS", f"tool_gateway={rpc_key.hex()},api={secrets.token_bytes(32).hex()}")
+    monkeypatch.setenv(
+        "AIAGENT_DEVICE_GATEWAY_RPC_KEYS", f"tool_gateway={rpc_key.hex()},api={secrets.token_bytes(32).hex()}"
+    )
     monkeypatch.setenv("AIAGENT_DEVICE_TRUSTED_EDGE_PROXY", "1")
     monkeypatch.setenv("AIAGENT_TRUSTED_PROXY_CIDRS", "127.0.0.1/32")
 
@@ -595,7 +601,16 @@ def test_r10_05_recursive_sanitize_audit_fields() -> None:
     assert clean["config"]["safe_flag"] is True
 
     serialized = json.dumps(clean)
-    for leaked in ("super-secret-jwt", "sid=abc123", "aa" * 32, "bb" * 32, "cc" * 32, "dd" * 64, "sk-live-123", "hunter2"):
+    for leaked in (
+        "super-secret-jwt",
+        "sid=abc123",
+        "aa" * 32,
+        "bb" * 32,
+        "cc" * 32,
+        "dd" * 64,
+        "sk-live-123",
+        "hunter2",
+    ):
         assert leaked not in serialized
 
 
@@ -635,7 +650,9 @@ def test_r10_05_real_postgres_pairing_pop_replay_and_persistent_lockout(
     client = TestClient(app)
 
     # 1. Valid Ed25519 PoP pairing flow -> CONSUMED + replay rejected
-    r_start = client.post("/v1/devices/pair/start", json={"displayName": "PgLaptop", "origin": "https://device.example"})
+    r_start = client.post(
+        "/v1/devices/pair/start", json={"displayName": "PgLaptop", "origin": "https://device.example"}
+    )
     assert r_start.status_code == 200
     start = r_start.json()
     pid = start["pairingId"]

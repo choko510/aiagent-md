@@ -5843,10 +5843,17 @@ def main(argv: list[str] | None = None) -> int:
                         ingressMode=mode_val,
                         externalExposureEnabled=(mode_val != "local_only"),
                         bindHost=existing_conn.bindHost if existing_conn else "127.0.0.1",
-                        publicOrigin=args.public_origin if args.public_origin is not None else (existing_conn.publicOrigin if existing_conn else None),
+                        publicOrigin=args.public_origin
+                        if args.public_origin is not None
+                        else (existing_conn.publicOrigin if existing_conn else None),
                     )
                     connectivity_setup.save_connectivity_config_with_rollback(compose_dir, new_conn)
-                elif bool(args.interactive) and not bool(args.non_interactive) and sys.stdin.isatty() and existing_conn is None:
+                elif (
+                    bool(args.interactive)
+                    and not bool(args.non_interactive)
+                    and sys.stdin.isatty()
+                    and existing_conn is None
+                ):
                     chosen = connectivity_setup.interactive_connectivity_prompt(existing_conn)
                     connectivity_setup.save_connectivity_config_with_rollback(compose_dir, chosen)
                 elif existing_conn is None:
@@ -5903,22 +5910,36 @@ def main(argv: list[str] | None = None) -> int:
                 if args.dry_run:
                     out = {"kind": "ops_connectivity_unpublish", "dryRun": True, "ingressMode": "local_only"}
                 else:
-                    out = {"kind": "ops_connectivity_unpublish", **connectivity_setup.unpublish_connectivity(compose_dir)}
+                    out = {
+                        "kind": "ops_connectivity_unpublish",
+                        **connectivity_setup.unpublish_connectivity(compose_dir),
+                    }
             else:  # setup
-                if bool(args.interactive) and not bool(args.non_interactive) and sys.stdin.isatty() and args.ingress is None:
+                if (
+                    bool(args.interactive)
+                    and not bool(args.non_interactive)
+                    and sys.stdin.isatty()
+                    and args.ingress is None
+                ):
                     cfg = connectivity_setup.interactive_connectivity_prompt(existing_conn)
                 else:
                     mode_val = args.ingress or (existing_conn.ingressMode if existing_conn else "local_only")
                     cidrs_val = (
                         [c.strip() for c in args.trusted_proxy_cidrs.split(",") if c.strip()]
                         if args.trusted_proxy_cidrs is not None
-                        else (existing_conn.trustedProxyCidrs if existing_conn else connectivity_setup.ConnectivityConfig().trustedProxyCidrs)
+                        else (
+                            existing_conn.trustedProxyCidrs
+                            if existing_conn
+                            else connectivity_setup.ConnectivityConfig().trustedProxyCidrs
+                        )
                     )
                     cfg = connectivity_setup.ConnectivityConfig(
                         ingressMode=mode_val,
                         externalExposureEnabled=(mode_val != "local_only"),
                         bindHost=args.bind_host,
-                        publicOrigin=args.public_origin if args.public_origin is not None else (existing_conn.publicOrigin if existing_conn else None),
+                        publicOrigin=args.public_origin
+                        if args.public_origin is not None
+                        else (existing_conn.publicOrigin if existing_conn else None),
                         trustedProxyCidrs=cidrs_val,
                         deviceGatewayEnabled=bool(args.enable_device_gateway),
                     )
@@ -5926,7 +5947,10 @@ def main(argv: list[str] | None = None) -> int:
                     validated = connectivity_setup.validate_connectivity_config(cfg)
                     out = {"kind": "ops_connectivity_setup", "dryRun": True, "config": validated.to_dict()}
                 else:
-                    out = {"kind": "ops_connectivity_setup", **connectivity_setup.save_connectivity_config_with_rollback(compose_dir, cfg)}
+                    out = {
+                        "kind": "ops_connectivity_setup",
+                        **connectivity_setup.save_connectivity_config_with_rollback(compose_dir, cfg),
+                    }
         elif args.cmd == "doctor":
             out = doctor(paths, profile=prof, owner_dsn=dsn, min_disk_bytes=int(args.min_disk_gb * (1024**3)))
             if saved_state is not None:

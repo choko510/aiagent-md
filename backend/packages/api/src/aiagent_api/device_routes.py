@@ -7,7 +7,6 @@ always fail closed with 404. Real device driver execution remains default-OFF un
 `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1` and verified in non-production or attested.
 """
 
-
 import asyncio
 import concurrent.futures
 import hashlib

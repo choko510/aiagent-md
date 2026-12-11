@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+pytest.importorskip("aiagent_api")
 from aiagent_api.device_routes import build_device_router
 from aiagent_core.commands import Scope
 from aiagent_domain import uuid7
@@ -190,9 +192,7 @@ class _InMemoryDeviceStore:
         if sess is not None:
             sess["valid"] = False
 
-    def challenge(
-        self, tenant: str, owner: str, identity_id: uuid.UUID, channel: ConnectionChannel
-    ) -> Challenge:
+    def challenge(self, tenant: str, owner: str, identity_id: uuid.UUID, channel: ConnectionChannel) -> Challenge:
         if not channel._bind(tenant, owner, identity_id) or not channel._consume_challenge_budget():
             raise ConnectionRejected()
         rec = self._identities.get((tenant, owner, identity_id))
@@ -483,6 +483,7 @@ def test_r6_all_gates_met_production_activation_capabilities_and_healthz_readyz(
         )
         await srv.start()
         try:
+
             async def _http_get(path: str) -> tuple[int, dict[str, Any]]:
                 r, w = await asyncio.open_connection("127.0.0.1", srv.health_port)
                 w.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii"))
@@ -709,14 +710,10 @@ def test_r6_trusted_edge_hop_vs_untrusted_plain_ws_and_auth_security(
                     signing_key=sk_a,
                     binding_digest=binding_a,
                 )
+
                 def _hb_frame(g: int, seq: int) -> str:
                     hb_msg = (
-                        HEARTBEAT_DOMAIN
-                        + binding_a
-                        + pub
-                        + chan_digest
-                        + g.to_bytes(8, "big")
-                        + seq.to_bytes(8, "big")
+                        HEARTBEAT_DOMAIN + binding_a + pub + chan_digest + g.to_bytes(8, "big") + seq.to_bytes(8, "big")
                     )
                     hb_sig = sk_a.sign(hb_msg).signature
                     return json.dumps(
@@ -876,11 +873,19 @@ def test_r6_device_executor_fails_closed_when_gateway_down_or_unreachable(
 
         if isinstance(exc, ConnectionRefusedError):
             with pytest.raises(ExecutorFailed, match="DEVICE_GATEWAY_UNAVAILABLE"):
-                asyncio.run(executor.execute(effect_key, {"deviceId": device_id, "operation": "desktop_enumerate_windows"}, None))
+                asyncio.run(
+                    executor.execute(
+                        effect_key, {"deviceId": device_id, "operation": "desktop_enumerate_windows"}, None
+                    )
+                )
             assert statuses[-1][1] == "FAILED"
         else:
             with pytest.raises(ExecutorUnknown, match="DEVICE_GATEWAY_UNREACHABLE"):
-                asyncio.run(executor.execute(effect_key, {"deviceId": device_id, "operation": "desktop_enumerate_windows"}, None))
+                asyncio.run(
+                    executor.execute(
+                        effect_key, {"deviceId": device_id, "operation": "desktop_enumerate_windows"}, None
+                    )
+                )
             assert statuses[-1][1] == "UNKNOWN"
 
     _run_case(ConnectionRefusedError("gateway port closed"))

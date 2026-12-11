@@ -549,15 +549,9 @@ class SQLiteSlidingWindowRateLimiter:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS rate_limit_hits (key TEXT NOT NULL, ts REAL NOT NULL)"
-        )
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_rate_limit_key_ts ON rate_limit_hits (key, ts)"
-        )
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_rate_limit_ts ON rate_limit_hits (ts)"
-        )
+        self._conn.execute("CREATE TABLE IF NOT EXISTS rate_limit_hits (key TEXT NOT NULL, ts REAL NOT NULL)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_key_ts ON rate_limit_hits (key, ts)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_ts ON rate_limit_hits (ts)")
 
     def allow(self, key: str, *, limit: int, now: float | None = None) -> tuple[bool, int]:
         if limit <= 0:
@@ -682,7 +676,12 @@ class ConnectivityASGIMiddleware:
         self._env = env
         self._rate_limiter = rate_limiter or create_rate_limiter(env=env)
 
-    async def __call__(self, scope: dict[str, Any], receive: Callable[[], Awaitable[dict[str, Any]]], send: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return

@@ -471,11 +471,7 @@ class DeviceWss:
         db_bound = False
         try:
             transport_ok, transport_mode = self._is_transport_authenticated(socket)
-            if (
-                not transport_ok
-                or socket.subprotocol != "aiagent-device.v1"
-                or socket.request is None
-            ):
+            if not transport_ok or socket.subprotocol != "aiagent-device.v1" or socket.request is None:
                 emit_audit_log(
                     _LOGGER,
                     "device_wss_transport_rejected",

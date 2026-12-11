@@ -46,9 +46,11 @@ from tests.conftest import PgEnv, drop_database, make_database
 
 def _init_device_gateway_schema(dsn: str) -> None:
     import psycopg
+
     sql_path = Path(__file__).resolve().parents[1] / "device_gateway" / "tests" / "schema.sql"
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(sql_path.read_text(encoding="utf-8"))
+
 
 def _free_port() -> int:
     with socket.socket() as s:
@@ -99,9 +101,7 @@ class _Scope:
 
 
 @pytest.mark.skipif(shutil.which("nginx") is None, reason="nginx not installed")
-def test_r8_real_nginx_tls_pg_api_sse_and_device_gateway_e2e(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_r8_real_nginx_tls_pg_api_sse_and_device_gateway_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Real E2E: PostgreSQL + TLS + Nginx L7 Edge + FastAPI HTTP/SSE + DeviceGateway WSS."""
     if not os.environ.get("AIAGENT_TEST_PG_URL"):
         pytest.skip("AIAGENT_TEST_PG_URL not set")
@@ -265,17 +265,12 @@ http {{
             task_id = task_r.json()["taskId"]
 
             t_sse = time.monotonic()
-            with client.stream(
-                "GET", f"/v1/tasks/{task_id}/events/stream?follow=false"
-            ) as sse_resp:
+            with client.stream("GET", f"/v1/tasks/{task_id}/events/stream?follow=false") as sse_resp:
                 assert sse_resp.status_code == 200
                 assert "text/event-stream" in sse_resp.headers.get("content-type", "")
                 lines = [ln for ln in sse_resp.iter_lines() if ln]
                 sse_first_ms = (time.monotonic() - t_sse) * 1000.0
-                assert any(
-                    ln.startswith("data:") or ln.startswith("event:") or ln.startswith("id:")
-                    for ln in lines
-                )
+                assert any(ln.startswith("data:") or ln.startswith("event:") or ln.startswith("id:") for ln in lines)
 
             # 4. Negative security checks over real Nginx TLS
             spoof_host = client.get("/.well-known/aiagent-md", headers={"Host": "evil.example.com"})
@@ -436,9 +431,7 @@ http {{
         drop_database(env_pg.name)
 
 
-def test_r8_security_negative_suite_23_vectors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_r8_security_negative_suite_23_vectors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 23 security negative vectors (ingress, TLS, device auth, isolation, DoS)."""
     # 1. Host spoof (421)
     monkeypatch.setenv("AIAGENT_PUBLIC_ORIGIN", "https://ai.example.com")
@@ -614,7 +607,16 @@ def test_r8_security_negative_suite_23_vectors(
                     )
                 ).signature
             )
-            dc = ps.attach(boot.tenant_id, boot.owner_user_id, boot.pairing_id, boot.token, pk, binding, sig, local_commitment=commitment)
+            dc = ps.attach(
+                boot.tenant_id,
+                boot.owner_user_id,
+                boot.pairing_id,
+                boot.token,
+                pk,
+                binding,
+                sig,
+                local_commitment=commitment,
+            )
             # 13. Tenant cross-boundary
             with pytest.raises(PairingRejected):
                 ps.approve(s2_other_tenant, boot.pairing_id, dc.code, dc.public_key_sha256, dc.binding_digest)

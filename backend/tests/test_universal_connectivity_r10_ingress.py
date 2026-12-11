@@ -162,8 +162,7 @@ def test_r10_01_rightmost_trusted_hop_and_conflicting_forwarded_headers_fail_clo
         client_host="172.18.0.2",
         headers={
             "forwarded": (
-                'for=1.2.3.4;proto=http;host="spoofed.evil", '
-                'for=198.51.100.7;proto=https;host="ai.example.com"'
+                'for=1.2.3.4;proto=http;host="spoofed.evil", for=198.51.100.7;proto=https;host="ai.example.com"'
             )
         },
     )
@@ -669,7 +668,9 @@ def test_r10_e2e_multihop_nginx_tls_proxy_to_edge_to_api_and_direct_spoofing_blo
     try:
         _wait_for_port(api_port)
         for cfg in (edge_trusted_wrapper, edge_untrusted_wrapper, rp_wrapper):
-            procs.append(subprocess.Popen([nginx_bin, "-c", str(cfg)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            procs.append(
+                subprocess.Popen([nginx_bin, "-c", str(cfg)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            )
         _wait_for_port(edge_port)
         _wait_for_port(edge_untrusted_port)
         _wait_for_port(tls_proxy_port)

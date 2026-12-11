@@ -12,11 +12,9 @@ import asyncio
 import hmac
 import json
 import os
-import sys
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from aiagent_core import config, control
@@ -24,6 +22,7 @@ from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_domain import is_uuid7, sha256_hex, uuid7
 
+from . import device_gates as _GATES
 from .device_dispatch import (
     ActiveDeviceRegistry,
     DeviceAuthoritySigner,
@@ -35,30 +34,6 @@ from .device_dispatch import (
     verify_device_signed_receipt,
 )
 from .executors import Destination, ExecutorFailed, ExecutorUnknown, valid_receipt
-
-
-def _load_gateway_gates() -> Any:
-    try:
-        from device_gateway import gates as gw_gates
-
-        return gw_gates
-    except ImportError:
-        pass
-    try:
-        from backend.device_gateway import gates as gw_gates
-
-        return gw_gates
-    except ImportError:
-        pass
-    backend_dir = str(Path(__file__).resolve().parents[4])
-    if backend_dir not in sys.path:
-        sys.path.insert(0, backend_dir)
-    from device_gateway import gates as gw_gates
-
-    return gw_gates
-
-
-_GATES = _load_gateway_gates()
 
 DeviceProductionGateStatus = _GATES.DeviceProductionGateStatus
 RpcKeyConfigError = _GATES.RpcKeyConfigError

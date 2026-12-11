@@ -419,17 +419,15 @@ def evaluate_device_production_gates(
     device_enabled = is_truthy(e.get("AIAGENT_DEVICE_ENABLED", "0"))
     real_drivers_enabled = is_truthy(e.get("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "0"))
 
-    endpoint_val = rpc_endpoint_override if rpc_endpoint_override is not None else e.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT")
+    endpoint_val = (
+        rpc_endpoint_override if rpc_endpoint_override is not None else e.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT")
+    )
     gateway_endpoint_valid = is_valid_gateway_endpoint(endpoint_val)
 
     required_rpc_callers = {"tool_gateway", "api"}
     if rpc_keys_override is not None:
-        gateway_rpc_key_valid = (
-            required_rpc_callers.issubset(rpc_keys_override.keys())
-            and all(
-                k in ALLOWED_RPC_CALLERS and isinstance(v, bytes) and len(v) >= 32
-                for k, v in rpc_keys_override.items()
-            )
+        gateway_rpc_key_valid = required_rpc_callers.issubset(rpc_keys_override.keys()) and all(
+            k in ALLOWED_RPC_CALLERS and isinstance(v, bytes) and len(v) >= 32 for k, v in rpc_keys_override.items()
         )
     else:
         try:
@@ -554,7 +552,7 @@ def evaluate_device_production_gates(
 
 
 def _is_sensitive_key(key: Any) -> bool:
-    lower_k = str(key).lower()
+    lower_k = str(key).lower().replace("-", "_")
     return any(frag in lower_k for frag in _SENSITIVE_KEY_FRAGMENTS)
 
 

@@ -111,7 +111,9 @@ def test_r1_config_public_origin_normalization_and_validation() -> None:
     assert config.public_origin({}) is None
     assert config.public_origin({"AIAGENT_PUBLIC_ORIGIN": "https://AI.Example.COM/"}) == "https://ai.example.com"
     assert config.public_origin({"AIAGENT_PUBLIC_ORIGIN": "https://ai.example.com:443/"}) == "https://ai.example.com"
-    assert config.public_origin({"AIAGENT_PUBLIC_ORIGIN": "https://ai.example.com:8443/"}) == "https://ai.example.com:8443"
+    assert (
+        config.public_origin({"AIAGENT_PUBLIC_ORIGIN": "https://ai.example.com:8443/"}) == "https://ai.example.com:8443"
+    )
     assert config.public_origin({"AIAGENT_PUBLIC_ORIGIN": "http://127.0.0.1:8080/"}) == "http://127.0.0.1:8080"
     assert config.public_origin({"AIAGENT_PUBLIC_ORIGIN": "http://127.0.0.1:80"}) == "http://127.0.0.1"
 
@@ -384,7 +386,9 @@ async def test_r1_content_length_413_and_rate_limit_429() -> None:
     limiter = SlidingWindowRateLimiter()
     app = _build_test_asgi_app(env=env, rate_limiter=limiter)
 
-    async with httpx.AsyncClient(transport=_client_transport(app, peer_ip="203.0.113.10"), base_url="http://127.0.0.1:8080") as cli:
+    async with httpx.AsyncClient(
+        transport=_client_transport(app, peer_ip="203.0.113.10"), base_url="http://127.0.0.1:8080"
+    ) as cli:
         # Oversized Content-Length -> 413 Payload Too Large
         big = await cli.post("/v1/echo", content=b"x" * 200)
         assert big.status_code == 413
@@ -408,7 +412,9 @@ async def test_r1_content_length_413_and_rate_limit_429() -> None:
         assert (await cli.get("/readyz")).status_code == 200
 
     # Different client IP is not rate-limited
-    async with httpx.AsyncClient(transport=_client_transport(app, peer_ip="203.0.113.11"), base_url="http://127.0.0.1:8080") as cli2:
+    async with httpx.AsyncClient(
+        transport=_client_transport(app, peer_ip="203.0.113.11"), base_url="http://127.0.0.1:8080"
+    ) as cli2:
         assert (await cli2.get("/.well-known/aiagent-md")).status_code == 200
 
 
@@ -439,7 +445,9 @@ async def test_r1_app_session_cookie_secure_behind_trusted_tls_proxy(monkeypatch
 
     async with app.router.lifespan_context(app):
         # 1. Trusted TLS proxy: internal HTTP + X-Forwarded-Proto: https -> Secure cookie set & same-origin passes
-        async with httpx.AsyncClient(transport=_client_transport(app, peer_ip="172.18.0.2"), base_url="http://api") as cli:
+        async with httpx.AsyncClient(
+            transport=_client_transport(app, peer_ip="172.18.0.2"), base_url="http://api"
+        ) as cli:
             resp = await cli.post(
                 "/v1/auth/session",
                 json={"token": "dev-bearer-token-123"},
@@ -457,7 +465,9 @@ async def test_r1_app_session_cookie_secure_behind_trusted_tls_proxy(monkeypatch
 
         # 2. Untrusted IP attempting to spoof X-Forwarded-Proto: https -> forwarded header ignored,
         # effective port is 80 (not 443 from AIAGENT_PUBLIC_ORIGIN), rejected at middleware with 421.
-        async with httpx.AsyncClient(transport=_client_transport(app, peer_ip="203.0.113.77"), base_url="http://api") as cli:
+        async with httpx.AsyncClient(
+            transport=_client_transport(app, peer_ip="203.0.113.77"), base_url="http://api"
+        ) as cli:
             resp_spoof = await cli.post(
                 "/v1/auth/session",
                 json={"token": "dev-bearer-token-123"},
@@ -472,7 +482,9 @@ async def test_r1_app_session_cookie_secure_behind_trusted_tls_proxy(monkeypatch
 
         # 3. Even without AIAGENT_PUBLIC_ORIGIN, untrusted IP spoofing X-Forwarded-Proto: https fails same-origin (403)
         monkeypatch.delenv("AIAGENT_PUBLIC_ORIGIN", raising=False)
-        async with httpx.AsyncClient(transport=_client_transport(app, peer_ip="203.0.113.77"), base_url="http://api") as cli:
+        async with httpx.AsyncClient(
+            transport=_client_transport(app, peer_ip="203.0.113.77"), base_url="http://api"
+        ) as cli:
             resp_csrf = await cli.post(
                 "/v1/auth/session",
                 json={"token": "dev-bearer-token-123"},
@@ -524,7 +536,9 @@ def test_r1_r2_compose_and_preset_invariants() -> None:
     assert dg_svc["environment"]["AIAGENT_DEVICE_ENABLED"] == "${AIAGENT_DEVICE_ENABLED:-0}"
     assert "ports" not in dg_svc  # never published directly to host
 
-    cf_compose = yaml.safe_load((ingress_dir / "cloudflare-tunnel" / "compose.cloudflared.yaml").read_text(encoding="utf-8"))
+    cf_compose = yaml.safe_load(
+        (ingress_dir / "cloudflare-tunnel" / "compose.cloudflared.yaml").read_text(encoding="utf-8")
+    )
     cf_svc = cf_compose["services"]["cloudflared"]
     assert cf_svc["profiles"] == ["cloudflare"]
     assert "cloudflare/cloudflared" in cf_svc["image"]
@@ -547,9 +561,13 @@ def test_r1_r2_compose_and_preset_invariants() -> None:
     assert "CF-Access-Client-Secret" in cf_readme
 
     # Traefik dynamic.yml parses as valid YAML with 64 MiB limit and SSE flush
-    traefik_cfg = yaml.safe_load((ingress_dir / "reverse-proxy" / "traefik" / "dynamic.yml").read_text(encoding="utf-8"))
+    traefik_cfg = yaml.safe_load(
+        (ingress_dir / "reverse-proxy" / "traefik" / "dynamic.yml").read_text(encoding="utf-8")
+    )
     assert traefik_cfg["http"]["middlewares"]["aiagent-body-limit"]["buffering"]["maxRequestBodyBytes"] == 67108864
-    assert traefik_cfg["http"]["services"]["aiagent-edge"]["loadBalancer"]["responseForwarding"]["flushInterval"] == "-1"
+    assert (
+        traefik_cfg["http"]["services"]["aiagent-edge"]["loadBalancer"]["responseForwarding"]["flushInterval"] == "-1"
+    )
 
     # Tailscale serve.json parses as valid JSON with AllowFunnel disabled by default
     ts_serve = json.loads((ingress_dir / "private-network" / "tailscale" / "serve.json").read_text(encoding="utf-8"))
