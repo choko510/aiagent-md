@@ -353,10 +353,9 @@ impl ServerVerifiedSocket {
             "Sec-WebSocket-Protocol",
             HeaderValue::from_static(SUBPROTOCOL),
         );
-        // Set canonical HTTPS Origin for reverse-proxy / Cloudflare Tunnel compatibility.
-        let origin_header =
-            HeaderValue::from_str(&https_origin).map_err(|_| TransportError::InvalidEndpoint)?;
-        request.headers_mut().insert("Origin", origin_header);
+        // SECURITY: Native device WSS clients MUST NOT send a browser Origin header so
+        // Device Gateway anti-CSWSH checks (`origins=[None]`) accept native clients while
+        // rejecting browser-originated cross-site WebSocket upgrades.
         let result = timeout(
             CONNECT_TIMEOUT,
             connect_async_tls_with_config(
@@ -538,13 +537,16 @@ mod tests {
                         .get("upgrade")
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-                    let has_origin = request
-                        .headers()
-                        .get("origin")
-                        .and_then(|v| v.to_str().ok())
-                        == Some(format!("https://localhost:{port}").as_str());
+                    // Native device WSS clients MUST NOT send a browser Origin header so
+                    // Device Gateway anti-CSWSH checks (`origins=[None]`) pass.
+                    let no_browser_origin = request.headers().get("origin").is_none();
                     let has_host = request.headers().get("host").is_some();
-                    if !(has_upgrade && has_origin && has_host) {
+                    let has_subprotocol = request
+                        .headers()
+                        .get("sec-websocket-protocol")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(SUBPROTOCOL);
+                    if !(has_upgrade && no_browser_origin && has_host && has_subprotocol) {
                         return Err(tokio_tungstenite::tungstenite::http::Response::builder()
                             .status(400)
                             .body(Some("missing reverse-proxy upgrade headers".into()))

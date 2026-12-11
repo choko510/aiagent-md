@@ -573,9 +573,12 @@ impl InteractiveSessionProbe for OsInteractiveSessionProbe {
     fn probe_session_state(&self) -> InteractiveSessionState {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
+        use std::ptr::null_mut;
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
         use windows_sys::Win32::System::RemoteDesktop::{
-            ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+            ProcessIdToSessionId, WTSActive, WTSConnectState, WTSFreeMemory,
+            WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTS_CONNECTSTATE_CLASS,
+            WTS_CURRENT_SERVER_HANDLE,
         };
         use windows_sys::Win32::System::StationsAndDesktops::{
             CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
@@ -592,9 +595,39 @@ impl InteractiveSessionProbe for OsInteractiveSessionProbe {
             return InteractiveSessionState::NonInteractiveSessionZero;
         }
 
-        let active_console = unsafe { WTSGetActiveConsoleSessionId() };
-        if active_console == NO_ACTIVE_CONSOLE_SESSION {
-            return InteractiveSessionState::RdpDisconnected;
+        // Query WTSConnectState for the current session to detect disconnected RDP sessions
+        // reliably (even when another console session is active).
+        let mut wts_buf: *mut u16 = null_mut();
+        let mut wts_bytes: u32 = 0;
+        let wts_ok = unsafe {
+            WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                session_id,
+                WTSConnectState,
+                &mut wts_buf,
+                &mut wts_bytes,
+            )
+        };
+        if wts_ok != 0 && !wts_buf.is_null() {
+            let connect_state =
+                if (wts_bytes as usize) >= std::mem::size_of::<WTS_CONNECTSTATE_CLASS>() {
+                    Some(unsafe { *(wts_buf.cast::<WTS_CONNECTSTATE_CLASS>()) })
+                } else {
+                    None
+                };
+            unsafe {
+                WTSFreeMemory(wts_buf.cast());
+            }
+            if let Some(state) = connect_state {
+                if state != WTSActive {
+                    return InteractiveSessionState::RdpDisconnected;
+                }
+            }
+        } else {
+            let active_console = unsafe { WTSGetActiveConsoleSessionId() };
+            if active_console == NO_ACTIVE_CONSOLE_SESSION {
+                return InteractiveSessionState::RdpDisconnected;
+            }
         }
 
         let hdesk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
@@ -611,7 +644,7 @@ impl InteractiveSessionProbe for OsInteractiveSessionProbe {
         let got_name = unsafe {
             GetUserObjectInformationW(
                 hdesk,
-                UOI_NAME as i32,
+                UOI_NAME,
                 buf.as_mut_ptr().cast(),
                 (buf.len() * std::mem::size_of::<u16>()) as u32,
                 &mut needed,

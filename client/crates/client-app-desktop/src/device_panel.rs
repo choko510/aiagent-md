@@ -113,6 +113,14 @@ impl From<client_device_bridge::AgentLaunchMode> for DesktopAgentLaunchMode {
     }
 }
 
+/// Editable lifecycle settings draft persisted across egui frames until explicitly applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LifecycleDraft {
+    pub mode: DesktopAgentLaunchMode,
+    pub keep_in_tray_on_close: bool,
+    pub autostart_on_login: bool,
+}
+
 /// Fail-closed status of the Trusted Shell Emergency Stop control.
 ///
 /// SECURITY INVARIANT:
@@ -748,6 +756,9 @@ pub enum DevicePanelAction {
         keep_in_tray_on_close: bool,
         autostart_on_login: bool,
     },
+    SwitchAccountScope {
+        account_scope: String,
+    },
     // --- Server-Mediated Remote Windows PC Actions (All platforms: /v1/devices/*) ---
     RemoteRefreshDevices,
     RemoteSelectDevice {
@@ -798,6 +809,7 @@ impl DevicePanelAction {
                 | Self::ConfigureNativeExec { .. }
                 | Self::ReconcileUnknown { .. }
                 | Self::ConfigureLifecycle { .. }
+                | Self::SwitchAccountScope { .. }
         )
     }
 
@@ -971,6 +983,7 @@ pub struct DevicePanelState {
     // --- Account / origin mismatch guard ---
     pub account_binding: AccountOriginBinding,
     // --- Draft editors ---
+    pub lifecycle_draft: LifecycleDraft,
     pub connection_draft: LocalConnectionDraft,
     pub pairing_draft: LocalPairingDraft,
     pub policy_draft: LocalPolicyDraft,
@@ -983,12 +996,16 @@ pub struct DevicePanelState {
     pub event_queue: DeviceUiEventQueue,
     // --- Confirmation modal & inline feedback ---
     pub pending_destructive_confirm: Option<DestructiveConfirmKind>,
+    pub pending_remote_revoke_device_id: Option<String>,
+    pub pending_local_action: Option<String>,
     pub inline_status_message: Option<String>,
     pub inline_error_message: Option<String>,
     pub dispatched_local_actions: Vec<DevicePanelAction>,
-    // --- Windows-only Trusted Shell authority (sealed, never exposed to extensions) ---
+    // --- Windows-only Trusted Shell authority & lazy Named Pipe IPC worker ---
     #[cfg(target_os = "windows")]
     trusted_shell_authority: client_device_bridge::TrustedShellAuthority,
+    #[cfg(target_os = "windows")]
+    windows_worker: Option<client_device_bridge::WindowsDeviceBridgeWorker>,
 }
 
 impl Default for DevicePanelState {
@@ -1014,6 +1031,7 @@ impl Default for DevicePanelState {
             advertised_capabilities: Vec::new(),
             control_persisted: false,
             account_binding: AccountOriginBinding::default(),
+            lifecycle_draft: LifecycleDraft::default(),
             connection_draft: LocalConnectionDraft::default(),
             pairing_draft: LocalPairingDraft::default(),
             policy_draft: LocalPolicyDraft::default(),
@@ -1036,6 +1054,8 @@ impl Default for DevicePanelState {
             in_flight_ops: Vec::new(),
             event_queue: DeviceUiEventQueue::default(),
             pending_destructive_confirm: None,
+            pending_remote_revoke_device_id: None,
+            pending_local_action: None,
             inline_status_message: None,
             inline_error_message: None,
             dispatched_local_actions: Vec::new(),
@@ -1043,6 +1063,9 @@ impl Default for DevicePanelState {
             trusted_shell_authority: client_device_bridge::TrustedShellAuthority::new_for_ui_shell(
                 1,
             ),
+            // CRITICAL INVARIANT: UiOnly starts with ZERO background IPC worker and ZERO Named Pipe connection.
+            #[cfg(target_os = "windows")]
+            windows_worker: None,
         }
     }
 }
@@ -1083,6 +1106,8 @@ impl DevicePanelState {
         self.pairing_draft.active_challenge_code = None;
         self.remote_drafts.approve_verification_code.clear();
         self.pending_destructive_confirm = None;
+        self.pending_remote_revoke_device_id = None;
+        self.pending_local_action = None;
     }
 
     /// Enqueues an incoming event onto the non-blocking bounded queue.
@@ -1093,6 +1118,9 @@ impl DevicePanelState {
     /// Drains up to `max_batch` queued events on the egui render thread without blocking,
     /// coalescing snapshots and requesting a repaint when state changes.
     pub fn drain_ui_events(&mut self, ctx: &egui::Context, max_batch: usize) -> usize {
+        #[cfg(target_os = "windows")]
+        self.poll_windows_worker_into_queue(max_batch);
+
         let events = self.event_queue.drain_for_frame(max_batch);
         let count = events.len();
         for ev in events {
@@ -1104,6 +1132,7 @@ impl DevicePanelState {
                     self.account_binding.agent_registered_origin = snap.registered_origin;
                     self.advertised_capabilities = snap.advertised_capabilities;
                     self.control_persisted = snap.control_persisted;
+                    self.pending_local_action = None;
                     self.event_queue.clear_resync_flag();
                 }
                 DeviceUiEvent::AuditLogAppended(entry) => {
@@ -1142,6 +1171,7 @@ impl DevicePanelState {
                     self.local_stop_status = LocalStopStatus::Unreachable { reason };
                 }
                 DeviceUiEvent::InlineError { message } => {
+                    self.pending_local_action = None;
                     self.inline_error_message = Some(message);
                 }
             }
@@ -1168,21 +1198,19 @@ impl DevicePanelState {
 
         #[cfg(target_os = "windows")]
         {
-            // Mint a sealed TrustedShellToken from the Trusted Shell Authority.
-            let _token = self.trusted_shell_authority.mint_token();
-            let _cmd = client_device_bridge::PrivilegedCommand::EmergencyStop {
-                reason: reason.to_string(),
-            };
-            if !self.ipc_connected {
-                let outcome = client_device_bridge::StopOutcome::Unreachable {
-                    reason: "local Windows Named Pipe IPC is not connected".to_string(),
-                };
-                self.apply_windows_stop_outcome(outcome);
-                return self.local_stop_status.clone();
-            }
-            // When connected via IPC worker, fail closed until explicit IPC acknowledgement arrives.
-            let outcome = client_device_bridge::StopOutcome::Unreachable {
-                reason: "awaiting explicit IPC stop acknowledgement (unconfirmed)".to_string(),
+            // Mint a sealed TrustedShellToken from the Trusted Shell Authority and dispatch
+            // synchronously (bounded timeout) through the active Windows DeviceBridge worker.
+            let token = self.trusted_shell_authority.mint_token();
+            let outcome = if let Some(worker) = self.windows_worker.as_ref() {
+                worker.emergency_stop_blocking(
+                    token,
+                    reason.to_string(),
+                    std::time::Duration::from_secs(3),
+                )
+            } else {
+                client_device_bridge::StopOutcome::Unreachable {
+                    reason: "local Windows Named Pipe IPC worker is not connected".to_string(),
+                }
             };
             self.apply_windows_stop_outcome(outcome);
             self.local_stop_status.clone()
@@ -1204,6 +1232,195 @@ impl DevicePanelState {
     }
 
     #[cfg(target_os = "windows")]
+    fn ensure_windows_worker(&mut self) -> Result<(), String> {
+        if !self.launch_mode.should_connect_ipc() {
+            return Err("Local Device Agent is disabled (UiOnly mode).".to_string());
+        }
+        if self.windows_worker.is_none() {
+            let scope = self
+                .account_binding
+                .ui_account_id
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            self.agent_spawn_attempted = true;
+            self.ipc_connect_attempted = true;
+            let worker = client_device_bridge::WindowsDeviceBridgeWorker::spawn(
+                self.launch_mode.into(),
+                scope,
+            )
+            .map_err(|err| err.to_string())?;
+            self.windows_worker = Some(worker);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn stop_windows_worker(&mut self) {
+        if let Some(mut worker) = self.windows_worker.take() {
+            worker.shutdown();
+        }
+        self.ipc_connected = false;
+    }
+
+    #[cfg(target_os = "windows")]
+    fn dispatch_windows_privileged(
+        &mut self,
+        command: client_device_bridge::PrivilegedCommand,
+        label: &str,
+    ) -> Result<(), String> {
+        self.ensure_windows_worker()?;
+        let token = self.trusted_shell_authority.mint_token();
+        let Some(worker) = self.windows_worker.as_ref() else {
+            return Err("local Windows Named Pipe IPC worker is unavailable".to_string());
+        };
+        worker.dispatch_privileged(token, command, label)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn poll_windows_worker_into_queue(&mut self, max_batch: usize) {
+        let events = match self.windows_worker.as_ref() {
+            Some(worker) => worker.try_drain_events(max_batch),
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                client_device_bridge::WindowsWorkerEvent::Connected { snapshot } => {
+                    self.ipc_connected = true;
+                    self.inline_error_message = None;
+                    self.event_queue
+                        .push(DeviceUiEvent::SnapshotUpdated(windows_snapshot_to_ui(
+                            &snapshot,
+                        )));
+                }
+                client_device_bridge::WindowsWorkerEvent::Disconnected { reason } => {
+                    self.ipc_connected = false;
+                    self.event_queue.push(DeviceUiEvent::InlineError {
+                        message: format!("Local Windows IPC disconnected: {reason}"),
+                    });
+                }
+                client_device_bridge::WindowsWorkerEvent::IpcEvent(ipc_ev) => match ipc_ev {
+                    client_device_bridge::IpcEvent::SnapshotUpdated(snap) => {
+                        self.ipc_connected = true;
+                        self.event_queue.push(DeviceUiEvent::SnapshotUpdated(
+                            windows_snapshot_to_ui(&snap),
+                        ));
+                    }
+                    client_device_bridge::IpcEvent::AuditLogAppended(entry) => {
+                        self.event_queue
+                            .push(DeviceUiEvent::AuditLogAppended(AuditLogEntryView {
+                                entry_id: entry.entry_id,
+                                timestamp_epoch_ms: entry.timestamp_epoch_ms,
+                                operation: entry.action,
+                                actor: entry.actor,
+                                outcome: entry.outcome,
+                                detail: entry.detail,
+                            }));
+                    }
+                    client_device_bridge::IpcEvent::PendingUnknownOpDetected(op) => {
+                        self.event_queue.push(DeviceUiEvent::OperationUpdated(
+                            InFlightOperationView {
+                                op_id: op.op_id,
+                                operation: "unknown_recovery".to_string(),
+                                target: op.description,
+                                started_at_ms: op.detected_at_epoch_ms,
+                                state: OperationExecutionState::Unknown,
+                            },
+                        ));
+                    }
+                    client_device_bridge::IpcEvent::PendingUnknownOpResolved {
+                        op_id,
+                        resolution,
+                    } => {
+                        let resolved_state = match resolution {
+                            client_device_bridge::ReconcileAction::MarkCompleted => {
+                                OperationExecutionState::Completed
+                            }
+                            client_device_bridge::ReconcileAction::MarkFailed
+                            | client_device_bridge::ReconcileAction::AbortAndQuarantine => {
+                                OperationExecutionState::Failed
+                            }
+                        };
+                        self.event_queue.push(DeviceUiEvent::OperationUpdated(
+                            InFlightOperationView {
+                                op_id,
+                                operation: "reconciled".to_string(),
+                                target: String::new(),
+                                started_at_ms: 0,
+                                state: resolved_state,
+                            },
+                        ));
+                    }
+                    client_device_bridge::IpcEvent::EventGap(gap) => {
+                        self.event_queue.push(DeviceUiEvent::EventGap {
+                            dropped_count: gap.dropped_count,
+                            requires_resync: gap.requires_resync,
+                        });
+                    }
+                    client_device_bridge::IpcEvent::ConnectionStateChanged { state, .. } => {
+                        let status = match state {
+                            client_device_bridge::DeviceConnectionState::Connected => {
+                                LocalDeviceStatusBadge::Online
+                            }
+                            client_device_bridge::DeviceConnectionState::Paused => {
+                                LocalDeviceStatusBadge::Paused
+                            }
+                            client_device_bridge::DeviceConnectionState::Stopped => {
+                                LocalDeviceStatusBadge::Stopped
+                            }
+                            client_device_bridge::DeviceConnectionState::Disconnected
+                            | client_device_bridge::DeviceConnectionState::Connecting
+                            | client_device_bridge::DeviceConnectionState::Error => {
+                                LocalDeviceStatusBadge::Offline
+                            }
+                        };
+                        self.local_status = status;
+                    }
+                    client_device_bridge::IpcEvent::LeaseChanged(_)
+                    | client_device_bridge::IpcEvent::Heartbeat { .. } => {}
+                },
+                client_device_bridge::WindowsWorkerEvent::CommandSucceeded { label, ack } => {
+                    self.pending_local_action = None;
+                    self.inline_error_message = None;
+                    match ack {
+                        client_device_bridge::CommandAck::PairingStarted {
+                            pairing_id,
+                            expires_at_epoch_ms,
+                        } => {
+                            self.pairing_draft.pairing_id = pairing_id.clone();
+                            self.pairing_draft.expires_at =
+                                Some(format!("epoch_ms={expires_at_epoch_ms}"));
+                            self.inline_status_message = Some(format!(
+                                "Pairing started (id={pairing_id}, expires_at_epoch_ms={expires_at_epoch_ms})."
+                            ));
+                        }
+                        client_device_bridge::CommandAck::Stopped {
+                            stopped_at_epoch_ms,
+                            preempted_lease,
+                        } => {
+                            self.event_queue.push(DeviceUiEvent::StopConfirmed {
+                                stopped_at_epoch_ms,
+                                preempted_lease,
+                            });
+                        }
+                        client_device_bridge::CommandAck::Accepted { message } => {
+                            self.inline_status_message = Some(format!("{label}: {message}"));
+                        }
+                        client_device_bridge::CommandAck::Snapshot(_)
+                        | client_device_bridge::CommandAck::Pong { .. } => {
+                            self.inline_status_message = Some(format!("{label} confirmed."));
+                        }
+                    }
+                }
+                client_device_bridge::WindowsWorkerEvent::CommandFailed { label, error } => {
+                    self.event_queue.push(DeviceUiEvent::InlineError {
+                        message: format!("{label} failed: {error}"),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     fn apply_windows_stop_outcome(&mut self, outcome: client_device_bridge::StopOutcome) {
         match outcome {
             client_device_bridge::StopOutcome::Stopped {
@@ -1213,10 +1430,12 @@ impl DevicePanelState {
                 self.apply_confirmed_local_stop(stopped_at_epoch_ms, preempted_lease);
             }
             client_device_bridge::StopOutcome::OfflineNotRunning => {
+                self.pending_local_action = None;
                 self.local_stop_status = LocalStopStatus::OfflineNotRunning;
                 self.inline_status_message = self.local_stop_status.banner_text(self.locale);
             }
             client_device_bridge::StopOutcome::Unreachable { reason } => {
+                self.pending_local_action = None;
                 self.local_stop_status = LocalStopStatus::Unreachable { reason };
                 self.inline_error_message = self.local_stop_status.banner_text(self.locale);
             }
@@ -1225,6 +1444,7 @@ impl DevicePanelState {
 
     /// Marks the local device as `Stopped` ONLY after explicit IPC acknowledgement.
     pub fn apply_confirmed_local_stop(&mut self, stopped_at_epoch_ms: u64, preempted_lease: bool) {
+        self.pending_local_action = None;
         self.local_stop_status = LocalStopStatus::Stopped {
             stopped_at_epoch_ms,
             preempted_lease,
@@ -1238,6 +1458,8 @@ impl DevicePanelState {
     /// 1. Account/Origin mismatch blocks all local mutating actions (except Emergency Stop).
     /// 2. `UiOnly` mode blocks local IPC commands until user explicitly opts into `Unified`/`Headless`.
     /// 3. Resume is blocked when unresolved UNKNOWN operations exist or device is Stopped/Revoked.
+    /// 4. Never optimistically mutates `local_status` to `Online`/`Paused`/`Stopped`/`Revoked`/`Offline`/`Unpaired`
+    ///    before IPC confirmation arrives via `DeviceUiEvent::SnapshotUpdated` or `StopConfirmed`.
     pub fn apply_local_action(&mut self, action: DevicePanelAction) -> Result<(), String> {
         if let DevicePanelAction::SelectSubTab(tab) = action {
             self.active_tab = tab;
@@ -1275,9 +1497,32 @@ impl DevicePanelState {
             self.agent_enabled = mode.should_spawn_local_agent();
             self.keep_in_tray_on_close = keep_in_tray_on_close;
             self.autostart_on_login = autostart_on_login;
+            self.lifecycle_draft = LifecycleDraft {
+                mode,
+                keep_in_tray_on_close,
+                autostart_on_login,
+            };
             if !self.agent_enabled {
+                #[cfg(target_os = "windows")]
+                self.stop_windows_worker();
                 self.ipc_connected = false;
+                self.pending_local_action = None;
                 self.local_status = LocalDeviceStatusBadge::Offline;
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    if let Err(err) = self.dispatch_windows_privileged(
+                        client_device_bridge::PrivilegedCommand::ConfigureLifecycle {
+                            mode: mode.into(),
+                            autostart_on_login,
+                        },
+                        "ConfigureLifecycle",
+                    ) {
+                        self.inline_error_message = Some(err.clone());
+                        return Err(err);
+                    }
+                    self.pending_local_action = Some("ConfigureLifecycle".to_string());
+                }
             }
             self.inline_error_message = None;
             self.inline_status_message = Some(format!(
@@ -1320,69 +1565,134 @@ impl DevicePanelState {
                     self.inline_error_message = Some(msg.clone());
                     return Err(msg);
                 }
-                self.local_status = LocalDeviceStatusBadge::Online;
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::Resume,
+                    "ResumeLocal",
+                )?;
+                self.pending_local_action = Some("ResumeLocal".to_string());
                 self.inline_error_message = None;
-                self.inline_status_message = Some("Resume requested.".to_string());
+                self.inline_status_message =
+                    Some("Resume requested (awaiting IPC confirmation).".to_string());
             }
             DevicePanelAction::PauseLocal => {
-                self.local_status = LocalDeviceStatusBadge::Paused;
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::Pause { reason: None },
+                    "PauseLocal",
+                )?;
+                self.pending_local_action = Some("PauseLocal".to_string());
                 self.inline_error_message = None;
-                self.inline_status_message = Some("Pause requested.".to_string());
+                self.inline_status_message =
+                    Some("Pause requested (awaiting IPC confirmation).".to_string());
+            }
+            DevicePanelAction::ConnectGateway => {
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::ConnectGateway,
+                    "ConnectGateway",
+                )?;
+                self.pending_local_action = Some("ConnectGateway".to_string());
+                self.inline_error_message = None;
+                self.inline_status_message =
+                    Some("Gateway connection requested (awaiting IPC confirmation).".to_string());
             }
             DevicePanelAction::DisconnectGateway => {
-                self.local_status = LocalDeviceStatusBadge::Offline;
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::DisconnectGateway { reason: None },
+                    "DisconnectGateway",
+                )?;
+                self.pending_local_action = Some("DisconnectGateway".to_string());
                 self.inline_error_message = None;
-                self.inline_status_message = Some("Gateway disconnected.".to_string());
+                self.inline_status_message =
+                    Some("Gateway disconnect requested (awaiting IPC confirmation).".to_string());
             }
             DevicePanelAction::UnpairDevice => {
-                self.local_status = LocalDeviceStatusBadge::Unpaired;
-                self.local_device_id = None;
-                self.connection_draft.server_wss_endpoint.clear();
-                self.connection_draft.ca_pin_sha256.clear();
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::Unpair {
+                        reason: Some("user_confirmed_unpair_in_device_panel".to_string()),
+                    },
+                    "UnpairDevice",
+                )?;
                 self.pending_destructive_confirm = None;
+                self.pending_local_action = Some("UnpairDevice".to_string());
                 self.inline_error_message = None;
-                self.inline_status_message =
-                    Some("Device unpair requested (enrollment + DPAPI key cleanup).".to_string());
+                self.inline_status_message = Some(
+                    "Device unpair requested (awaiting IPC confirmation for enrollment + DPAPI cleanup)."
+                        .to_string(),
+                );
             }
-            DevicePanelAction::RevokeDevice { .. } => {
-                self.local_status = LocalDeviceStatusBadge::Revoked;
+            DevicePanelAction::RevokeDevice { reason } => {
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::Revoke {
+                        reason: reason.clone(),
+                    },
+                    "RevokeDevice",
+                )?;
+                #[cfg(not(target_os = "windows"))]
+                let _ = reason;
                 self.pending_destructive_confirm = None;
+                self.pending_local_action = Some("RevokeDevice".to_string());
                 self.inline_error_message = None;
-                self.inline_status_message =
-                    Some("Device revoke requested (monotonic revocation latched).".to_string());
+                self.inline_status_message = Some(
+                    "Device revoke requested (awaiting IPC confirmation for monotonic revocation)."
+                        .to_string(),
+                );
             }
             DevicePanelAction::ReconcileUnknown {
                 op_id,
                 confirmed_applied,
             } => {
+                if !self.in_flight_ops.iter().any(|o| &o.op_id == op_id) {
+                    let msg = format!("Operation '{op_id}' not found for reconciliation.");
+                    self.inline_error_message = Some(msg.clone());
+                    return Err(msg);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let reconcile_action = if *confirmed_applied {
+                        client_device_bridge::ReconcileAction::MarkCompleted
+                    } else {
+                        client_device_bridge::ReconcileAction::MarkFailed
+                    };
+                    self.dispatch_windows_privileged(
+                        client_device_bridge::PrivilegedCommand::ReconcileUnknown {
+                            op_id: op_id.clone(),
+                            action: reconcile_action,
+                        },
+                        "ReconcileUnknown",
+                    )?;
+                }
                 if let Some(op) = self.in_flight_ops.iter_mut().find(|o| &o.op_id == op_id) {
                     op.state = if *confirmed_applied {
                         OperationExecutionState::Completed
                     } else {
                         OperationExecutionState::Failed
                     };
-                    self.inline_error_message = None;
-                    self.inline_status_message = Some(format!(
-                        "Reconciled UNKNOWN op '{op_id}' as {}.",
-                        if *confirmed_applied {
-                            "Applied (Completed)"
-                        } else {
-                            "Not Applied (Failed)"
-                        }
-                    ));
-                } else {
-                    let msg = format!("Operation '{op_id}' not found for reconciliation.");
-                    self.inline_error_message = Some(msg.clone());
-                    return Err(msg);
                 }
+                self.pending_local_action = Some("ReconcileUnknown".to_string());
+                self.inline_error_message = None;
+                self.inline_status_message = Some(format!(
+                    "Reconciled UNKNOWN op '{op_id}' as {} (awaiting IPC confirmation).",
+                    if *confirmed_applied {
+                        "Applied (Completed)"
+                    } else {
+                        "Not Applied (Failed)"
+                    }
+                ));
             }
             DevicePanelAction::ConfigureConnection {
                 server_wss_endpoint,
                 ca_pin_sha256,
-                ..
+                auto_reconnect,
             } => {
-                if !server_wss_endpoint.starts_with("wss://") {
-                    let msg = "Endpoint must start with wss://".to_string();
+                let ep = server_wss_endpoint.trim();
+                if !ep.starts_with("wss://") || ep.len() <= "wss://".len() {
+                    let msg = "Server endpoint must explicitly use wss:// (never inferred via string replacement)."
+                        .to_string();
                     self.connection_draft.validation_error = Some(msg.clone());
                     self.inline_error_message = Some(msg.clone());
                     return Err(msg);
@@ -1395,31 +1705,252 @@ impl DevicePanelState {
                     self.inline_error_message = Some(msg.clone());
                     return Err(msg);
                 }
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::ConfigureConnection {
+                        gateway_url: ep.to_string(),
+                        tls_pin_sha256: ca_pin_sha256.clone(),
+                        auto_reconnect: *auto_reconnect,
+                    },
+                    "ConfigureConnection",
+                )?;
+                #[cfg(not(target_os = "windows"))]
+                let _ = auto_reconnect;
                 self.connection_draft.validation_error = None;
+                self.pending_local_action = Some("ConfigureConnection".to_string());
                 self.inline_error_message = None;
                 self.inline_status_message =
-                    Some("Connection configuration queued for persistence.".to_string());
+                    Some("Connection configuration queued for IPC persistence.".to_string());
+            }
+            DevicePanelAction::StartPairing {
+                gateway_url,
+                account_scope,
+            } => {
+                let ep = gateway_url.trim();
+                if !ep.starts_with("wss://") || ep.len() <= "wss://".len() {
+                    let msg = "Server endpoint must explicitly use wss:// before starting pairing."
+                        .to_string();
+                    self.connection_draft.validation_error = Some(msg.clone());
+                    self.inline_error_message = Some(msg.clone());
+                    return Err(msg);
+                }
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::StartPairing {
+                        gateway_url: ep.to_string(),
+                        account_scope: account_scope.clone(),
+                    },
+                    "StartPairing",
+                )?;
+                #[cfg(not(target_os = "windows"))]
+                let _ = account_scope;
+                self.connection_draft.validation_error = None;
+                self.pending_local_action = Some("StartPairing".to_string());
+                self.inline_error_message = None;
+                self.inline_status_message =
+                    Some("Pairing start requested (awaiting IPC confirmation).".to_string());
+            }
+            DevicePanelAction::CompletePairing {
+                pairing_id,
+                confirmation_code,
+            } => {
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::CompletePairing {
+                        pairing_id: pairing_id.clone(),
+                        confirmation_code: client_device_bridge::RedactedString::new(
+                            confirmation_code.clone(),
+                        ),
+                    },
+                    "CompletePairing",
+                )?;
+                #[cfg(not(target_os = "windows"))]
+                let _ = (pairing_id, confirmation_code);
+                self.pending_local_action = Some("CompletePairing".to_string());
+                self.inline_error_message = None;
+                self.inline_status_message =
+                    Some("Pairing completion requested (awaiting IPC confirmation).".to_string());
+            }
+            DevicePanelAction::ConfigureLocalPolicy {
+                workspaces,
+                desktop_apps,
+                browser_origins,
+                allow_screen_capture_opt_in,
+                allow_desktop_input_opt_in,
+            } => {
+                #[cfg(target_os = "windows")]
+                {
+                    let cfg = client_device_bridge::LocalPolicyConfig {
+                        allow_file_read: true,
+                        allow_file_write: true,
+                        allow_browser_relay: !browser_origins.is_empty(),
+                        require_confirmation_for_destructive: true,
+                        allowed_workspace_roots: workspaces.clone(),
+                        allowed_desktop_apps: desktop_apps.clone(),
+                        allowed_browser_origins: browser_origins.clone(),
+                    };
+                    let _ = (allow_screen_capture_opt_in, allow_desktop_input_opt_in);
+                    self.dispatch_windows_privileged(
+                        client_device_bridge::PrivilegedCommand::ConfigureLocalPolicy(cfg),
+                        "ConfigureLocalPolicy",
+                    )?;
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = (
+                    workspaces,
+                    desktop_apps,
+                    browser_origins,
+                    allow_screen_capture_opt_in,
+                    allow_desktop_input_opt_in,
+                );
+                self.pending_local_action = Some("ConfigureLocalPolicy".to_string());
+                self.inline_error_message = None;
+                self.inline_status_message =
+                    Some("Local policy update queued (awaiting IPC confirmation).".to_string());
+            }
+            DevicePanelAction::ConfigureNativeExec {
+                enabled,
+                workspace_root,
+                cache_enabled,
+                cache_max_entries,
+                cache_max_bytes_mb,
+                watch_filesystem,
+            } => {
+                #[cfg(target_os = "windows")]
+                {
+                    let cfg = client_device_bridge::NativeExecConfig {
+                        enabled: *enabled,
+                        max_concurrent_jobs: 4,
+                        timeout_secs: 60,
+                        allowlisted_profiles: if workspace_root.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![workspace_root.trim().to_string()]
+                        },
+                    };
+                    let _ = (
+                        cache_enabled,
+                        cache_max_entries,
+                        cache_max_bytes_mb,
+                        watch_filesystem,
+                    );
+                    self.dispatch_windows_privileged(
+                        client_device_bridge::PrivilegedCommand::ConfigureNativeExec(cfg),
+                        "ConfigureNativeExec",
+                    )?;
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = (
+                    enabled,
+                    workspace_root,
+                    cache_enabled,
+                    cache_max_entries,
+                    cache_max_bytes_mb,
+                    watch_filesystem,
+                );
+                self.pending_local_action = Some("ConfigureNativeExec".to_string());
+                self.inline_error_message = None;
+                self.inline_status_message =
+                    Some("Native Exec config queued (awaiting IPC confirmation).".to_string());
+            }
+            DevicePanelAction::SwitchAccountScope { account_scope } => {
+                #[cfg(target_os = "windows")]
+                self.dispatch_windows_privileged(
+                    client_device_bridge::PrivilegedCommand::SwitchAccountScope {
+                        account_scope: account_scope.clone(),
+                    },
+                    "SwitchAccountScope",
+                )?;
+                #[cfg(not(target_os = "windows"))]
+                let _ = account_scope;
+                self.pending_local_action = Some("SwitchAccountScope".to_string());
+                self.inline_error_message = None;
+                self.inline_status_message =
+                    Some("Account scope switch queued (awaiting IPC confirmation).".to_string());
             }
             DevicePanelAction::OpenSession => {
                 self.ipc_connect_attempted = true;
+                #[cfg(target_os = "windows")]
+                {
+                    self.ensure_windows_worker()?;
+                    let scope = self
+                        .account_binding
+                        .ui_account_id
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string());
+                    if let Some(worker) = self.windows_worker.as_ref() {
+                        worker.open_session(scope)?;
+                    }
+                }
+                self.pending_local_action = Some("OpenSession".to_string());
                 self.inline_error_message = None;
                 self.inline_status_message =
                     Some("Local IPC session handshake requested.".to_string());
             }
-            DevicePanelAction::RefreshSnapshot
-            | DevicePanelAction::StartPairing { .. }
-            | DevicePanelAction::CompletePairing { .. }
-            | DevicePanelAction::ConnectGateway
-            | DevicePanelAction::ConfigureLocalPolicy { .. }
-            | DevicePanelAction::ConfigureNativeExec { .. } => {
+            DevicePanelAction::RefreshSnapshot => {
+                #[cfg(target_os = "windows")]
+                {
+                    self.ensure_windows_worker()?;
+                    if let Some(worker) = self.windows_worker.as_ref() {
+                        worker.refresh_snapshot()?;
+                    }
+                }
+                self.pending_local_action = Some("RefreshSnapshot".to_string());
                 self.inline_error_message = None;
-                self.inline_status_message = Some("Local device command queued.".to_string());
+                self.inline_status_message = Some("Local snapshot refresh requested.".to_string());
             }
             _ => {}
         }
 
         self.dispatched_local_actions.push(action);
         Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_snapshot_to_ui(
+    snap: &client_device_bridge::DeviceStatusSnapshot,
+) -> DeviceUiSnapshotEvent {
+    let status = match snap.pairing_state {
+        client_device_bridge::PairingState::Revoked => LocalDeviceStatusBadge::Revoked,
+        client_device_bridge::PairingState::Unpaired => LocalDeviceStatusBadge::Unpaired,
+        client_device_bridge::PairingState::PairingInProgress
+        | client_device_bridge::PairingState::Paired => match snap.connection_state {
+            client_device_bridge::DeviceConnectionState::Connected => {
+                LocalDeviceStatusBadge::Online
+            }
+            client_device_bridge::DeviceConnectionState::Paused => LocalDeviceStatusBadge::Paused,
+            client_device_bridge::DeviceConnectionState::Stopped => LocalDeviceStatusBadge::Stopped,
+            client_device_bridge::DeviceConnectionState::Disconnected
+            | client_device_bridge::DeviceConnectionState::Connecting
+            | client_device_bridge::DeviceConnectionState::Error => LocalDeviceStatusBadge::Offline,
+        },
+    };
+    let mut caps = Vec::new();
+    if snap.local_policy.allow_file_read {
+        caps.push("file_read".to_string());
+    }
+    if snap.local_policy.allow_file_write {
+        caps.push("file_write".to_string());
+    }
+    if snap.local_policy.allow_browser_relay {
+        caps.push("browser_relay".to_string());
+    }
+    if snap.native_exec.enabled {
+        caps.push("native_exec".to_string());
+    }
+    DeviceUiSnapshotEvent {
+        status,
+        device_id: snap.device_id.clone(),
+        owner_account: if snap.account_scope.trim().is_empty() {
+            None
+        } else {
+            Some(snap.account_scope.clone())
+        },
+        registered_origin: snap.gateway_endpoint.clone(),
+        advertised_capabilities: caps,
+        control_persisted: true,
+        updated_at_ms: snap.updated_at_epoch_ms,
     }
 }
 
@@ -1771,7 +2302,12 @@ fn render_local_status_and_pairing_tab(
                 {
                     telemetry.actions.push(DevicePanelAction::PauseLocal);
                 }
-                let resume_allowed = !local_blocked && state.unresolved_unknown_count() == 0;
+                let resume_allowed = !local_blocked
+                    && state.unresolved_unknown_count() == 0
+                    && !matches!(
+                        state.local_status,
+                        LocalDeviceStatusBadge::Stopped | LocalDeviceStatusBadge::Revoked
+                    );
                 if ui
                     .add_enabled(
                         resume_allowed,
@@ -1930,19 +2466,24 @@ fn render_local_status_and_pairing_tab(
                     )
                     .clicked()
                 {
-                    let account_scope = state
-                        .account_binding
-                        .ui_account_id
-                        .clone()
-                        .unwrap_or_default();
-                    telemetry.actions.push(DevicePanelAction::StartPairing {
-                        gateway_url: state
-                            .connection_draft
-                            .server_wss_endpoint
-                            .trim()
-                            .to_string(),
-                        account_scope,
-                    });
+                    match state.connection_draft.validate() {
+                        Ok((ep, _pin)) => {
+                            state.connection_draft.validation_error = None;
+                            let account_scope = state
+                                .account_binding
+                                .ui_account_id
+                                .clone()
+                                .unwrap_or_default();
+                            telemetry.actions.push(DevicePanelAction::StartPairing {
+                                gateway_url: ep,
+                                account_scope,
+                            });
+                        }
+                        Err(err) => {
+                            state.connection_draft.validation_error = Some(err.clone());
+                            state.inline_error_message = Some(err);
+                        }
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -2246,25 +2787,26 @@ fn render_lifecycle_tab(
                 ))
                 .strong(),
             );
-            let mut mode = state.launch_mode;
             for candidate in [
                 DesktopAgentLaunchMode::UiOnly,
                 DesktopAgentLaunchMode::Unified,
                 DesktopAgentLaunchMode::Headless,
             ] {
-                ui.radio_value(&mut mode, candidate, candidate.label(locale));
+                ui.radio_value(
+                    &mut state.lifecycle_draft.mode,
+                    candidate,
+                    candidate.label(locale),
+                );
             }
-            let mut tray = state.keep_in_tray_on_close;
-            let mut autostart = state.autostart_on_login;
             ui.checkbox(
-                &mut tray,
+                &mut state.lifecycle_draft.keep_in_tray_on_close,
                 locale.text(
                     "Opt-in: Keep local agent in tray/background after GUI close",
                     "オプトイン: GUIを閉じた後もトレイ/バックグラウンドで継続実行",
                 ),
             );
             ui.checkbox(
-                &mut autostart,
+                &mut state.lifecycle_draft.autostart_on_login,
                 locale.text(
                     "Opt-in: Start local agent on per-user Windows login",
                     "オプトイン: ユーザーログイン時にローカルエージェントを自動起動",
@@ -2280,9 +2822,9 @@ fn render_lifecycle_tab(
                 telemetry
                     .actions
                     .push(DevicePanelAction::ConfigureLifecycle {
-                        mode,
-                        keep_in_tray_on_close: tray,
-                        autostart_on_login: autostart,
+                        mode: state.lifecycle_draft.mode,
+                        keep_in_tray_on_close: state.lifecycle_draft.keep_in_tray_on_close,
+                        autostart_on_login: state.lifecycle_draft.autostart_on_login,
                     });
             }
         });
@@ -2399,11 +2941,34 @@ fn render_remote_windows_pcs_section(
                                         control: RemoteDeviceControlAction::EmergencyStop,
                                     });
                                 }
-                                if ui.small_button(locale.text("Revoke", "失効")).clicked() {
-                                    telemetry.actions.push(DevicePanelAction::RemoteControlDevice {
-                                        device_id: dev.device_id.clone(),
-                                        control: RemoteDeviceControlAction::Revoke,
-                                    });
+                                if state.pending_remote_revoke_device_id.as_deref()
+                                    == Some(dev.device_id.as_str())
+                                {
+                                    if ui
+                                        .small_button(
+                                            RichText::new(
+                                                locale.text("Confirm Revoke", "失効を確定"),
+                                            )
+                                            .strong()
+                                            .color(Color32::from_rgb(235, 90, 90)),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.pending_remote_revoke_device_id = None;
+                                        telemetry.actions.push(
+                                            DevicePanelAction::RemoteControlDevice {
+                                                device_id: dev.device_id.clone(),
+                                                control: RemoteDeviceControlAction::Revoke,
+                                            },
+                                        );
+                                    }
+                                    if ui.small_button(locale.text("Cancel", "キャンセル")).clicked()
+                                    {
+                                        state.pending_remote_revoke_device_id = None;
+                                    }
+                                } else if ui.small_button(locale.text("Revoke", "失効")).clicked() {
+                                    state.pending_remote_revoke_device_id =
+                                        Some(dev.device_id.clone());
                                 }
                             });
                         });

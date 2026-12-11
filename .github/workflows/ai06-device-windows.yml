@@ -88,7 +88,7 @@ jobs:
           -p client-app-desktop
           --locked
       - name: Windows ARM64 (aarch64-pc-windows-msvc) compile & clippy check
-        run: cargo clippy -p aiagent-device-exec --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings
+        run: cargo clippy -p aiagent-device-exec -p aiagent-device-ipc -p client-device-bridge --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings
       - name: Unified Windows portable packaging (aiagent.exe + aiagent-device.exe + manifest + SBOM)
         shell: pwsh
         run: |
@@ -165,6 +165,15 @@ jobs:
           $LASTEXITCODE = 0
           $output = cargo check -p aiagent-device-core --release --features simulator-recovery --locked 2>&1 | Out-String
           if ($LASTEXITCODE -eq 0 -or $output -notmatch 'simulator-recovery must not be enabled in release builds') { throw 'Expected simulator recovery compile guard was not observed' }
+          $LASTEXITCODE = 0
+          $output = cargo check -p aiagent-device-service --release --features integration-fixture --locked 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0 -or $output -notmatch 'integration-fixture must not be enabled in release builds') { throw 'Expected device-service integration-fixture compile guard was not observed' }
+          $LASTEXITCODE = 0
+          $output = cargo check -p aiagent-device-service --release --features simulator-recovery --locked 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0 -or $output -notmatch 'simulator-recovery must not be enabled in release builds') { throw 'Expected device-service simulator-recovery compile guard was not observed' }
+          $LASTEXITCODE = 0
+          $output = cargo check -p aiagent-device-transport --release --features test-ca --locked 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0 -or $output -notmatch 'test-ca must not be enabled in release builds') { throw 'Expected device-transport test-ca compile guard was not observed' }
           $LASTEXITCODE = 0
       - name: Preserve Windows integration result
         if: always()

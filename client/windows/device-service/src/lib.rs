@@ -36,15 +36,19 @@ pub use migration::{
     DataMigrator, MigrationOutcome, MigrationReport, MigrationState, MigrationStatus,
     CURRENT_DATA_SCHEMA_VERSION, MIGRATION_LOCK_FILENAME, MIGRATION_STATE_FILENAME,
 };
-pub use service::{default_local_scope, DeviceCoreState, DeviceService, SharedGatewayHandler};
+pub use service::{
+    default_local_scope, is_gui_automation_envelope, purge_enrollment_and_identity_keys_for_target,
+    DeviceCoreState, DeviceService, SharedGatewayHandler,
+};
 pub use store::{
     constant_time_eq, decode_hex_exact, default_identity_store_root, default_journal_path,
     derive_https_origin, enrollment_file_path, generate_csprng_token, generate_csprng_token_with,
-    load_service_state, purge_device_identity_keys, save_service_state,
+    identity_key_filename_for_enrollment, load_service_state, purge_all_device_identity_keys,
+    purge_device_identity_key_scoped, purge_device_identity_keys, save_service_state,
     securely_zeroize_and_delete_file, service_state_file_path, validate_ca_pin_sha256,
-    validate_wss_endpoint, PersistedConnectionConfig, PersistedControlState, PersistedEnrollment,
-    PersistedLocalPolicy, PersistedServiceState, ScopedPersistedState, SingleInstanceGuard,
-    DEFAULT_UNCONNECTED_ENDPOINT,
+    validate_wss_endpoint, write_enrollment_atomic, PersistedConnectionConfig,
+    PersistedControlState, PersistedEnrollment, PersistedLocalPolicy, PersistedServiceState,
+    ScopedPersistedState, SingleInstanceGuard, DEFAULT_UNCONNECTED_ENDPOINT,
 };
 pub use supervisor::{
     build_scope_from_enrollment, scope_binding_key_from_enrollment, sync_policy_to_driver_context,

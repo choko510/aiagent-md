@@ -1516,6 +1516,21 @@ impl RuntimeExecutor {
                         };
                     }
                 };
+                if capabilities
+                    .as_ref()
+                    .is_some_and(|cap| !cap.management_available)
+                {
+                    return EffectExecutionReport::Executed {
+                        envelope: env,
+                        actions: vec![Action::RemoteDevicesLoaded {
+                            session_epoch,
+                            capabilities,
+                            devices: Vec::new(),
+                            now_ms: 0,
+                        }],
+                        events: Vec::new(),
+                    };
+                }
                 match client.list_devices() {
                     Ok(list) => {
                         let devices = list
@@ -2045,7 +2060,7 @@ impl RuntimeExecutor {
                     }
                 };
                 let task_req = RemoteDeviceTaskSubmitRequestDto {
-                    schema_version: "v1".to_string(),
+                    schema_version: "1.0".to_string(),
                     goal: format!(
                         "[remote-device:{} capability:{}] {}",
                         request.device_id, request.capability_kind, request.goal

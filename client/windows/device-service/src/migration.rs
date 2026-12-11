@@ -14,8 +14,8 @@
 use crate::dto::{ScopeBindingKey, ServiceError};
 use crate::service::default_local_scope;
 use crate::store::{
-    load_service_state, save_service_state, validate_ca_pin_sha256, validate_wss_endpoint,
-    PersistedEnrollment, DEFAULT_UNCONNECTED_ENDPOINT,
+    enrollment_file_path, load_service_state, save_service_state, validate_ca_pin_sha256,
+    validate_wss_endpoint, PersistedEnrollment, DEFAULT_UNCONNECTED_ENDPOINT,
 };
 use aiagent_device_core::journal::EffectState;
 use aiagent_device_core::protocol::hex_digest;
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -186,6 +186,7 @@ impl ExclusiveMigrationLock {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(true)
             .share_mode(0)
             .open(lock_path)
             .map_err(|e| {
@@ -439,7 +440,7 @@ impl DataMigrator {
 
         // 2. Inspect legacy files in-place without modifying or overwriting any identity keys.
         let journal_path = data_dir.join("journal.db");
-        let enrollment_path = data_dir.join("enrollment.json");
+        let enrollment_path = enrollment_file_path(&journal_path);
         let service_state_path = data_dir.join("service-state.json");
 
         let has_journal = journal_path.exists();
@@ -513,14 +514,15 @@ impl DataMigrator {
         let mut journal_audit: Vec<String> = Vec::new();
 
         if has_journal {
-            // Check raw SQLite header first so corrupted garbage bytes fail closed immediately.
-            let raw_header = fs::read(&journal_path).map_err(|e| {
+            // Check raw 16-byte SQLite header first (bounded read) so corrupted bytes fail closed immediately.
+            let mut header_buf = [0u8; 16];
+            let mut jf = File::open(&journal_path).map_err(|e| {
                 ServiceError::fatal(
                     "MIGRATION_JOURNAL_CORRUPT",
-                    format!("failed to read legacy journal.db: {e}"),
+                    format!("failed to open legacy journal.db: {e}"),
                 )
             })?;
-            if raw_header.len() < 16 || &raw_header[..16] != b"SQLite format 3\0" {
+            if jf.read_exact(&mut header_buf).is_err() || &header_buf != b"SQLite format 3\0" {
                 return Err(ServiceError::fatal(
                     "MIGRATION_JOURNAL_CORRUPT",
                     "legacy journal.db is not a valid SQLite database; explicit re-pair required",
@@ -615,17 +617,42 @@ impl DataMigrator {
         // Persist monotonic service-state.json if any legacy data existed.
         if has_legacy_data {
             save_service_state(&journal_path, &merged_state)?;
-            // If service-state.json had Stopped/Revoked set, monotonically propagate into journal.db too.
+            // If service-state.json or journal had Stopped/Revoked set, monotonically propagate
+            // into journal.db for BOTH default_local_scope() AND the enrolled/active scope.
             if has_journal && (preserved_stopped || preserved_revoked) {
-                let def_scope = default_local_scope();
-                if let Ok(mut j) = LocalJournal::open(&journal_path, &def_scope) {
-                    let mut audit = journal_audit;
-                    audit.push("DATA_MIGRATION_V1: monotonic control state preserved".to_owned());
-                    let _ = j.save_control(&ControlRecord {
-                        stopped: preserved_stopped,
-                        revoked: preserved_revoked,
-                        audit,
-                    });
+                let mut target_scopes = vec![default_local_scope()];
+                if let Some(ref enr) = parsed_enrollment {
+                    let mut enr_scope = default_local_scope();
+                    enr_scope.tenant_id = enr.tenant_id.clone();
+                    enr_scope.owner_user_id = enr.owner_user_id.clone();
+                    enr_scope.device_identity_id = enr.device_identity_id.clone();
+                    enr_scope.device_id = enr.device_id.clone();
+                    if !target_scopes.contains(&enr_scope) {
+                        target_scopes.push(enr_scope);
+                    }
+                }
+                if let Some(ref active_key) = merged_state.active_scope {
+                    let active_id = parsed_enrollment
+                        .as_ref()
+                        .map(|e| e.device_identity_id.clone())
+                        .unwrap_or_else(|| default_local_scope().device_identity_id);
+                    let active_scope = active_key.to_core_scope(active_id);
+                    if !target_scopes.contains(&active_scope) {
+                        target_scopes.push(active_scope);
+                    }
+                }
+                for target_scope in target_scopes {
+                    if let Ok(mut j) = LocalJournal::open(&journal_path, &target_scope) {
+                        let mut audit = journal_audit.clone();
+                        audit.push(
+                            "DATA_MIGRATION_V1: monotonic control state preserved".to_owned(),
+                        );
+                        let _ = j.save_control(&ControlRecord {
+                            stopped: preserved_stopped,
+                            revoked: preserved_revoked,
+                            audit,
+                        });
+                    }
                 }
             }
         }

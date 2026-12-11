@@ -165,6 +165,10 @@ pub struct LocalPolicyConfig {
     pub allow_browser_relay: bool,
     pub require_confirmation_for_destructive: bool,
     pub allowed_workspace_roots: Vec<String>,
+    #[serde(default)]
+    pub allowed_desktop_apps: Vec<String>,
+    #[serde(default)]
+    pub allowed_browser_origins: Vec<String>,
 }
 
 /// Native execution policy configuration (structured policy toggle only — never arbitrary shell).

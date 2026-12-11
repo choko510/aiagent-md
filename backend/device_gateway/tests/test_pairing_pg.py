@@ -52,9 +52,7 @@ class Scope:
 
 
 def test_rust_and_python_share_pairing_proof_vector() -> None:
-    vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v1.json").read_text()
-    )
+    vector = json.loads((Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v1.json").read_text())
     public = bytes.fromhex(vector["publicKeyHex"])
     payload = pairing_proof_bytes(
         uuid.UUID(hex=vector["pairingIdHex"]),
@@ -68,9 +66,7 @@ def test_rust_and_python_share_pairing_proof_vector() -> None:
 
 
 def test_rust_and_python_share_pairing_v2_vector() -> None:
-    vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v2.json").read_text()
-    )
+    vector = json.loads((Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v2.json").read_text())
     payload = pairing_proof_v2(
         uuid.UUID(hex=vector["pairingIdHex"]),
         bytes.fromhex(vector["bindingDigestHex"]),
@@ -91,9 +87,7 @@ def test_rust_and_python_share_pairing_v2_vector() -> None:
 
 
 def test_recomputed_binding_matches_rust_vector() -> None:
-    vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v3.json").read_text()
-    )
+    vector = json.loads((Path(__file__).resolve().parents[3] / "client/fixtures/pairing-proof-v3.json").read_text())
     digest = server_binding_digest(
         bytes.fromhex(vector["localCommitmentHex"]),
         vector["tenantId"],
@@ -274,9 +268,7 @@ def test_wss_unauthenticated_hello_does_not_call_disconnect() -> None:
 
 
 def test_legacy_connection_vector_remains_verifiable_but_is_not_v2() -> None:
-    vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "client/fixtures/connection-proof-v1.json").read_text()
-    )
+    vector = json.loads((Path(__file__).resolve().parents[3] / "client/fixtures/connection-proof-v1.json").read_text())
     public = bytes.fromhex(vector["publicKeyHex"])
     payload = (
         b"aiagent-device-connect-proof-candidate-v1"

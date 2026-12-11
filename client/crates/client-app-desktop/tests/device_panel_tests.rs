@@ -2,8 +2,8 @@ use client_app_desktop::cli::CliConfig;
 use client_app_desktop::device_panel::{
     AuditLogEntryView, DesktopAgentLaunchMode, DevicePanelAction, DevicePanelState, DeviceSubTab,
     DeviceUiEvent, DeviceUiSnapshotEvent, InFlightOperationView, LEGACY_CONTROL_PARITY_TABLE,
-    LocalConnectionDraft, LocalDeviceStatusBadge, OperationExecutionState, RemoteDevicesViewModel,
-    UNREACHABLE_STOP_WARNING_EN, UNREACHABLE_STOP_WARNING_JA, UiLocale,
+    LifecycleDraft, LocalConnectionDraft, LocalDeviceStatusBadge, OperationExecutionState,
+    RemoteDevicesViewModel, UNREACHABLE_STOP_WARNING_EN, UNREACHABLE_STOP_WARNING_JA, UiLocale,
     render_device_panel_with_platform,
 };
 use client_app_desktop::fonts::LoadedFontInfo;
@@ -465,10 +465,13 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
             watch_filesystem: true,
         })
         .unwrap();
+    // Non-optimistic invariant: PauseLocal queues pending action without flipping local_status
+    // until IPC snapshot confirmation arrives.
     state
         .apply_local_action(DevicePanelAction::PauseLocal)
         .unwrap();
-    assert_eq!(state.local_status, LocalDeviceStatusBadge::Paused);
+    assert_eq!(state.pending_local_action.as_deref(), Some("PauseLocal"));
+    assert_eq!(state.local_status, LocalDeviceStatusBadge::Offline);
 
     // Push rapid snapshot updates + UNKNOWN operation through non-blocking queue
     let ctx = egui::Context::default();
@@ -517,27 +520,58 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
         })
         .unwrap();
     assert_eq!(state.unresolved_unknown_count(), 0);
+    // ResumeLocal queues pending action; status remains Paused until IPC SnapshotUpdated confirms Online
     state
         .apply_local_action(DevicePanelAction::ResumeLocal)
         .unwrap();
+    assert_eq!(state.pending_local_action.as_deref(), Some("ResumeLocal"));
+    assert_eq!(state.local_status, LocalDeviceStatusBadge::Paused);
+
+    state.push_ui_event(DeviceUiEvent::SnapshotUpdated(DeviceUiSnapshotEvent {
+        status: LocalDeviceStatusBadge::Online,
+        device_id: Some("win-local-01".to_string()),
+        owner_account: Some("user@example.com".to_string()),
+        registered_origin: Some("https://spaces.example.com".to_string()),
+        advertised_capabilities: vec!["desktop_enumerate".to_string()],
+        control_persisted: true,
+        updated_at_ms: 600,
+    }));
+    assert_eq!(state.drain_ui_events(&ctx, 8), 1);
     assert_eq!(state.local_status, LocalDeviceStatusBadge::Online);
+    assert!(state.pending_local_action.is_none());
 
     state
         .apply_local_action(DevicePanelAction::DisconnectGateway)
         .unwrap();
-    assert_eq!(state.local_status, LocalDeviceStatusBadge::Offline);
+    assert_eq!(
+        state.pending_local_action.as_deref(),
+        Some("DisconnectGateway")
+    );
+    assert_eq!(state.local_status, LocalDeviceStatusBadge::Online);
 
     state
         .apply_local_action(DevicePanelAction::UnpairDevice)
         .unwrap();
-    assert_eq!(state.local_status, LocalDeviceStatusBadge::Unpaired);
+    assert_eq!(state.pending_local_action.as_deref(), Some("UnpairDevice"));
+    assert_eq!(state.local_status, LocalDeviceStatusBadge::Online);
 
     state
         .apply_local_action(DevicePanelAction::RevokeDevice {
             reason: "test_revoke".to_string(),
         })
         .unwrap();
-    assert_eq!(state.local_status, LocalDeviceStatusBadge::Revoked);
+    assert_eq!(state.pending_local_action.as_deref(), Some("RevokeDevice"));
+    assert_eq!(state.local_status, LocalDeviceStatusBadge::Online);
+
+    state
+        .apply_local_action(DevicePanelAction::SwitchAccountScope {
+            account_scope: "user@example.com".to_string(),
+        })
+        .unwrap();
+    assert_eq!(
+        state.pending_local_action.as_deref(),
+        Some("SwitchAccountScope")
+    );
 }
 
 #[test]
@@ -609,4 +643,159 @@ fn egui_headless_frame_render_smoke_test_center_view_device_ja_and_en() {
     }
 
     let _ = fs::remove_dir_all(&theme_dir);
+}
+
+#[test]
+fn lifecycle_draft_persists_across_frames_and_transitions_out_of_ui_only() {
+    let ctx = egui::Context::default();
+    let theme = builtin_dark();
+    let invariants = ProtectedShellInvariants::builtin_default();
+    let remote = RemoteDevicesState::default();
+    let mut state = DevicePanelState::default();
+    state
+        .apply_local_action(DevicePanelAction::SelectSubTab(DeviceSubTab::Lifecycle))
+        .unwrap();
+
+    assert_eq!(state.launch_mode, DesktopAgentLaunchMode::UiOnly);
+    assert_eq!(state.lifecycle_draft, LifecycleDraft::default());
+
+    // Edit draft values (simulating user toggling radio + checkboxes in egui)
+    state.lifecycle_draft.mode = DesktopAgentLaunchMode::Unified;
+    state.lifecycle_draft.keep_in_tray_on_close = true;
+    state.lifecycle_draft.autostart_on_login = true;
+
+    // Render multiple frames — draft MUST persist across frames without resetting to launch_mode
+    for _ in 0..3 {
+        let full = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_device_panel_with_platform(
+                    ui,
+                    &mut state,
+                    &remote,
+                    &theme,
+                    &invariants,
+                    true,
+                );
+            },
+        );
+        full.drop_without_applying_deltas();
+        assert_eq!(state.lifecycle_draft.mode, DesktopAgentLaunchMode::Unified);
+        assert!(state.lifecycle_draft.keep_in_tray_on_close);
+        assert!(state.lifecycle_draft.autostart_on_login);
+        assert_eq!(state.launch_mode, DesktopAgentLaunchMode::UiOnly);
+    }
+
+    // Submitting ConfigureLifecycle from lifecycle_draft transitions out of UiOnly
+    let draft = state.lifecycle_draft;
+    state
+        .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+            mode: draft.mode,
+            keep_in_tray_on_close: draft.keep_in_tray_on_close,
+            autostart_on_login: draft.autostart_on_login,
+        })
+        .unwrap();
+    assert_eq!(state.launch_mode, DesktopAgentLaunchMode::Unified);
+    assert!(state.agent_enabled);
+    assert!(state.keep_in_tray_on_close);
+    assert!(state.autostart_on_login);
+}
+
+#[test]
+fn start_pairing_rejects_non_wss_endpoint_and_resume_blocked_when_stopped_or_revoked() {
+    let mut state = DevicePanelState::default();
+    state
+        .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+            mode: DesktopAgentLaunchMode::Unified,
+            keep_in_tray_on_close: false,
+            autostart_on_login: false,
+        })
+        .unwrap();
+
+    // StartPairing with https:// or empty URL must fail closed
+    for bad_url in [
+        "",
+        "https://spaces.example.com/ws",
+        "ws://localhost:8080/ws",
+        "wss://",
+    ] {
+        let err = state
+            .apply_local_action(DevicePanelAction::StartPairing {
+                gateway_url: bad_url.to_string(),
+                account_scope: "user@example.com".to_string(),
+            })
+            .expect_err("StartPairing must reject invalid/non-wss URLs");
+        assert!(err.contains("wss://"));
+        assert!(state.connection_draft.validation_error.is_some());
+    }
+
+    // Resume must be blocked when Stopped or Revoked
+    for terminal_status in [
+        LocalDeviceStatusBadge::Stopped,
+        LocalDeviceStatusBadge::Revoked,
+    ] {
+        state.local_status = terminal_status;
+        let err = state
+            .apply_local_action(DevicePanelAction::ResumeLocal)
+            .expect_err("Resume must be rejected when Stopped or Revoked");
+        assert!(err.contains("LOCAL_STOP_OR_REVOKED"));
+    }
+}
+
+#[test]
+fn remote_pc_revoke_confirmation_and_auth_failure_purge() {
+    let mut state = DevicePanelState::default();
+    state.sync_ui_identity(
+        Some("alice@example.com".to_string()),
+        Some("https://spaces.example.com".to_string()),
+    );
+    state.pairing_draft.confirmation_code = "999888".to_string();
+    state.pairing_draft.active_challenge_code = Some("CHALLENGE-1".to_string());
+    state.remote_drafts.approve_verification_code = "VERIFY-99".to_string();
+    state.pending_remote_revoke_device_id = Some("win-pc-01".to_string());
+    state.pending_local_action = Some("PauseLocal".to_string());
+
+    // Render Remote PCs tab with pending_remote_revoke_device_id set (inline Confirm Revoke + Cancel)
+    let ctx = egui::Context::default();
+    let theme = builtin_dark();
+    let invariants = ProtectedShellInvariants::builtin_default();
+    let remote = sample_remote_devices_state();
+    let full = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let tel = render_device_panel_with_platform(
+                ui,
+                &mut state,
+                &remote,
+                &theme,
+                &invariants,
+                false,
+            );
+            assert!(tel.remote_panel_rendered);
+            assert!(tel.actions.is_empty());
+        },
+    );
+    full.drop_without_applying_deltas();
+
+    // purge_on_logout clears identity, secrets, pending confirmations, and pending_local_action
+    state.purge_on_logout();
+    assert!(state.account_binding.ui_account_id.is_none());
+    assert!(state.account_binding.ui_server_origin.is_none());
+    assert!(state.pairing_draft.confirmation_code.is_empty());
+    assert!(state.pairing_draft.active_challenge_code.is_none());
+    assert!(state.remote_drafts.approve_verification_code.is_empty());
+    assert!(state.pending_remote_revoke_device_id.is_none());
+    assert!(state.pending_local_action.is_none());
 }

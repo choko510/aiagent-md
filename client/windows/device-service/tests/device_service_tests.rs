@@ -39,8 +39,6 @@ fn write_dummy_enrollment_and_keys(dir: &Path) -> (std::path::PathBuf, std::path
     let enr_path = enrollment_file_path(&journal_path);
     let id_dir = dir.join("device-identities-v1");
     std::fs::create_dir_all(&id_dir).unwrap();
-    let key_path = id_dir.join(format!("{}.key", "a".repeat(64)));
-    std::fs::write(&key_path, b"ADI1-SECRET-KEY-MATERIAL-DO-NOT-LEAVE-ON-DISK").unwrap();
 
     let enr = PersistedEnrollment {
         connect_url: "wss://gateway.example.com/v1/device/connect".into(),
@@ -57,7 +55,10 @@ fn write_dummy_enrollment_and_keys(dir: &Path) -> (std::path::PathBuf, std::path
         identity_store_root: dir.to_path_buf(),
         ca_pin_sha256: Some("b".repeat(64)),
     };
-    std::fs::write(&enr_path, serde_json::to_string_pretty(&enr).unwrap()).unwrap();
+    let key_name = aiagent_device_service::identity_key_filename_for_enrollment(&enr).unwrap();
+    let key_path = id_dir.join(key_name);
+    std::fs::write(&key_path, b"ADI1-SECRET-KEY-MATERIAL-DO-NOT-LEAVE-ON-DISK").unwrap();
+    aiagent_device_service::write_enrollment_atomic(&enr_path, &enr).unwrap();
     (enr_path, key_path)
 }
 

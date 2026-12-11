@@ -68,11 +68,11 @@ jobs:
         with:
           components: clippy
       - name: Cargo 12 UI crates test
-        run: cargo test ${{ env.UI_CRATES_ARGS }} --manifest-path client/Cargo.toml
+        run: cargo test ${{ env.UI_CRATES_ARGS }} --locked --manifest-path client/Cargo.toml
       - name: Cargo 12 UI crates clippy
-        run: cargo clippy ${{ env.UI_CRATES_ARGS }} --all-targets --manifest-path client/Cargo.toml -- -D warnings
+        run: cargo clippy ${{ env.UI_CRATES_ARGS }} --all-targets --locked --manifest-path client/Cargo.toml -- -D warnings
       - name: Cargo release check/build
-        run: cargo build --release -p client-app-desktop --manifest-path client/Cargo.toml
+        run: cargo build --release --locked -p client-app-desktop --manifest-path client/Cargo.toml
 
   rust-egui-windows-smoke:
     name: Rust egui Windows release & unified packaging smoke
@@ -84,9 +84,9 @@ jobs:
         with:
           components: clippy
       - name: Cargo workspace test (Windows)
-        run: cargo test --workspace --manifest-path client/Cargo.toml
+        run: cargo test --workspace --locked --manifest-path client/Cargo.toml
       - name: Cargo workspace clippy (Windows)
-        run: cargo clippy --workspace --all-targets --manifest-path client/Cargo.toml -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --manifest-path client/Cargo.toml -- -D warnings
       - name: Cargo release / Unified Windows package smoke
         shell: pwsh
         run: |

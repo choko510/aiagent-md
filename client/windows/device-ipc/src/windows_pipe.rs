@@ -51,7 +51,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::error::IpcError;
@@ -60,6 +61,7 @@ use crate::security::derive_scoped_pipe_name;
 use crate::transport::IpcTransport;
 
 const PIPE_BUFFER_BYTES: u32 = (MAX_FRAME_BYTES + FRAME_HEADER_BYTES) as u32;
+const MAX_PIPE_INSTANCES: u32 = 8;
 const NO_ACTIVE_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
 
 struct OwnedHandle(HANDLE);
@@ -92,16 +94,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Queries the current process token for the OS user SID string (e.g., `S-1-5-21-...`).
-pub fn current_user_sid_string() -> Result<String, IpcError> {
-    let mut token_handle: HANDLE = 0;
-    // SAFETY: GetCurrentProcess returns a pseudo-handle; OpenProcessToken writes a real handle.
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) };
-    if ok == 0 {
-        return Err(IpcError::Io(io::Error::last_os_error()));
-    }
-    let _token = OwnedHandle(token_handle);
-
+fn query_token_user_sid_string(token_handle: HANDLE) -> Result<String, IpcError> {
     let mut needed: u32 = 0;
     // SAFETY: Query required buffer size with null pointer.
     unsafe {
@@ -149,10 +142,51 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
 
     if sid_str.is_empty() {
         return Err(IpcError::InvalidScope(
-            "failed to resolve current OS user SID".to_string(),
+            "failed to resolve OS user SID".to_string(),
         ));
     }
     Ok(sid_str)
+}
+
+/// Queries the current process token for the OS user SID string (e.g., `S-1-5-21-...`).
+pub fn current_user_sid_string() -> Result<String, IpcError> {
+    let mut token_handle: HANDLE = 0;
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; OpenProcessToken writes a real handle.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) };
+    if ok == 0 {
+        return Err(IpcError::Io(io::Error::last_os_error()));
+    }
+    let _token = OwnedHandle(token_handle);
+    query_token_user_sid_string(token_handle)
+}
+
+/// Queries the owner SID string of a peer process via `OpenProcess` + `OpenProcessToken` + `TokenUser`.
+fn process_owner_sid_string(pid: u32) -> Result<String, IpcError> {
+    // SAFETY: PROCESS_QUERY_LIMITED_INFORMATION is the minimum right required to inspect a peer's token.
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle == 0 || proc_handle == INVALID_HANDLE_VALUE {
+        return Err(IpcError::UnauthorizedPeer {
+            reason: format!(
+                "OpenProcess failed while verifying server owner SID for pid={pid}: {}",
+                io::Error::last_os_error()
+            ),
+        });
+    }
+    let _proc = OwnedHandle(proc_handle);
+
+    let mut token_handle: HANDLE = 0;
+    // SAFETY: proc_handle is a valid process handle owned by `_proc`.
+    let ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token_handle) };
+    if ok == 0 {
+        return Err(IpcError::UnauthorizedPeer {
+            reason: format!(
+                "OpenProcessToken failed while verifying server owner SID for pid={pid}: {}",
+                io::Error::last_os_error()
+            ),
+        });
+    }
+    let _token = OwnedHandle(token_handle);
+    query_token_user_sid_string(token_handle)
 }
 
 /// Verifies that `pid` belongs to a non-Session-0 interactive Windows session and returns its session ID.
@@ -374,16 +408,64 @@ impl IpcTransport for WindowsPipeStream {
 }
 
 /// Windows Named Pipe server bound exclusively to the current OS user SID and interactive session.
+///
+/// Uses a multi-instance accept pattern (`MAX_PIPE_INSTANCES = 8`): the first instance is created
+/// with `FILE_FLAG_FIRST_PIPE_INSTANCE` (anti-pipe-squatting), and every subsequent listening
+/// instance is created immediately upon accepting a client with the identical owner-only DACL and
+/// `PIPE_REJECT_REMOTE_CLIENTS` so there is zero TOCTOU pipe-squatting gap and a stalled client
+/// can never starve an `EmergencyStop` preemption connection.
 pub struct WindowsPipeServer {
     pipe_name: String,
+    user_sid: String,
     server_session_id: u32,
     pending_handle: Option<OwnedHandle>,
 }
 
 impl WindowsPipeServer {
+    fn create_pipe_instance(
+        pipe_name: &str,
+        user_sid: &str,
+        first_instance: bool,
+    ) -> Result<OwnedHandle, IpcError> {
+        let sd = build_owner_only_security_descriptor(user_sid)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        let open_mode = if first_instance {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        };
+        let wide_name = to_wide_null(pipe_name);
+        // SAFETY: All pointers and parameters are valid for CreateNamedPipeW.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide_name.as_ptr(),
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                MAX_PIPE_INSTANCES,
+                PIPE_BUFFER_BYTES,
+                PIPE_BUFFER_BYTES,
+                0,
+                &sa,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle == 0 {
+            let err = unsafe { GetLastError() };
+            if first_instance && (err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY) {
+                return Err(IpcError::PipeAlreadyExists(pipe_name.to_owned()));
+            }
+            return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
+        }
+        Ok(OwnedHandle(handle))
+    }
+
     /// Creates the first instance of the user- and session-scoped Named Pipe with:
     /// - `FILE_FLAG_FIRST_PIPE_INSTANCE` (anti-pipe-squatting)
     /// - `PIPE_REJECT_REMOTE_CLIENTS`
+    /// - `nMaxInstances = 8` (allowing concurrent clients & EmergencyStop preemption)
     /// - Protected owner-SID DACL (`SECURITY_ATTRIBUTES` + `SECURITY_DESCRIPTOR`)
     /// - Non-Session-0 interactive session verification
     pub fn bind_current_user() -> Result<Self, IpcError> {
@@ -391,41 +473,13 @@ impl WindowsPipeServer {
         let session_id = verify_interactive_session(current_pid)?;
         let user_sid = current_user_sid_string()?;
         let pipe_name = derive_scoped_pipe_name(&user_sid, session_id)?;
-        let sd = build_owner_only_security_descriptor(&user_sid)?;
-
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
-            bInheritHandle: 0,
-        };
-
-        let wide_name = to_wide_null(&pipe_name);
-        // SAFETY: All pointers and parameters are valid for CreateNamedPipeW.
-        let handle = unsafe {
-            CreateNamedPipeW(
-                wide_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                PIPE_BUFFER_BYTES,
-                PIPE_BUFFER_BYTES,
-                0,
-                &sa,
-            )
-        };
-
-        if handle == INVALID_HANDLE_VALUE || handle == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY {
-                return Err(IpcError::PipeAlreadyExists(pipe_name));
-            }
-            return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
-        }
+        let handle = Self::create_pipe_instance(&pipe_name, &user_sid, true)?;
 
         Ok(Self {
             pipe_name,
+            user_sid,
             server_session_id: session_id,
-            pending_handle: Some(OwnedHandle(handle)),
+            pending_handle: Some(handle),
         })
     }
 
@@ -433,19 +487,32 @@ impl WindowsPipeServer {
         &self.pipe_name
     }
 
-    /// Waits for a client connection, verifies the peer PID via `GetNamedPipeClientProcessId`,
-    /// and verifies the peer is in the same non-Session-0 interactive session.
+    /// Waits for a client connection, immediately prepares the next listening pipe instance
+    /// (zero TOCTOU gap), verifies the peer PID via `GetNamedPipeClientProcessId`, and verifies
+    /// the peer is in the same non-Session-0 interactive session.
     pub fn accept(&mut self) -> Result<WindowsPipeStream, IpcError> {
-        let handle = self.pending_handle.take().ok_or(IpcError::Closed)?;
+        let handle = match self.pending_handle.take() {
+            Some(h) => h,
+            None => Self::create_pipe_instance(&self.pipe_name, &self.user_sid, false)?,
+        };
 
         // SAFETY: handle is a valid server pipe instance.
         let connected = unsafe { ConnectNamedPipe(handle.0, null_mut()) };
         if connected == 0 {
             let err = unsafe { GetLastError() };
             if err != ERROR_PIPE_CONNECTED {
+                // Prepare a fresh listening instance before returning the transient error.
+                self.pending_handle =
+                    Self::create_pipe_instance(&self.pipe_name, &self.user_sid, false).ok();
                 return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
             }
         }
+
+        // Immediately create the next listening pipe instance BEFORE handing off the accepted
+        // stream so there is zero pipe-squatting TOCTOU gap and concurrent clients (including
+        // EmergencyStop preemption) are never starved by an already-connected peer.
+        self.pending_handle =
+            Self::create_pipe_instance(&self.pipe_name, &self.user_sid, false).ok();
 
         let mut client_pid: u32 = 0;
         // SAFETY: handle is connected.
@@ -524,6 +591,17 @@ impl WindowsPipeClient {
                 reason: format!(
                     "server session mismatch: client_session={}, server_session={}",
                     client_session_id, server_session_id
+                ),
+            });
+        }
+
+        // Verify the pipe server process is owned by the exact same OS user SID (defense against
+        // cross-user pipe squatting before sending any handshake or token material).
+        let server_owner_sid = process_owner_sid_string(server_pid)?;
+        if server_owner_sid != user_sid {
+            return Err(IpcError::UnauthorizedPeer {
+                reason: format!(
+                    "server owner SID mismatch: expected current user SID, got different owner for pid={server_pid}"
                 ),
             });
         }

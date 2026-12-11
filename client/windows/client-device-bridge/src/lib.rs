@@ -7,7 +7,14 @@ pub mod error;
 pub mod event_queue;
 pub mod lifecycle;
 pub mod trusted_shell;
+#[cfg(target_os = "windows")]
+pub mod windows_worker;
 
+pub use aiagent_device_ipc::{
+    AuditLogEntry, CommandAck, DeviceConnectionState, DeviceStatusSnapshot, EventGapNotification,
+    IpcEvent, LifecycleMode, LocalPolicyConfig, NativeExecConfig, PairingState, PendingUnknownOp,
+    ReconcileAction, RedactedString,
+};
 pub use bridge::{DeviceBridge, StopOutcome, DEFAULT_UI_EVENT_QUEUE_CAPACITY};
 pub use error::BridgeError;
 pub use event_queue::UiEventQueue;
@@ -16,3 +23,5 @@ pub use trusted_shell::{
     parse_untrusted_query, PrivilegedCommand, TrustedShellAuthority, TrustedShellToken,
     UntrustedReadOnlyQuery,
 };
+#[cfg(target_os = "windows")]
+pub use windows_worker::{WindowsDeviceBridgeWorker, WindowsWorkerEvent};

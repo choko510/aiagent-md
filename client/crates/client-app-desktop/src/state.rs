@@ -987,7 +987,6 @@ impl DesktopAppState {
             BridgeEvent::LoggedOut { .. } => {
                 self.studio_v2.purge_on_logout();
                 self.device_panel.purge_on_logout();
-                self.device_panel.purge_on_logout();
                 self.platform_v2_shell.form_store.clear();
                 self.platform_v2_shell.scoped_surface_states.clear();
                 self.platform_v2_shell.message_scoped_bindings.clear();
@@ -1147,6 +1146,7 @@ impl DesktopAppState {
                 self.last_bearer_token = None;
                 self.chat_ui.login_token.clear();
                 self.studio_v2.purge_on_logout();
+                self.device_panel.purge_on_logout();
                 self.platform_v2_shell.form_store.clear();
                 self.platform_v2_shell.scoped_surface_states.clear();
                 self.platform_v2_shell.message_scoped_bindings.clear();
@@ -1310,6 +1310,7 @@ impl DesktopAppState {
         self.studio_panel.last_preview = None;
         self.studio_panel.proposal_approved = false;
         self.studio_v2.purge_on_logout();
+        self.device_panel.purge_on_logout();
         self.platform_v2_shell.form_store.clear();
         self.platform_v2_shell.scoped_surface_states.clear();
         self.platform_v2_shell.message_scoped_bindings.clear();

@@ -110,6 +110,12 @@ jobs:
         run: cargo clippy ${{ env.UI_CRATES_ARGS }} --all-targets --locked -- -D warnings
       - name: Release check (strict HTTPS fail-closed across desktop/runtime/mobile)
         run: cargo check --release --locked -p client-runtime -p client-app-desktop -p client-app-android -p client-app-ios
+      - name: Negative release check (allow-loopback-http must fail in release)
+        run: |
+          if cargo check --release --locked -p client-transport --features allow-loopback-http; then
+            echo "ERROR: allow-loopback-http compiled in release mode!"
+            exit 1
+          fi
 
   rust-web-wasm:
     name: Web Rust/WASM Build, Real PG15+Chromium Full-UI E2E & CUI-T18 Audit
@@ -260,7 +266,11 @@ jobs:
           test -f "$DIST/pkg/client_app_web_bg.wasm"
           ! grep -qi "react-dom" "$DIST/index.html"
           ! grep -q "/assets/index-" "$DIST/index.html"
-          gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c
+          RAW_BYTES=$(wc -c < "$DIST/pkg/client_app_web_bg.wasm")
+          GZIP_BYTES=$(gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c)
+          echo "WASM raw bytes: $RAW_BYTES (budget <= 5350000), gzip bytes: $GZIP_BYTES (budget <= 1350000)"
+          test "$RAW_BYTES" -le 5350000
+          test "$GZIP_BYTES" -le 1350000
 
   docker-selfhosting-smoke:
     name: Clean Self-hosting Docker Smoke (PG15 + Backend Container + Rust/WASM + Restart Persistence)

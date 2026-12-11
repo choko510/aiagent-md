@@ -8,13 +8,14 @@ use crate::dto::{
     PairingStartRequest, ScopeBindingKey, ServiceError, SessionBootstrapDto, StartupPreferences,
     TargetWindowDto,
 };
+use crate::lifecycle::InteractiveSessionGuard;
 use crate::store::{
     constant_time_eq, decode_hex_exact, default_identity_store_root, default_journal_path,
     derive_https_origin, enrollment_file_path, generate_csprng_token, load_service_state,
-    purge_device_identity_keys, save_service_state, securely_zeroize_and_delete_file,
-    validate_ca_pin_sha256, validate_wss_endpoint, PersistedConnectionConfig,
-    PersistedControlState, PersistedEnrollment, PersistedLocalPolicy, PersistedServiceState,
-    ScopedPersistedState, SingleInstanceGuard, DEFAULT_UNCONNECTED_ENDPOINT,
+    purge_device_identity_key_scoped, save_service_state, securely_zeroize_and_delete_file,
+    validate_ca_pin_sha256, validate_wss_endpoint, write_enrollment_atomic,
+    PersistedConnectionConfig, PersistedControlState, PersistedEnrollment, PersistedLocalPolicy,
+    PersistedServiceState, ScopedPersistedState, SingleInstanceGuard, DEFAULT_UNCONNECTED_ENDPOINT,
 };
 use crate::supervisor::{
     build_scope_from_enrollment, scope_binding_key_from_enrollment, sync_policy_to_driver_context,
@@ -143,6 +144,13 @@ fn persisted_to_local_policy(
                 .map_err(|e| ServiceError::recoverable("INVALID_BROWSER_ORIGIN_POLICY", e))?;
         }
     }
+    #[cfg(not(debug_assertions))]
+    if persisted.allow_mock_build || persisted.allow_mock_android {
+        return Err(ServiceError::recoverable(
+            "MOCK_DRIVERS_FORBIDDEN_IN_RELEASE",
+            "mock build/android drivers are forbidden in release builds",
+        ));
+    }
     policy.allow_mock_build = persisted.allow_mock_build;
     policy.allow_mock_android = persisted.allow_mock_android;
     Ok(policy)
@@ -182,7 +190,7 @@ pub struct DeviceCoreState {
 
 impl DeviceCoreState {
     fn open_in_with_emergency(path: &Path, emergency_stopped: Arc<AtomicBool>) -> Self {
-        let scope = default_local_scope();
+        let mut scope = default_local_scope();
         let ipc_token = match generate_csprng_token() {
             Ok(tok) => tok,
             Err(err) => {
@@ -197,6 +205,79 @@ impl DeviceCoreState {
             }
         };
 
+        // Load and strictly validate persisted service-state.json BEFORE opening journal.db
+        // so that (a) corrupted security fields fail closed (P2-3) and (b) persisted active_scope
+        // is used to open the matching journal namespace (P2-7).
+        let persisted_opt = match load_service_state(path) {
+            Ok(opt) => opt,
+            Err(err) => {
+                emergency_stopped.store(true, Ordering::SeqCst);
+                return Self::fail_closed(
+                    scope,
+                    path.to_path_buf(),
+                    err,
+                    ipc_token,
+                    emergency_stopped,
+                );
+            }
+        };
+
+        let mut policy = LocalPolicy::default();
+        let mut driver_ctx = RealDriverContext::default();
+        let mut server_endpoint = DEFAULT_UNCONNECTED_ENDPOINT.to_owned();
+        let mut ca_pin_sha256 = None;
+        let mut startup_prefs = StartupPreferences::default();
+        let mut active_scope_key = None;
+        let mut scope_states = BTreeMap::new();
+        let mut persisted_paused = false;
+        let mut persisted_stopped = false;
+        let mut persisted_revoked = false;
+
+        if let Some(ps) = persisted_opt {
+            let validated: Result<(), ServiceError> = (|| {
+                if ps.connection.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
+                    server_endpoint = validate_wss_endpoint(&ps.connection.server_endpoint)?;
+                }
+                if let Some(pin) = ps.connection.ca_pin_sha256.as_deref() {
+                    ca_pin_sha256 = validate_ca_pin_sha256(pin)?;
+                }
+                let loaded_policy = persisted_to_local_policy(&ps.local_policy)?;
+                sync_policy_to_driver_context(&loaded_policy, &mut driver_ctx)?;
+                policy = loaded_policy;
+                Ok(())
+            })();
+            if let Err(err) = validated {
+                emergency_stopped.store(true, Ordering::SeqCst);
+                return Self::fail_closed(
+                    scope,
+                    path.to_path_buf(),
+                    err,
+                    ipc_token,
+                    emergency_stopped,
+                );
+            }
+            startup_prefs = ps.startup_prefs;
+            active_scope_key = ps.active_scope;
+            scope_states = ps.scope_states;
+            persisted_paused = ps.control.paused;
+            persisted_stopped = ps.control.stopped;
+            persisted_revoked = ps.control.revoked;
+        }
+
+        if let Some(ref active_key) = active_scope_key {
+            let enr_id = std::fs::read_to_string(enrollment_file_path(path))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<PersistedEnrollment>(&raw).ok())
+                .filter(|enr| {
+                    enr.tenant_id == active_key.tenant_id
+                        && enr.owner_user_id == active_key.owner_id
+                        && enr.device_id == active_key.device_id
+                })
+                .map(|enr| enr.device_identity_id)
+                .unwrap_or_else(|| default_local_scope().device_identity_id);
+            scope = active_key.to_core_scope(enr_id);
+        }
+
         let journal_open = LocalJournal::open(path, &scope).and_then(|j| {
             let rec = j.load_control(default_audit())?;
             let effects = j.list_effects()?;
@@ -205,56 +286,6 @@ impl DeviceCoreState {
 
         match journal_open {
             Ok((journal, rec, effects)) => {
-                let persisted_opt = match load_service_state(path) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        emergency_stopped.store(true, Ordering::SeqCst);
-                        return Self::fail_closed(
-                            scope,
-                            path.to_path_buf(),
-                            err,
-                            ipc_token,
-                            emergency_stopped,
-                        );
-                    }
-                };
-
-                let mut policy = LocalPolicy::default();
-                let mut driver_ctx = RealDriverContext::default();
-                let mut server_endpoint = DEFAULT_UNCONNECTED_ENDPOINT.to_owned();
-                let mut ca_pin_sha256 = None;
-                let mut startup_prefs = StartupPreferences::default();
-                let mut active_scope_key = None;
-                let mut scope_states = BTreeMap::new();
-                let mut persisted_paused = false;
-                let mut persisted_stopped = false;
-                let mut persisted_revoked = false;
-
-                if let Some(ps) = persisted_opt {
-                    if ps.connection.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
-                        if let Ok(valid_ep) = validate_wss_endpoint(&ps.connection.server_endpoint)
-                        {
-                            server_endpoint = valid_ep;
-                        }
-                    }
-                    if let Some(pin) = ps.connection.ca_pin_sha256.as_deref() {
-                        if let Ok(valid_pin) = validate_ca_pin_sha256(pin) {
-                            ca_pin_sha256 = valid_pin;
-                        }
-                    }
-                    if let Ok(loaded_policy) = persisted_to_local_policy(&ps.local_policy) {
-                        if sync_policy_to_driver_context(&loaded_policy, &mut driver_ctx).is_ok() {
-                            policy = loaded_policy;
-                        }
-                    }
-                    startup_prefs = ps.startup_prefs;
-                    active_scope_key = ps.active_scope;
-                    scope_states = ps.scope_states;
-                    persisted_paused = ps.control.paused;
-                    persisted_stopped = ps.control.stopped;
-                    persisted_revoked = ps.control.revoked;
-                }
-
                 let journal_history: Vec<JournalEntryDto> = effects
                     .into_iter()
                     .map(|(intent_id, state)| JournalEntryDto {
@@ -724,7 +755,16 @@ impl DeviceCoreState {
         let ep = validate_wss_endpoint(&endpoint)?;
         let parsed_pin = validate_ca_pin_sha256(&ca_pin_sha256)?;
         self.server_endpoint = ep.clone();
-        self.ca_pin_sha256 = parsed_pin;
+        self.ca_pin_sha256 = parsed_pin.clone();
+        if !self.journal_path.as_os_str().is_empty() {
+            let enr_path = enrollment_file_path(&self.journal_path);
+            if let Ok(raw) = std::fs::read_to_string(&enr_path) {
+                if let Ok(mut enr) = serde_json::from_str::<PersistedEnrollment>(&raw) {
+                    enr.ca_pin_sha256 = parsed_pin;
+                    write_enrollment_atomic(&enr_path, &enr)?;
+                }
+            }
+        }
         self.audit
             .push(format!("DEV_CONNECTION_CONFIGURED: endpoint={ep}"));
         self.persist_control()
@@ -755,6 +795,13 @@ impl DeviceCoreState {
                     .allow_browser_origin(trimmed)
                     .map_err(|e| ServiceError::recoverable("INVALID_BROWSER_ORIGIN_POLICY", e))?;
             }
+        }
+        #[cfg(not(debug_assertions))]
+        if input.allow_mock_build || input.allow_mock_android {
+            return Err(ServiceError::recoverable(
+                "MOCK_DRIVERS_FORBIDDEN_IN_RELEASE",
+                "mock build/android drivers are forbidden in release builds",
+            ));
         }
         next_policy.allow_mock_build = input.allow_mock_build;
         next_policy.allow_mock_android = input.allow_mock_android;
@@ -1486,6 +1533,7 @@ impl DeviceCoreState {
 pub struct DeviceService {
     core: Arc<Mutex<DeviceCoreState>>,
     supervisor: RuntimeSupervisor,
+    session_guard: Arc<InteractiveSessionGuard>,
     pending_pairing: Mutex<Option<PendingPairingState>>,
     _instance_guard: Option<SingleInstanceGuard>,
 }
@@ -1500,12 +1548,26 @@ impl DeviceService {
     /// Opens the service at `journal_path`, enforcing RSK-05 single-instance exclusivity.
     pub fn open_in(journal_path: &Path) -> Result<Self, ServiceError> {
         let instance_guard = SingleInstanceGuard::acquire(journal_path)?;
+        Self::open_in_with_guard(
+            journal_path,
+            instance_guard,
+            Arc::new(InteractiveSessionGuard::os_default()),
+        )
+    }
+
+    /// Opens the service at `journal_path`, taking direct ownership of an already-acquired
+    /// `SingleInstanceGuard` (zero release/re-acquire TOCTOU gap) and an `InteractiveSessionGuard`.
+    pub fn open_in_with_guard(
+        journal_path: &Path,
+        instance_guard: SingleInstanceGuard,
+        session_guard: Arc<InteractiveSessionGuard>,
+    ) -> Result<Self, ServiceError> {
         let supervisor = RuntimeSupervisor::new(false)?;
         let core = DeviceCoreState::open_in_with_emergency(
             journal_path,
             supervisor.emergency_stopped_arc(),
         );
-        Self::from_parts(core, supervisor, Some(instance_guard))
+        Self::from_parts(core, supervisor, session_guard, Some(instance_guard))
     }
 
     /// Opens in fail-closed mode without panicking even if the journal path is invalid
@@ -1526,6 +1588,7 @@ impl DeviceService {
                 Self {
                     core: Arc::new(Mutex::new(core)),
                     supervisor,
+                    session_guard: Arc::new(InteractiveSessionGuard::os_default()),
                     pending_pairing: Mutex::new(None),
                     _instance_guard: None,
                 }
@@ -1536,6 +1599,7 @@ impl DeviceService {
     fn from_parts(
         mut core: DeviceCoreState,
         supervisor: RuntimeSupervisor,
+        session_guard: Arc<InteractiveSessionGuard>,
         instance_guard: Option<SingleInstanceGuard>,
     ) -> Result<Self, ServiceError> {
         // Wire core.emergency_stopped to share the supervisor's exact AtomicBool.
@@ -1549,9 +1613,22 @@ impl DeviceService {
         Ok(Self {
             core: Arc::new(Mutex::new(core)),
             supervisor,
+            session_guard,
             pending_pairing: Mutex::new(None),
             _instance_guard: instance_guard,
         })
+    }
+
+    pub fn session_guard(&self) -> &Arc<InteractiveSessionGuard> {
+        &self.session_guard
+    }
+
+    pub fn ensure_gui_automation_allowed(&self) -> Result<(), ServiceError> {
+        self.session_guard.ensure_gui_automation_allowed()
+    }
+
+    pub fn tokio_handle(&self) -> &tokio::runtime::Handle {
+        self.supervisor.tokio_handle()
     }
 
     /// Returns a lock-free `EmergencyStopHandle` that NEVER blocks on any mutex or network.
@@ -1650,8 +1727,64 @@ impl DeviceService {
         Ok(snap)
     }
 
-    /// RSK-02: Permanently revokes the device, securely zeroizes and deletes
-    /// `device-identities-v1/<digest>.key` alongside `enrollment.json`, and shuts down WSS.
+    /// P2-1: Non-blocking emergency-stop fast path for IPC handlers.
+    ///
+    /// Immediately latches the lock-free `AtomicBool` and fences/cancels live WSS execution,
+    /// attempts a short bounded `try_lock` on `core` to persist durably, and if `core` is
+    /// contended spawns background persistence on `tokio_rt` so the IPC caller receives
+    /// `CommandAck::Stopped` promptly without deadlocking on `core.lock()`.
+    /// Returns `Ok(true)` if persisted synchronously, or `Ok(false)` if queued asynchronously.
+    pub fn try_stop_local_fast(&self, reason: &str) -> Result<bool, ServiceError> {
+        self.supervisor.trigger_emergency_stop();
+        if let Ok(mut pending) = self.pending_pairing.try_lock() {
+            *pending = None;
+        }
+        for attempt in 0..5 {
+            match self.core.try_lock() {
+                Ok(mut guard) => {
+                    guard.emergency_stopped.store(true, Ordering::SeqCst);
+                    guard.stop_local_emergency()?;
+                    guard
+                        .audit
+                        .push(format!("IPC_EMERGENCY_STOP: reason={reason}"));
+                    let _ = guard.persist_control();
+                    drop(guard);
+                    self.supervisor.signal_control_and_shutdown("STOP");
+                    self.supervisor.clear_live_control();
+                    return Ok(true);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(ServiceError::fatal(
+                        "STATE_LOCKED",
+                        "device service state poisoned",
+                    ));
+                }
+            }
+        }
+        // Contended: spawn background persistence task so durable stop state is guaranteed
+        // without blocking the emergency-stop fast path.
+        let core_bg = Arc::clone(&self.core);
+        let reason_bg = reason.to_owned();
+        self.supervisor.tokio_handle().spawn_blocking(move || {
+            if let Ok(mut guard) = core_bg.lock() {
+                guard.emergency_stopped.store(true, Ordering::SeqCst);
+                let _ = guard.stop_local_emergency();
+                guard
+                    .audit
+                    .push(format!("IPC_EMERGENCY_STOP_ASYNC: reason={reason_bg}"));
+                let _ = guard.persist_control();
+            }
+        });
+        Ok(false)
+    }
+
+    /// RSK-02 / P2-6: Permanently revokes the device, securely zeroizes and deletes ONLY the
+    /// targeted identity's DPAPI `.key` file alongside matching `enrollment.json`, and shuts down WSS.
     pub fn revoke_local(&self) -> Result<DeviceSnapshot, ServiceError> {
         self.supervisor.trigger_emergency_stop();
         if let Some(ctrl) = self.supervisor.live_control_handle() {
@@ -1660,18 +1793,25 @@ impl DeviceService {
         if let Ok(mut pending) = self.pending_pairing.lock() {
             *pending = None;
         }
-        let (snap, journal_path) = self.with_core(|c| {
+        let (snap, journal_path, target_identity_id) = self.with_core(|c| {
             c.revoke_local_device()?;
-            Ok::<_, ServiceError>((c.snapshot(), c.journal_path.clone()))
+            Ok::<_, ServiceError>((
+                c.snapshot(),
+                c.journal_path.clone(),
+                c.scope.device_identity_id.clone(),
+            ))
         })??;
-        self.purge_enrollment_and_identity_keys(&journal_path)?;
+        let target_opt = (!target_identity_id.is_empty()
+            && target_identity_id != default_local_scope().device_identity_id)
+            .then_some(target_identity_id.as_str());
+        purge_enrollment_and_identity_keys_for_target(&journal_path, target_opt)?;
         self.supervisor.signal_control_and_shutdown("REVOKE");
         self.supervisor.clear_live_control();
         Ok(snap)
     }
 
-    /// RSK-02: Unpairs the device, securely zeroizes and deletes
-    /// `device-identities-v1/<digest>.key` alongside `enrollment.json`, and shuts down WSS.
+    /// RSK-02 / P2-6: Unpairs the device, securely zeroizes and deletes ONLY the targeted
+    /// identity's DPAPI `.key` file alongside matching `enrollment.json`, and shuts down WSS.
     pub fn unpair_local(&self) -> Result<DeviceSnapshot, ServiceError> {
         if let Some(ctrl) = self.supervisor.live_control_handle() {
             ctrl.trigger_disconnect();
@@ -1679,28 +1819,21 @@ impl DeviceService {
         if let Ok(mut pending) = self.pending_pairing.lock() {
             *pending = None;
         }
-        let (snap, journal_path) = self.with_core(|c| {
+        let (snap, journal_path, target_identity_id) = self.with_core(|c| {
             c.unpair_local()?;
-            Ok::<_, ServiceError>((c.snapshot(), c.journal_path.clone()))
+            Ok::<_, ServiceError>((
+                c.snapshot(),
+                c.journal_path.clone(),
+                c.scope.device_identity_id.clone(),
+            ))
         })??;
-        self.purge_enrollment_and_identity_keys(&journal_path)?;
+        let target_opt = (!target_identity_id.is_empty()
+            && target_identity_id != default_local_scope().device_identity_id)
+            .then_some(target_identity_id.as_str());
+        purge_enrollment_and_identity_keys_for_target(&journal_path, target_opt)?;
         self.supervisor.signal_control_and_shutdown("DISCONNECT");
         self.supervisor.clear_live_control();
         Ok(snap)
-    }
-
-    fn purge_enrollment_and_identity_keys(&self, journal_path: &Path) -> Result<(), ServiceError> {
-        if journal_path.as_os_str().is_empty() {
-            return Ok(());
-        }
-        let enr_path = enrollment_file_path(journal_path);
-        let existing_enr = std::fs::read_to_string(&enr_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PersistedEnrollment>(&raw).ok());
-        let store_root = default_identity_store_root(journal_path);
-        purge_device_identity_keys(&store_root, existing_enr.as_ref())?;
-        securely_zeroize_and_delete_file(&enr_path)?;
-        Ok(())
     }
 
     pub fn active_wss_epoch(&self) -> u64 {
@@ -1807,6 +1940,12 @@ impl DeviceService {
         device_identity_id: String,
         force_if_unknown: bool,
     ) -> Result<DeviceSnapshot, ServiceError> {
+        if self.supervisor.is_emergency_stopped() {
+            return Err(ServiceError::recoverable(
+                "LOCAL_STOP_OR_REVOKED",
+                "cannot switch account scope while emergency stop is active",
+            ));
+        }
         if device_identity_id.trim().is_empty()
             || device_identity_id.len() > 256
             || device_identity_id.chars().any(char::is_control)
@@ -1828,6 +1967,12 @@ impl DeviceService {
                 return Err(ServiceError::fatal(
                     "JOURNAL_UNAVAILABLE",
                     "cannot switch scope while journal is unavailable",
+                ));
+            }
+            if c.is_effectively_stopped() {
+                return Err(ServiceError::recoverable(
+                    "LOCAL_STOP_OR_REVOKED",
+                    "cannot switch account scope while emergency stop is active",
                 ));
             }
             // Cancel outgoing driver work and purge all in-memory caches/secrets.
@@ -1994,6 +2139,8 @@ impl DeviceService {
         let core_obs = Arc::clone(&self.core);
         let live_ctrl_obs = self.supervisor.live_control_arc();
         let epoch_obs = self.supervisor.active_wss_epoch_arc();
+        let emergency_obs = self.supervisor.emergency_stopped_arc();
+        let session_guard_obs = Arc::clone(&self.session_guard);
         let control_obs = control.clone();
 
         let wss_handle = GatewayWssRuntime::spawn(
@@ -2038,22 +2185,53 @@ impl DeviceService {
                             let _ = guard.persist_control();
                         }
                     }
-                    WssRuntimeEvent::RemoteControl { action, .. } => {
-                        if let Ok(mut guard) = core_obs.lock() {
-                            match action.as_str() {
-                                "REVOKE" => {
-                                    let _ = guard.revoke_local_device();
+                    WssRuntimeEvent::RemoteControl { action, .. } => match action.as_str() {
+                        "REVOKE" => {
+                            emergency_obs.store(true, Ordering::SeqCst);
+                            control_obs.trigger_revoke();
+                            let purge_ctx = if let Ok(mut guard) = core_obs.lock() {
+                                let _ = guard.revoke_local_device();
+                                let target_id = guard.scope.device_identity_id.clone();
+                                let target_opt = (!target_id.is_empty()
+                                    && target_id != default_local_scope().device_identity_id)
+                                    .then_some(target_id);
+                                Some((guard.journal_path.clone(), target_opt))
+                            } else {
+                                None
+                            };
+                            if let Some((journal_path, target_opt)) = purge_ctx {
+                                let purge_res = purge_enrollment_and_identity_keys_for_target(
+                                    &journal_path,
+                                    target_opt.as_deref(),
+                                );
+                                if let Ok(mut guard) = core_obs.lock() {
+                                    match purge_res {
+                                        Ok(purged) => guard.audit.push(format!(
+                                            "REMOTE_REVOKE_KEYS_PURGED: count={purged}"
+                                        )),
+                                        Err(err) => guard
+                                            .audit
+                                            .push(format!("REMOTE_REVOKE_KEY_PURGE_FAILED: {err}")),
+                                    }
+                                    let _ = guard.persist_control();
                                 }
-                                "STOP" => {
-                                    let _ = guard.stop_local_emergency();
-                                }
-                                "PAUSE" => {
-                                    let _ = guard.pause_local();
-                                }
-                                _ => {}
                             }
                         }
-                    }
+                        "STOP" => {
+                            emergency_obs.store(true, Ordering::SeqCst);
+                            control_obs.trigger_local_stop();
+                            if let Ok(mut guard) = core_obs.lock() {
+                                let _ = guard.stop_local_emergency();
+                            }
+                        }
+                        "PAUSE" => {
+                            control_obs.set_paused(true);
+                            if let Ok(mut guard) = core_obs.lock() {
+                                let _ = guard.pause_local();
+                            }
+                        }
+                        _ => {}
+                    },
                     WssRuntimeEvent::DispatchProcessed { .. } => {
                         if let Ok(mut guard) = core_obs.lock() {
                             guard.refresh_journal_history();
@@ -2074,9 +2252,22 @@ impl DeviceService {
                             }
                         }
                     }
+                    WssRuntimeEvent::DispatchStarted { .. } => {
+                        if real_drivers_enabled {
+                            if let Err(err) = session_guard_obs.ensure_gui_automation_allowed() {
+                                control_obs.set_paused(true);
+                                if let Ok(mut guard) = core_obs.lock() {
+                                    guard.paused = true;
+                                    guard
+                                        .audit
+                                        .push(format!("INTERACTIVE_SESSION_GUARD_BLOCKED: {err}"));
+                                    let _ = guard.persist_control();
+                                }
+                            }
+                        }
+                    }
                     WssRuntimeEvent::Reconnecting { .. }
-                    | WssRuntimeEvent::CapabilityAcked { .. }
-                    | WssRuntimeEvent::DispatchStarted { .. } => {}
+                    | WssRuntimeEvent::CapabilityAcked { .. } => {}
                 }
             },
         );
@@ -2088,7 +2279,7 @@ impl DeviceService {
     pub fn connect_enrolled_dpapi(&self, enr: &PersistedEnrollment) -> Result<u64, ServiceError> {
         let server_verifying_key = decode_hex_exact::<32>(&enr.server_verifying_key_hex)?;
         let configured_pin = self.with_core(|c| c.ca_pin_sha256.clone()).ok().flatten();
-        let effective_pin = enr.ca_pin_sha256.as_deref().or(configured_pin.as_deref());
+        let effective_pin = configured_pin.as_deref().or(enr.ca_pin_sha256.as_deref());
         let bound_ep = BoundWssEndpoint::build(&enr.connect_url, None, effective_pin)?;
         let provider = Arc::new(DpapiIdentityProvider {
             store_root: enr.identity_store_root.clone(),
@@ -2235,18 +2426,7 @@ impl DeviceService {
             .await
             .map_err(|e| ServiceError::recoverable("PAIRING_COMPLETE_FAILED", e))?;
         let enr_path = enrollment_file_path(&journal_path);
-        let serialized = serde_json::to_string_pretty(&pending.enrollment).map_err(|_| {
-            ServiceError::fatal(
-                "ENROLLMENT_SERIALIZE_FAILED",
-                "failed to serialize enrollment",
-            )
-        })?;
-        std::fs::write(&enr_path, serialized).map_err(|_| {
-            ServiceError::fatal(
-                "ENROLLMENT_PERSIST_FAILED",
-                "failed to write enrollment.json",
-            )
-        })?;
+        write_enrollment_atomic(&enr_path, &pending.enrollment)?;
         self.connect_enrolled_dpapi(&pending.enrollment)?;
 
         self.with_core(|c| {
@@ -2342,6 +2522,9 @@ impl DeviceService {
                 "invalid dispatch envelope JSON",
             )
         })?;
+        if is_gui_automation_envelope(&envelope) {
+            self.session_guard.ensure_gui_automation_allowed()?;
+        }
         let prep = {
             let mut h = handler.lock().map_err(|_| {
                 ServiceError::fatal(
@@ -2409,6 +2592,87 @@ impl Drop for DeviceService {
     fn drop(&mut self) {
         self.shutdown_wss_runtime();
     }
+}
+
+/// Returns `true` when a gateway dispatch envelope targets GUI, desktop, or browser automation
+/// that requires an active, unlocked, non-UAC, connected interactive Windows desktop session.
+pub fn is_gui_automation_envelope(envelope: &serde_json::Value) -> bool {
+    let op_str = envelope
+        .get("capability")
+        .or_else(|| envelope.get("operation"))
+        .or_else(|| envelope.get("op"))
+        .or_else(|| envelope.get("action"))
+        .or_else(|| envelope.get("tool"))
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase);
+
+    if let Some(op) = op_str {
+        if op.starts_with("native_exec.")
+            || op.starts_with("native.")
+            || op.starts_with("fs.")
+            || op.starts_with("exec.")
+            || op.starts_with("build.")
+            || op.starts_with("adb.")
+        {
+            return false;
+        }
+        if op.starts_with("desktop.")
+            || op.starts_with("win32.")
+            || op.starts_with("browser.")
+            || op.starts_with("chrome.")
+            || op.starts_with("cua.")
+            || op.starts_with("gui.")
+            || op.starts_with("ui.")
+            || op.starts_with("screen.")
+            || op.starts_with("window.")
+            || op.starts_with("input.")
+        {
+            return true;
+        }
+    }
+
+    if let Some(target_kind) = envelope
+        .get("target")
+        .and_then(|t| t.get("kind").or_else(|| t.get("type")))
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase)
+    {
+        if matches!(
+            target_kind.as_str(),
+            "desktop" | "desktop_app" | "browser" | "browser_origin" | "window" | "gui" | "cua"
+        ) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// P1-4 / P2-6: Securely zeroizes and deletes ONLY the targeted identity's DPAPI `.key` file(s)
+/// and deletes `enrollment.json` if it belongs to the targeted identity (or if no target filter
+/// was specified).
+pub fn purge_enrollment_and_identity_keys_for_target(
+    journal_path: &Path,
+    target_identity_id: Option<&str>,
+) -> Result<usize, ServiceError> {
+    if journal_path.as_os_str().is_empty() {
+        return Ok(0);
+    }
+    let enr_path = enrollment_file_path(journal_path);
+    let existing_enr = std::fs::read_to_string(&enr_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedEnrollment>(&raw).ok());
+    let store_root = default_identity_store_root(journal_path);
+    let purged =
+        purge_device_identity_key_scoped(&store_root, existing_enr.as_ref(), target_identity_id)?;
+    let should_delete_enrollment = match (&existing_enr, target_identity_id) {
+        (Some(enr), Some(tid)) => enr.device_identity_id == tid,
+        _ => true,
+    };
+    if should_delete_enrollment {
+        securely_zeroize_and_delete_file(&enr_path)?;
+    }
+    Ok(purged)
 }
 
 #[cfg(test)]

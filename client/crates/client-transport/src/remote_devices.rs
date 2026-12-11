@@ -80,8 +80,8 @@ pub struct DeviceDispatchDto {
     pub status: String,
     #[serde(default)]
     pub window_identity: Option<String>,
-    #[serde(default)]
-    pub window_generation: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
+    pub window_generation: Option<String>,
     #[serde(default)]
     pub receipt_ref: Option<String>,
     #[serde(default)]
@@ -245,4 +245,23 @@ pub struct RemoteDeviceTaskSubmitResponseDto {
     pub task_id: String,
     #[serde(default, alias = "run_id")]
     pub run_id: Option<String>,
+}
+
+fn deserialize_opt_string_or_u64<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrInt {
+        Str(String),
+        Int(u64),
+    }
+    Option::<StringOrInt>::deserialize(deserializer).map(|opt| {
+        opt.map(|v| match v {
+            StringOrInt::Str(s) => s,
+            StringOrInt::Int(n) => n.to_string(),
+        })
+    })
 }

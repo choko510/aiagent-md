@@ -127,8 +127,8 @@ sha = subprocess.check_output(["git", "rev-parse", "MERGE_HEAD"], text=True).str
 
 # 1. .gitignore
 resolve_if_conflicted(".gitignore", [(
-    f"<<<<<<< HEAD\nclient-ui-rs/dist/\n=======\ndeploy/compose/.aiagent-deploy.json\ndeploy/compose/.aiagent-bootstrap.json\n>>>>>>> {sha}",
-    "client-ui-rs/dist/\ndeploy/compose/.aiagent-deploy.json\ndeploy/compose/.aiagent-bootstrap.json",
+    f"<<<<<<< HEAD\nclient/dist/\n=======\ndeploy/compose/.aiagent-deploy.json\ndeploy/compose/.aiagent-bootstrap.json\n>>>>>>> {sha}",
+    "client/dist/\ndeploy/compose/.aiagent-deploy.json\ndeploy/compose/.aiagent-bootstrap.json",
 )])
 
 # 2. backend/packages/api/src/aiagent_api/app.py
@@ -151,7 +151,7 @@ resolve_if_conflicted("backend/packages/core/src/aiagent_core/ops.py", [(
     f"""<<<<<<< HEAD
         iso_env = os.environ.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "/etc/aiagent/isolation.json")
         iso = (isolation_file or Path(iso_env)).resolve()
-        dist = (web_dist_dir or (root / "client-ui-rs" / "dist" / "rust-web")).resolve()
+        dist = (web_dist_dir or (root / "client" / "dist" / "rust-web")).resolve()
 =======
         state_file = (deploy_state_file or (compose_dir / ".aiagent-deploy.json")).resolve()
         boot_file = (bootstrap_state_file or (compose_dir / ".aiagent-bootstrap.json")).resolve()
@@ -185,7 +185,7 @@ resolve_if_conflicted("backend/packages/core/src/aiagent_core/ops.py", [(
                 iso = cand.resolve() if cand.is_absolute() else (compose_dir / cand).resolve()
             else:
                 iso = Path("/etc/aiagent/isolation.json").resolve()
-        dist = (web_dist_dir or (root / "client-ui-rs" / "dist" / "rust-web")).resolve()""",
+        dist = (web_dist_dir or (root / "client" / "dist" / "rust-web")).resolve()""",
 )])
 
 # 4. backend/packages/runtime/src/aiagent_runtime/worker.py

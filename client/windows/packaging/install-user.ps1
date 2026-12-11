@@ -43,7 +43,10 @@ Write-Host "[install-user]   IPC protocol version : $($Manifest.ipc_protocol_ver
 Write-Host "[install-user]   SIGNING_STATUS       : $($Manifest.signing_status)"
 
 # 2. Verify SHA-256 checksums before touching target installation
-if (-not $SkipChecksumVerify -and (Test-Path $ShaPath)) {
+if (-not $SkipChecksumVerify) {
+    if (-not (Test-Path $ShaPath)) {
+        throw "Missing SHA256SUMS.txt at $ShaPath (pass -SkipChecksumVerify only for explicit local bypass)"
+    }
     Write-Host "[install-user] Verifying SHA256SUMS.txt..."
     foreach ($line in (Get-Content -Path $ShaPath -Encoding UTF8)) {
         $trimmed = $line.Trim()

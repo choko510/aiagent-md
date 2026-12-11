@@ -353,7 +353,7 @@ pub fn dto_to_core_device_dispatch(dto: &DeviceDispatchDto) -> RemoteDeviceDispa
         operation: dto.operation.clone(),
         status: dto.status.clone(),
         window_identity: dto.window_identity.clone(),
-        window_generation: dto.window_generation,
+        window_generation: dto.window_generation.clone(),
         receipt_ref: dto.receipt_ref.clone(),
         expires_at: dto.expires_at.clone(),
         created_at: dto.created_at.clone(),

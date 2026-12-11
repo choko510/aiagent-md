@@ -27,6 +27,8 @@ fn sample_snapshot() -> DeviceStatusSnapshot {
             allow_browser_relay: true,
             require_confirmation_for_destructive: true,
             allowed_workspace_roots: vec!["C:\\Users\\demo\\workspace".to_string()],
+            allowed_desktop_apps: vec!["notepad.exe".to_string()],
+            allowed_browser_origins: vec!["https://docs.example.com".to_string()],
         },
         native_exec: NativeExecConfig {
             enabled: true,

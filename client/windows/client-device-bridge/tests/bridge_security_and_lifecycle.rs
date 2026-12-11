@@ -284,6 +284,8 @@ fn trusted_shell_token_isolates_privileged_commands_from_untrusted_payloads() {
                 allow_browser_relay: false,
                 require_confirmation_for_destructive: true,
                 allowed_workspace_roots: vec!["D:\\proj".to_string()],
+                allowed_desktop_apps: vec!["code.exe".to_string()],
+                allowed_browser_origins: vec!["https://spaces.example.invalid".to_string()],
             }),
         )
         .unwrap();

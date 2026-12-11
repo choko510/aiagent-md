@@ -367,7 +367,7 @@ fn product_client_executes_remote_device_rest_lifecycle_over_http() {
     let task = client
         .submit_remote_device_task(
             &RemoteDeviceTaskSubmitRequestDto {
-                schema_version: "v1".to_owned(),
+                schema_version: "1.0".to_owned(),
                 goal: "Inspect remote build window".to_owned(),
                 profile: Some("default".to_owned()),
                 model: None,
@@ -380,4 +380,19 @@ fn product_client_executes_remote_device_rest_lifecycle_over_http() {
     assert_eq!(task.run_id.as_deref(), Some("run-99"));
 
     handle.join().expect("server thread joined");
+}
+
+#[test]
+fn window_generation_accepts_string_and_integer() {
+    let from_str: client_transport::DeviceDispatchDto = serde_json::from_str(
+        r#"{"dispatchId":"d1","toolIntentId":"ti1","operation":"click","status":"COMPLETED","windowGeneration":"gen-42"}"#,
+    )
+    .expect("string windowGeneration must deserialize");
+    assert_eq!(from_str.window_generation.as_deref(), Some("gen-42"));
+
+    let from_int: client_transport::DeviceDispatchDto = serde_json::from_str(
+        r#"{"dispatchId":"d2","toolIntentId":"ti2","operation":"click","status":"COMPLETED","windowGeneration":7}"#,
+    )
+    .expect("integer windowGeneration must deserialize");
+    assert_eq!(from_int.window_generation.as_deref(), Some("7"));
 }

@@ -167,35 +167,30 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
         )
         .unwrap();
 
-    // 6. StartPairing & CompletePairing
-    let pair_ack = bridge
-        .dispatch_privileged(
-            &token,
-            PrivilegedCommand::StartPairing {
-                gateway_url: "wss://gateway.example.com/v1/device/connect".into(),
-                account_scope: "https://gateway.example.com|tenant-a|user-a|dev-a".into(),
-            },
-        )
-        .unwrap();
-    let pairing_id = match pair_ack {
-        CommandAck::PairingStarted { pairing_id, .. } => pairing_id,
-        other => panic!("expected PairingStarted, got {other:?}"),
-    };
-    let snap_during_pair = bridge.refresh_snapshot().unwrap();
-    assert_eq!(
-        snap_during_pair.pairing_state,
-        PairingState::PairingInProgress
+    // 6. StartPairing & CompletePairing (P1-5: real DeviceService pairing delegation; no fake stub)
+    let missing_bootstrap = bridge.dispatch_privileged(
+        &token,
+        PrivilegedCommand::StartPairing {
+            gateway_url: "wss://gateway.example.com/v1/device/connect".into(),
+            account_scope: "https://gateway.example.com|tenant-a|user-a|dev-a".into(),
+        },
     );
+    assert!(matches!(
+        missing_bootstrap,
+        Err(BridgeError::CommandRejected { ref code, .. }) if code == "PAIRING_BOOTSTRAP_REQUIRED"
+    ));
 
-    bridge
-        .dispatch_privileged(
-            &token,
-            PrivilegedCommand::CompletePairing {
-                pairing_id,
-                confirmation_code: RedactedString::new("ABCD-1234"),
-            },
-        )
-        .unwrap();
+    let complete_without_session = bridge.dispatch_privileged(
+        &token,
+        PrivilegedCommand::CompletePairing {
+            pairing_id: "pair-nonexistent".into(),
+            confirmation_code: RedactedString::new("ABCD-1234"),
+        },
+    );
+    assert!(matches!(
+        complete_without_session,
+        Err(BridgeError::CommandRejected { ref code, .. }) if code == "NO_PENDING_PAIRING_SESSION"
+    ));
 
     // 7. ConnectGateway (fails closed cleanly when no enrollment.json exists yet)
     let conn_err = bridge.dispatch_privileged(&token, PrivilegedCommand::ConnectGateway);
@@ -204,19 +199,34 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
         Err(BridgeError::CommandRejected { ref code, .. }) if code == "DEVICE_ENROLLMENT_NOT_FOUND"
     ));
 
-    // 8. ConfigureLocalPolicy + ConfigureNativeExec
+    // 8. ConfigureLocalPolicy + ConfigureNativeExec (P1-6: preserves desktop_apps & browser_origins)
     bridge
         .dispatch_privileged(
             &token,
             PrivilegedCommand::ConfigureLocalPolicy(LocalPolicyConfig {
                 allow_file_read: true,
                 allow_file_write: false,
-                allow_browser_relay: false,
+                allow_browser_relay: true,
                 require_confirmation_for_destructive: true,
                 allowed_workspace_roots: vec![ws_dir.to_string_lossy().into_owned()],
+                allowed_desktop_apps: vec!["notepad.exe".into()],
+                allowed_browser_origins: vec!["https://docs.example.com".into()],
             }),
         )
         .unwrap();
+    let svc_snap_after_policy = svc.snapshot().unwrap();
+    assert_eq!(
+        svc_snap_after_policy
+            .active_permissions
+            .allowed_desktop_apps,
+        vec!["notepad.exe".to_owned()]
+    );
+    assert_eq!(
+        svc_snap_after_policy
+            .active_permissions
+            .allowed_browser_origins,
+        vec!["https://docs.example.com".to_owned()]
+    );
     bridge
         .dispatch_privileged(
             &token,
@@ -1037,4 +1047,382 @@ fn r7_data_migrator_fresh_legacy_idempotent_corrupt_scope_mismatch_and_monotonic
     .unwrap();
     let m_err = DataMigrator::migrate_if_needed(corrupt_m_dir.path(), None).unwrap_err();
     assert_eq!(m_err.code, "MIGRATION_STATE_CORRUPT");
+}
+
+// ============================================================================
+// R9 Remediation Regression Tests (P1-3, P1-4, P1-5, P1-6, P2-1, P2-3, P2-4, P2-6, P2-7, P2-8)
+// ============================================================================
+
+#[test]
+fn r9_p1_3_interactive_session_guard_enforced_on_gui_dispatch() {
+    let dir = TempDir::new().unwrap();
+    let journal_path = dir.path().join("journal.db");
+    let guard_lock = aiagent_device_service::SingleInstanceGuard::acquire(&journal_path).unwrap();
+    let probe = Arc::new(AtomicSessionProbe::new(
+        InteractiveSessionState::SessionLocked,
+    ));
+    let session_guard = Arc::new(InteractiveSessionGuard::with_probe(probe.clone()));
+
+    let service =
+        DeviceService::open_in_with_guard(&journal_path, guard_lock, session_guard).unwrap();
+
+    // GUI automation envelope must fail closed when session is locked / RDP-disconnected / UAC / Session 0.
+    let gui_env = r#"{"capability":"desktop.click","target":{"kind":"desktop_app"}}"#;
+    let non_gui_env = r#"{"capability":"native_exec.read_file","target":{"kind":"workspace"}}"#;
+    assert!(aiagent_device_service::is_gui_automation_envelope(
+        &serde_json::from_str(gui_env).unwrap()
+    ));
+    assert!(!aiagent_device_service::is_gui_automation_envelope(
+        &serde_json::from_str(non_gui_env).unwrap()
+    ));
+
+    // Locked session blocks GUI automation immediately before dispatch.
+    assert_eq!(
+        service.ensure_gui_automation_allowed().unwrap_err().code,
+        "SESSION_LOCKED"
+    );
+
+    // RDP disconnected blocks GUI automation.
+    probe.set_state(InteractiveSessionState::RdpDisconnected);
+    assert_eq!(
+        service.ensure_gui_automation_allowed().unwrap_err().code,
+        "RDP_SESSION_DISCONNECTED"
+    );
+
+    // UAC secure desktop blocks GUI automation.
+    probe.set_state(InteractiveSessionState::UacSecureDesktop);
+    assert_eq!(
+        service.ensure_gui_automation_allowed().unwrap_err().code,
+        "UAC_SECURE_DESKTOP_ACTIVE"
+    );
+
+    // Interactive session allows GUI automation.
+    probe.set_state(InteractiveSessionState::Interactive);
+    assert!(service.ensure_gui_automation_allowed().is_ok());
+}
+
+#[test]
+fn r9_p1_4_and_p2_6_scoped_dpapi_purge_and_atomic_enrollment() {
+    let dir = TempDir::new().unwrap();
+    let journal_path = dir.path().join("journal.db");
+    let enr_path = aiagent_device_service::enrollment_file_path(&journal_path);
+    let id_dir = dir.path().join("device-identities-v1");
+    std::fs::create_dir_all(&id_dir).unwrap();
+
+    let enr_a = PersistedEnrollment {
+        connect_url: "wss://gateway-a.example.com/v1/device/connect".into(),
+        server_origin: "https://gateway-a.example.com".into(),
+        tenant_id: "tenant-a".into(),
+        owner_user_id: "owner-a".into(),
+        device_identity_id: "01940000-0000-7000-8000-0000000000aa".into(),
+        device_id: "01940000-0000-7000-8000-0000000000a1".into(),
+        workspace_id: "ws-a".into(),
+        task_id: "task-a".into(),
+        server_verifying_key_hex: "7".repeat(64),
+        revocation_generation: 0,
+        real_drivers_enabled: true,
+        identity_store_root: dir.path().to_path_buf(),
+        ca_pin_sha256: Some("b".repeat(64)),
+    };
+    let key_a_name = aiagent_device_service::identity_key_filename_for_enrollment(&enr_a).unwrap();
+    let key_a_path = id_dir.join(key_a_name);
+    let key_b_path = id_dir.join(format!("{}.key", "f".repeat(64)));
+    std::fs::write(&key_a_path, b"SECRET-KEY-ACCOUNT-A").unwrap();
+    std::fs::write(&key_b_path, b"SECRET-KEY-ACCOUNT-B").unwrap();
+    aiagent_device_service::write_enrollment_atomic(&enr_path, &enr_a).unwrap();
+    assert!(enr_path.exists());
+
+    // Scoped purge for identity A must delete ONLY key A and enrollment.json, leaving key B intact.
+    let purged = aiagent_device_service::purge_enrollment_and_identity_keys_for_target(
+        &journal_path,
+        Some(&enr_a.device_identity_id),
+    )
+    .unwrap();
+    assert_eq!(purged, 1);
+    assert!(
+        !key_a_path.exists(),
+        "target identity key A must be deleted"
+    );
+    assert!(
+        !enr_path.exists(),
+        "matching enrollment.json must be deleted"
+    );
+    assert!(
+        key_b_path.exists(),
+        "unrelated identity key B must NOT be deleted by scoped purge"
+    );
+}
+
+#[test]
+fn r9_p2_1_lock_free_emergency_stop_fast_path_under_contended_core_mutex() {
+    let dir = TempDir::new().unwrap();
+    let journal_path = dir.path().join("journal.db");
+    let service = Arc::new(DeviceService::open_in(&journal_path).unwrap());
+    let lifecycle = Arc::new(Mutex::new(LifecycleManager::new(
+        LifecycleConfig {
+            mode: LifecycleMode::Unified,
+            persist_in_background_on_ui_close: false,
+            autostart_on_login: false,
+        },
+        Arc::new(InMemoryAutostartBackend::default()),
+        None,
+    )));
+    let probe = Arc::new(AtomicSessionProbe::new(
+        InteractiveSessionState::Interactive,
+    ));
+    let session_guard = Arc::new(InteractiveSessionGuard::with_probe(probe));
+    let server = Arc::new(DeviceIpcServer::new(
+        Arc::clone(&service),
+        lifecycle,
+        session_guard,
+        9001,
+    ));
+
+    let (client_ep, mut server_ep) = InMemoryEndpoint::pair(64, 1001, 9001);
+    let server_clone = Arc::clone(&server);
+    let handle = thread::spawn(move || {
+        let _ = server_clone.serve_connection(&mut server_ep);
+    });
+
+    let authority = TrustedShellAuthority::new_for_ui_shell(1);
+    let token = authority.mint_token();
+    let mut bridge = DeviceBridge::new(AgentLaunchMode::Unified, 64);
+    bridge.connect(client_ep, 1001, true, "default").unwrap();
+
+    // Hold DeviceService's core mutex on a background thread for 250ms while sending EmergencyStop.
+    let svc_blocker = Arc::clone(&service);
+    let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+    let blocker = thread::spawn(move || {
+        let _ = svc_blocker.with_core(|_c| {
+            let _ = tx_locked.send(());
+            thread::sleep(std::time::Duration::from_millis(250));
+        });
+    });
+    rx_locked.recv().unwrap();
+
+    let started = std::time::Instant::now();
+    let outcome = bridge.emergency_stop(&token, "contended_fast_path");
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(outcome, StopOutcome::Stopped { .. }),
+        "expected StopOutcome::Stopped even while core mutex is contended, got {outcome:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "emergency stop must not deadlock waiting on 250ms core lock (took {elapsed:?})"
+    );
+    assert!(service.is_emergency_stopped());
+
+    blocker.join().unwrap();
+    // Wait briefly for background persistence task to complete and verify durable stop.
+    thread::sleep(std::time::Duration::from_millis(50));
+    let snap = service.snapshot().unwrap();
+    assert!(snap.stopped);
+
+    bridge.disconnect();
+    handle.join().unwrap();
+}
+
+#[test]
+fn r9_p2_3_corrupted_service_state_security_fields_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let journal_path = dir.path().join("journal.db");
+
+    // 1. Seed a healthy service, then corrupt ca_pin_sha256 in service-state.json.
+    {
+        let svc = DeviceService::open_in(&journal_path).unwrap();
+        drop(svc);
+    }
+    let state_path = aiagent_device_service::service_state_file_path(&journal_path);
+    let mut ps: aiagent_device_service::PersistedServiceState =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    ps.connection.ca_pin_sha256 = Some("not-a-valid-64-hex-pin".into());
+    std::fs::write(&state_path, serde_json::to_string_pretty(&ps).unwrap()).unwrap();
+
+    let reopened = DeviceService::open_in(&journal_path).unwrap();
+    let snap = reopened.snapshot().unwrap();
+    assert!(
+        snap.stopped,
+        "corrupted ca_pin_sha256 must fail closed into stopped state"
+    );
+    let err_code = reopened
+        .with_core(|c| c.init_error.as_ref().map(|e| e.code.clone()))
+        .unwrap();
+    assert_eq!(err_code.as_deref(), Some("INVALID_CA_PIN_SHA256"));
+    drop(reopened);
+
+    // 2. Corrupt server_endpoint (non-wss://) must also fail closed.
+    ps.connection.ca_pin_sha256 = None;
+    ps.connection.server_endpoint = "http://insecure.example.com".into();
+    std::fs::write(&state_path, serde_json::to_string_pretty(&ps).unwrap()).unwrap();
+
+    let reopened2 = DeviceService::open_in(&journal_path).unwrap();
+    let snap2 = reopened2.snapshot().unwrap();
+    assert!(
+        snap2.stopped,
+        "corrupted server_endpoint must fail closed into stopped state"
+    );
+    let err_code2 = reopened2
+        .with_core(|c| c.init_error.as_ref().map(|e| e.code.clone()))
+        .unwrap();
+    assert_eq!(err_code2.as_deref(), Some("INVALID_WSS_ENDPOINT"));
+}
+
+#[test]
+fn r9_p2_4_switch_account_scope_resets_policy_cache_and_rejects_when_emergency_stopped() {
+    let dir = TempDir::new().unwrap();
+    let journal_path = dir.path().join("journal.db");
+    let service = Arc::new(DeviceService::open_in(&journal_path).unwrap());
+    let lifecycle = Arc::new(Mutex::new(LifecycleManager::new(
+        LifecycleConfig {
+            mode: LifecycleMode::Unified,
+            persist_in_background_on_ui_close: false,
+            autostart_on_login: false,
+        },
+        Arc::new(InMemoryAutostartBackend::default()),
+        None,
+    )));
+    let probe = Arc::new(AtomicSessionProbe::new(
+        InteractiveSessionState::Interactive,
+    ));
+    let session_guard = Arc::new(InteractiveSessionGuard::with_probe(probe));
+    let server = Arc::new(DeviceIpcServer::new(
+        Arc::clone(&service),
+        lifecycle,
+        session_guard,
+        9002,
+    ));
+
+    let (client_ep, mut server_ep) = InMemoryEndpoint::pair(64, 1002, 9002);
+    let server_clone = Arc::clone(&server);
+    let handle = thread::spawn(move || {
+        let _ = server_clone.serve_connection(&mut server_ep);
+    });
+
+    let authority = TrustedShellAuthority::new_for_ui_shell(1);
+    let token = authority.mint_token();
+    let mut bridge = DeviceBridge::new(AgentLaunchMode::Unified, 64);
+    bridge.connect(client_ep, 1002, true, "default").unwrap();
+
+    // Configure desktop app + browser origin on scope A.
+    bridge
+        .dispatch_privileged(
+            &token,
+            PrivilegedCommand::ConfigureLocalPolicy(LocalPolicyConfig {
+                allow_file_read: true,
+                allow_file_write: false,
+                allow_browser_relay: true,
+                require_confirmation_for_destructive: true,
+                allowed_workspace_roots: vec![],
+                allowed_desktop_apps: vec!["notepad.exe".into()],
+                allowed_browser_origins: vec!["https://scope-a.example.com".into()],
+            }),
+        )
+        .unwrap();
+
+    // Switch to clean scope B -> cached IPC policy must be reset to scope B's empty policy.
+    bridge
+        .dispatch_privileged(
+            &token,
+            PrivilegedCommand::SwitchAccountScope {
+                account_scope: "https://origin-b.example.com|tenant-b|user-b|dev-b".into(),
+            },
+        )
+        .unwrap();
+    let snap_b = bridge.refresh_snapshot().unwrap();
+    assert!(snap_b.local_policy.allowed_desktop_apps.is_empty());
+    assert!(snap_b.local_policy.allowed_browser_origins.is_empty());
+    assert!(!snap_b.native_exec.enabled);
+
+    // Trigger EmergencyStop -> subsequent SwitchAccountScope must be rejected (monotonic stop).
+    let stop_out = bridge.emergency_stop(&token, "global_stop_lock");
+    assert!(matches!(stop_out, StopOutcome::Stopped { .. }));
+
+    let switch_after_stop = bridge.dispatch_privileged(
+        &token,
+        PrivilegedCommand::SwitchAccountScope {
+            account_scope: "https://origin-c.example.com|tenant-c|user-c|dev-c".into(),
+        },
+    );
+    assert!(matches!(
+        switch_after_stop,
+        Err(BridgeError::CommandRejected { ref code, .. }) if code == "LOCAL_STOP_OR_REVOKED"
+    ));
+
+    bridge.disconnect();
+    handle.join().unwrap();
+}
+
+#[test]
+fn r9_p2_7_and_p2_8_active_scope_reopen_pin_rotation_and_migration_dual_scope() {
+    let dir = TempDir::new().unwrap();
+    let journal_path = dir.path().join("journal.db");
+    let enr_path = aiagent_device_service::enrollment_file_path(&journal_path);
+
+    let old_pin = "1".repeat(64);
+    let new_pin = "2".repeat(64);
+    let enr = PersistedEnrollment {
+        connect_url: "wss://gateway.example.com/v1/device/connect".into(),
+        server_origin: "https://gateway.example.com".into(),
+        tenant_id: "tenant-rot".into(),
+        owner_user_id: "owner-rot".into(),
+        device_identity_id: "01940000-0000-7000-8000-0000000000cc".into(),
+        device_id: "01940000-0000-7000-8000-0000000000c1".into(),
+        workspace_id: "ws-rot".into(),
+        task_id: "task-rot".into(),
+        server_verifying_key_hex: "7".repeat(64),
+        revocation_generation: 0,
+        real_drivers_enabled: true,
+        identity_store_root: dir.path().to_path_buf(),
+        ca_pin_sha256: Some(old_pin),
+    };
+    aiagent_device_service::write_enrollment_atomic(&enr_path, &enr).unwrap();
+
+    // 1. P2-8: configure_connection updates enrollment.json ca_pin_sha256 atomically.
+    {
+        let svc = DeviceService::open_in(&journal_path).unwrap();
+        svc.configure_connection(
+            "wss://gateway.example.com/v1/device/connect".into(),
+            new_pin.clone(),
+        )
+        .unwrap();
+        let reloaded_enr: PersistedEnrollment =
+            serde_json::from_str(&std::fs::read_to_string(&enr_path).unwrap()).unwrap();
+        assert_eq!(
+            reloaded_enr.ca_pin_sha256.as_deref(),
+            Some(new_pin.as_str())
+        );
+
+        // Switch to active scope and stop it.
+        let scope_key = ScopeBindingKey::new(
+            "https://gateway.example.com",
+            "local-user",
+            "tenant-rot",
+            "owner-rot",
+            "01940000-0000-7000-8000-0000000000c1",
+        )
+        .unwrap();
+        svc.switch_account_scope(scope_key, enr.device_identity_id.clone(), false)
+            .unwrap();
+        svc.stop_local().unwrap();
+    }
+
+    // 2. P2-7: Reopening opens journal.db with persisted active_scope and preserves stopped state.
+    {
+        let svc2 = DeviceService::open_in(&journal_path).unwrap();
+        let snap2 = svc2.snapshot().unwrap();
+        assert!(snap2.stopped);
+        svc2.with_core(|c| {
+            assert_eq!(c.scope.tenant_id, "https://gateway.example.com|tenant-rot");
+            assert_eq!(c.scope.owner_user_id, "owner-rot");
+        })
+        .unwrap();
+    }
+
+    // 3. Migration propagates monotonic Stopped to BOTH default_local_scope() AND enrolled scope.
+    let report = DataMigrator::migrate_if_needed(dir.path(), None).unwrap();
+    assert!(report.state.preserved_stopped);
+    let def_j = LocalJournal::open(&journal_path, &default_local_scope()).unwrap();
+    assert!(def_j.load_control(Vec::new()).unwrap().stopped);
 }

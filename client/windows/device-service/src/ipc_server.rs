@@ -11,11 +11,12 @@
 //!   `ConnectionStateChanged`, `LeaseChanged`, `PendingUnknownOpResolved`).
 
 use crate::dto::{
-    LocalPolicyInput, NativeExecConfigInput, ScopeBindingKey, ServiceError, StartupPreferences,
+    LocalPolicyInput, NativeExecConfigInput, PairingStartRequest, ScopeBindingKey, ServiceError,
+    StartupPreferences,
 };
 use crate::lifecycle::{InteractiveSessionGuard, LifecycleManager};
 use crate::service::DeviceService;
-use crate::store::{validate_wss_endpoint, DEFAULT_UNCONNECTED_ENDPOINT};
+use crate::store::{constant_time_eq, validate_wss_endpoint, DEFAULT_UNCONNECTED_ENDPOINT};
 use crate::supervisor::EmergencyStopHandle;
 use aiagent_device_ipc::{
     accept_handshake, generate_random_id, AuditLogEntry, CommandAck, CommandErrorPayload,
@@ -33,7 +34,7 @@ const PAIRING_TTL_MS: u64 = 300_000;
 #[derive(Clone, Debug)]
 struct PendingIpcPairing {
     pairing_id: String,
-    gateway_url: String,
+    verification_code: String,
     account_scope: String,
     expires_at_epoch_ms: u64,
 }
@@ -534,20 +535,69 @@ impl DeviceIpcServer {
                     Ok(u) => u,
                     Err(e) => return (self.svc_err(e), Vec::new()),
                 };
-                if let Err(e) = parse_ipc_account_scope(account_scope) {
-                    return (self.svc_err(e), Vec::new());
-                }
-                if let Ok(svc_snap) = self.service.snapshot() {
-                    if svc_snap.stopped || svc_snap.revoked {
+                // Real pairing requires a structured PairingStartRequest bootstrap JSON payload
+                // containing signed gateway bootstrap credentials (pair_url, connect_url, server key,
+                // pairing_id_hex, nonce_hex, token_hex). Never fake local pairing without gateway/DPAPI.
+                let mut pairing_req: PairingStartRequest = match serde_json::from_str(
+                    account_scope.trim(),
+                ) {
+                    Ok(req) => req,
+                    Err(_) => {
                         return (
-                            self.err_result(
-                                "LOCAL_STOP_OR_REVOKED",
-                                "cannot start pairing while stopped or revoked",
-                            ),
-                            Vec::new(),
-                        );
+                                self.err_result(
+                                    "PAIRING_BOOTSTRAP_REQUIRED",
+                                    "StartPairing requires a JSON-encoded PairingStartRequest bootstrap payload",
+                                ),
+                                Vec::new(),
+                            );
+                    }
+                };
+                if pairing_req.connect_url.trim().is_empty() {
+                    pairing_req.connect_url = validated_url.clone();
+                } else {
+                    match validate_wss_endpoint(&pairing_req.connect_url) {
+                        Ok(u) if u == validated_url => {
+                            pairing_req.connect_url = u;
+                        }
+                        Ok(_) => {
+                            return (
+                                self.err_result(
+                                    "PAIRING_URL_MISMATCH",
+                                    "bootstrap connect_url does not match gateway_url",
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                        Err(e) => return (self.svc_err(e), Vec::new()),
                     }
                 }
+                if let Err(e) = validate_wss_endpoint(&pairing_req.pair_url) {
+                    return (self.svc_err(e), Vec::new());
+                }
+
+                let scope_label = format!(
+                    "{}|{}|{}|{}|{}",
+                    pairing_req.connect_url,
+                    pairing_req.tenant_id,
+                    pairing_req.owner_user_id,
+                    pairing_req.device_id,
+                    pairing_req.device_identity_id
+                );
+                let expires_at_epoch_ms = if pairing_req.expires_ms > now_ms {
+                    pairing_req.expires_ms
+                } else {
+                    now_ms.saturating_add(PAIRING_TTL_MS)
+                };
+
+                let challenge = match self
+                    .service
+                    .tokio_handle()
+                    .block_on(self.service.start_device_pairing(pairing_req))
+                {
+                    Ok(ch) => ch,
+                    Err(e) => return (self.svc_err(e), Vec::new()),
+                };
+
                 let pairing_id = match generate_random_id("pair") {
                     Ok(id) => id,
                     Err(e) => {
@@ -557,12 +607,11 @@ impl DeviceIpcServer {
                         );
                     }
                 };
-                let expires_at_epoch_ms = now_ms.saturating_add(PAIRING_TTL_MS);
                 if let Ok(mut slot) = self.pending_pairing.lock() {
                     *slot = Some(PendingIpcPairing {
                         pairing_id: pairing_id.clone(),
-                        gateway_url: validated_url,
-                        account_scope: account_scope.clone(),
+                        verification_code: challenge.verification_code,
+                        account_scope: scope_label,
                         expires_at_epoch_ms,
                     });
                 }
@@ -589,15 +638,6 @@ impl DeviceIpcServer {
                         self.err_result(
                             "LOCAL_STOP_OR_REVOKED",
                             "cannot complete pairing while stopped",
-                        ),
-                        Vec::new(),
-                    );
-                }
-                if confirmation_code.as_str().trim().len() < 4 {
-                    return (
-                        self.err_result(
-                            "INVALID_CONFIRMATION_CODE",
-                            "confirmation code must be at least 4 non-whitespace characters",
                         ),
                         Vec::new(),
                     );
@@ -641,16 +681,23 @@ impl DeviceIpcServer {
                         Vec::new(),
                     );
                 }
+                if !constant_time_eq(
+                    confirmation_code.as_str().trim(),
+                    pending.verification_code.trim(),
+                ) {
+                    return (
+                        self.err_result(
+                            "INVALID_CONFIRMATION_CODE",
+                            "confirmation code does not match gateway verification challenge",
+                        ),
+                        Vec::new(),
+                    );
+                }
 
-                let existing_pin = self
-                    .service
-                    .snapshot()
-                    .ok()
-                    .and_then(|s| s.ca_pin_sha256)
-                    .unwrap_or_default();
                 if let Err(e) = self
                     .service
-                    .configure_connection(pending.gateway_url.clone(), existing_pin)
+                    .tokio_handle()
+                    .block_on(self.service.complete_device_pairing())
                 {
                     return (self.svc_err(e), Vec::new());
                 }
@@ -711,11 +758,9 @@ impl DeviceIpcServer {
             },
 
             IpcCommand::ConfigureLocalPolicy(cfg) => {
-                // Enforce interactive session check if enabling browser relay or desktop policy?
-                // Policy configuration itself is allowed, while actual GUI automation enforces InteractiveSessionGuard.
                 let input = LocalPolicyInput {
-                    allowed_desktop_apps: Vec::new(),
-                    allowed_browser_origins: Vec::new(),
+                    allowed_desktop_apps: cfg.allowed_desktop_apps.clone(),
+                    allowed_browser_origins: cfg.allowed_browser_origins.clone(),
                     allow_mock_build: false,
                     allow_mock_android: false,
                 };
@@ -829,16 +874,11 @@ impl DeviceIpcServer {
 
             IpcCommand::EmergencyStop { reason } => {
                 // Lock-free atomic stop was already triggered before acquiring any mutex.
-                if let Ok(mut pending) = self.pending_pairing.lock() {
+                if let Ok(mut pending) = self.pending_pairing.try_lock() {
                     *pending = None;
                 }
-                match self.service.stop_local() {
-                    Ok(_) => {
-                        let _ = self.service.with_core(|c| {
-                            c.audit.push(format!("IPC_EMERGENCY_STOP: reason={reason}"));
-                            let _ = c.persist_control();
-                        });
-                        let snap = self.build_snapshot(now_ms);
+                match self.service.try_stop_local_fast(reason) {
+                    Ok(persisted_sync) => {
                         let mut events = Vec::new();
                         if preempted_lease {
                             events.push(IpcEvent::LeaseChanged(None));
@@ -853,7 +893,21 @@ impl DeviceIpcServer {
                             "stopped",
                             reason,
                         ));
-                        events.push(IpcEvent::SnapshotUpdated(Box::new(snap)));
+                        if persisted_sync {
+                            let snap = self.build_snapshot(now_ms);
+                            events.push(IpcEvent::SnapshotUpdated(Box::new(snap)));
+                        } else {
+                            // Core mutex was contended; emit a non-blocking Stopped snapshot
+                            // immediately while background persistence completes.
+                            let seq = self.snapshot_seq.fetch_add(1, Ordering::SeqCst);
+                            let fallback_snap = DeviceStatusSnapshot {
+                                connection_state: DeviceConnectionState::Stopped,
+                                snapshot_seq: seq,
+                                updated_at_epoch_ms: now_ms,
+                                ..DeviceStatusSnapshot::default()
+                            };
+                            events.push(IpcEvent::SnapshotUpdated(Box::new(fallback_snap)));
+                        }
                         (
                             CommandResult::Ok(CommandAck::Stopped {
                                 stopped_at_epoch_ms: now_ms,
@@ -1014,6 +1068,15 @@ impl DeviceIpcServer {
             }
 
             IpcCommand::SwitchAccountScope { account_scope } => {
+                if self.emergency_stop.is_triggered() {
+                    return (
+                        self.err_result(
+                            "LOCAL_STOP_OR_REVOKED",
+                            "cannot switch account scope while emergency stop is active",
+                        ),
+                        Vec::new(),
+                    );
+                }
                 let (scope_key, identity_id) = match parse_ipc_account_scope(account_scope) {
                     Ok(parsed) => parsed,
                     Err(e) => return (self.svc_err(e), Vec::new()),
@@ -1025,9 +1088,37 @@ impl DeviceIpcServer {
                     .service
                     .switch_account_scope(scope_key, identity_id, false)
                 {
-                    Ok(_) => {
+                    Ok(svc_snap) => {
                         if let Ok(mut slot) = self.active_account_scope.lock() {
                             *slot = account_scope.clone();
+                        }
+                        // P2-4: Reload/reset cached IPC policy & native_exec from the target scope
+                        // so outgoing account policies never leak into the incoming scope.
+                        if let Ok(mut pol_slot) = self.ipc_local_policy.lock() {
+                            *pol_slot = LocalPolicyConfig {
+                                allow_file_read: false,
+                                allow_file_write: false,
+                                allow_browser_relay: !svc_snap
+                                    .active_permissions
+                                    .allowed_browser_origins
+                                    .is_empty(),
+                                require_confirmation_for_destructive: true,
+                                allowed_workspace_roots: Vec::new(),
+                                allowed_desktop_apps: svc_snap
+                                    .active_permissions
+                                    .allowed_desktop_apps
+                                    .clone(),
+                                allowed_browser_origins: svc_snap
+                                    .active_permissions
+                                    .allowed_browser_origins
+                                    .clone(),
+                            };
+                        }
+                        if let Ok(mut exec_slot) = self.ipc_native_exec.lock() {
+                            *exec_slot = NativeExecConfig {
+                                enabled: svc_snap.active_permissions.workspace_read_native,
+                                ..NativeExecConfig::default()
+                            };
                         }
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![

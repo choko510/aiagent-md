@@ -32,26 +32,24 @@ $IpcProtocolVersion = 1
 
 # Resolve release executables for both GUI (client-app-desktop) and Device Agent (aiagent-device-service)
 $GuiExeCandidates = @(
-    (Join-Path $TargetDir "$Target\release\client-app-desktop.exe"),
-    (Join-Path $TargetDir "release\client-app-desktop.exe")
+    (Join-Path $TargetDir "$Target\release\client-app-desktop.exe")
 )
 $AgentExeCandidates = @(
-    (Join-Path $TargetDir "$Target\release\aiagent-device.exe"),
-    (Join-Path $TargetDir "release\aiagent-device.exe")
+    (Join-Path $TargetDir "$Target\release\aiagent-device.exe")
 )
 
 if (-not $SkipBuild) {
     Write-Host "[package-unified-windows] Building unified Windows release binaries (target=$Target)..."
     Write-Host "[package-unified-windows]   1/2 client-app-desktop -> aiagent.exe (egui glow renderer + thin IPC bridge)"
-    & cargo build --release --locked -p client-app-desktop --manifest-path $ManifestPath
+    & cargo build --release --locked --target $Target -p client-app-desktop --manifest-path $ManifestPath
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build --release -p client-app-desktop failed with exit code $LASTEXITCODE"
+        throw "cargo build --release --target $Target -p client-app-desktop failed with exit code $LASTEXITCODE"
     }
 
     Write-Host "[package-unified-windows]   2/2 aiagent-device-service -> aiagent-device.exe (per-user Local Device Agent)"
-    & cargo build --release --locked -p aiagent-device-service --bin aiagent-device --manifest-path $ManifestPath
+    & cargo build --release --locked --target $Target -p aiagent-device-service --bin aiagent-device --manifest-path $ManifestPath
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build --release -p aiagent-device-service --bin aiagent-device failed with exit code $LASTEXITCODE"
+        throw "cargo build --release --target $Target -p aiagent-device-service --bin aiagent-device failed with exit code $LASTEXITCODE"
     }
 }
 
@@ -406,7 +404,7 @@ Per-User Uninstall (preserves %LOCALAPPDATA%\aiagent user data by default):
   powershell -ExecutionPolicy Bypass -File .\uninstall-user.ps1 -PurgeData
 
 Direct Portable Usage:
-  .\aiagent.exe                                # Offline deterministic sample mode
+  .\aiagent.exe --offline-sample               # Offline deterministic sample mode
   .\aiagent.exe --url https://your-gateway     # Connect to Gateway (set AIAGENT_CLIENT_TOKEN)
   .\aiagent.exe --smoke-bench                  # Launch, render first frame, and exit cleanly
 "@

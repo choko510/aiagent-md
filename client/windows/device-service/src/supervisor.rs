@@ -55,22 +55,62 @@ impl BoundWssEndpoint {
 /// Lock-free emergency stop handle backed by an `AtomicBool`.
 ///
 /// Calling `trigger()` NEVER blocks on `DeviceService` state mutexes, dispatch mutexes,
-/// or server connectivity. It immediately latches the atomic emergency-stop flag and
-/// performs a non-blocking `try_read` on `live_control` to cancel any active execution.
+/// or server connectivity. It immediately latches the atomic emergency-stop flag, fences
+/// the active WSS epoch, attempts non-blocking cancellation/teardown of `live_control`
+/// and `wss_runtime`, and schedules background teardown on `tokio_rt` if any lock is
+/// currently contended so live WSS cancellation is NEVER silently skipped.
 #[derive(Clone)]
 pub struct EmergencyStopHandle {
     emergency_stopped: Arc<AtomicBool>,
     live_control: Arc<RwLock<Option<GatewayControlHandle>>>,
+    wss_runtime: Arc<Mutex<Option<WssConnectionHandle>>>,
+    active_wss_epoch: Arc<AtomicU64>,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
 }
 
 impl EmergencyStopHandle {
     /// Immediately latches emergency stop without blocking on any mutex or network I/O.
     pub fn trigger(&self) {
         self.emergency_stopped.store(true, Ordering::SeqCst);
+        self.active_wss_epoch.fetch_add(1, Ordering::SeqCst);
+
+        let mut control_signaled = false;
         if let Ok(guard) = self.live_control.try_read() {
             if let Some(ctrl) = guard.as_ref() {
                 ctrl.trigger_local_stop();
             }
+            control_signaled = true;
+        }
+
+        let mut wss_torn_down = false;
+        if let Ok(mut slot) = self.wss_runtime.try_lock() {
+            if let Some(mut handle) = slot.take() {
+                handle.shutdown_now();
+            }
+            wss_torn_down = true;
+        }
+
+        // If either lock was contended, guarantee cancellation & WSS teardown on a background task
+        // without blocking the emergency-stop fast path.
+        if !control_signaled || !wss_torn_down {
+            let live_control = Arc::clone(&self.live_control);
+            let wss_runtime = Arc::clone(&self.wss_runtime);
+            self.tokio_rt.spawn_blocking(move || {
+                if !control_signaled {
+                    if let Ok(guard) = live_control.read() {
+                        if let Some(ctrl) = guard.as_ref() {
+                            ctrl.trigger_local_stop();
+                        }
+                    }
+                }
+                if !wss_torn_down {
+                    if let Ok(mut slot) = wss_runtime.lock() {
+                        if let Some(mut handle) = slot.take() {
+                            handle.shutdown_now();
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -191,6 +231,9 @@ impl RuntimeSupervisor {
         EmergencyStopHandle {
             emergency_stopped: Arc::clone(&self.emergency_stopped),
             live_control: Arc::clone(&self.live_control),
+            wss_runtime: Arc::clone(&self.wss_runtime),
+            active_wss_epoch: Arc::clone(&self.active_wss_epoch),
+            tokio_rt: Arc::clone(&self.tokio_rt),
         }
     }
 
@@ -227,8 +270,17 @@ impl RuntimeSupervisor {
     }
 
     pub fn set_live_control(&self, ctrl: GatewayControlHandle) {
+        if self.emergency_stopped.load(Ordering::SeqCst) {
+            ctrl.trigger_local_stop();
+            return;
+        }
         if let Ok(mut slot) = self.live_control.write() {
-            *slot = Some(ctrl);
+            if self.emergency_stopped.load(Ordering::SeqCst) {
+                ctrl.trigger_local_stop();
+                *slot = None;
+            } else {
+                *slot = Some(ctrl);
+            }
         }
     }
 

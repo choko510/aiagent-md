@@ -5,7 +5,6 @@ use crate::dto::{ScopeBindingKey, ServiceError, StartupPreferences};
 use aiagent_device_core::protocol::hex_digest;
 use aiagent_device_core::security::restrict_path_owner_only;
 use serde::{Deserialize, Serialize};
-#[cfg(windows)]
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -445,9 +444,176 @@ pub fn securely_zeroize_and_delete_file(path: &Path) -> Result<bool, ServiceErro
     Ok(true)
 }
 
-/// RSK-02: Securely zeroizes and deletes `device-identities-v1/<digest>.key` files under
-/// the identity store root (and any distinct root referenced by `enrollment`).
+/// Atomically persists `enrollment.json` via temp file + `sync_all` + rename + owner-only ACL.
+pub fn write_enrollment_atomic(
+    enr_path: &Path,
+    enrollment: &PersistedEnrollment,
+) -> Result<(), ServiceError> {
+    if let Some(parent) = enr_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            ServiceError::fatal(
+                "ENROLLMENT_PERSIST_FAILED",
+                format!("failed to create enrollment directory: {e}"),
+            )
+        })?;
+        let _ = restrict_path_owner_only(parent, true);
+    }
+    let payload = serde_json::to_string_pretty(enrollment).map_err(|e| {
+        ServiceError::fatal(
+            "ENROLLMENT_SERIALIZE_FAILED",
+            format!("failed to serialize enrollment.json: {e}"),
+        )
+    })?;
+    let tmp_path = enr_path.with_extension("json.tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                ServiceError::fatal(
+                    "ENROLLMENT_PERSIST_FAILED",
+                    format!("failed to open temp enrollment.json: {e}"),
+                )
+            })?;
+        f.write_all(payload.as_bytes()).map_err(|e| {
+            ServiceError::fatal(
+                "ENROLLMENT_PERSIST_FAILED",
+                format!("failed to write temp enrollment.json: {e}"),
+            )
+        })?;
+        f.sync_all().map_err(|e| {
+            ServiceError::fatal(
+                "ENROLLMENT_PERSIST_FAILED",
+                format!("failed to fsync temp enrollment.json: {e}"),
+            )
+        })?;
+    }
+    let _ = restrict_path_owner_only(&tmp_path, false);
+    fs::rename(&tmp_path, enr_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        ServiceError::fatal(
+            "ENROLLMENT_PERSIST_FAILED",
+            format!("failed to atomically replace enrollment.json: {e}"),
+        )
+    })?;
+    let _ = restrict_path_owner_only(enr_path, false);
+    Ok(())
+}
+
+/// Computes the deterministic `<digest>.key` filename used by `device-core`'s `IdentityStore`
+/// for a given `PersistedEnrollment` and current OS user SID.
+pub fn identity_key_filename_for_enrollment(
+    enr: &PersistedEnrollment,
+) -> Result<String, ServiceError> {
+    #[cfg(target_os = "windows")]
+    let os_user_sid = aiagent_device_ipc::current_user_sid_string().map_err(|e| {
+        ServiceError::fatal(
+            "OS_IDENTITY_UNAVAILABLE",
+            format!("unable to resolve current OS user SID for identity key binding: {e}"),
+        )
+    })?;
+    #[cfg(not(target_os = "windows"))]
+    let os_user_sid = format!("unix-uid-{}", unsafe { libc::geteuid() });
+    let mut hash = Sha256::new();
+    hash.update(b"aiagent-device-identity-binding-v1");
+    for part in [
+        os_user_sid.as_str(),
+        enr.tenant_id.as_str(),
+        enr.owner_user_id.as_str(),
+        enr.device_identity_id.as_str(),
+        enr.device_id.as_str(),
+        enr.server_origin.as_str(),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.update(enr.revocation_generation.to_be_bytes());
+    Ok(format!("{}.key", hex_digest(&hash.finalize())))
+}
+
+/// RSK-02 / P2-6: Securely zeroizes and deletes ONLY the DPAPI `.key` file(s) belonging to the
+/// targeted `device_identity_id` / `enrollment` under `device-identities-v1/`, preserving keys
+/// owned by other accounts or origins.
+pub fn purge_device_identity_key_scoped(
+    store_root: &Path,
+    enrollment: Option<&PersistedEnrollment>,
+    target_identity_id: Option<&str>,
+) -> Result<usize, ServiceError> {
+    let mut roots = Vec::new();
+    if !store_root.as_os_str().is_empty() {
+        roots.push(store_root.to_path_buf());
+    }
+    let enrollment_matches_target = match (enrollment, target_identity_id) {
+        (Some(enr), Some(tid)) => enr.device_identity_id == tid,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if enrollment_matches_target {
+        if let Some(enr) = enrollment {
+            if !enr.identity_store_root.as_os_str().is_empty()
+                && !roots.iter().any(|r| r == &enr.identity_store_root)
+            {
+                roots.push(enr.identity_store_root.clone());
+            }
+        }
+    }
+
+    let mut target_filenames: Vec<String> = Vec::new();
+    if enrollment_matches_target {
+        if let Some(enr) = enrollment {
+            if let Ok(digest_name) = identity_key_filename_for_enrollment(enr) {
+                target_filenames.push(digest_name);
+            }
+            if !enr.device_identity_id.trim().is_empty() {
+                target_filenames.push(format!("{}.key", enr.device_identity_id.trim()));
+            }
+        }
+    }
+    if let Some(tid) = target_identity_id {
+        let trimmed = tid.trim();
+        if !trimmed.is_empty() {
+            let direct = format!("{trimmed}.key");
+            if !target_filenames.contains(&direct) {
+                target_filenames.push(direct);
+            }
+        }
+    }
+
+    if target_filenames.is_empty() {
+        return Ok(0);
+    }
+
+    let mut purged = 0usize;
+    for root in roots {
+        let id_dir = root.join(IDENTITY_STORE_DIR_NAME);
+        if !id_dir.exists() {
+            continue;
+        }
+        for name in &target_filenames {
+            let path = id_dir.join(name);
+            if securely_zeroize_and_delete_file(&path)? {
+                purged += 1;
+            }
+        }
+    }
+    Ok(purged)
+}
+
+/// RSK-02: Scoped DPAPI key purge defaulting to the enrollment's `device_identity_id`.
+/// Use `purge_all_device_identity_keys` only for an explicit full local store wipe.
 pub fn purge_device_identity_keys(
+    store_root: &Path,
+    enrollment: Option<&PersistedEnrollment>,
+) -> Result<usize, ServiceError> {
+    let target_id = enrollment.map(|e| e.device_identity_id.as_str());
+    purge_device_identity_key_scoped(store_root, enrollment, target_id)
+}
+
+/// Explicit full-wipe helper: securely zeroizes and deletes ALL `device-identities-v1/*.key`
+/// files under `store_root` (and any distinct root referenced by `enrollment`).
+pub fn purge_all_device_identity_keys(
     store_root: &Path,
     enrollment: Option<&PersistedEnrollment>,
 ) -> Result<usize, ServiceError> {
@@ -643,6 +809,7 @@ impl SingleInstanceGuard {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(true)
             .share_mode(0)
             .open(lock_path)
         {
