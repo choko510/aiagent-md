@@ -160,31 +160,49 @@ def _wait_http(
 
 
 def _generate_tls_cert(out_dir: Path) -> tuple[Path, Path, Path]:
-    """Generate a real self-signed TLS cert (PEM + DER) for localhost + agent.example.com."""
+    """Generate a real self-signed end-entity TLS cert (PEM + DER) compatible with rustls/webpki."""
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(tz=UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [
+                    x509.DNSName("localhost"),
+                    x509.DNSName("agent.example.com"),
+                    x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+                ]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
     cert_pem = out_dir / "proxy.crt"
     key_pem = out_dir / "proxy.key"
     cert_der = out_dir / "proxy.der"
-    _run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-keyout",
-            str(key_pem),
-            "-out",
-            str(cert_pem),
-            "-days",
-            "1",
-            "-nodes",
-            "-subj",
-            "/CN=agent.example.com",
-            "-addext",
-            "subjectAltName=DNS:localhost,DNS:agent.example.com,IP:127.0.0.1",
-        ]
+    cert_pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_pem.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
     )
-    _run(["openssl", "x509", "-in", str(cert_pem), "-outform", "DER", "-out", str(cert_der)])
+    cert_der.write_bytes(cert.public_bytes(serialization.Encoding.DER))
     os.chmod(key_pem, 0o644)
     os.chmod(cert_pem, 0o644)
     return cert_pem, key_pem, cert_der
@@ -1140,7 +1158,8 @@ def main() -> int:
             "    proxy_set_header X-Forwarded-Host agent.example.com;\n"
             "    proxy_set_header X-Forwarded-For 198.51.100.42;\n"
             "    proxy_set_header Upgrade $http_upgrade;\n"
-            "    proxy_set_header Connection $http_connection;\n"
+            '    proxy_set_header Connection "upgrade";\n'
+            "    proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;\n"
             "  }\n"
             "}\n",
             encoding="utf-8",
@@ -1250,7 +1269,7 @@ def main() -> int:
             _run_rust_client_flow(
                 rust_bin=rust_bin,
                 api_base="http://127.0.0.1:18089",
-                wss_base="wss://localhost:18443",
+                wss_base="wss://127.0.0.1:18443",
                 cert_der=cert_der,
                 server_pub_hex=server_pub_hex,
                 tenant_info=tenant_mapped,
@@ -1510,6 +1529,9 @@ def main() -> int:
     except Exception:
         ps_dbg = _run([*compose_full, "--profile", "device", "ps", "-a"], env=base_env, check=False)
         print("[R11-E2E] DIAGNOSTIC ps -a:\n" + ps_dbg.stdout + ps_dbg.stderr, flush=True)
+        plg = _run(["docker", "logs", "--tail", "30", proxy_container], check=False)
+        if plg.stdout or plg.stderr:
+            print("[R11-E2E] DIAGNOSTIC logs(cf_compat_proxy):\n" + (plg.stdout + plg.stderr)[-1200:], flush=True)
         for svc in ("model-gateway", "tool-gateway", "api", "device-gateway", "edge", "sentinel"):
             lg = _run([*compose_full, "--profile", "device", "logs", "--tail", "30", svc], env=base_env, check=False)
             if lg.stdout or lg.stderr:
