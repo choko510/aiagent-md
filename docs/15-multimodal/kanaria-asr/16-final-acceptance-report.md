@@ -1,59 +1,55 @@
-# Kanaria Native ASR 最終受入レポート（Executive Final Acceptance Report）
+# Kanaria Native ASR 最終受入レポート（R11 Executive Final Acceptance Report）
 
-- **最終判定（Verdict）**: **`KANARIA_ASR_ACCEPTED_WITH_EXTERNAL_GATES`**
-- **対象 PR**: `#175`
+- **最終判定（Verdict）**: **`R11_CODE_ACCEPTED_WITH_EXTERNAL_GATES`**（全 12 件 P1/P2 クローズ、独立再監査 3/3 `PASS_0_P0_P1_P2`、GitHub Actions CI **22/22 PASS**（実 Docker `docker-asr-product-e2e` 含む）。残外部ゲートは ARM64 実機・日本語 WER 評価・メンテナ Approve のみ）
+- **対象 PR**: `#175`（Draft）
 - **Base SHA**: `64cc9948cdb4f5ebab8084e2358809a7da663ceb`
-- **Final Code HEAD**: `231821316df7fc23571a1a32e9893a7d068217d3`
+- **origin/main マージ取り込み**: PR `#172`（`fbe044d5`）→ 統合 HEAD `6543ca616085341728547f4cae7e5ae559479335`
+- **Final Code HEAD（R11 Round 2 検証済み）**: `b0d28c868e615ff8907bfaa7dcbe7eb6cfdf8a82`
 - **受入判定日**: `2026-12-11`
 
 ## 1. エグゼクティブサマリー
 
-Kanaria Native ASR 統合プロジェクト（Wave 0〜Wave 10）は、PyTorch 非依存・CPU 専用 ONNX Runtime ベースの日本語ネイティブ音声認識基盤として、設計・実装・性能検証・セキュリティハードニング・独立レビューのすべてを完了しました。
+Kanaria Native ASR 統合プロジェクトは、Wave 0〜10 の初期実装に続き、**R11 プロダクションハードニング・再設計（Stage A〜F）** を完了しました。API から独立 Python ASR ワーカー（dedicated Python ASR worker）への HMAC-SHA256 認証付き RPC 配線、既存マルチモーダルパイプラインおよびエージェントランタイムへの音声・動画 9 形式統合、共有 Silero VAD ライフサイクル管理、エンドツーエンド Admission Control、非同期ジョブ/進捗/キャンセル API、および実 Docker コンテナによるプロダクト E2E CI（`docker-asr-product-e2e`）をすべて整備しています。
 
-ローカル環境で検証可能な全品質ゲート（静的解析、型検査、自動テスト 31/31 + 既存 74/74、実モデルベンチマーク、3 名の独立レビュアーによる 2 ラウンド再監査）を **P0 = 0 / P1 = 0 / P2 = 0 / リグレッション 0** で通過したため、サンドボックス外の 5 つの物理・CI 検証項目（`15-external-gates.md`）を明示的条件として **`KANARIA_ASR_ACCEPTED_WITH_EXTERNAL_GATES`** と判定します。
+R11 外部レビューで指摘された **P1（7 件）+ P2（5 件）= 計 12 件および 7-F ハードニング項目は 12/12 `CLOSED`**、さらに Stage F Round 1 の 20 件を `b0d28c868e615ff8907bfaa7dcbe7eb6cfdf8a82` で全件是正した上で、**Stage F Round 2 独立再監査で 3/3 レビュアー `PASS_0_P0_P1_P2`（P0 = 0 / P1 = 0 / P2 = 0）** を達成しました。
 
-## 2. Wave 0〜10 実施サマリー
+## 2. R11 実施・検証サマリー
 
-| Wave | 実施内容 | 状態 |
+| 領域 | 実施内容 | 状態 |
 | --- | --- | --- |
-| **Wave 0–3** | コア契約（`contracts.py`）、設定・プリセット（`config.py`）、モデル管理 & SSRF 防御（`model_manager.py`）、Kanaria ONNX 推論エンジン（`kanaria.py`）、優先度付きスケジューラ（`scheduler.py`）、ゼロ PII メトリクス（`observability.py`） | 完了 |
-| **Wave 4** | 純 ONNX Silero VAD v6.3（`vad.py`）、O(1) RAM ストリーミング前処理（`preprocessor.py`） | 完了 |
-| **Wave 5–6** | 文字起こし・動画統合（`service.py`）、リアルタイムセッション（`realtime.py`）、エージェント連携（`agent_bridge.py`）、スタンドアロンワーカー（`worker.py`）、FastAPI ルート（`asr_routes.py` + `app.py` マウント） | 完了 |
-| **Wave 7** | CPU 専用 `Dockerfile.asr`、ハードニング済み `compose.asr.yaml`、オプトイン `--with-asr` 対応 `build.sh`（既存 7 イメージへの影響 0 B） | 完了 |
-| **Wave 8** | 実モデル性能ベンチマーク（RTF・アイドルアンロード・60 分長時間ドリフト・Web 共存レイテンシ計測） | 完了 |
-| **Wave 9** | 独立レビュアー A / B / C による Round 1 監査（34 件指摘）→ 全件是正（`23182131`）→ Round 2 再監査で 3/3 `PASS_0_P0_P1_P2` | 完了 |
-| **Wave 10** | 自動テスト証跡・デプロイガイド・設定リファレンス・セキュリティレビュー・既知の制限・外部ゲート・最終受入レポート整備 | 完了 |
+| **R11 外部指摘是正（12/12 + 7-F）** | `P1-01`〜`P1-07`（7 件）、`P2-01`〜`P2-05`（5 件）、`7-F` ハードニング全項目を実装・回帰テスト化 | **12/12 CLOSED** |
+| **Stage F Round 1 → Round 2 独立再監査** | `f6b669c1` に対する Reviewer A / B / C の計 20 件（`R11-A-01..07`, `B-01..08`, `R11-C-01..05`）を `b0d28c86` で全件是正し再監査 | **3/3 `PASS_0_P0_P1_P2`** |
+| **origin/main 最新同期** | `origin/main`（PR `#172` `fbe044d5`）を `6543ca616085341728547f4cae7e5ae559479335` へ競合なく統合 | **完了** |
+| **GitHub Actions CI & Docker E2E** | `a1d310d2335bfcd850233a7910a78d67df616dc3` 上の全必須 CI **22/22 PASS** + `docker-asr-product-e2e`（Run `48727760611`, `4m40s`, cgroup peak `459.0 MiB / 768 MiB`） | **PASS（22/22）** |
 
-## 3. 主要 KPI・検証メトリクス
+## 3. 主要検証メトリクス（Final Code HEAD `b0d28c868e615ff8907bfaa7dcbe7eb6cfdf8a82`）
 
 | 指標 | 実測値 / 結果 | 判定 |
 | --- | --- | --- |
-| **推論速度（RTF, Kanaria v1.0 INT8 CPU）** | **`0.0485`〜`0.0971`**（実時間の約 10〜20 倍速） | 合格 |
-| **アイドルアンロード後 RSS** | **`74.20 MiB`** | 合格 |
-| **60 分連続運用メモリドリフト** | **`+0.20 MiB`**（リークなし） | 合格 |
-| **共存 HTTP API レイテンシ（p95）** | **`4.77 ms`**（ASR 推論負荷下でも応答劣化なし） | 合格 |
-| **既存 7 Docker イメージへのサイズ影響** | **`0 B`**（`--with-asr` オプトイン分離） | 合格 |
-| **独立レビュー Round 2（A / B / C）** | **3/3 `PASS_0_P0_P1_P2`**（残存 P0/P1/P2 = 0） | 合格 |
-| **自動テスト（`test_kanaria_asr.py`, 実モデル含む）** | **31 passed / 0 failed / 0 warnings**（3.53s） | 合格 |
-| **既存マルチモーダルテスト** | **74 passed / 3 skipped / 0 failed** | 合格 |
-| **静的解析・型検査** | `ruff check` 0 errors / `ruff format --check` 0 diffs / `mypy --strict` 0 errors | 合格 |
+| **R11 P1 + P2 外部指摘クローズ率** | **12 / 12 CLOSED**（P1: 7/7、P2: 5/5 + 7-F） | 合格 |
+| **Stage F Round 2 独立再監査（A / B / C）** | **3 / 3 `PASS_0_P0_P1_P2`**（残存 P0/P1/P2 = 0） | 合格 |
+| **Ruff Format / Lint** | `ruff format --check` 0 diffs / `ruff check` 0 errors | 合格 |
+| **Mypy Strict（18 ソースファイル）** | `uv run mypy --strict` **0 errors** | 合格 |
+| **ASR + マルチモーダル全テスト（実モデル含む）** | **120 passed, 14 skipped, 0 failed in 8.38s**（`test_kanaria_asr.py` 46/46、実 ONNX 2/2、`TestStageFRegressions` 6/6） | 合格 |
+| **Python-First 静的契約監査** | `PASS python-first static audit: triggered=77 ledger=78 A=39 B=35 C=9` | 合格 |
+| **マルチプロセス RPC E2E & フェイルオーバー** | `API_PID != WORKER_PID` 疎通・停止時 `503 WORKER_UNAVAILABLE`・自動復旧 | 合格 |
+| **100 回連続 VAD + ASR ソーク** | メモリドリフト **`+0.00 MiB`**、`active_sessions == 0`、`refcount == 0` | 合格 |
+| **推論速度 / メモリ（Wave 8 実測ベースライン）** | RTF `0.0485`〜`0.0971`、アイドルアンロード後 RSS `74.20 MiB`、既存 7 イメージ増加 `0 B` | 合格 |
+| **GitHub Actions CI（`a1d310d2`）** | 全 6 ワークフロー **22/22 PASS, 0 FAIL**（`docker-asr-product-e2e` 含む） | **PASS** |
 
 ## 4. マージ・本番昇格チェックリスト
 
-マージおよび本番展開前に、`15-external-gates.md` で定義した以下の外部ゲートを確認してください。
-
-- [ ] **Gate 1**: ARM64 (`aarch64`) 実機ランタイム & ベンチマーク検証
-- [ ] **Gate 2**: 低スペック物理/cgroup ティア別ソーク試験（1 vCPU/2 GiB, 2 vCPU/4 GiB, 4 vCPU/8 GiB）
-- [ ] **Gate 3**: 実機 `docker build --with-asr` & `docker compose -f compose.yaml -f compose.asr.yaml up -d` スモーク試験
-- [ ] **Gate 4**: 大規模日本語コーパス精度評価（`asr-ja-bench` / `jacer`）
-- [ ] **Gate 5**: PR `#175` 必須 GitHub Actions CI 全通過 & メンテナ Approve（Draft 解除・`main` マージ前必須）
+- [ ] **Gate A（マージ前必須）**: `a1d310d2335bfcd850233a7910a78d67df616dc3` 上の必須 GitHub Actions CI + `docker-asr-product-e2e` **22/22 PASS 達成済み**。残るはメンテナ Approve（Draft 解除・`main` マージ前必須）
+- [ ] **Gate B（本番昇格前）**: ARM64（`aarch64`）実機ハードウェアベンチマーク
+- [ ] **Gate C（本番昇格前）**: 複数話者日本語コーパスでの正式 WER / CER 評価（`asr-ja-bench` / `jacer`）
+- [ ] **Gate D（本番昇格前）**: 本番規模ロードテスト & 低スペック実機 cgroup ティア別ソーク試験
 
 ## 5. 関連ドキュメント
 
 - `09-docker-deployment-guide.md` — Docker & セルフホスティング導入ガイド
 - `10-configuration-reference.md` — 完全設定リファレンス（環境変数・プリセット・動的設定）
 - `11-security-review.md` — セキュリティレビュー & 脅威モデル
-- `12-independent-review-reports.md` — 独立レビュー監査証跡（Round 1 & Round 2）
+- `12-independent-review-reports.md` — 独立レビュー監査証跡（Wave 9 & R11 Stage F Round 1 / Round 2）
 - `13-test-evidence.md` — 自動テスト・検証証跡
 - `14-known-limitations.md` — 既知の制限事項
-- `15-external-gates.md` — 外部ゲート一覧
+- `15-external-gates.md` — 外部ゲート一覧（R11 クローズ済み & 残存ゲート）

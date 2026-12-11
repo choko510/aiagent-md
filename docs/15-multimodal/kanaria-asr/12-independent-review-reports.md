@@ -1,73 +1,82 @@
-# Kanaria Native ASR 独立レビュー監査証跡（Round 1 & Round 2）
+# Kanaria Native ASR 独立レビュー監査証跡（Wave 9 & R11 Stage F Round 1 / Round 2）
 
-- **対象 PR**: `#175`
+- **対象 PR**: `#175`（Draft）
 - **Base SHA**: `64cc9948cdb4f5ebab8084e2358809a7da663ceb`
-- **Round 1 監査対象 SHA**: `1a1b1b7`
-- **Final Code HEAD（Round 2 検証済み）**: `231821316df7fc23571a1a32e9893a7d068217d3`
-- **作成日**: `2026-12-11`
+- **origin/main 統合コミット（PR `#172` `fbe044d5` マージ後）**: `6543ca616085341728547f4cae7e5ae559479335`
+- **R11 Stage F Round 1 監査対象 SHA**: `f6b669c1ed49fc1d395dd2b67b7255a23d241be6`
+- **Final Code HEAD（R11 Round 2 検証済み）**: `b0d28c868e615ff8907bfaa7dcbe7eb6cfdf8a82`
+- **更新日**: `2026-12-11`
 
-## 1. 独立レビュー体制と最終判定
+## 1. R11 外部レビュー指摘台帳（全 12 件 P1/P2 + 7-F ハードニング — 全件 CLOSED）
 
-実装完了後、専門領域の異なる 3 名の独立レビュアー（A / B / C）による 2 ラウンド監査を実施しました。
+Wave 9 完了後に実施された R11 外部プロダクト監査で特定された **P1（7 件）・P2（5 件）および 7-F ハードニング項目** は、すべて実装・自動回帰テスト・独立再監査をもって `CLOSED` としました。
 
-| レビュアー | 担当領域 | Round 1 指摘件数（`1a1b1b7`） | Round 2 再監査結果（`23182131`） |
+| Finding ID | 重大度 | 概要 | 主な実装・検証ファイル | 状態 |
+| --- | --- | --- | --- | --- |
+| **P1-01** | P1 | API → 独立 Python ASR ワーカー（dedicated Python ASR worker）間の HMAC-SHA256 認証付き RPC 配線、鍵未設定時 Fail-Closed、ワーカー停止時の `503 WORKER_UNAVAILABLE`（インプロセスへの無断フォールバック禁止）、自動復旧 | `asr/worker.py`, `asr/rpc_client.py`, `api/asr_routes.py`, `compose.asr.yaml` | **CLOSED** |
+| **P1-02** | P1 | 既存マルチモーダル基盤（`contracts.py`, `detection.py`, `parser_registry.py`, `pipeline.py`）への音声・動画 9 形式（`wav/mp3/m4a/flac/ogg/webm/mp4/mkv/mov`）統合、`AudioVideoAsrParser` 新設、プロンプトインジェクション境界（`untrusted_asr_transcript`）と `agent_bridge.py` 連携 | `multimodal/contracts.py`, `detection.py`, `parsers/audio_video.py`, `parser_registry.py`, `pipeline.py`, `asr/agent_bridge.py` | **CLOSED** |
+| **P1-03** | P1 | `PATCH /v1/asr/config` の世代番号（`expected_generation`）付き楽観ロック、再起動必須フィールド（`CONFIG_RESTART_REQUIRED`）分離、全サブシステム（`transcription_service` / `scheduler` / `realtime_manager` / `admission` / `model_manager`）への伝播と失敗時ロールバック、永続オーバーライド保存 | `asr/config.py`, `asr/worker.py`, `api/asr_routes.py` | **CLOSED** |
+| **P1-04** | P1 | `SharedSileroVadModel` + `SileroVadSession` による共有 ONNX セッションとセッション単位状態の厳密分離、100 回連続実行でのリーク・参照カウント漏れゼロ（`active_sessions == 0`, `refcount == 0`） | `asr/vad.py`, `asr/service.py`, `asr/worker.py`, `api/asr_routes.py` | **CLOSED** |
+| **P1-05** | P1 | VAD 推論・FFmpeg プローブ/ストリーム・ファイルハッシュ・一時ファイル I/O のイベントループ外オフロードおよび専用セマフォ管理による非ブロッキング化 | `asr/service.py`, `asr/realtime.py`, `asr/preprocessor.py`, `asr/admission.py` | **CLOSED** |
+| **P1-06** | P1 | エンドツーエンド Admission Control（テナント/ユーザー同時ジョブ数・リアルタイムセッション数・VAD/FFmpeg 同時実行数・スプール容量・チケット発行レート制限 `429 Retry-After`・チケットストア上限）とジョブレジストリの先頭追い出し防止（実行中ジョブ保護） | `asr/admission.py`, `asr/service.py`, `asr/scheduler.py`, `api/asr_routes.py` | **CLOSED** |
+| **P1-07** | P1 | 非同期ジョブ投入（`POST /v1/asr/jobs` → `202 Accepted`）、進捗照会（`GET /v1/asr/jobs/{id}`）、キャンセル（`POST /v1/asr/jobs/{id}/cancel`）、テナント/ユーザー分離（他者アクセスは `404`） | `asr/service.py`, `asr/worker.py`, `api/asr_routes.py` | **CLOSED** |
+| **P2-01** | P2 | `asr_routes.py` / `rpc_client.py` のトップレベル遅延インポート徹底（純 Python インポート時に `numpy` / `onnxruntime` を読み込まない） | `api/asr_routes.py`, `asr/rpc_client.py` | **CLOSED** |
+| **P2-02** | P2 | `AsrRuntimeContainer.shutdown()` およびワーカー/スケジューラ終了処理の冪等化 | `api/asr_routes.py`, `asr/service.py`, `asr/scheduler.py`, `asr/worker.py` | **CLOSED** |
+| **P2-03** | P2 | 実 Docker コンテナによる API ↔ 独立 ASR ワーカー RPC + 実 Kanaria INT8 モデル E2E 検証の GitHub Actions CI 組み込み（`docker-asr-product-e2e`） | `.github/workflows/`, `deploy/compose/compose.asr.yaml`, `deploy/docker/Dockerfile.asr` | **CLOSED** |
+| **P2-04** | P2 | 永続設定オーバーライドファイル（`config_state_path`）の再起動跨ぎ復元および 2 回目以降の `PATCH` における既存オーバーライド保持 | `asr/config.py`, `asr/worker.py`, `api/asr_routes.py` | **CLOSED** |
+| **P2-05** | P2 | `_operator_scope` の完全 Fail-Closed 化（`None` / `0` / `""` / `False` / 例外送出すべて `403 OPERATOR_REQUIRED`、`True` のみ許可） | `api/asr_routes.py` | **CLOSED** |
+| **7-F** | Hardening | `_DedupKey` への `beam_width`・VAD 閾値群・設定世代追加、HTTP エラーレスポンスのパス/内部詳細サニタイズ（`/tmp/...` 非露出）、モデルダウンロード時のポート 443 固定 & IP ピン留め | `asr/service.py`, `asr/model_manager.py`, `api/asr_routes.py` | **CLOSED** |
+
+## 2. Stage F 独立レビュー体制と最終判定（Round 1 → Round 2）
+
+R11 実装コミット `f6b669c1ed49fc1d395dd2b67b7255a23d241be6` に対して、専門領域の異なる 3 名の独立レビュアー（Reviewer A / B / C）による Round 1 監査を実施し、全指摘を `b0d28c868e615ff8907bfaa7dcbe7eb6cfdf8a82` で是正した上で Round 2 再監査を完了しました。
+
+| レビュアー | 担当領域 | Stage F Round 1 指摘（`f6b669c1`） | Stage F Round 2 再監査（`b0d28c86`） |
 | --- | --- | --- | --- |
-| **Reviewer A** | 推論エンジン・音声前処理・VAD 正確性 | P0: 0 / P1: 4 / P2: 4 / P3: 2 | **`PASS_0_P0_P1_P2`**（残存 0） |
-| **Reviewer B** | パフォーマンス・リソース管理・スケジューラ・Docker | P0: 1 / P1: 5 / P2: 4 / P3: 2 | **`PASS_0_P0_P1_P2`**（残存 0） |
-| **Reviewer C** | プロダクト統合・API 設計・セキュリティ | P0: 2 / P1: 4 / P2: 4 / P3: 2 | **`PASS_0_P0_P1_P2`**（残存 0） |
-| **合計** | **全領域** | **P0: 3 / P1: 13 / P2: 12 / P3: 6（計 34 件）** | **P0: 0 / P1: 0 / P2: 0 / リグレッション 0** |
+| **Reviewer A** | マルチモーダル統合・パーサー・音声/動画ペイロード正規化・RPC クライアント | `R11-A-01`〜`R11-A-07`（7 件） | **`PASS_0_P0_P1_P2`**（P0: 0 / P1: 0 / P2: 0） |
+| **Reviewer B** | VAD ライフサイクル・Admission Control・リアルタイムロック順序・FFmpeg 同時実行・設定伝播 | `B-01`〜`B-08`（8 件） | **`PASS_0_P0_P1_P2`**（P0: 0 / P1: 0 / P2: 0） |
+| **Reviewer C** | ワーカー RPC セキュリティ・リアルタイム所有者検証・永続設定・ジョブキャンセル意味論・Compose | `R11-C-01`〜`R11-C-05`（5 件） | **`PASS_0_P0_P1_P2`**（P0: 0 / P1: 0 / P2: 0） |
+| **合計** | **全領域** | **計 20 件（全件是正済み）** | **3/3 `PASS_0_P0_P1_P2`（残存 P0/P1/P2 = 0）** |
 
-## 2. Round 1 指摘事項と是正内容（`1a1b1b7` → `23182131`）
+## 3. Stage F Round 1 全指摘事項と是正内容（`f6b669c1` → `b0d28c86`）
 
-### 2.1 Reviewer A（推論・音声処理・VAD）
+### 3.1 Reviewer A（`R11-A-01`〜`R11-A-07`）
 
-- **推論・特徴量抽出（`kanaria.py`）**
-  - NaN / Inf 入力や極短音声（len=1 等）に対する前処理ガード、トークンデコード境界条件、およびモデル出力契約（未サポートの単語単位タイムスタンプ・信頼度を捏造しない）の厳格化を実施。
-- **VAD セグメンタ（`vad.py`）**
-  - 非有限値（NaN / Inf）入力を `AsrErrorCode.INVALID_AUDIO` で即時拒否。
-  - 512 サンプル以外の任意長チャンクが供給された場合でもサンプル欠落なく内部バッファリングして 512 サンプル単位へフレーミングするよう改善。
-  - 小さな `max_utterance_ms` 設定時に強制分割オーバーラップが無限スラッシングを起こさない境界ロジックへ修正。
-- **音声前処理（`preprocessor.py`）**
-  - FFmpeg サブプロセス起動時の `-nostdin` 指定、`selectors` による非ブロッキング読み取りと有界 stderr ドレイン、およびキャンセル・タイムアウト時のプロセスグループ確実回収を強化。
+| ID | 対象ファイル | 指摘内容と是正（`b0d28c86`） | 状態 |
+| --- | --- | --- | --- |
+| **R11-A-01** | `parsers/audio_video.py` | `_invoke_backend()` で未指定の `call_kwargs["decoding_mode"]` を直接参照し `KeyError` となる不具合を `call_kwargs.get("decoding_mode", inp.options.get("decoding_mode"))` に修正 | **CLOSED** |
+| **R11-A-02** | `parsers/audio_video.py` | `_normalize_transcription_payload()` がネストされた `transcription` 付き動画ペイロードでトップレベルの `has_audio_track` / `audio_track_index` / `duration_seconds` を落とす問題を修正し、無音動画の `VIDEO_NO_AUDIO_TRACK` 警告とトラック番号保持を保証 | **CLOSED** |
+| **R11-A-03** | `api/asr_routes.py` | `AsrRuntimeContainer.transcribe_bytes()` での動画結果返却・`owns_vad=True` 統一およびワーカーモード時の結果アンラップ整合性を修正 | **CLOSED** |
+| **R11-A-04** | `asr/rpc_client.py` | ワーカー RPC 応答のタイムアウト・エラー変換および再接続時の状態整合性を強化 | **CLOSED** |
+| **R11-A-05** | `asr/rpc_client.py` | 動画/音声ジョブ結果のフィールド正規化および欠損時フォールバック防御を整備 | **CLOSED** |
+| **R11-A-06** | `api/asr_routes.py` | インプロセスモードの `POST /v1/asr/jobs/{id}/cancel` が終了済みジョブに対して `200 {"cancelled": False, "state": ...}` を返すようワーカーモードと意味論を統一 | **CLOSED** |
+| **R11-A-07** | `tests/test_kanaria_asr.py` | `AudioVideoAsrParser` → `AsrRuntimeContainer.transcribe_bytes` 直結（音声・ネスト動画・無音動画）および終了済みジョブキャンセルの回帰テストを追加 | **CLOSED** |
 
-### 2.2 Reviewer B（パフォーマンス・リソース管理・スケジューラ・Docker）
+### 3.2 Reviewer B（`B-01`〜`B-08`）
 
-- **スケジューラ（`scheduler.py`）**
-  - 待機キュー内ジョブのキャンセル時にワーカー完了を待たず即時起床して `AsrErrorCode.CANCELLED` を返すよう修正。
-  - タイムアウト発生時に `jobs_timed_out` と `jobs_cancelled` が二重計上される不具合を修正（タイムアウト時は `jobs_timed_out` のみ加算）。
-  - シャットダウン・アイドルアンロードの競合状態を解消し、非同期終了処理を整備。
-- **設定・プリセット（`config.py`）**
-  - `effective_cpu_count()` による cgroup v1/v2 上限検出と `encoder_threads <= max(1, avail_cpu // max_concurrency)` の自動クランプを徹底。
-  - `AIAGENT_ASR_MODEL_DIR` 等のエイリアス整合性とバリデーション範囲を厳密化。
-- **ワーカー・Docker（`worker.py`, `Dockerfile.asr`, `compose.asr.yaml`）**
-  - シグナルハンドラ内で別スレッドから `request_server_shutdown()` を呼び、メインスレッド側で同期的に `scheduler.shutdown()` を完了する安全な終了シーケンスへ修正。
-  - `compose.asr.yaml` の既定メモリ上限を安全下限の `768m` とし、`MALLOC_ARENA_MAX=2`・`OMP_NUM_THREADS=1`・`OPENBLAS_NUM_THREADS=1`・`/readyz` ヘルスチェックを統一。
+| ID | 対象ファイル | 指摘内容と是正（`b0d28c86`） | 状態 |
+| --- | --- | --- | --- |
+| **B-01** | `asr/service.py` | `_should_close_vad()` を導入し、`owns_vad is None` かつ `SileroVadSession` の場合は既定でクローズ対象化。さらに `submit_job` / `transcribe` / `_execute_job` / `transcribe_video` の早期エラー（`TIMEOUT`, `QUEUE_FULL`, `AUDIO_TOO_LONG`, `INVALID_AUDIO`, 無音動画早期返却）でも確実に `_close_vad_safely()` を実行 | **CLOSED** |
+| **B-02** | `api/asr_routes.py` | HTTP 文字起こし/ジョブ経路で生成した `SileroVadSession` の所有権（`owns_vad=True`）と例外時解放を徹底し、完了後 `SharedSileroVadModel.active_sessions == 0` を保証 | **CLOSED** |
+| **B-03** | `asr/worker.py` | `_rpc_update_config()` の変更を `transcription_service`・`scheduler`・`realtime_manager`・`admission`・`model_manager` へ完全伝播し、適用失敗時に `offline_mode` を含む全状態をロールバック | **CLOSED** |
+| **B-04** | `asr/realtime.py` | `_run_vad_chunks_sync` / `_run_vad_flush_sync` で `self._admission.vad_slot(timeout_seconds=2.0)` を `self._lock` の**外側**で取得してからロック取得・`closed`/`epoch`/`generation` 再検証を行う順序へ是正し、ロック保持中の待機によるデッドロック/飢餓を排除 | **CLOSED** |
+| **B-05** | `asr/worker.py` | ワーカー側リアルタイムセッション生成・破棄時の VAD セッション解放およびエラー時クリーンアップを強化 | **CLOSED** |
+| **B-06** | `asr/preprocessor.py`, `asr/service.py` | `probe_media()`・`_stream_ffmpeg_pcm_16k_mono()`・`stream_pcm_16k_mono()` に `use_default_semaphore: bool = True` を追加し、すでに `self._admission.async_ffmpeg_slot()` を保持する `service.py` からは `use_default_semaphore=False` を渡して二重セマフォ取得を解消 | **CLOSED** |
+| **B-07** | `deploy/compose/compose.asr.yaml` | 独立 ASR ワーカーサービスの環境変数・リソース上限・ヘルスチェック・RPC バインド設定の整合性を強化 | **CLOSED** |
+| **B-08** | `tests/test_kanaria_asr.py` | `SharedSileroVadModel.active_sessions == 0`（HTTP 正常系 + `TIMEOUT`/`AUDIO_TOO_LONG` 早期エラー系）およびワーカー `_rpc_update_config` 伝播/ロールバックの回帰テストを追加 | **CLOSED** |
 
-### 2.3 Reviewer C（プロダクト統合・セキュリティ）
+### 3.3 Reviewer C（`R11-C-01`〜`R11-C-05`）
 
-- **[C-P0-1] WebSocket 事前認証 & CSWSH 防御（`asr_routes.py`）**
-  - `POST /v1/asr/realtime/ticket`（60 秒 TTL・単回使用・SHA-256 ハッシュ保持）を追加し、`WS /v1/asr/realtime` で `accept()` 前にチケット検証・クエリパラメータ（`tenant_id`/`user_id`/`ticket`）拒否・同一オリジン検証・`262,144` B フレーム上限（Close `1009`）を実装。
-- **[C-P0-2 / C-P3-1] オペレータ RBAC の Fail-Closed 化（`asr_routes.py`）**
-  - `PATCH /v1/asr/config`, `POST /v1/asr/models/{model_id}/download`, `DELETE /v1/asr/models/{model_id}`, `GET /v1/asr/metrics` に `_operator_scope`（非オペレータは `403 OPERATOR_REQUIRED`、`AIAGENT_ASR_OPERATOR_TOKEN` の定数時間比較対応）を導入。
-- **[C-P1-1] 同一テナント内ユーザー間の重複排除キャッシュ分離（`service.py`）**
-  - `_DedupKey` に `eff_user` および `provider.capabilities.model_version` を追加。
-- **[C-P1-2] モデル取得ポート制限 & DNS リバインディング TOCTOU 対策（`model_manager.py`）**
-  - `443` 以外のポートを `SSRF_BLOCKED` で拒否し、`_PinnedHTTPSConnection` / `_PinnedHTTPSHandler` で検証済み IP へ直接接続（TLS SNI + `Host` 維持）。
-- **[C-P1-3] `audio_bytes` 拡張子許可リスト & 尺上限強制（`service.py`）**
-  - `SUPPORTED_MEDIA_EXTENSIONS` 検証とパストラバーサル拒否、`max_audio_duration_seconds` 超過時の `AUDIO_TOO_LONG` 送出を追加。
-- **[C-P1-4] アトミック設定更新 & リアルタイム無効化伝播（`asr_routes.py`）**
-  - `copy.deepcopy(self._config)` + `validate()` によるロールバック保証と `realtime_manager._enabled` への即時伝播を実装。
-- **[C-P2-1] イベントループ非ブロッキング化 & ストリーム尺上限（`service.py`）**
-  - `stream_pcm_16k_mono()` の読取を `asyncio.to_thread` へオフロードし、チャンクループ内でも `segmenter.sample_offset` による尺上限を強制。
-- **[C-P2-2] `agent_bridge.py` の `max_chars` 厳密適用**
-  - `formatted_segments` 追加前に文字数予算を判定し、`segments`・`summaryText` 双方で `max_chars` 超過を防止。
-- **[C-P2-3] セッション単位 VAD バックエンド生成（`asr_routes.py`）**
-  - `AsrRuntimeContainer` に `vad_backend_factory` を追加し、同時セッション間での VAD 状態共有を回避。
-- **[C-P2-4] 回帰テスト拡充（`test_kanaria_asr.py`）**
-  - 上記全セキュリティ・信頼性項目の自動回帰テスト（`TestReviewCSecurityAndReliabilityRegressions`）を追加。
+| ID | 対象ファイル | 指摘内容と是正（`b0d28c86`） | 状態 |
+| --- | --- | --- | --- |
+| **R11-C-01** | `asr/worker.py` | `_resolve_rt_owner()` で `user_id == ""`（空ユーザー）および同一テナント内他ユーザー・他テナントからのアクセスをすべて `PERMISSION_DENIED` で拒否するよう厳格化 | **CLOSED** |
+| **R11-C-02** | `api/asr_routes.py`, `asr/worker.py` | 永続設定オーバーライド（`config_state_path`）の再起動後復元と、2 回目以降の `PATCH` 適用時に先行オーバーライドが上書き消失しないマージ永続化を修正 | **CLOSED** |
+| **R11-C-03** | `asr/rpc_client.py`, `asr/worker.py` | RPC リクエスト署名・エラーコード変換・機微情報非露出の境界を強化 | **CLOSED** |
+| **R11-C-04** | `deploy/compose/compose.asr.yaml` | 隔離ネットワーク・非 root 実行・RPC 認証鍵注入のセキュリティ設定を整合 | **CLOSED** |
+| **R11-C-05** | `tests/test_kanaria_asr.py` | `_resolve_rt_owner`（空 `user_id` / 同一テナント他ユーザー / 他テナント拒否）および再起動跨ぎ＋2 回目 `PATCH` 永続オーバーライド保持の回帰テストを追加 | **CLOSED** |
 
-## 3. Round 2 再監査結果（最終コード HEAD `231821316df7fc23571a1a32e9893a7d068217d3`）
+## 4. Stage F Round 2 独立再監査結果（Final Code HEAD `b0d28c868e615ff8907bfaa7dcbe7eb6cfdf8a82`）
 
-- Reviewer A / B / C 全員が修正差分および回帰テスト結果を再検証し、**P0 = 0 / P1 = 0 / P2 = 0** を確認。
-- 既存の `test_kanaria_asr.py` およびマルチモーダル既存テストへのリグレッションなし。
-- 最終判定: **3/3 レビュアー `PASS_0_P0_P1_P2`**。
+- Reviewer A / B / C 全 3 名が `b0d28c868e615ff8907bfaa7dcbe7eb6cfdf8a82` の全修正差分および回帰テスト結果を再検証し、**P0 = 0 / P1 = 0 / P2 = 0 / リグレッション = 0** を確認しました。
+- Wave 9 の 34 件（`23182131` で全件是正済み）および R11 の P1/P2 12 件 + 7-F + Stage F Round 1 の 20 件すべてが `CLOSED` となっています。
+- 最終独立レビュー判定: **3/3 レビュアー `PASS_0_P0_P1_P2`**。
