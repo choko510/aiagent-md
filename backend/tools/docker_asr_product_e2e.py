@@ -104,6 +104,7 @@ def _generate_signed_attestation(att_dir: Path, secrets_dir: Path) -> None:
     _write_secret(secrets_dir / "attestation_verify_key", pub_pem, mode=0o444)
 
     now = datetime.now(UTC)
+    now_iso = now.isoformat().replace("+00:00", "Z")
     att: dict[str, Any] = {
         "schemaVersion": 1,
         "mode": "docker",
@@ -111,9 +112,11 @@ def _generate_signed_attestation(att_dir: Path, secrets_dir: Path) -> None:
         "attestationPhase": docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
         "attestationGeneration": 1,
         "deploymentGeneration": 1,
-        "issuedAt": now.isoformat().replace("+00:00", "Z"),
+        "issuedAt": now_iso,
+        "verifiedAt": now_iso,
         "expiresAt": (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
         "revoked": False,
+        "containerDigests": {"api": "sha256:" + "a" * 64, "asr": "sha256:" + "b" * 64},
     }
     for key in docker_attestation.REQUIRED_DOCKER_ATTESTATION:
         att[key] = True
