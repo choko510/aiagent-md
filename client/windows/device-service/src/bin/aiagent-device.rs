@@ -97,14 +97,14 @@ fn main() -> std::process::ExitCode {
     // 5. Create shared shutdown event + flag so UiOnly / UiClosing / ShutdownService / Ctrl+C
     //    all wake overlapped pipe I/O immediately and exit cleanly.
     let shutdown_event = match WindowsShutdownEvent::new() {
-        Ok(ev) => Arc::new(ev),
+        Ok(ev) => ev,
         Err(err) => {
             eprintln!("FATAL: failed to create Windows shutdown event: {err}");
             return std::process::ExitCode::from(1);
         }
     };
     let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let shutdown_event_cb = Arc::clone(&shutdown_event);
+    let shutdown_event_cb = shutdown_event.clone();
     let ipc_server = Arc::new(
         DeviceIpcServer::new(
             Arc::clone(&service),
@@ -123,27 +123,26 @@ fn main() -> std::process::ExitCode {
     // 6. Bind BOTH Main IPC Named Pipe and Dedicated Emergency Stop Named Pipe BEFORE
     //    starting enrolled WSS autostart (R11-01 / R11-03).
     let main_listener =
-        match NamedPipeServer::bind_current_user_with_shutdown(Arc::clone(&shutdown_event)) {
+        match NamedPipeServer::bind_current_user_with_shutdown(shutdown_event.clone()) {
             Ok(l) => Some(l),
             Err(err) => {
                 eprintln!("WARN: initial Main Named Pipe bind failed (will retry): {err}");
                 None
             }
         };
-    let estop_listener = match WindowsEstopPipeListener::bind_current_user_with_shutdown(
-        Arc::clone(&shutdown_event),
-    ) {
-        Ok(l) => Some(l),
-        Err(err) => {
-            eprintln!("WARN: initial Estop Named Pipe bind failed (will retry): {err}");
-            None
-        }
-    };
+    let estop_listener =
+        match WindowsEstopPipeListener::bind_current_user_with_shutdown(shutdown_event.clone()) {
+            Ok(l) => Some(l),
+            Err(err) => {
+                eprintln!("WARN: initial Estop Named Pipe bind failed (will retry): {err}");
+                None
+            }
+        };
     let both_pipes_bound = main_listener.is_some() && estop_listener.is_some();
 
     // 7. Spawn Dedicated Emergency Stop Named Pipe listener thread (independent of Main IPC).
     let estop_shutdown = Arc::clone(&shutdown_flag);
-    let estop_shutdown_ev = Arc::clone(&shutdown_event);
+    let estop_shutdown_ev = shutdown_event.clone();
     let estop_server_ref = Arc::clone(&ipc_server);
     let estop_handle = service.emergency_stop_handle();
     let estop_thread = std::thread::Builder::new()
@@ -158,7 +157,7 @@ fn main() -> std::process::ExitCode {
                         l
                     }
                     None => match WindowsEstopPipeListener::bind_current_user_with_shutdown(
-                        Arc::clone(&estop_shutdown_ev),
+                        estop_shutdown_ev.clone(),
                     ) {
                         Ok(l) => {
                             consecutive_bind_failures = 0;
@@ -212,7 +211,7 @@ fn main() -> std::process::ExitCode {
 
     // 8. Spawn Main Multi-Instance Named Pipe IPC server loop.
     let pipe_shutdown = Arc::clone(&shutdown_flag);
-    let pipe_shutdown_ev = Arc::clone(&shutdown_event);
+    let pipe_shutdown_ev = shutdown_event.clone();
     let pipe_server_ref = Arc::clone(&ipc_server);
     let pipe_estop = service.emergency_stop_handle();
     let ipc_thread = std::thread::Builder::new()
@@ -226,9 +225,7 @@ fn main() -> std::process::ExitCode {
                         consecutive_bind_failures = 0;
                         l
                     }
-                    None => match NamedPipeServer::bind_current_user_with_shutdown(Arc::clone(
-                        &pipe_shutdown_ev,
-                    )) {
+                    None => match NamedPipeServer::bind_current_user_with_shutdown(pipe_shutdown_ev.clone()) {
                         Ok(l) => {
                             consecutive_bind_failures = 0;
                             l
