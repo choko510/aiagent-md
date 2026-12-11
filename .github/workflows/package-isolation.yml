@@ -68,6 +68,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: backend/packages/*/pyproject.toml
       - name: Select affected package groups (unknown scope runs all)
         id: scope
         env:
@@ -76,6 +78,13 @@ jobs:
       - name: Scope policy regression tests
         working-directory: .github/ci
         run: python -m unittest -v test_scope.py
+      - name: Cache Playwright Chromium browser
+        id: pw-cache
+        if: ${{ !cancelled() && steps.scope.outputs.browser == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('backend/packages/browser/pyproject.toml', 'backend/uv.lock') }}
       - name: Browser isolated package and Chromium fixture tests
         if: ${{ !cancelled() && steps.scope.outputs.browser == 'true' }}
         env:
@@ -85,7 +94,11 @@ jobs:
           source "$RUNNER_TEMP/browser-venv/bin/activate"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           python -m pip install -e 'backend/packages/browser[test]' 'ruff>=0.14'
-          python -m playwright install --with-deps chromium
+          if [[ "${{ steps.pw-cache.outputs.cache-hit }}" == "true" ]]; then
+            python -m playwright install-deps chromium
+          else
+            python -m playwright install --with-deps chromium
+          fi
           python -m compileall -q backend/packages/browser/src backend/packages/browser/tests
           ruff check backend/packages/browser/src backend/packages/browser/tests
           ruff format --check backend/packages/browser/src backend/packages/browser/tests

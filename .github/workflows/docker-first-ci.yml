@@ -15,6 +15,7 @@ on:
       - "backend/tests/test_docker_prod_e2e_harness.py"
       - "docs/10-infrastructure/docker-first/**"
       - ".github/workflows/docker-first-ci.yml"
+      - ".github/ci/docker-first-images.hcl"
   workflow_dispatch:
 
 permissions:
@@ -44,7 +45,11 @@ jobs:
           --health-retries=10
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - name: Sync backend workspace
         working-directory: backend
         run: uv sync --frozen
@@ -126,23 +131,73 @@ jobs:
           sh -n deploy/docker/build.sh
           sh deploy/scripts/install.sh --profile standard-4g --dry-run
 
-  docker-first-prod-e2e-and-bench:
-    name: Real Production Compose E2E, User-Facing Installer E2E & Resource Benchmark
+  docker-first-build-images:
+    name: Build & Entrypoint-Verify All 7 Images (Concurrent + GHA Cache)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Sync backend workspace (for E2E & benchmark harness)
+      - uses: docker/setup-buildx-action@v3
+      - name: Build All 7 Images Concurrently (api, runtime, gateways, sentinel, migrate, all, cell)
+        uses: docker/bake-action@v6
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          TAG: ci
+          AIAGENT_IMAGE_PREFIX: aiagent
+        with:
+          source: .
+          files: .github/ci/docker-first-images.hcl
+          targets: all-images
+          load: true
+          push: false
+      - name: Verify All 7 Image Entrypoints & Sizes
+        run: |
+          set -eu
+          docker images --format "table {{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}" | grep "^aiagent/"
+          verify_entrypoint() {
+            svc="$1"; check_cmd="$2"
+            echo "[verify-entrypoint] aiagent/${svc}:ci"
+            docker run --rm --network none --entrypoint python "aiagent/${svc}:ci" -c "$check_cmd"
+          }
+          verify_entrypoint api      "import os, aiagent_api.app; assert not os.path.isdir('/opt/pw-browsers')"
+          verify_entrypoint runtime  "import aiagent_runtime.worker, importlib.util; assert importlib.util.find_spec('playwright') is None"
+          verify_entrypoint gateways "import os, aiagent_gateways.servers, playwright.async_api; assert os.path.isdir('/opt/pw-browsers')"
+          verify_entrypoint sentinel "import aiagent_sentinel.main, importlib.util; assert importlib.util.find_spec('playwright') is None"
+          verify_entrypoint migrate  "import aiagent_core.migrate, aiagent_core.relay_main, aiagent_core.tcpforward, importlib.util; assert importlib.util.find_spec('playwright') is None"
+          verify_entrypoint all      "import os, aiagent_api.app, aiagent_runtime.worker, aiagent_gateways.servers, aiagent_sentinel.main, playwright.async_api; assert os.path.isdir('/opt/pw-browsers')"
+          verify_entrypoint cell     "import os, aiagent_sandbox.supervisor, aiagent_sandbox.browser_debug_worker, playwright.async_api, importlib.util; assert importlib.util.find_spec('psycopg') is None and os.path.isdir('/opt/pw-browsers')"
+
+  docker-first-prod-e2e:
+    name: Real Production Compose E2E (R1-04 / R3)
+    needs: docker-first-build-images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Sync backend workspace (for E2E harness)
         working-directory: backend
         run: uv sync --frozen
       - name: Allow unprivileged user namespaces for cell netns (Ubuntu 24.04 AppArmor)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: docker/setup-buildx-action@v3
-      - name: Build & Entrypoint-Verify All 7 Images (api, runtime, gateways, sentinel, migrate, cell, all)
-        run: |
-          TAG=ci AIAGENT_IMAGE_PREFIX=aiagent sh deploy/docker/build.sh --all --verify-entrypoints
-          docker images --format "table {{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}" | grep "^aiagent/"
+      - name: Restore Compose Stack Images from GHA Cache
+        uses: docker/bake-action@v6
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          TAG: ci
+          AIAGENT_IMAGE_PREFIX: aiagent
+        with:
+          source: .
+          files: .github/ci/docker-first-images.hcl
+          targets: compose-stack
+          set: "*.cache-to="
+          load: true
+          push: false
       - name: Run Real Production Compose E2E (R1-04 / R3 — 21 Steps, AIAGENT_PROFILE=production)
         run: |
           backend/.venv/bin/python backend/tools/docker_prod_e2e.py \
@@ -152,6 +207,45 @@ jobs:
             --port 18080 \
             --out /tmp/r1-04-prod-e2e-report.json
           cat /tmp/r1-04-prod-e2e-report.json
+      - name: Upload R1-04 Production E2E Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-first-r1-prod-e2e-evidence
+          path: /tmp/r1-04-prod-e2e-report.json
+          if-no-files-found: warn
+
+  docker-first-installer-e2e:
+    name: Real User-Facing Installer E2E (R2-05)
+    needs: docker-first-build-images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Sync backend workspace (for Installer E2E harness)
+        working-directory: backend
+        run: uv sync --frozen
+      - name: Allow unprivileged user namespaces for cell netns (Ubuntu 24.04 AppArmor)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: docker/setup-buildx-action@v3
+      - name: Restore Compose Stack Images from GHA Cache
+        uses: docker/bake-action@v6
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          TAG: ci
+          AIAGENT_IMAGE_PREFIX: aiagent
+        with:
+          source: .
+          files: .github/ci/docker-first-images.hcl
+          targets: compose-stack
+          set: "*.cache-to="
+          load: true
+          push: false
       - name: Run Real User-Facing Installer E2E (R2-05 — install.sh + aiagent-ops lifecycle)
         run: |
           backend/.venv/bin/python backend/tools/docker_installer_e2e.py \
@@ -161,6 +255,45 @@ jobs:
             --port 18081 \
             --out /tmp/r2-05-installer-e2e-report.json
           cat /tmp/r2-05-installer-e2e-report.json
+      - name: Upload R2-05 Installer E2E Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-first-r2-installer-e2e-evidence
+          path: /tmp/r2-05-installer-e2e-report.json
+          if-no-files-found: warn
+
+  docker-first-compose-bench:
+    name: Real Full-Stack Docker Compose Mixed-Workload Benchmark (R1-07 / R2-06)
+    needs: docker-first-build-images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Sync backend workspace (for benchmark harness)
+        working-directory: backend
+        run: uv sync --frozen
+      - name: Allow unprivileged user namespaces for cell netns (Ubuntu 24.04 AppArmor)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: docker/setup-buildx-action@v3
+      - name: Restore Compose Stack Images from GHA Cache
+        uses: docker/bake-action@v6
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          TAG: ci
+          AIAGENT_IMAGE_PREFIX: aiagent
+        with:
+          source: .
+          files: .github/ci/docker-first-images.hcl
+          targets: compose-stack
+          set: "*.cache-to="
+          load: true
+          push: false
       - name: Run Real Full-Stack Docker Compose Mixed-Workload Benchmark (R1-07 / R2-06)
         run: |
           sudo sh deploy/scripts/gen-secrets.sh
@@ -179,15 +312,12 @@ jobs:
             --postgres-user postgres \
             --output-json /tmp/r1-07-compose-bench.json
           cat /tmp/r1-07-compose-bench.json
-      - name: Upload R1/R2/R3 Real-Docker Evidence Artifacts
+      - name: Upload R1-07 Benchmark Evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: docker-first-r1-evidence
-          path: |
-            /tmp/r1-04-prod-e2e-report.json
-            /tmp/r2-05-installer-e2e-report.json
-            /tmp/r1-07-compose-bench.json
+          name: docker-first-r1-bench-evidence
+          path: /tmp/r1-07-compose-bench.json
           if-no-files-found: warn
 
   docker-first-build-arm64:
@@ -202,5 +332,7 @@ jobs:
           docker buildx build --platform linux/arm64 \
             -f deploy/docker/Dockerfile --target runtime-base \
             --build-arg PACKAGES="aiagent-core" --build-arg INSTALL_BROWSER=0 \
+            --cache-from type=gha,scope=df-arm64-migrate,timeout=2m \
+            --cache-to type=gha,scope=df-arm64-migrate,mode=max,timeout=2m,ignore-error=true \
             --output type=cacheonly \
             .

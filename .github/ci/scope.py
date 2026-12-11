@@ -70,6 +70,7 @@ def backend_scope(event: str, paths: list[str] | None) -> dict[str, object]:
     versions = ["3.13", "3.12"] if dual else ["3.13"]
     return {
         "full": full,
+        "python_versions": versions,
         "matrix": [{"python": v, "suite": s} for v in versions for s in ("core", "e2e")],
         "compat_smoke": full and not dual,
         "smoke_groups": [g for g, run in group_scope(event, paths, smoke=True).items() if run],

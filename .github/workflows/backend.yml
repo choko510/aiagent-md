@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       full: ${{ steps.scope.outputs.full }}
+      python_versions: ${{ steps.scope.outputs.python_versions }}
       matrix: ${{ steps.scope.outputs.matrix }}
       compat_smoke: ${{ steps.scope.outputs.compat_smoke }}
       smoke_groups: ${{ steps.scope.outputs.smoke_groups }}
@@ -44,7 +45,10 @@ jobs:
         run: python3 -m unittest -v test_scope.py
 
       - uses: astral-sh/setup-uv@v6
-        with: {version: '0.12.3'}
+        with:
+          version: '0.12.3'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - run: uv sync --locked
       - name: Generated contracts are up to date (canonical JSON Schema -> Pydantic / TS)
         run: uv run python tools/gen_contracts.py --check
@@ -72,17 +76,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-        with: {version: '0.12.3'}
+        with:
+          version: '0.12.3'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - run: uv sync --locked --python ${{ matrix.python }}
+      - name: Cache Playwright Chromium browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('backend/uv.lock') }}
       - name: Install Chromium and enable unprivileged userns sandbox on Ubuntu 24.04
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          uv run --python ${{ matrix.python }} python -m playwright install --with-deps chromium
-      - name: STEP 4 isolated mock and fixture tests (not production integration)
-        if: matrix.suite == 'core'
-        env:
-          AIAGENT_REQUIRE_CHROMIUM: "1"
-        run: uv run --python ${{ matrix.python }} pytest -q -rs -p no:cacheprovider packages/context/tests packages/memory/tests packages/development/tests packages/automation/tests packages/browser/tests packages/sandbox/tests packages/skills/tests packages/web_extraction/tests packages/artifact_generation/tests packages/connectors/tests packages/intelligence/tests packages/event_ingestion/tests packages/api/tests/test_x_v2_r17_product_e2e.py packages/api/tests/test_x_v2_r18_auth_lifecycle_e2e.py
+          if [[ "${{ steps.pw-cache.outputs.cache-hit }}" == "true" ]]; then
+            uv run --python ${{ matrix.python }} python -m playwright install-deps chromium
+          else
+            uv run --python ${{ matrix.python }} python -m playwright install --with-deps chromium
+          fi
       - name: Run integration partitions (separate pytest processes and databases)
         env:
           AIAGENT_REQUIRE_CHROMIUM: "1"
@@ -177,6 +189,42 @@ jobs:
           AIAGENT_MEMORY_SEMANTIC_ENABLED: '0'
         run: uv run --locked --python 3.12 python -I ../.github/ci/compat_smoke.py
 
+  step4-isolated:
+    needs: scope
+    name: step4-isolated (py${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(needs.scope.outputs.python_versions) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.3'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - run: uv sync --locked --python ${{ matrix.python }}
+      - name: Cache Playwright Chromium browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('backend/uv.lock') }}
+      - name: Install Chromium and enable unprivileged userns sandbox on Ubuntu 24.04
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if [[ "${{ steps.pw-cache.outputs.cache-hit }}" == "true" ]]; then
+            uv run --python ${{ matrix.python }} python -m playwright install-deps chromium
+          else
+            uv run --python ${{ matrix.python }} python -m playwright install --with-deps chromium
+          fi
+      - name: STEP 4 isolated mock and fixture tests (not production integration)
+        env:
+          AIAGENT_REQUIRE_CHROMIUM: "1"
+        run: uv run --python ${{ matrix.python }} pytest -q -rs -p no:cacheprovider packages/context/tests packages/memory/tests packages/development/tests packages/automation/tests packages/browser/tests packages/sandbox/tests packages/skills/tests packages/web_extraction/tests packages/artifact_generation/tests packages/connectors/tests packages/intelligence/tests packages/event_ingestion/tests packages/api/tests/test_x_v2_r17_product_e2e.py packages/api/tests/test_x_v2_r18_auth_lifecycle_e2e.py
+
   runtime-faults:
     needs: scope
     if: needs.scope.outputs.full == 'true'
@@ -193,7 +241,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-        with: {version: '0.12.3'}
+        with:
+          version: '0.12.3'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - run: uv sync --locked --python 3.13
       - name: PYRT-T on the formal stack (real gateway/Sentinel processes, worker kills)
         run: uv run pytest -q -rA -p no:cacheprovider --durations=25 tests/test_runtime_faults.py
@@ -257,7 +308,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-        with: {version: '0.12.3'}
+        with:
+          version: '0.12.3'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - run: uv sync --locked
       - name: Allow unprivileged user namespaces for the cell's network namespace (Ubuntu 24.04 AppArmor default)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -298,7 +352,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-        with: {version: '0.12.3'}
+        with:
+          version: '0.12.3'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - run: uv sync --locked
       - name: Allow unprivileged user namespaces for the cell's network namespace (Ubuntu 24.04 AppArmor default)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

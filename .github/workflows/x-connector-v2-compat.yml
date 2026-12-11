@@ -24,6 +24,10 @@ on:
           - "false"
           - "true"
 
+concurrency:
+  group: x-connector-v2-compat-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   offline-compat-suite:
     name: Offline Compatibility, Security & Contract Suite
@@ -33,9 +37,11 @@ jobs:
       DO_NOT_TRACK: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v6
         with:
+          version: '0.12.3'
           enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - name: Sync Python 3.13 locked workspace
         working-directory: backend
         run: uv sync --locked --python 3.13
