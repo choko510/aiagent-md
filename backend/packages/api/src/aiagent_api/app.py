@@ -627,12 +627,23 @@ def create_app(
                         worker=event_ingestion_service.worker,
                         process_role="api",
                         governor=governor,
+                        x_monitor_service_getter=(
+                            (lambda: getattr(getattr(app.state, "x_connector_bundle", None), "monitor_service", None))
+                            if sup_db is not None
+                            else None
+                        ),
                     )
                 else:
                     ring = load_secret_ring_from_env(profile=config.profile())
                     pg_store = PostgresEventIngestionStore(state["db"], key_ring=ring)
                     event_supervisor = EventWorkerSupervisor(
-                        pg_store, db=state["db"], process_role="api", governor=governor
+                        pg_store,
+                        db=state["db"],
+                        process_role="api",
+                        governor=governor,
+                        x_monitor_service_getter=lambda: getattr(
+                            getattr(app.state, "x_connector_bundle", None), "monitor_service", None
+                        ),
                     )
                 supervisor_box["event"] = event_supervisor
                 auto_worker_task = asyncio.create_task(event_supervisor.run_loop_async())
@@ -658,9 +669,32 @@ def create_app(
 
             notify_worker_task = asyncio.create_task(_notify_loop())
 
+        x_sweep_stop = asyncio.Event()
+        x_sweep_task: asyncio.Task[None] | None = None
+        _x_bundle_startup = getattr(app.state, "x_connector_bundle", None)
+        if _x_bundle_startup is not None and hasattr(_x_bundle_startup.lifecycle, "sweep_orphaned_pending_credentials"):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_x_bundle_startup.lifecycle.sweep_orphaned_pending_credentials)
+
+            async def _x_pending_cred_sweep_loop() -> None:
+                while not x_sweep_stop.is_set():
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(x_sweep_stop.wait(), timeout=60.0)
+                    if x_sweep_stop.is_set():
+                        break
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(_x_bundle_startup.lifecycle.sweep_orphaned_pending_credentials)
+
+            if not core_2g_suppressed:
+                x_sweep_task = asyncio.create_task(_x_pending_cred_sweep_loop())
+
         try:
             yield
         finally:
+            if x_sweep_task is not None:
+                x_sweep_stop.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(x_sweep_task, timeout=5.0)
             if notify_worker_task is not None:
                 notify_stop.set()
                 with contextlib.suppress(Exception):
@@ -752,12 +786,24 @@ def create_app(
             resource_governor=governor,
         )
     )
+
+    class _LazyXRouterProxy:
+        def __getattr__(self, name: str) -> Any:
+            bundle = getattr(app.state, "x_connector_bundle", None)
+            if bundle is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"code": "X_CONNECTOR_UNAVAILABLE", "message": "X Connector 2.0 is not initialized"},
+                )
+            return getattr(bundle.router, name)
+
     app.include_router(
         build_intelligence_router(
             get_db,
             scope,
             profile=config.profile(),
             web_artifact_store=web_extraction_service.store if web_extraction_service is not None else None,
+            x_router=_LazyXRouterProxy(),  # type: ignore[arg-type]
         )
     )
     app.include_router(
@@ -3229,6 +3275,56 @@ def create_app(
         connector_transport=connector_transport,
         connector_permit_issuer=eff_connector_permit_issuer,
     )
+
+    from aiagent_connectors.x_v2.composition import build_x_connector_bundle
+
+    from .x_connector_routes import register_x_connector_routes
+
+    class _LazyDbProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(get_db(), name)
+
+    _x_v2_db_ref: Any = db if db is not None else _LazyDbProxy()
+    _x_v2_permit_issuer: Any = eff_connector_permit_issuer
+
+    _x_v2_bundle: Any = None
+    _x_v2_init_error: str | None = None
+    try:
+        _x_v2_bundle = build_x_connector_bundle(
+            profile=config.profile(),
+            db=_x_v2_db_ref,
+            egress_proxy_url=eff_egress_proxy,
+            permit_issuer=_x_v2_permit_issuer,
+            connector_service=connector_service,
+            connector_transport=connector_transport,
+        )
+    except Exception as _x_exc:
+        _x_v2_init_error = str(_x_exc)
+
+    app.state.x_connector_bundle = _x_v2_bundle
+    app.state.x_connector_init_error = _x_v2_init_error
+    if _x_v2_bundle is not None:
+        register_x_connector_routes(
+            app,
+            registry=_x_v2_bundle.registry,
+            lifecycle=_x_v2_bundle.lifecycle,
+            scope_dep=scope,
+            get_db=get_db,
+            permission_authority=_x_v2_bundle.permission_authority,
+            monitor_service=_x_v2_bundle.monitor_service,
+            diagnostics_fn=_x_v2_bundle.diagnostics,
+        )
+    else:
+
+        @app.api_route("/v1/connectors/x/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+        async def _x_connector_unavailable(path: str) -> Any:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "CONNECTOR_VAULT_KEY_MISSING",
+                    "message": _x_v2_init_error or "X Connector 2.0 failed closed during startup",
+                },
+            )
 
     from .change_routes import register_change_routes
 

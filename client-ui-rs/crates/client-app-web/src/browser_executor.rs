@@ -2521,8 +2521,13 @@ pub fn begin_v2_capability_idempotent_op(
     revocation_epoch: u64,
     payload: &serde_json::Value,
     now_ms: u64,
-) -> Result<(WorkspaceIdempotencyHandle, client_core::V2CapabilityExpectation), client_core::IdempotencyError>
-{
+) -> Result<
+    (
+        WorkspaceIdempotencyHandle,
+        client_core::V2CapabilityExpectation,
+    ),
+    client_core::IdempotencyError,
+> {
     let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
     let payload_sha256 = sha256_hex(payload_str.as_bytes());
     let base_logical_id = format!("ws:v2cap:{extension_id}:{capability_id}:{payload_sha256}");
@@ -2634,12 +2639,12 @@ pub fn classify_v2_capability_execute_response(
                 },
                 reason,
             },
-            client_transport::V2Capability409Classification::DefinitiveFailure { reason, .. } => {
-                V2CapabilityExecuteSettlementDecision::FailedDefinitive {
-                    http_status: 409,
-                    reason,
-                }
-            }
+            client_transport::V2Capability409Classification::DefinitiveFailure {
+                reason, ..
+            } => V2CapabilityExecuteSettlementDecision::FailedDefinitive {
+                http_status: 409,
+                reason,
+            },
         };
     }
 
@@ -2682,7 +2687,11 @@ pub fn apply_v2_capability_execute_response_fenced(
     now_ms: u64,
 ) -> Result<Option<String>, &'static str> {
     if !ctrl.state.session.is_authenticated()
-        || !ctrl.state.session.scope.matches_session_epoch(expected_epoch)
+        || !ctrl
+            .state
+            .session
+            .scope
+            .matches_session_epoch(expected_epoch)
     {
         return Err("stale_session_epoch");
     }
@@ -2713,7 +2722,12 @@ pub fn apply_v2_capability_execute_response_fenced(
                 .unwrap_or(&val);
             if let Some(sk) = message_scope
                 && (sk.session_epoch != ctrl.state.session.scope.session_epoch
-                    || !ctrl.state.chat.messages.iter().any(|m| m.id == sk.message_id))
+                    || !ctrl
+                        .state
+                        .chat
+                        .messages
+                        .iter()
+                        .any(|m| m.id == sk.message_id))
             {
                 return Ok(settled_id);
             }
@@ -2721,7 +2735,9 @@ pub fn apply_v2_capability_execute_response_fenced(
                 && active.operation_identity.operation_id == stable_op_id
             {
                 let active_gen = ctrl.customization_v2.active_confirmation_generation();
-                let _ = ctrl.customization_v2.complete_pending_confirmation(active_gen);
+                let _ = ctrl
+                    .customization_v2
+                    .complete_pending_confirmation(active_gen);
             }
             if let Err(err) = ctrl.customization_v2.apply_capability_result(
                 extension_id,
@@ -3238,10 +3254,7 @@ pub fn merge_and_encode_unresolved_snapshots_at(
         // Safe v2 -> v3 migration: migrate legacy unscoped completed_gen ONLY from pre-v3
         // payloads without existing scoped_completed_gen, attributing to the sole unresolved
         // owner scope if present (never leaking into an unrelated account on switch).
-        if existing.version < 3
-            && existing_scoped_empty
-            && !existing.completed_gen.is_empty()
-        {
+        if existing.version < 3 && existing_scoped_empty && !existing.completed_gen.is_empty() {
             let distinct_scopes: std::collections::BTreeSet<&str> = existing
                 .unresolved
                 .iter()
@@ -4255,9 +4268,9 @@ pub fn apply_receipt_reconciliation(
                         http_status: code,
                         error_code: Some(err_code),
                         reason: match code {
-                            Some(c) => format!(
-                                "authoritative receipt reported terminal failure HTTP {c}"
-                            ),
+                            Some(c) => {
+                                format!("authoritative receipt reported terminal failure HTTP {c}")
+                            }
                             None => "authoritative receipt reported COMMITTED_FAILURE".to_owned(),
                         },
                     },
@@ -4266,9 +4279,9 @@ pub fn apply_receipt_reconciliation(
                 ctrl.state.workspace.safe_start.reconciliation_status =
                     ReconciliationUiStatus::Unreconcilable;
                 ctrl.state.workspace.safe_start.reconciliation_detail = Some(match code {
-                    Some(c) => format!(
-                        "操作 '{logical_op_id}' はサーバー側で失敗確定 (HTTP {c}) しました"
-                    ),
+                    Some(c) => {
+                        format!("操作 '{logical_op_id}' はサーバー側で失敗確定 (HTTP {c}) しました")
+                    }
                     None => format!(
                         "操作 '{logical_op_id}' はサーバー側で失敗確定 (COMMITTED_FAILURE) しました"
                     ),
@@ -9281,6 +9294,9 @@ pub mod wasm_net {
                 client_core::ConsoleSubTab::Development => {
                     &[client_transport::routes::ROUTE_DEVELOPMENT_CYCLES]
                 }
+                client_core::ConsoleSubTab::Connectors => {
+                    &[client_transport::routes::ROUTE_X_CONNECTOR_STATUS]
+                }
                 _ => &[],
             };
             for extra in extra_routes {
@@ -11465,6 +11481,123 @@ pub mod wasm_net {
                                 .map_err(|e| e.to_owned())
                         })
                     }
+                    // Console: X Connector 2.0
+                    "x_provider_enable" | "x_provider_disable" => {
+                        let enabled = action == "x_provider_enable";
+                        let body = crate::workspace_contracts::build_x_provider_toggle_request(enabled)
+                            .to_string();
+                        check_seg(&target_id)
+                            .map(|()| (
+                                HttpMethod::Post,
+                                client_transport::routes::route_x_provider_toggle(&target_id),
+                                Some(body),
+                                "refresh_console",
+                            ))
+                            .map_err(|e| e.to_owned())
+                    }
+                    "x_handoff_start" => crate::workspace_contracts::build_x_handoff_start_request(
+                        &target_id,
+                        true,
+                        "chat",
+                        true,
+                        false,
+                    )
+                    .map(|v| (
+                        HttpMethod::Post,
+                        client_transport::routes::ROUTE_X_CONNECTOR_HANDOFF_START.to_owned(),
+                        Some(v.to_string()),
+                        "x_handoff_started",
+                    ))
+                    .map_err(|e| e.to_string()),
+                    "x_handoff_complete" => {
+                        let mut active_handoff: Option<client_core::product_workspace::XHandoffActiveState> = None;
+                        with_ctrl(&mut |c| {
+                            active_handoff = c.state.workspace.x_active_handoff.clone();
+                        });
+                        let (hid, bsid, pid) = if let Some(h) = active_handoff {
+                            (h.handoff_id, h.browser_session_id, h.provider_id)
+                        } else {
+                            (target_id.clone(), None, "twifork".to_owned())
+                        };
+                        crate::workspace_contracts::build_x_handoff_complete_request(
+                            &hid,
+                            bsid.as_deref(),
+                            &pid,
+                            false,
+                        )
+                        .map(|v| (
+                            HttpMethod::Post,
+                            client_transport::routes::ROUTE_X_CONNECTOR_HANDOFF_COMPLETE.to_owned(),
+                            Some(v.to_string()),
+                            "x_handoff_finished",
+                        ))
+                        .map_err(|e| e.to_string())
+                    }
+                    "x_handoff_open_takeover" => {
+                        let mut bound_bsid: Option<String> = None;
+                        with_ctrl(&mut |c| {
+                            if let Some(ref h) = c.state.workspace.x_active_handoff {
+                                bound_bsid = h.browser_session_id.clone();
+                            }
+                            let eff = bound_bsid.clone().unwrap_or_else(|| target_id.clone());
+                            if !eff.trim().is_empty() {
+                                c.state.workspace.selected_browser_session_id = Some(eff);
+                            }
+                        });
+                        let eff_bsid = bound_bsid.unwrap_or_else(|| target_id.clone());
+                        check_seg(&eff_bsid)
+                            .map(|()| (
+                                HttpMethod::Post,
+                                client_transport::routes::route_browser_takeover(&eff_bsid, "start"),
+                                Some("{}".to_owned()),
+                                "x_handoff_takeover_opened",
+                            ))
+                            .map_err(|e| e.to_owned())
+                    }
+                    "x_handoff_abort" => {
+                        let mut active_handoff: Option<client_core::product_workspace::XHandoffActiveState> = None;
+                        with_ctrl(&mut |c| {
+                            active_handoff = c.state.workspace.x_active_handoff.clone();
+                        });
+                        let (hid, bsid, pid) = if let Some(h) = active_handoff {
+                            (h.handoff_id, h.browser_session_id, h.provider_id)
+                        } else {
+                            (target_id.clone(), None, "twifork".to_owned())
+                        };
+                        crate::workspace_contracts::build_x_handoff_abort_request(
+                            &hid,
+                            &pid,
+                            bsid.as_deref(),
+                        )
+                        .map(|v| (
+                            HttpMethod::Post,
+                            client_transport::routes::ROUTE_X_CONNECTOR_HANDOFF_ABORT.to_owned(),
+                            Some(v.to_string()),
+                            "x_handoff_finished",
+                        ))
+                        .map_err(|e| e.to_string())
+                    }
+                    "x_disconnect" => crate::workspace_contracts::build_x_disconnect_request(
+                        if target_id.trim().is_empty() { None } else { Some(&target_id) },
+                    )
+                    .map(|v| (
+                        HttpMethod::Post,
+                        client_transport::routes::ROUTE_X_CONNECTOR_DISCONNECT.to_owned(),
+                        Some(v.to_string()),
+                        "x_handoff_finished",
+                    ))
+                    .map_err(|e| e.to_string()),
+                    "x_monitor_pause" | "x_monitor_resume" | "x_monitor_stop" => {
+                        let suffix = action.trim_start_matches("x_monitor_");
+                        check_seg(&target_id)
+                            .map(|()| (
+                                HttpMethod::Post,
+                                client_transport::routes::route_x_monitor_action(&target_id, suffix),
+                                Some("{}".to_owned()),
+                                "refresh_console",
+                            ))
+                            .map_err(|e| e.to_owned())
+                    }
                     // Console: Intelligence
                     "intelligence_override" => check_seg(&target_id)
                         .map(|()| (
@@ -11953,6 +12086,27 @@ pub mod wasm_net {
                                 c.state.workspace.multimodal_jobs.clear();
                             }
                             "refresh_mkt" => should_refresh_mkt = true,
+                            "x_handoff_started" => {
+                                if let Ok(h) =
+                                    crate::workspace_contracts::parse_x_handoff_start_response(&raw)
+                                {
+                                    if let Some(ref bsid) = h.browser_session_id {
+                                        c.state.workspace.selected_browser_session_id =
+                                            Some(bsid.clone());
+                                    }
+                                    c.state.workspace.x_active_handoff = Some(h);
+                                }
+                                should_refresh_console = true;
+                            }
+                            "x_handoff_takeover_opened" => {
+                                c.state.workspace.active_console_sub_tab =
+                                    client_core::product_workspace::ConsoleSubTab::Browser;
+                                should_refresh_console = true;
+                            }
+                            "x_handoff_finished" => {
+                                c.state.workspace.x_active_handoff = None;
+                                should_refresh_console = true;
+                            }
                             "refresh_console" => should_refresh_console = true,
                             "refresh_dev_cycle" => {
                                 c.state.workspace.dev_demo_decision = Some("APPROVED".to_owned());
@@ -11981,8 +12135,16 @@ pub mod wasm_net {
                     if action == "task_inspect" {
                         set_task_url_param(&target_id);
                         spawn_task_sse_stream(target_id.clone(), with_ctrl, patch_ui);
-                    } else if action == "browser_takeover_start" {
-                        spawn_browser_observe(target_id.clone(), with_ctrl, patch_ui);
+                    } else if action == "browser_takeover_start" || action == "x_handoff_open_takeover" {
+                        let mut obs_sid = target_id.clone();
+                        if action == "x_handoff_open_takeover" {
+                            with_ctrl(&mut |c| {
+                                if let Some(ref sid) = c.state.workspace.selected_browser_session_id {
+                                    obs_sid = sid.clone();
+                                }
+                            });
+                        }
+                        spawn_browser_observe(obs_sid, with_ctrl, patch_ui);
                     }
                     if should_refresh_mkt {
                         spawn_refresh_marketplace(with_ctrl, patch_ui);

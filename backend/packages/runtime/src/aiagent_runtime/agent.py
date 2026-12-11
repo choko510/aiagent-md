@@ -569,6 +569,8 @@ async def intelligence_analyze(
     query: str | None = None,
     regions: list[str] | None = None,
     maxCandidates: int | None = None,
+    xQuery: str | None = None,
+    xProvider: str | None = None,
 ) -> str:
     """Run read-only Entity Resolution, Source Reliability, Trend Fusion, Decision Risk, or bounded Opportunity Radar over owner-scoped records."""
     args: dict[str, Any] = {"action": action}
@@ -586,6 +588,10 @@ async def intelligence_analyze(
         args["regions"] = list(regions)
     if maxCandidates is not None:
         args["maxCandidates"] = maxCandidates
+    if xQuery is not None:
+        args["xQuery"] = xQuery
+    if xProvider is not None:
+        args["xProvider"] = xProvider
     return await gateway_tool(run_ctx(config), tool_call_id, "intelligence_analyze", args)
 
 
