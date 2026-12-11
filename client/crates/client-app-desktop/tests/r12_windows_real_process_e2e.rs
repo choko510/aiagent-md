@@ -267,6 +267,30 @@ mod windows_real_process_e2e {
         );
     }
 
+    fn wait_until_registered_owner(
+        panel: &mut DevicePanelState,
+        ctx: &egui::Context,
+        expected_owner: &str,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let _ = panel.drain_ui_events(ctx, 64);
+            if panel.pending_local_action.is_none()
+                && panel.account_binding.agent_registered_owner.as_deref() == Some(expected_owner)
+            {
+                return;
+            }
+            std::thread::sleep(POLL_STEP);
+        }
+        panic!(
+            "timed out waiting for registered owner {expected_owner:?} (pending={:?}, owner={:?}, err={:?})",
+            panel.pending_local_action,
+            panel.account_binding.agent_registered_owner,
+            panel.inline_error_message
+        );
+    }
+
     fn wait_until_pending_action_cleared(
         panel: &mut DevicePanelState,
         ctx: &egui::Context,
@@ -381,8 +405,10 @@ mod windows_real_process_e2e {
             "handshake snapshot must carry a valid server timestamp"
         );
         assert!(
-            snapshot.local_policy.require_confirmation_for_destructive,
-            "default fail-safe local policy capability flag must be active"
+            !snapshot.local_policy.allow_file_write
+                && !snapshot.local_policy.allow_desktop_input_opt_in
+                && !snapshot.local_policy.allow_screen_capture_opt_in,
+            "default fail-safe local policy must keep mutating/capture capabilities disabled"
         );
         observer.shutdown();
 
@@ -636,7 +662,7 @@ mod windows_real_process_e2e {
                 account_scope: scope_a.to_string(),
             })
             .expect("SwitchAccountScope -> scope_a");
-        wait_until_pending_action_cleared(&mut panel, &ctx, CONNECT_TIMEOUT);
+        wait_until_registered_owner(&mut panel, &ctx, "user-alpha", CONNECT_TIMEOUT);
         assert!(
             panel.inline_error_message.is_none(),
             "scope_a switch should succeed, got {:?}",
@@ -671,7 +697,7 @@ mod windows_real_process_e2e {
             Some(scope_b.to_string()),
             Some("https://spaces.example.com".to_string()),
         );
-        wait_until_pending_action_cleared(&mut panel, &ctx, CONNECT_TIMEOUT);
+        wait_until_registered_owner(&mut panel, &ctx, "user-beta", CONNECT_TIMEOUT);
         assert!(
             panel.inline_error_message.is_none(),
             "scope_b switch should succeed, got {:?}",

@@ -39,6 +39,11 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    from fastapi import WebSocket as _FastApiWebSocket
+except ImportError:  # pragma: no cover - allows `--help` without backend venv
+    _FastApiWebSocket = Any  # type: ignore[misc, assignment]
 from urllib.parse import urlsplit, urlunsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -505,7 +510,7 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
     from aiagent_core.db import Database, connect
     from aiagent_gateways.mcp_authority import PostgresMcpAuthority
     from aiagent_multimodal.pipeline import InProcessParserExecutor
-    from fastapi import WebSocket, WebSocketDisconnect
+    from fastapi import WebSocketDisconnect
     from playwright.async_api import async_playwright
     from stack import Stack
 
@@ -613,7 +618,7 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
         ws_relay_secret = secrets.token_hex(24)
 
         @app.websocket("/v1/soak/ws/relay")
-        async def _soak_ws_relay(websocket: WebSocket) -> None:
+        async def _soak_ws_relay(websocket: _FastApiWebSocket) -> None:
             presented = (websocket.headers.get("x-soak-ws-token") or "").strip()
             has_session = bool(websocket.cookies.get("aiagent_session"))
             if presented != ws_relay_secret or not has_session:

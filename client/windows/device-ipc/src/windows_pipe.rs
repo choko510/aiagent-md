@@ -38,8 +38,9 @@ use windows_sys::Win32::Security::{
     TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -951,6 +952,12 @@ impl WindowsEstopPipeListener {
         let ack = handler(req, client_pid);
         let ack_frame = encode_estop_frame(&ack)?;
         stream.write_all_bytes_with_timeout(&ack_frame, ESTOP_IO_TIMEOUT_MS)?;
+        if stream.handle.0 != 0 && stream.handle.0 != INVALID_HANDLE_VALUE {
+            // Ensure the client reads EmergencyStopAck before DisconnectNamedPipe discards unread bytes.
+            unsafe {
+                let _ = FlushFileBuffers(stream.handle.0);
+            }
+        }
         let _ = stream.close();
         Ok(())
     }
