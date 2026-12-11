@@ -856,6 +856,18 @@ def main() -> int:
         },
     )
 
+    # Populate local E2E fixture anthropic_api_key (gen-secrets.sh leaves provider keys empty by design)
+    anth_path = sec_dir / "anthropic_api_key"
+    anth_fixture = f"sk-ant-e2e-local-fixture-{uuid.uuid4().hex}"
+    _run(
+        [
+            "sudo",
+            "sh",
+            "-c",
+            f"printf '%s' '{anth_fixture}' > '{anth_path}' && chown 0:10001 '{anth_path}' && chmod 0440 '{anth_path}'",
+        ]
+    )
+
     egress_dst = COMPOSE_DIR / "egress.json"
     if not egress_dst.exists():
         shutil.copy2(COMPOSE_DIR / "egress.json.example", egress_dst)
@@ -1313,7 +1325,7 @@ def main() -> int:
             {"readyz": exp_rz, "rpcDuringExpiry": rpc_exp_json},
         )
 
-        # Restore valid gen-3 attestation and confirm /readyz recovers to 200
+        # Restore valid gen-4 attestation and confirm /readyz recovers to 200
         _write_canonical_full_runtime_attestation(
             att_dir=att_dir,
             compose_dir=COMPOSE_DIR,
@@ -1324,7 +1336,9 @@ def main() -> int:
             engine_identity=engine_id,
             effective_compose_sha=eff_compose_sha,
             compose_files=compose_full_files,
-            generation=3,
+            env=env_on,
+            profiles=("device",),
+            generation=4,
         )
 
         # ------------------------------------------------------------------
@@ -1485,6 +1499,14 @@ def main() -> int:
         Path(args.bench_out).write_text(json.dumps(bench, indent=2) + "\n", encoding="utf-8")
         print(f"[R11-E2E] ALL {len(checks)} CHECKS PASSED. Report: {args.out}")
         return 0
+    except Exception:
+        ps_dbg = _run([*compose_full, "--profile", "device", "ps", "-a"], env=base_env, check=False)
+        print("[R11-E2E] DIAGNOSTIC ps -a:\n" + ps_dbg.stdout + ps_dbg.stderr, flush=True)
+        for svc in ("model-gateway", "tool-gateway", "api", "device-gateway", "edge", "sentinel"):
+            lg = _run([*compose_full, "--profile", "device", "logs", "--tail", "30", svc], env=base_env, check=False)
+            if lg.stdout or lg.stderr:
+                print(f"[R11-E2E] DIAGNOSTIC logs({svc}):\n" + (lg.stdout + lg.stderr)[-1200:], flush=True)
+        raise
     finally:
         _run(["docker", "rm", "-f", proxy_container, spoof_container], check=False)
         _run(
