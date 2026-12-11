@@ -26,6 +26,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  docker-first-scope:
+    name: Determine Docker-first E2E scope
+    runs-on: ubuntu-latest
+    outputs:
+      run_installer_e2e: ${{ steps.scope.outputs.run_installer_e2e }}
+      run_bench: ${{ steps.scope.outputs.run_bench }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: scope
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ -z "$PR_BASE" ]; then
+            echo "run_installer_e2e=true" >> "$GITHUB_OUTPUT"
+            echo "run_bench=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$PR_BASE" HEAD 2>/dev/null || echo "")
+          if [ -z "$CHANGED" ] || echo "$CHANGED" | grep -qE '^(deploy/scripts/|deploy/compose/|backend/tools/docker_installer_e2e\.py|\.github/workflows/docker-first-ci\.yml)'; then
+            echo "run_installer_e2e=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_installer_e2e=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "run_bench=false" >> "$GITHUB_OUTPUT"
+
   docker-first-lint-unit-pg:
     name: Docker-first Lint, Unit, Security & PG16 Integration
     runs-on: ubuntu-latest
@@ -217,7 +244,8 @@ jobs:
 
   docker-first-installer-e2e:
     name: Real User-Facing Installer E2E (R2-05)
-    needs: docker-first-build-images
+    needs: [docker-first-scope, docker-first-build-images]
+    if: needs.docker-first-scope.outputs.run_installer_e2e == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -265,7 +293,8 @@ jobs:
 
   docker-first-compose-bench:
     name: Real Full-Stack Docker Compose Mixed-Workload Benchmark (R1-07 / R2-06)
-    needs: docker-first-build-images
+    needs: [docker-first-scope, docker-first-build-images]
+    if: needs.docker-first-scope.outputs.run_bench == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
