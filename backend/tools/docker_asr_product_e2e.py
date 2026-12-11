@@ -314,6 +314,7 @@ class DockerAsrProductE2ERunner:
         for d in (self.secrets_dir, self.att_dir, self.fixtures_dir, self.asr_state_dir):
             d.mkdir(parents=True, exist_ok=True)
             d.chmod(0o755)
+        self.fixtures_dir.chmod(0o777)
         _run(
             [
                 self.docker_bin,
