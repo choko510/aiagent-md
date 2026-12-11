@@ -119,7 +119,7 @@ def _require_playwright_and_dist() -> tuple[Any, Path]:
     rust_dist = _resolve_rust_web_dist()
     wasm_path = rust_dist / "pkg" / "client_app_web_bg.wasm"
     if not (rust_dist / "index.html").is_file() or not wasm_path.is_file():
-        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client-ui-rs/scripts/build-web-wasm.sh"
+        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client/scripts/build-web-wasm.sh"
         if fail_closed:
             pytest.fail(msg)
         pytest.skip(msg)

@@ -77,7 +77,7 @@ def _resolve_rust_web_dist() -> Path:
     env_dir = os.environ.get("AIAGENT_RUST_WEB_DIST_DIR")
     if env_dir:
         return Path(env_dir)
-    return Path(__file__).resolve().parents[2] / "client-ui-rs" / "dist" / "rust-web"
+    return Path(__file__).resolve().parents[2] / "client" / "dist" / "rust-web"
 
 
 def _resolve_chromium_executable() -> str | None:
@@ -109,7 +109,7 @@ def test_pg_chromium_rust_wasm_platform_v2_studio_lifecycle_and_reload(
     rust_dist = _resolve_rust_web_dist()
     wasm_path = rust_dist / "pkg" / "client_app_web_bg.wasm"
     if not (rust_dist / "index.html").is_file() or not wasm_path.is_file():
-        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client-ui-rs/scripts/build-web-wasm.sh"
+        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client/scripts/build-web-wasm.sh"
         if fail_closed:
             pytest.fail(msg)
         pytest.skip(msg)
@@ -370,7 +370,7 @@ def test_pg_chromium_rust_wasm_r11_all_6_reference_extensions_e2e(
     rust_dist = _resolve_rust_web_dist()
     wasm_path = rust_dist / "pkg" / "client_app_web_bg.wasm"
     if not (rust_dist / "index.html").is_file() or not wasm_path.is_file():
-        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client-ui-rs/scripts/build-web-wasm.sh"
+        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client/scripts/build-web-wasm.sh"
         if fail_closed:
             pytest.fail(msg)
         pytest.skip(msg)
@@ -789,7 +789,7 @@ def test_pg_chromium_rust_wasm_r12_arbitrary_declarative_form_and_trusted_consen
     rust_dist = _resolve_rust_web_dist()
     wasm_path = rust_dist / "pkg" / "client_app_web_bg.wasm"
     if not (rust_dist / "index.html").is_file() or not wasm_path.is_file():
-        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client-ui-rs/scripts/build-web-wasm.sh"
+        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client/scripts/build-web-wasm.sh"
         if fail_closed:
             pytest.fail(msg)
         pytest.skip(msg)

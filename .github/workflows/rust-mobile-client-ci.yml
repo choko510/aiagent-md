@@ -3,7 +3,7 @@ name: Rust-first / Mobile Client CI
 on:
   pull_request:
     paths:
-      - "client-ui-rs/**"
+      - "client/**"
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
@@ -27,8 +27,9 @@ on:
   push:
     branches:
       - "integration/rust-mobile-*"
+      - "integration/unified-rust-client"
     paths:
-      - "client-ui-rs/**"
+      - "client/**"
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
@@ -56,6 +57,16 @@ on:
         required: false
         default: false
         type: boolean
+      run_soak_60m:
+        description: "Run R12-06 60-minute integrated soak test (PG15 + FastAPI + Rust/WASM + Chromium + SSE/WS/IPC)"
+        required: false
+        default: false
+        type: boolean
+      soak_duration_minutes:
+        description: "Duration in minutes for the R12-06 soak test"
+        required: false
+        default: "60"
+        type: string
 
 permissions:
   contents: read
@@ -66,6 +77,19 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  UI_CRATES_ARGS: >-
+    -p client-ui-model
+    -p client-theme
+    -p client-core
+    -p client-view-model
+    -p client-render-egui
+    -p client-transport
+    -p client-runtime
+    -p client-app-desktop
+    -p client-app-web
+    -p client-mobile-shell
+    -p client-app-android
+    -p client-app-ios
 
 jobs:
   rust-core-linux:
@@ -73,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: client-ui-rs
+        working-directory: client
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -81,18 +105,27 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
+          workspaces: client
       - name: Verify zero React product code (R10 guard)
         working-directory: .
         run: python3 audit/cross-contract/check_no_react_product.py
-      - name: Run workspace tests (default strict HTTPS features)
-        run: cargo test --workspace --locked
-      - name: Run workspace tests (loopback-http live transport tests)
-        run: cargo test --workspace --locked --features client-app-desktop/allow-loopback-http,client-runtime/allow-loopback-http,client-app-android/allow-loopback-http,client-app-ios/allow-loopback-http
-      - name: Clippy (strict -D warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Verify platform dependency isolation (zero Windows device crate leakage)
+        working-directory: .
+        run: python3 client/scripts/verify-platform-isolation.py
+      - name: Run 12 UI crate tests (default strict HTTPS features)
+        run: cargo test ${{ env.UI_CRATES_ARGS }} --locked
+      - name: Run 12 UI crate tests (loopback-http live transport tests)
+        run: cargo test ${{ env.UI_CRATES_ARGS }} --locked --features client-app-desktop/allow-loopback-http,client-runtime/allow-loopback-http,client-app-android/allow-loopback-http,client-app-ios/allow-loopback-http
+      - name: Clippy on 12 UI crates (strict -D warnings)
+        run: cargo clippy ${{ env.UI_CRATES_ARGS }} --all-targets --locked -- -D warnings
       - name: Release check (strict HTTPS fail-closed across desktop/runtime/mobile)
         run: cargo check --release --locked -p client-runtime -p client-app-desktop -p client-app-android -p client-app-ios
+      - name: Negative release check (allow-loopback-http must fail in release)
+        run: |
+          if cargo check --release --locked -p client-transport --features allow-loopback-http; then
+            echo "ERROR: allow-loopback-http compiled in release mode!"
+            exit 1
+          fi
 
   rust-web-wasm:
     name: Web Rust/WASM Build, Real PG15+Chromium Full-UI E2E & CUI-T18 Audit
@@ -119,7 +152,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
+          workspaces: client
+      - name: Verify platform dependency isolation (Web WASM)
+        run: python3 client/scripts/verify-platform-isolation.py
       - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
         run: |
           curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
@@ -128,7 +163,7 @@ jobs:
           sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
           wasm-bindgen --version
       - name: Clippy & Runnable WASM Bundle Build
-        working-directory: client-ui-rs
+        working-directory: client
         run: |
           cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --locked -- -D warnings
           bash -n scripts/build-web-wasm.sh
@@ -140,7 +175,7 @@ jobs:
         env:
           CI: "true"
           AIAGENT_TEST_PG_URL: "postgresql://postgres:pw@127.0.0.1:5432/postgres"
-          AIAGENT_RUST_WEB_DIST_DIR: "../client-ui-rs/dist/rust-web"
+          AIAGENT_RUST_WEB_DIST_DIR: "../client/dist/rust-web"
           AIAGENT_R8_E2E_OUT: "/tmp/r8-web-full-e2e.json"
           AIAGENT_R8_PERF_OUT: "/tmp/r8-web-performance.json"
         run: |
@@ -201,11 +236,13 @@ jobs:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
+          workspaces: client
+      - name: Verify platform dependency isolation (Android)
+        run: python3 client/scripts/verify-platform-isolation.py
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build Android JNI libraries & Gradle Debug APK
-        working-directory: client-ui-rs
+        working-directory: client
         run: |
           bash -n scripts/build-android-apk.sh
           cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --locked -p client-app-android
@@ -239,7 +276,11 @@ jobs:
           test -f "$DIST/pkg/client_app_web_bg.wasm"
           ! grep -qi "react-dom" "$DIST/index.html"
           ! grep -q "/assets/index-" "$DIST/index.html"
-          gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c
+          RAW_BYTES=$(wc -c < "$DIST/pkg/client_app_web_bg.wasm")
+          GZIP_BYTES=$(gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c)
+          echo "WASM raw bytes: $RAW_BYTES (budget <= 5350000), gzip bytes: $GZIP_BYTES (budget <= 1350000)"
+          test "$RAW_BYTES" -le 5350000
+          test "$GZIP_BYTES" -le 1350000
 
   docker-selfhosting-smoke:
     name: Clean Self-hosting Docker Smoke (PG15 + Backend Container + Rust/WASM + Restart Persistence)
@@ -449,7 +490,7 @@ jobs:
           if-no-files-found: warn
 
   rust-windows-release:
-    name: Windows Release Build & Unsigned Packaging (Opt-in / Dispatch)
+    name: Windows Release Build & Unified Unsigned Packaging (Opt-in / Dispatch)
     if: github.event_name == 'workflow_dispatch' && inputs.run_windows_and_ios == true
     runs-on: windows-latest
     steps:
@@ -457,10 +498,46 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
-      - name: Build & package unsigned Windows portable zip + SBOM
+          workspaces: client
+      - name: Build & package unified unsigned Windows portable zip + manifest + SBOM
         shell: pwsh
-        run: ./client-ui-rs/scripts/package-windows.ps1
+        run: ./client/scripts/package-windows.ps1
+      - name: Emit Windows artifact sizes JSON
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $GuiPath = "client/dist/aiagent-windows-x86_64/aiagent.exe"
+          $AgentPath = "client/dist/aiagent-windows-x86_64/aiagent-device.exe"
+          $ZipPath = "client/dist/aiagent-windows-x86_64.zip"
+          $Report = [ordered]@{
+            git_sha = $env:GITHUB_SHA
+            runner_os = $env:RUNNER_OS
+            target = "x86_64-pc-windows-msvc"
+            generated_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            artifacts = [ordered]@{
+              "aiagent.exe" = [ordered]@{
+                bytes = (Get-Item $GuiPath).Length
+                sha256 = (Get-FileHash -Path $GuiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+              "aiagent-device.exe" = [ordered]@{
+                bytes = (Get-Item $AgentPath).Length
+                sha256 = (Get-FileHash -Path $AgentPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+              "aiagent-windows-x86_64.zip" = [ordered]@{
+                bytes = (Get-Item $ZipPath).Length
+                sha256 = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+            }
+          }
+          $OutPath = "client/dist/windows-artifact-sizes.json"
+          $Report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutPath -Encoding UTF8
+          Get-Content -Path $OutPath
+      - name: Upload Windows artifact sizes JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-artifact-sizes-${{ github.sha }}
+          path: client/dist/windows-artifact-sizes.json
+          if-no-files-found: error
 
   rust-ios-sim:
     name: iOS C-FFI Check & Unsigned XCFramework / Simulator Build (Opt-in / Dispatch)
@@ -473,9 +550,135 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client-ui-rs
+          workspaces: client
+      - name: Verify platform dependency isolation (iOS)
+        run: python3 client/scripts/verify-platform-isolation.py
       - name: Build XCFramework & Unsigned iOS Simulator App
-        working-directory: client-ui-rs
+        working-directory: client
         run: |
           bash -n scripts/build-ios-xcframework.sh
           ./scripts/build-ios-xcframework.sh
+      - name: Emit iOS artifact sizes JSON
+        working-directory: client
+        run: |
+          python3 - << 'PYEOF'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def dir_size_bytes(path: Path) -> int:
+              return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+          artifacts = {}
+          for target in ("aarch64-apple-ios", "aarch64-apple-ios-sim"):
+              lib = Path("target") / target / "release" / "libclient_app_ios.a"
+              if lib.is_file():
+                  artifacts[f"{target}/libclient_app_ios.a"] = {
+                      "bytes": lib.stat().st_size,
+                      "sha256": sha256_file(lib),
+                  }
+
+          xcfw_candidates = [
+              Path("ios/Frameworks/ClientAppIosFFI.xcframework"),
+              Path("dist/ios/ClientAppIosFFI.xcframework"),
+              Path("ios/ClientAppIosFFI.xcframework"),
+              Path("dist/ClientAppIosFFI.xcframework"),
+          ]
+          for xcfw in xcfw_candidates:
+              if xcfw.exists():
+                  artifacts["ClientAppIosFFI.xcframework"] = {
+                      "path": str(xcfw),
+                      "bytes": dir_size_bytes(xcfw),
+                  }
+                  break
+
+          out_dir = Path("dist")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          out_path = out_dir / "ios-artifact-sizes.json"
+          report = {
+              "git_sha": os.environ.get("GITHUB_SHA", ""),
+              "runner_os": os.environ.get("RUNNER_OS", ""),
+              "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "artifacts": artifacts,
+          }
+          out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          print(out_path.read_text(encoding="utf-8"))
+          PYEOF
+      - name: Upload iOS artifact sizes JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-ios-artifact-sizes-${{ github.sha }}
+          path: client/dist/ios-artifact-sizes.json
+          if-no-files-found: error
+
+  soak-60m:
+    name: R12-06 60-Minute Integrated Soak Test (Opt-in / Dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_soak_60m == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pw
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+      - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
+        run: |
+          curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C /tmp
+          sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+      - name: Build Runnable Rust/WASM Bundle
+        working-directory: client
+        run: |
+          bash -n scripts/build-web-wasm.sh
+          ./scripts/build-web-wasm.sh --out-dir dist/rust-web
+          test -f dist/rust-web/pkg/client_app_web.js
+          test -f dist/rust-web/pkg/client_app_web_bg.wasm
+      - name: Run R12-06 Integrated Soak Test (PG15 + FastAPI + Rust/WASM + Chromium + SSE/WS/IPC)
+        working-directory: backend
+        env:
+          CI: "true"
+          AIAGENT_TEST_PG_URL: "postgresql://postgres:pw@127.0.0.1:5432/postgres"
+          AIAGENT_RUST_WEB_DIST_DIR: "../client/dist/rust-web"
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv sync --frozen
+          uv run playwright install chromium --with-deps
+          uv run python scripts/run_r12_soak_60m.py \
+            --duration-minutes "${{ inputs.soak_duration_minutes || '60' }}" \
+            --output-json /tmp/r12-soak-60m.json
+      - name: Upload R12-06 Soak JSON Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r12-soak-60m-report
+          path: /tmp/r12-soak-60m.json
+          if-no-files-found: warn

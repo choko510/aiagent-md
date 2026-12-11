@@ -532,7 +532,7 @@ def _resolve_rust_web_dist_dir(
         return Path(env_rust)
     if legacy_web_dist_dir is not None:
         return Path(legacy_web_dist_dir)
-    default_repo_dist = Path(__file__).resolve().parents[5] / "client-ui-rs" / "dist" / "rust-web"
+    default_repo_dist = Path(__file__).resolve().parents[5] / "client" / "dist" / "rust-web"
     if (default_repo_dist / "index.html").is_file():
         return default_repo_dist
     return None
