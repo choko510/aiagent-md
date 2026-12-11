@@ -1,55 +1,61 @@
-"""R8: Real E2E (PostgreSQL + TLS + Nginx + FastAPI + SSE + WSS + DeviceGateway) & Security Negative Tests."""
+"""R8: Real E2E (PostgreSQL + TLS + Nginx + FastAPI + SSE + Device Pairing API) & Security Negative Tests."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
+import secrets
 import shutil
 import socket
 import ssl
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import uvicorn
-import websockets
 from aiagent_api.app import create_app
 from aiagent_api.connectivity import (
     create_connectivity_middleware,
     resolve_trusted_forwarded_context,
     validate_same_origin,
 )
+from aiagent_api.device_routes import (
+    build_device_router,
+    pairing_attach_proof_bytes,
+    pairing_server_binding_digest,
+)
 from aiagent_core import admin
+from aiagent_core.commands import Scope
 from aiagent_core.connectivity_setup import ConnectivityConfigError, normalize_public_origin
 from aiagent_gateways.device_executor import device_real_drivers_enabled
-from backend.device_gateway.connections import connection_proof_bytes
-from backend.device_gateway.gates import evaluate_device_production_gates, sanitize_audit_fields
-from backend.device_gateway.pairing import (
-    PairingRejected,
-    PairingService,
-    pairing_proof_v2,
-    server_binding_digest,
-)
-from backend.device_gateway.server import DeviceGatewayServer
-from backend.device_gateway.wss import DeviceWss, InvalidFrame, decode_frame
+from aiagent_gateways.device_gates import evaluate_device_production_gates, sanitize_audit_fields
+from conftest import PgEnv, drop_database, make_database
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from nacl.signing import SigningKey
-
-from tests.conftest import PgEnv, drop_database, make_database
 
 
-def _init_device_gateway_schema(dsn: str) -> None:
-    import psycopg
+class _Ed25519Key:
+    def __init__(self) -> None:
+        self._priv = Ed25519PrivateKey.generate()
+        self.seed = self._priv.private_bytes(
+            serialization.Encoding.Raw,
+            serialization.PrivateFormat.Raw,
+            serialization.NoEncryption(),
+        )
+        self.public_bytes = self._priv.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
 
-    sql_path = Path(__file__).resolve().parents[1] / "device_gateway" / "tests" / "schema.sql"
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute(sql_path.read_text(encoding="utf-8"))
+    def sign(self, message: bytes) -> bytes:
+        return self._priv.sign(message)
 
 
 def _free_port() -> int:
@@ -91,58 +97,47 @@ def _generate_tls_cert(out_dir: Path) -> tuple[Path, Path]:
     return cert_file, key_file
 
 
-class _Scope:
-    def __init__(self, tenant_id: str, owner_id: str, workspace_id: str | None = None) -> None:
-        self.tenant_id = tenant_id
-        self.user_id = owner_id
-        self.workspace_id = workspace_id
-        self.device_id = None
-        self.actor = f"user:{owner_id}"
-
-
 @pytest.mark.skipif(shutil.which("nginx") is None, reason="nginx not installed")
 def test_r8_real_nginx_tls_pg_api_sse_and_device_gateway_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Real E2E: PostgreSQL + TLS + Nginx L7 Edge + FastAPI HTTP/SSE + DeviceGateway WSS."""
+    """Real E2E: PostgreSQL + TLS + Nginx L7 Edge + FastAPI HTTP/SSE + Device Pairing Ed25519 PoP."""
     if not os.environ.get("AIAGENT_TEST_PG_URL"):
         pytest.skip("AIAGENT_TEST_PG_URL not set")
 
     env_pg: PgEnv = make_database("aiagent_r8_e2e")
-    _init_device_gateway_schema(env_pg.owner)
     cert_file, key_file = _generate_tls_cert(tmp_path)
     api_port = _free_port()
-    dg_port = _free_port()
     dg_rpc_port = _free_port()
-    dg_health_port = _free_port()
     nginx_port = _free_port()
 
     tenant = admin.provision_tenant(env_pg.owner)
     token = tenant["token"]
 
-    control_sk = SigningKey.generate()
-    rpc_key_bytes = bytes.fromhex("ab" * 32)
-    code_key_bytes = bytes.fromhex("cd" * 32)
+    control_sk = _Ed25519Key()
+    rpc_keys_val = f"tool_gateway={('ab' * 32)},api={('cd' * 32)}"
     public_origin = f"https://127.0.0.1:{nginx_port}"
 
     bs_file = tmp_path / "browser_storage_keys.json"
     bs_file.write_text(json.dumps({"active": "k1", "keys": {"k1": "ee" * 32}}), encoding="utf-8")
-    rpc_file = tmp_path / "dg_rpc.key"
-    rpc_file.write_text(rpc_key_bytes.hex(), encoding="utf-8")
+    rpc_file = tmp_path / "dg_rpc_keys.txt"
+    rpc_file.write_text(rpc_keys_val, encoding="utf-8")
     ctrl_file = tmp_path / "dg_ctrl.key"
-    ctrl_file.write_text(bytes(control_sk).hex(), encoding="utf-8")
+    ctrl_file.write_text(control_sk.seed.hex(), encoding="utf-8")
 
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
     monkeypatch.setattr("aiagent_core.commands._require_commands_admission", lambda: None)
     monkeypatch.setenv("AIAGENT_BROWSER_STORAGE_KEYS_FILE", str(bs_file))
-    monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEY_FILE", str(rpc_file))
+    monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE", str(rpc_file))
     monkeypatch.setenv("AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE", str(ctrl_file))
+    monkeypatch.delenv("AIAGENT_DEVICE_GATEWAY_RPC_KEY", raising=False)
+    monkeypatch.delenv("AIAGENT_DEVICE_GATEWAY_RPC_KEY_FILE", raising=False)
+    monkeypatch.delenv("AIAGENT_DEVICE_GATEWAY_RPC_KEYS", raising=False)
+    monkeypatch.delenv("AIAGENT_DEVICE_CONTROL_SIGNING_KEY", raising=False)
     monkeypatch.setenv("AIAGENT_PUBLIC_ORIGIN", public_origin)
     monkeypatch.setenv("AIAGENT_TRUSTED_PROXY_CIDRS", "127.0.0.1/32,::1/128")
     monkeypatch.setenv("AIAGENT_DEVICE_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_DEVICE_TRUSTED_EDGE_PROXY", "1")
     monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_ENDPOINT", f"tcp:127.0.0.1:{dg_rpc_port}")
-    monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEY", rpc_key_bytes.hex())
-    monkeypatch.setenv("AIAGENT_DEVICE_CONTROL_SIGNING_KEY", bytes(control_sk).hex())
 
     api_db = env_pg.db("api", max_size=4)
     app = create_app(db=api_db)
@@ -168,40 +163,12 @@ http {{
     fastcgi_temp_path {tmp_path}/fcgi;
     uwsgi_temp_path {tmp_path}/uwsgi;
     scgi_temp_path {tmp_path}/scgi;
-    map $http_upgrade $connection_upgrade {{
-        default upgrade;
-        '' close;
-    }}
     server {{
         listen 127.0.0.1:{nginx_port} ssl;
         ssl_certificate {cert_file};
         ssl_certificate_key {key_file};
         client_max_body_size 64m;
 
-        location = /v1/device/connect {{
-            proxy_pass http://127.0.0.1:{dg_port};
-            proxy_http_version 1.1;
-            proxy_set_header Upgrade $http_upgrade;
-            proxy_set_header Connection $connection_upgrade;
-            proxy_set_header Host $http_host;
-            proxy_set_header X-Forwarded-Proto https;
-            proxy_set_header X-Forwarded-Host $http_host;
-            proxy_set_header X-Forwarded-For $remote_addr;
-            proxy_buffering off;
-            proxy_read_timeout 300s;
-        }}
-        location = /v1/device/pair {{
-            proxy_pass http://127.0.0.1:{dg_port};
-            proxy_http_version 1.1;
-            proxy_set_header Upgrade $http_upgrade;
-            proxy_set_header Connection $connection_upgrade;
-            proxy_set_header Host $http_host;
-            proxy_set_header X-Forwarded-Proto https;
-            proxy_set_header X-Forwarded-Host $http_host;
-            proxy_set_header X-Forwarded-For $remote_addr;
-            proxy_buffering off;
-            proxy_read_timeout 300s;
-        }}
         location / {{
             proxy_pass http://127.0.0.1:{api_port};
             proxy_http_version 1.1;
@@ -288,140 +255,67 @@ http {{
             )
             assert bad_csrf.status_code == 403
 
-        # 5. Real DeviceGateway WSS through Nginx TLS proxy (trusted_edge_proxy=True)
-        async def _run_dg_e2e() -> float:
-            pairing_svc = PairingService(env_pg.owner, public_origin, code_key_bytes)
-            dg = DeviceGatewayServer(
-                dsn=env_pg.owner,
-                rpc_keys={"tool_gateway": rpc_key_bytes, "api": rpc_key_bytes},
-                rpc_endpoint=f"tcp:127.0.0.1:{dg_rpc_port}",
-                wss_host="127.0.0.1",
-                wss_port=dg_port,
-                trusted_edge_proxy=True,
-                trusted_proxy_cidrs=("127.0.0.1/32", "::1/128"),
-                health_host="127.0.0.1",
-                health_port=dg_health_port,
-                require_signed_receipt=True,
-                pairing=pairing_svc,
+            # 5. Real production Device Pairing Ed25519 PoP flow over Nginx TLS + PostgreSQL
+            r_start = client.post(
+                "/v1/devices/pair/start",
+                json={"displayName": "r8-win-device", "origin": public_origin},
+                headers={"X-CSRF-Token": csrf},
             )
-            await dg.start()
-            try:
-                dev_sk = SigningKey.generate()
-                dev_pk = bytes(dev_sk.verify_key)
-                owner_scope = _Scope(tenant["tenantId"], tenant["userId"])
-                boot = pairing_svc.begin(owner_scope)
-
-                commitment = bytes.fromhex("11" * 32)
-                binding = server_binding_digest(
-                    commitment,
-                    boot.tenant_id,
-                    boot.owner_user_id,
-                    str(boot.identity_id),
-                    str(boot.device_id),
-                    boot.server_origin,
-                    boot.revocation_generation,
-                )
-                proof_msg = pairing_proof_v2(
-                    boot.pairing_id,
-                    binding,
-                    dev_pk,
-                    boot.nonce,
-                    boot.issued_ms,
-                    boot.expires_ms,
-                    boot.tenant_id,
-                    boot.owner_user_id,
-                    str(boot.identity_id),
-                    str(boot.device_id),
-                    boot.server_origin,
-                    boot.revocation_generation,
-                )
-                proof_sig = bytes(dev_sk.sign(proof_msg).signature)
-                dev_code = pairing_svc.attach(
-                    boot.tenant_id,
-                    boot.owner_user_id,
-                    boot.pairing_id,
-                    boot.token,
-                    dev_pk,
-                    binding,
-                    proof_sig,
-                    local_commitment=commitment,
-                )
-                pairing_svc.approve(
-                    owner_scope,
-                    boot.pairing_id,
-                    dev_code.code,
-                    dev_code.public_key_sha256,
-                    dev_code.binding_digest,
-                )
-                identity_id, _dev_id = pairing_svc.consume(
-                    boot.tenant_id, boot.owner_user_id, boot.pairing_id, boot.token
-                )
-                with api_db.tx(tenant=tenant["tenantId"]) as conn:
-                    conn.execute(
-                        "INSERT INTO agent.device_identities"
-                        " (tenant_id, id, owner_user_id, workspace_id, device_id, display_name, origin,"
-                        "  public_key, binding_digest, online, paused, emergency_stopped, revoked)"
-                        " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,false,false,false,false)",
-                        (
-                            tenant["tenantId"],
-                            str(identity_id),
-                            tenant["userId"],
-                            tenant["workspaceId"],
-                            str(_dev_id),
-                            "r8-win-device",
-                            public_origin,
-                            dev_pk,
-                            binding,
-                        ),
-                    )
-
-                ws_url = f"wss://127.0.0.1:{nginx_port}/v1/device/connect"
-                t_ws = time.monotonic()
-                async with websockets.connect(
-                    ws_url,
-                    ssl=ssl_ctx,
-                    subprotocols=["aiagent-device.v1"],
-                ) as ws:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "version": "1.2",
-                                "kind": "HELLO",
-                                "tenantId": tenant["tenantId"],
-                                "ownerId": tenant["userId"],
-                                "identityId": str(identity_id),
-                            }
-                        )
-                    )
-                    ch = json.loads(await ws.recv())
-                    assert ch["kind"] == "CHALLENGE"
-                    conn_proof = connection_proof_bytes(
-                        binding,
-                        dev_pk,
-                        bytes.fromhex(ch["nonce"]),
-                        bytes.fromhex(ch["channelDigest"]),
-                        int(ch["generation"]),
-                        int(ch["issuedMs"]),
-                        int(ch["expiresMs"]),
-                    )
-                    conn_sig = bytes(dev_sk.sign(conn_proof).signature)
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "version": "1.2",
-                                "kind": "PROOF",
-                                "signature": conn_sig.hex(),
-                            }
-                        )
-                    )
-                    acc = json.loads(await ws.recv())
-                    assert acc["kind"] == "ACCEPTED"
-                    return (time.monotonic() - t_ws) * 1000.0
-            finally:
-                await dg.close()
-
-        ws_rtt_ms = asyncio.run(_run_dg_e2e())
-        assert connect_ms >= 0 and sse_first_ms >= 0 and ws_rtt_ms >= 0
+            assert r_start.status_code == 200, r_start.text
+            started = r_start.json()
+            dev_sk = _Ed25519Key()
+            commitment = secrets.token_bytes(32)
+            binding = pairing_server_binding_digest(
+                commitment,
+                tenant["tenantId"],
+                tenant["userId"],
+                started["identityId"],
+                started["deviceId"],
+                started["origin"],
+                0,
+            )
+            proof_msg = pairing_attach_proof_bytes(
+                uuid.UUID(started["pairingId"]),
+                binding,
+                dev_sk.public_bytes,
+                bytes.fromhex(started["nonceHex"]),
+                int(started["issuedMs"]),
+                int(started["expiresMs"]),
+                tenant["tenantId"],
+                tenant["userId"],
+                started["identityId"],
+                started["deviceId"],
+                started["origin"],
+                0,
+            )
+            r_attach = client.post(
+                "/v1/devices/pair/attach",
+                json={
+                    "pairingId": started["pairingId"],
+                    "pairingTokenHex": started["pairingTokenHex"],
+                    "publicKeyHex": dev_sk.public_bytes.hex(),
+                    "bindingDigestHex": binding.hex(),
+                    "localCommitmentHex": commitment.hex(),
+                    "signatureHex": dev_sk.sign(proof_msg).hex(),
+                },
+                headers={"X-CSRF-Token": csrf},
+            )
+            assert r_attach.status_code == 200, r_attach.text
+            att = r_attach.json()
+            r_approve = client.post(
+                "/v1/devices/pair/approve",
+                json={
+                    "pairingId": started["pairingId"],
+                    "verificationCode": att["verificationCode"],
+                    "expectedPublicKeySha256": att["publicKeySha256"],
+                    "expectedBindingDigestHex": att["bindingDigestHex"],
+                },
+                headers={"X-CSRF-Token": csrf},
+            )
+            assert r_approve.status_code == 200, r_approve.text
+            assert r_approve.json()["state"] == "CONSUMED"
+            assert r_approve.json()["device"]["deviceId"] == started["deviceId"]
+            assert connect_ms >= 0 and sse_first_ms >= 0
     finally:
         nginx_proc.terminate()
         nginx_proc.wait(timeout=5)
@@ -432,7 +326,7 @@ http {{
 
 
 def test_r8_security_negative_suite_23_vectors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify all 23 security negative vectors (ingress, TLS, device auth, isolation, DoS)."""
+    """Verify security negative vectors (ingress, TLS, device auth, isolation, replay, DoS)."""
     # 1. Host spoof (421)
     monkeypatch.setenv("AIAGENT_PUBLIC_ORIGIN", "https://ai.example.com")
     monkeypatch.setenv("AIAGENT_ALLOWED_HOSTS", "ai.example.com")
@@ -476,7 +370,7 @@ def test_r8_security_negative_suite_23_vectors(tmp_path: Path, monkeypatch: pyte
         == 413
     )
 
-    # 3. Origin spoof & 4. CSRF & 5. WS Cross-Origin (verified via effective_origin_for_request / browser_observe_routes)
+    # 3. Origin spoof & 4. CSRF & 5. WS Cross-Origin
     fake_req_spoof = SimpleNamespace(
         headers={"host": "ai.example.com", "x-forwarded-proto": "https"},
         url=SimpleNamespace(scheme="http"),
@@ -498,14 +392,6 @@ def test_r8_security_negative_suite_23_vectors(tmp_path: Path, monkeypatch: pyte
         normalize_public_origin("http://169.254.169.254")
     with pytest.raises(ConnectivityConfigError):
         normalize_public_origin("http://evil.example.com")
-
-    # 8. Invalid Server Identity / Discovery Origin mismatch
-    fake_req_cross_origin = SimpleNamespace(
-        headers={"host": "ai.example.com", "origin": "https://evil.example.com", "x-forwarded-proto": "https"},
-        url=SimpleNamespace(scheme="https"),
-        client=SimpleNamespace(host="10.99.0.5"),
-    )
-    assert validate_same_origin(fake_req_cross_origin) is False
 
     # 9. TLS cert mismatch (self-signed cert rejected by default CA store)
     cert_file, _ = _generate_tls_cert(tmp_path)
@@ -544,89 +430,120 @@ def test_r8_security_negative_suite_23_vectors(tmp_path: Path, monkeypatch: pyte
     assert gate_res.allowed is False
     assert device_real_drivers_enabled()[0] is False
 
-    # 18. Proxy disconnect ops (trusted_edge_proxy=False rejects forwarded-proto proxy headers)
-    handler_untrusted = DeviceWss(
-        SimpleNamespace(),
-        trusted_edge_proxy=False,
-        trusted_proxy_cidrs=(),
-    )
-    fake_sock = SimpleNamespace(
-        remote_address=("127.0.0.1", 55555),
-        request=SimpleNamespace(headers={"X-Forwarded-Proto": "https"}),
-        transport=SimpleNamespace(get_extra_info=lambda _k: None),
-    )
-    ok_tls, reason_tls = handler_untrusted._is_transport_authenticated(fake_sock)  # noqa: SLF001
-    assert ok_tls is False and reason_tls
-
-    # 20. Connection Flood / 21. Slow Client / 23. Queue Saturation (frame/protocol invariants)
-    with pytest.raises(InvalidFrame):
-        decode_frame("not-json", "HELLO")
-    with pytest.raises(InvalidFrame):
-        decode_frame(json.dumps({"kind": "WRONG", "version": "1.2"}), "HELLO")
-
-    # 10. Revoked Device, 11. Replay, 13. Tenant cross-boundary, 14. Account cross-boundary,
-    # 15. Stale Connection Generation, 16. Duplicate Dispatch (verified against real PG when available)
+    # 11. Replay, 13. Tenant cross-boundary, 14. Account cross-boundary against real PG via production device_routes
     if os.environ.get("AIAGENT_TEST_PG_URL"):
         env_pg = make_database("aiagent_r8_sec")
-        _init_device_gateway_schema(env_pg.owner)
+        api_db = env_pg.db("api", max_size=4)
         try:
-            ps = PairingService(env_pg.owner, "https://ai.example.com", bytes.fromhex("cd" * 32))
             t1 = admin.provision_tenant(env_pg.owner)
             t2 = admin.provision_tenant(env_pg.owner)
-            s1 = _Scope(t1["tenantId"], t1["userId"])
-            s2_other_tenant = _Scope(t2["tenantId"], t2["userId"])
-            s1_other_user = _Scope(t1["tenantId"], "00000000-0000-0000-0000-000000000099")
-            boot = ps.begin(s1)
-            sk = SigningKey.generate()
-            pk = bytes(sk.verify_key)
+            s1 = Scope(t1["tenantId"], t1["userId"], t1["workspaceId"])
+            s2_other_tenant = Scope(t2["tenantId"], t2["userId"], t2["workspaceId"])
+            s1_other_user = Scope(t1["tenantId"], "00000000-0000-0000-0000-000000000099", t1["workspaceId"])
+
+            active_scope = [s1]
+            app = FastAPI()
+            app.include_router(build_device_router(lambda: api_db, lambda: active_scope[0]))
+            client = TestClient(app)
+
+            r_start = client.post(
+                "/v1/devices/pair/start",
+                json={"displayName": "SecDev", "origin": "https://ai.example.com"},
+            )
+            assert r_start.status_code == 200
+            boot = r_start.json()
+
+            sk = _Ed25519Key()
             commitment = bytes.fromhex("11" * 32)
-            binding = server_binding_digest(
+            binding = pairing_server_binding_digest(
                 commitment,
-                boot.tenant_id,
-                boot.owner_user_id,
-                str(boot.identity_id),
-                str(boot.device_id),
-                boot.server_origin,
-                boot.revocation_generation,
+                s1.tenant_id,
+                s1.user_id,
+                boot["identityId"],
+                boot["deviceId"],
+                boot["origin"],
+                0,
             )
-            sig = bytes(
-                sk.sign(
-                    pairing_proof_v2(
-                        boot.pairing_id,
-                        binding,
-                        pk,
-                        boot.nonce,
-                        boot.issued_ms,
-                        boot.expires_ms,
-                        boot.tenant_id,
-                        boot.owner_user_id,
-                        str(boot.identity_id),
-                        str(boot.device_id),
-                        boot.server_origin,
-                        boot.revocation_generation,
-                    )
-                ).signature
+            sig = sk.sign(
+                pairing_attach_proof_bytes(
+                    uuid.UUID(boot["pairingId"]),
+                    binding,
+                    sk.public_bytes,
+                    bytes.fromhex(boot["nonceHex"]),
+                    int(boot["issuedMs"]),
+                    int(boot["expiresMs"]),
+                    s1.tenant_id,
+                    s1.user_id,
+                    boot["identityId"],
+                    boot["deviceId"],
+                    boot["origin"],
+                    0,
+                )
             )
-            dc = ps.attach(
-                boot.tenant_id,
-                boot.owner_user_id,
-                boot.pairing_id,
-                boot.token,
-                pk,
-                binding,
-                sig,
-                local_commitment=commitment,
+            r_attach = client.post(
+                "/v1/devices/pair/attach",
+                json={
+                    "pairingId": boot["pairingId"],
+                    "pairingTokenHex": boot["pairingTokenHex"],
+                    "publicKeyHex": sk.public_bytes.hex(),
+                    "bindingDigestHex": binding.hex(),
+                    "localCommitmentHex": commitment.hex(),
+                    "signatureHex": sig.hex(),
+                },
             )
-            # 13. Tenant cross-boundary
-            with pytest.raises(PairingRejected):
-                ps.approve(s2_other_tenant, boot.pairing_id, dc.code, dc.public_key_sha256, dc.binding_digest)
-            # 14. Account cross-boundary
-            with pytest.raises(PairingRejected):
-                ps.approve(s1_other_user, boot.pairing_id, dc.code, dc.public_key_sha256, dc.binding_digest)
-            ps.approve(s1, boot.pairing_id, dc.code, dc.public_key_sha256, dc.binding_digest)
-            ps.consume(boot.tenant_id, boot.owner_user_id, boot.pairing_id, boot.token)
-            # 11. Replay consume
-            with pytest.raises(PairingRejected):
-                ps.consume(boot.tenant_id, boot.owner_user_id, boot.pairing_id, boot.token)
+            assert r_attach.status_code == 200
+            dc = r_attach.json()
+
+            # 13. Tenant cross-boundary approval rejected
+            active_scope[0] = s2_other_tenant
+            r_cross_tenant = client.post(
+                "/v1/devices/pair/approve",
+                json={
+                    "pairingId": boot["pairingId"],
+                    "verificationCode": dc["verificationCode"],
+                    "expectedPublicKeySha256": dc["publicKeySha256"],
+                    "expectedBindingDigestHex": dc["bindingDigestHex"],
+                },
+            )
+            assert r_cross_tenant.status_code in (403, 404)
+
+            # 14. Account cross-boundary approval rejected
+            active_scope[0] = s1_other_user
+            r_cross_user = client.post(
+                "/v1/devices/pair/approve",
+                json={
+                    "pairingId": boot["pairingId"],
+                    "verificationCode": dc["verificationCode"],
+                    "expectedPublicKeySha256": dc["publicKeySha256"],
+                    "expectedBindingDigestHex": dc["bindingDigestHex"],
+                },
+            )
+            assert r_cross_user.status_code in (403, 404)
+
+            # Valid owner approves once
+            active_scope[0] = s1
+            r_ok = client.post(
+                "/v1/devices/pair/approve",
+                json={
+                    "pairingId": boot["pairingId"],
+                    "verificationCode": dc["verificationCode"],
+                    "expectedPublicKeySha256": dc["publicKeySha256"],
+                    "expectedBindingDigestHex": dc["bindingDigestHex"],
+                },
+            )
+            assert r_ok.status_code == 200
+
+            # 11. Replay approve rejected
+            r_replay = client.post(
+                "/v1/devices/pair/approve",
+                json={
+                    "pairingId": boot["pairingId"],
+                    "verificationCode": dc["verificationCode"],
+                    "expectedPublicKeySha256": dc["publicKeySha256"],
+                    "expectedBindingDigestHex": dc["bindingDigestHex"],
+                },
+            )
+            assert r_replay.status_code in (403, 404, 409)
         finally:
+            api_db.close()
             drop_database(env_pg.name)

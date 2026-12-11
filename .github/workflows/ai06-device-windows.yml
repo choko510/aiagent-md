@@ -419,6 +419,9 @@ jobs:
           print(f"Verified Rust<->Python WSS E2E: {tests} passed, 0 skipped")
           '
           uv run --isolated --no-project --python 3.13             --with-requirements backend/device_gateway/requirements-test.lock             python -m pytest -c backend/device_gateway/tests/pytest.ini backend/device_gateway/tests -q
+      - name: Verify Device Gateway gates canonical mirror identity
+        working-directory: .
+        run: python3 backend/tools/verify_device_gates_sync.py
       - name: Gateway lint
         working-directory: .
         run: uv run --isolated --no-project --python 3.13 --with ruff==0.17.4 ruff check backend/device_gateway

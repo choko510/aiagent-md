@@ -47,8 +47,7 @@ from aiagent_gateways.device_executor import (
     device_gateway_wired,
     evaluate_device_production_gates,
 )
-from aiagent_gateways.executors import from_env as executors_from_env
-from backend.device_gateway.gates import (
+from aiagent_gateways.device_gates import (
     RpcKeyConfigError,
     SigningKeyConfigError,
     parse_hmac_rpc_keys,
@@ -58,17 +57,36 @@ from backend.device_gateway.gates import (
     resolve_rpc_keys,
     sanitize_audit_fields,
 )
-from backend.device_gateway.gates import (
-    evaluate_device_production_gates as gw_evaluate_gates,
-)
-from backend.device_gateway.relay_rpc import build_device_relay_server
-from backend.device_gateway.server import GatewayDeviceRegistry
-from backend.device_gateway.wss import DeviceWss
+from aiagent_gateways.executors import from_env as executors_from_env
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from nacl.signing import SigningKey
+
+from device_gateway.gates import (
+    evaluate_device_production_gates as gw_evaluate_gates,
+)
+from device_gateway.registry import GatewayDeviceRegistry
+from device_gateway.relay_rpc import build_device_relay_server
+
+
+class _Ed25519TestKey:
+    """Cryptography-backed Ed25519 helper (seed, public key, raw 64-byte signature)."""
+
+    def __init__(self) -> None:
+        self._priv = Ed25519PrivateKey.generate()
+        self.seed = self._priv.private_bytes(
+            serialization.Encoding.Raw,
+            serialization.PrivateFormat.Raw,
+            serialization.NoEncryption(),
+        )
+        self.public_bytes = self._priv.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+
+    def sign(self, message: bytes) -> bytes:
+        return self._priv.sign(message)
 
 
 def _clear_device_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -131,19 +149,19 @@ def test_r10_02_signing_key_resolver_negative_and_format_cases(tmp_path: Path) -
     assert short_seed not in str(exc_info.value)
 
     # 64-byte NaCl key with mismatched public key -> rejected
-    sk = SigningKey.generate()
-    bad_nacl_hex = (bytes(sk) + secrets.token_bytes(32)).hex()
+    sk = _Ed25519TestKey()
+    bad_nacl_hex = (sk.seed + secrets.token_bytes(32)).hex()
     with pytest.raises(SigningKeyConfigError, match="PUBLIC_MISMATCH"):
         resolve_control_signing_key(env={"AIAGENT_DEVICE_CONTROL_SIGNING_KEY": bad_nacl_hex}, required=True)
 
     # Valid 64-byte NaCl key -> accepted and repr hides seed
-    good_nacl_hex = (bytes(sk) + bytes(sk.verify_key)).hex()
+    good_nacl_hex = (sk.seed + sk.public_bytes).hex()
     resolved_nacl = resolve_control_signing_key(
         env={"AIAGENT_DEVICE_CONTROL_SIGNING_KEY": good_nacl_hex}, required=True
     )
     assert resolved_nacl is not None
-    assert resolved_nacl.public_key_bytes == bytes(sk.verify_key)
-    assert bytes(sk).hex() not in repr(resolved_nacl)
+    assert resolved_nacl.public_key_bytes == sk.public_bytes
+    assert sk.seed.hex() not in repr(resolved_nacl)
 
     # Valid PEM key via _FILE -> matches same public key as 32-byte seed
     priv = Ed25519PrivateKey.generate()
@@ -298,7 +316,7 @@ def test_r10_03_live_rpc_dispatch_disconnect_restart_auth_and_failure_persistenc
     k_wrong = secrets.token_bytes(32)
     dev_id = uuid7()
     ident_id = uuid7()
-    dev_sk = SigningKey.generate()
+    dev_sk = _Ed25519TestKey()
 
     class _FakeLiveChannel:
         def __init__(self) -> None:
@@ -322,7 +340,7 @@ def test_r10_03_live_rpc_dispatch_disconnect_restart_auth_and_failure_persistenc
                 },
                 separators=(",", ":"),
             )
-            sig = dev_sk.sign(DEVICE_RECEIPT_DOMAIN + payload.encode("utf-8")).signature.hex()
+            sig = dev_sk.sign(DEVICE_RECEIPT_DOMAIN + payload.encode("utf-8")).hex()
             return {
                 "status": "COMPLETED",
                 "receipt": "rcpt-r10-ok",
@@ -413,7 +431,7 @@ def test_r10_03_live_rpc_dispatch_disconnect_restart_auth_and_failure_persistenc
                 "device_id": dev_id,
                 "display_name": "LiveDev",
                 "origin": "https://localhost",
-                "public_key": bytes(dev_sk.verify_key),
+                "public_key": dev_sk.public_bytes,
                 "binding_digest": b"\x02" * 32,
                 "device_claim_epoch": 1,
                 "connection_generation": 1,
@@ -484,7 +502,7 @@ def test_r10_03_live_rpc_dispatch_disconnect_restart_auth_and_failure_persistenc
         "device_id": dev2,
         "display_name": "DownGwDev",
         "origin": "https://localhost",
-        "public_key": bytes(dev_sk.verify_key),
+        "public_key": dev_sk.public_bytes,
         "binding_digest": b"\x02" * 32,
         "device_claim_epoch": 1,
         "connection_generation": 1,
@@ -530,8 +548,6 @@ def test_r10_05_wildcard_zero_cidr_rejected_everywhere(monkeypatch: pytest.Monke
         with pytest.raises(ValueError, match="wildcard /0"):
             parse_trusted_proxy_cidrs(bad_cidr)
         assert _valid_trusted_proxy_cidrs(bad_cidr) is False
-        with pytest.raises(ValueError, match="wildcard /0"):
-            DeviceWss(object(), trusted_edge_proxy=True, trusted_proxy_cidrs=bad_cidr)
 
     assert len(parse_trusted_proxy_cidrs("127.0.0.1/32,172.16.0.0/12,::1/128")) == 3
     assert _valid_trusted_proxy_cidrs("172.16.0.0/12") is True
@@ -664,8 +680,8 @@ def test_r10_05_real_postgres_pairing_pop_replay_and_persistent_lockout(
     expires_ms = int(start["expiresMs"])
     origin = start["origin"]
 
-    sk = SigningKey.generate()
-    pub_bytes = bytes(sk.verify_key)
+    sk = _Ed25519TestKey()
+    pub_bytes = sk.public_bytes
     assert validate_ed25519_public_key(pub_bytes) is True
     assert validate_ed25519_public_key(bytes(32)) is False
     assert validate_ed25519_public_key(bytes([0x95]) + bytes([0x99]) * 31) is False
@@ -688,7 +704,7 @@ def test_r10_05_real_postgres_pairing_pop_replay_and_persistent_lockout(
         origin,
         0,
     )
-    sig_hex = sk.sign(proof_msg).signature.hex()
+    sig_hex = sk.sign(proof_msg).hex()
 
     # Wrong signature first -> 403 and failures=1 persisted in real PostgreSQL
     bad_sig_hex = (b"\x00" * 64).hex()
@@ -786,8 +802,8 @@ def test_r10_05_real_postgres_pairing_pop_replay_and_persistent_lockout(
     # 2. Persistent lockout across HTTP 403 rollbacks on /pair/approve (5 bad codes -> LOCKED in PG)
     r_s2 = client.post("/v1/devices/pair/start", json={"displayName": "LockoutDev", "origin": "https://device.example"})
     s2 = r_s2.json()
-    sk2 = SigningKey.generate()
-    pub2 = bytes(sk2.verify_key)
+    sk2 = _Ed25519TestKey()
+    pub2 = sk2.public_bytes
     comm2 = secrets.token_bytes(32)
     bind2 = pairing_server_binding_digest(
         comm2, scope.tenant_id, scope.user_id, s2["identityId"], s2["deviceId"], s2["origin"], 0
@@ -814,7 +830,7 @@ def test_r10_05_real_postgres_pairing_pop_replay_and_persistent_lockout(
             "publicKeyHex": pub2.hex(),
             "bindingDigestHex": bind2.hex(),
             "localCommitmentHex": comm2.hex(),
-            "signatureHex": sk2.sign(msg2).signature.hex(),
+            "signatureHex": sk2.sign(msg2).hex(),
         },
     )
     assert r_a2.status_code == 200
@@ -925,7 +941,6 @@ def test_r10_r2_production_pair_attach_requires_local_commitment_hex(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R10-B2-P2-01: production /pair/attach must fail closed if localCommitmentHex is omitted."""
-    from nacl.signing import SigningKey
     from test_device_executor_and_routes import OWNER_A, TENANT_A, WORKSPACE_A, _FakeDeviceDb
 
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
@@ -948,8 +963,8 @@ def test_r10_r2_production_pair_attach_requires_local_commitment_hex(
     assert r_start.status_code == 200
     started = r_start.json()
 
-    sk = SigningKey.generate()
-    pub_hex = bytes(sk.verify_key).hex()
+    sk = _Ed25519TestKey()
+    pub_hex = sk.public_bytes.hex()
     r_attach = client.post(
         "/v1/devices/pair/attach",
         json={
@@ -964,3 +979,16 @@ def test_r10_r2_production_pair_attach_requires_local_commitment_hex(
     assert r_attach.status_code == 403
     assert r_attach.json()["detail"]["error"] == "PAIRING_BINDING_REQUIRED"
     assert r_attach.json()["detail"]["failures"] == 1
+
+
+def test_r10_device_gates_canonical_mirror_identical() -> None:
+    """Verify canonical `backend/device_gateway/gates.py` and packaged `aiagent_gateways/device_gates.py` match byte-for-byte."""
+    backend_dir = Path(__file__).resolve().parents[1]
+    canonical = backend_dir / "device_gateway" / "gates.py"
+    mirror = backend_dir / "packages" / "gateways" / "src" / "aiagent_gateways" / "device_gates.py"
+    assert canonical.is_file()
+    assert mirror.is_file()
+    canonical_bytes = canonical.read_bytes()
+    mirror_bytes = mirror.read_bytes()
+    assert hashlib.sha256(canonical_bytes).hexdigest() == hashlib.sha256(mirror_bytes).hexdigest()
+    assert canonical_bytes == mirror_bytes

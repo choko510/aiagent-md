@@ -14,3 +14,17 @@ All production signing key resolution routes exclusively through `backend/device
 2. `backend/packages/gateways/src/aiagent_gateways/device_executor.py::DeviceExecutor.__init__()` -> in production, ALWAYS calls `resolve_control_signing_key(required=True)` and, when a `signer` is externally injected, verifies `isinstance(signer, DeviceAuthoritySigner)` and `hmac.compare_digest(signer.public_key_bytes(), resolved.public_key_bytes)`.
 3. `backend/device_gateway/gates.py::evaluate_device_production_gates()` -> verifies `resolve_control_signing_key(env=e, required=True)` before reporting `allowed=True`.
 4. `deploy/compose/compose.device-gateway.yaml` -> wires `device_control_signing_key` Docker secret to `/run/secrets/device_control_signing_key` (default OFF via `profiles: [device]`, `AIAGENT_DEVICE_ENABLED=0`).
+
+## Standalone vs. Packaged Distribution Boundary (`device_gates.py` Mirror Contract)
+
+`backend/device_gateway/gates.py` (standalone canonical source) and `backend/packages/gateways/src/aiagent_gateways/device_gates.py` (packaged mirror) are intentionally maintained as byte-for-byte identical copies across two independent distribution boundaries:
+
+1. **Standalone Device Gateway (`backend/device_gateway/`)**: Executed in isolation via `uv run --isolated --no-project --with-requirements backend/device_gateway/requirements-test.lock` (`ai06-device-windows.yml`) without installing `aiagent-gateways` (which depends on 16 workspace/heavy packages including Playwright and FastAPI).
+2. **Packaged Backend & Docker Images (`backend/packages/gateways/`)**: Built via `deploy/docker/Dockerfile` (`COPY backend/packages ./packages` + `uv export --locked --no-dev`), where `backend/device_gateway/` is outside the Docker build context and wheel.
+3. **Windows Compatibility**: Git symlinks are incompatible with Windows CI runners (`core.symlinks=false`).
+
+To eliminate silent drift, **mechanical byte-for-byte SHA-256 identity verification** (`backend/tools/verify_device_gates_sync.py`) is enforced in:
+- `.github/workflows/backend.yml` (`Static checks and change scope`)
+- `.github/workflows/ai06-device-windows.yml` (`linux-core`)
+- `backend/tests/test_universal_connectivity_r10_authority.py::test_r10_device_gates_canonical_mirror_identical`
+- `backend/device_gateway/tests/test_dispatch_wss_unit.py::test_r10_device_gates_canonical_mirror_identical`
