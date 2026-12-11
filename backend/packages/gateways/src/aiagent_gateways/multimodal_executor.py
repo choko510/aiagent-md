@@ -17,6 +17,7 @@ from aiagent_multimodal.context import grounded_answer, retrieve
 from aiagent_multimodal.contracts import MmiCandidate
 from aiagent_multimodal.errors import MmiError
 from aiagent_multimodal.limits import MmiLimits, mmi_availability_decision
+from aiagent_multimodal.parsers.audio_video import AUDIO_VIDEO_FORMATS
 from aiagent_multimodal.parsers.base import Document
 from aiagent_multimodal.pipeline import citations_from_outcome
 from aiagent_multimodal.store import PostgresStore, Principal, _now
@@ -36,8 +37,11 @@ class MultimodalToolExecutor:
         return None
 
     def list_run_artifacts(self, claim: Claim) -> list[dict[str, Any]]:
-        if not mmi_availability_decision(profile=config.profile())[0]:
+        eff_profile = config.profile()
+        allowed, reason = mmi_availability_decision(profile=eff_profile, require_worker_rpc_secret=False)
+        if not allowed:
             return []
+        asr_only = eff_profile == "production" and reason == "OK_ASR_WORKER_ONLY"
         try:
             with self.db.tx(tenant=claim.tenant_id) as c:
                 control.check_current(c, claim)
@@ -103,6 +107,8 @@ class MultimodalToolExecutor:
                 rows: list[dict[str, Any]] = []
                 seen_ids: set[str] = set()
                 for r in [*attached_rows, *ws_rows]:
+                    if asr_only and str(r["detected_format"]) not in AUDIO_VIDEO_FORMATS:
+                        continue
                     rid = str(r["id"])
                     if rid not in seen_ids:
                         seen_ids.add(rid)
@@ -121,7 +127,8 @@ class MultimodalToolExecutor:
         ]
 
     def _query_sync(self, ctx: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
-        allowed, reason = mmi_availability_decision(profile=config.profile())
+        eff_profile = config.profile()
+        allowed, reason = mmi_availability_decision(profile=eff_profile, require_worker_rpc_secret=False)
         if not allowed:
             raise ExecutorFailed(reason)
         claim = Claim(
@@ -154,6 +161,12 @@ class MultimodalToolExecutor:
         now_iso = _now()
         if artifact is None or artifact.quarantine_state != "admitted" or artifact.expires_at <= now_iso:
             raise ExecutorFailed("POLICY_DENIED")
+        if (
+            eff_profile == "production"
+            and reason == "OK_ASR_WORKER_ONLY"
+            and artifact.detected_format not in AUDIO_VIDEO_FORMATS
+        ):
+            raise ExecutorFailed("MMI_PRODUCTION_NON_ASR_DISABLED")
         job = self.store.latest_job(principal, artifact_id)
         if (
             job is None

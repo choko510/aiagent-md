@@ -501,12 +501,27 @@ class ModelGateway:
     # -------------------------------------------------------------------- admission
     def _multimodal_tool_allowed(self, c: Any, claim: Claim, workspace_id: str) -> bool:
         from aiagent_multimodal.limits import mmi_availability_decision
+        from aiagent_multimodal.parsers.audio_video import AUDIO_VIDEO_FORMATS
 
-        if not mmi_availability_decision(profile=config.profile())[0]:
+        eff_profile = config.profile()
+        mmi_ok, mmi_reason = mmi_availability_decision(profile=eff_profile, require_worker_rpc_secret=False)
+        if not mmi_ok:
             return False
         c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
         if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
             return False
+        if eff_profile == "production" and mmi_reason == "OK_ASR_WORKER_ONLY":
+            row = c.execute(
+                "SELECT 1 FROM agent.mmi_artifacts a"
+                " JOIN agent.mmi_parse_jobs j ON j.tenant_id=a.tenant_id AND j.artifact_id=a.id"
+                " WHERE a.tenant_id=%s AND a.owner_user_id=%s AND a.workspace_id=%s"
+                " AND a.detected_format = ANY(%s)"
+                " AND a.quarantine_state='admitted' AND a.expires_at > clock_timestamp()"
+                " AND j.status='succeeded' AND j.expires_at > clock_timestamp() AND j.outcome_json IS NOT NULL"
+                " LIMIT 1",
+                (claim.tenant_id, claim.owner_user_id, workspace_id, sorted(AUDIO_VIDEO_FORMATS)),
+            ).fetchone()
+            return row is not None
         row = c.execute(
             "SELECT 1 FROM agent.mmi_artifacts a"
             " JOIN agent.mmi_parse_jobs j ON j.tenant_id=a.tenant_id AND j.artifact_id=a.id"

@@ -1603,7 +1603,7 @@ class ToolGateway:
                     stream == "main"
                     and tool == "ingest_file_readonly"
                     and "multimodal" in self.executors
-                    and mmi_availability_decision(profile=config.profile())[0]
+                    and mmi_availability_decision(profile=config.profile(), require_worker_rpc_secret=False)[0]
                 )
                 device_exec = self.executors.get("device")
                 device_main = (

@@ -53,6 +53,11 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+          shared-key: ui-spaces-v8-wasm
+          cache-on-failure: true
       - name: Verify platform dependency isolation
         run: python3 client/scripts/verify-platform-isolation.py
       - name: Rust/WASM Clippy check
@@ -67,15 +72,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+          shared-key: ui-spaces-v8-linux
+          cache-on-failure: true
       - name: Cargo 12 UI crates test
         run: cargo test ${{ env.UI_CRATES_ARGS }} --locked --manifest-path client/Cargo.toml
       - name: Cargo 12 UI crates clippy
         run: cargo clippy ${{ env.UI_CRATES_ARGS }} --all-targets --locked --manifest-path client/Cargo.toml -- -D warnings
       - name: Cargo release check/build
-        run: cargo build --release --locked -p client-app-desktop --manifest-path client/Cargo.toml
+        run: cargo check --release --locked -p client-app-desktop --manifest-path client/Cargo.toml
 
   rust-egui-windows-smoke:
     name: Rust egui Windows release & unified packaging smoke
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -83,6 +94,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+          shared-key: ui-spaces-v8-windows
+          cache-on-failure: true
       - name: Cargo workspace test (Windows)
         run: cargo test --workspace --locked --manifest-path client/Cargo.toml
       - name: Cargo workspace clippy (Windows)

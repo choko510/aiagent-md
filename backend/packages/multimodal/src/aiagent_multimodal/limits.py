@@ -8,20 +8,58 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Final, cast
 
 MiB: Final[int] = 1024 * 1024
+
+
+def asr_worker_production_ready(*, require_rpc_secret: bool = True) -> bool:
+    """Return True only when isolated ASR worker RPC is fully configured for production."""
+    if os.environ.get("AIAGENT_ASR_ENABLED", "").strip().lower() not in {"1", "true"}:
+        return False
+    if os.environ.get("AIAGENT_ASR_EXECUTION_MODE", "").strip().lower() != "worker":
+        return False
+    if not os.environ.get("AIAGENT_ASR_WORKER_ENDPOINT", "").strip():
+        return False
+    if not require_rpc_secret:
+        return True
+    raw_key = os.environ.get("AIAGENT_API_ASR_RPC_KEY", "").strip()
+    if not raw_key:
+        key_file = os.environ.get("AIAGENT_API_ASR_RPC_KEY_FILE", "").strip()
+        if not key_file:
+            return False
+        try:
+            key_path = Path(key_file)
+            if not key_path.is_file():
+                return False
+            raw_key = key_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+    if not raw_key:
+        return False
+    try:
+        return len(bytes.fromhex(raw_key)) >= 32
+    except ValueError:
+        return False
 
 
 def mmi_availability_decision(
     *,
     profile: str | None = None,
     tool_enabled: bool | None = None,
+    require_worker_rpc_secret: bool = True,
 ) -> tuple[bool, str]:
     """Single fail-closed availability policy shared across API, Gateways, and Runtime (MMI-J03)."""
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
     if eff_profile == "production":
-        return False, "MMI_PRODUCTION_DISABLED"
+        if not asr_worker_production_ready(require_rpc_secret=require_worker_rpc_secret):
+            return False, "MMI_PRODUCTION_DISABLED"
+        if tool_enabled is False:
+            return False, "MMI_TOOL_DISABLED"
+        if tool_enabled is None and os.environ.get("AIAGENT_MULTIMODAL_TOOL_ENABLED", "1").strip() != "1":
+            return False, "MMI_TOOL_DISABLED"
+        return True, "OK_ASR_WORKER_ONLY"
     if tool_enabled is False:
         return False, "MMI_TOOL_DISABLED"
     if tool_enabled is None and os.environ.get("AIAGENT_MULTIMODAL_TOOL_ENABLED", "1").strip() != "1":

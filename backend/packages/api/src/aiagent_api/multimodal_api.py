@@ -19,9 +19,10 @@ from aiagent_multimodal.blobstore import QuarantineBlobStore, load_key_ring_from
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
 from aiagent_multimodal.errors import MmiError
 from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
-from aiagent_multimodal.limits import MmiLimits
+from aiagent_multimodal.limits import MmiLimits, mmi_availability_decision
 from aiagent_multimodal.parser_registry import supported_formats
-from aiagent_multimodal.pipeline import InProcessParserExecutor, ParserExecutor
+from aiagent_multimodal.parsers.audio_video import AUDIO_VIDEO_FORMATS
+from aiagent_multimodal.pipeline import AsrWorkerOnlyParserExecutor, InProcessParserExecutor, ParserExecutor
 from aiagent_multimodal.service import MultimodalService, ServiceConfig
 from aiagent_multimodal.store import PostgresStore, Principal
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -31,16 +32,18 @@ _MAX_JSON = 16 * 1024
 
 
 async def production_gate(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-    """Reject the production MMI surface before any request body is read.
+    """Reject the production MMI surface before any request body is read unless ASR worker RPC is ready.
 
     The router's own get_service() gate runs inside the handler, after FastAPI has
-    already consumed a JSON body. In production the whole admission surface is
-    disabled, so returning here keeps untrusted bytes out of the trusted API process.
-    Capabilities stays reachable to report why admission is unavailable.
+    already consumed a JSON body. When production admission is unavailable,
+    returning here keeps untrusted bytes out of the trusted API process.
+    Capabilities stays reachable to report admission status.
     """
     path = request.url.path
     if (path == "/v1/multimodal" or path.startswith("/v1/multimodal/")) and path != "/v1/multimodal/capabilities":
-        return JSONResponse({"detail": {"error": "MMI_PRODUCTION_DISABLED"}}, status_code=503)
+        allowed, reason = mmi_availability_decision(profile="production")
+        if not allowed:
+            return JSONResponse({"detail": {"error": reason}}, status_code=503)
     return await call_next(request)
 
 
@@ -71,26 +74,27 @@ def build_router(
         return Path(tempfile.gettempdir()) / "aiagent-mmi-quarantine"
 
     def get_service() -> MultimodalService:
-        from aiagent_multimodal.limits import mmi_availability_decision
-
         allowed, reason = mmi_availability_decision(profile=profile)
         if not allowed:
-            # Production stays closed unless an attested Linux strict jail + encryption keyring is explicitly enabled.
+            # Production stays closed unless isolated ASR worker RPC is configured.
             raise HTTPException(503, detail={"error": reason})
         with lock:
             if "service" not in holder:
                 import os
 
                 chosen = executor
-                enabled = allow_inprocess
-                if enabled is None:
-                    enabled = os.environ.get("AIAGENT_MMI_ALLOW_INPROCESS") == "1"
                 if chosen is None:
-                    if enabled:
-                        chosen = InProcessParserExecutor()
-                    elif os.environ.get("AIAGENT_MMI_ALLOW_SUBPROCESS_JAIL", "1") == "1":
-                        strict_linux = os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
-                        chosen = SubprocessJailParserExecutor(strict_linux=strict_linux)
+                    if profile == "production" and reason == "OK_ASR_WORKER_ONLY":
+                        chosen = AsrWorkerOnlyParserExecutor()
+                    else:
+                        enabled = allow_inprocess
+                        if enabled is None:
+                            enabled = os.environ.get("AIAGENT_MMI_ALLOW_INPROCESS") == "1"
+                        if enabled:
+                            chosen = InProcessParserExecutor()
+                        elif os.environ.get("AIAGENT_MMI_ALLOW_SUBPROCESS_JAIL", "1") == "1":
+                            strict_linux = os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
+                            chosen = SubprocessJailParserExecutor(strict_linux=strict_linux)
                 limits = MmiLimits()
                 keyring = load_key_ring_from_env(profile=profile)
                 blobs = QuarantineBlobStore(
@@ -100,7 +104,9 @@ def build_router(
                     active_key_id=keyring[1] if keyring is not None else None,
                 )
                 note = ""
-                if isinstance(chosen, InProcessParserExecutor):
+                if isinstance(chosen, AsrWorkerOnlyParserExecutor):
+                    note = "isolated ASR worker RPC (audio/video only)"
+                elif isinstance(chosen, InProcessParserExecutor):
                     note = "in-process executor is development-only; production requires an isolated worker"
                 elif isinstance(chosen, SubprocessJailParserExecutor):
                     note = f"isolated child worker ({chosen.isolation_label})"
@@ -158,6 +164,23 @@ def build_router(
     @router.get("/capabilities")
     async def capabilities() -> JSONResponse:
         if profile == "production":
+            allowed, reason = mmi_availability_decision(profile=profile)
+            if allowed and reason == "OK_ASR_WORKER_ONLY":
+                keyring = load_key_ring_from_env(profile=profile)
+                return JSONResponse(
+                    {
+                        "parserIsolation": "asr_worker_rpc",
+                        "externalVision": False,
+                        "localOcr": "unavailable",
+                        "encryptedAtRest": keyring is not None,
+                        "supportedFormats": sorted(AUDIO_VIDEO_FORMATS),
+                        "unsupportedFormats": _unsupported_formats,
+                        "ocrVerificationPolicy": "unverified_without_independent_verification",
+                        "formulaEvaluationPolicy": "unknown_unless_independently_evaluated",
+                        "resourceGoverned": resource_governor is not None,
+                        "note": "isolated ASR worker RPC (audio/video only)",
+                    }
+                )
             return JSONResponse(
                 {
                     "parserIsolation": "unavailable",
@@ -175,6 +198,8 @@ def build_router(
         service = get_service()
         if service.pipeline is None:
             isolation = "unavailable"
+        elif isinstance(service.executor, AsrWorkerOnlyParserExecutor):
+            isolation = "asr_worker_rpc"
         elif isinstance(service.executor, InProcessParserExecutor):
             isolation = "in_process_dev"
         elif isinstance(service.executor, SubprocessJailParserExecutor):

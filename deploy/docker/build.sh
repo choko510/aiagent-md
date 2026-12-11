@@ -2,14 +2,16 @@
 # Build aiagent-md Docker images (D3-F, D4-D, D5-B, R1-01, R1-09, R2-07).
 #
 # Usage:
-#   sh deploy/docker/build.sh [--dev] [--all] [--prefix aiagent|ghcr.io/choko510/aiagent]
+#   sh deploy/docker/build.sh [--dev] [--all] [--with-asr]
+#                             [--prefix aiagent|ghcr.io/choko510/aiagent]
 #                             [--tag dev] [--platform linux/amd64,linux/arm64]
 #                             [--docker-context default]
 #                             [--verify-entrypoints] [--push]
 #
 # Image naming contract (unified across local builds, GHCR, and deploy/compose/compose.yaml):
 #   ${AIAGENT_IMAGE_PREFIX:-aiagent}/<service>:${TAG:-dev}
-#   Services (8 total): api, runtime, gateways, sentinel, migrate, cell, device-gateway, all
+#   Services (8 default): api, runtime, gateways, sentinel, migrate, cell, device-gateway, all
+#   Optional (--with-asr): asr (Kanaria Native ASR CPU-only worker)
 #
 # Respects DOCKER_CONTEXT / AIAGENT_DOCKER_CONTEXT / --docker-context consistently.
 # Never pushes to any remote registry unless --push is explicitly passed by an operator.
@@ -21,6 +23,7 @@ PLATFORM=${PLATFORM:-}
 DOCKER_CTX=${DOCKER_CONTEXT:-${AIAGENT_DOCKER_CONTEXT:-}}
 BUILD_DEV=0
 BUILD_ALL=${BUILD_ALL:-0}
+BUILD_ASR=${BUILD_ASR:-0}
 VERIFY_ENTRYPOINTS=0
 PUSH=0
 REV=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
@@ -30,6 +33,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dev) BUILD_DEV=1 ;;
     --all) BUILD_ALL=1 ;;
+    --with-asr) BUILD_ASR=1 ;;
     --prefix) shift; IMAGE_PREFIX="$1" ;;
     --registry) shift; IMAGE_PREFIX="${1%/}/aiagent" ;;
     --tag) shift; TAG="$1" ;;
@@ -38,7 +42,7 @@ while [ $# -gt 0 ]; do
     --verify-entrypoints) VERIFY_ENTRYPOINTS=1 ;;
     --push) PUSH=1 ;;
     -h|--help)
-      echo "Usage: sh deploy/docker/build.sh [--dev] [--all] [--prefix aiagent] [--tag dev] [--platform linux/amd64,linux/arm64] [--docker-context ctx] [--verify-entrypoints] [--push]"
+      echo "Usage: sh deploy/docker/build.sh [--dev] [--all] [--with-asr] [--prefix aiagent] [--tag dev] [--platform linux/amd64,linux/arm64] [--docker-context ctx] [--verify-entrypoints] [--push]"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -113,6 +117,9 @@ else
 fi
 run_build deploy/docker/Dockerfile.cell cell-runtime cell "" 1
 run_build deploy/docker/Dockerfile.device-gateway runtime device-gateway "" 0
+if [ "$BUILD_ASR" = "1" ]; then
+  run_build deploy/docker/Dockerfile.asr asr-runtime asr "" 0
+fi
 
 if [ "$VERIFY_ENTRYPOINTS" = "1" ]; then
   if [ "$BUILD_DEV" != "1" ]; then
@@ -135,5 +142,8 @@ if [ "$VERIFY_ENTRYPOINTS" = "1" ]; then
   if [ "$dg_rc" -ne 2 ] || ! echo "$dg_out" | grep -q "DEVICE_PRODUCTION_DISABLED"; then
     echo "ERROR: device-gateway default-off verification failed (rc=$dg_rc, out=$dg_out)" >&2
     exit 1
+  fi
+  if [ "$BUILD_ASR" = "1" ]; then
+    verify_entrypoint asr      "import importlib.util, shutil, aiagent_multimodal.asr.worker; assert shutil.which('ffmpeg') is not None and importlib.util.find_spec('torch') is None and importlib.util.find_spec('playwright') is None"
   fi
 fi

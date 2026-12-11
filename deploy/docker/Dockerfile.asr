@@ -1,0 +1,55 @@
+# aiagent-md Kanaria Native ASR Worker image (Wave 7 / R11-07: Docker & Self-hosting).
+# Multi-stage, reproducible, multi-arch (linux/amd64, linux/arm64), CPU-only build.
+# Carries ONLY aiagent-core (HMAC-SHA256 RPC server) + aiagent-multimodal[asr]
+# (ONNX Runtime CPU + NumPy) and minimal ffmpeg.
+# Contains NO GPU/CUDA runtime, NO PyTorch, NO Playwright, and NO bundled model weights
+# (weights are downloaded/cached at runtime into /var/lib/aiagent/asr-models).
+ARG PYTHON_IMAGE=python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
+
+FROM ${PYTHON_IMAGE} AS asr-build
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+RUN pip install --no-cache-dir uv==0.12.3
+WORKDIR /src
+COPY backend/pyproject.toml backend/uv.lock backend/.python-version ./
+COPY backend/packages ./packages
+# --locked: the lockfile is authoritative; a drift fails the build.
+RUN uv export --locked --no-dev --no-hashes --no-editable \
+      --package aiagent-core --package aiagent-multimodal --extra asr \
+      --format requirements-txt -o /tmp/req.txt && \
+    python -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/req.txt && \
+    find /opt/venv -type d -name "__pycache__" -prune -exec rm -rf {} + && \
+    find /opt/venv -type d -name "tests" -prune -exec rm -rf {} +
+
+FROM ${PYTHON_IMAGE} AS asr-runtime
+ARG OCI_REVISION=dev
+ARG OCI_CREATED=unknown
+LABEL org.opencontainers.image.source="https://github.com/choko510/aiagent-md" \
+      org.opencontainers.image.revision="${OCI_REVISION}" \
+      org.opencontainers.image.created="${OCI_CREATED}" \
+      org.opencontainers.image.title="aiagent-md-asr"
+RUN groupadd -g 10001 aiagent && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin aiagent && \
+    install -d -o 10001 -g 10001 -m 0750 /var/lib/aiagent/asr-models /var/lib/aiagent/asr-spool && \
+    apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
+    rm -rf /var/lib/apt/lists/* /tmp/*
+COPY --from=asr-build /opt/venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
+    AIAGENT_PROFILE=production \
+    AIAGENT_DEPLOYMENT_MODE=docker \
+    AIAGENT_ASR_WORKER_RPC_BIND=tcp:0.0.0.0:9110 \
+    AIAGENT_ASR_WORKER_HEALTH_HOST=127.0.0.1 \
+    AIAGENT_ASR_WORKER_HEALTH_PORT=9111 \
+    AIAGENT_ASR_MODEL_CACHE_DIR=/var/lib/aiagent/asr-models \
+    AIAGENT_ASR_SPOOL_DIR=/var/lib/aiagent/asr-spool \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    HOME=/tmp
+USER 10001:10001
+# Internal HMAC-SHA256 RPC port only; never publish to host in Compose.
+EXPOSE 9110
+HEALTHCHECK --interval=15s --timeout=5s --retries=6 --start-period=20s \
+  CMD ["python", "-c", "import json,os,sys,urllib.request; port=os.environ.get('AIAGENT_ASR_WORKER_HEALTH_PORT','9111'); r=urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=3); body=r.read().decode('utf-8','ignore'); data=json.loads(body) if body.strip().startswith('{') else {}; st=data.get('status') or data.get('state'); sys.exit(0 if r.status == 200 and st in ('ok', 'ready', 'model_not_downloaded', 'disabled') else 1)"]
+ENTRYPOINT ["python", "-m", "aiagent_multimodal.asr.worker"]
