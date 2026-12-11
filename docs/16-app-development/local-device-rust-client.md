@@ -6,7 +6,7 @@
 
 ## 1. 採用判断と非目標
 
-- **採用**: Rust per-user Device Agent（鍵/通信/ローカルPolicy/Execution Journal）＋Tauri 2 UI（接続状態、許可、停止、観測）＋別プロセスのCua Driver（GUI/アクセシビリティ/キャプチャ）。クラウドは既存のPython-first Runtime/Tool Gateway/Approval/Sentinelを維持。Android/Build/Chromeは分離Adapter。
+- **採用（統合Rustクライアント方針）**: Rust per-user Device Agent（`aiagent-device.exe` / `client/windows/device-service`: 鍵/通信/ローカルPolicy/Execution Journal）＋Rust/egui Desktop UI（`aiagent.exe` / `client/crates/client-app-desktop` + 薄型IPCブリッジ `client/windows/client-device-bridge`: 接続状態、許可、停止、観測）＋別プロセスのCua Driver（GUI/アクセシビリティ/キャプチャ）。旧Tauri 2 WebViewシェル案は廃止し、`client/` 統合ワークスペースに一本化。クラウドは既存のPython-first Runtime/Tool Gateway/Approval/Sentinelを維持。Android/Build/Chromeは分離Adapter。
 - **Cuaとの接続**: 最初はローカル限定のMCP stdio子プロセス。Windows/Linuxは`cua-driver mcp`を管理。macOSはTCC帰属と署名済みホストを維持できる**アプリ所有のembedded daemon + private socket + MCP proxy**を選択する。UI、クラウド、AgentにCuaのraw socket/CDP/任意MCPを直接開示しない。
 - **理由**: Cua Driver自身のSDKはRustだが、SDK crate `cua-driver-sdk` は現時点で`publish = false`。Rustソースの直接vendoringは大きなworkspace依存・更新結合を生む。初版はバージョン固定した公式バイナリを独立プロセスで実行し、安定したMCP契約をAdapterで吸収する。将来、公開・安定したRust APIと実機測定が成立したときだけ、Adapter内部のin-process切替をADRで再審査する。
 - **非目標**: リモートデスクトップの全面開放、PC全体の常時録画、クラウド経由の任意Shell、管理者権限の自動取得、ユーザーのCookie/パスワード抽出、Cloud Browser Workerの置き換え、WindowsのSession 0でGUI操作するWindows Service化。
@@ -38,7 +38,7 @@
    ├─ Chrome Adapter → optional BrowserMCP local daemon + extension
    ├─ Build Adapter → isolated build runner / explicitly trusted workspace
    └─ Android Adapter → locally installed ADB, serial-bound operations
- Tauri 2 Desktop UI ↔ private owner-restricted local IPC ↔ Rust Device Agent
+ Rust/egui Desktop UI (aiagent.exe) ↔ private owner-SID Named Pipe IPC (aiagent-device-ipc v1) ↔ Rust Device Agent (aiagent-device.exe)
 ```
 
 - クラウド側でDevice Gatewayを新設しても、**Runtime/Cellが直接PCと通信する通路を作らない**。Tool Gatewayのadmission、承認、Sentinel判定、Effect Ledgerを必ず経由する。通信路の恒常的な確立と、個々の副作用の許可は別。
@@ -48,31 +48,34 @@
 
 ## 3. Rustクライアント構成・プロセス寿命
 
-提案ディレクトリ（将来の実装先、今PRでは作成しない）:
+統合ワークスペース構成（`client/`）:
 
 ```text
-desktop/
-  Cargo.toml               # Rust workspace, pinned Cargo.lock
+client/
+  Cargo.toml               # Unified Rust workspace (12 cross-platform UI crates + 7 Windows-only device crates), pinned Cargo.lock
   crates/
-    device-agent/           # per-user tray/background process + Tokio
-    device-protocol/        # generated schema-compatible wire types/validator
-    device-transport/       # TLS WSS, authenticated enrollment, reconnect
-    device-policy/          # local action admission, restrictions, revoke
-    device-journal/         # durable local effect journal + crash recovery
-    adapter-cua-mcp/        # stdio MCP lifecycle, schema, OS session lock
-    adapter-chrome/         # optional BrowserMCP sidecar, origin/tab policy
-    adapter-build/          # recipe executor and artifact broker
-    adapter-android/        # serial/package-scoped ADB
-  app/src-tauri/            # Tauri 2 desktop shell / tray / signed updater
-  app/ui/                   # WebView presentation only
+    client-app-desktop/    # egui/eframe (glow) desktop UI binary (aiagent.exe); Windows builds depend ONLY on client-device-bridge
+    client-app-web/        # WASM web client (zero Windows device crate dependency)
+    client-app-android/    # Android JNI client (zero Windows device crate dependency)
+    client-app-ios/        # iOS C-FFI client (zero Windows device crate dependency)
+    ...                    # shared client-core, client-runtime, client-transport, client-theme, etc.
+  windows/
+    device-service/        # per-user Local Device Agent binary (aiagent-device.exe)
+    device-core/           # enrollment, DPAPI/keystore secrets, policy, durable SQLite journal
+    device-exec/           # native execution engine
+    device-drivers/        # Cua/local device drivers & authority gate
+    device-transport/      # TLS WSS transport
+    device-ipc/            # owner-SID Named Pipe IPC protocol (IPC_PROTOCOL_VERSION = 1)
+    client-device-bridge/  # thin GUI-side IPC bridge (zero execution-engine or rusqlite dependencies)
+    packaging/             # unified portable ZIP (aiagent-windows-<arch>.zip) & per-user install-user.ps1 / uninstall-user.ps1
 ```
 
 - Windows: ログイン済みユーザーのper-user agent（Startup/トレイ）。Session 0のsystem serviceでマウスを動かさない。GUI操作にはinteractive sessionが必要。端末ロック、UAC secure desktop、RDP切断、権限不足は`DEVICE_NOT_INTERACTIVE`等で拒否。
 - macOS: 署名された責任元アプリからembedded daemonを直接起動し、Accessibility/Screen RecordingのTCC権限を明示取得。LaunchServicesによる不適切な再起動や独立daemonへの権限の横流しをしない。権限未許可ではfail closed。
 - Linux: X11/XWayland/Wayland compositorの対応可否を実測し、未対応操作は`UNSUPPORTED_COMPOSITOR`。仮想入力の成功をすべてのWayland環境で保証しない。
-- アプリ側WebViewにはデバイス秘密鍵、任意ローカルファイル、Shell、MCP/CDPポートを渡さない。TauriのcapabilityはUI露出抑制に使い、**Rust handler自身の認可**も必ず行う。
+- GUIプロセス（`aiagent.exe`）にはデバイス秘密鍵、SQLiteジャーナル、実行エンジン、任意ローカルファイル、Shell、MCP/CDPポートを直接リンク・露出しない。`client/scripts/verify-platform-isolation.py` でGUI側が `client-device-bridge` と `aiagent-device-ipc` のみに依存することをCIで強制し、**Device Agent側（`aiagent-device.exe`）の認可**を必ず行う。
 - ローカルUIを閉じてもトレイ常駐設定時はDevice Agentが稼働可能。ただしOSログアウト・画面ロック後のGUI操作は許可しない。終了・緊急停止・ユーザーの入力はAIの継続より優先。
-- Rust AgentとTauri UIを別プロセス化する案を第一候補とし、IPCはWindows owner SID限定Named Pipe / Unix mode 0600 UDS。ユーザー別1 agent、同一画面1 controllerの排他Lease。
+- Rust Device Agent（`aiagent-device.exe`）とRust/egui Desktop UI（`aiagent.exe`）を別プロセスとし、IPCはWindows owner SID限定Named Pipe（`aiagent-device-ipc`、loopback HTTP/TCP不使用）。ユーザー別1 agent、同一画面1 controllerの排他Lease。
 
 ## 4. Device Enrollment、資格情報、接続
 
@@ -214,7 +217,7 @@ GUI操作とビルドは独立したAdapter/Policy境界とする。
 
 ## 11. UXとプライバシー
 
-Tauri UI: 初回pairing、接続状態、登録済みデバイス、許可中のアプリ/サイト/Workspace、動作中Runと現在の操作、短命の承認ダイアログ、操作停止、Cloud側のDevice Revoke、ログインユーザーの明示切替。
+Rust/egui Desktop UI（`aiagent.exe`）: 初回pairing、接続状態、登録済みデバイス、許可中のアプリ/サイト/Workspace、動作中Runと現在の操作、短命の承認ダイアログ、操作停止、Cloud側のDevice Revoke、ログインユーザーの明示切替。
 
 - `観測`と`操作`と`外部転送`は別Consent。PC画面は初期状態で共有しない。ローカルスクリーンショットをCloudへ送るには明示された対象window・時間・目的・redactionの確認。秘密を確実に除去できない画面は全面遮断。
 - キャプチャした静止画・アクセシビリティtree・ブラウザDOMの長期保存はオプトイン別契約。生データをDevice Agentの診断ファイルへ残さない。Clipboardを介する入力は元の内容を復元できない場合があり、標準手段にしない。
@@ -222,7 +225,7 @@ Tauri UI: 初回pairing、接続状態、登録済みデバイス、許可中の
 
 ## 12. リリース・ライセンス・依存
 
-- Rustクライアントは署名済みインストーラ、Tauri更新署名、SBOM、アーキ別成果物（Windows x86_64を初期対象）、署名とSHA-256を検証したCuaバイナリを別管理。Cua DriverのMIT部分とoptional perception等の非MIT部分を区別する。後者は初版に含めない。
+- Rustクライアントは統合Windowsポータブルパッケージ（`client/windows/packaging/package-unified-windows.ps1` による `aiagent-windows-<arch>.zip`: `aiagent.exe` + `aiagent-device.exe` + `manifest.json` + CycloneDX 1.5 SBOM + `SHA256SUMS.txt` + per-user `install-user.ps1`/`uninstall-user.ps1`）、署名ステータス明示（未署名時は `SIGNING_STATUS=UNSIGNED_LOCAL_TEST_ONLY`）、署名とSHA-256を検証したCuaバイナリを別管理。Cua DriverのMIT部分とoptional perception等の非MIT部分を区別する。後者は初版に含めない。
 - Cua公式CLI/SDKのversion・MCP tool schema・起動引数・TCC帰属は固定した版でWindows実機/ macOS実機に対して確認。forkから自動ビルド/配布するならLICENSE/NOTICE、第三者ライセンスを監査。
 - BrowserMCPはApache-2.0。フォーク配布時には名称・アイコン・ライセンスと変更履歴を別管理。追加sidecarの依存更新はCua更新とは独立。
 - 初版の対応範囲はWindows 11 user-session + Cua。Linux/macOS、Chrome、Build、Androidは順次拡張。未対応機能をUIで有効なボタンとして表示しない。
@@ -232,7 +235,7 @@ Tauri UI: 初回pairing、接続状態、登録済みデバイス、許可中の
 | Stage | Delivery | Exit gate |
 |---|---|---|
 | LDC-0 | 本設計/ADR/契約とThreat Model合意 | ownerレビュー、PR #82契約とのdiff解消 |
-| LDC-1 | Rust Agent + Tauri pairing/status/Stop、Mock Device Gateway | device cross-owner denial、revoke/restore epoch、TLS/reconnect負試験 |
+| LDC-1 | Rust Agent (`aiagent-device.exe`) + egui Desktop UI (`aiagent.exe`) pairing/status/Stop、Mock Device Gateway | device cross-owner denial、revoke/restore epoch、TLS/reconnect負試験 |
 | LDC-2 | Cua MCP Adapter、Windows 11でRead-only window inspection | Cua版/Tool schema固定、no raw MCP、local policy refusal |
 | LDC-3 | 特定ウィンドウの許可付きclick/type/scroll | foreground/background排他、Stop、unknown副作用 |
 | LDC-4 | Device Gateway ↔ Tool Gateway/Sentinel/ledger E2E | 本番同等トポロジーでadmitted intentからreceiptまでの証跡 |
@@ -270,7 +273,7 @@ LDC-1〜4が揃うまで、ユーザーの実PCに対する本番無人操作を
 
 - Cua: [driver README](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md)、[SDK Cargo.toml](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/crates/cua-driver-sdk/Cargo.toml)（`publish = false`）、[Windows delivery](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/crates/platform-windows/src/input/delivery.rs)、[Windows click](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs)、[Authorization](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs)、[macOS embedding](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/Skills/cua-driver/EMBEDDING.md)。
 - BrowserMCP: [Relay](https://github.com/BrowserMCP/mcp/blob/main/packages/mcp/src/relay/server.ts)、[CDP policy](https://github.com/BrowserMCP/mcp/blob/main/packages/extension-core/src/background/cdp-policy.ts)、[pairing](https://github.com/BrowserMCP/mcp/blob/main/packages/extension-core/src/background/pairing.ts)、[command engine](https://github.com/BrowserMCP/mcp/blob/main/packages/mcp/src/commands/engine.ts)。
-- Tauri 2: [capabilities](https://tauri.app/security/capabilities/)はWebViewに権限を絞るが、Rust handlerの安全性そのものを証明しない。
+- プロセス分離（旧Tauri 2 WebView廃止）: GUI（`aiagent.exe`）とDevice Agent（`aiagent-device.exe`）をNamed Pipe IPCで分離し、Agent側のハンドラ認可を独立検証する。
 - Microsoft UFO³: [device connection](https://github.com/microsoft/UFO/blob/main/galaxy/client/components/connection_manager.py)、[Android MCP](https://github.com/microsoft/UFO/blob/main/ufo/client/mcp/http_servers/mobile_mcp_server.py)。Device Gatewayを直接移植せずプロトコル・故障モードを参考にする。
 - ライセンス・CLI/API・Platformサポートは実装時点で再監査。READMEや計画書にある機能を動作実証済みと混同しない。
 
@@ -278,7 +281,7 @@ LDC-1〜4が揃うまで、ユーザーの実PCに対する本番無人操作を
 
 1. CHAT_00: ADR-041（PC側RustはBackend言語変更ではない）承認。
 2. CHAT_01/03/09/10: DeviceIdentity・ActionGrant・Receipt・Operation risk class・DB/RLS・Sentinel配送の共有契約確定。PR #82のheadに合わせ、実装前にschema/migration差分を再検証。
-3. CHAT_04/08: ローカルChromeとサーバーBrowserの別resource型、Tauri権限UI、観測の秘密判定。
+3. CHAT_04/08: ローカルChromeとサーバーBrowserの別resource型、Rust/egui Desktop権限UI、観測の秘密判定。
 4. CHAT_05/16: Build recipeと実機ADB/iOSの隔離・署名鍵の扱いを決定。
 5. CHAT_11: LDC-T01..16をWindows/macOS/Linux実機で実測し、`DESIGNED`から`TESTED`へ更新。
 
@@ -301,7 +304,7 @@ LDC-1〜4が揃うまで、ユーザーの実PCに対する本番無人操作を
 ### 17.1 公開能力とUI原則
 
 - クラウド接続なしでもローカルで「登録済みProject一覧・SDK検出結果・範囲選択の未送信Preview」を表示できる。**Cloud推論が必要な操作をOffline中に無断実行しない**。
-- Tauri UIのトップには`現在の実行先（Local/Cloud）`・対象PC・対象Project・共有する情報の種類・現在のRun・承認待ち・停止を表示。
+- Rust/egui Desktop UIのトップには`現在の実行先（Local/Cloud）`・対象PC・対象Project・共有する情報の種類・現在のRun・承認待ち・停止を表示。
 - 自動判定が不可能な場合は不確実な状態を明示し、推測でPCを選んだり許可を拡張したりしない。費用削減や速度最適化は承認・機密境界より優先しない。
 
 ## 18. LDC-F01 — Local/Cloud自動振り分け
@@ -364,7 +367,7 @@ Cloud側`PlacementPlannerPort`は各Task Stepの実行先を**候補として選
 
 ### 19.3 UX・競合
 
-Tauriの「このTaskを別PCで続ける」からBの候補（オンライン、必要Toolchain、SDK、接続端末、必要Artifactの有無）を表示。`引き継ぐ: Task/Commit/テスト証跡`、`引き継がない: ログイン状態/USB/実行中プロセス`を明示。`移動先での再承認待ち`を正規状態にする。複数PCが同時に「引き継ぎ」を要求した場合はCloud CASの勝者一台だけがActive。PC Aへの復帰も同じHandoff手順を行う。
+Desktop UIの「このTaskを別PCで続ける」からBの候補（オンライン、必要Toolchain、SDK、接続端末、必要Artifactの有無）を表示。`引き継ぐ: Task/Commit/テスト証跡`、`引き継がない: ログイン状態/USB/実行中プロセス`を明示。`移動先での再承認待ち`を正規状態にする。複数PCが同時に「引き継ぎ」を要求した場合はCloud CASの勝者一台だけがActive。PC Aへの復帰も同じHandoff手順を行う。
 
 ## 20. LDC-F03 — ローカルプロジェクト自動認識
 
@@ -380,7 +383,7 @@ Tauriの「このTaskを別PCで続ける」からBの候補（オンライン�
 - 接続端末: ADBは権限付きProbeだけでUSB機種/serialを最小表示。OSやADBが拒否した場合は`UNKNOWN_DEVICE_ACCESS`。機器固有ID・ユーザー保存データをCloudへ無条件に転送しない。
 - Repo Identity: Projectの正本は既存DEV-01 ProjectRef。PC間の一致候補には認証済みGit provider repo ID、git remote/commit SHA、workspace manifest digestを利用し、絶対パス・同じディレクトリ名・ユーザーの自己申告だけで同一Projectと判定しない。ローカル`bindingId`はDevice毎に別。
 - symlink/junction/reparse pointを解決して許可rootを逸脱しない。見つけたProjectのREADME/コメント/Gradle Script等は**非信頼データ**であり、AI Toolの許可やCloudへの送信命令を含んでも実行しない。
-- 検出結果は`pathless summary`（Project候補、framework、Git snapshot、SDK適合、available test adapters、observedAt、probeResult、warnings）をTauri UIへ表示。Cloudへの同期はプロジェクトを選んだ時点で`metadata-only`を既定とし、詳細内容送信は別許可。
+- 検出結果は`pathless summary`（Project候補、framework、Git snapshot、SDK適合、available test adapters、observedAt、probeResult、warnings）をDesktop UIへ表示。Cloudへの同期はプロジェクトを選んだ時点で`metadata-only`を既定とし、詳細内容送信は別許可。
 
 ### 20.2 Capability Discovery → Tool Suggestion
 
@@ -401,7 +404,7 @@ Tauriの「このTaskを別PCで続ける」からBの候補（オンライン�
 
 ### 21.1 ユーザー体験と安全境界
 
-1. ショートカットまたはTauriの「ここを修正」から**一時的な範囲選択Overlay**を表示。ユーザーがウィンドウ/モニターと領域を選び、「何がおかしいか」をテキスト（任意で声入力）で説明。
+1. ショートカットまたはDesktop UIの「ここを修正」から**一時的な範囲選択Overlay**を表示。ユーザーがウィンドウ/モニターと領域を選び、「何がおかしいか」をテキスト（任意で声入力）で説明。
 2. Rust Agentは選択されたWindow/ROIを識別し、**意図的に選択した範囲の画像と最小化された情報だけを永続化・Cloud送信の候補にする**。OS APIが一時的にWindow全体のFrame Bufferを取得することはあり得るため、「OS内部でも選択範囲以外を一切読まない」とは保証しない。全FrameはLocal processの短命メモリに保持し、ROI抽出後ただちに破棄して他のプロセス・ログ・ディスクへ残さない。初期Capture段階ではCuaの`get_window_state`を呼ぶなら必ず`include_screenshot: false`、`get_desktop_state`は禁止。**UIA treeにもROI外の文字列が含まれ得る**ため初期段階では取得しないか、利用者の別同意後に空間bboxと要素属性を検証してROI内の必要な項目のみ抽出・Local Filteringし、生のTreeをCloudに送らない。Secure desktop、password manager、credential dialog、機密画面、不明感度は全面遮断。オーバーレイ全画面のスキャン・自動常時録画はしない。
 3. 画像とユーザーの意図をローカルPreviewで確認。Cloudへ送るデータ（crop、説明、OCR、必要なログ）と保持期間を表示し、**送信前に明示承認**。Previewは**redaction/encoding後の実際の送信予定バイト列**から表示し、`consentPayloadSha256`（画像+OCR+個別添付Manifestのcanonical byte digest、owner/task/privacy revision/送信先/期限）を保存。Upload時に完全一致するDigest・添付件数/サイズ・Policy・Ownerを再検証し、再Capture/再OCR/再Encode等で1 byteでも変化したら承認を失効し新しいPreviewを提示。Stream途中で同意取消しなら中断し、未送信を「送信済み」としない。画像を端末内でしか扱わない「添付しない」選択も可。
 4. LDC-F03から対象Project候補を提示。Windowプロセス名/タイトルだけで自動結び付けず、Project Binding・起動プロセス/preview session・source Sha/署名等の根拠を確認。曖昧ならユーザーが選ぶ。
@@ -410,7 +413,7 @@ Tauriの「このTaskを別PCで続ける」からBの候補（オンライン�
 7. LDC-F01がBuildを適正配置。Localが適する場合も**未信頼build.rs/Gradle scriptsは隔離**。必要なAPK/バイナリは署名・ハッシュ検証後、ユーザーが許可したADB serial/package（または別OSのテストRunner）だけに配布。
 8. Cua/BrowserMCP/ADBで元の再現操作を**権限とデバイスleaseの範囲内**で再実行。テスト前後に対象process/window/package/revisionの一致を確認。GUI操作が許可されない場合は実行不能を明示。
 9. 元の失敗recipe・同じinputで修正後のテストを行い、スクショのROI比較（DPI/解像度/色/環境を正規化）、UIA tree/DOMの意味検査、Console/Network/ADB logs、回帰テストを照合。同じ問題が消えても他の必須テストが未実施なら`PARTIAL`。最新source SHAとbuild artifact digestに結合した証拠が揃ったときだけ`FIXED_VERIFIED`。
-10. TauriのDebug Studioで、赤枠の元画像・再現手順・変更diff・修正後画像・実機結果・検証できなかった項目を表示。「適用/PR作成/再試行」は既存Git/Tool Gatewayの個別許可を利用。**本番公開/外部送信/アプリ削除/本番データ破壊の許可を自動付与しない**。
+10. Desktop UIのDebug Studioで、赤枠の元画像・再現手順・変更diff・修正後画像・実機結果・検証できなかった項目を表示。「適用/PR作成/再試行」は既存Git/Tool Gatewayの個別許可を利用。**本番公開/外部送信/アプリ削除/本番データ破壊の許可を自動付与しない**。
 
 ### 21.2 画像座標と再現の厳格な扱い
 
@@ -434,7 +437,7 @@ Tauriの「このTaskを別PCで続ける」からBの候補（オンライン�
 
 ### 21.4 GUIの提案
 
-`Bug Capture Overlay`（赤枠/範囲/説明/送信内容確認）、`Project Link Panel`（候補Project・SDK/ADB能力）、`Task Execution Map`（Local/Cloud/実行先PC・費用理由）、`Debug Studio`（before/after、再現、修正diff、実機ログ、認可、再開/停止）、`Handoff Picker`（次のPC、未移送状態警告）。Tauri側でプロジェクト選択・送信・実行を承認し、Cloud UIの`Observe-only`をローカルデスクトップ操作の許可に変換しない。
+`Bug Capture Overlay`（赤枠/範囲/説明/送信内容確認）、`Project Link Panel`（候補Project・SDK/ADB能力）、`Task Execution Map`（Local/Cloud/実行先PC・費用理由）、`Debug Studio`（before/after、再現、修正diff、実機ログ、認可、再開/停止）、`Handoff Picker`（次のPC、未移送状態警告）。Desktop UI側でプロジェクト選択・送信・実行を承認し、Cloud UIの`Observe-only`をローカルデスクトップ操作の許可に変換しない。
 
 ## 22. 追加REQ / TEST / 受入・実装計画
 
@@ -469,14 +472,14 @@ Tauriの「このTaskを別PCで続ける」からBの候補（オンライン�
 
 **実装の独立スライス（元のLDC-0..6に追加）**
 
-1. **LDC-2A: Scoped Project Discovery** — Rust read-only Probe + Tauri候補一覧。Node/SDK/ADB検出は許可後。Read-onlyで先行可能。
+1. **LDC-2A: Scoped Project Discovery** — Rust read-only Probe + Desktop UI候補一覧。Node/SDK/ADB検出は許可後。Read-onlyで先行可能。
 2. **LDC-2B: Placement Planner** — Cloud Python側の能力照合とLocal/OCR PoC。実行先候補を示すだけでTool Grant発行しない。
 3. **LDC-3A: User Region Capture** — Windows選択Overlayと高DPI座標・ローカル赤枠/Mask、送信同意ダイアログ。初めは画像のCloud送信なし。
 4. **LDC-4A: Cross-device Handoff** — Cloud Task/Run HEAD/Device Lease/Artifactの連携をLDC-4完了後に実装。UI操作中のlive transferは禁止。
 5. **LDC-5A: Debug-to-Device Loop** — DEV-06/12の再現とLDC-F04の範囲選択、Build/ADB Adapterを縦につなぎ、元SHA失敗→新SHA成功を検証。実AndroidとChromeの各権限は個別に導入。
 6. **LDC-6A: Regression and rollout** — 他PC/OS、高DPI、Task移動競合、USB切断、メモリ圧、偽Toolchain、機密画面の故障注入を実測。段階的にenable。
 
-**新しい正本/API/DBの所有者**: CHAT_01が`CapabilitySnapshot/PlacementPlan/DeviceClaim/ScreenRegionIssue`型、CHAT_02/03がPlacement admission・handoff fence・Effect Ledger、CHAT_09がLocalPolicy・画面/ファイル送信・elevation禁止、CHAT_10がDevice Claim CAS・Artifact retention、CHAT_08がTauri/Cloud UI、CHAT_05/16がBuild/ADB Recipe、CHAT_11がTest/SCの正本を審査する。これらは本PR内で**契約案に留め、未承認Schema/テーブル/エンドポイントを実装済みと主張しない**。
+**新しい正本/API/DBの所有者**: CHAT_01が`CapabilitySnapshot/PlacementPlan/DeviceClaim/ScreenRegionIssue`型、CHAT_02/03がPlacement admission・handoff fence・Effect Ledger、CHAT_09がLocalPolicy・画面/ファイル送信・elevation禁止、CHAT_10がDevice Claim CAS・Artifact retention、CHAT_08がDesktop/Cloud UI、CHAT_05/16がBuild/ADB Recipe、CHAT_11がTest/SCの正本を審査する。これらは本PR内で**契約案に留め、未承認Schema/テーブル/エンドポイントを実装済みと主張しない**。
 
 ## 23. PR #83 監査指摘の対処追跡（2026-11-10）
 

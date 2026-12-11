@@ -37,7 +37,7 @@ sudo sh deploy/scripts/gen-secrets.sh
 ./deploy/scripts/aiagent-ops --profile development stop --project aiagentdev --drain-seconds 30
 ```
 
-> Note: `docker compose -p aiagentdev -f deploy/compose/compose.yaml -f deploy/compose/compose.dev.yaml up -d --wait` を直接使う場合でも、`client-ui-rs/dist/rust-web` がビルド済みなら `api` が `http://127.0.0.1:8080/` で Rust/WASM Web UI をデフォルト配信する（React UI は廃止済み）。永続ボリューム (`pgdata`, `aiagent-memory-tombstones`) を残すため `down -v` は使わない。
+> Note: `docker compose -p aiagentdev -f deploy/compose/compose.yaml -f deploy/compose/compose.dev.yaml up -d --wait` を直接使う場合でも、`client/dist/rust-web` がビルド済みなら `api` が `http://127.0.0.1:8080/` で Rust/WASM Web UI をデフォルト配信する（React UI は廃止済み）。永続ボリューム (`pgdata`, `aiagent-memory-tombstones`) を残すため `down -v` は使わない。
 
 ### B. 本番環境（Ubuntu Server 2VM KVM — 実機ゲートあり）
 

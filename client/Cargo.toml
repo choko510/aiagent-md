@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    # Cross-platform Rust UI & shared runtime crates
+    "crates/client-ui-model",
+    "crates/client-theme",
+    "crates/client-core",
+    "crates/client-view-model",
+    "crates/client-render-egui",
+    "crates/client-transport",
+    "crates/client-runtime",
+    "crates/client-app-desktop",
+    "crates/client-app-web",
+    "crates/client-mobile-shell",
+    "crates/client-app-android",
+    "crates/client-app-ios",
+    # Windows-only Local Device Agent & IPC crates
+    # NOTE: Non-Windows product builds MUST NOT select or depend on these crates.
+    "windows/device-core",
+    "windows/device-exec",
+    "windows/device-transport",
+    "windows/device-drivers",
+    "windows/device-service",
+    "windows/device-ipc",
+    "windows/client-device-bridge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
+
+# Release size & link-time optimization across Web WASM, Desktop, Android, iOS, and Windows Agent.
+# Note: default `panic = "unwind"` is intentionally preserved so JNI/C-FFI `catch_unwind`
+# boundaries remain active and safe.
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

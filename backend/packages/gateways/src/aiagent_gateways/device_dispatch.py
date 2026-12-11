@@ -1,7 +1,7 @@
 """Authenticated device action grant/permit signing and active WSS dispatch bridge.
 
 Signatures use Ed25519 with domain `DRIVER_AUTHORITY_DOMAIN` matching
-`device-client/crates/device-drivers/src/authority_gate.rs`.
+`client/windows/device-drivers/src/authority_gate.rs`.
 """
 
 from __future__ import annotations
