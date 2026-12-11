@@ -42,7 +42,7 @@ mod windows_real_process_e2e {
     struct RealProcessTestEnv {
         _lock: MutexGuard<'static, ()>,
         temp_dir: PathBuf,
-        cleanup_scope: String,
+        cleanup_scopes: Vec<String>,
     }
 
     impl RealProcessTestEnv {
@@ -74,18 +74,26 @@ mod windows_real_process_e2e {
             Self {
                 _lock: lock,
                 temp_dir,
-                cleanup_scope: String::new(),
+                cleanup_scopes: vec![String::new()],
             }
         }
 
         fn set_cleanup_scope(&mut self, scope: impl Into<String>) {
-            self.cleanup_scope = scope.into();
+            let scope = scope.into();
+            if !self.cleanup_scopes.iter().any(|s| s == &scope) {
+                self.cleanup_scopes.push(scope);
+            }
         }
     }
 
     impl Drop for RealProcessTestEnv {
         fn drop(&mut self) {
-            ensure_no_stray_daemon(&self.cleanup_scope);
+            for scope in self.cleanup_scopes.iter().rev() {
+                if WindowsDeviceBridgeWorker::is_local_daemon_pipe_absent() {
+                    break;
+                }
+                ensure_no_stray_daemon(scope);
+            }
             // SAFETY: Serialized by `PIPE_TEST_MUTEX`; restoring env vars on test teardown.
             unsafe {
                 std::env::remove_var("AIAGENT_DEVICE_JOURNAL_PATH");
@@ -617,7 +625,11 @@ mod windows_real_process_e2e {
             .expect("launch Unified agent");
         wait_until_panel_connected(&mut panel, &ctx, CONNECT_TIMEOUT);
 
-        // Bind daemon to Account A.
+        // Bind UI identity & daemon to Account A.
+        panel.sync_ui_identity(
+            Some(scope_a.to_string()),
+            Some("https://spaces.example.com".to_string()),
+        );
         env.set_cleanup_scope(scope_a);
         panel
             .apply_local_action(DevicePanelAction::SwitchAccountScope {
@@ -652,13 +664,13 @@ mod windows_real_process_e2e {
             "mismatched scope_b must be rejected while scope_a is active"
         );
 
-        // Switch daemon to Account B.
+        // Switch UI identity & daemon to Account B (clears stale owner projection and
+        // dispatches SwitchAccountScope through the real product sync_ui_identity path).
         env.set_cleanup_scope(scope_b);
-        panel
-            .apply_local_action(DevicePanelAction::SwitchAccountScope {
-                account_scope: scope_b.to_string(),
-            })
-            .expect("SwitchAccountScope -> scope_b");
+        panel.sync_ui_identity(
+            Some(scope_b.to_string()),
+            Some("https://spaces.example.com".to_string()),
+        );
         wait_until_pending_action_cleared(&mut panel, &ctx, CONNECT_TIMEOUT);
         assert!(
             panel.inline_error_message.is_none(),

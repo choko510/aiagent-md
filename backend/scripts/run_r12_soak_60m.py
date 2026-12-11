@@ -818,7 +818,11 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                     # Submit a real task so /v1/tasks/{task_id}/events/stream emits domain_events SSE frames
                     r_task = await http_client.post(
                         "/v1/tasks",
-                        json={"goal": f"R12-06 SSE probe cycle={cycle_idx}", "model": "fake-gateway"},
+                        json={
+                            "schemaVersion": "1.0",
+                            "goal": f"R12-06 SSE probe cycle={cycle_idx}",
+                            "model": "fake-gateway",
+                        },
                         headers={"X-CSRF-Token": csrf_token},
                     )
                     if r_task.status_code not in (200, 201):
@@ -856,6 +860,17 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                         raise RuntimeError(
                             f"SSE initial stream yielded non-integer event id {cycle_last_id!r} on cycle {cycle_idx}"
                         ) from exc
+
+                    # Emit a subsequent domain_event (run.state_changed) so Last-Event-ID resumption
+                    # receives a strictly newer delivery_offset and the probe task terminates cleanly.
+                    r_cancel = await http_client.post(
+                        f"/v1/tasks/{task_id}/cancel",
+                        headers={"X-CSRF-Token": csrf_token},
+                    )
+                    if r_cancel.status_code not in (200, 201):
+                        raise RuntimeError(
+                            f"SSE probe task cancel failed: {r_cancel.status_code} {r_cancel.text[:160]}"
+                        )
 
                     # 2nd connection: reconnect with Last-Event-ID to verify resumable SSE stream
                     reconn_events = 0
