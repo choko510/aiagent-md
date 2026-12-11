@@ -372,6 +372,10 @@ class DockerAsrProductE2ERunner:
             self.secrets_dir / "mmi_artifact_keys",
             json.dumps({"active": "mmi-1", "keys": {"mmi-1": mmi_key}}),
         )
+        _write_secret(
+            self.secrets_dir / "browser_storage_keys",
+            json.dumps({"active": "v1", "keys": {"v1": secrets.token_hex(32)}}),
+        )
         _generate_signed_attestation(self.att_dir, self.secrets_dir)
 
         # Ensure SHA-256 verified models in model_cache_dir using aiagent/asr image
@@ -634,6 +638,8 @@ class DockerAsrProductE2ERunner:
                 f"{self.secrets_dir / 'api_asr_rpc_key'}:/run/secrets/api_asr_rpc_key:ro",
                 "-v",
                 f"{self.secrets_dir / 'mmi_artifact_keys'}:/run/secrets/mmi_artifact_keys:ro",
+                "-v",
+                f"{self.secrets_dir / 'browser_storage_keys'}:/run/secrets/browser_storage_keys:ro",
                 "-e",
                 "AIAGENT_PROFILE=production",
                 "-e",
@@ -668,6 +674,8 @@ class DockerAsrProductE2ERunner:
                 "AIAGENT_API_ASR_RPC_KEY_FILE=/run/secrets/api_asr_rpc_key",
                 "-e",
                 "AIAGENT_MMI_ARTIFACT_KEYS_FILE=/run/secrets/mmi_artifact_keys",
+                "-e",
+                "AIAGENT_BROWSER_STORAGE_KEYS_FILE=/run/secrets/browser_storage_keys",
                 "-e",
                 "AIAGENT_MMI_BLOB_ROOT=/var/lib/aiagent/mmi-blobs",
                 self._img("api"),
