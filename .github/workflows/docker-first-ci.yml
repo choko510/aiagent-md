@@ -223,8 +223,9 @@ jobs:
           docker run --rm \
             -v /tmp/asr-model-cache:/var/lib/aiagent/asr-models:rw \
             --entrypoint python aiagent/asr:ci -c "
+          from pathlib import Path
           from aiagent_multimodal.asr.model_manager import AsrModelManager
-          mgr = AsrModelManager('/var/lib/aiagent/asr-models', offline_mode=False)
+          mgr = AsrModelManager(Path('/var/lib/aiagent/asr-models'), offline_mode=False)
           for mid in ('kanaria-v1.0-int8', 'silero-vad-v6.3'):
               mgr.ensure_model(mid)
               ver = mgr.verify_model(mid, check_hashes=True)

@@ -369,13 +369,16 @@ class DockerAsrProductE2ERunner:
                 "python",
                 self._img("asr"),
                 "-c",
-                (
-                    "from aiagent_multimodal.asr.model_manager import AsrModelManager; "
-                    "mgr = AsrModelManager('/var/lib/aiagent/asr-models', offline_mode=False); "
-                    "for mid in ('kanaria-v1.0-int8', 'silero-vad-v6.3'): "
-                    "    mgr.ensure_model(mid); "
-                    "    v = mgr.verify_model(mid, check_hashes=True); "
-                    "    assert v.is_valid, f'{mid} invalid: {v}'"
+                "\n".join(
+                    [
+                        "from pathlib import Path",
+                        "from aiagent_multimodal.asr.model_manager import AsrModelManager",
+                        "mgr = AsrModelManager(Path('/var/lib/aiagent/asr-models'), offline_mode=False)",
+                        "for mid in ('kanaria-v1.0-int8', 'silero-vad-v6.3'):",
+                        "    mgr.ensure_model(mid)",
+                        "    v = mgr.verify_model(mid, check_hashes=True)",
+                        "    assert v.is_valid, f'{mid} invalid: {v}'",
+                    ]
                 ),
             ],
             timeout_s=600,
