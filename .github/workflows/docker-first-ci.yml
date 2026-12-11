@@ -424,6 +424,10 @@ jobs:
           name: r12-docker-asr-product-e2e-evidence
           path: /tmp/r12-docker-asr-product-e2e.json
           if-no-files-found: warn
+      - name: Dump ASR worker logs on failure
+        if: failure()
+        run: |
+          docker logs --tail 100 asr-e2e-worker 2>&1 || true
       - name: Cleanup ASR E2E containers and network
         if: always()
         run: |

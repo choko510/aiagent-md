@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -8,6 +9,7 @@ import os
 import shutil
 import socket
 import ssl
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -433,12 +435,26 @@ class AsrModelManager:
                 self._model_locks[model_id] = lock
             return lock
 
+    def _open_model_lock_file(self, model_id: str) -> Any:
+        try:
+            locks_dir = _safe_join(self._cache_dir, ".locks")
+            locks_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = _safe_join(locks_dir, f"{model_id}.lock")
+            return lock_file.open("a+b")
+        except OSError as exc:
+            if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+                raise
+            # Support read-only model volume mounts (e.g. :ro in hardened Docker containers)
+            cache_digest = hashlib.sha256(str(self._cache_dir).encode("utf-8")).hexdigest()[:16]
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            fallback_dir = Path(tempfile.gettempdir()) / f"aiagent-asr-model-locks-{uid}" / cache_digest
+            fallback_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fallback_lock = _safe_join(fallback_dir, f"{model_id}.lock")
+            return fallback_lock.open("a+b")
+
     @contextmanager
     def _model_lock(self, model_id: str) -> Iterator[None]:
         thread_lock = self._get_thread_lock(model_id)
-        locks_dir = _safe_join(self._cache_dir, ".locks")
-        locks_dir.mkdir(parents=True, exist_ok=True)
-        lock_file = _safe_join(locks_dir, f"{model_id}.lock")
 
         with thread_lock:
             depth = self._lock_depths.get(model_id, 0)
@@ -447,7 +463,7 @@ class AsrModelManager:
                 if depth > 0:
                     yield
                 else:
-                    with lock_file.open("a+b") as fd:
+                    with self._open_model_lock_file(model_id) as fd:
                         fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
                         try:
                             yield

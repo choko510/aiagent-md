@@ -3017,3 +3017,38 @@ class TestR12ProductionHardening:
                 await worker._rpc_submit_job("api", {"upload_id": uid, "tenant_id": "tenant-a", "user_id": "user-a"})
 
         asyncio.run(_verify_worker())
+    def test_r12_model_manager_supports_readonly_cache_dir(self, tmp_path: Path) -> None:
+        """Hardened Docker containers mount /var/lib/aiagent/asr-models:ro; _model_lock must fall back cleanly."""
+        cache_dir = tmp_path / "ro-models"
+        model_dir = cache_dir / "dummy-ro-model"
+        model_dir.mkdir(parents=True)
+        payload = b"dummy-onnx-weights"
+        weight = model_dir / "model.onnx"
+        weight.write_bytes(payload)
+
+        from aiagent_multimodal.asr.model_manager import ModelFileSpec, ModelManifest, compute_sha256
+
+        manifest = ModelManifest(
+            model_id="dummy-ro-model",
+            repo_id="example/dummy-ro-model",
+            revision="1.0",
+            precision=None,
+            license="Apache-2.0",
+            files=(
+                ModelFileSpec(
+                    filename="model.onnx",
+                    url="https://huggingface.co/example/model.onnx",
+                    size_bytes=len(payload),
+                    sha256=compute_sha256(weight),
+                ),
+            ),
+        )
+        # Remove write bits on cache_dir to simulate a read-only bind mount
+        cache_dir.chmod(0o555)
+        try:
+            mgr = AsrModelManager(cache_dir, offline_mode=True, manifests={"dummy-ro-model": manifest})
+            resolved = mgr.ensure_model("dummy-ro-model")
+            assert resolved == model_dir
+            assert mgr.verify_model("dummy-ro-model", check_hashes=True).is_valid
+        finally:
+            cache_dir.chmod(0o755)
