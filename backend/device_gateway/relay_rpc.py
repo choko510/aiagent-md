@@ -275,6 +275,7 @@ def build_device_relay_server(
     registry: Any,
     *,
     allowed_uids: dict[str, set[int]] | None = None,
+    attestation_guard: Any = None,
 ) -> Any:
     """Create the authenticated HMAC RPC server wrapping an active WSS `ActiveDeviceRegistry`."""
     for name, k in keys.items():
@@ -289,6 +290,10 @@ def build_device_relay_server(
 
     async def dispatch(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         del caller
+        if attestation_guard is not None:
+            att_res = attestation_guard.check()
+            if not att_res.ok:
+                return {"outcome": "REJECTED_PRE_SEND", "error": f"ATTESTATION_INVALID:{att_res.reason}"[:120]}
         tenant_id = _require_non_empty_str(body, "tenantId")
         owner_user_id = _require_non_empty_str(body, "ownerUserId")
         device_id = _require_non_empty_str(body, "deviceId")
@@ -320,6 +325,10 @@ def build_device_relay_server(
 
     async def lookup_receipt(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         del caller
+        if attestation_guard is not None:
+            att_res = attestation_guard.check()
+            if not att_res.ok:
+                raise _bad_request(f"ATTESTATION_INVALID:{att_res.reason}"[:120])
         tenant_id = _require_non_empty_str(body, "tenantId")
         owner_user_id = _require_non_empty_str(body, "ownerUserId")
         device_id = _require_non_empty_str(body, "deviceId")

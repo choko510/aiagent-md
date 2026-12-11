@@ -381,6 +381,10 @@ if [ "$(id -u)" = "0" ]; then
     chown 0:0 "$D/attestation_signing_key"
     chmod 0600 "$D/attestation_signing_key"
   fi
+  if [ -f "$D/cloudflared_tunnel_token" ]; then
+    chown 0:65532 "$D/cloudflared_tunnel_token"
+    chmod 0440 "$D/cloudflared_tunnel_token"
+  fi
   chown 0:"$SERVICE_GID" "$D"
   chmod 0755 "$D"  # traversable for the compose client; the files themselves are 0440
 else
@@ -413,6 +417,11 @@ else
         if [ "$(basename "$f")" = "attestation_signing_key" ]; then
           setfacl -b "$f" 2>/dev/null || true
           chmod 0600 "$f" 2>/dev/null || true
+        elif [ "$(basename "$f")" = "cloudflared_tunnel_token" ]; then
+          setfacl -m "u:0:r,u:65532:r,g:65532:r,o::---" "$f" 2>/dev/null || true
+          if [ -O "$D" ]; then
+            setfacl -m "u:65532:rx,g:65532:rx" "$D" 2>/dev/null || true
+          fi
         else
           setfacl -m "u:0:r,u:${SERVICE_GID}:r,g:${SERVICE_GID}:r,o::---" "$f" 2>/dev/null || true
         fi

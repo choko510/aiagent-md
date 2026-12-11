@@ -1,6 +1,17 @@
-# Optional Cloudflare Named Tunnel Sidecar Overlay (R2-02, R11-04).
-# Default OFF: requires explicit `--profile cloudflare` and `CLOUDFLARED_TUNNEL_TOKEN` secret.
+# Optional Cloudflare Named Tunnel Sidecar Overlay (R2-02, R11-04, HF-01).
+# Default OFF: requires explicit `--profile cloudflare` and `cloudflared_tunnel_token` secret file.
 # NEVER uses ephemeral Quick Tunnels (trycloudflare.com does not support SSE).
+#
+# Distroless & Secret Contract (HF-01):
+# - `cloudflare/cloudflared:2026.11.2` is a multi-arch (amd64/arm64) Distroless image running as
+#   `nonroot` (UID 65532:65532) with official `ENTRYPOINT ["cloudflared", "--no-autoupdate"]`.
+# - Preserves the official Distroless ENTRYPOINT (never assumes `/bin/sh`, `cat`, or `tr`).
+# - Reads the tunnel token exclusively via official `--token-file /run/secrets/cloudflared_tunnel_token`
+#   (never expands the token into CLI arguments or `TUNNEL_TOKEN` environment variables).
+# - Default secret path `./secrets/cloudflared_tunnel_token` resolves relative to the Compose
+#   project directory (`deploy/compose/`), and can be overridden via `AIAGENT_CLOUDFLARED_TOKEN_FILE`.
+# - Host secret file must be readable by UID/GID 65532 (e.g. `chown 0:65532 && chmod 0440` or POSIX ACL
+#   `setfacl -m u:65532:r,g:65532:r,o::---`, never world-readable 0644).
 #
 # Security topology:
 # - `cloudflared` attaches ONLY to the dedicated `ingress_proxy` network at pinned IP 172.30.242.10
@@ -16,11 +27,11 @@
 
 secrets:
   cloudflared_tunnel_token:
-    file: ${AIAGENT_CLOUDFLARED_TOKEN_FILE:-../../compose/secrets/cloudflared_tunnel_token}
+    file: ${AIAGENT_CLOUDFLARED_TOKEN_FILE:-./secrets/cloudflared_tunnel_token}
 
 services:
   cloudflared:
-    image: ${AIAGENT_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.4.0}
+    image: ${AIAGENT_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2026.11.2}
     profiles: ["cloudflare"]
     restart: unless-stopped
     read_only: true
@@ -34,15 +45,13 @@ services:
       edge:
         condition: service_healthy
     secrets: [cloudflared_tunnel_token]
-    entrypoint: ["/bin/sh", "-c"]
     command:
-      - |
-        TOKEN="$$(cat /run/secrets/cloudflared_tunnel_token | tr -d '\r\n')"
-        if [ -z "$$TOKEN" ]; then
-          echo "cloudflared_tunnel_token secret is empty; refusing to start" >&2
-          exit 2
-        fi
-        exec cloudflared tunnel --no-autoupdate --protocol http2 run --token "$$TOKEN"
+      - tunnel
+      - --protocol
+      - http2
+      - run
+      - --token-file
+      - /run/secrets/cloudflared_tunnel_token
     deploy:
       resources:
         limits:

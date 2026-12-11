@@ -1,8 +1,8 @@
-# Optional Device Gateway Production Overlay (R6, R11-01, R11-02).
+# Optional Device Gateway Production Overlay (R6, R11-01, R11-02, HF-02, HF-03).
 # Default OFF: requires explicit `--profile device`, `AIAGENT_DEVICE_ENABLED=1`,
 # `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1`, caller-scoped RPC keys, and Ed25519 control signing key.
 #
-# Secret isolation (R11-02):
+# Secret isolation (R11-02, HF-02):
 # - `device-gateway`: receives ONLY `relay_dsn`, `device_gateway_rpc_keys`, `attestation_verify_key`
 #   (NEVER receives `device_control_signing_key`, `api_dsn`, or `pg_superuser_password`).
 # - `api`: receives ONLY `api_device_rpc_key` (NEVER receives `tool_device_rpc_key` or `device_control_signing_key`).
@@ -34,6 +34,7 @@ services:
       AIAGENT_DEVICE_GATEWAY_ENDPOINT: "tcp:device-gateway:7104"
       AIAGENT_DEVICE_GATEWAY_RPC_KEY_FILE: /run/secrets/api_device_rpc_key
       AIAGENT_DEVICE_TRUSTED_EDGE_PROXY: "1"
+      AIAGENT_TRUSTED_PROXY_CIDRS: "${AIAGENT_TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,172.30.241.10/32}"
       AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT: "1"
       AIAGENT_DEVICE_STRICT_SECRET_SCOPING: "1"
 
@@ -48,7 +49,9 @@ services:
       AIAGENT_DEVICE_GATEWAY_RPC_KEY_FILE: /run/secrets/tool_device_rpc_key
       AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE: /run/secrets/device_control_signing_key
       AIAGENT_DEVICE_TRUSTED_EDGE_PROXY: "1"
+      AIAGENT_TRUSTED_PROXY_CIDRS: "${AIAGENT_DEVICE_TRUSTED_PROXY_CIDRS:-172.30.241.10/32}"
       AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT: "1"
+      AIAGENT_DEVICE_STRICT_SECRET_SCOPING: "1"
 
   device-gateway:
     image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/device-gateway:${TAG:-dev}
@@ -71,6 +74,7 @@ services:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
     environment:
       AIAGENT_PROFILE: "${AIAGENT_PROFILE:-production}"
+      AIAGENT_DEPLOYMENT_MODE: "${AIAGENT_DEPLOYMENT_MODE:-docker}"
       AIAGENT_DEVICE_ENABLED: "${AIAGENT_DEVICE_ENABLED:-0}"
       AIAGENT_DEVICE_REAL_DRIVERS_ENABLED: "${AIAGENT_DEVICE_REAL_DRIVERS_ENABLED:-0}"
       AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT: "1"
@@ -90,8 +94,12 @@ services:
       AIAGENT_DOCKER_ISOLATION_REQUIRED: "${AIAGENT_DOCKER_ISOLATION_REQUIRED:-1}"
       AIAGENT_ISOLATION_ATTESTATION_FILE: /run/aiagent/attestation/isolation.json
       AIAGENT_ATTESTATION_VERIFY_KEY_FILE: /run/secrets/attestation_verify_key
+      AIAGENT_ATTESTATION_SERVICE_NAME: "device-gateway"
+      AIAGENT_DEPLOYMENT_IDENTITY: "${AIAGENT_DEPLOYMENT_IDENTITY:-}"
+      AIAGENT_COMPOSE_PROJECT: "${AIAGENT_COMPOSE_PROJECT:-aiagent}"
       AIAGENT_ENGINE_IDENTITY: "${AIAGENT_ENGINE_IDENTITY:-}"
       AIAGENT_EFFECTIVE_COMPOSE_SHA256: "${AIAGENT_EFFECTIVE_COMPOSE_SHA256:-}"
+      AIAGENT_MIN_ATTESTATION_GENERATION: "${AIAGENT_MIN_ATTESTATION_GENERATION:-1}"
     deploy:
       resources:
         limits:

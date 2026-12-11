@@ -358,6 +358,7 @@ class DeviceWss:
         recv_timeout_s: float = 15.0,
         trusted_edge_proxy: bool = False,
         trusted_proxy_cidrs: str | list[str] | tuple[str, ...] = (),
+        attestation_guard: Any = None,
     ) -> None:
         if type(max_connections) is not int or not 1 <= max_connections <= 256:
             raise ValueError("invalid connection limit")
@@ -374,6 +375,7 @@ class DeviceWss:
         self._trusted_edge_proxy = bool(trusted_edge_proxy)
         self._trusted_proxy_networks = networks
         self._slots = asyncio.Semaphore(max_connections)
+        self._attestation_guard = attestation_guard
 
     def _is_transport_authenticated(self, socket: ServerConnection) -> tuple[bool, str]:
         """Verify either direct TLS or an explicitly trusted L7 edge proxy hop."""
@@ -470,6 +472,17 @@ class DeviceWss:
         wss_channel: DeviceWssChannel | None = None
         db_bound = False
         try:
+            if self._attestation_guard is not None:
+                att_res = self._attestation_guard.check()
+                if not att_res.ok:
+                    emit_audit_log(
+                        _LOGGER,
+                        "device_wss_attestation_rejected",
+                        level=logging.WARNING,
+                        reason=att_res.reason,
+                    )
+                    await socket.close(code=1008, reason=f"ATTESTATION_INVALID:{att_res.reason}"[:100])
+                    return
             transport_ok, transport_mode = self._is_transport_authenticated(socket)
             if not transport_ok or socket.subprotocol != "aiagent-device.v1" or socket.request is None:
                 emit_audit_log(

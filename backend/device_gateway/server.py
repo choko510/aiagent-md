@@ -1,32 +1,32 @@
 """Standalone Device Gateway server bridging authenticated WSS devices and ToolGateway/API RPC.
 
 Production default-OFF: refuses to run when `AIAGENT_PROFILE=production` unless
-explicitly opted in (`AIAGENT_DEVICE_ENABLED=1` + `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1`)
-and ALL R6 production gates (RPC endpoint/key, Ed25519 control signing key,
-`require_signed_receipt=True`, and direct TLS or verified trusted L7 edge proxy) pass.
+explicitly opted in (`AIAGENT_DEVICE_ENABLED=1` + `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1`),
+ALL R6/R10/R11 production gates pass, and canonical Docker Isolation Attestation
+(12-invariant parity with `aiagent_core.docker_attestation`) is valid at startup and
+continuously re-verified during runtime.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
-import hmac
 import json
 import logging
 import os
 import signal
 import ssl
 import sys
-from collections.abc import Mapping
-from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from websockets.asyncio.server import serve as ws_serve
 from websockets.typing import Subprotocol
 
 from .agent_store import AgentPostgresDeviceStore, AgentPostgresPairingBridge
+from .attestation import (
+    DeviceGatewayAttestationGuard,
+    verify_production_isolation_attestation,
+)
 from .gates import (
     ALLOWED_RPC_CALLERS,
     RpcKeyConfigError,
@@ -49,10 +49,12 @@ _LOGGER = logging.getLogger("aiagent.device-gateway")
 
 __all__ = [
     "DeviceDispatchError",
+    "DeviceGatewayAttestationGuard",
     "DeviceGatewayServer",
     "DeviceOutcomeUnknown",
     "GatewayDeviceRegistry",
     "build_tls_server_context",
+    "verify_production_isolation_attestation",
 ]
 
 
@@ -86,6 +88,8 @@ class DeviceGatewayServer:
         recv_timeout_s: float = 15.0,
         pairing: Any = None,
         enable_pairing: bool = True,
+        attestation_guard: DeviceGatewayAttestationGuard | None = None,
+        attestation_poll_interval_s: float = 1.5,
     ) -> None:
         if type(max_connections) is not int or not 1 <= max_connections <= 256:
             raise ValueError("max_connections must be between 1 and 256")
@@ -127,6 +131,18 @@ class DeviceGatewayServer:
         elif wss_host not in ("127.0.0.1", "::1") and os.environ.get("AIAGENT_DEVICE_ALLOW_NON_LOOPBACK", "0") != "1":
             raise ValueError("development-only loopback required unless explicitly allowed")
 
+        eff_guard = attestation_guard
+        if eff_guard is None and profile == "production" and is_truthy(os.environ.get("AIAGENT_DOCKER_ISOLATION_REQUIRED", "0")):
+            eff_guard = DeviceGatewayAttestationGuard(expected_restore_incarnation=restore_incarnation)
+        if eff_guard is not None:
+            init_att = eff_guard.check()
+            if not init_att.ok:
+                raise RuntimeError(f"ATTESTATION_INVALID:{init_att.reason}")
+
+        self.attestation_guard = eff_guard
+        self._attestation_poll_interval_s = max(0.25, float(attestation_poll_interval_s))
+        self._attestation_watch_task: asyncio.Task[None] | None = None
+
         self.registry = GatewayDeviceRegistry()
         self.store = AgentPostgresDeviceStore(dsn, restore_incarnation=restore_incarnation)
         effective_pairing = pairing if pairing is not None else (AgentPostgresPairingBridge(dsn) if enable_pairing else None)
@@ -140,8 +156,14 @@ class DeviceGatewayServer:
             recv_timeout_s=recv_timeout_s,
             trusted_edge_proxy=trusted_edge_proxy,
             trusted_proxy_cidrs=trusted_proxy_cidrs,
+            attestation_guard=self.attestation_guard,
         )
-        self.rpc_server = build_device_relay_server(rpc_keys, rpc_endpoint, self.registry)
+        self.rpc_server = build_device_relay_server(
+            rpc_keys,
+            rpc_endpoint,
+            self.registry,
+            attestation_guard=self.attestation_guard,
+        )
         self._wss_host = wss_host
         self._wss_port = wss_port
         self._tls_context = tls_context
@@ -167,6 +189,38 @@ class DeviceGatewayServer:
         assert self._health_server is not None
         return int(self._health_server.sockets[0].getsockname()[1])
 
+    async def _watch_attestation(self) -> None:
+        """Continuously re-verify Docker attestation; drain/close active WSS sessions immediately on invalidation."""
+        assert self.attestation_guard is not None
+        was_valid = True
+        while not self.stopping.is_set():
+            try:
+                await asyncio.wait_for(self.stopping.wait(), timeout=self._attestation_poll_interval_s)
+                break
+            except TimeoutError:
+                pass
+            res = self.attestation_guard.check()
+            if not res.ok:
+                active = await self.registry.active_count()
+                if was_valid or active > 0:
+                    emit_audit_log(
+                        _LOGGER,
+                        "device_gateway_attestation_invalidated",
+                        level=logging.WARNING,
+                        reason=res.reason,
+                        active_connections=active,
+                    )
+                    if active > 0:
+                        await self.registry.close_all()
+                was_valid = False
+            elif not was_valid:
+                emit_audit_log(
+                    _LOGGER,
+                    "device_gateway_attestation_restored",
+                    generation=res.generation,
+                )
+                was_valid = True
+
     async def start(self) -> None:
         await self.rpc_server.start()
         self._wss_server = await ws_serve(
@@ -185,6 +239,8 @@ class DeviceGatewayServer:
         )
         if self._health_port is not None:
             self._health_server = await asyncio.start_server(self._handle_health, self._health_host, self._health_port)
+        if self.attestation_guard is not None:
+            self._attestation_watch_task = asyncio.create_task(self._watch_attestation())
         emit_audit_log(
             _LOGGER,
             "device_gateway_started",
@@ -201,7 +257,15 @@ class DeviceGatewayServer:
             if path == "/healthz":
                 status, body = 200, json.dumps({"status": "alive", "service": "device_gateway"})
             elif path == "/readyz":
-                ready = not self.stopping.is_set() and self._wss_server is not None
+                att_ok = True
+                att_reason = "not_required"
+                att_gen: int | None = None
+                if self.attestation_guard is not None:
+                    att_res = self.attestation_guard.check()
+                    att_ok = att_res.ok
+                    att_reason = att_res.reason
+                    att_gen = att_res.generation
+                ready = (not self.stopping.is_set()) and (self._wss_server is not None) and att_ok
                 active = await self.registry.active_count()
                 status = 200 if ready else 503
                 body = json.dumps(
@@ -212,6 +276,9 @@ class DeviceGatewayServer:
                         "transportMode": self._transport_mode,
                         "pairingEnabled": self.pairing is not None,
                         "restoreIncarnation": self.store._restore,
+                        "attestationOk": att_ok,
+                        "attestationReason": att_reason,
+                        "attestationGeneration": att_gen,
                     }
                 )
             else:
@@ -231,6 +298,11 @@ class DeviceGatewayServer:
 
     async def close(self, grace_s: float = 10.0) -> None:
         self.stopping.set()
+        if self._attestation_watch_task is not None:
+            self._attestation_watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._attestation_watch_task
+            self._attestation_watch_task = None
         active_before = await self.registry.active_count()
         emit_audit_log(_LOGGER, "device_gateway_shutdown_start", active_connections=active_before)
         if self._wss_server is not None:
@@ -247,87 +319,16 @@ class DeviceGatewayServer:
         emit_audit_log(_LOGGER, "device_gateway_shutdown_complete", drained_connections=active_before)
 
 
-def verify_production_isolation_attestation(env: Mapping[str, str] | None = None) -> tuple[bool, str]:
-    """Fail-closed Docker isolation attestation verifier for standalone Device Gateway (R11-02/R11-07)."""
-    e = env if env is not None else os.environ
-    if not is_truthy(e.get("AIAGENT_DOCKER_ISOLATION_REQUIRED", "0")):
-        return True, "not_required"
-    att_file = e.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
-    if not att_file:
-        return False, "ATTESTATION_FILE_MISSING"
-    try:
-        att = json.loads(Path(att_file).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False, "ATTESTATION_UNREADABLE"
-    if not isinstance(att, dict) or not att.get("verified"):
-        return False, "ATTESTATION_NOT_VERIFIED"
-    if str(att.get("phase") or "").upper() in ("REVOKED", "EXPIRED"):
-        return False, "ATTESTATION_REVOKED_OR_EXPIRED"
-
-    raw_exp = att.get("expiresAt")
-    if not isinstance(raw_exp, str) or not raw_exp.strip():
-        return False, "ATTESTATION_EXPIRY_MISSING"
-    try:
-        exp_dt = datetime.fromisoformat(raw_exp.strip().replace("Z", "+00:00"))
-        if exp_dt.tzinfo is None:
-            exp_dt = exp_dt.replace(tzinfo=UTC)
-    except ValueError:
-        return False, "ATTESTATION_EXPIRY_INVALID"
-    if exp_dt <= datetime.now(UTC):
-        return False, "ATTESTATION_EXPIRED"
-
-    verify_key_path = (
-        e.get("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", "").strip()
-        or e.get("AIAGENT_ATTESTATION_HMAC_KEY_FILE", "").strip()
-    )
-    if not verify_key_path:
-        return False, "ATTESTATION_VERIFY_KEY_MISSING"
-    try:
-        key_bytes = Path(verify_key_path).read_bytes().strip()
-    except OSError:
-        return False, "ATTESTATION_VERIFY_KEY_UNREADABLE"
-
-    raw_sig = att.get("signature")
-    if not isinstance(raw_sig, str):
-        return False, "ATTESTATION_SIGNATURE_MISSING"
-    payload = json.dumps(
-        {k: v for k, v in att.items() if k != "signature"},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-
-    sig_ok = False
-    if raw_sig.startswith("ed25519:") and key_bytes.lstrip().startswith(b"-----BEGIN "):
-        try:
-            from cryptography.exceptions import InvalidSignature
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-            from cryptography.hazmat.primitives.serialization import load_pem_public_key
-
-            pub = load_pem_public_key(key_bytes)
-            if isinstance(pub, Ed25519PublicKey):
-                pub.verify(bytes.fromhex(raw_sig.removeprefix("ed25519:")), payload)
-                sig_ok = True
-        except (ValueError, InvalidSignature):
-            sig_ok = False
-    elif raw_sig.startswith("hmac-sha256:") and not key_bytes.lstrip().startswith(b"-----BEGIN ") and len(key_bytes) >= 32:
-        expected = hmac.new(key_bytes, payload, hashlib.sha256).hexdigest()
-        sig_ok = hmac.compare_digest(raw_sig.removeprefix("hmac-sha256:"), expected)
-    if not sig_ok:
-        return False, "ATTESTATION_SIGNATURE_INVALID"
-
-    expected_engine = e.get("AIAGENT_ENGINE_IDENTITY", "").strip()
-    if expected_engine and str(att.get("engineIdentity") or "").strip() != expected_engine:
-        return False, "ATTESTATION_ENGINE_MISMATCH"
-    expected_compose = e.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "").strip()
-    if expected_compose and str(att.get("effectiveComposeSha256") or "").strip() != expected_compose:
-        return False, "ATTESTATION_COMPOSE_MISMATCH"
-    return True, "ok"
-
-
 async def _run_from_env() -> int:
     profile = os.environ.get("AIAGENT_PROFILE", "development").strip().lower()
     gate_status = evaluate_device_production_gates(profile=profile, service_role="device_gateway")
+    try:
+        restore_incarnation = int(os.environ.get("AIAGENT_DEVICE_RESTORE_INCARNATION", "0").strip() or "0")
+    except ValueError:
+        print("device_gateway: invalid AIAGENT_DEVICE_RESTORE_INCARNATION", file=sys.stderr)
+        return 2
+
+    att_guard: DeviceGatewayAttestationGuard | None = None
     if profile == "production":
         if not gate_status.device_enabled:
             print("device_gateway: production default-off active (DEVICE_PRODUCTION_DISABLED)", file=sys.stderr)
@@ -336,9 +337,10 @@ async def _run_from_env() -> int:
             missing = ",".join(gate_status.remaining_gates)
             print(f"device_gateway: production gates unmet ({missing})", file=sys.stderr)
             return 2
-        att_ok, att_reason = verify_production_isolation_attestation(os.environ)
-        if not att_ok:
-            print(f"device_gateway: isolation attestation failed ({att_reason})", file=sys.stderr)
+        att_guard = DeviceGatewayAttestationGuard(os.environ, expected_restore_incarnation=restore_incarnation)
+        att_res = att_guard.check()
+        if not att_res.ok:
+            print(f"device_gateway: isolation attestation failed ({att_res.reason})", file=sys.stderr)
             return 2
     elif not gate_status.real_drivers_enabled:
         print("device_gateway: AIAGENT_DEVICE_REAL_DRIVERS_ENABLED is off; exiting safely", file=sys.stderr)
@@ -361,12 +363,6 @@ async def _run_from_env() -> int:
         print("device_gateway: missing required DSN/RPC/transport configuration", file=sys.stderr)
         return 2
 
-    try:
-        restore_incarnation = int(os.environ.get("AIAGENT_DEVICE_RESTORE_INCARNATION", "0").strip() or "0")
-    except ValueError:
-        print("device_gateway: invalid AIAGENT_DEVICE_RESTORE_INCARNATION", file=sys.stderr)
-        return 2
-
     tls = build_tls_server_context(cert_path, key_path) if has_direct_tls else None
     max_connections = int(os.environ.get("AIAGENT_DEVICE_MAX_CONNECTIONS", "32"))
     max_queue = int(os.environ.get("AIAGENT_DEVICE_MAX_QUEUE", "4"))
@@ -386,6 +382,7 @@ async def _run_from_env() -> int:
         require_signed_receipt=gate_status.require_signed_receipt,
         restore_incarnation=restore_incarnation,
         pairing=AgentPostgresPairingBridge(dsn),
+        attestation_guard=att_guard,
     )
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):

@@ -199,72 +199,137 @@ def test_r11_02_misplaced_secret_and_attestation_negative_gates(tmp_path: Path) 
     assert tg_bad.allowed is False
     assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY" in tg_bad.remaining_gates
 
-    # 4. Canonical isolation attestation negative + positive verification
+    # 4. Canonical 12-invariant isolation attestation parity verification (HF-03)
+    from aiagent_core import docker_attestation
+
+    from device_gateway.attestation import DeviceGatewayAttestationGuard
+
     att_file = tmp_path / "isolation.json"
     vkey_file = tmp_path / "verify_key"
     secret = b"r11-attestation-hmac-secret-32-bytes!!"
     vkey_file.write_bytes(secret)
 
-    # Missing file -> fail closed
-    ok_miss, reason_miss = verify_production_isolation_attestation(
-        env={
-            "AIAGENT_PROFILE": "production",
-            "AIAGENT_DOCKER_ISOLATION_REQUIRED": "1",
-            "AIAGENT_ISOLATION_ATTESTATION_FILE": str(att_file),
-            "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(vkey_file),
-        }
-    )
-    assert ok_miss is False and reason_miss == "ATTESTATION_UNREADABLE"
-
-    payload = {
-        "schemaVersion": "1",
-        "engineIdentity": "docker-engine-r11",
-        "effectiveComposeSha256": "deadbeef" * 8,
-        "issuedAt": datetime.now(tz=UTC).isoformat(),
-        "expiresAt": (datetime.now(tz=UTC) + timedelta(hours=1)).isoformat(),
-        "verified": True,
+    base_att_env = {
+        "AIAGENT_PROFILE": "production",
+        "AIAGENT_DOCKER_ISOLATION_REQUIRED": "1",
+        "AIAGENT_ISOLATION_ATTESTATION_FILE": str(att_file),
+        "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(vkey_file),
+        "AIAGENT_DEPLOYMENT_IDENTITY": "dep-r11-test",
+        "AIAGENT_COMPOSE_PROJECT": "aiagent_r11",
+        "AIAGENT_ENGINE_IDENTITY": "docker-engine-r11",
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "deadbeef" * 8,
+        "AIAGENT_MIN_ATTESTATION_GENERATION": "2",
+        "AIAGENT_DEVICE_RESTORE_INCARNATION": "1",
+        "AIAGENT_SELF_CONTAINER_ID": "abc123def4567890",
     }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    sig = hmac.new(secret, canonical, hashlib.sha256).hexdigest()
-    att_doc = {**payload, "signature": f"hmac-sha256:{sig}"}
-    att_file.write_text(json.dumps(att_doc), encoding="utf-8")
 
-    # Valid attestation passes
-    ok_valid, reason_valid = verify_production_isolation_attestation(
-        env={
-            "AIAGENT_PROFILE": "production",
-            "AIAGENT_DOCKER_ISOLATION_REQUIRED": "1",
-            "AIAGENT_ISOLATION_ATTESTATION_FILE": str(att_file),
-            "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(vkey_file),
-            "AIAGENT_ENGINE_IDENTITY": "docker-engine-r11",
-            "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "deadbeef" * 8,
+    # Missing file -> fail closed
+    ok_miss, reason_miss = verify_production_isolation_attestation(env=base_att_env)
+    assert ok_miss is False and reason_miss == "attestation_unreadable"
+
+    def _make_canonical_att(**overrides: Any) -> dict[str, Any]:
+        now_dt = datetime.now(tz=UTC)
+        doc: dict[str, Any] = {
+            "schemaVersion": docker_attestation.DOCKER_ATTESTATION_SCHEMA_VERSION,
+            "mode": "docker",
+            "attestationPhase": docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+            "attestationGeneration": 2,
+            "deploymentGeneration": 1,
+            "deploymentIdentity": "dep-r11-test",
+            "composeProject": "aiagent_r11",
+            "engineIdentity": "docker-engine-r11",
+            "effectiveComposeSha256": "deadbeef" * 8,
+            "networkSecurityConfigSha256": "cafebabe" * 8,
+            "verifier": "aiagent-ops:docker-attest",
+            "verifiedAt": now_dt.isoformat().replace("+00:00", "Z"),
+            "expiresAt": (now_dt + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            "containerIds": {"api": "111122223333", "device-gateway": "abc123def4567890"},
+            "imageDigests": {"api": "sha256:" + "11" * 32, "device-gateway": "sha256:" + "22" * 32},
+            "restoreIncarnation": 1,
+            **{k: True for k in docker_attestation.REQUIRED_DOCKER_ATTESTATION},
         }
+        doc.update(overrides)
+        return docker_attestation.sign_docker_attestation(doc, secret)
+
+    # Valid canonical attestation passes BOTH core validator and device_gateway guard
+    valid_att = _make_canonical_att()
+    att_file.write_text(json.dumps(valid_att), encoding="utf-8")
+    core_ok, core_fails = docker_attestation.validate_docker_attestation(
+        valid_att,
+        hmac_key=secret,
+        require_signature=True,
+        require_bindings=True,
+        expected_deployment_identity="dep-r11-test",
+        expected_compose_project="aiagent_r11",
+        expected_engine_identity="docker-engine-r11",
+        expected_effective_compose_sha256="deadbeef" * 8,
+        min_generation=2,
     )
-    assert ok_valid is True and reason_valid == "ok"
+    assert core_ok is True and core_fails == ()
+
+    guard = DeviceGatewayAttestationGuard(base_att_env, expected_restore_incarnation=1)
+    res_valid = guard.check()
+    assert res_valid.ok is True and res_valid.reason == "ok" and res_valid.generation == 2
+
+    # Weakened legacy/simplified attestation MUST be rejected
+    att_file.write_text(json.dumps({"schemaVersion": "1", "verified": True, "phase": "ACTIVE"}), encoding="utf-8")
+    assert guard.check().ok is False
+
+    # BOOTSTRAP_PROBE phase MUST be rejected for runtime admission
+    att_file.write_text(json.dumps(_make_canonical_att(attestationPhase="BOOTSTRAP_PROBE")), encoding="utf-8")
+    res_boot = guard.check()
+    assert res_boot.ok is False and "attestation_phase_insufficient" in res_boot.reason
 
     # Mismatched engineIdentity fails closed
+    att_file.write_text(json.dumps(valid_att), encoding="utf-8")
     ok_eng, reason_eng = verify_production_isolation_attestation(
-        env={
-            "AIAGENT_PROFILE": "production",
-            "AIAGENT_DOCKER_ISOLATION_REQUIRED": "1",
-            "AIAGENT_ISOLATION_ATTESTATION_FILE": str(att_file),
-            "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(vkey_file),
-            "AIAGENT_ENGINE_IDENTITY": "wrong-engine",
-        }
+        env={**base_att_env, "AIAGENT_ENGINE_IDENTITY": "wrong-engine"}
     )
-    assert ok_eng is False and "ENGINE" in reason_eng
+    assert ok_eng is False and reason_eng == "engine_identity_mismatch"
+
+    # Mismatched container ID binding fails closed
+    ok_cid, reason_cid = verify_production_isolation_attestation(
+        env={**base_att_env, "AIAGENT_SELF_CONTAINER_ID": "ffffffffffff0000"}
+    )
+    assert ok_cid is False and reason_cid == "container_id_mismatch:device-gateway"
+
+    # Restore incarnation rollback fails closed
+    att_file.write_text(json.dumps(_make_canonical_att(restoreIncarnation=0)), encoding="utf-8")
+    res_ri = guard.check()
+    assert res_ri.ok is False and res_ri.reason == "restore_incarnation_rollback"
+
+    # Anti-rollback generation floor file enforced (gen 2 < floor 3 -> rejected)
+    docker_attestation.write_generation_floor_atomically(
+        tmp_path, 3, deployment_identity="dep-r11-test", signing_key=secret
+    )
+    att_file.write_text(json.dumps(valid_att), encoding="utf-8")
+    res_floor = guard.check()
+    assert res_floor.ok is False and res_floor.reason == "attestation_generation_rollback"
+
+    # Gen 3 passes after floor advance
+    att_file.write_text(json.dumps(_make_canonical_att(attestationGeneration=3)), encoding="utf-8")
+    assert guard.check().ok is True
+
+    # Signed REVOKED gen 4 advances HWM and fails closed; replaying valid gen 3 is rejected!
+    revoked_att = docker_attestation.build_revoked_attestation(
+        docker_attestation.AttestationFailureReason.CONFIGURATION_DRIFT,
+        existing=valid_att,
+        signing_key=secret,
+        attestation_generation=4,
+    )
+    att_file.write_text(json.dumps(revoked_att), encoding="utf-8")
+    res_rev = guard.check()
+    assert res_rev.ok is False and res_rev.reason == "attestation_revoked"
+    att_file.write_text(json.dumps(_make_canonical_att(attestationGeneration=3)), encoding="utf-8")
+    res_replay = guard.check()
+    assert res_replay.ok is False and res_replay.reason == "attestation_generation_rollback"
 
     # Tampered signature fails closed
-    att_file.write_text(json.dumps({**payload, "signature": "hmac-sha256:" + ("00" * 32)}), encoding="utf-8")
-    ok_sig, reason_sig = verify_production_isolation_attestation(
-        env={
-            "AIAGENT_PROFILE": "production",
-            "AIAGENT_DOCKER_ISOLATION_REQUIRED": "1",
-            "AIAGENT_ISOLATION_ATTESTATION_FILE": str(att_file),
-            "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(vkey_file),
-        }
-    )
-    assert ok_sig is False and "SIGNATURE" in reason_sig
+    tampered = dict(_make_canonical_att(attestationGeneration=5))
+    tampered["signature"] = "hmac-sha256:" + ("00" * 32)
+    att_file.write_text(json.dumps(tampered), encoding="utf-8")
+    res_sig = guard.check()
+    assert res_sig.ok is False and res_sig.reason == "signature_invalid"
 
 
 # ---------------------------------------------------------------------------
@@ -316,8 +381,23 @@ def test_r11_03_04_connectivity_lifecycle_rollback_drift_and_local_only_host_blo
     iso_env_file = iso_compose_dir / ".aiagent-connectivity.env"
     recorded_cmds: list[list[str]] = []
 
+    active_mock_services: list[str] = ["api", "edge"]
+
     def _ok_runner(cmd: list[str], env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
         recorded_cmds.append(list(cmd))
+        if "up" in cmd:
+            svcs = ["api", "edge"]
+            if "cloudflare" in cmd:
+                svcs.append("cloudflared")
+            if "device" in cmd:
+                svcs.append("device-gateway")
+            active_mock_services[:] = svcs
+        elif "stop" in cmd:
+            target_svc = cmd[-1]
+            if target_svc in active_mock_services:
+                active_mock_services.remove(target_svc)
+        elif "ps" in cmd and "--services" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "\n".join(active_mock_services) + "\n", "")
         return subprocess.CompletedProcess(cmd, 0, "ok", "")
 
     # 1. Enable Cloudflare Named Tunnel + opt-in Device Gateway via atomic save + live lifecycle apply
@@ -894,3 +974,131 @@ def test_r11_05_real_pg_and_real_rust_client_15_step_production_pairing_e2e(
             await srv.close()
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# HF-01 / HF-02 / HF-04 / HF-06 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_hf01_cloudflared_distroless_and_hf02_tool_gateway_proxy_cidr() -> None:
+    cf_raw = (REPO_ROOT / "deploy" / "ingress" / "cloudflare-tunnel" / "compose.cloudflared.yaml").read_text(
+        encoding="utf-8"
+    )
+    cf_yaml = "\n".join(line for line in cf_raw.splitlines() if not line.lstrip().startswith("#"))
+    assert "cloudflare/cloudflared:2026.11.2" in cf_yaml
+    assert "entrypoint:" not in cf_yaml
+    assert "/bin/sh" not in cf_yaml
+    assert "--token-file" in cf_yaml
+    assert "/run/secrets/cloudflared_tunnel_token" in cf_yaml
+    assert "./secrets/cloudflared_tunnel_token" in cf_yaml
+    assert 'user: "65532:65532"' in cf_yaml
+    assert "TUNNEL_TOKEN" not in cf_yaml
+
+    dg_yaml = (REPO_ROOT / "deploy" / "compose" / "compose.device-gateway.yaml").read_text(encoding="utf-8")
+    # HF-02: tool-gateway must have AIAGENT_TRUSTED_PROXY_CIDRS wired so DeviceExecutor registers in production
+    tg_section = dg_yaml.split("  tool-gateway:", 1)[1].split("  device-gateway:", 1)[0]
+    assert "AIAGENT_TRUSTED_PROXY_CIDRS:" in tg_section
+    assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE: /run/secrets/device_control_signing_key" in tg_section
+    assert "AIAGENT_DEVICE_GATEWAY_RPC_KEY_FILE: /run/secrets/tool_device_rpc_key" in tg_section
+
+
+def test_hf04_hf06_transactional_rollback_corrupted_config_and_subnet_conflicts(tmp_path: Path) -> None:
+    iso_compose_dir = tmp_path / "compose"
+    iso_compose_dir.mkdir()
+    shutil.copy2(REPO_ROOT / "deploy" / "compose" / "compose.yaml", iso_compose_dir / "compose.yaml")
+    iso_paths = ops.DeployPaths(
+        repo_root=REPO_ROOT,
+        compose_file=iso_compose_dir / "compose.yaml",
+        compose_dev_file=REPO_ROOT / "deploy" / "compose" / "compose.dev.yaml",
+        secrets_dir=tmp_path / "sec",
+        egress_file=REPO_ROOT / "deploy" / "compose" / "egress.yaml",
+        egress_dev_file=REPO_ROOT / "deploy" / "compose" / "egress.dev.yaml",
+        isolation_file=tmp_path / "isolation.json",
+        web_dist_dir=REPO_ROOT / "web" / "dist",
+        audit_log_file=tmp_path / "audit.jsonl",
+        deploy_state_file=tmp_path / ".aiagent-deploy.json",
+    )
+
+    # 1. Live rollback callback is executed when apply fails
+    initial_cfg = connectivity_setup.ConnectivityConfig(
+        ingressMode="reverse_proxy",
+        externalExposureEnabled=True,
+        publicOrigin="https://initial.example.com",
+    )
+    connectivity_setup.save_connectivity_config_with_rollback(iso_compose_dir, initial_cfg)
+
+    rollback_called_with: list[str] = []
+
+    def _fail_apply(_cfg: connectivity_setup.ConnectivityConfig) -> None:
+        raise ops.OpsError("simulated live compose up failure")
+
+    def _track_rollback(prev_cfg: connectivity_setup.ConnectivityConfig) -> None:
+        rollback_called_with.append(prev_cfg.ingressMode)
+
+    with pytest.raises(connectivity_setup.ConnectivityConfigError, match="live=True"):
+        connectivity_setup.save_connectivity_config_with_rollback(
+            iso_compose_dir,
+            connectivity_setup.ConnectivityConfig(
+                ingressMode="cloudflare_tunnel",
+                externalExposureEnabled=True,
+                publicOrigin="https://bad.example.com",
+            ),
+            apply_fn=_fail_apply,
+            rollback_fn=_track_rollback,
+        )
+    assert rollback_called_with == ["reverse_proxy"]
+    restored = connectivity_setup.load_connectivity_config(iso_compose_dir)
+    assert restored is not None and restored.ingressMode == "reverse_proxy"
+
+    # 2. Config-only vs live unpublish scope separation
+    cfg_only_res = connectivity_setup.unpublish_connectivity(iso_compose_dir)
+    assert cfg_only_res["scope"] == "config_only"
+    assert cfg_only_res["liveApplied"] is False
+
+    # 3. Corrupted config file fails closed in ops._compose_files_for & _compose_env_for (HF-06)
+    (iso_compose_dir / connectivity_setup.CONNECTIVITY_STATE_FILENAME).write_text("{corrupted-json", encoding="utf-8")
+    with pytest.raises(ops.OpsError, match="corrupted connectivity configuration"):
+        ops._compose_files_for(iso_paths, "production")
+    with pytest.raises(ops.OpsError, match="corrupted connectivity configuration"):
+        ops._compose_env_for(iso_paths, "production")
+
+    # 4. Fixed-subnet conflict detection & safe override (HF-06)
+    conflicts = connectivity_setup.detect_subnet_conflicts(
+        "172.30.241.0/28",
+        "172.30.242.0/28",
+        existing_subnets=["172.30.241.0/24"],
+    )
+    assert any("SUBNET_CONFLICT:web" in c for c in conflicts)
+
+    with pytest.raises(connectivity_setup.ConnectivityConfigError, match="SUBNET_CONFLICT"):
+        connectivity_setup.validate_connectivity_config(
+            connectivity_setup.ConnectivityConfig(),
+            existing_subnets=["172.30.242.0/24"],
+        )
+
+    # Safe override with non-overlapping custom subnets passes and updates proxy CIDRs consistently
+    custom_cfg = connectivity_setup.validate_connectivity_config(
+        connectivity_setup.ConnectivityConfig(
+            ingressMode="cloudflare_tunnel",
+            publicOrigin="https://custom.example.com",
+            webSubnet="172.31.10.0/28",
+            ingressProxySubnet="172.31.11.0/28",
+            edgeWebIp="172.31.10.10",
+            edgeIngressIp="172.31.11.2",
+            cloudflaredIp="172.31.11.10",
+        ),
+        existing_subnets=["172.30.241.0/24", "172.30.242.0/24"],
+    )
+    custom_plan = connectivity_setup.resolve_connectivity_compose_plan(custom_cfg)
+    assert custom_plan["env"]["AIAGENT_DEVICE_TRUSTED_PROXY_CIDRS"] == "172.31.10.10/32"
+    assert custom_plan["env"]["AIAGENT_EDGE_TRUSTED_PROXY_CIDR"] == "172.31.11.10/32"
+    assert "172.31.10.10/32" in custom_plan["env"]["AIAGENT_TRUSTED_PROXY_CIDRS"]
+
+    # 5. Missing Compose overlay detection (HF-06)
+    with pytest.raises(connectivity_setup.ConnectivityConfigError, match="missing"):
+        connectivity_setup.resolve_connectivity_compose_plan(
+            custom_cfg,
+            repo_root=tmp_path,
+            require_existing_overlays=True,
+        )

@@ -23,6 +23,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # Install device_gateway as a genuine package with bundled schemas (excluding tests)
 COPY backend/device_gateway/__init__.py \
      backend/device_gateway/agent_store.py \
+     backend/device_gateway/attestation.py \
      backend/device_gateway/connections.py \
      backend/device_gateway/gates.py \
      backend/device_gateway/maintenance.py \
