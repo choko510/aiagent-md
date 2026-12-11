@@ -535,6 +535,7 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
         Some("ReconcileUnknown")
     );
     // Once IPC confirms resolution, UNKNOWN count drops to 0 and Resume succeeds
+    let _ = state.drain_ui_events(&ctx, 64);
     state.push_ui_event(DeviceUiEvent::OperationUpdated(InFlightOperationView {
         op_id: "op-unknown-1".to_string(),
         operation: "reconciled".to_string(),
@@ -551,6 +552,7 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
     assert_eq!(state.pending_local_action.as_deref(), Some("ResumeLocal"));
     assert_eq!(state.local_status, LocalDeviceStatusBadge::Paused);
 
+    let _ = state.drain_ui_events(&ctx, 64);
     state.push_ui_event(DeviceUiEvent::SnapshotUpdated(DeviceUiSnapshotEvent {
         status: LocalDeviceStatusBadge::Online,
         device_id: Some("win-local-01".to_string()),
