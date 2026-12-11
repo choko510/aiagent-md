@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // Canonical Backend API Routes (Python Backend = Source of Truth)
 // ============================================================================
 
+pub const ROUTE_WELL_KNOWN_DISCOVERY: &str = "/.well-known/aiagent-md";
 pub const ROUTE_AUTH_LOGIN: &str = "/v1/auth/login";
 pub const ROUTE_AUTH_SESSION: &str = "/v1/auth/session";
 pub const ROUTE_MODELS: &str = "/v1/models";

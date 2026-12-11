@@ -40,9 +40,11 @@ pub use observe::{
     decode_observe_status_to_action, parse_observe_freshness, prepare_observe_handshake,
     validate_observe_ws_url, wire_meta_to_core,
 };
+pub use client_transport::{ServerConnectionState, ServerProfile};
 pub use scope::{
     RuntimeCredentials, RuntimeScope, RuntimeScopeEnvelope, build_runtime_client,
-    is_stale_envelope, is_stale_epoch,
+    build_runtime_client_with_options, build_runtime_client_with_store, is_stale_envelope,
+    is_stale_epoch,
 };
 pub use studio::{
     StudioRuntimeCommand, StudioRuntimeError, StudioRuntimeOutcome, execute_studio_runtime_command,

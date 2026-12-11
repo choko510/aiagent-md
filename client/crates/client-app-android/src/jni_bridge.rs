@@ -10,7 +10,7 @@ use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong};
 use crate::{
     create_session, deliver_v2_response_json, destroy_session, dispatch_json,
     dispatch_webview_json, get_status_json, login_with_token_json, on_lifecycle_background,
-    on_lifecycle_resume, poll_events_json, poll_v2_requests_json, render_extensions_v2_html,
+    on_lifecycle_resume, on_network_changed, poll_events_json, poll_v2_requests_json, render_extensions_v2_html,
     render_patch_json, render_skeleton_html, should_submit_on_enter, upload_attachment_file_json,
     validate_origin_https_only,
 };
@@ -364,4 +364,18 @@ mod tests {
         assert_eq!(decode_handle(42), 42);
         assert_eq!(decode_handle(i64::MAX), i64::MAX as u64);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeNotifyNetworkChanged<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let report = on_network_changed(decode_handle(handle));
+            JString::from_str(env, report)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

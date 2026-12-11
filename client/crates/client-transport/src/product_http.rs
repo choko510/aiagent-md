@@ -16,6 +16,7 @@
 
 use crate::auth::{
     AuthCredentials, ProductClientConfig, ProductOrigin, RedirectPolicy, SecretString,
+    TlsTrustPolicy,
 };
 use crate::dto::{
     ActivityResponseDto, ApprovalDecisionRequest, ApprovalDecisionResponse, AttachmentChunkAckDto,
@@ -39,12 +40,16 @@ use crate::remote_devices::{
     DevicePairAttachResponseDto, DevicePairStartRequestDto, DevicePairStartResponseDto,
     DevicesListResponseDto, RemoteDeviceTaskSubmitRequestDto, RemoteDeviceTaskSubmitResponseDto,
 };
+use crate::profiles::{
+    ConnectivityDiagnostics, ServerDiscoveryDocument, validate_discovery_origin,
+};
 use crate::routes::{
     ROUTE_DEVICES, ROUTE_DEVICES_CAPABILITIES, ROUTE_DEVICES_PAIR_APPROVE,
-    ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, ROUTE_TASKS,
+    ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, ROUTE_TASKS, ROUTE_WELL_KNOWN_DISCOVERY,
 };
 use crate::secret_store::{
     SECRET_KEY_BEARER_TOKEN, SECRET_KEY_CSRF_TOKEN, SECRET_KEY_SESSION_COOKIE, SecretStore,
+    scoped_secret_key,
 };
 use crate::sha256::sha256_hex;
 use crate::sse_client::{DurableSseState, ProductSseStream};
@@ -84,6 +89,9 @@ impl StdError for RedirectBlockedError {}
 pub struct ProductClient {
     config: ProductClientConfig,
     http: Client,
+    /// Dedicated long-lived SSE client with `connect_timeout` ONLY and NO overall `.timeout()`
+    /// so long-lived SSE streams never abort at 30s.
+    sse_http: Client,
     credentials: RwLock<AuthCredentials>,
     secret_store: Option<Arc<dyn SecretStore>>,
 }
@@ -106,56 +114,21 @@ impl ProductClient {
         config: ProductClientConfig,
         secret_store: Option<Arc<dyn SecretStore>>,
     ) -> Result<Self, TransportError> {
-        let origin_for_redirect = config.origin.clone();
-        let redirect_policy_cfg = config.redirect_policy;
-
-        let reqwest_redirect = reqwest::redirect::Policy::custom(move |attempt| {
-            let target = attempt.url();
-            let target_scheme = target.scheme();
-            let target_host = target.host_str().unwrap_or("");
-            let target_port = target.port_or_known_default().unwrap_or(0);
-            let target_origin = format!("{target_scheme}://{target_host}:{target_port}");
-
-            match redirect_policy_cfg {
-                RedirectPolicy::Forbid => attempt.error(RedirectBlockedError {
-                    from_origin: origin_for_redirect.origin().to_string(),
-                    to_origin: target_origin,
-                }),
-                RedirectPolicy::SameOriginOnly { max_redirects } => {
-                    if !origin_for_redirect.same_origin(target_scheme, target_host, target_port) {
-                        return attempt.error(RedirectBlockedError {
-                            from_origin: origin_for_redirect.origin().to_string(),
-                            to_origin: target_origin,
-                        });
-                    }
-                    if attempt.previous().len() >= max_redirects {
-                        return attempt.stop();
-                    }
-                    attempt.follow()
-                }
-            }
-        });
-
-        // TLS certificate & hostname verification are ALWAYS enabled (rustls-tls, fail-closed).
-        // Never calls danger_accept_invalid_certs or danger_accept_invalid_hostnames.
-        let http = Client::builder()
-            .use_rustls_tls()
-            .https_only(config.origin.is_https())
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.overall_timeout)
-            .redirect(reqwest_redirect)
-            .user_agent("aiagent-client-product/0.1.0")
-            .build()
-            .map_err(|e| TransportError::TlsError(redact_secret_text(&e.to_string())))?;
+        let http = build_reqwest_client(&config, true)?;
+        let sse_http = build_reqwest_client(&config, false)?;
 
         let initial_creds = config.auth.clone();
+        let has_initial_creds = !matches!(initial_creds, AuthCredentials::None);
         let client = Self {
             config,
             http,
+            sse_http,
             credentials: RwLock::new(initial_creds),
             secret_store,
         };
-        client.persist_current_credentials()?;
+        if has_initial_creds {
+            client.persist_current_credentials()?;
+        }
         Ok(client)
     }
 
@@ -192,14 +165,35 @@ impl ProductClient {
         self.persist_current_credentials()
     }
 
+    fn resolve_secret_key(&self, base_key: &str) -> Result<String, TransportError> {
+        match self.config.profile_id.as_deref() {
+            Some(pid) if !pid.trim().is_empty() => scoped_secret_key(pid, base_key),
+            _ => Ok(base_key.to_string()),
+        }
+    }
+
     /// Synchronously purges all in-memory credentials (zeroizing `SecretString`s) and
-    /// clears the attached OS `SecretStore` if present.
+    /// clears this client's credentials in the attached OS `SecretStore` if present.
+    /// When `profile_id` is set, only this profile's scoped keys are deleted so other
+    /// server profiles remain isolated and intact.
     pub fn purge_credentials(&self) {
         if let Ok(mut guard) = self.credentials.write() {
             *guard = AuthCredentials::None;
         }
         if let Some(ref store) = self.secret_store {
-            let _ = store.purge_all();
+            if self.config.profile_id.is_some() {
+                if let Ok(k) = self.resolve_secret_key(SECRET_KEY_SESSION_COOKIE) {
+                    let _ = store.delete(&k);
+                }
+                if let Ok(k) = self.resolve_secret_key(SECRET_KEY_CSRF_TOKEN) {
+                    let _ = store.delete(&k);
+                }
+                if let Ok(k) = self.resolve_secret_key(SECRET_KEY_BEARER_TOKEN) {
+                    let _ = store.delete(&k);
+                }
+            } else {
+                let _ = store.purge_all();
+            }
         }
     }
 
@@ -208,8 +202,11 @@ impl ProductClient {
         let Some(ref store) = self.secret_store else {
             return Ok(false);
         };
-        if let Some(cookie) = store.get(SECRET_KEY_SESSION_COOKIE)? {
-            let csrf_token = store.get(SECRET_KEY_CSRF_TOKEN)?;
+        let cookie_key = self.resolve_secret_key(SECRET_KEY_SESSION_COOKIE)?;
+        let csrf_key = self.resolve_secret_key(SECRET_KEY_CSRF_TOKEN)?;
+        let bearer_key = self.resolve_secret_key(SECRET_KEY_BEARER_TOKEN)?;
+        if let Some(cookie) = store.get(&cookie_key)? {
+            let csrf_token = store.get(&csrf_key)?;
             let mut guard = self
                 .credentials
                 .write()
@@ -217,7 +214,7 @@ impl ProductClient {
             *guard = AuthCredentials::SessionCookie { cookie, csrf_token };
             return Ok(true);
         }
-        if let Some(bearer) = store.get(SECRET_KEY_BEARER_TOKEN)? {
+        if let Some(bearer) = store.get(&bearer_key)? {
             let mut guard = self
                 .credentials
                 .write()
@@ -232,32 +229,124 @@ impl ProductClient {
         let Some(ref store) = self.secret_store else {
             return Ok(());
         };
+        let cookie_key = self.resolve_secret_key(SECRET_KEY_SESSION_COOKIE)?;
+        let csrf_key = self.resolve_secret_key(SECRET_KEY_CSRF_TOKEN)?;
+        let bearer_key = self.resolve_secret_key(SECRET_KEY_BEARER_TOKEN)?;
         let guard = self
             .credentials
             .read()
             .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
         match &*guard {
             AuthCredentials::None => {
-                let _ = store.delete(SECRET_KEY_SESSION_COOKIE);
-                let _ = store.delete(SECRET_KEY_CSRF_TOKEN);
-                let _ = store.delete(SECRET_KEY_BEARER_TOKEN);
+                let _ = store.delete(&cookie_key);
+                let _ = store.delete(&csrf_key);
+                let _ = store.delete(&bearer_key);
             }
             AuthCredentials::Bearer(tok) => {
-                store.set(SECRET_KEY_BEARER_TOKEN, tok)?;
-                let _ = store.delete(SECRET_KEY_SESSION_COOKIE);
-                let _ = store.delete(SECRET_KEY_CSRF_TOKEN);
+                store.set(&bearer_key, tok)?;
+                let _ = store.delete(&cookie_key);
+                let _ = store.delete(&csrf_key);
             }
             AuthCredentials::SessionCookie { cookie, csrf_token } => {
-                store.set(SECRET_KEY_SESSION_COOKIE, cookie)?;
+                store.set(&cookie_key, cookie)?;
                 if let Some(csrf) = csrf_token {
-                    store.set(SECRET_KEY_CSRF_TOKEN, csrf)?;
+                    store.set(&csrf_key, csrf)?;
                 } else {
-                    let _ = store.delete(SECRET_KEY_CSRF_TOKEN);
+                    let _ = store.delete(&csrf_key);
                 }
-                let _ = store.delete(SECRET_KEY_BEARER_TOKEN);
+                let _ = store.delete(&bearer_key);
             }
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Server Discovery & Connectivity Diagnostics (`/.well-known/aiagent-md`)
+    // -----------------------------------------------------------------------
+
+    /// Fetches `GET /.well-known/aiagent-md` and strictly validates that the returned
+    /// `canonicalOrigin` matches this client's configured origin (scheme + host + port).
+    pub fn fetch_discovery(&self) -> Result<ServerDiscoveryDocument, TransportError> {
+        let url = self.config.origin.url_for(ROUTE_WELL_KNOWN_DISCOVERY);
+        let resp = self
+            .http
+            .get(&url)
+            .header(ACCEPT, "application/json")
+            .send()
+            .map_err(|e| map_reqwest_error(e, "discovery.fetch", None, false))?;
+
+        let status = resp.status().as_u16();
+        let body = read_bounded_body(resp, self.config.max_response_bytes)?;
+        if !(200..300).contains(&status) {
+            let (code, message) = parse_error_body(&body);
+            return Err(TransportError::HttpStatus {
+                status,
+                code,
+                message: redact_secret_text(&message),
+            });
+        }
+
+        let doc: ServerDiscoveryDocument = serde_json::from_slice(&body)
+            .map_err(|e| TransportError::Parse(redact_secret_text(&e.to_string())))?;
+        validate_discovery_origin(&self.config.origin, &doc)?;
+        Ok(doc)
+    }
+
+    /// Probes server discovery, TLS validity, latency, auth status, and SSE capability.
+    pub fn probe_connectivity(&self) -> ConnectivityDiagnostics {
+        let started = std::time::Instant::now();
+        let origin = self.config.origin.origin().to_string();
+
+        match self.fetch_discovery() {
+            Ok(doc) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let sse_capable = doc
+                    .sse_capabilities
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!doc.sse_capabilities.is_null());
+
+                let auth_status = if !self.has_credentials() {
+                    "unauthenticated".to_string()
+                } else {
+                    match self.get_auth_session() {
+                        Ok(sess) if sess.authenticated => "authenticated".to_string(),
+                        Ok(_) => "unauthenticated".to_string(),
+                        Err(TransportError::HttpStatus {
+                            status: 401 | 403, ..
+                        }) => "expired".to_string(),
+                        Err(_) => "error".to_string(),
+                    }
+                };
+
+                ConnectivityDiagnostics {
+                    origin,
+                    discovery_ok: true,
+                    tls_ok: true,
+                    latency_ms,
+                    auth_status,
+                    sse_capable,
+                    protocol_version: Some(doc.protocol_version),
+                    server_identity: Some(doc.server_identity),
+                    error: None,
+                }
+            }
+            Err(err) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let tls_ok = !matches!(err, TransportError::TlsError(_));
+                ConnectivityDiagnostics {
+                    origin,
+                    discovery_ok: false,
+                    tls_ok,
+                    latency_ms,
+                    auth_status: "unreachable".to_string(),
+                    sse_capable: false,
+                    protocol_version: None,
+                    server_identity: None,
+                    error: Some(redact_secret_text(&err.to_string())),
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1231,7 +1320,7 @@ impl ProductClient {
         }
 
         let resp = self
-            .http
+            .sse_http
             .get(&url)
             .headers(headers)
             .send()
@@ -1472,6 +1561,84 @@ impl ProductClient {
             message: redact_secret_text(&message),
         })
     }
+}
+
+fn build_reqwest_client(
+    config: &ProductClientConfig,
+    include_overall_timeout: bool,
+) -> Result<Client, TransportError> {
+    let origin_for_redirect = config.origin.clone();
+    let redirect_policy_cfg = config.redirect_policy;
+
+    let reqwest_redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        let target = attempt.url();
+        let target_scheme = target.scheme();
+        let target_host = target.host_str().unwrap_or("");
+        let target_port = target.port_or_known_default().unwrap_or(0);
+        let target_origin = format!("{target_scheme}://{target_host}:{target_port}");
+
+        match redirect_policy_cfg {
+            RedirectPolicy::Forbid => attempt.error(RedirectBlockedError {
+                from_origin: origin_for_redirect.origin().to_string(),
+                to_origin: target_origin,
+            }),
+            RedirectPolicy::SameOriginOnly { max_redirects } => {
+                if !origin_for_redirect.same_origin(target_scheme, target_host, target_port) {
+                    return attempt.error(RedirectBlockedError {
+                        from_origin: origin_for_redirect.origin().to_string(),
+                        to_origin: target_origin,
+                    });
+                }
+                if attempt.previous().len() >= max_redirects {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            }
+        }
+    });
+
+    // TLS certificate & hostname verification are ALWAYS enabled (rustls-tls + native roots,
+    // fail-closed). Never calls danger_accept_invalid_certs or danger_accept_invalid_hostnames.
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .https_only(config.origin.is_https())
+        .connect_timeout(config.connect_timeout)
+        .redirect(reqwest_redirect)
+        .user_agent("aiagent-client-product/0.1.0");
+
+    if include_overall_timeout {
+        builder = builder.timeout(config.overall_timeout);
+    }
+
+    match &config.tls_trust_policy {
+        TlsTrustPolicy::SystemRoots => {}
+        TlsTrustPolicy::ExplicitCaPem { pem_bytes } => {
+            let pem_str = std::str::from_utf8(pem_bytes).map_err(|_| {
+                TransportError::TlsError(
+                    "invalid explicit CA PEM certificate: non-UTF-8 content".to_string(),
+                )
+            })?;
+            if !pem_str.contains("-----BEGIN CERTIFICATE-----")
+                || !pem_str.contains("-----END CERTIFICATE-----")
+            {
+                return Err(TransportError::TlsError(
+                    "invalid explicit CA PEM certificate: missing PEM certificate markers"
+                        .to_string(),
+                ));
+            }
+            let cert = reqwest::Certificate::from_pem(pem_bytes).map_err(|e| {
+                TransportError::TlsError(format!(
+                    "invalid explicit CA PEM certificate: {}",
+                    redact_secret_text(&e.to_string())
+                ))
+            })?;
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| TransportError::TlsError(redact_secret_text(&e.to_string())))
 }
 
 fn read_bounded_body(mut resp: Response, limit_bytes: usize) -> Result<Vec<u8>, TransportError> {

@@ -15,6 +15,8 @@ pub mod state;
 pub mod studio_panel;
 pub mod virtualizer;
 #[cfg(target_os = "windows")]
+pub mod windows_secret_store;
+#[cfg(target_os = "windows")]
 pub mod windows_tray;
 pub mod workspace_links;
 

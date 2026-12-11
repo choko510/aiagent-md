@@ -3,6 +3,9 @@ package com.aiagent.spaces
 import android.annotation.SuppressLint
 import android.graphics.Color
 import android.graphics.Typeface
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -71,6 +74,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loginButton: Button
 
     private lateinit var secretStore: KeystoreSecretStore
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private lateinit var assetLoader: WebViewAssetLoader
 
     private val workerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -165,7 +170,27 @@ class MainActivity : AppCompatActivity() {
             )
             dispatchVerifyStoredSessionAsync(initialGen)
         }
+        registerNetworkCallback()
         startSingleEventPump(initialGen)
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        connectivityManager = cm
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val handle = sessionHandle
+                if (handle != 0L) {
+                    workerExecutor.execute {
+                        if (sessionHandle == handle) {
+                            runCatching { RustBridge.nativeNotifyNetworkChanged(handle) }
+                        }
+                    }
+                }
+            }
+        }
+        networkCallback = cb
+        runCatching { cm.registerDefaultNetworkCallback(cb) }
     }
 
     private fun dp(value: Int): Int {
@@ -608,7 +633,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun performNativeLogoutAndSwitchServer() {
-        performNativeLogout()
+        val handle = sessionHandle
+        val gen = lifecycleGeneration.incrementAndGet()
+        authSessionGeneration.incrementAndGet()
+        pendingPickerAuthGen = 0L
+        cleanupResidualSafTempFiles()
+        pendingLoginOrigin = null
+        pendingLoginToken = null
+        workspaceRequestedForEpoch = -1L
+
+        // Preserve per-origin credentials in KeystoreSecretStore when switching servers;
+        // only explicit Sign Out / profile removal purges stored credentials.
+        showNativeAuthOverlay(
+            statusMessage = "Switch server profile. Saved credentials remain isolated per origin.",
+            errorMessage = null,
+            busy = false
+        )
+
+        workerExecutor.execute {
+            if (handle != 0L && sessionHandle == handle) {
+                runCatching {
+                    RustBridge.nativeDispatchJson(handle, """{"type":"logout"}""")
+                }
+                applyRustDomPatch()
+            }
+        }
+        startSingleEventPump(gen)
         runOnUiThread {
             originInput.requestFocus()
         }
@@ -619,6 +669,9 @@ class MainActivity : AppCompatActivity() {
      * Eliminates event-queue race conditions between session verification and regular polling.
      */
     private fun startSingleEventPump(expectedGen: Long) {
+        networkCallback?.let { cb -> runCatching { connectivityManager?.unregisterNetworkCallback(cb) } }
+        networkCallback = null
+        connectivityManager = null
         stopEventPump()
         eventPumpFuture = eventPumpExecutor.scheduleWithFixedDelay(
             {

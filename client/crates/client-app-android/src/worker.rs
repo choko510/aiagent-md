@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -365,6 +365,7 @@ pub enum WorkerCommand {
         revocation_epoch: u64,
         cancel_flag: Arc<AtomicBool>,
     },
+    NotifyNetworkChanged,
     Logout {
         session_epoch: u64,
         identity: TransportIdentityEnvelope,
@@ -797,6 +798,7 @@ fn map_activity_response(
 #[allow(clippy::too_many_lines)]
 fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>) {
     let mut client: Option<Arc<ProductClient>> = None;
+    let mut active_sse_signal: Option<Arc<AndroidSseSignal>> = None;
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -2458,6 +2460,11 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                     });
                     continue;
                 };
+                if let Some(prev_sig) = active_sse_signal.take() {
+                    prev_sig.cancel();
+                }
+                let signal = Arc::new(AndroidSseSignal::new());
+                active_sse_signal = Some(Arc::clone(&signal));
                 let prod_clone = Arc::clone(prod);
                 let tx_clone = evt_tx.clone();
                 let _ = thread::Builder::new()
@@ -2472,8 +2479,14 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                             last_event_id,
                             revocation_epoch,
                             cancel_flag,
+                            signal,
                         );
                     });
+            }
+            WorkerCommand::NotifyNetworkChanged => {
+                if let Some(ref sig) = active_sse_signal {
+                    sig.notify_network_changed();
+                }
             }
             WorkerCommand::Logout {
                 session_epoch,
@@ -2855,6 +2868,90 @@ fn emit_auth_session_event(
     });
 }
 
+#[derive(Debug, Default)]
+struct AndroidSseSignalState {
+    cancelled: bool,
+    network_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct AndroidSseSignal {
+    state: Mutex<AndroidSseSignalState>,
+    condvar: Condvar,
+}
+
+impl AndroidSseSignal {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cancel(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cancelled = true;
+            self.condvar.notify_all();
+        }
+    }
+
+    fn notify_network_changed(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.network_seq = guard.network_seq.wrapping_add(1);
+            self.condvar.notify_all();
+        }
+    }
+
+    fn current_network_seq(&self) -> u64 {
+        self.state.lock().map(|g| g.network_seq).unwrap_or(0)
+    }
+
+    /// Waits up to `total_ms` on a Condvar (zero busy-polling).
+    /// Returns `Ok(true)` if woken early by a network-change event, `Ok(false)` on normal timeout,
+    /// or `Err(())` if cancelled.
+    fn wait_backoff(
+        &self,
+        total_ms: u64,
+        cancel_flag: &AtomicBool,
+        seen_network_seq: &mut u64,
+    ) -> Result<bool, ()> {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        let Ok(guard) = self.state.lock() else {
+            return Err(());
+        };
+        if guard.cancelled || cancel_flag.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        if guard.network_seq != *seen_network_seq {
+            *seen_network_seq = guard.network_seq;
+            return Ok(true);
+        }
+        if total_ms == 0 {
+            return Ok(false);
+        }
+        let target_seq = *seen_network_seq;
+        let (guard, _) = self
+            .condvar
+            .wait_timeout_while(
+                guard,
+                std::time::Duration::from_millis(total_ms),
+                |st| {
+                    !st.cancelled
+                        && !cancel_flag.load(Ordering::SeqCst)
+                        && st.network_seq == target_seq
+                },
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.cancelled || cancel_flag.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        if guard.network_seq != *seen_network_seq {
+            *seen_network_seq = guard.network_seq;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_sse_stream_thread(
     prod: Arc<ProductClient>,
@@ -2865,6 +2962,7 @@ fn run_sse_stream_thread(
     last_event_id: Option<String>,
     revocation_epoch: u64,
     cancel_flag: Arc<AtomicBool>,
+    signal: Arc<AndroidSseSignal>,
 ) {
     if cancel_flag.load(Ordering::SeqCst) {
         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
@@ -2880,23 +2978,19 @@ fn run_sse_stream_thread(
         sse_state = sse_state.with_cursor(id);
     }
 
-    match prod.open_channel_sse(&channel_id, None, None, sse_state) {
-        Ok(mut stream) => {
-            if cancel_flag.load(Ordering::SeqCst) {
-                stream.cancel();
-                let _ = evt_tx.send(WorkerEvent::SseDisconnected {
-                    session_epoch,
-                    identity,
-                    reason: "cancelled".to_owned(),
-                });
-                return;
-            }
-            let _ = evt_tx.send(WorkerEvent::SseConnected {
-                session_epoch,
-                identity: identity.clone(),
-                channel_id,
-            });
-            loop {
+    let mut seen_network_seq = signal.current_network_seq();
+    let mut jitter_seed = session_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
+    while !cancel_flag.load(Ordering::SeqCst) {
+        let cur_seq = signal.current_network_seq();
+        if cur_seq != seen_network_seq {
+            seen_network_seq = cur_seq;
+            sse_state.reset_attempts();
+        }
+
+        let state_snap = sse_state.clone();
+        match prod.open_channel_sse(&channel_id, None, None, state_snap) {
+            Ok(mut stream) => {
                 if cancel_flag.load(Ordering::SeqCst) {
                     stream.cancel();
                     let _ = evt_tx.send(WorkerEvent::SseDisconnected {
@@ -2904,38 +2998,72 @@ fn run_sse_stream_thread(
                         identity,
                         reason: "cancelled".to_owned(),
                     });
-                    break;
+                    return;
                 }
-                match stream.next_frame() {
-                    Ok(Some(frame)) => {
-                        if cancel_flag.load(Ordering::SeqCst) {
-                            stream.cancel();
-                            let _ = evt_tx.send(WorkerEvent::SseDisconnected {
-                                session_epoch,
-                                identity,
-                                reason: "cancelled".to_owned(),
-                            });
-                            break;
-                        }
-                        if let Ok(chat_evt) = ChatSseEvent::from_frame(&frame)
-                            && let Some(incoming) = map_sse_event(frame.id, chat_evt)
-                        {
-                            let _ = evt_tx.send(WorkerEvent::SseEvent {
-                                session_epoch,
-                                identity: identity.clone(),
-                                event: incoming,
-                            });
-                        }
-                    }
-                    Ok(None) => {
+                let _ = evt_tx.send(WorkerEvent::SseConnected {
+                    session_epoch,
+                    identity: identity.clone(),
+                    channel_id: channel_id.clone(),
+                });
+
+                let disconnect_reason: Option<SseDisconnectReason>;
+                let mut saw_frame = false;
+                loop {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        stream.cancel();
                         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                             session_epoch,
                             identity,
-                            reason: "end_of_stream".to_owned(),
+                            reason: "cancelled".to_owned(),
                         });
-                        break;
+                        return;
                     }
-                    Err(SseDisconnectReason::CursorExpired410) => {
+                    match stream.next_frame() {
+                        Ok(Some(frame)) => {
+                            saw_frame = true;
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                stream.cancel();
+                                let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                                    session_epoch,
+                                    identity,
+                                    reason: "cancelled".to_owned(),
+                                });
+                                return;
+                            }
+                            if let Ok(chat_evt) = ChatSseEvent::from_frame(&frame)
+                                && let Some(incoming) = map_sse_event(frame.id, chat_evt)
+                            {
+                                let _ = evt_tx.send(WorkerEvent::SseEvent {
+                                    session_epoch,
+                                    identity: identity.clone(),
+                                    event: incoming,
+                                });
+                            }
+                        }
+                        Ok(None) => {
+                            disconnect_reason = Some(SseDisconnectReason::EndOfStream);
+                            break;
+                        }
+                        Err(reason) => {
+                            disconnect_reason = Some(reason);
+                            break;
+                        }
+                    }
+                }
+
+                // Preserve Last-Event-ID and attempt counters across reconnects.
+                sse_state = stream.into_state();
+                if cancel_flag.load(Ordering::SeqCst) {
+                    let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                        session_epoch,
+                        identity,
+                        reason: "cancelled".to_owned(),
+                    });
+                    return;
+                }
+
+                match disconnect_reason {
+                    Some(SseDisconnectReason::CursorExpired410) => {
                         let _ = evt_tx.send(WorkerEvent::SseHttpStatus {
                             session_epoch,
                             identity: identity.clone(),
@@ -2946,9 +3074,9 @@ fn run_sse_stream_thread(
                             identity,
                             reason: "cursor_expired_410".to_owned(),
                         });
-                        break;
+                        return;
                     }
-                    Err(SseDisconnectReason::Unauthorized) => {
+                    Some(SseDisconnectReason::Unauthorized) => {
                         let _ = evt_tx.send(WorkerEvent::SseHttpStatus {
                             session_epoch,
                             identity: identity.clone(),
@@ -2959,9 +3087,9 @@ fn run_sse_stream_thread(
                             identity,
                             reason: "unauthorized".to_owned(),
                         });
-                        break;
+                        return;
                     }
-                    Err(SseDisconnectReason::RevocationEpochAdvanced { observed, .. }) => {
+                    Some(SseDisconnectReason::RevocationEpochAdvanced { observed, .. }) => {
                         let _ = evt_tx.send(WorkerEvent::SseEvent {
                             session_epoch,
                             identity: identity.clone(),
@@ -2978,39 +3106,155 @@ fn run_sse_stream_thread(
                             identity,
                             reason: format!("revocation_epoch_advanced:{observed}"),
                         });
-                        break;
+                        return;
                     }
-                    Err(other) => {
+                    Some(SseDisconnectReason::Cancelled) => {
+                        let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                            session_epoch,
+                            identity,
+                            reason: "cancelled".to_owned(),
+                        });
+                        return;
+                    }
+                    Some(SseDisconnectReason::EndOfStream) | None => {
+                        if saw_frame {
+                            sse_state.reset_attempts();
+                        }
+                        jitter_seed = jitter_seed.wrapping_add(1);
+                        let Some(delay_ms) = sse_state.next_backoff_ms(jitter_seed) else {
+                            let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                                session_epoch,
+                                identity,
+                                reason: "reconnect_exhausted".to_owned(),
+                            });
+                            return;
+                        };
+                        match signal.wait_backoff(delay_ms, &cancel_flag, &mut seen_network_seq) {
+                            Ok(true) => sse_state.reset_attempts(),
+                            Ok(false) => {}
+                            Err(()) => {
+                                let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                                    session_epoch,
+                                    identity,
+                                    reason: "cancelled".to_owned(),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    Some(reason) if reason.should_auto_reconnect() => {
+                        jitter_seed = jitter_seed.wrapping_add(1);
+                        let Some(delay_ms) = sse_state.next_backoff_ms(jitter_seed) else {
+                            let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                                session_epoch,
+                                identity,
+                                reason: "reconnect_exhausted".to_owned(),
+                            });
+                            return;
+                        };
+                        match signal.wait_backoff(delay_ms, &cancel_flag, &mut seen_network_seq) {
+                            Ok(true) => sse_state.reset_attempts(),
+                            Ok(false) => {}
+                            Err(()) => {
+                                let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                                    session_epoch,
+                                    identity,
+                                    reason: "cancelled".to_owned(),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    Some(other) => {
                         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                             session_epoch,
                             identity,
                             reason: format!("{other:?}"),
                         });
-                        break;
+                        return;
+                    }
+                }
+            }
+            Err(TransportError::CursorExpired410 { .. }) => {
+                let _ = evt_tx.send(WorkerEvent::SseHttpStatus {
+                    session_epoch,
+                    identity: identity.clone(),
+                    status_code: 410,
+                });
+                let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                    session_epoch,
+                    identity,
+                    reason: "cursor_expired_410".to_owned(),
+                });
+                return;
+            }
+            Err(TransportError::HttpStatus { status, .. }) => {
+                let _ = evt_tx.send(WorkerEvent::SseHttpStatus {
+                    session_epoch,
+                    identity: identity.clone(),
+                    status_code: status,
+                });
+                if status == 401 || status == 403 || status == 404 || status == 410 {
+                    let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                        session_epoch,
+                        identity,
+                        reason: format!("http_status_{status}"),
+                    });
+                    return;
+                }
+                jitter_seed = jitter_seed.wrapping_add(1);
+                let Some(delay_ms) = sse_state.next_backoff_ms(jitter_seed) else {
+                    let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                        session_epoch,
+                        identity,
+                        reason: format!("reconnect_exhausted:http_status_{status}"),
+                    });
+                    return;
+                };
+                match signal.wait_backoff(delay_ms, &cancel_flag, &mut seen_network_seq) {
+                    Ok(true) => sse_state.reset_attempts(),
+                    Ok(false) => {}
+                    Err(()) => {
+                        let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                            session_epoch,
+                            identity,
+                            reason: "cancelled".to_owned(),
+                        });
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                jitter_seed = jitter_seed.wrapping_add(1);
+                let Some(delay_ms) = sse_state.next_backoff_ms(jitter_seed) else {
+                    let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                        session_epoch,
+                        identity,
+                        reason: format!("reconnect_exhausted:{err}"),
+                    });
+                    return;
+                };
+                match signal.wait_backoff(delay_ms, &cancel_flag, &mut seen_network_seq) {
+                    Ok(true) => sse_state.reset_attempts(),
+                    Ok(false) => {}
+                    Err(()) => {
+                        let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+                            session_epoch,
+                            identity,
+                            reason: "cancelled".to_owned(),
+                        });
+                        return;
                     }
                 }
             }
         }
-        Err(TransportError::HttpStatus { status, .. }) => {
-            let _ = evt_tx.send(WorkerEvent::SseHttpStatus {
-                session_epoch,
-                identity: identity.clone(),
-                status_code: status,
-            });
-            let _ = evt_tx.send(WorkerEvent::SseDisconnected {
-                session_epoch,
-                identity,
-                reason: format!("http_status_{status}"),
-            });
-        }
-        Err(err) => {
-            let _ = evt_tx.send(WorkerEvent::SseDisconnected {
-                session_epoch,
-                identity,
-                reason: err.to_string(),
-            });
-        }
     }
+
+    let _ = evt_tx.send(WorkerEvent::SseDisconnected {
+        session_epoch,
+        identity,
+        reason: "cancelled".to_owned(),
+    });
 }
 
 fn map_message_dto(dto: MessageDto) -> ChatMessage {

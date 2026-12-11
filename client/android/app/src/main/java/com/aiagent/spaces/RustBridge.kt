@@ -48,6 +48,9 @@ object RustBridge {
     external fun nativeOnLifecycleResume(handle: Long): String
 
     @JvmStatic
+    external fun nativeNotifyNetworkChanged(handle: Long): String
+
+    @JvmStatic
     external fun nativeDestroySession(handle: Long)
 
     @JvmStatic

@@ -10,6 +10,7 @@ pub mod http;
 pub mod observe_ws;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub mod product_http;
+pub mod profiles;
 pub mod remote_devices;
 pub mod routes;
 pub mod secret_store;
@@ -19,7 +20,8 @@ pub mod sse_client;
 
 pub use auth::{
     AuthConfig, AuthCredentials, ClientConfig, OriginConfig, OriginPolicy, ProductClientConfig,
-    ProductOrigin, RedactedToken, RedirectPolicy, SecretString, is_strict_loopback_host,
+    ProductOrigin, RedactedToken, RedirectPolicy, SecretString, TlsTrustPolicy,
+    is_strict_loopback_host, normalize_user_server_url,
 };
 pub use dto::{
     ActiveRunDto, ActivityBadgeCounts, ActivityItemDto, ActivityResponseDto,
@@ -46,7 +48,7 @@ pub use observe_ws::{
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub use product_http::{ProductClient, validate_product_endpoint_path};
 pub use routes::{
-    ROUTE_ARTIFACTS_GENERATED, ROUTE_AUTH_LOGIN, ROUTE_AUTH_SESSION, ROUTE_CHANNELS_STANDALONE,
+    ROUTE_ARTIFACTS_GENERATED, ROUTE_AUTH_LOGIN, ROUTE_WELL_KNOWN_DISCOVERY, ROUTE_AUTH_SESSION, ROUTE_CHANNELS_STANDALONE,
     ROUTE_MODELS, ROUTE_MODELS_HEALTH, ROUTE_MULTIMODAL_UPLOADS, ROUTE_UI_ACTIVITY, ROUTE_UI_CHATS,
     ROUTE_UI_NOTES, ROUTE_UI_SPACES, ROUTE_UI_STUDIO_GENERATE, ROUTE_UI_STUDIO_ROLLBACK,
     ROUTE_UI_STUDIO_SPACE_PROPOSAL, ROUTE_UI_STUDIO_STATE, ROUTE_WATCHES, SessionInstanceId,
@@ -61,7 +63,7 @@ pub use secret_store::{
     AndroidKeystoreAdapter, AndroidKeystorePolicy, IosKeychainAdapter, IosKeychainPolicy,
     MemorySecretStore, PlatformSecretBridge, SECRET_KEY_BEARER_TOKEN, SECRET_KEY_CSRF_TOKEN,
     SECRET_KEY_SESSION_COOKIE, SecretStore, SecretStoreBackend, WindowsCredentialStoreAdapter,
-    WindowsCredentialStorePolicy,
+    WindowsCredentialStorePolicy, scoped_secret_key,
 };
 pub use sha256::{sha256_bytes, sha256_hex};
 pub use sse::{
@@ -108,4 +110,9 @@ pub use routes::{
     ROUTE_DEVICES, ROUTE_DEVICES_CAPABILITIES, ROUTE_DEVICES_PAIR_APPROVE,
     ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, route_device_consents,
     route_device_control, route_device_detail, route_device_dispatches,
+};
+
+pub use profiles::{
+    ConnectivityDiagnostics, MAX_PAIRING_QR_BYTES, PairingQrPayload, ServerConnectionState,
+    ServerDiscoveryDocument, ServerProfile, parse_pairing_qr_payload, validate_discovery_origin,
 };

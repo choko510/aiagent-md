@@ -111,6 +111,7 @@ final class KeychainSecretStore {
         try storeSecret(key: Self.activeOriginKey, value: normalized)
     }
 
+    /// Explicitly removes credentials for a single origin (call ONLY on explicit logout or profile deletion, never on server switch).
     func purgeOrigin(_ origin: String) throws {
         if let tokenKey = Self.scopedKey(Self.sessionTokenKey, forOrigin: origin) {
             try deleteSecret(key: tokenKey)

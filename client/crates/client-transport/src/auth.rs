@@ -159,6 +159,119 @@ pub enum RedirectPolicy {
     SameOriginOnly { max_redirects: usize },
 }
 
+/// TLS root CA trust policy for [`ProductClientConfig`].
+///
+/// Certificate and hostname verification are ALWAYS enabled (fail-closed).
+/// There is intentionally no option to disable certificate validation.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum TlsTrustPolicy {
+    /// Trust OS native root CAs (via `rustls-tls-native-roots`) plus bundled WebPKI roots.
+    #[default]
+    SystemRoots,
+    /// Trust OS native root CAs plus an explicit private CA certificate in PEM format.
+    ExplicitCaPem { pem_bytes: Vec<u8> },
+}
+
+impl fmt::Debug for TlsTrustPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SystemRoots => f.write_str("TlsTrustPolicy::SystemRoots"),
+            Self::ExplicitCaPem { pem_bytes } => f
+                .debug_struct("TlsTrustPolicy::ExplicitCaPem")
+                .field("pem_bytes_len", &pem_bytes.len())
+                .finish(),
+        }
+    }
+}
+
+/// Normalizes a user-entered server URL or bare hostname into a canonical origin URL.
+///
+/// Rules:
+/// - Defaults bare hostnames (e.g. `spaces.example.com` or `spaces.example.com:8443`) to `https://`.
+/// - Allows `http://` ONLY for strict loopback hosts (`127.0.0.1`, `localhost`, `[::1]`).
+/// - Rejects non-loopback `http://`, unsupported schemes, userinfo (`@`), query (`?`), fragment (`#`),
+///   whitespace/control characters, and `..` path traversal.
+/// - Lowercases scheme and host, omits default ports (`:443` / `:80`), and strips trailing `/`.
+pub fn normalize_user_server_url(raw: &str) -> Result<String, TransportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ORIGIN_LEN {
+        return Err(TransportError::InvalidOrigin(
+            "server URL must be 1..=512 characters".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(TransportError::InvalidOrigin(
+            "server URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(TransportError::InvalidOrigin(
+            "server URL must not include query or fragment".to_string(),
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with(':') {
+        return Err(TransportError::InvalidOrigin(
+            "server URL must start with a valid scheme or hostname".to_string(),
+        ));
+    }
+
+    let (scheme, rest) = if let Some((scheme_raw, after)) = trimmed.split_once("://") {
+        let s = scheme_raw.to_ascii_lowercase();
+        if s != "https" && s != "http" {
+            return Err(TransportError::InvalidOrigin(format!(
+                "unsupported scheme '{scheme_raw}'; only https:// (or loopback http://) is allowed"
+            )));
+        }
+        (s, after)
+    } else {
+        ("https".to_string(), trimmed)
+    };
+
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(TransportError::InvalidOrigin(
+            "missing host in server URL".to_string(),
+        ));
+    }
+    if authority.contains('@') {
+        return Err(TransportError::InvalidOrigin(
+            "userinfo credentials are forbidden in server URL".to_string(),
+        ));
+    }
+
+    let default_port = if scheme == "https" { 443u16 } else { 80u16 };
+    let (host, port) = parse_host_port_with_default(authority, default_port)?;
+
+    if scheme == "http" && !is_strict_loopback_host(&host) {
+        return Err(TransportError::InvalidOrigin(format!(
+            "plaintext http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1]); rejected '{host}'"
+        )));
+    }
+
+    let base_path = path_part.trim_end_matches('/');
+    validate_base_path(base_path)?;
+
+    let host_fmt = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let origin = if port == default_port {
+        format!("{scheme}://{host_fmt}")
+    } else {
+        format!("{scheme}://{host_fmt}:{port}")
+    };
+
+    if base_path.is_empty() {
+        Ok(origin)
+    } else {
+        Ok(format!("{origin}{base_path}"))
+    }
+}
+
 /// Validated origin for the production HTTPS/TLS transport (`product_http`).
 ///
 /// Enforces fail-closed HTTPS by default. Plaintext `http://` is rejected for all
@@ -343,6 +456,8 @@ pub struct ProductClientConfig {
     pub max_response_bytes: usize,
     pub max_download_bytes: usize,
     pub redirect_policy: RedirectPolicy,
+    pub tls_trust_policy: TlsTrustPolicy,
+    pub profile_id: Option<String>,
 }
 
 impl ProductClientConfig {
@@ -356,7 +471,21 @@ impl ProductClientConfig {
             max_response_bytes: 4 * 1024 * 1024,
             max_download_bytes: 32 * 1024 * 1024,
             redirect_policy: RedirectPolicy::Forbid,
+            tls_trust_policy: TlsTrustPolicy::SystemRoots,
+            profile_id: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_tls_trust_policy(mut self, policy: TlsTrustPolicy) -> Self {
+        self.tls_trust_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_profile_id(mut self, profile_id: impl Into<String>) -> Self {
+        self.profile_id = Some(profile_id.into());
+        self
     }
 }
 
@@ -371,6 +500,8 @@ impl fmt::Debug for ProductClientConfig {
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_download_bytes", &self.max_download_bytes)
             .field("redirect_policy", &self.redirect_policy)
+            .field("tls_trust_policy", &self.tls_trust_policy)
+            .field("profile_id", &self.profile_id)
             .finish()
     }
 }

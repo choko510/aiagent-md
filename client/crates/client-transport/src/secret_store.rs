@@ -34,6 +34,16 @@ pub trait SecretStore: Send + Sync {
     fn backend_kind(&self) -> SecretStoreBackend;
 }
 
+/// Builds a profile-scoped secret store key so credentials for distinct server profiles
+/// are strictly isolated inside the same OS `SecretStore`.
+pub fn scoped_secret_key(profile_id: &str, key: &str) -> Result<String, TransportError> {
+    validate_secret_key(profile_id)?;
+    validate_secret_key(key)?;
+    let scoped = format!("profile:{profile_id}:{key}");
+    validate_secret_key(&scoped)?;
+    Ok(scoped)
+}
+
 pub fn validate_secret_key(key: &str) -> Result<(), TransportError> {
     if key.is_empty()
         || key.len() > 128

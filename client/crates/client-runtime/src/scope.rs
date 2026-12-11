@@ -1,10 +1,12 @@
 use client_core::ScopeEpoch;
 use client_transport::routes::TransportIdentityEnvelope;
 use client_transport::{
-    AuthCredentials, ProductClient, ProductClientConfig, ProductOrigin, TransportError,
+    AuthCredentials, ProductClient, ProductClientConfig, ProductOrigin, SecretStore,
+    TlsTrustPolicy, TransportError,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 
 /// Multi-tenant / account / workspace / channel / task scope carried on every
 /// runtime request and response.
@@ -211,6 +213,39 @@ pub fn build_runtime_client(
     cookie: Option<String>,
     csrf_token: Option<String>,
 ) -> Result<ProductClient, TransportError> {
+    build_runtime_client_with_store(server_url, bearer_token, cookie, csrf_token, None)
+}
+
+/// Builds a TLS-enforced [`ProductClient`] attached to an optional OS [`SecretStore`].
+pub fn build_runtime_client_with_store(
+    server_url: &str,
+    bearer_token: Option<String>,
+    cookie: Option<String>,
+    csrf_token: Option<String>,
+    secret_store: Option<Arc<dyn SecretStore>>,
+) -> Result<ProductClient, TransportError> {
+    build_runtime_client_with_options(
+        server_url,
+        bearer_token,
+        cookie,
+        csrf_token,
+        secret_store,
+        TlsTrustPolicy::SystemRoots,
+        None,
+    )
+}
+
+/// Builds a TLS-enforced [`ProductClient`] with explicit trust policy, profile scope, and secret store.
+#[allow(clippy::too_many_arguments)]
+pub fn build_runtime_client_with_options(
+    server_url: &str,
+    bearer_token: Option<String>,
+    cookie: Option<String>,
+    csrf_token: Option<String>,
+    secret_store: Option<Arc<dyn SecretStore>>,
+    tls_trust_policy: TlsTrustPolicy,
+    profile_id: Option<String>,
+) -> Result<ProductClient, TransportError> {
     #[cfg(feature = "allow-loopback-http")]
     let origin = ProductOrigin::parse_allowing_loopback_http(server_url)?;
     #[cfg(not(feature = "allow-loopback-http"))]
@@ -224,6 +259,9 @@ pub fn build_runtime_client(
         AuthCredentials::None
     };
 
-    let config = ProductClientConfig::new(origin, creds);
-    ProductClient::new(config)
+    let mut config = ProductClientConfig::new(origin, creds).with_tls_trust_policy(tls_trust_policy);
+    if let Some(pid) = profile_id {
+        config = config.with_profile_id(pid);
+    }
+    ProductClient::with_secret_store(config, secret_store)
 }
