@@ -222,6 +222,7 @@ fn rsk03_connection_ca_pin_and_local_policy_persist_and_sync_to_drivers() {
                 allowed_browser_origins: vec!["javascript:alert(1)".into()],
                 allow_mock_build: false,
                 allow_mock_android: false,
+                ..Default::default()
             })
             .is_err());
 
@@ -232,6 +233,7 @@ fn rsk03_connection_ca_pin_and_local_policy_persist_and_sync_to_drivers() {
                 allowed_browser_origins: vec!["https://app.example.com".into()],
                 allow_mock_build: true,
                 allow_mock_android: false,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(
@@ -286,6 +288,7 @@ fn rsk03_connection_ca_pin_and_local_policy_persist_and_sync_to_drivers() {
             allowed_browser_origins: vec!["https://docs.example.com".into()],
             allow_mock_build: false,
             allow_mock_android: false,
+            ..Default::default()
         })
         .unwrap();
         {
@@ -574,6 +577,7 @@ fn account_origin_switch_a_b_a_isolates_state_and_blocks_unresolved_unknown() {
         allowed_browser_origins: vec!["https://alpha.example.com".into()],
         allow_mock_build: false,
         allow_mock_android: false,
+        ..Default::default()
     })
     .unwrap();
 
@@ -618,6 +622,7 @@ fn account_origin_switch_a_b_a_isolates_state_and_blocks_unresolved_unknown() {
         allowed_browser_origins: vec!["https://beta.example.com".into()],
         allow_mock_build: false,
         allow_mock_android: false,
+        ..Default::default()
     })
     .unwrap();
 
@@ -661,6 +666,7 @@ fn native_exec_config_capability_and_concurrent_stop_revoke() {
             workspace_root: None,
             cache_enabled: true,
             max_cache_bytes: None,
+            ..Default::default()
         })
         .unwrap_err()
         .code,
@@ -675,6 +681,7 @@ fn native_exec_config_capability_and_concurrent_stop_revoke() {
             workspace_root: Some(ws_canonical.to_string_lossy().into_owned()),
             cache_enabled: true,
             max_cache_bytes: Some(32 * 1024 * 1024),
+            ..Default::default()
         })
         .unwrap();
     assert!(!offline.active_permissions.workspace_read_native);
@@ -726,6 +733,7 @@ fn native_exec_config_capability_and_concurrent_stop_revoke() {
             workspace_root: Some(ws_canonical.to_string_lossy().into_owned()),
             cache_enabled: false,
             max_cache_bytes: None,
+            ..Default::default()
         })
         .unwrap_err()
         .code,
@@ -752,6 +760,7 @@ fn native_exec_config_capability_and_concurrent_stop_revoke() {
             workspace_root: Some(ws_canonical.to_string_lossy().into_owned()),
             cache_enabled: true,
             max_cache_bytes: None,
+            ..Default::default()
         })
         .unwrap_err()
         .code,
@@ -831,6 +840,7 @@ fn audit_query_and_startup_preferences_persist() {
             .configure_startup_preferences(StartupPreferences {
                 launch_at_login: true,
                 background_resident: true,
+                ..Default::default()
             })
             .unwrap();
         assert!(snap.startup_prefs.launch_at_login);

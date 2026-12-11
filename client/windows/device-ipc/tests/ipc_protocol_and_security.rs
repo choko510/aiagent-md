@@ -29,12 +29,14 @@ fn sample_snapshot() -> DeviceStatusSnapshot {
             allowed_workspace_roots: vec!["C:\\Users\\demo\\workspace".to_string()],
             allowed_desktop_apps: vec!["notepad.exe".to_string()],
             allowed_browser_origins: vec!["https://docs.example.com".to_string()],
+            ..LocalPolicyConfig::default()
         },
         native_exec: NativeExecConfig {
             enabled: true,
             max_concurrent_jobs: 2,
             timeout_secs: 30,
             allowlisted_profiles: vec!["safe-build".to_string()],
+            ..NativeExecConfig::default()
         },
         active_lease: None,
         pending_unknown_ops: vec![PendingUnknownOp {
@@ -53,6 +55,7 @@ fn sample_snapshot() -> DeviceStatusSnapshot {
         }],
         snapshot_seq: 42,
         updated_at_epoch_ms: 1_700_000_000_002,
+        ..DeviceStatusSnapshot::default()
     }
 }
 
@@ -704,4 +707,60 @@ fn non_windows_named_pipe_entrypoints_fail_closed_with_unsupported_platform() {
         NamedPipeClient::connect_current_user(),
         Err(IpcError::UnsupportedPlatform("Windows-only Named Pipe IPC"))
     ));
+}
+
+#[test]
+fn estop_frame_codec_and_pipe_name_contract() {
+    use aiagent_device_ipc::{
+        decode_estop_frame, encode_estop_frame, estop_pipe_name_for_sid, EmergencyStopAck,
+        EmergencyStopRequest, IpcIdentityBinding, RuntimeLifecycleState, MAX_ESTOP_FRAME_BYTES,
+    };
+
+    let pipe_a = estop_pipe_name_for_sid("S-1-5-21-100-200-300-1001");
+    let pipe_b = estop_pipe_name_for_sid("S-1-5-21-100-200-300-1002");
+    assert!(pipe_a.starts_with(r"\\.\pipe\aiagent-device-estop-v1-"));
+    assert_ne!(pipe_a, pipe_b);
+
+    let req = EmergencyStopRequest {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        client_pid: 4242,
+        request_id: "estop-1".to_string(),
+        reason: "user_clicked_stop".to_string(),
+    };
+    let encoded = encode_estop_frame(&req).expect("valid estop request must encode");
+    let (decoded, consumed): (EmergencyStopRequest, usize) =
+        decode_estop_frame(&encoded).expect("valid estop request must decode");
+    assert_eq!(decoded, req);
+    assert_eq!(consumed, encoded.len());
+
+    let ack = EmergencyStopAck {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        request_id: "estop-1".to_string(),
+        stopped_at_epoch_ms: 1_700_000_000_000,
+        control_persisted: true,
+        server_pid: 9999,
+    };
+    let encoded_ack = encode_estop_frame(&ack).expect("valid estop ack must encode");
+    let (decoded_ack, _): (EmergencyStopAck, usize) =
+        decode_estop_frame(&encoded_ack).expect("valid estop ack must decode");
+    assert_eq!(decoded_ack, ack);
+
+    let oversized = EmergencyStopRequest {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        client_pid: 4242,
+        request_id: "estop-big".to_string(),
+        reason: "x".repeat(MAX_ESTOP_FRAME_BYTES + 1),
+    };
+    assert!(matches!(
+        encode_estop_frame(&oversized),
+        Err(IpcError::FrameTooLarge { max, .. }) if max == MAX_ESTOP_FRAME_BYTES
+    ));
+
+    let def_snap = DeviceStatusSnapshot::default();
+    assert_eq!(def_snap.account_scope, "");
+    assert_eq!(
+        def_snap.runtime_lifecycle_state,
+        RuntimeLifecycleState::UiOnlyConfirmed
+    );
+    assert_eq!(def_snap.identity_binding, IpcIdentityBinding::default());
 }

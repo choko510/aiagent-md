@@ -72,6 +72,7 @@ fn spawn_test_server(
                 IpcCommand::StartPairing { .. } => CommandAck::PairingStarted {
                     pairing_id: "pair-42".to_string(),
                     expires_at_epoch_ms: now + 60_000,
+                    verification_code: Some("842-913".to_string()),
                 },
                 IpcCommand::ConfigureLocalPolicy(cfg) => {
                     snapshot.local_policy = cfg;
@@ -85,6 +86,26 @@ fn spawn_test_server(
                         message: "native exec updated".to_string(),
                     }
                 }
+                IpcCommand::ConfigureLifecycle {
+                    mode,
+                    autostart_on_login,
+                    persist_in_background_on_ui_close,
+                    tray_enabled,
+                } => {
+                    snapshot.lifecycle_mode = mode;
+                    snapshot.autostart_on_login = autostart_on_login;
+                    snapshot.keep_in_tray_on_close = persist_in_background_on_ui_close;
+                    snapshot.tray_enabled = tray_enabled;
+                    CommandAck::Accepted {
+                        message: "lifecycle updated".to_string(),
+                    }
+                }
+                IpcCommand::UiClosing { keep_in_tray, .. } => CommandAck::Accepted {
+                    message: format!("ui_closing keep_in_tray={keep_in_tray}"),
+                },
+                IpcCommand::ShutdownService { reason } => CommandAck::Accepted {
+                    message: format!("shutdown_service reason={reason}"),
+                },
                 _ => CommandAck::Accepted {
                     message: "ok".to_string(),
                 },
@@ -270,7 +291,7 @@ fn trusted_shell_token_isolates_privileged_commands_from_untrusted_payloads() {
 
     // Trusted UI shell with sealed token can dispatch privileged commands end-to-end
     let (client_ep, server_ep) = InMemoryEndpoint::pair(16, 500, 8000);
-    let server = spawn_test_server(server_ep, 5);
+    let server = spawn_test_server(server_ep, 8);
     let mut bridge = DeviceBridge::new(AgentLaunchMode::Unified, 16);
     let snap = bridge.connect(client_ep, 500, true, "acct-1").unwrap();
     assert_eq!(snap.device_id.as_deref(), Some("dev-win-01"));
@@ -286,6 +307,8 @@ fn trusted_shell_token_isolates_privileged_commands_from_untrusted_payloads() {
                 allowed_workspace_roots: vec!["D:\\proj".to_string()],
                 allowed_desktop_apps: vec!["code.exe".to_string()],
                 allowed_browser_origins: vec!["https://spaces.example.invalid".to_string()],
+                allow_screen_capture_opt_in: true,
+                allow_desktop_input_opt_in: false,
             }),
         )
         .unwrap();
@@ -294,22 +317,41 @@ fn trusted_shell_token_isolates_privileged_commands_from_untrusted_payloads() {
             &token,
             PrivilegedCommand::ConfigureNativeExec(NativeExecConfig {
                 enabled: true,
-                max_concurrent_jobs: 1,
-                timeout_secs: 15,
+                max_concurrent_jobs: 2,
+                timeout_secs: 45,
                 allowlisted_profiles: vec!["lint".to_string()],
+                workspace_id: Some("ws-main".to_string()),
+                workspace_root: Some("D:\\proj".to_string()),
+                allowed_operations: vec!["read_file".to_string(), "search".to_string()],
+                cache_enabled: true,
+                cache_max_entries: 2048,
+                cache_max_bytes: 128 * 1024 * 1024,
+                watch_filesystem: true,
+                max_output_bytes: 512 * 1024,
+                encoding_mode: "utf8".to_string(),
             }),
         )
         .unwrap();
     let pairing_ack = bridge
         .dispatch_privileged(
             &token,
-            PrivilegedCommand::StartPairing {
+            PrivilegedCommand::StartPairingScoped {
                 gateway_url: "wss://gw.example.invalid".to_string(),
                 account_scope: "acct-1".to_string(),
+                bootstrap_token: Some("boot-tok".to_string()),
+                tenant_id: Some("tenant-1".to_string()),
+                owner_user_id: Some("user-1".to_string()),
+                server_origin: Some("https://gw.example.invalid".to_string()),
             },
         )
         .unwrap();
-    assert!(matches!(pairing_ack, CommandAck::PairingStarted { .. }));
+    assert!(matches!(
+        pairing_ack,
+        CommandAck::PairingStarted {
+            ref verification_code,
+            ..
+        } if verification_code.as_deref() == Some("842-913")
+    ));
     bridge
         .dispatch_privileged(
             &token,
@@ -325,6 +367,34 @@ fn trusted_shell_token_isolates_privileged_commands_from_untrusted_payloads() {
             PrivilegedCommand::ReconcileUnknown {
                 op_id: "op-1".to_string(),
                 action: ReconcileAction::AbortAndQuarantine,
+            },
+        )
+        .unwrap();
+    bridge
+        .dispatch_privileged(
+            &token,
+            PrivilegedCommand::ConfigureLifecycleExtended {
+                mode: AgentLaunchMode::Unified,
+                autostart_on_login: false,
+                persist_in_background_on_ui_close: true,
+                tray_enabled: true,
+            },
+        )
+        .unwrap();
+    bridge
+        .dispatch_privileged(
+            &token,
+            PrivilegedCommand::UiClosing {
+                ui_instance_id: "ui-42".to_string(),
+                keep_in_tray: false,
+            },
+        )
+        .unwrap();
+    bridge
+        .dispatch_privileged(
+            &token,
+            PrivilegedCommand::ShutdownService {
+                reason: "test_shutdown".to_string(),
             },
         )
         .unwrap();

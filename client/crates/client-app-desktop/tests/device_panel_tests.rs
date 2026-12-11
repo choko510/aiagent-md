@@ -1,8 +1,9 @@
 use client_app_desktop::cli::CliConfig;
 use client_app_desktop::device_panel::{
-    AuditLogEntryView, DesktopAgentLaunchMode, DevicePanelAction, DevicePanelState, DeviceSubTab,
-    DeviceUiEvent, DeviceUiSnapshotEvent, InFlightOperationView, LEGACY_CONTROL_PARITY_TABLE,
-    LifecycleDraft, LocalConnectionDraft, LocalDeviceStatusBadge, OperationExecutionState,
+    AuditLogEntryView, DesktopAgentLaunchMode, DesktopRuntimeLifecycleState, DevicePanelAction,
+    DevicePanelState, DeviceSubTab, DeviceUiEvent, DeviceUiSnapshotEvent, InFlightOperationView,
+    LEGACY_CONTROL_PARITY_TABLE, LifecycleDraft, LocalConnectionDraft, LocalDeviceStatusBadge,
+    LocalPolicySnapshotView, NativeExecSnapshotView, OperationExecutionState,
     RemoteDevicesViewModel, UNREACHABLE_STOP_WARNING_EN, UNREACHABLE_STOP_WARNING_JA, UiLocale,
     render_device_panel_with_platform,
 };
@@ -411,6 +412,10 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
 
     // 3. Exercise full local DevicePanelState action parity + UNKNOWN reconciliation
     let mut state = DevicePanelState::default();
+    state.sync_ui_identity(
+        Some("user@example.com".to_string()),
+        Some("https://spaces.example.com".to_string()),
+    );
     state
         .apply_local_action(DevicePanelAction::ConfigureLifecycle {
             mode: DesktopAgentLaunchMode::Unified,
@@ -484,6 +489,7 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
             advertised_capabilities: vec!["desktop_enumerate".to_string()],
             control_persisted: true,
             updated_at_ms: seq * 100,
+            ..Default::default()
         }));
     }
     assert_eq!(state.event_queue.coalesced_snapshots(), 4);
@@ -512,13 +518,27 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
         .expect_err("Resume must be blocked while UNKNOWN operation is unresolved");
     assert!(resume_err.contains("UNKNOWN_OPERATIONS_REQUIRE_CONFIRMATION"));
 
-    // Reconcile UNKNOWN op -> Resume now succeeds
+    // Reconcile UNKNOWN op -> must NOT optimistically clear UNKNOWN before IPC confirmation (R11-06)
     state
         .apply_local_action(DevicePanelAction::ReconcileUnknown {
             op_id: "op-unknown-1".to_string(),
             confirmed_applied: false,
         })
         .unwrap();
+    assert_eq!(state.unresolved_unknown_count(), 1);
+    assert_eq!(
+        state.pending_local_action.as_deref(),
+        Some("ReconcileUnknown")
+    );
+    // Once IPC confirms resolution, UNKNOWN count drops to 0 and Resume succeeds
+    state.push_ui_event(DeviceUiEvent::OperationUpdated(InFlightOperationView {
+        op_id: "op-unknown-1".to_string(),
+        operation: "reconciled".to_string(),
+        target: "notes.txt".to_string(),
+        started_at_ms: 500,
+        state: OperationExecutionState::Failed,
+    }));
+    assert_eq!(state.drain_ui_events(&ctx, 8), 1);
     assert_eq!(state.unresolved_unknown_count(), 0);
     // ResumeLocal queues pending action; status remains Paused until IPC SnapshotUpdated confirms Online
     state
@@ -535,6 +555,7 @@ fn full_18_legacy_control_parity_and_non_blocking_event_queue_coalescing() {
         advertised_capabilities: vec!["desktop_enumerate".to_string()],
         control_persisted: true,
         updated_at_ms: 600,
+        ..Default::default()
     }));
     assert_eq!(state.drain_ui_events(&ctx, 8), 1);
     assert_eq!(state.local_status, LocalDeviceStatusBadge::Online);
@@ -798,4 +819,344 @@ fn remote_pc_revoke_confirmation_and_auth_failure_purge() {
     assert!(state.remote_drafts.approve_verification_code.is_empty());
     assert!(state.pending_remote_revoke_device_id.is_none());
     assert!(state.pending_local_action.is_none());
+}
+
+#[test]
+fn r11_verified_origin_matching_handles_https_wss_and_rejects_downgrades() {
+    use client_app_desktop::origins_match_server_and_gateway;
+
+    // Matching https <-> wss (default 443 and explicit ports)
+    assert!(origins_match_server_and_gateway(
+        "https://spaces.example.com",
+        "wss://spaces.example.com/v1/device-gateway/ws"
+    ));
+    assert!(origins_match_server_and_gateway(
+        "https://spaces.example.com:443",
+        "wss://SPACES.EXAMPLE.COM/ws"
+    ));
+    assert!(origins_match_server_and_gateway(
+        "https://spaces.example.com:8443",
+        "wss://spaces.example.com:8443/v1/ws"
+    ));
+    assert!(origins_match_server_and_gateway(
+        "https://spaces.example.com",
+        "https://spaces.example.com"
+    ));
+
+    // Loopback http <-> ws allowed ONLY on loopback hosts
+    assert!(origins_match_server_and_gateway(
+        "http://127.0.0.1:8080",
+        "ws://127.0.0.1:8080/v1/ws"
+    ));
+    assert!(origins_match_server_and_gateway(
+        "http://localhost:3000",
+        "ws://localhost:3000/ws"
+    ));
+
+    // Reject scheme downgrades, non-loopback http/ws, host/port/userinfo mismatches, invalid URLs
+    assert!(!origins_match_server_and_gateway(
+        "https://spaces.example.com",
+        "ws://spaces.example.com/ws"
+    ));
+    assert!(!origins_match_server_and_gateway(
+        "http://127.0.0.1:8080",
+        "wss://127.0.0.1:8080/ws"
+    ));
+    assert!(!origins_match_server_and_gateway(
+        "http://spaces.example.com",
+        "ws://spaces.example.com/ws"
+    ));
+    assert!(!origins_match_server_and_gateway(
+        "https://spaces.example.com:8443",
+        "wss://spaces.example.com:9443/ws"
+    ));
+    assert!(!origins_match_server_and_gateway(
+        "https://user@spaces.example.com",
+        "wss://spaces.example.com/ws"
+    ));
+    assert!(!origins_match_server_and_gateway(
+        "not-a-url",
+        "wss://spaces.example.com/ws"
+    ));
+}
+
+#[test]
+fn r11_unauthenticated_ui_fails_closed_when_agent_has_registered_identity() {
+    let mut state = DevicePanelState::default();
+    state
+        .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+            mode: DesktopAgentLaunchMode::Unified,
+            keep_in_tray_on_close: false,
+            autostart_on_login: false,
+        })
+        .unwrap();
+
+    // Agent reports a registered owner + wss gateway origin while UI is signed out (None)
+    state.account_binding.agent_registered_owner = Some("user-123".to_string());
+    state.account_binding.agent_registered_origin =
+        Some("wss://spaces.example.com/v1/device-gateway/ws".to_string());
+    state.account_binding.ui_account_id = None;
+    state.account_binding.ui_server_origin = None;
+
+    let mismatch = state
+        .account_origin_mismatch()
+        .expect("unauthenticated UI must fail closed when agent has identity");
+    assert!(mismatch.unauthenticated_ui);
+    assert!(
+        state
+            .apply_local_action(DevicePanelAction::PauseLocal)
+            .is_err()
+    );
+
+    // Passing display auth_label instead of authoritative user_id mismatches
+    state.sync_ui_identity(
+        Some("user-123 (bearer)".to_string()),
+        Some("https://spaces.example.com".to_string()),
+    );
+    let label_mismatch = state
+        .account_origin_mismatch()
+        .expect("auth_label must not match authoritative user_id");
+    assert!(label_mismatch.account_mismatch.is_some());
+
+    // Passing authoritative user_id + matching https origin clears mismatch against wss gateway
+    state.sync_ui_identity(
+        Some("user-123".to_string()),
+        Some("https://spaces.example.com".to_string()),
+    );
+    state.account_binding.agent_registered_owner = Some("user-123".to_string());
+    state.account_binding.agent_registered_origin =
+        Some("wss://spaces.example.com/v1/device-gateway/ws".to_string());
+    assert!(
+        state.account_origin_mismatch().is_none(),
+        "matching user_id and https<->wss origin must pass"
+    );
+}
+
+#[test]
+fn r11_purge_on_logout_and_account_switch_clear_cached_agent_state() {
+    let mut state = DevicePanelState::default();
+    let ctx = egui::Context::default();
+    state
+        .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+            mode: DesktopAgentLaunchMode::Unified,
+            keep_in_tray_on_close: false,
+            autostart_on_login: false,
+        })
+        .unwrap();
+    state.sync_ui_identity(
+        Some("user-alice".to_string()),
+        Some("https://spaces.example.com".to_string()),
+    );
+    state.push_ui_event(DeviceUiEvent::SnapshotUpdated(DeviceUiSnapshotEvent {
+        status: LocalDeviceStatusBadge::Online,
+        runtime_lifecycle_state: DesktopRuntimeLifecycleState::Unified,
+        device_id: Some("dev-alice-1".to_string()),
+        owner_account: Some("user-alice".to_string()),
+        registered_origin: Some("wss://spaces.example.com/v1/device-gateway/ws".to_string()),
+        advertised_capabilities: vec!["native_exec".to_string()],
+        control_persisted: true,
+        cloud_authorized: true,
+        target_windows: vec!["Code.exe".to_string()],
+        ..Default::default()
+    }));
+    state.push_ui_event(DeviceUiEvent::AuditLogAppended(AuditLogEntryView {
+        entry_id: "a1".to_string(),
+        timestamp_epoch_ms: 1000,
+        operation: "pause".to_string(),
+        actor: "ui".to_string(),
+        outcome: "ok".to_string(),
+        detail: String::new(),
+    }));
+    let _ = state.drain_ui_events(&ctx, 16);
+    assert_eq!(state.local_device_id.as_deref(), Some("dev-alice-1"));
+    assert_eq!(state.audit_log.len(), 1);
+
+    // Account switch clears cached projection and dispatches SwitchAccountScope
+    state.sync_ui_identity(
+        Some("user-bob".to_string()),
+        Some("https://spaces.example.com".to_string()),
+    );
+    assert!(state.local_device_id.is_none());
+    assert!(state.audit_log.is_empty());
+    assert!(state.account_binding.agent_registered_owner.is_none());
+    assert!(state.dispatched_local_actions.iter().any(|a| matches!(
+        a,
+        DevicePanelAction::SwitchAccountScope { account_scope } if account_scope == "user-bob"
+    )));
+
+    // Repopulate and verify purge_on_logout clears everything
+    state.local_device_id = Some("dev-bob-1".to_string());
+    state.account_binding.agent_registered_owner = Some("user-bob".to_string());
+    state.pairing_draft.active_challenge_code = Some("123-456".to_string());
+    state.purge_on_logout();
+    assert!(state.account_binding.ui_account_id.is_none());
+    assert!(state.account_binding.ui_server_origin.is_none());
+    assert!(state.account_binding.agent_registered_owner.is_none());
+    assert!(state.account_binding.agent_registered_origin.is_none());
+    assert!(state.local_device_id.is_none());
+    assert!(state.advertised_capabilities.is_empty());
+    assert!(state.audit_log.is_empty());
+    assert!(state.in_flight_ops.is_empty());
+    assert!(state.pairing_draft.active_challenge_code.is_none());
+}
+
+#[test]
+fn r11_ui_only_disallows_autostart_and_tracks_disable_requested_when_connected() {
+    let mut state = DevicePanelState::default();
+    let err = state
+        .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+            mode: DesktopAgentLaunchMode::UiOnly,
+            keep_in_tray_on_close: false,
+            autostart_on_login: true,
+        })
+        .expect_err("autostart must be rejected in UiOnly");
+    assert!(err.contains("AUTOSTART_DISALLOWED_IN_UI_ONLY"));
+
+    // Transition to Unified and simulate connected IPC
+    state
+        .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+            mode: DesktopAgentLaunchMode::Unified,
+            keep_in_tray_on_close: true,
+            autostart_on_login: false,
+        })
+        .unwrap();
+    state.ipc_connected = true;
+
+    // Switching back to UiOnly while connected transitions to DisableRequested, NOT UiOnlyConfirmed
+    state
+        .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+            mode: DesktopAgentLaunchMode::UiOnly,
+            keep_in_tray_on_close: false,
+            autostart_on_login: false,
+        })
+        .unwrap();
+    assert_eq!(
+        state.runtime_lifecycle_state,
+        DesktopRuntimeLifecycleState::DisableRequested
+    );
+}
+
+#[test]
+fn r11_pairing_started_verification_code_and_snapshot_hydration_round_trip() {
+    let mut state = DevicePanelState::default();
+    let ctx = egui::Context::default();
+
+    // PairingStarted populates verification_code into pairing_draft.active_challenge_code
+    state.push_ui_event(DeviceUiEvent::PairingStarted {
+        pairing_id: "pair-99".to_string(),
+        expires_at_epoch_ms: 999_000,
+        verification_code: Some("482-719".to_string()),
+    });
+    assert_eq!(state.drain_ui_events(&ctx, 8), 1);
+    assert_eq!(state.pairing_draft.pairing_id, "pair-99");
+    assert_eq!(
+        state.pairing_draft.active_challenge_code.as_deref(),
+        Some("482-719")
+    );
+
+    // Full LocalPolicy + NativeExec + legacy telemetry hydration
+    state.push_ui_event(DeviceUiEvent::SnapshotUpdated(DeviceUiSnapshotEvent {
+        status: LocalDeviceStatusBadge::Paused,
+        runtime_lifecycle_state: DesktopRuntimeLifecycleState::Unified,
+        device_id: Some("dev-win-99".to_string()),
+        owner_account: Some("alice".to_string()),
+        registered_origin: Some("wss://spaces.example.com/ws".to_string()),
+        control_persisted: false,
+        cloud_authorized: true,
+        real_device_io_enabled: true,
+        capability_revision: 7,
+        grant_expires_at_ms: Some("1800000000000".to_string()),
+        target_windows: vec!["Notepad.exe".to_string()],
+        ca_pin_sha256: Some("a".repeat(64)),
+        auto_reconnect: true,
+        keep_in_tray_on_close: true,
+        autostart_on_login: false,
+        tray_enabled: true,
+        local_policy: Some(LocalPolicySnapshotView {
+            allow_file_read: true,
+            allow_file_write: false,
+            require_confirmation_for_destructive: true,
+            allowed_workspace_roots: vec!["D:\repo".to_string()],
+            allowed_desktop_apps: vec!["code.exe".to_string()],
+            allowed_browser_origins: vec!["https://spaces.example.com".to_string()],
+            allow_screen_capture_opt_in: true,
+            allow_desktop_input_opt_in: true,
+        }),
+        native_exec: Some(NativeExecSnapshotView {
+            enabled: true,
+            workspace_id: Some("ws-prod".to_string()),
+            workspace_root: Some("D:\repo".to_string()),
+            allowed_operations: vec!["read_file".to_string(), "search".to_string()],
+            allowlisted_profiles: vec!["safe".to_string()],
+            cache_enabled: false,
+            cache_max_entries: 512,
+            cache_max_bytes: 32 * 1024 * 1024,
+            watch_filesystem: false,
+            max_concurrent_jobs: 2,
+            timeout_secs: 45,
+            max_output_bytes: 131_072,
+            encoding_mode: "utf8".to_string(),
+        }),
+        ..Default::default()
+    }));
+    assert_eq!(state.drain_ui_events(&ctx, 8), 1);
+
+    assert!(!state.control_persisted);
+    assert!(state.cloud_authorized);
+    assert!(state.real_device_io_enabled);
+    assert_eq!(state.capability_revision, 7);
+    assert_eq!(state.target_windows, vec!["Notepad.exe".to_string()]);
+    assert!(state.policy_draft.allow_screen_capture_opt_in);
+    assert!(state.policy_draft.allow_desktop_input_opt_in);
+    assert!(!state.policy_draft.allow_file_write);
+    assert_eq!(state.native_exec_draft.workspace_id, "ws-prod");
+    assert_eq!(state.native_exec_draft.workspace_root, "D:\repo");
+    assert!(!state.native_exec_draft.cache_enabled);
+    assert_eq!(state.native_exec_draft.cache_max_entries, 512);
+    assert_eq!(state.native_exec_draft.cache_max_bytes_mb, 32);
+    assert!(!state.native_exec_draft.watch_filesystem);
+    assert_eq!(state.native_exec_draft.max_concurrent_jobs, 2);
+    assert_eq!(state.native_exec_draft.timeout_secs, 45);
+    assert_eq!(state.native_exec_draft.max_output_bytes, 131_072);
+    assert_eq!(state.native_exec_draft.encoding_mode, "utf8");
+}
+
+#[test]
+fn r11_legacy_button_enablement_guards() {
+    let mut state = DevicePanelState::default();
+    state
+        .apply_local_action(DevicePanelAction::ConfigureLifecycle {
+            mode: DesktopAgentLaunchMode::Unified,
+            keep_in_tray_on_close: false,
+            autostart_on_login: false,
+        })
+        .unwrap();
+
+    // Online: Pause enabled, Resume disabled, Save Policy enabled
+    state.local_status = LocalDeviceStatusBadge::Online;
+    state.control_persisted = true;
+    assert!(state.is_pause_button_enabled());
+    assert!(!state.is_resume_button_enabled());
+    assert!(state.is_save_policy_button_enabled());
+
+    // Paused with control_persisted=false: Pause disabled, Resume disabled
+    state.local_status = LocalDeviceStatusBadge::Paused;
+    state.control_persisted = false;
+    assert!(!state.is_pause_button_enabled());
+    assert!(!state.is_resume_button_enabled());
+
+    // Paused with control_persisted=true and 0 UNKNOWN: Resume enabled
+    state.control_persisted = true;
+    assert!(state.is_resume_button_enabled());
+
+    // Stopped / Revoked: Pause, Resume, Save Policy all disabled
+    for terminal in [
+        LocalDeviceStatusBadge::Stopped,
+        LocalDeviceStatusBadge::Revoked,
+    ] {
+        state.local_status = terminal;
+        assert!(!state.is_pause_button_enabled());
+        assert!(!state.is_resume_button_enabled());
+        assert!(!state.is_save_policy_button_enabled());
+    }
 }

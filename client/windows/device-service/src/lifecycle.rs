@@ -495,8 +495,8 @@ fn format_autostart_command(exe_path: &Path, mode: LifecycleMode) -> Result<Stri
         ));
     }
     let flag = match mode {
-        LifecycleMode::Headless => "--headless",
-        LifecycleMode::Unified => "--unified",
+        LifecycleMode::Headless => "--mode headless",
+        LifecycleMode::Unified => "--mode unified",
         LifecycleMode::UiOnly => {
             return Err(ServiceError::recoverable(
                 "AUTOSTART_DISALLOWED_IN_UI_ONLY",

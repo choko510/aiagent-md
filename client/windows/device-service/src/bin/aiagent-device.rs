@@ -14,7 +14,10 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "windows")]
 fn main() -> std::process::ExitCode {
-    use aiagent_device_ipc::{LifecycleMode, NamedPipeServer};
+    use aiagent_device_ipc::{
+        parse_agent_cli_args, LifecycleMode, NamedPipeServer, WindowsEstopPipeListener,
+        WindowsShutdownEvent, AGENT_CLI_USAGE,
+    };
     use aiagent_device_service::{
         default_journal_path, DataMigrator, DeviceIpcServer, DeviceService,
         InteractiveSessionGuard, LifecycleConfig, LifecycleManager, PlatformAutostartBackend,
@@ -23,20 +26,16 @@ fn main() -> std::process::ExitCode {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    let mut mode = LifecycleMode::Headless;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "--headless" => mode = LifecycleMode::Headless,
-            "--unified" => mode = LifecycleMode::Unified,
-            other => {
-                eprintln!(
-                    "ERROR: unsupported argument '{other}'. Usage: aiagent-device [--headless | --unified]"
-                );
-                return std::process::ExitCode::from(2);
-            }
+    // 0. Parse CLI arguments using the single source of truth in aiagent-device-ipc (R11-01).
+    let mode = match parse_agent_cli_args(std::env::args().skip(1)) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("ERROR: {err}. {AGENT_CLI_USAGE}");
+            return std::process::ExitCode::from(2);
         }
-    }
+    };
 
     let journal_path = match default_journal_path() {
         Ok(p) => p,
@@ -48,7 +47,7 @@ fn main() -> std::process::ExitCode {
     let data_dir = journal_path.parent().unwrap_or_else(|| Path::new("."));
 
     // 1. Acquire SingleInstanceGuard once and hold it continuously through migration and
-    //    DeviceService startup (zero release/re-acquire TOCTOU gap; P2-7).
+    //    DeviceService startup (zero release/re-acquire TOCTOU gap).
     let startup_guard = match SingleInstanceGuard::acquire(&journal_path) {
         Ok(g) => g,
         Err(err) => {
@@ -66,7 +65,7 @@ fn main() -> std::process::ExitCode {
     let session_guard = Arc::new(InteractiveSessionGuard::os_default());
 
     // 3. Hand off the already-acquired SingleInstanceGuard and InteractiveSessionGuard directly
-    //    into DeviceService without releasing the lock (P1-3, P2-7).
+    //    into DeviceService without releasing the lock.
     let service = match DeviceService::open_in_with_guard(
         &journal_path,
         startup_guard,
@@ -79,16 +78,192 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    // 4. Hydrate LifecycleManager from persisted StartupPreferences (R11-01 / R11-02).
+    let persisted_prefs = service
+        .snapshot()
+        .map(|s| s.startup_prefs)
+        .unwrap_or_default();
     let lifecycle = Arc::new(Mutex::new(LifecycleManager::new(
         LifecycleConfig {
             mode,
-            persist_in_background_on_ui_close: matches!(mode, LifecycleMode::Headless),
-            autostart_on_login: false,
+            persist_in_background_on_ui_close: persisted_prefs.background_resident
+                || matches!(mode, LifecycleMode::Headless),
+            autostart_on_login: persisted_prefs.launch_at_login,
         },
         Arc::new(PlatformAutostartBackend),
         std::env::current_exe().ok(),
     )));
 
+    // 5. Create shared shutdown event + flag so UiOnly / UiClosing / ShutdownService / Ctrl+C
+    //    all wake overlapped pipe I/O immediately and exit cleanly.
+    let shutdown_event = match WindowsShutdownEvent::new() {
+        Ok(ev) => Arc::new(ev),
+        Err(err) => {
+            eprintln!("FATAL: failed to create Windows shutdown event: {err}");
+            return std::process::ExitCode::from(1);
+        }
+    };
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_event_cb = Arc::clone(&shutdown_event);
+    let ipc_server = Arc::new(
+        DeviceIpcServer::new(
+            Arc::clone(&service),
+            Arc::clone(&lifecycle),
+            Arc::clone(&session_guard),
+            std::process::id(),
+        )
+        .with_shutdown_signal(
+            Arc::clone(&shutdown_flag),
+            Some(Arc::new(move || {
+                shutdown_event_cb.signal();
+            })),
+        ),
+    );
+
+    // 6. Bind BOTH Main IPC Named Pipe and Dedicated Emergency Stop Named Pipe BEFORE
+    //    starting enrolled WSS autostart (R11-01 / R11-03).
+    let main_listener =
+        match NamedPipeServer::bind_current_user_with_shutdown(Arc::clone(&shutdown_event)) {
+            Ok(l) => Some(l),
+            Err(err) => {
+                eprintln!("WARN: initial Main Named Pipe bind failed (will retry): {err}");
+                None
+            }
+        };
+    let estop_listener = match WindowsEstopPipeListener::bind_current_user_with_shutdown(
+        Arc::clone(&shutdown_event),
+    ) {
+        Ok(l) => Some(l),
+        Err(err) => {
+            eprintln!("WARN: initial Estop Named Pipe bind failed (will retry): {err}");
+            None
+        }
+    };
+
+    // 7. Spawn Dedicated Emergency Stop Named Pipe listener thread (independent of Main IPC).
+    let estop_shutdown = Arc::clone(&shutdown_flag);
+    let estop_shutdown_ev = Arc::clone(&shutdown_event);
+    let estop_server_ref = Arc::clone(&ipc_server);
+    let estop_handle = service.emergency_stop_handle();
+    let estop_thread = std::thread::Builder::new()
+        .name("aiagent-device-estop-ipc".to_owned())
+        .spawn(move || {
+            let mut active_listener = estop_listener;
+            let mut consecutive_bind_failures: u32 = 0;
+            while !estop_shutdown.load(Ordering::SeqCst) {
+                let mut listener = match active_listener.take() {
+                    Some(l) => {
+                        consecutive_bind_failures = 0;
+                        l
+                    }
+                    None => match WindowsEstopPipeListener::bind_current_user_with_shutdown(
+                        Arc::clone(&estop_shutdown_ev),
+                    ) {
+                        Ok(l) => {
+                            consecutive_bind_failures = 0;
+                            l
+                        }
+                        Err(err) => {
+                            consecutive_bind_failures =
+                                consecutive_bind_failures.saturating_add(1);
+                            if !estop_shutdown.load(Ordering::SeqCst) {
+                                eprintln!(
+                                    "WARN: Estop Named Pipe bind failed (attempt {consecutive_bind_failures}): {err}"
+                                );
+                                if consecutive_bind_failures >= 10 {
+                                    estop_handle.trigger();
+                                }
+                                let backoff_ms =
+                                    (200u64 * u64::from(consecutive_bind_failures)).min(2000);
+                                std::thread::sleep(Duration::from_millis(backoff_ms));
+                            }
+                            continue;
+                        }
+                    },
+                };
+
+                while !estop_shutdown.load(Ordering::SeqCst) {
+                    let srv = Arc::clone(&estop_server_ref);
+                    match listener.accept_and_handle(|req| srv.handle_emergency_stop_request(&req))
+                    {
+                        Ok(()) => {}
+                        Err(aiagent_device_ipc::IpcError::Cancelled) => break,
+                        Err(err) => {
+                            if !estop_shutdown.load(Ordering::SeqCst) {
+                                eprintln!("WARN: Estop Named Pipe accept failed: {err}");
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    // 8. Spawn Main Multi-Instance Named Pipe IPC server loop.
+    let pipe_shutdown = Arc::clone(&shutdown_flag);
+    let pipe_shutdown_ev = Arc::clone(&shutdown_event);
+    let pipe_server_ref = Arc::clone(&ipc_server);
+    let pipe_estop = service.emergency_stop_handle();
+    let ipc_thread = std::thread::Builder::new()
+        .name("aiagent-device-ipc".to_owned())
+        .spawn(move || {
+            let mut active_listener = main_listener;
+            let mut consecutive_bind_failures: u32 = 0;
+            while !pipe_shutdown.load(Ordering::SeqCst) {
+                let mut listener = match active_listener.take() {
+                    Some(l) => {
+                        consecutive_bind_failures = 0;
+                        l
+                    }
+                    None => match NamedPipeServer::bind_current_user_with_shutdown(Arc::clone(
+                        &pipe_shutdown_ev,
+                    )) {
+                        Ok(l) => {
+                            consecutive_bind_failures = 0;
+                            l
+                        }
+                        Err(err) => {
+                            consecutive_bind_failures =
+                                consecutive_bind_failures.saturating_add(1);
+                            if !pipe_shutdown.load(Ordering::SeqCst) {
+                                eprintln!(
+                                    "WARN: Named Pipe bind failed (attempt {consecutive_bind_failures}): {err}"
+                                );
+                                if consecutive_bind_failures >= 10 {
+                                    pipe_estop.trigger();
+                                }
+                                let backoff_ms =
+                                    (200u64 * u64::from(consecutive_bind_failures)).min(2000);
+                                std::thread::sleep(Duration::from_millis(backoff_ms));
+                            }
+                            continue;
+                        }
+                    },
+                };
+
+                while !pipe_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok(mut stream) => {
+                            let server_conn = Arc::clone(&pipe_server_ref);
+                            let _ = std::thread::Builder::new()
+                                .name("aiagent-device-ipc-conn".to_owned())
+                                .spawn(move || {
+                                    let _ = server_conn.serve_connection(&mut stream);
+                                });
+                        }
+                        Err(aiagent_device_ipc::IpcError::Cancelled) => break,
+                        Err(err) => {
+                            if !pipe_shutdown.load(Ordering::SeqCst) {
+                                eprintln!("WARN: Named Pipe accept failed: {err}");
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    // 9. Start enrolled WSS autostart ONLY AFTER both IPC pipes are bound and listening.
     let can_autostart_wss = service
         .snapshot()
         .map(|s| {
@@ -104,70 +279,7 @@ fn main() -> std::process::ExitCode {
         service.try_autostart_enrolled_wss();
     }
 
-    // 4. Bind dedicated multi-instance per-user Windows Named Pipe IPC server loop (P1-2).
-    //    Spawns a worker thread per accepted client so a stalled/observing peer can never starve
-    //    EmergencyStop preemption, and retries transient bind/accept errors with backoff.
-    let ipc_server = Arc::new(DeviceIpcServer::new(
-        Arc::clone(&service),
-        Arc::clone(&lifecycle),
-        Arc::clone(&session_guard),
-        std::process::id(),
-    ));
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let pipe_shutdown = Arc::clone(&shutdown_flag);
-    let pipe_server_ref = Arc::clone(&ipc_server);
-    let pipe_estop = service.emergency_stop_handle();
-
-    let _ipc_thread = std::thread::Builder::new()
-        .name("aiagent-device-ipc".to_owned())
-        .spawn(move || {
-            let mut consecutive_bind_failures: u32 = 0;
-            while !pipe_shutdown.load(Ordering::SeqCst) {
-                let mut listener = match NamedPipeServer::bind_current_user() {
-                    Ok(l) => {
-                        consecutive_bind_failures = 0;
-                        l
-                    }
-                    Err(err) => {
-                        consecutive_bind_failures = consecutive_bind_failures.saturating_add(1);
-                        if !pipe_shutdown.load(Ordering::SeqCst) {
-                            eprintln!(
-                                "WARN: Named Pipe bind failed (attempt {consecutive_bind_failures}): {err}"
-                            );
-                            if consecutive_bind_failures >= 10 {
-                                // Fail-closed: if the control pipe cannot be bound after repeated
-                                // attempts, latch emergency stop so remote automation cannot run
-                                // without local kill-switch control, while continuing to retry.
-                                pipe_estop.trigger();
-                            }
-                            let backoff_ms = (200u64 * u64::from(consecutive_bind_failures)).min(2000);
-                            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                        }
-                        continue;
-                    }
-                };
-
-                while !pipe_shutdown.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok(mut stream) => {
-                            let server_conn = Arc::clone(&pipe_server_ref);
-                            let _ = std::thread::Builder::new()
-                                .name("aiagent-device-ipc-conn".to_owned())
-                                .spawn(move || {
-                                    let _ = server_conn.serve_connection(&mut stream);
-                                });
-                        }
-                        Err(err) => {
-                            if !pipe_shutdown.load(Ordering::SeqCst) {
-                                eprintln!("WARN: Named Pipe accept failed: {err}");
-                                std::thread::sleep(std::time::Duration::from_millis(200));
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
+    // 10. Wait until either Ctrl+C or an IPC-triggered ordered shutdown (UiOnly/UiClosing/ShutdownService).
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -176,16 +288,35 @@ fn main() -> std::process::ExitCode {
         Err(err) => {
             eprintln!("FATAL: failed to build signal runtime: {err}");
             shutdown_flag.store(true, Ordering::SeqCst);
+            shutdown_event.signal();
             service.shutdown_wss_runtime();
             return std::process::ExitCode::from(1);
         }
     };
 
-    rt.block_on(async {
-        let _ = tokio::signal::ctrl_c().await;
+    let wait_flag = Arc::clone(&shutdown_flag);
+    rt.block_on(async move {
+        let poll_shutdown = async {
+            while !wait_flag.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = poll_shutdown => {}
+        }
     });
 
     shutdown_flag.store(true, Ordering::SeqCst);
+    shutdown_event.signal();
     service.shutdown_wss_runtime();
+
+    if let Ok(handle) = estop_thread {
+        let _ = handle.join();
+    }
+    if let Ok(handle) = ipc_thread {
+        let _ = handle.join();
+    }
+
     std::process::ExitCode::SUCCESS
 }

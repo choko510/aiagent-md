@@ -11,12 +11,13 @@ pub mod trusted_shell;
 pub mod windows_worker;
 
 pub use aiagent_device_ipc::{
-    AuditLogEntry, CommandAck, DeviceConnectionState, DeviceStatusSnapshot, EventGapNotification,
-    IpcEvent, LifecycleMode, LocalPolicyConfig, NativeExecConfig, PairingState, PendingUnknownOp,
-    ReconcileAction, RedactedString,
+    AuditLogEntry, CommandAck, DeviceConnectionState, DeviceStatusSnapshot, EmergencyStopAck,
+    EmergencyStopRequest, EventGapNotification, IpcEvent, IpcIdentityBinding, LifecycleMode,
+    LocalPolicyConfig, NativeExecConfig, PairingState, PendingUnknownOp, ReconcileAction,
+    RedactedString, RuntimeLifecycleState,
 };
 pub use bridge::{DeviceBridge, StopOutcome, DEFAULT_UI_EVENT_QUEUE_CAPACITY};
-pub use error::BridgeError;
+pub use error::{BridgeError, StartupErrorKind};
 pub use event_queue::UiEventQueue;
 pub use lifecycle::AgentLaunchMode;
 pub use trusted_shell::{

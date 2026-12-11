@@ -10,8 +10,11 @@ use crate::error::IpcError;
 /// Length in bytes of a handshake CSPRNG nonce.
 pub const NONCE_BYTES: usize = 32;
 
-/// Domain separation label for scoped pipe name derivation.
+/// Domain separation label for scoped main pipe name derivation.
 const PIPE_SCOPE_DOMAIN: &[u8] = b"aiagent-device-ipc-v1-pipe-scope|";
+
+/// Domain separation label for dedicated Emergency Stop pipe name derivation.
+const ESTOP_PIPE_SCOPE_DOMAIN: &[u8] = b"aiagent-device-estop-v1-pipe-scope|";
 
 /// Domain separation label for handshake challenge binding.
 const HANDSHAKE_DIGEST_DOMAIN: &[u8] = b"aiagent-device-ipc-v1-handshake|";
@@ -253,6 +256,49 @@ pub fn derive_scoped_pipe_name(
     // 16 bytes = 32 lowercase hex characters (128-bit collision-resistant scope suffix)
     let scope_hash = encode_hex(&digest[..16]);
     Ok(format!(r"\\.\pipe\aiagent-device-v1-{scope_hash}"))
+}
+
+/// Derives the deterministic dedicated Emergency Stop Named Pipe path scoped to the OS user SID
+/// and interactive Windows session ID:
+///
+/// `\\.\pipe\aiagent-device-estop-v1-<scope_hash>`
+///
+/// Rejects empty SIDs and Session 0.
+pub fn derive_estop_pipe_name(
+    user_sid: &str,
+    interactive_session_id: u32,
+) -> Result<String, IpcError> {
+    let trimmed = user_sid.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::InvalidScope(
+            "OS user SID must not be empty".to_string(),
+        ));
+    }
+    if interactive_session_id == 0 {
+        return Err(IpcError::UnauthorizedPeer {
+            reason: "Session 0 is non-interactive and disallowed for Emergency Stop IPC"
+                .to_string(),
+        });
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(ESTOP_PIPE_SCOPE_DOMAIN);
+    hasher.update(trimmed.as_bytes());
+    hasher.update(b"|");
+    hasher.update(interactive_session_id.to_le_bytes());
+    let digest = hasher.finalize();
+    let scope_hash = encode_hex(&digest[..16]);
+    Ok(format!(r"\\.\pipe\aiagent-device-estop-v1-{scope_hash}"))
+}
+
+/// Derives the deterministic dedicated Emergency Stop Named Pipe path from an OS user SID string
+/// (`\\.\pipe\aiagent-device-estop-v1-<sid_hash>`).
+pub fn estop_pipe_name_for_sid(sid: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ESTOP_PIPE_SCOPE_DOMAIN);
+    hasher.update(sid.trim().as_bytes());
+    let digest = hasher.finalize();
+    let sid_hash = encode_hex(&digest[..16]);
+    format!(r"\\.\pipe\aiagent-device-estop-v1-{sid_hash}")
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {

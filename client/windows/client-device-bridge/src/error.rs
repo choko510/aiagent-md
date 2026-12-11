@@ -1,6 +1,35 @@
 use aiagent_device_ipc::IpcError;
 use thiserror::Error;
 
+/// Distinct startup readiness failure categories surfaced to the UI (R11-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupErrorKind {
+    BinaryNotFound {
+        path: String,
+    },
+    SpawnFailed {
+        reason: String,
+    },
+    ProcessExited {
+        exit_code: Option<i32>,
+        stderr_tail: String,
+    },
+    IpcConnectFailed {
+        reason: String,
+    },
+    StartupTimeout {
+        waited_ms: u64,
+        last_error: String,
+    },
+    ProtocolMismatch {
+        client: u32,
+        server: u32,
+    },
+    IdentityScopeMismatch {
+        reason: String,
+    },
+}
+
 /// Errors returned by the thin client device bridge.
 #[derive(Debug, Error)]
 pub enum BridgeError {

@@ -492,6 +492,42 @@ jobs:
       - name: Build & package unified unsigned Windows portable zip + manifest + SBOM
         shell: pwsh
         run: ./client/scripts/package-windows.ps1
+      - name: Emit Windows artifact sizes JSON
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $GuiPath = "client/dist/aiagent-windows-x86_64/aiagent.exe"
+          $AgentPath = "client/dist/aiagent-windows-x86_64/aiagent-device.exe"
+          $ZipPath = "client/dist/aiagent-windows-x86_64.zip"
+          $Report = [ordered]@{
+            git_sha = $env:GITHUB_SHA
+            runner_os = $env:RUNNER_OS
+            target = "x86_64-pc-windows-msvc"
+            generated_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            artifacts = [ordered]@{
+              "aiagent.exe" = [ordered]@{
+                bytes = (Get-Item $GuiPath).Length
+                sha256 = (Get-FileHash -Path $GuiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+              "aiagent-device.exe" = [ordered]@{
+                bytes = (Get-Item $AgentPath).Length
+                sha256 = (Get-FileHash -Path $AgentPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+              "aiagent-windows-x86_64.zip" = [ordered]@{
+                bytes = (Get-Item $ZipPath).Length
+                sha256 = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+            }
+          }
+          $OutPath = "client/dist/windows-artifact-sizes.json"
+          $Report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutPath -Encoding UTF8
+          Get-Content -Path $OutPath
+      - name: Upload Windows artifact sizes JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-artifact-sizes-${{ github.sha }}
+          path: client/dist/windows-artifact-sizes.json
+          if-no-files-found: error
 
   rust-ios-sim:
     name: iOS C-FFI Check & Unsigned XCFramework / Simulator Build (Opt-in / Dispatch)
@@ -512,3 +548,63 @@ jobs:
         run: |
           bash -n scripts/build-ios-xcframework.sh
           ./scripts/build-ios-xcframework.sh
+      - name: Emit iOS artifact sizes JSON
+        working-directory: client
+        run: |
+          python3 - << 'PYEOF'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def dir_size_bytes(path: Path) -> int:
+              return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+          artifacts = {}
+          for target in ("aarch64-apple-ios", "aarch64-apple-ios-sim"):
+              lib = Path("target") / target / "release" / "libclient_app_ios.a"
+              if lib.is_file():
+                  artifacts[f"{target}/libclient_app_ios.a"] = {
+                      "bytes": lib.stat().st_size,
+                      "sha256": sha256_file(lib),
+                  }
+
+          xcfw_candidates = [
+              Path("dist/ios/ClientAppIosFFI.xcframework"),
+              Path("ios/ClientAppIosFFI.xcframework"),
+              Path("dist/ClientAppIosFFI.xcframework"),
+          ]
+          for xcfw in xcfw_candidates:
+              if xcfw.exists():
+                  artifacts["ClientAppIosFFI.xcframework"] = {
+                      "path": str(xcfw),
+                      "bytes": dir_size_bytes(xcfw),
+                  }
+                  break
+
+          out_dir = Path("dist")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          out_path = out_dir / "ios-artifact-sizes.json"
+          report = {
+              "git_sha": os.environ.get("GITHUB_SHA", ""),
+              "runner_os": os.environ.get("RUNNER_OS", ""),
+              "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "artifacts": artifacts,
+          }
+          out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          print(out_path.read_text(encoding="utf-8"))
+          PYEOF
+      - name: Upload iOS artifact sizes JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-ios-artifact-sizes-${{ github.sha }}
+          path: client/dist/ios-artifact-sizes.json
+          if-no-files-found: error

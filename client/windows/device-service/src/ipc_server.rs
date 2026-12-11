@@ -2,11 +2,13 @@
 //! to `aiagent-device-ipc` (`IpcTransport`, `LeaseManager`, `SessionFence`, `IpcCommand`, `IpcEvent`).
 //!
 //! Security invariants:
-//! - Enforces versioned CSPRNG handshake, transport-verified peer PID, session ID, and strictly
-//!   monotonic generation fencing on every command.
+//! - Enforces versioned CSPRNG handshake, transport-verified peer PID, session ID, scope binding,
+//!   and strictly monotonic generation fencing on every command.
 //! - Enforces single-controller lease exclusivity for all mutating commands.
-//! - `EmergencyStop` triggers the lock-free `EmergencyStopHandle` immediately after session fence
-//!   validation and preempts any competing controller lease.
+//! - `EmergencyStop` (both over the dedicated out-of-band Estop pipe and the main IPC pipe)
+//!   triggers the lock-free `EmergencyStopHandle` immediately without blocking on mutexes.
+//! - Ordered lifecycle shutdown (`UiOnly`, `UiClosing`, `ShutdownService`) tears down WSS/runtime
+//!   and emits the ACK + final `SnapshotUpdated` BEFORE signaling daemon shutdown.
 //! - Pushes sequenced `IpcEventEnvelope` notifications (`SnapshotUpdated`, `AuditLogAppended`,
 //!   `ConnectionStateChanged`, `LeaseChanged`, `PendingUnknownOpResolved`).
 
@@ -14,16 +16,20 @@ use crate::dto::{
     LocalPolicyInput, NativeExecConfigInput, PairingStartRequest, ScopeBindingKey, ServiceError,
     StartupPreferences,
 };
-use crate::lifecycle::{InteractiveSessionGuard, LifecycleManager};
-use crate::service::DeviceService;
-use crate::store::{constant_time_eq, validate_wss_endpoint, DEFAULT_UNCONNECTED_ENDPOINT};
+use crate::lifecycle::{InteractiveSessionGuard, LifecycleAction, LifecycleManager};
+use crate::service::{current_os_user_identity, DeviceService};
+use crate::store::{
+    constant_time_eq, derive_https_origin, is_unconnected_endpoint, validate_wss_endpoint,
+    PersistedLocalPolicy, PersistedNativeExecConfig,
+};
 use crate::supervisor::EmergencyStopHandle;
 use aiagent_device_ipc::{
     accept_handshake, generate_random_id, AuditLogEntry, CommandAck, CommandErrorPayload,
     CommandRequest, CommandResponse, CommandResult, DeviceConnectionState, DeviceStatusSnapshot,
-    IpcCommand, IpcError, IpcEvent, IpcEventEnvelope, IpcTransport, IpcWireMessage, LeaseManager,
+    EmergencyStopAck, EmergencyStopRequest, IpcCommand, IpcError, IpcEvent, IpcEventEnvelope,
+    IpcIdentityBinding, IpcTransport, IpcWireMessage, LeaseManager, LifecycleMode,
     LocalPolicyConfig, NativeExecConfig, PairingState, PendingUnknownOp, ReconcileAction,
-    DEFAULT_LEASE_TTL_MS, IPC_PROTOCOL_VERSION,
+    RuntimeLifecycleState, DEFAULT_LEASE_TTL_MS, IPC_PROTOCOL_VERSION,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +55,26 @@ fn now_epoch_ms() -> u64 {
     .unwrap_or(0)
 }
 
+fn current_os_session_id() -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        let pid = unsafe { GetCurrentProcessId() };
+        let mut session_id: u32 = 0;
+        let ok = unsafe { ProcessIdToSessionId(pid, &mut session_id) };
+        if ok != 0 {
+            Some(session_id)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 fn ipc_error_code(err: &IpcError) -> &'static str {
     match err {
         IpcError::VersionMismatch { .. } => "VERSION_MISMATCH",
@@ -64,20 +90,91 @@ fn ipc_error_code(err: &IpcError) -> &'static str {
     }
 }
 
-fn current_os_user() -> String {
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "local-user".to_owned())
+fn lifecycle_mode_to_runtime_state(mode: LifecycleMode) -> RuntimeLifecycleState {
+    match mode {
+        LifecycleMode::UiOnly => RuntimeLifecycleState::UiOnlyConfirmed,
+        LifecycleMode::Unified => RuntimeLifecycleState::Unified,
+        LifecycleMode::Headless => RuntimeLifecycleState::Headless,
+    }
 }
 
-/// Parses an IPC `account_scope` string into `(ScopeBindingKey, device_identity_id)`.
+fn format_scope_label(key: &ScopeBindingKey, device_identity_id: Option<&str>) -> String {
+    match device_identity_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => format!(
+            "{}|{}|{}|{}|{}",
+            key.canonical_server_origin, key.tenant_id, key.owner_id, key.device_id, id
+        ),
+        None => format!(
+            "{}|{}|{}|{}",
+            key.canonical_server_origin, key.tenant_id, key.owner_id, key.device_id
+        ),
+    }
+}
+
+fn persisted_policy_to_ipc(p: &PersistedLocalPolicy) -> LocalPolicyConfig {
+    LocalPolicyConfig {
+        allow_file_read: p.allow_file_read,
+        allow_file_write: p.allow_file_write,
+        allow_browser_relay: p.allow_browser_relay || !p.browser_origins.is_empty(),
+        require_confirmation_for_destructive: p.require_confirmation_for_destructive,
+        allowed_workspace_roots: p.allowed_workspace_roots.clone(),
+        allowed_desktop_apps: p.desktop_apps.clone(),
+        allowed_browser_origins: p.browser_origins.clone(),
+        allow_screen_capture_opt_in: p.allow_screen_capture_opt_in,
+        allow_desktop_input_opt_in: p.allow_desktop_input_opt_in,
+    }
+}
+
+fn persisted_native_exec_to_ipc(n: &PersistedNativeExecConfig) -> NativeExecConfig {
+    let default_cfg = NativeExecConfig::default();
+    NativeExecConfig {
+        enabled: n.enabled,
+        max_concurrent_jobs: if n.max_concurrent_jobs > 0 {
+            n.max_concurrent_jobs
+        } else {
+            default_cfg.max_concurrent_jobs
+        },
+        timeout_secs: if n.timeout_secs > 0 {
+            n.timeout_secs
+        } else {
+            default_cfg.timeout_secs
+        },
+        allowlisted_profiles: n.allowlisted_profiles.clone(),
+        workspace_id: n.workspace_id.clone(),
+        workspace_root: n.workspace_root.clone(),
+        allowed_operations: n.allowed_operations.clone(),
+        cache_enabled: n.cache_enabled,
+        cache_max_entries: if n.cache_max_entries > 0 {
+            n.cache_max_entries
+        } else {
+            default_cfg.cache_max_entries
+        },
+        cache_max_bytes: if n.cache_max_bytes > 0 {
+            n.cache_max_bytes
+        } else {
+            default_cfg.cache_max_bytes
+        },
+        watch_filesystem: n.watch_filesystem,
+        max_output_bytes: if n.max_output_bytes > 0 {
+            n.max_output_bytes
+        } else {
+            default_cfg.max_output_bytes
+        },
+        encoding_mode: if n.encoding_mode.trim().is_empty() {
+            default_cfg.encoding_mode
+        } else {
+            n.encoding_mode.clone()
+        },
+    }
+}
+
+/// Parses a structured IPC `account_scope` string into `(ScopeBindingKey, device_identity_id)`.
 ///
-/// Accepts either:
-/// - Structured 4- or 5-part pipe-delimited scope:
-///   `https://origin|tenant_id|owner_id|device_id[|device_identity_id]`
-/// - Simple scope label (e.g. `account-b`), mapped deterministically to a canonical local origin.
+/// Requires a structured 4- or 5-part pipe-delimited scope:
+/// `https://origin|tenant_id|owner_id|device_id[|device_identity_id]`
+///
+/// Bare labels, `"default"`, and placeholder origins (`https://local.aiagent.invalid`) are rejected
+/// fail-closed per R11-04.
 pub fn parse_ipc_account_scope(raw: &str) -> Result<(ScopeBindingKey, String), ServiceError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
@@ -86,32 +183,34 @@ pub fn parse_ipc_account_scope(raw: &str) -> Result<(ScopeBindingKey, String), S
             "account_scope must be non-empty, <= 512 chars, and contain no control characters",
         ));
     }
-    let os_user = current_os_user();
-    if trimmed.contains('|') {
-        let parts: Vec<&str> = trimmed.split('|').collect();
-        if parts.len() != 4 && parts.len() != 5 {
-            return Err(ServiceError::recoverable(
-                "INVALID_ACCOUNT_SCOPE",
-                "structured account_scope must have 4 or 5 pipe-delimited fields: origin|tenant|owner|device[|device_identity_id]",
-            ));
-        }
-        let key = ScopeBindingKey::new(parts[0], &os_user, parts[1], parts[2], parts[3])?;
-        let identity_id = if parts.len() == 5 && !parts[4].trim().is_empty() {
-            parts[4].trim().to_owned()
-        } else {
-            format!("ipc-id-{}", parts[3])
-        };
-        Ok((key, identity_id))
-    } else {
-        let key = ScopeBindingKey::new(
-            "https://local.aiagent.invalid",
-            &os_user,
-            trimmed,
-            trimmed,
-            "local-device",
-        )?;
-        Ok((key, format!("ipc-id-{trimmed}")))
+    if trimmed.eq_ignore_ascii_case("default") {
+        return Err(ServiceError::recoverable(
+            "INVALID_ACCOUNT_SCOPE",
+            "sentinel account_scope 'default' is forbidden",
+        ));
     }
+    let parts: Vec<&str> = trimmed.split('|').collect();
+    if parts.len() != 4 && parts.len() != 5 {
+        return Err(ServiceError::recoverable(
+            "INVALID_ACCOUNT_SCOPE",
+            "account_scope must have 4 or 5 pipe-delimited fields: https://origin|tenant|owner|device[|device_identity_id]",
+        ));
+    }
+    let origin = parts[0].trim();
+    if origin.eq_ignore_ascii_case("https://local.aiagent.invalid") {
+        return Err(ServiceError::recoverable(
+            "INVALID_ACCOUNT_SCOPE",
+            "placeholder origin 'https://local.aiagent.invalid' is forbidden",
+        ));
+    }
+    let os_user = current_os_user_identity();
+    let key = ScopeBindingKey::new(origin, &os_user, parts[1], parts[2], parts[3])?;
+    let identity_id = if parts.len() == 5 && !parts[4].trim().is_empty() {
+        parts[4].trim().to_owned()
+    } else {
+        format!("dev-id-{}", key.device_id)
+    };
+    Ok((key, identity_id))
 }
 
 /// IPC server bridging `aiagent-device-ipc` transports (`NamedPipeServer` or `InMemoryEndpoint`)
@@ -125,11 +224,18 @@ pub struct DeviceIpcServer {
     server_pid: u32,
     snapshot_seq: Arc<AtomicU64>,
     event_seq: Arc<AtomicU64>,
+    ipc_session_generation: Arc<AtomicU64>,
     active_account_scope: Arc<Mutex<String>>,
     ipc_local_policy: Arc<Mutex<LocalPolicyConfig>>,
     ipc_native_exec: Arc<Mutex<NativeExecConfig>>,
     pending_pairing: Arc<Mutex<Option<PendingIpcPairing>>>,
     auto_reconnect: Arc<AtomicBool>,
+    tray_enabled: Arc<AtomicBool>,
+    runtime_lifecycle_state: Arc<Mutex<RuntimeLifecycleState>>,
+    ui_session_instance_id: Arc<Mutex<Option<String>>>,
+    transport_instance_id: String,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DeviceIpcServer {
@@ -156,6 +262,47 @@ impl DeviceIpcServer {
         lease_ttl_ms: u64,
     ) -> Self {
         let emergency_stop = service.emergency_stop_handle();
+        let initial_mode = lifecycle
+            .lock()
+            .map(|l| l.mode())
+            .unwrap_or(LifecycleMode::UiOnly);
+        let initial_runtime_state = lifecycle_mode_to_runtime_state(initial_mode);
+        let transport_instance_id =
+            generate_random_id("svc").unwrap_or_else(|_| format!("svc-pid-{server_pid}"));
+
+        let (
+            initial_scope,
+            initial_policy,
+            initial_native_exec,
+            initial_auto_reconnect,
+            initial_tray,
+        ) = service
+            .with_core(|c| {
+                let scope = c
+                    .active_scope_key
+                    .as_ref()
+                    .map(|k| format_scope_label(k, Some(&c.scope.device_identity_id)))
+                    .unwrap_or_default();
+                let pol = persisted_policy_to_ipc(&c.extended_policy);
+                let native = persisted_native_exec_to_ipc(&c.persisted_native_exec);
+                (
+                    scope,
+                    pol,
+                    native,
+                    c.startup_prefs.auto_reconnect,
+                    c.startup_prefs.tray_enabled,
+                )
+            })
+            .unwrap_or_else(|_| {
+                (
+                    String::new(),
+                    LocalPolicyConfig::default(),
+                    NativeExecConfig::default(),
+                    false,
+                    false,
+                )
+            });
+
         Self {
             service,
             emergency_stop,
@@ -165,11 +312,78 @@ impl DeviceIpcServer {
             server_pid,
             snapshot_seq: Arc::new(AtomicU64::new(1)),
             event_seq: Arc::new(AtomicU64::new(0)),
-            active_account_scope: Arc::new(Mutex::new("default".to_owned())),
-            ipc_local_policy: Arc::new(Mutex::new(LocalPolicyConfig::default())),
-            ipc_native_exec: Arc::new(Mutex::new(NativeExecConfig::default())),
+            ipc_session_generation: Arc::new(AtomicU64::new(0)),
+            active_account_scope: Arc::new(Mutex::new(initial_scope)),
+            ipc_local_policy: Arc::new(Mutex::new(initial_policy)),
+            ipc_native_exec: Arc::new(Mutex::new(initial_native_exec)),
             pending_pairing: Arc::new(Mutex::new(None)),
-            auto_reconnect: Arc::new(AtomicBool::new(false)),
+            auto_reconnect: Arc::new(AtomicBool::new(initial_auto_reconnect)),
+            tray_enabled: Arc::new(AtomicBool::new(initial_tray)),
+            runtime_lifecycle_state: Arc::new(Mutex::new(initial_runtime_state)),
+            ui_session_instance_id: Arc::new(Mutex::new(None)),
+            transport_instance_id,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: None,
+        }
+    }
+
+    /// Attaches a shared shutdown flag and optional wake-up callback (e.g. `WindowsShutdownEvent::signal`).
+    pub fn with_shutdown_signal(
+        mut self,
+        shutdown_flag: Arc<AtomicBool>,
+        shutdown_notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        self.shutdown_flag = shutdown_flag;
+        self.shutdown_notify = shutdown_notify;
+        self
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn runtime_lifecycle_state(&self) -> RuntimeLifecycleState {
+        self.runtime_lifecycle_state
+            .lock()
+            .map(|s| *s)
+            .unwrap_or(RuntimeLifecycleState::Unknown)
+    }
+
+    fn set_runtime_lifecycle_state(&self, state: RuntimeLifecycleState) {
+        if let Ok(mut slot) = self.runtime_lifecycle_state.lock() {
+            *slot = state;
+        }
+    }
+
+    fn trigger_shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        if let Some(cb) = &self.shutdown_notify {
+            cb();
+        }
+    }
+
+    fn hydrate_cached_ipc_config(&self) {
+        if let Ok((scope, pol, native)) = self.service.with_core(|c| {
+            let scope = c
+                .active_scope_key
+                .as_ref()
+                .map(|k| format_scope_label(k, Some(&c.scope.device_identity_id)))
+                .unwrap_or_default();
+            (
+                scope,
+                persisted_policy_to_ipc(&c.extended_policy),
+                persisted_native_exec_to_ipc(&c.persisted_native_exec),
+            )
+        }) {
+            if let Ok(mut s) = self.active_account_scope.lock() {
+                *s = scope;
+            }
+            if let Ok(mut p) = self.ipc_local_policy.lock() {
+                *p = pol;
+            }
+            if let Ok(mut n) = self.ipc_native_exec.lock() {
+                *n = native;
+            }
         }
     }
 
@@ -185,12 +399,77 @@ impl DeviceIpcServer {
         &self.session_guard
     }
 
+    /// Handles an out-of-band Emergency Stop request arriving on the dedicated Estop Named Pipe
+    /// (`\\.\pipe\aiagent-device-estop-v1-<sid_hash>`).
+    ///
+    /// Lock-free / non-blocking contract (R11-03):
+    /// - Immediately latches `EmergencyStopHandle` before touching any mutex.
+    /// - Never blocks on `lease_manager.lock()` or `core.lock()` (uses `try_lock()` / `try_stop_local_fast`).
+    /// - Reports honest `control_persisted` reflecting whether durable control persistence completed synchronously.
+    pub fn handle_emergency_stop_request(&self, req: &EmergencyStopRequest) -> EmergencyStopAck {
+        self.emergency_stop.trigger();
+        if let Ok(mut pending) = self.pending_pairing.try_lock() {
+            *pending = None;
+        }
+        if let Ok(mut lm) = self.lease_manager.try_lock() {
+            lm.preempt_all();
+        }
+        let control_persisted = self
+            .service
+            .try_stop_local_fast(&req.reason)
+            .unwrap_or(false);
+        EmergencyStopAck {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: req.request_id.clone(),
+            stopped_at_epoch_ms: now_epoch_ms(),
+            control_persisted,
+            server_pid: self.server_pid,
+        }
+    }
+
+    /// Executes the ordered shutdown sequence (R11-02):
+    /// `DisableRequested -> Draining -> Stopping -> target_state`.
+    ///
+    /// Caller MUST send the ACK + final `SnapshotUpdated` over the active IPC transport
+    /// BEFORE invoking `self.trigger_shutdown()`.
+    fn execute_ordered_shutdown(
+        &self,
+        target_state: RuntimeLifecycleState,
+        reason: &str,
+    ) -> Result<(), ServiceError> {
+        self.set_runtime_lifecycle_state(RuntimeLifecycleState::DisableRequested);
+        if let Ok(mut pending) = self.pending_pairing.lock() {
+            *pending = None;
+        }
+        self.set_runtime_lifecycle_state(RuntimeLifecycleState::Draining);
+        self.service.shutdown_wss_runtime();
+        let _ = self.service.with_core(|c| {
+            c.audit.push(format!("ORDERED_SHUTDOWN: reason={reason}"));
+        });
+        self.set_runtime_lifecycle_state(RuntimeLifecycleState::Stopping);
+        self.set_runtime_lifecycle_state(target_state);
+        Ok(())
+    }
+
     /// Builds an authoritative `DeviceStatusSnapshot` reflecting current `DeviceService`,
-    /// `LifecycleManager`, `LeaseManager`, pending UNKNOWN ops, and audit log state.
+    /// `LifecycleManager`, `LeaseManager`, typed `IpcIdentityBinding`, pending UNKNOWN ops,
+    /// and audit log state.
     pub fn build_snapshot(&self, now_ms: u64) -> DeviceStatusSnapshot {
         let seq = self.snapshot_seq.fetch_add(1, Ordering::SeqCst);
         let svc_snap = self.service.snapshot().ok();
-        let lifecycle_mode = self.lifecycle.lock().map(|l| l.mode()).unwrap_or_default();
+        let (lifecycle_mode, keep_in_tray_on_close, autostart_on_login) = self
+            .lifecycle
+            .lock()
+            .map(|l| {
+                let cfg = l.config();
+                (
+                    cfg.mode,
+                    cfg.persist_in_background_on_ui_close,
+                    cfg.autostart_on_login,
+                )
+            })
+            .unwrap_or((LifecycleMode::UiOnly, false, false));
+        let runtime_lifecycle_state = self.runtime_lifecycle_state();
         let active_lease = self
             .lease_manager
             .lock()
@@ -200,7 +479,7 @@ impl DeviceIpcServer {
             .active_account_scope
             .lock()
             .map(|s| s.clone())
-            .unwrap_or_else(|_| "default".to_owned());
+            .unwrap_or_default();
         let local_policy = self
             .ipc_local_policy
             .lock()
@@ -216,6 +495,15 @@ impl DeviceIpcServer {
             .lock()
             .ok()
             .is_some_and(|p| p.is_some());
+        let ui_session_instance_id = self
+            .ui_session_instance_id
+            .lock()
+            .ok()
+            .and_then(|u| u.clone());
+        let ipc_session_generation = self.ipc_session_generation.load(Ordering::SeqCst);
+        let device_connection_generation = self.service.active_wss_epoch();
+        let tray_enabled = self.tray_enabled.load(Ordering::SeqCst);
+        let auto_reconnect = self.auto_reconnect.load(Ordering::SeqCst);
 
         match svc_snap {
             Some(snap) => {
@@ -232,7 +520,7 @@ impl DeviceIpcServer {
                         } else {
                             DeviceConnectionState::Connected
                         }
-                    } else if snap.paused && snap.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
+                    } else if snap.paused && !is_unconnected_endpoint(&snap.server_endpoint) {
                         DeviceConnectionState::Paused
                     } else {
                         DeviceConnectionState::Disconnected
@@ -251,16 +539,57 @@ impl DeviceIpcServer {
                     PairingState::Unpaired
                 };
 
-                let gateway_endpoint = if snap.server_endpoint == DEFAULT_UNCONNECTED_ENDPOINT {
+                let gateway_endpoint = if is_unconnected_endpoint(&snap.server_endpoint) {
                     None
                 } else {
                     Some(snap.server_endpoint.clone())
                 };
 
+                let (scoped_origin, raw_tenant_id) =
+                    if let Some((orig, tid)) = snap.tenant_id.split_once('|') {
+                        (Some(orig.to_owned()), tid.to_owned())
+                    } else {
+                        (None, snap.tenant_id.clone())
+                    };
+                let canonical_server_origin = gateway_endpoint
+                    .as_deref()
+                    .and_then(|u| derive_https_origin(u).ok())
+                    .or(scoped_origin);
+
                 let device_id = if snap.device_id == "unpaired-device" {
                     None
                 } else {
                     Some(snap.device_id.clone())
+                };
+                let tenant_id = if raw_tenant_id == "unpaired-tenant" {
+                    None
+                } else {
+                    Some(raw_tenant_id)
+                };
+                let owner_user_id = if snap.owner_user_id == "unpaired-owner" {
+                    None
+                } else {
+                    Some(snap.owner_user_id.clone())
+                };
+                let device_identity_id = if snap.device_identity_id == "unpaired-device-identity" {
+                    None
+                } else {
+                    Some(snap.device_identity_id.clone())
+                };
+
+                let identity_binding = IpcIdentityBinding {
+                    canonical_server_origin,
+                    tenant_id,
+                    owner_user_id,
+                    device_id: device_id.clone(),
+                    device_identity_id,
+                    os_user_sid: Some(current_os_user_identity()),
+                    os_session_id: current_os_session_id(),
+                    ui_session_instance_id,
+                    transport_instance_id: Some(self.transport_instance_id.clone()),
+                    device_connection_generation,
+                    ipc_session_generation,
+                    controller_lease_id: active_lease.as_ref().map(|l| l.lease_id.clone()),
                 };
 
                 let pending_unknown_ops = snap
@@ -291,6 +620,12 @@ impl DeviceIpcServer {
                     })
                     .collect();
 
+                let target_windows = snap
+                    .target_windows
+                    .iter()
+                    .map(|w| format!("{} ({})", w.title, w.process_name))
+                    .collect();
+
                 DeviceStatusSnapshot {
                     device_id,
                     account_scope,
@@ -305,6 +640,19 @@ impl DeviceIpcServer {
                     recent_audit_entries,
                     snapshot_seq: seq,
                     updated_at_epoch_ms: now_ms,
+                    identity_binding,
+                    ca_pin_sha256: snap.ca_pin_sha256,
+                    runtime_lifecycle_state,
+                    control_persisted: snap.persisted,
+                    cloud_authorized: snap.cloud_authorized,
+                    real_device_io_enabled: snap.real_device_io_enabled,
+                    capability_revision: snap.capability_revision,
+                    grant_expires_at_ms: snap.grant_expires_at_ms,
+                    target_windows,
+                    keep_in_tray_on_close,
+                    autostart_on_login,
+                    tray_enabled,
+                    auto_reconnect,
                 }
             }
             None => DeviceStatusSnapshot {
@@ -317,8 +665,85 @@ impl DeviceIpcServer {
                 active_lease,
                 snapshot_seq: seq,
                 updated_at_epoch_ms: now_ms,
+                identity_binding: IpcIdentityBinding {
+                    os_user_sid: Some(current_os_user_identity()),
+                    os_session_id: current_os_session_id(),
+                    ui_session_instance_id,
+                    transport_instance_id: Some(self.transport_instance_id.clone()),
+                    device_connection_generation,
+                    ipc_session_generation,
+                    ..IpcIdentityBinding::default()
+                },
+                runtime_lifecycle_state,
+                keep_in_tray_on_close,
+                autostart_on_login,
+                tray_enabled,
+                auto_reconnect,
                 ..DeviceStatusSnapshot::default()
             },
+        }
+    }
+
+    /// Builds a non-blocking fallback `Stopped` snapshot when `core.try_lock()` contended during
+    /// `EmergencyStop`, preserving cached identity/policy/lifecycle fields instead of resetting to defaults.
+    fn build_nonblocking_stopped_snapshot(&self, now_ms: u64) -> DeviceStatusSnapshot {
+        let seq = self.snapshot_seq.fetch_add(1, Ordering::SeqCst);
+        let account_scope = self
+            .active_account_scope
+            .try_lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let (lifecycle_mode, keep_in_tray_on_close, autostart_on_login) = self
+            .lifecycle
+            .try_lock()
+            .map(|l| {
+                let cfg = l.config();
+                (
+                    cfg.mode,
+                    cfg.persist_in_background_on_ui_close,
+                    cfg.autostart_on_login,
+                )
+            })
+            .unwrap_or((LifecycleMode::UiOnly, false, false));
+        let runtime_lifecycle_state = self
+            .runtime_lifecycle_state
+            .try_lock()
+            .map(|s| *s)
+            .unwrap_or(RuntimeLifecycleState::Unknown);
+        let local_policy = self
+            .ipc_local_policy
+            .try_lock()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        let native_exec = self
+            .ipc_native_exec
+            .try_lock()
+            .map(|n| n.clone())
+            .unwrap_or_default();
+
+        DeviceStatusSnapshot {
+            account_scope,
+            connection_state: DeviceConnectionState::Stopped,
+            lifecycle_mode,
+            local_policy,
+            native_exec,
+            snapshot_seq: seq,
+            updated_at_epoch_ms: now_ms,
+            identity_binding: IpcIdentityBinding {
+                os_user_sid: Some(current_os_user_identity()),
+                os_session_id: current_os_session_id(),
+                transport_instance_id: Some(self.transport_instance_id.clone()),
+                device_connection_generation: self.service.active_wss_epoch(),
+                ipc_session_generation: self.ipc_session_generation.load(Ordering::SeqCst),
+                ..IpcIdentityBinding::default()
+            },
+            runtime_lifecycle_state,
+            control_persisted: false,
+            keep_in_tray_on_close,
+            autostart_on_login,
+            tray_enabled: self.tray_enabled.load(Ordering::SeqCst),
+            auto_reconnect: self.auto_reconnect.load(Ordering::SeqCst),
+            ..DeviceStatusSnapshot::default()
         }
     }
 
@@ -326,7 +751,7 @@ impl DeviceIpcServer {
     pub fn serve_connection<T: IpcTransport>(&self, transport: &mut T) -> Result<(), IpcError> {
         let verified_peer_pid = transport.peer_pid()?;
 
-        // 1. Versioned CSPRNG handshake.
+        // 1. Versioned CSPRNG handshake with account_scope verification (R11-04).
         let hello = match transport.recv_message()? {
             IpcWireMessage::HandshakeHello(h) => h,
             other => {
@@ -336,6 +761,23 @@ impl DeviceIpcServer {
                 )));
             }
         };
+
+        let requested_scope = hello.account_scope.trim();
+        if requested_scope.eq_ignore_ascii_case("default") {
+            return Err(IpcError::InvalidScope(
+                "forbidden sentinel account_scope 'default' rejected".to_owned(),
+            ));
+        }
+        let active_scope = self
+            .active_account_scope
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        if !active_scope.is_empty() && requested_scope != active_scope {
+            return Err(IpcError::InvalidScope(format!(
+                "handshake account_scope '{requested_scope}' does not match active enrolled scope '{active_scope}'"
+            )));
+        }
 
         let now_ms = now_epoch_ms();
         let initial_snapshot = self.build_snapshot(now_ms);
@@ -354,10 +796,20 @@ impl DeviceIpcServer {
             )?
         };
         let session_id = ack.session_id.clone();
+        self.ipc_session_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut lm) = self.lifecycle.lock() {
+            lm.mark_ui_attached();
+        }
+        if let Ok(mut ui_slot) = self.ui_session_instance_id.lock() {
+            *ui_slot = Some(session_id.clone());
+        }
         transport.send_message(&IpcWireMessage::HandshakeAck(Box::new(ack)))?;
 
         // 2. Command dispatch loop.
         loop {
+            if self.is_shutdown_requested() {
+                return Ok(());
+            }
             let wire = match transport.recv_message() {
                 Ok(msg) => msg,
                 Err(IpcError::Closed | IpcError::Cancelled) => return Ok(()),
@@ -374,8 +826,9 @@ impl DeviceIpcServer {
                 }
             };
 
-            let (response, events) =
+            let (response, events, should_shutdown) =
                 self.handle_command_request(&req, &mut fence, verified_peer_pid);
+
             // Push events produced by this command before sending the CommandResponse so that
             // clients receive all side-effect notifications deterministically before observing
             // the command acknowledgement (ClientSession buffers EventPush frames until CommandResponse).
@@ -389,10 +842,20 @@ impl DeviceIpcServer {
                 if let Err(IpcError::Closed | IpcError::Cancelled) =
                     transport.send_message(&IpcWireMessage::EventPush(env))
                 {
+                    if should_shutdown {
+                        self.trigger_shutdown();
+                    }
                     return Ok(());
                 }
             }
-            transport.send_message(&IpcWireMessage::CommandResponse(response))?;
+            let send_res = transport.send_message(&IpcWireMessage::CommandResponse(response));
+            if should_shutdown {
+                // ACK + final SnapshotUpdated have been written to the client transport;
+                // now signal the daemon process to exit cleanly.
+                self.trigger_shutdown();
+                return Ok(());
+            }
+            send_res?;
         }
     }
 
@@ -401,7 +864,7 @@ impl DeviceIpcServer {
         req: &CommandRequest,
         fence: &mut aiagent_device_ipc::SessionFence,
         verified_peer_pid: u32,
-    ) -> (CommandResponse, Vec<IpcEvent>) {
+    ) -> (CommandResponse, Vec<IpcEvent>, bool) {
         // 1. Enforce protocol version, session ID, peer PID, and strictly monotonic generation.
         if let Err(err) = fence.validate_and_advance(req, verified_peer_pid) {
             return (
@@ -416,19 +879,39 @@ impl DeviceIpcServer {
                     }),
                 },
                 Vec::new(),
+                false,
             );
-        }
-
-        // 2. LOCK-FREE IMMEDIATE EMERGENCY STOP PREEMPTION:
-        //    As soon as session fence validates an EmergencyStop, latch the atomic kill-switch
-        //    BEFORE acquiring LeaseManager or DeviceService mutexes.
-        if matches!(req.command, IpcCommand::EmergencyStop { .. }) {
-            self.emergency_stop.trigger();
         }
 
         let now_ms = now_epoch_ms();
 
-        // 3. Authorize single-controller lease (EmergencyStop preempts competing leases).
+        // 2. LOCK-FREE IMMEDIATE EMERGENCY STOP PREEMPTION (R11-03):
+        //    Trigger atomic kill-switch immediately and use non-blocking try_lock() on
+        //    LeaseManager so a contended mutex can NEVER delay EmergencyStop.
+        if matches!(req.command, IpcCommand::EmergencyStop { .. }) {
+            self.emergency_stop.trigger();
+            let preempted_lease = self
+                .lease_manager
+                .try_lock()
+                .ok()
+                .and_then(|mut lm| lm.authorize_command(req, now_ms).ok())
+                .unwrap_or(false);
+            let (result, events, should_shutdown) =
+                self.execute_command(&req.command, preempted_lease, now_ms);
+            return (
+                CommandResponse {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    session_id: req.session_id.clone(),
+                    generation: req.generation,
+                    request_id: req.request_id.clone(),
+                    result,
+                },
+                events,
+                should_shutdown,
+            );
+        }
+
+        // 3. Authorize single-controller lease for all other commands.
         let preempted_lease = {
             let Ok(mut lm) = self.lease_manager.lock() else {
                 return (
@@ -438,6 +921,7 @@ impl DeviceIpcServer {
                         "lease manager mutex poisoned",
                     ),
                     Vec::new(),
+                    false,
                 );
             };
             match lm.authorize_command(req, now_ms) {
@@ -446,13 +930,15 @@ impl DeviceIpcServer {
                     return (
                         self.err_response(req, ipc_error_code(&err), err.to_string()),
                         Vec::new(),
+                        false,
                     );
                 }
             }
         };
 
         // 4. Execute the typed IPC command.
-        let (result, events) = self.execute_command(&req.command, preempted_lease, now_ms);
+        let (result, events, should_shutdown) =
+            self.execute_command(&req.command, preempted_lease, now_ms);
         (
             CommandResponse {
                 protocol_version: IPC_PROTOCOL_VERSION,
@@ -462,6 +948,7 @@ impl DeviceIpcServer {
                 result,
             },
             events,
+            should_shutdown,
         )
     }
 
@@ -470,13 +957,14 @@ impl DeviceIpcServer {
         command: &IpcCommand,
         preempted_lease: bool,
         now_ms: u64,
-    ) -> (CommandResult, Vec<IpcEvent>) {
+    ) -> (CommandResult, Vec<IpcEvent>, bool) {
         match command {
             IpcCommand::GetSnapshot => {
                 let snap = self.build_snapshot(now_ms);
                 (
                     CommandResult::Ok(CommandAck::Snapshot(Box::new(snap))),
                     Vec::new(),
+                    false,
                 )
             }
 
@@ -486,6 +974,7 @@ impl DeviceIpcServer {
                     server_epoch_ms: now_ms,
                 }),
                 Vec::new(),
+                false,
             ),
 
             IpcCommand::ConfigureConnection {
@@ -497,6 +986,14 @@ impl DeviceIpcServer {
                 match self.service.configure_connection(gateway_url.clone(), pin) {
                     Ok(_) => {
                         self.auto_reconnect.store(*auto_reconnect, Ordering::SeqCst);
+                        // Persist auto_reconnect alongside startup preferences.
+                        let prefs_res = self.service.with_core(|c| c.startup_prefs.clone());
+                        if let Ok(mut prefs) = prefs_res {
+                            prefs.auto_reconnect = *auto_reconnect;
+                            if let Err(e) = self.service.configure_startup_preferences(prefs) {
+                                return (self.svc_err(e), Vec::new(), false);
+                            }
+                        }
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![
                             self.make_audit_event(
@@ -512,15 +1009,20 @@ impl DeviceIpcServer {
                                 message: "connection configured".to_owned(),
                             }),
                             events,
+                            false,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
             }
 
             IpcCommand::StartPairing {
                 gateway_url,
                 account_scope,
+                bootstrap_token,
+                tenant_id,
+                owner_user_id,
+                server_origin,
             } => {
                 if self.emergency_stop.is_triggered() {
                     return (
@@ -529,17 +1031,22 @@ impl DeviceIpcServer {
                             "cannot start pairing while stopped",
                         ),
                         Vec::new(),
+                        false,
                     );
                 }
                 let validated_url = match validate_wss_endpoint(gateway_url) {
                     Ok(u) => u,
-                    Err(e) => return (self.svc_err(e), Vec::new()),
+                    Err(e) => return (self.svc_err(e), Vec::new(), false),
                 };
-                // Real pairing requires a structured PairingStartRequest bootstrap JSON payload
-                // containing signed gateway bootstrap credentials (pair_url, connect_url, server key,
-                // pairing_id_hex, nonce_hex, token_hex). Never fake local pairing without gateway/DPAPI.
+                // Parse signed PairingStartRequest JSON from `bootstrap_token` if provided,
+                // otherwise fall back to `account_scope` for backward compatibility.
+                let bootstrap_json = bootstrap_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| account_scope.trim());
                 let mut pairing_req: PairingStartRequest = match serde_json::from_str(
-                    account_scope.trim(),
+                    bootstrap_json,
                 ) {
                     Ok(req) => req,
                     Err(_) => {
@@ -549,9 +1056,42 @@ impl DeviceIpcServer {
                                     "StartPairing requires a JSON-encoded PairingStartRequest bootstrap payload",
                                 ),
                                 Vec::new(),
+                                false,
                             );
                     }
                 };
+                if let Some(expected_tenant) = tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if pairing_req.tenant_id.trim() != expected_tenant {
+                        return (
+                            self.err_result(
+                                "PAIRING_TENANT_MISMATCH",
+                                "bootstrap tenant_id does not match requested tenant_id",
+                            ),
+                            Vec::new(),
+                            false,
+                        );
+                    }
+                }
+                if let Some(expected_owner) = owner_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if pairing_req.owner_user_id.trim() != expected_owner {
+                        return (
+                            self.err_result(
+                                "PAIRING_OWNER_MISMATCH",
+                                "bootstrap owner_user_id does not match requested owner_user_id",
+                            ),
+                            Vec::new(),
+                            false,
+                        );
+                    }
+                }
                 if pairing_req.connect_url.trim().is_empty() {
                     pairing_req.connect_url = validated_url.clone();
                 } else {
@@ -566,22 +1106,49 @@ impl DeviceIpcServer {
                                     "bootstrap connect_url does not match gateway_url",
                                 ),
                                 Vec::new(),
+                                false,
                             );
                         }
-                        Err(e) => return (self.svc_err(e), Vec::new()),
+                        Err(e) => return (self.svc_err(e), Vec::new(), false),
                     }
                 }
                 if let Err(e) = validate_wss_endpoint(&pairing_req.pair_url) {
-                    return (self.svc_err(e), Vec::new());
+                    return (self.svc_err(e), Vec::new(), false);
+                }
+
+                // Derive canonical HTTPS origin (never raw wss://) for scope binding.
+                let canonical_origin = match derive_https_origin(&pairing_req.connect_url) {
+                    Ok(origin) => origin,
+                    Err(e) => return (self.svc_err(e), Vec::new(), false),
+                };
+                if let Some(req_origin) = server_origin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let normalized_req_origin = match derive_https_origin(req_origin) {
+                        Ok(o) => o,
+                        Err(e) => return (self.svc_err(e), Vec::new(), false),
+                    };
+                    if normalized_req_origin != canonical_origin {
+                        return (
+                            self.err_result(
+                                "PAIRING_ORIGIN_MISMATCH",
+                                "bootstrap connect_url origin does not match requested server_origin",
+                            ),
+                            Vec::new(),
+                            false,
+                        );
+                    }
                 }
 
                 let scope_label = format!(
                     "{}|{}|{}|{}|{}",
-                    pairing_req.connect_url,
-                    pairing_req.tenant_id,
-                    pairing_req.owner_user_id,
-                    pairing_req.device_id,
-                    pairing_req.device_identity_id
+                    canonical_origin,
+                    pairing_req.tenant_id.trim(),
+                    pairing_req.owner_user_id.trim(),
+                    pairing_req.device_id.trim(),
+                    pairing_req.device_identity_id.trim()
                 );
                 let expires_at_epoch_ms = if pairing_req.expires_ms > now_ms {
                     pairing_req.expires_ms
@@ -595,7 +1162,7 @@ impl DeviceIpcServer {
                     .block_on(self.service.start_device_pairing(pairing_req))
                 {
                     Ok(ch) => ch,
-                    Err(e) => return (self.svc_err(e), Vec::new()),
+                    Err(e) => return (self.svc_err(e), Vec::new(), false),
                 };
 
                 let pairing_id = match generate_random_id("pair") {
@@ -604,13 +1171,15 @@ impl DeviceIpcServer {
                         return (
                             self.err_result("CSPRNG_UNAVAILABLE", e.to_string()),
                             Vec::new(),
+                            false,
                         );
                     }
                 };
+                let verification_code = challenge.verification_code.clone();
                 if let Ok(mut slot) = self.pending_pairing.lock() {
                     *slot = Some(PendingIpcPairing {
                         pairing_id: pairing_id.clone(),
-                        verification_code: challenge.verification_code,
+                        verification_code: verification_code.clone(),
                         account_scope: scope_label,
                         expires_at_epoch_ms,
                     });
@@ -624,8 +1193,10 @@ impl DeviceIpcServer {
                     CommandResult::Ok(CommandAck::PairingStarted {
                         pairing_id,
                         expires_at_epoch_ms,
+                        verification_code: Some(verification_code),
                     }),
                     events,
+                    false,
                 )
             }
 
@@ -640,6 +1211,7 @@ impl DeviceIpcServer {
                             "cannot complete pairing while stopped",
                         ),
                         Vec::new(),
+                        false,
                     );
                 }
                 let pending = {
@@ -650,6 +1222,7 @@ impl DeviceIpcServer {
                                 "pending pairing mutex poisoned",
                             ),
                             Vec::new(),
+                            false,
                         );
                     };
                     match slot.as_ref() {
@@ -661,6 +1234,7 @@ impl DeviceIpcServer {
                                     "pairing_id does not match active pairing session",
                                 ),
                                 Vec::new(),
+                                false,
                             );
                         }
                         None => None,
@@ -673,12 +1247,14 @@ impl DeviceIpcServer {
                             "no active pairing session to complete",
                         ),
                         Vec::new(),
+                        false,
                     );
                 };
                 if now_ms > pending.expires_at_epoch_ms {
                     return (
                         self.err_result("PAIRING_EXPIRED", "pairing session has expired"),
                         Vec::new(),
+                        false,
                     );
                 }
                 if !constant_time_eq(
@@ -691,6 +1267,7 @@ impl DeviceIpcServer {
                             "confirmation code does not match gateway verification challenge",
                         ),
                         Vec::new(),
+                        false,
                     );
                 }
 
@@ -699,11 +1276,12 @@ impl DeviceIpcServer {
                     .tokio_handle()
                     .block_on(self.service.complete_device_pairing())
                 {
-                    return (self.svc_err(e), Vec::new());
+                    return (self.svc_err(e), Vec::new(), false);
                 }
                 if let Ok(mut scope_slot) = self.active_account_scope.lock() {
                     *scope_slot = pending.account_scope.clone();
                 }
+                self.hydrate_cached_ipc_config();
                 let snap = self.build_snapshot(now_ms);
                 let events = vec![
                     self.make_audit_event(now_ms, "complete_pairing", "ok", &pending.pairing_id),
@@ -714,6 +1292,7 @@ impl DeviceIpcServer {
                         message: format!("pairing {} completed", pending.pairing_id),
                     }),
                     events,
+                    false,
                 )
             }
 
@@ -732,9 +1311,10 @@ impl DeviceIpcServer {
                             message: "gateway connection initiated".to_owned(),
                         }),
                         events,
+                        false,
                     )
                 }
-                Err(e) => (self.svc_err(e), Vec::new()),
+                Err(e) => (self.svc_err(e), Vec::new(), false),
             },
 
             IpcCommand::DisconnectGateway { reason } => match self.service.disconnect_local() {
@@ -752,9 +1332,10 @@ impl DeviceIpcServer {
                             message: "gateway disconnected".to_owned(),
                         }),
                         events,
+                        false,
                     )
                 }
-                Err(e) => (self.svc_err(e), Vec::new()),
+                Err(e) => (self.svc_err(e), Vec::new(), false),
             },
 
             IpcCommand::ConfigureLocalPolicy(cfg) => {
@@ -763,6 +1344,13 @@ impl DeviceIpcServer {
                     allowed_browser_origins: cfg.allowed_browser_origins.clone(),
                     allow_mock_build: false,
                     allow_mock_android: false,
+                    allow_file_read: cfg.allow_file_read,
+                    allow_file_write: cfg.allow_file_write,
+                    allow_browser_relay: cfg.allow_browser_relay,
+                    require_confirmation_for_destructive: cfg.require_confirmation_for_destructive,
+                    allowed_workspace_roots: cfg.allowed_workspace_roots.clone(),
+                    allow_screen_capture_opt_in: cfg.allow_screen_capture_opt_in,
+                    allow_desktop_input_opt_in: cfg.allow_desktop_input_opt_in,
                 };
                 match self.service.configure_local_policy(input) {
                     Ok(_) => {
@@ -784,27 +1372,38 @@ impl DeviceIpcServer {
                                 message: "local policy updated".to_owned(),
                             }),
                             events,
+                            false,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
             }
 
             IpcCommand::ConfigureNativeExec(cfg) => {
-                let workspace_root = if cfg.enabled {
-                    self.ipc_local_policy
-                        .lock()
-                        .ok()
-                        .and_then(|p| p.allowed_workspace_roots.first().cloned())
-                } else {
-                    None
-                };
+                let workspace_root = cfg.workspace_root.clone().or_else(|| {
+                    if cfg.enabled {
+                        self.ipc_local_policy
+                            .lock()
+                            .ok()
+                            .and_then(|p| p.allowed_workspace_roots.first().cloned())
+                    } else {
+                        None
+                    }
+                });
                 let input = NativeExecConfigInput {
                     enabled: cfg.enabled,
-                    workspace_id: workspace_root.as_ref().map(|_| "ipc-workspace".to_owned()),
+                    workspace_id: cfg.workspace_id.clone(),
                     workspace_root,
-                    cache_enabled: cfg.enabled,
-                    max_cache_bytes: None,
+                    cache_enabled: cfg.cache_enabled,
+                    max_cache_bytes: usize::try_from(cfg.cache_max_bytes).ok(),
+                    allowed_operations: cfg.allowed_operations.clone(),
+                    allowlisted_profiles: cfg.allowlisted_profiles.clone(),
+                    cache_max_entries: Some(cfg.cache_max_entries),
+                    watch_filesystem: Some(cfg.watch_filesystem),
+                    max_concurrent_jobs: Some(cfg.max_concurrent_jobs),
+                    timeout_secs: Some(cfg.timeout_secs),
+                    max_output_bytes: Some(cfg.max_output_bytes),
+                    encoding_mode: Some(cfg.encoding_mode.clone()),
                 };
                 match self.service.configure_native_exec(input) {
                     Ok(_) => {
@@ -826,9 +1425,10 @@ impl DeviceIpcServer {
                                 message: "native exec configuration updated".to_owned(),
                             }),
                             events,
+                            false,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
             }
 
@@ -847,9 +1447,10 @@ impl DeviceIpcServer {
                             message: "device paused".to_owned(),
                         }),
                         events,
+                        false,
                     )
                 }
-                Err(e) => (self.svc_err(e), Vec::new()),
+                Err(e) => (self.svc_err(e), Vec::new(), false),
             },
 
             IpcCommand::Resume => match self.service.resume_local() {
@@ -867,9 +1468,10 @@ impl DeviceIpcServer {
                             message: "device resumed".to_owned(),
                         }),
                         events,
+                        false,
                     )
                 }
-                Err(e) => (self.svc_err(e), Vec::new()),
+                Err(e) => (self.svc_err(e), Vec::new(), false),
             },
 
             IpcCommand::EmergencyStop { reason } => {
@@ -897,15 +1499,7 @@ impl DeviceIpcServer {
                             let snap = self.build_snapshot(now_ms);
                             events.push(IpcEvent::SnapshotUpdated(Box::new(snap)));
                         } else {
-                            // Core mutex was contended; emit a non-blocking Stopped snapshot
-                            // immediately while background persistence completes.
-                            let seq = self.snapshot_seq.fetch_add(1, Ordering::SeqCst);
-                            let fallback_snap = DeviceStatusSnapshot {
-                                connection_state: DeviceConnectionState::Stopped,
-                                snapshot_seq: seq,
-                                updated_at_epoch_ms: now_ms,
-                                ..DeviceStatusSnapshot::default()
-                            };
+                            let fallback_snap = self.build_nonblocking_stopped_snapshot(now_ms);
                             events.push(IpcEvent::SnapshotUpdated(Box::new(fallback_snap)));
                         }
                         (
@@ -914,9 +1508,10 @@ impl DeviceIpcServer {
                                 preempted_lease,
                             }),
                             events,
+                            false,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
             }
 
@@ -926,6 +1521,7 @@ impl DeviceIpcServer {
                 }
                 match self.service.unpair_local() {
                     Ok(_) => {
+                        self.hydrate_cached_ipc_config();
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![
                             IpcEvent::ConnectionStateChanged {
@@ -945,9 +1541,10 @@ impl DeviceIpcServer {
                                 message: "device unpaired".to_owned(),
                             }),
                             events,
+                            false,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
             }
 
@@ -958,10 +1555,13 @@ impl DeviceIpcServer {
                 }
                 match self.service.revoke_local() {
                     Ok(_) => {
-                        let _ = self.service.with_core(|c| {
+                        let persist_res = self.service.with_core(|c| {
                             c.audit.push(format!("IPC_REVOKE: reason={reason}"));
-                            let _ = c.persist_control();
+                            c.persist_control()
                         });
+                        if let Ok(Err(e)) = persist_res {
+                            return (self.svc_err(e), Vec::new(), false);
+                        }
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![
                             IpcEvent::ConnectionStateChanged {
@@ -976,9 +1576,10 @@ impl DeviceIpcServer {
                                 message: "device permanently revoked".to_owned(),
                             }),
                             events,
+                            false,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
             }
 
@@ -990,7 +1591,9 @@ impl DeviceIpcServer {
                 {
                     Ok(_) => {
                         if matches!(action, ReconcileAction::AbortAndQuarantine) {
-                            let _ = self.service.pause_local();
+                            if let Err(e) = self.service.pause_local() {
+                                return (self.svc_err(e), Vec::new(), false);
+                            }
                         }
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![
@@ -1005,66 +1608,203 @@ impl DeviceIpcServer {
                                 message: format!("reconciled unknown op {op_id}"),
                             }),
                             events,
+                            false,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
             }
 
             IpcCommand::ConfigureLifecycle {
                 mode,
                 autostart_on_login,
+                persist_in_background_on_ui_close,
+                tray_enabled,
             } => {
-                let persist_bg = matches!(mode, aiagent_device_ipc::LifecycleMode::Headless);
+                let persist_bg =
+                    *persist_in_background_on_ui_close || matches!(mode, LifecycleMode::Headless);
                 let configured = {
                     let Ok(mut lm) = self.lifecycle.lock() else {
                         return (
                             self.err_result("LIFECYCLE_LOCK_POISONED", "lifecycle mutex poisoned"),
                             Vec::new(),
+                            false,
                         );
                     };
                     lm.configure(*mode, *autostart_on_login, persist_bg)
                 };
                 match configured {
                     Ok(cfg) => {
-                        let _ = self
-                            .service
-                            .configure_startup_preferences(StartupPreferences {
-                                launch_at_login: cfg.autostart_on_login,
-                                background_resident: cfg.persist_in_background_on_ui_close
-                                    || matches!(
-                                        cfg.mode,
-                                        aiagent_device_ipc::LifecycleMode::Headless
-                                    ),
-                            });
-                        if !matches!(cfg.mode, aiagent_device_ipc::LifecycleMode::UiOnly) {
-                            // Allowed to operate.
-                        } else {
-                            // UiOnly stops any active WSS session immediately.
-                            let _ = self.service.disconnect_local();
+                        self.tray_enabled.store(*tray_enabled, Ordering::SeqCst);
+                        let mode_str = match cfg.mode {
+                            LifecycleMode::UiOnly => "ui_only",
+                            LifecycleMode::Unified => "unified",
+                            LifecycleMode::Headless => "headless",
+                        };
+                        if let Err(e) =
+                            self.service
+                                .configure_startup_preferences(StartupPreferences {
+                                    launch_at_login: cfg.autostart_on_login,
+                                    background_resident: cfg.persist_in_background_on_ui_close
+                                        || matches!(cfg.mode, LifecycleMode::Headless),
+                                    tray_enabled: *tray_enabled,
+                                    auto_reconnect: self.auto_reconnect.load(Ordering::SeqCst),
+                                    lifecycle_mode: Some(mode_str.to_owned()),
+                                })
+                        {
+                            return (self.svc_err(e), Vec::new(), false);
                         }
+
+                        let should_shutdown = if matches!(cfg.mode, LifecycleMode::UiOnly) {
+                            if let Err(e) = self.execute_ordered_shutdown(
+                                RuntimeLifecycleState::UiOnlyConfirmed,
+                                "configure_lifecycle_ui_only",
+                            ) {
+                                return (self.svc_err(e), Vec::new(), false);
+                            }
+                            true
+                        } else {
+                            self.set_runtime_lifecycle_state(lifecycle_mode_to_runtime_state(
+                                cfg.mode,
+                            ));
+                            false
+                        };
+
                         let snap = self.build_snapshot(now_ms);
-                        let events = vec![
-                            self.make_audit_event(
-                                now_ms,
-                                "configure_lifecycle",
-                                "ok",
-                                &format!(
-                                    "mode={:?} autostart={}",
-                                    cfg.mode, cfg.autostart_on_login
-                                ),
+                        let mut events = vec![self.make_audit_event(
+                            now_ms,
+                            "configure_lifecycle",
+                            "ok",
+                            &format!(
+                                "mode={:?} autostart={} persist_bg={} tray={}",
+                                cfg.mode,
+                                cfg.autostart_on_login,
+                                cfg.persist_in_background_on_ui_close,
+                                tray_enabled
                             ),
-                            IpcEvent::SnapshotUpdated(Box::new(snap)),
-                        ];
+                        )];
+                        if should_shutdown {
+                            events.push(IpcEvent::ConnectionStateChanged {
+                                state: DeviceConnectionState::Disconnected,
+                                reason: Some("lifecycle_ui_only_shutdown".to_owned()),
+                            });
+                        }
+                        events.push(IpcEvent::SnapshotUpdated(Box::new(snap)));
                         (
                             CommandResult::Ok(CommandAck::Accepted {
                                 message: "lifecycle updated".to_owned(),
                             }),
                             events,
+                            should_shutdown,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
+            }
+
+            IpcCommand::UiClosing {
+                ui_instance_id,
+                keep_in_tray,
+            } => {
+                if let Ok(mut ui_slot) = self.ui_session_instance_id.lock() {
+                    *ui_slot = None;
+                }
+                let action = {
+                    let Ok(mut lm) = self.lifecycle.lock() else {
+                        return (
+                            self.err_result("LIFECYCLE_LOCK_POISONED", "lifecycle mutex poisoned"),
+                            Vec::new(),
+                            false,
+                        );
+                    };
+                    let base = lm.on_ui_closed();
+                    if base == LifecycleAction::ShutdownService
+                        && lm.mode() == LifecycleMode::Unified
+                        && *keep_in_tray
+                        && self.tray_enabled.load(Ordering::SeqCst)
+                    {
+                        LifecycleAction::KeepRunningInBackground
+                    } else {
+                        base
+                    }
+                };
+
+                let should_shutdown = match action {
+                    LifecycleAction::ShutdownService => {
+                        let target = if self
+                            .lifecycle
+                            .lock()
+                            .map(|l| l.mode() == LifecycleMode::UiOnly)
+                            .unwrap_or(false)
+                        {
+                            RuntimeLifecycleState::UiOnlyConfirmed
+                        } else {
+                            RuntimeLifecycleState::StoppedConfirmed
+                        };
+                        if let Err(e) = self.execute_ordered_shutdown(
+                            target,
+                            &format!("ui_closing:{ui_instance_id}"),
+                        ) {
+                            return (self.svc_err(e), Vec::new(), false);
+                        }
+                        true
+                    }
+                    LifecycleAction::KeepRunningInBackground => false,
+                };
+
+                let snap = self.build_snapshot(now_ms);
+                let mut events = vec![self.make_audit_event(
+                    now_ms,
+                    "ui_closing",
+                    if should_shutdown {
+                        "shutting_down"
+                    } else {
+                        "background_resident"
+                    },
+                    &format!("ui_instance_id={ui_instance_id} keep_in_tray={keep_in_tray}"),
+                )];
+                if should_shutdown {
+                    events.push(IpcEvent::ConnectionStateChanged {
+                        state: DeviceConnectionState::Disconnected,
+                        reason: Some("ui_closed_shutdown".to_owned()),
+                    });
+                }
+                events.push(IpcEvent::SnapshotUpdated(Box::new(snap)));
+                (
+                    CommandResult::Ok(CommandAck::Accepted {
+                        message: if should_shutdown {
+                            "service shutting down after UI close".to_owned()
+                        } else {
+                            "service remaining resident in background".to_owned()
+                        },
+                    }),
+                    events,
+                    should_shutdown,
+                )
+            }
+
+            IpcCommand::ShutdownService { reason } => {
+                if let Err(e) =
+                    self.execute_ordered_shutdown(RuntimeLifecycleState::StoppedConfirmed, reason)
+                {
+                    return (self.svc_err(e), Vec::new(), false);
+                }
+                let snap = self.build_snapshot(now_ms);
+                let events = vec![
+                    IpcEvent::ConnectionStateChanged {
+                        state: DeviceConnectionState::Disconnected,
+                        reason: Some(reason.clone()),
+                    },
+                    self.make_audit_event(now_ms, "shutdown_service", "ok", reason),
+                    IpcEvent::SnapshotUpdated(Box::new(snap)),
+                ];
+                (
+                    CommandResult::Ok(CommandAck::Accepted {
+                        message: "service shutdown confirmed".to_owned(),
+                    }),
+                    events,
+                    true,
+                )
             }
 
             IpcCommand::SwitchAccountScope { account_scope } => {
@@ -1075,11 +1815,12 @@ impl DeviceIpcServer {
                             "cannot switch account scope while emergency stop is active",
                         ),
                         Vec::new(),
+                        false,
                     );
                 }
                 let (scope_key, identity_id) = match parse_ipc_account_scope(account_scope) {
                     Ok(parsed) => parsed,
-                    Err(e) => return (self.svc_err(e), Vec::new()),
+                    Err(e) => return (self.svc_err(e), Vec::new(), false),
                 };
                 if let Ok(mut pending) = self.pending_pairing.lock() {
                     *pending = None;
@@ -1088,38 +1829,8 @@ impl DeviceIpcServer {
                     .service
                     .switch_account_scope(scope_key, identity_id, false)
                 {
-                    Ok(svc_snap) => {
-                        if let Ok(mut slot) = self.active_account_scope.lock() {
-                            *slot = account_scope.clone();
-                        }
-                        // P2-4: Reload/reset cached IPC policy & native_exec from the target scope
-                        // so outgoing account policies never leak into the incoming scope.
-                        if let Ok(mut pol_slot) = self.ipc_local_policy.lock() {
-                            *pol_slot = LocalPolicyConfig {
-                                allow_file_read: false,
-                                allow_file_write: false,
-                                allow_browser_relay: !svc_snap
-                                    .active_permissions
-                                    .allowed_browser_origins
-                                    .is_empty(),
-                                require_confirmation_for_destructive: true,
-                                allowed_workspace_roots: Vec::new(),
-                                allowed_desktop_apps: svc_snap
-                                    .active_permissions
-                                    .allowed_desktop_apps
-                                    .clone(),
-                                allowed_browser_origins: svc_snap
-                                    .active_permissions
-                                    .allowed_browser_origins
-                                    .clone(),
-                            };
-                        }
-                        if let Ok(mut exec_slot) = self.ipc_native_exec.lock() {
-                            *exec_slot = NativeExecConfig {
-                                enabled: svc_snap.active_permissions.workspace_read_native,
-                                ..NativeExecConfig::default()
-                            };
-                        }
+                    Ok(_) => {
+                        self.hydrate_cached_ipc_config();
                         let snap = self.build_snapshot(now_ms);
                         let events = vec![
                             IpcEvent::ConnectionStateChanged {
@@ -1139,9 +1850,10 @@ impl DeviceIpcServer {
                                 message: format!("switched account scope to {account_scope}"),
                             }),
                             events,
+                            false,
                         )
                     }
-                    Err(e) => (self.svc_err(e), Vec::new()),
+                    Err(e) => (self.svc_err(e), Vec::new(), false),
                 }
             }
         }

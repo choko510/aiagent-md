@@ -17,6 +17,9 @@ $RepoRoot = (Resolve-Path (Join-Path $WorkspaceRoot "..")).Path
 $ManifestPath = Join-Path $WorkspaceRoot "Cargo.toml"
 $CargoLockPath = Join-Path $WorkspaceRoot "Cargo.lock"
 
+if ([string]::IsNullOrWhiteSpace($Target)) {
+    $Target = "x86_64-pc-windows-msvc"
+}
 if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     $TargetDir = Join-Path $WorkspaceRoot "target"
 }
@@ -407,6 +410,8 @@ Direct Portable Usage:
   .\aiagent.exe --offline-sample               # Offline deterministic sample mode
   .\aiagent.exe --url https://your-gateway     # Connect to Gateway (set AIAGENT_CLIENT_TOKEN)
   .\aiagent.exe --smoke-bench                  # Launch, render first frame, and exit cleanly
+  .\aiagent-device.exe --mode unified          # Start Local Device Agent for unified GUI session
+  .\aiagent-device.exe --mode headless         # Start Local Device Agent in background headless mode
 "@
 Set-Content -Path $ReadmePath -Value $ReadmeContent -Encoding UTF8
 

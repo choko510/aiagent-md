@@ -106,7 +106,7 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
 
     // 1. Handshake + initial snapshot restoration
     let initial = bridge
-        .connect(client_ep, 1001, true, "default")
+        .connect(client_ep, 1001, true, "unpaired-session")
         .expect("handshake should succeed");
     assert_eq!(initial.lifecycle_mode, LifecycleMode::Unified);
     assert_eq!(initial.pending_unknown_ops.len(), 1);
@@ -211,6 +211,7 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
                 allowed_workspace_roots: vec![ws_dir.to_string_lossy().into_owned()],
                 allowed_desktop_apps: vec!["notepad.exe".into()],
                 allowed_browser_origins: vec!["https://docs.example.com".into()],
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -235,6 +236,9 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
                 max_concurrent_jobs: 2,
                 timeout_secs: 15,
                 allowlisted_profiles: vec!["readonly".into()],
+                workspace_id: Some("ws-ipc".into()),
+                workspace_root: Some(ws_dir.to_string_lossy().into_owned()),
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -298,10 +302,18 @@ fn e2e_bridge_ipc_server_covers_all_commands_and_pushed_events() {
         )
         .unwrap();
     let snap_b = bridge.refresh_snapshot().unwrap();
+    assert!(snap_b
+        .account_scope
+        .starts_with("https://server-b.example.com|tenant-b|user-b|dev-b"));
     assert_eq!(
-        snap_b.account_scope,
-        "https://server-b.example.com|tenant-b|user-b|dev-b"
+        snap_b.identity_binding.tenant_id.as_deref(),
+        Some("tenant-b")
     );
+    assert_eq!(
+        snap_b.identity_binding.owner_user_id.as_deref(),
+        Some("user-b")
+    );
+    assert_eq!(snap_b.identity_binding.device_id.as_deref(), Some("dev-b"));
 
     bridge
         .dispatch_privileged(
@@ -411,7 +423,9 @@ fn offline_and_unreachable_emergency_stop_are_fail_closed() {
     });
 
     let mut bridge = DeviceBridge::new(AgentLaunchMode::Unified, 16);
-    bridge.connect(client_ep, 2001, true, "default").unwrap();
+    bridge
+        .connect(client_ep, 2001, true, "unpaired-session")
+        .unwrap();
     handle.join().unwrap();
     drop(server_ep_clone);
 
@@ -461,7 +475,7 @@ fn adversarial_malformed_oversized_replay_stale_gen_and_competing_lease_preempti
         client_pid: 4001,
         client_nonce: SecretNonce::generate().unwrap(),
         request_controller_lease: true,
-        account_scope: "default".into(),
+        account_scope: "unpaired-session".into(),
     };
     c1.send_message(&IpcWireMessage::HandshakeHello(hello1))
         .unwrap();
@@ -538,7 +552,7 @@ fn adversarial_malformed_oversized_replay_stale_gen_and_competing_lease_preempti
     let authority = TrustedShellAuthority::new_for_ui_shell(42);
     let token = authority.mint_token();
     let mut bridge2 = DeviceBridge::new(AgentLaunchMode::Unified, 32);
-    bridge2.connect(c2, 4002, true, "default").unwrap();
+    bridge2.connect(c2, 4002, true, "unpaired-session").unwrap();
     assert!(
         bridge2.active_lease().is_none(),
         "competing client must not steal active lease on handshake"
@@ -820,7 +834,7 @@ fn r6_lifecycle_manager_and_interactive_session_guard() {
     // Unified mode WITH opt-in background persistence -> stays running on GUI close
     lm.configure(LifecycleMode::Unified, true, true).unwrap();
     let reg_val = lm.query_registered_autostart().unwrap().unwrap();
-    assert!(reg_val.contains("--unified"));
+    assert!(reg_val.contains("--mode unified"));
     lm.mark_ui_attached();
     assert_eq!(lm.on_ui_closed(), LifecycleAction::KeepRunningInBackground);
 
@@ -830,7 +844,7 @@ fn r6_lifecycle_manager_and_interactive_session_guard() {
         .query_registered_autostart()
         .unwrap()
         .unwrap()
-        .contains("--headless"));
+        .contains("--mode headless"));
     assert_eq!(lm.on_ui_closed(), LifecycleAction::KeepRunningInBackground);
 
     lm.configure(LifecycleMode::Headless, false, false).unwrap();
@@ -1187,7 +1201,9 @@ fn r9_p2_1_lock_free_emergency_stop_fast_path_under_contended_core_mutex() {
     let authority = TrustedShellAuthority::new_for_ui_shell(1);
     let token = authority.mint_token();
     let mut bridge = DeviceBridge::new(AgentLaunchMode::Unified, 64);
-    bridge.connect(client_ep, 1001, true, "default").unwrap();
+    bridge
+        .connect(client_ep, 1001, true, "unpaired-session")
+        .unwrap();
 
     // Hold DeviceService's core mutex on a background thread for 250ms while sending EmergencyStop.
     let svc_blocker = Arc::clone(&service);
@@ -1303,7 +1319,9 @@ fn r9_p2_4_switch_account_scope_resets_policy_cache_and_rejects_when_emergency_s
     let authority = TrustedShellAuthority::new_for_ui_shell(1);
     let token = authority.mint_token();
     let mut bridge = DeviceBridge::new(AgentLaunchMode::Unified, 64);
-    bridge.connect(client_ep, 1002, true, "default").unwrap();
+    bridge
+        .connect(client_ep, 1002, true, "unpaired-session")
+        .unwrap();
 
     // Configure desktop app + browser origin on scope A.
     bridge
@@ -1317,6 +1335,7 @@ fn r9_p2_4_switch_account_scope_resets_policy_cache_and_rejects_when_emergency_s
                 allowed_workspace_roots: vec![],
                 allowed_desktop_apps: vec!["notepad.exe".into()],
                 allowed_browser_origins: vec!["https://scope-a.example.com".into()],
+                ..Default::default()
             }),
         )
         .unwrap();

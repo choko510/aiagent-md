@@ -50,6 +50,11 @@ impl BoundWssEndpoint {
             ca_pin_sha256: pin,
         })
     }
+
+    pub fn with_auto_reconnect(mut self, auto_reconnect: bool) -> Self {
+        self.wss = self.wss.with_auto_reconnect(auto_reconnect);
+        self
+    }
 }
 
 /// Lock-free emergency stop handle backed by an `AtomicBool`.

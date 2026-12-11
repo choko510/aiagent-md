@@ -113,12 +113,72 @@ impl From<client_device_bridge::AgentLaunchMode> for DesktopAgentLaunchMode {
     }
 }
 
+/// Explicit observable lifecycle state machine mirrored from `aiagent_device_ipc::RuntimeLifecycleState` (R11-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopRuntimeLifecycleState {
+    #[default]
+    UiOnlyConfirmed,
+    Starting,
+    Connecting,
+    Unified,
+    Headless,
+    DisableRequested,
+    Draining,
+    Stopping,
+    StoppedConfirmed,
+    Unreachable,
+    Unknown,
+    Failed,
+}
+
+impl DesktopRuntimeLifecycleState {
+    #[must_use]
+    pub const fn label(self, locale: UiLocale) -> &'static str {
+        match self {
+            Self::UiOnlyConfirmed => locale.text("UI Only (Confirmed)", "UIのみ（確認済み）"),
+            Self::Starting => locale.text("Starting Agent...", "エージェント起動中..."),
+            Self::Connecting => locale.text("Connecting IPC...", "IPC接続中..."),
+            Self::Unified => locale.text("Unified (Active)", "統合モード（稼働中）"),
+            Self::Headless => locale.text("Headless (Background)", "ヘッドレス（常駐）"),
+            Self::DisableRequested => locale.text("Disable Requested", "無効化要求済み"),
+            Self::Draining => locale.text("Draining Operations...", "操作ドレイン中..."),
+            Self::Stopping => locale.text("Stopping Agent...", "エージェント停止中..."),
+            Self::StoppedConfirmed => locale.text("Stopped (Confirmed)", "停止確認済み"),
+            Self::Unreachable => locale.text("Unreachable (Unconfirmed)", "接続不可（未確認）"),
+            Self::Unknown => locale.text("Unknown (Needs Check)", "状態不明（要確認）"),
+            Self::Failed => locale.text("Startup Failed", "起動失敗"),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl From<client_device_bridge::RuntimeLifecycleState> for DesktopRuntimeLifecycleState {
+    fn from(state: client_device_bridge::RuntimeLifecycleState) -> Self {
+        match state {
+            client_device_bridge::RuntimeLifecycleState::UiOnlyConfirmed => Self::UiOnlyConfirmed,
+            client_device_bridge::RuntimeLifecycleState::Starting => Self::Starting,
+            client_device_bridge::RuntimeLifecycleState::Connecting => Self::Connecting,
+            client_device_bridge::RuntimeLifecycleState::Unified => Self::Unified,
+            client_device_bridge::RuntimeLifecycleState::Headless => Self::Headless,
+            client_device_bridge::RuntimeLifecycleState::DisableRequested => Self::DisableRequested,
+            client_device_bridge::RuntimeLifecycleState::Draining => Self::Draining,
+            client_device_bridge::RuntimeLifecycleState::Stopping => Self::Stopping,
+            client_device_bridge::RuntimeLifecycleState::StoppedConfirmed => Self::StoppedConfirmed,
+            client_device_bridge::RuntimeLifecycleState::Unreachable => Self::Unreachable,
+            client_device_bridge::RuntimeLifecycleState::Unknown => Self::Unknown,
+            client_device_bridge::RuntimeLifecycleState::Failed => Self::Failed,
+        }
+    }
+}
+
 /// Editable lifecycle settings draft persisted across egui frames until explicitly applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LifecycleDraft {
     pub mode: DesktopAgentLaunchMode,
     pub keep_in_tray_on_close: bool,
     pub autostart_on_login: bool,
+    pub tray_enabled: bool,
 }
 
 /// Fail-closed status of the Trusted Shell Emergency Stop control.
@@ -236,12 +296,23 @@ pub struct AccountOriginBinding {
 pub struct AccountOriginMismatch {
     pub account_mismatch: Option<(String, String)>,
     pub origin_mismatch: Option<(String, String)>,
+    pub unauthenticated_ui: bool,
 }
 
 impl AccountOriginMismatch {
     #[must_use]
     pub fn describe(&self, locale: UiLocale) -> String {
         let mut parts = Vec::new();
+        if self.unauthenticated_ui {
+            parts.push(
+                locale
+                    .text(
+                        "UI is unauthenticated while local agent has a registered identity",
+                        "ローカルエージェントに紐付けがある状態でUIが未認証です",
+                    )
+                    .to_string(),
+            );
+        }
         if let Some((ui_acc, agent_acc)) = &self.account_mismatch {
             parts.push(format!(
                 "{}: UI='{ui_acc}' != Agent='{agent_acc}'",
@@ -265,7 +336,84 @@ impl AccountOriginMismatch {
     }
 }
 
-/// Normalizes an origin (`scheme://host[:port]`) without ever rewriting `http`/`https` into `wss`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+fn parse_verified_origin(raw: &str) -> Option<ParsedOrigin> {
+    let trimmed = raw.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" | "wss" => 443u16,
+        "http" | "ws" => 80u16,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6_host, tail) = after_bracket.split_once(']')?;
+        if ipv6_host.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let port_str = tail.strip_prefix(':')?;
+            port_str.parse::<u16>().ok()?
+        };
+        (format!("[{}]", ipv6_host.to_ascii_lowercase()), port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+    Some(ParsedOrigin { scheme, host, port })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// Verified server HTTP(S) origin <-> gateway WS(S) origin matcher (R11-04).
+///
+/// - `https://host[:port]` matches `wss://host[:port]` (or `https://host[:port]`) on exact same host & effective port (default `443`).
+/// - Loopback-only `http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]` matches `ws://` (or `http://`) on exact same loopback host & effective port (default `80`).
+/// - Rejects scheme downgrades (`https` <-> `ws`, `http` <-> `wss`), non-loopback `http`/`ws`, userinfo, host/port mismatches, and invalid URLs.
+#[must_use]
+pub fn origins_match_server_and_gateway(ui_http_origin: &str, agent_gateway_origin: &str) -> bool {
+    let Some(ui) = parse_verified_origin(ui_http_origin) else {
+        return false;
+    };
+    let Some(agent) = parse_verified_origin(agent_gateway_origin) else {
+        return false;
+    };
+    if ui.host != agent.host || ui.port != agent.port {
+        return false;
+    }
+    match (ui.scheme.as_str(), agent.scheme.as_str()) {
+        ("https", "wss" | "https") | ("wss", "wss" | "https") => true,
+        ("http", "ws" | "http") | ("ws", "ws" | "http") => is_loopback_host(&ui.host),
+        _ => false,
+    }
+}
+
+/// Normalizes an origin (`scheme://host[:port]`) for diagnostic display.
 fn normalize_origin_for_comparison(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if let Some((scheme, rest)) = trimmed.split_once("://") {
@@ -283,41 +431,48 @@ fn normalize_origin_for_comparison(raw: &str) -> String {
 impl AccountOriginBinding {
     #[must_use]
     pub fn check_mismatch(&self) -> Option<AccountOriginMismatch> {
-        let account_mismatch = match (
-            self.ui_account_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            self.agent_registered_owner
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            (Some(ui_acc), Some(agent_acc)) if ui_acc != agent_acc => {
-                Some((ui_acc.to_string(), agent_acc.to_string()))
-            }
+        let ui_acc = self
+            .ui_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let agent_acc = self
+            .agent_registered_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ui_org = self
+            .ui_server_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let agent_org = self
+            .agent_registered_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // R11-04 Fail-closed: if the local agent has a registered owner or origin,
+        // an unauthenticated UI (missing account_id or server_origin) MUST be blocked.
+        let agent_has_identity = agent_acc.is_some() || agent_org.is_some();
+        if agent_has_identity && (ui_acc.is_none() || ui_org.is_none()) {
+            return Some(AccountOriginMismatch {
+                account_mismatch: None,
+                origin_mismatch: None,
+                unauthenticated_ui: true,
+            });
+        }
+
+        let account_mismatch = match (ui_acc, agent_acc) {
+            (Some(u), Some(a)) if u != a => Some((u.to_string(), a.to_string())),
             _ => None,
         };
 
-        let origin_mismatch = match (
-            self.ui_server_origin
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            self.agent_registered_origin
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            (Some(ui_org), Some(agent_org)) => {
-                let norm_ui = normalize_origin_for_comparison(ui_org);
-                let norm_agent = normalize_origin_for_comparison(agent_org);
-                if norm_ui != norm_agent {
-                    Some((norm_ui, norm_agent))
-                } else {
-                    None
-                }
-            }
+        let origin_mismatch = match (ui_org, agent_org) {
+            (Some(u), Some(a)) if !origins_match_server_and_gateway(u, a) => Some((
+                normalize_origin_for_comparison(u),
+                normalize_origin_for_comparison(a),
+            )),
             _ => None,
         };
 
@@ -325,6 +480,7 @@ impl AccountOriginBinding {
             Some(AccountOriginMismatch {
                 account_mismatch,
                 origin_mismatch,
+                unauthenticated_ui: false,
             })
         } else {
             None
@@ -373,14 +529,32 @@ impl LocalConnectionDraft {
 }
 
 /// Local policy editor draft covering workspaces, `desktop_apps`, `browser_origins`,
-/// and explicit host driver opt-ins.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// file/confirmation flags, and explicit host driver opt-ins (R11-07).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPolicyDraft {
     pub workspaces_csv: String,
     pub desktop_apps_csv: String,
     pub browser_origins_csv: String,
+    pub allow_file_read: bool,
+    pub allow_file_write: bool,
+    pub require_confirmation_for_destructive: bool,
     pub allow_screen_capture_opt_in: bool,
     pub allow_desktop_input_opt_in: bool,
+}
+
+impl Default for LocalPolicyDraft {
+    fn default() -> Self {
+        Self {
+            workspaces_csv: String::new(),
+            desktop_apps_csv: String::new(),
+            browser_origins_csv: String::new(),
+            allow_file_read: true,
+            allow_file_write: true,
+            require_confirmation_for_destructive: true,
+            allow_screen_capture_opt_in: false,
+            allow_desktop_input_opt_in: false,
+        }
+    }
 }
 
 impl LocalPolicyDraft {
@@ -408,27 +582,53 @@ fn split_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Native Exec & sharded cache configuration draft (`cmd_13`: `configure_native_exec`).
+/// Native Exec & sharded cache configuration draft (`cmd_13`: `configure_native_exec`, R11-07).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeExecDraft {
     pub enabled: bool,
+    pub workspace_id: String,
     pub workspace_root: String,
+    pub allowed_operations_csv: String,
+    pub allowlisted_profiles_csv: String,
     pub cache_enabled: bool,
     pub cache_max_entries: usize,
     pub cache_max_bytes_mb: u32,
     pub watch_filesystem: bool,
+    pub max_concurrent_jobs: u32,
+    pub timeout_secs: u64,
+    pub max_output_bytes: u64,
+    pub encoding_mode: String,
 }
 
 impl Default for NativeExecDraft {
     fn default() -> Self {
         Self {
             enabled: false,
+            workspace_id: String::new(),
             workspace_root: String::new(),
+            allowed_operations_csv: String::new(),
+            allowlisted_profiles_csv: String::new(),
             cache_enabled: true,
             cache_max_entries: 4096,
             cache_max_bytes_mb: 128,
             watch_filesystem: true,
+            max_concurrent_jobs: 4,
+            timeout_secs: 30,
+            max_output_bytes: 256 * 1024,
+            encoding_mode: "auto".to_string(),
         }
+    }
+}
+
+impl NativeExecDraft {
+    #[must_use]
+    pub fn parsed_allowed_operations(&self) -> Vec<String> {
+        split_csv(&self.allowed_operations_csv)
+    }
+
+    #[must_use]
+    pub fn parsed_allowlisted_profiles(&self) -> Vec<String> {
+        split_csv(&self.allowlisted_profiles_csv)
     }
 }
 
@@ -482,22 +682,73 @@ pub struct InFlightOperationView {
     pub state: OperationExecutionState,
 }
 
+/// Hydrated local policy snapshot fields returned from the daemon (R11-07).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalPolicySnapshotView {
+    pub allow_file_read: bool,
+    pub allow_file_write: bool,
+    pub require_confirmation_for_destructive: bool,
+    pub allowed_workspace_roots: Vec<String>,
+    pub allowed_desktop_apps: Vec<String>,
+    pub allowed_browser_origins: Vec<String>,
+    pub allow_screen_capture_opt_in: bool,
+    pub allow_desktop_input_opt_in: bool,
+}
+
+/// Hydrated native exec snapshot fields returned from the daemon (R11-07).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeExecSnapshotView {
+    pub enabled: bool,
+    pub workspace_id: Option<String>,
+    pub workspace_root: Option<String>,
+    pub allowed_operations: Vec<String>,
+    pub allowlisted_profiles: Vec<String>,
+    pub cache_enabled: bool,
+    pub cache_max_entries: u32,
+    pub cache_max_bytes: u64,
+    pub watch_filesystem: bool,
+    pub max_concurrent_jobs: u32,
+    pub timeout_secs: u64,
+    pub max_output_bytes: u64,
+    pub encoding_mode: String,
+}
+
 /// Snapshot payload pushed into the bounded non-blocking `DeviceUiEventQueue`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceUiSnapshotEvent {
     pub status: LocalDeviceStatusBadge,
+    pub runtime_lifecycle_state: DesktopRuntimeLifecycleState,
     pub device_id: Option<String>,
     pub owner_account: Option<String>,
     pub registered_origin: Option<String>,
     pub advertised_capabilities: Vec<String>,
     pub control_persisted: bool,
+    pub cloud_authorized: bool,
+    pub real_device_io_enabled: bool,
+    pub capability_revision: u64,
+    pub grant_expires_at_ms: Option<String>,
+    pub target_windows: Vec<String>,
+    pub ca_pin_sha256: Option<String>,
+    pub auto_reconnect: bool,
+    pub keep_in_tray_on_close: bool,
+    pub autostart_on_login: bool,
+    pub tray_enabled: bool,
+    pub local_policy: Option<LocalPolicySnapshotView>,
+    pub native_exec: Option<NativeExecSnapshotView>,
     pub updated_at_ms: u64,
 }
 
 /// Non-blocking events drained by the egui render loop on each frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum DeviceUiEvent {
     SnapshotUpdated(DeviceUiSnapshotEvent),
+    LifecycleStateChanged(DesktopRuntimeLifecycleState),
+    PairingStarted {
+        pairing_id: String,
+        expires_at_epoch_ms: u64,
+        verification_code: Option<String>,
+    },
     AuditLogAppended(AuditLogEntryView),
     OperationUpdated(InFlightOperationView),
     EventGap {
@@ -968,9 +1219,12 @@ pub struct DevicePanelState {
     pub active_tab: DeviceSubTab,
     // --- Default-off local agent lifecycle ---
     pub launch_mode: DesktopAgentLaunchMode,
+    pub runtime_lifecycle_state: DesktopRuntimeLifecycleState,
     pub agent_enabled: bool,
     pub keep_in_tray_on_close: bool,
     pub autostart_on_login: bool,
+    pub tray_enabled: bool,
+    pub force_exit_requested: bool,
     pub ipc_connected: bool,
     pub agent_spawn_attempted: bool,
     pub ipc_connect_attempted: bool,
@@ -980,6 +1234,13 @@ pub struct DevicePanelState {
     pub local_stop_status: LocalStopStatus,
     pub advertised_capabilities: Vec<String>,
     pub control_persisted: bool,
+    pub cloud_authorized: bool,
+    pub real_device_io_enabled: bool,
+    pub capability_revision: u64,
+    pub grant_expires_at_ms: Option<String>,
+    pub target_windows: Vec<String>,
+    pub ca_pin_sha256: Option<String>,
+    pub auto_reconnect: bool,
     // --- Account / origin mismatch guard ---
     pub account_binding: AccountOriginBinding,
     // --- Draft editors ---
@@ -1001,11 +1262,13 @@ pub struct DevicePanelState {
     pub inline_status_message: Option<String>,
     pub inline_error_message: Option<String>,
     pub dispatched_local_actions: Vec<DevicePanelAction>,
-    // --- Windows-only Trusted Shell authority & lazy Named Pipe IPC worker ---
+    // --- Windows-only Trusted Shell authority, lazy Named Pipe IPC worker & system tray ---
     #[cfg(target_os = "windows")]
     trusted_shell_authority: client_device_bridge::TrustedShellAuthority,
     #[cfg(target_os = "windows")]
     windows_worker: Option<client_device_bridge::WindowsDeviceBridgeWorker>,
+    #[cfg(target_os = "windows")]
+    windows_tray: Option<crate::windows_tray::WindowsTrayController>,
 }
 
 impl Default for DevicePanelState {
@@ -1019,9 +1282,12 @@ impl Default for DevicePanelState {
             locale: UiLocale::En,
             active_tab: default_tab,
             launch_mode: DesktopAgentLaunchMode::UiOnly,
+            runtime_lifecycle_state: DesktopRuntimeLifecycleState::UiOnlyConfirmed,
             agent_enabled: false,
             keep_in_tray_on_close: false,
             autostart_on_login: false,
+            tray_enabled: false,
+            force_exit_requested: false,
             ipc_connected: false,
             agent_spawn_attempted: false,
             ipc_connect_attempted: false,
@@ -1030,6 +1296,13 @@ impl Default for DevicePanelState {
             local_stop_status: LocalStopStatus::Idle,
             advertised_capabilities: Vec::new(),
             control_persisted: false,
+            cloud_authorized: false,
+            real_device_io_enabled: false,
+            capability_revision: 0,
+            grant_expires_at_ms: None,
+            target_windows: Vec::new(),
+            ca_pin_sha256: None,
+            auto_reconnect: false,
             account_binding: AccountOriginBinding::default(),
             lifecycle_draft: LifecycleDraft::default(),
             connection_draft: LocalConnectionDraft::default(),
@@ -1066,11 +1339,50 @@ impl Default for DevicePanelState {
             // CRITICAL INVARIANT: UiOnly starts with ZERO background IPC worker and ZERO Named Pipe connection.
             #[cfg(target_os = "windows")]
             windows_worker: None,
+            #[cfg(target_os = "windows")]
+            windows_tray: None,
         }
     }
 }
 
 impl DevicePanelState {
+    /// Returns whether the Pause control should be enabled for the current local state (R11-06).
+    #[must_use]
+    pub fn is_pause_button_enabled(&self) -> bool {
+        let local_blocked =
+            self.account_origin_mismatch().is_some() || !self.launch_mode.should_connect_ipc();
+        !local_blocked
+            && !matches!(
+                self.local_status,
+                LocalDeviceStatusBadge::Paused
+                    | LocalDeviceStatusBadge::Stopped
+                    | LocalDeviceStatusBadge::Revoked
+            )
+    }
+
+    /// Returns whether the Resume control should be enabled for the current local state (R11-06).
+    #[must_use]
+    pub fn is_resume_button_enabled(&self) -> bool {
+        let local_blocked =
+            self.account_origin_mismatch().is_some() || !self.launch_mode.should_connect_ipc();
+        !local_blocked
+            && self.local_status == LocalDeviceStatusBadge::Paused
+            && self.control_persisted
+            && self.unresolved_unknown_count() == 0
+    }
+
+    /// Returns whether the Save Local Policy control should be enabled (R11-06).
+    #[must_use]
+    pub fn is_save_policy_button_enabled(&self) -> bool {
+        let local_blocked =
+            self.account_origin_mismatch().is_some() || !self.launch_mode.should_connect_ipc();
+        !local_blocked
+            && !matches!(
+                self.local_status,
+                LocalDeviceStatusBadge::Stopped | LocalDeviceStatusBadge::Revoked
+            )
+    }
+
     /// Returns `true` when the local Windows Device Agent is running in default-off `UiOnly` mode.
     #[must_use]
     pub const fn is_ui_only(&self) -> bool {
@@ -1092,22 +1404,130 @@ impl DevicePanelState {
             .count()
     }
 
-    /// Updates UI account & server origin from the signed-in Desktop session.
+    /// Updates UI account & server origin from the signed-in Desktop session (R11-04).
+    ///
+    /// Detects account or origin switches, clears stale cached agent state, and dispatches
+    /// `SwitchAccountScope` when an active local IPC session is running.
     pub fn sync_ui_identity(&mut self, account_id: Option<String>, server_origin: Option<String>) {
-        self.account_binding.ui_account_id = account_id;
+        let prev_account = self.account_binding.ui_account_id.clone();
+        let prev_origin = self.account_binding.ui_server_origin.clone();
+        let switched = (prev_account.is_some() && prev_account != account_id)
+            || (prev_origin.is_some() && prev_origin != server_origin);
+
+        self.account_binding.ui_account_id = account_id.clone();
         self.account_binding.ui_server_origin = server_origin;
+
+        if switched {
+            self.clear_cached_agent_projection();
+            if let Some(new_account) = account_id.filter(|s| !s.trim().is_empty())
+                && !self.is_ui_only()
+            {
+                let _ = self.apply_local_action(DevicePanelAction::SwitchAccountScope {
+                    account_scope: new_account,
+                });
+            }
+        }
     }
 
-    /// Clears sensitive drafts and identity binding on logout or auth failure.
-    pub fn purge_on_logout(&mut self) {
-        self.account_binding.ui_account_id = None;
-        self.account_binding.ui_server_origin = None;
+    fn clear_cached_agent_projection(&mut self) {
+        self.account_binding.agent_registered_owner = None;
+        self.account_binding.agent_registered_origin = None;
+        self.local_device_id = None;
+        self.advertised_capabilities.clear();
+        self.audit_log.clear();
+        self.in_flight_ops.clear();
+        self.target_windows.clear();
+        self.control_persisted = false;
+        self.cloud_authorized = false;
+        self.real_device_io_enabled = false;
+        self.capability_revision = 0;
+        self.grant_expires_at_ms = None;
+        self.pairing_draft.pairing_id.clear();
         self.pairing_draft.confirmation_code.clear();
         self.pairing_draft.active_challenge_code = None;
+        self.pairing_draft.expires_at = None;
+    }
+
+    /// Clears sensitive drafts, cached agent state, and tears down active IPC worker on logout (R11-04).
+    pub fn purge_on_logout(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.stop_windows_worker();
+            self.stop_windows_tray();
+        }
+        self.account_binding.ui_account_id = None;
+        self.account_binding.ui_server_origin = None;
+        self.clear_cached_agent_projection();
+        self.ipc_connected = false;
         self.remote_drafts.approve_verification_code.clear();
         self.pending_destructive_confirm = None;
         self.pending_remote_revoke_device_id = None;
         self.pending_local_action = None;
+    }
+
+    /// Returns `true` when closing the desktop window should hide to the Windows system tray.
+    #[must_use]
+    pub fn should_hide_to_tray_on_close(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.keep_in_tray_on_close
+            && self.tray_enabled
+            && !self.is_ui_only()
+    }
+
+    /// Ensures the Windows system tray icon is running (no-op on non-Windows).
+    pub fn ensure_windows_tray(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.windows_tray.is_none() {
+            match crate::windows_tray::WindowsTrayController::start() {
+                Ok(ctrl) => self.windows_tray = Some(ctrl),
+                Err(err) => {
+                    self.inline_error_message = Some(format!("Windows tray unavailable: {err}"));
+                }
+            }
+        }
+    }
+
+    /// Stops and removes the Windows system tray icon (no-op on non-Windows).
+    pub fn stop_windows_tray(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(mut ctrl) = self.windows_tray.take() {
+            ctrl.shutdown();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn drain_windows_tray_actions(&self) -> Vec<crate::windows_tray::TrayMenuAction> {
+        self.windows_tray
+            .as_ref()
+            .map(crate::windows_tray::WindowsTrayController::try_drain_actions)
+            .unwrap_or_default()
+    }
+
+    /// Notifies the local daemon over IPC that the desktop UI window is closing (R11-02/R11-06).
+    pub fn notify_ui_closing(&mut self, ui_instance_id: &str, keep_in_tray: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(worker) = self.windows_worker.as_ref() {
+                let token = self.trusted_shell_authority.mint_token();
+                let _ = worker.notify_ui_closing_bounded(
+                    token,
+                    ui_instance_id.to_string(),
+                    keep_in_tray,
+                    std::time::Duration::from_millis(400),
+                );
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (ui_instance_id, keep_in_tray);
+    }
+
+    /// Bounded clean shutdown called from `eframe::App::on_exit()`.
+    pub fn shutdown_on_exit(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.stop_windows_tray();
+            self.stop_windows_worker();
+        }
     }
 
     /// Enqueues an incoming event onto the non-blocking bounded queue.
@@ -1127,13 +1547,81 @@ impl DevicePanelState {
             match ev {
                 DeviceUiEvent::SnapshotUpdated(snap) => {
                     self.local_status = snap.status;
+                    self.runtime_lifecycle_state = snap.runtime_lifecycle_state;
                     self.local_device_id = snap.device_id;
                     self.account_binding.agent_registered_owner = snap.owner_account;
                     self.account_binding.agent_registered_origin = snap.registered_origin;
                     self.advertised_capabilities = snap.advertised_capabilities;
                     self.control_persisted = snap.control_persisted;
+                    self.cloud_authorized = snap.cloud_authorized;
+                    self.real_device_io_enabled = snap.real_device_io_enabled;
+                    self.capability_revision = snap.capability_revision;
+                    self.grant_expires_at_ms = snap.grant_expires_at_ms;
+                    self.target_windows = snap.target_windows;
+                    self.ca_pin_sha256 = snap.ca_pin_sha256.clone();
+                    self.auto_reconnect = snap.auto_reconnect;
+                    self.keep_in_tray_on_close = snap.keep_in_tray_on_close;
+                    self.autostart_on_login = snap.autostart_on_login;
+                    self.tray_enabled = snap.tray_enabled;
+                    if let Some(pin) = snap.ca_pin_sha256 {
+                        self.connection_draft.ca_pin_sha256 = pin;
+                    }
+                    self.connection_draft.auto_reconnect = snap.auto_reconnect;
+                    if let Some(policy) = snap.local_policy {
+                        self.policy_draft.workspaces_csv =
+                            policy.allowed_workspace_roots.join(", ");
+                        self.policy_draft.desktop_apps_csv = policy.allowed_desktop_apps.join(", ");
+                        self.policy_draft.browser_origins_csv =
+                            policy.allowed_browser_origins.join(", ");
+                        self.policy_draft.allow_file_read = policy.allow_file_read;
+                        self.policy_draft.allow_file_write = policy.allow_file_write;
+                        self.policy_draft.require_confirmation_for_destructive =
+                            policy.require_confirmation_for_destructive;
+                        self.policy_draft.allow_screen_capture_opt_in =
+                            policy.allow_screen_capture_opt_in;
+                        self.policy_draft.allow_desktop_input_opt_in =
+                            policy.allow_desktop_input_opt_in;
+                    }
+                    if let Some(ne) = snap.native_exec {
+                        self.native_exec_draft.enabled = ne.enabled;
+                        self.native_exec_draft.workspace_id = ne.workspace_id.unwrap_or_default();
+                        self.native_exec_draft.workspace_root =
+                            ne.workspace_root.unwrap_or_default();
+                        self.native_exec_draft.allowed_operations_csv =
+                            ne.allowed_operations.join(", ");
+                        self.native_exec_draft.allowlisted_profiles_csv =
+                            ne.allowlisted_profiles.join(", ");
+                        self.native_exec_draft.cache_enabled = ne.cache_enabled;
+                        self.native_exec_draft.cache_max_entries = ne.cache_max_entries as usize;
+                        self.native_exec_draft.cache_max_bytes_mb =
+                            (ne.cache_max_bytes / (1024 * 1024)) as u32;
+                        self.native_exec_draft.watch_filesystem = ne.watch_filesystem;
+                        self.native_exec_draft.max_concurrent_jobs = ne.max_concurrent_jobs;
+                        self.native_exec_draft.timeout_secs = ne.timeout_secs;
+                        self.native_exec_draft.max_output_bytes = ne.max_output_bytes;
+                        if !ne.encoding_mode.is_empty() {
+                            self.native_exec_draft.encoding_mode = ne.encoding_mode;
+                        }
+                    }
                     self.pending_local_action = None;
                     self.event_queue.clear_resync_flag();
+                }
+                DeviceUiEvent::LifecycleStateChanged(state) => {
+                    self.runtime_lifecycle_state = state;
+                }
+                DeviceUiEvent::PairingStarted {
+                    pairing_id,
+                    expires_at_epoch_ms,
+                    verification_code,
+                } => {
+                    self.pairing_draft.pairing_id = pairing_id.clone();
+                    self.pairing_draft.active_challenge_code = verification_code.clone();
+                    self.pairing_draft.expires_at = Some(format!("epoch_ms={expires_at_epoch_ms}"));
+                    self.pending_local_action = None;
+                    self.inline_error_message = None;
+                    self.inline_status_message = Some(format!(
+                        "Pairing started (id={pairing_id}, expires_at_epoch_ms={expires_at_epoch_ms})."
+                    ));
                 }
                 DeviceUiEvent::AuditLogAppended(entry) => {
                     self.audit_log.insert(0, entry);
@@ -1190,30 +1678,43 @@ impl DevicePanelState {
     /// - If IPC is unreachable or not connected: sets `LocalStopStatus::Unreachable { reason }`
     ///   and NEVER displays "Stopped".
     pub fn trigger_trusted_shell_local_stop(&mut self, reason: &str) -> LocalStopStatus {
+        #[cfg(target_os = "windows")]
+        {
+            let token = self.trusted_shell_authority.mint_token();
+            let outcome = if self.launch_mode == DesktopAgentLaunchMode::UiOnly
+                && self.windows_worker.is_none()
+            {
+                // R11-02: NEVER spawn aiagent-device.exe from UiOnly to execute Emergency Stop;
+                // probe the dedicated Emergency Stop pipe directly and report OfflineNotRunning if absent.
+                client_device_bridge::WindowsDeviceBridgeWorker::probe_direct_emergency_stop(
+                    token,
+                    reason.to_string(),
+                    std::time::Duration::from_millis(500),
+                )
+            } else if let Some(worker) = self.windows_worker.as_ref() {
+                // R11-03: Connects directly to the dedicated Estop pipe bypassing the FIFO queue.
+                worker.emergency_stop_blocking(
+                    token,
+                    reason.to_string(),
+                    std::time::Duration::from_millis(500),
+                )
+            } else {
+                // Even if worker handle is absent in Unified/Headless, probe direct Estop pipe.
+                client_device_bridge::WindowsDeviceBridgeWorker::probe_direct_emergency_stop(
+                    token,
+                    reason.to_string(),
+                    std::time::Duration::from_millis(500),
+                )
+            };
+            self.apply_windows_stop_outcome(outcome);
+            self.local_stop_status.clone()
+        }
+
+        #[cfg(not(target_os = "windows"))]
         if self.launch_mode == DesktopAgentLaunchMode::UiOnly && !self.ipc_connected {
             self.local_stop_status = LocalStopStatus::OfflineNotRunning;
             self.inline_status_message = self.local_stop_status.banner_text(self.locale);
             return self.local_stop_status.clone();
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            // Mint a sealed TrustedShellToken from the Trusted Shell Authority and dispatch
-            // synchronously (bounded timeout) through the active Windows DeviceBridge worker.
-            let token = self.trusted_shell_authority.mint_token();
-            let outcome = if let Some(worker) = self.windows_worker.as_ref() {
-                worker.emergency_stop_blocking(
-                    token,
-                    reason.to_string(),
-                    std::time::Duration::from_secs(3),
-                )
-            } else {
-                client_device_bridge::StopOutcome::Unreachable {
-                    reason: "local Windows Named Pipe IPC worker is not connected".to_string(),
-                }
-            };
-            self.apply_windows_stop_outcome(outcome);
-            self.local_stop_status.clone()
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -1284,6 +1785,10 @@ impl DevicePanelState {
         };
         for ev in events {
             match ev {
+                client_device_bridge::WindowsWorkerEvent::LifecycleStateChanged(lc) => {
+                    self.event_queue
+                        .push(DeviceUiEvent::LifecycleStateChanged(lc.into()));
+                }
                 client_device_bridge::WindowsWorkerEvent::Connected { snapshot } => {
                     self.ipc_connected = true;
                     self.inline_error_message = None;
@@ -1294,8 +1799,44 @@ impl DevicePanelState {
                 }
                 client_device_bridge::WindowsWorkerEvent::Disconnected { reason } => {
                     self.ipc_connected = false;
+                    self.event_queue.push(DeviceUiEvent::LifecycleStateChanged(
+                        DesktopRuntimeLifecycleState::Unreachable,
+                    ));
                     self.event_queue.push(DeviceUiEvent::InlineError {
                         message: format!("Local Windows IPC disconnected: {reason}"),
+                    });
+                }
+                client_device_bridge::WindowsWorkerEvent::StartupFailed { kind: _, message } => {
+                    self.ipc_connected = false;
+                    self.event_queue.push(DeviceUiEvent::LifecycleStateChanged(
+                        DesktopRuntimeLifecycleState::Failed,
+                    ));
+                    self.event_queue
+                        .push(DeviceUiEvent::InlineError { message });
+                }
+                client_device_bridge::WindowsWorkerEvent::UiOnlyShutdownConfirmed => {
+                    self.ipc_connected = false;
+                    self.windows_worker = None;
+                    self.stop_windows_tray();
+                    self.pending_local_action = None;
+                    self.local_status = LocalDeviceStatusBadge::Offline;
+                    self.inline_error_message = None;
+                    self.inline_status_message = Some(
+                        "Local Device Agent stopped and confirmed in UiOnly mode.".to_string(),
+                    );
+                    self.event_queue.push(DeviceUiEvent::LifecycleStateChanged(
+                        DesktopRuntimeLifecycleState::UiOnlyConfirmed,
+                    ));
+                }
+                client_device_bridge::WindowsWorkerEvent::UiOnlyShutdownUnconfirmed { reason } => {
+                    self.ipc_connected = false;
+                    self.windows_worker = None;
+                    self.pending_local_action = None;
+                    self.event_queue.push(DeviceUiEvent::LifecycleStateChanged(
+                        DesktopRuntimeLifecycleState::Unreachable,
+                    ));
+                    self.event_queue.push(DeviceUiEvent::InlineError {
+                        message: format!("UiOnly shutdown unconfirmed: {reason}"),
                     });
                 }
                 client_device_bridge::WindowsWorkerEvent::IpcEvent(ipc_ev) => match ipc_ev {
@@ -1385,13 +1926,13 @@ impl DevicePanelState {
                         client_device_bridge::CommandAck::PairingStarted {
                             pairing_id,
                             expires_at_epoch_ms,
+                            verification_code,
                         } => {
-                            self.pairing_draft.pairing_id = pairing_id.clone();
-                            self.pairing_draft.expires_at =
-                                Some(format!("epoch_ms={expires_at_epoch_ms}"));
-                            self.inline_status_message = Some(format!(
-                                "Pairing started (id={pairing_id}, expires_at_epoch_ms={expires_at_epoch_ms})."
-                            ));
+                            self.event_queue.push(DeviceUiEvent::PairingStarted {
+                                pairing_id,
+                                expires_at_epoch_ms,
+                                verification_code,
+                            });
                         }
                         client_device_bridge::CommandAck::Stopped {
                             stopped_at_epoch_ms,
@@ -1493,28 +2034,79 @@ impl DevicePanelState {
             autostart_on_login,
         } = action.clone()
         {
+            if !mode.should_spawn_local_agent() && autostart_on_login {
+                let msg = "AUTOSTART_DISALLOWED_IN_UI_ONLY: Login autostart cannot be enabled in UiOnly mode."
+                    .to_string();
+                self.inline_error_message = Some(msg.clone());
+                return Err(msg);
+            }
+            let effective_tray_enabled = mode.should_spawn_local_agent()
+                && (keep_in_tray_on_close || self.lifecycle_draft.tray_enabled);
             self.launch_mode = mode;
             self.agent_enabled = mode.should_spawn_local_agent();
-            self.keep_in_tray_on_close = keep_in_tray_on_close;
-            self.autostart_on_login = autostart_on_login;
+            self.keep_in_tray_on_close = mode.should_spawn_local_agent() && keep_in_tray_on_close;
+            self.autostart_on_login = mode.should_spawn_local_agent() && autostart_on_login;
+            self.tray_enabled = effective_tray_enabled;
             self.lifecycle_draft = LifecycleDraft {
                 mode,
-                keep_in_tray_on_close,
-                autostart_on_login,
+                keep_in_tray_on_close: self.keep_in_tray_on_close,
+                autostart_on_login: self.autostart_on_login,
+                tray_enabled: effective_tray_enabled,
             };
             if !self.agent_enabled {
+                // R11-02: Ordered UiOnly shutdown — notify running daemon over IPC instead of
+                // silently dropping the worker handle, and never conflate disconnect with Confirmed.
                 #[cfg(target_os = "windows")]
-                self.stop_windows_worker();
-                self.ipc_connected = false;
-                self.pending_local_action = None;
-                self.local_status = LocalDeviceStatusBadge::Offline;
+                {
+                    if let Some(worker) = self.windows_worker.as_ref() {
+                        self.runtime_lifecycle_state =
+                            DesktopRuntimeLifecycleState::DisableRequested;
+                        let token = self.trusted_shell_authority.mint_token();
+                        if let Err(err) = worker.request_ui_only_shutdown(token) {
+                            self.runtime_lifecycle_state =
+                                DesktopRuntimeLifecycleState::Unreachable;
+                            self.inline_error_message =
+                                Some(format!("UiOnly shutdown dispatch failed: {err}"));
+                            return Err(err);
+                        }
+                        self.pending_local_action = Some("ConfigureLifecycle(UiOnly)".to_string());
+                    } else {
+                        self.stop_windows_tray();
+                        self.ipc_connected = false;
+                        self.pending_local_action = None;
+                        self.local_status = LocalDeviceStatusBadge::Offline;
+                        self.runtime_lifecycle_state =
+                            DesktopRuntimeLifecycleState::UiOnlyConfirmed;
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if self.ipc_connected {
+                        self.runtime_lifecycle_state =
+                            DesktopRuntimeLifecycleState::DisableRequested;
+                        self.pending_local_action = Some("ConfigureLifecycle(UiOnly)".to_string());
+                    } else {
+                        self.ipc_connected = false;
+                        self.pending_local_action = None;
+                        self.local_status = LocalDeviceStatusBadge::Offline;
+                        self.runtime_lifecycle_state =
+                            DesktopRuntimeLifecycleState::UiOnlyConfirmed;
+                    }
+                }
             } else {
                 #[cfg(target_os = "windows")]
                 {
+                    if effective_tray_enabled {
+                        self.ensure_windows_tray();
+                    } else {
+                        self.stop_windows_tray();
+                    }
                     if let Err(err) = self.dispatch_windows_privileged(
-                        client_device_bridge::PrivilegedCommand::ConfigureLifecycle {
+                        client_device_bridge::PrivilegedCommand::ConfigureLifecycleExtended {
                             mode: mode.into(),
                             autostart_on_login,
+                            persist_in_background_on_ui_close: keep_in_tray_on_close,
+                            tray_enabled: effective_tray_enabled,
                         },
                         "ConfigureLifecycle",
                     ) {
@@ -1528,8 +2120,8 @@ impl DevicePanelState {
             self.inline_status_message = Some(format!(
                 "Lifecycle updated: {} (tray={}, autostart={})",
                 mode.label(self.locale),
-                keep_in_tray_on_close,
-                autostart_on_login
+                self.keep_in_tray_on_close,
+                self.autostart_on_login
             ));
             self.dispatched_local_actions.push(action);
             return Ok(());
@@ -1666,13 +2258,7 @@ impl DevicePanelState {
                         "ReconcileUnknown",
                     )?;
                 }
-                if let Some(op) = self.in_flight_ops.iter_mut().find(|o| &o.op_id == op_id) {
-                    op.state = if *confirmed_applied {
-                        OperationExecutionState::Completed
-                    } else {
-                        OperationExecutionState::Failed
-                    };
-                }
+                // R11-06: Do NOT optimistically mutate in_flight_ops before IPC confirmation arrives.
                 self.pending_local_action = Some("ReconcileUnknown".to_string());
                 self.inline_error_message = None;
                 self.inline_status_message = Some(format!(
@@ -1736,9 +2322,13 @@ impl DevicePanelState {
                 }
                 #[cfg(target_os = "windows")]
                 self.dispatch_windows_privileged(
-                    client_device_bridge::PrivilegedCommand::StartPairing {
+                    client_device_bridge::PrivilegedCommand::StartPairingScoped {
                         gateway_url: ep.to_string(),
                         account_scope: account_scope.clone(),
+                        bootstrap_token: None,
+                        tenant_id: None,
+                        owner_user_id: self.account_binding.ui_account_id.clone(),
+                        server_origin: self.account_binding.ui_server_origin.clone(),
                     },
                     "StartPairing",
                 )?;
@@ -1781,15 +2371,18 @@ impl DevicePanelState {
                 #[cfg(target_os = "windows")]
                 {
                     let cfg = client_device_bridge::LocalPolicyConfig {
-                        allow_file_read: true,
-                        allow_file_write: true,
+                        allow_file_read: self.policy_draft.allow_file_read,
+                        allow_file_write: self.policy_draft.allow_file_write,
                         allow_browser_relay: !browser_origins.is_empty(),
-                        require_confirmation_for_destructive: true,
+                        require_confirmation_for_destructive: self
+                            .policy_draft
+                            .require_confirmation_for_destructive,
                         allowed_workspace_roots: workspaces.clone(),
                         allowed_desktop_apps: desktop_apps.clone(),
                         allowed_browser_origins: browser_origins.clone(),
+                        allow_screen_capture_opt_in: *allow_screen_capture_opt_in,
+                        allow_desktop_input_opt_in: *allow_desktop_input_opt_in,
                     };
-                    let _ = (allow_screen_capture_opt_in, allow_desktop_input_opt_in);
                     self.dispatch_windows_privileged(
                         client_device_bridge::PrivilegedCommand::ConfigureLocalPolicy(cfg),
                         "ConfigureLocalPolicy",
@@ -1818,22 +2411,28 @@ impl DevicePanelState {
             } => {
                 #[cfg(target_os = "windows")]
                 {
+                    let ws_root = workspace_root.trim();
+                    let ws_id = self.native_exec_draft.workspace_id.trim();
+                    let enc = self.native_exec_draft.encoding_mode.trim();
                     let cfg = client_device_bridge::NativeExecConfig {
                         enabled: *enabled,
-                        max_concurrent_jobs: 4,
-                        timeout_secs: 60,
-                        allowlisted_profiles: if workspace_root.trim().is_empty() {
-                            Vec::new()
+                        max_concurrent_jobs: self.native_exec_draft.max_concurrent_jobs.max(1),
+                        timeout_secs: self.native_exec_draft.timeout_secs.max(1),
+                        allowlisted_profiles: self.native_exec_draft.parsed_allowlisted_profiles(),
+                        workspace_id: (!ws_id.is_empty()).then(|| ws_id.to_string()),
+                        workspace_root: (!ws_root.is_empty()).then(|| ws_root.to_string()),
+                        allowed_operations: self.native_exec_draft.parsed_allowed_operations(),
+                        cache_enabled: *cache_enabled,
+                        cache_max_entries: (*cache_max_entries).min(u32::MAX as usize) as u32,
+                        cache_max_bytes: u64::from(*cache_max_bytes_mb) * 1024 * 1024,
+                        watch_filesystem: *watch_filesystem,
+                        max_output_bytes: self.native_exec_draft.max_output_bytes.max(1024),
+                        encoding_mode: if enc.is_empty() {
+                            "auto".to_string()
                         } else {
-                            vec![workspace_root.trim().to_string()]
+                            enc.to_string()
                         },
                     };
-                    let _ = (
-                        cache_enabled,
-                        cache_max_entries,
-                        cache_max_bytes_mb,
-                        watch_filesystem,
-                    );
                     self.dispatch_windows_privileged(
                         client_device_bridge::PrivilegedCommand::ConfigureNativeExec(cfg),
                         "ConfigureNativeExec",
@@ -1939,17 +2538,75 @@ fn windows_snapshot_to_ui(
     if snap.native_exec.enabled {
         caps.push("native_exec".to_string());
     }
+    let owner_account = snap
+        .identity_binding
+        .owner_user_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let trimmed = snap.account_scope.trim();
+            if trimmed.is_empty() || trimmed == "default" {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+    let registered_origin = snap
+        .identity_binding
+        .canonical_server_origin
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| snap.gateway_endpoint.clone());
+
     DeviceUiSnapshotEvent {
         status,
-        device_id: snap.device_id.clone(),
-        owner_account: if snap.account_scope.trim().is_empty() {
-            None
-        } else {
-            Some(snap.account_scope.clone())
-        },
-        registered_origin: snap.gateway_endpoint.clone(),
+        runtime_lifecycle_state: snap.runtime_lifecycle_state.into(),
+        device_id: snap
+            .identity_binding
+            .device_id
+            .clone()
+            .or_else(|| snap.device_id.clone()),
+        owner_account,
+        registered_origin,
         advertised_capabilities: caps,
-        control_persisted: true,
+        control_persisted: snap.control_persisted,
+        cloud_authorized: snap.cloud_authorized,
+        real_device_io_enabled: snap.real_device_io_enabled,
+        capability_revision: snap.capability_revision,
+        grant_expires_at_ms: snap.grant_expires_at_ms.clone(),
+        target_windows: snap.target_windows.clone(),
+        ca_pin_sha256: snap.ca_pin_sha256.clone(),
+        auto_reconnect: snap.auto_reconnect,
+        keep_in_tray_on_close: snap.keep_in_tray_on_close,
+        autostart_on_login: snap.autostart_on_login,
+        tray_enabled: snap.tray_enabled,
+        local_policy: Some(LocalPolicySnapshotView {
+            allow_file_read: snap.local_policy.allow_file_read,
+            allow_file_write: snap.local_policy.allow_file_write,
+            require_confirmation_for_destructive: snap
+                .local_policy
+                .require_confirmation_for_destructive,
+            allowed_workspace_roots: snap.local_policy.allowed_workspace_roots.clone(),
+            allowed_desktop_apps: snap.local_policy.allowed_desktop_apps.clone(),
+            allowed_browser_origins: snap.local_policy.allowed_browser_origins.clone(),
+            allow_screen_capture_opt_in: snap.local_policy.allow_screen_capture_opt_in,
+            allow_desktop_input_opt_in: snap.local_policy.allow_desktop_input_opt_in,
+        }),
+        native_exec: Some(NativeExecSnapshotView {
+            enabled: snap.native_exec.enabled,
+            workspace_id: snap.native_exec.workspace_id.clone(),
+            workspace_root: snap.native_exec.workspace_root.clone(),
+            allowed_operations: snap.native_exec.allowed_operations.clone(),
+            allowlisted_profiles: snap.native_exec.allowlisted_profiles.clone(),
+            cache_enabled: snap.native_exec.cache_enabled,
+            cache_max_entries: snap.native_exec.cache_max_entries,
+            cache_max_bytes: snap.native_exec.cache_max_bytes,
+            watch_filesystem: snap.native_exec.watch_filesystem,
+            max_concurrent_jobs: snap.native_exec.max_concurrent_jobs,
+            timeout_secs: snap.native_exec.timeout_secs,
+            max_output_bytes: snap.native_exec.max_output_bytes,
+            encoding_mode: snap.native_exec.encoding_mode.clone(),
+        }),
         updated_at_ms: snap.updated_at_epoch_ms,
     }
 }
@@ -2259,10 +2916,32 @@ fn render_local_status_and_pairing_tab(
                     locale.text("Mode", "モード"),
                     state.launch_mode.label(locale)
                 ));
+                ui.label(format!(
+                    "{}: {}",
+                    locale.text("Lifecycle", "ライフサイクル"),
+                    state.runtime_lifecycle_state.label(locale)
+                ));
             });
 
             if let Some(dev_id) = &state.local_device_id {
                 ui.label(format!("Device ID: {dev_id}"));
+            }
+            ui.label(format!(
+                "control_persisted={} | cloud_authorized={} | real_device_io={} | cap_rev={}",
+                state.control_persisted,
+                state.cloud_authorized,
+                state.real_device_io_enabled,
+                state.capability_revision
+            ));
+            if let Some(grant_exp) = &state.grant_expires_at_ms {
+                ui.label(format!("Grant Expires: {grant_exp}"));
+            }
+            if !state.target_windows.is_empty() {
+                ui.label(format!(
+                    "{}: {}",
+                    locale.text("Target Windows", "対象ウィンドウ"),
+                    state.target_windows.join(", ")
+                ));
             }
             if !state.advertised_capabilities.is_empty() {
                 ui.label(format!(
@@ -2293,9 +2972,16 @@ fn render_local_status_and_pairing_tab(
                 {
                     telemetry.actions.push(DevicePanelAction::ConnectGateway);
                 }
+                let pause_allowed = !local_blocked
+                    && !matches!(
+                        state.local_status,
+                        LocalDeviceStatusBadge::Paused
+                            | LocalDeviceStatusBadge::Stopped
+                            | LocalDeviceStatusBadge::Revoked
+                    );
                 if ui
                     .add_enabled(
-                        !local_blocked,
+                        pause_allowed,
                         egui::Button::new(locale.text("Pause", "一時停止")),
                     )
                     .clicked()
@@ -2303,11 +2989,9 @@ fn render_local_status_and_pairing_tab(
                     telemetry.actions.push(DevicePanelAction::PauseLocal);
                 }
                 let resume_allowed = !local_blocked
-                    && state.unresolved_unknown_count() == 0
-                    && !matches!(
-                        state.local_status,
-                        LocalDeviceStatusBadge::Stopped | LocalDeviceStatusBadge::Revoked
-                    );
+                    && state.local_status == LocalDeviceStatusBadge::Paused
+                    && state.control_persisted
+                    && state.unresolved_unknown_count() == 0;
                 if ui
                     .add_enabled(
                         resume_allowed,
@@ -2549,6 +3233,27 @@ fn render_local_permissions_tab(
                     .desired_width(480.0),
             );
             ui.checkbox(
+                &mut state.policy_draft.allow_file_read,
+                locale.text(
+                    "Allow workspace file read",
+                    "ワークスペースのファイル読取を許可",
+                ),
+            );
+            ui.checkbox(
+                &mut state.policy_draft.allow_file_write,
+                locale.text(
+                    "Allow workspace file write",
+                    "ワークスペースのファイル書込を許可",
+                ),
+            );
+            ui.checkbox(
+                &mut state.policy_draft.require_confirmation_for_destructive,
+                locale.text(
+                    "Require confirmation for destructive operations",
+                    "破壊的操作の前に確認を必須化",
+                ),
+            );
+            ui.checkbox(
                 &mut state.policy_draft.allow_screen_capture_opt_in,
                 locale.text(
                     "Opt-in: Allow ROI Screen Capture (default off)",
@@ -2562,9 +3267,14 @@ fn render_local_permissions_tab(
                     "オプトイン: デスクトップ入力を許可（デフォルト無効）",
                 ),
             );
+            let save_policy_allowed = !local_blocked
+                && !matches!(
+                    state.local_status,
+                    LocalDeviceStatusBadge::Stopped | LocalDeviceStatusBadge::Revoked
+                );
             if ui
                 .add_enabled(
-                    !local_blocked,
+                    save_policy_allowed,
                     egui::Button::new(locale.text("Save Local Policy", "ローカルポリシーを保存")),
                 )
                 .clicked()
@@ -2613,10 +3323,45 @@ fn render_native_exec_tab(
                 ),
             );
             ui.horizontal(|ui| {
+                ui.label(locale.text("Workspace ID:", "ワークスペースID:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.native_exec_draft.workspace_id)
+                        .desired_width(220.0),
+                );
+                ui.label(locale.text("Encoding:", "文字コード:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.native_exec_draft.encoding_mode)
+                        .desired_width(100.0),
+                );
+            });
+            ui.horizontal(|ui| {
                 ui.label(locale.text("Workspace Root:", "ワークスペースルート:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut state.native_exec_draft.workspace_root)
                         .desired_width(360.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(locale.text("Allowed Operations (CSV):", "許可操作 (CSV):"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.native_exec_draft.allowed_operations_csv)
+                        .desired_width(360.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(locale.text("Concurrency:", "並列数:"));
+                ui.add(
+                    egui::DragValue::new(&mut state.native_exec_draft.max_concurrent_jobs)
+                        .range(1..=32),
+                );
+                ui.label(locale.text("Timeout (s):", "タイムアウト(秒):"));
+                ui.add(
+                    egui::DragValue::new(&mut state.native_exec_draft.timeout_secs).range(1..=600),
+                );
+                ui.label(locale.text("Max Output (bytes):", "最大出力(bytes):"));
+                ui.add(
+                    egui::DragValue::new(&mut state.native_exec_draft.max_output_bytes)
+                        .range(1024..=16_777_216),
                 );
             });
             ui.checkbox(
@@ -2798,6 +3543,13 @@ fn render_lifecycle_tab(
                     candidate.label(locale),
                 );
             }
+            ui.checkbox(
+                &mut state.lifecycle_draft.tray_enabled,
+                locale.text(
+                    "Enable Windows system tray icon",
+                    "Windows システムトレイアイコンを有効化",
+                ),
+            );
             ui.checkbox(
                 &mut state.lifecycle_draft.keep_in_tray_on_close,
                 locale.text(

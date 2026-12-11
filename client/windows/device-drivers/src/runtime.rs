@@ -391,9 +391,12 @@ impl RealDriverContext {
 
     /// Rebuilds the scoped workspace cache using the current `self.config.native_exec` cache settings.
     pub fn rebuild_workspace_cache(&mut self) {
-        self.workspace_cache = ScopedWorkspaceCache::new(
+        self.workspace_cache.invalidate_all();
+        self.workspace_cache = ScopedWorkspaceCache::with_limits(
             self.config.native_exec.cache_enabled,
             self.config.native_exec.max_cache_bytes,
+            self.config.native_exec.max_cache_entries,
+            self.config.native_exec.watch_filesystem,
         );
     }
 

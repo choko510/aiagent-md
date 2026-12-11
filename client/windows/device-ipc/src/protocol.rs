@@ -12,25 +12,37 @@ pub const IPC_PROTOCOL_VERSION: u32 = 1;
 /// Maximum serialized JSON payload size per frame (256 KiB).
 pub const MAX_FRAME_BYTES: usize = 262_144;
 
+/// Maximum serialized JSON payload size for the dedicated Emergency Stop pipe (4 KiB).
+pub const MAX_ESTOP_FRAME_BYTES: usize = 4_096;
+
 /// Length of the 4-byte little-endian frame length prefix.
 pub const FRAME_HEADER_BYTES: usize = 4;
 
 /// Encodes a serializable message into a bounded length-prefixed frame:
 /// `[u32 little-endian payload length][UTF-8 JSON payload]`.
 pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, IpcError> {
+    encode_frame_with_limit(msg, MAX_FRAME_BYTES)
+}
+
+/// Encodes a serializable Emergency Stop message enforcing `MAX_ESTOP_FRAME_BYTES` (4 KiB).
+pub fn encode_estop_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, IpcError> {
+    encode_frame_with_limit(msg, MAX_ESTOP_FRAME_BYTES)
+}
+
+fn encode_frame_with_limit<T: Serialize>(msg: &T, max_bytes: usize) -> Result<Vec<u8>, IpcError> {
     let payload = serde_json::to_vec(msg).map_err(|e| IpcError::MalformedJson(e.to_string()))?;
     if payload.is_empty() {
         return Err(IpcError::ZeroLengthFrame);
     }
-    if payload.len() > MAX_FRAME_BYTES {
+    if payload.len() > max_bytes {
         return Err(IpcError::FrameTooLarge {
             len: payload.len(),
-            max: MAX_FRAME_BYTES,
+            max: max_bytes,
         });
     }
     let len_u32 = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge {
         len: payload.len(),
-        max: MAX_FRAME_BYTES,
+        max: max_bytes,
     })?;
     let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
     frame.extend_from_slice(&len_u32.to_le_bytes());
@@ -41,6 +53,18 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, IpcError> {
 /// Decodes a single bounded length-prefixed frame from a byte slice.
 /// Returns the deserialized message and total bytes consumed (`4 + payload_len`).
 pub fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize), IpcError> {
+    decode_frame_with_limit(bytes, MAX_FRAME_BYTES)
+}
+
+/// Decodes a single bounded Emergency Stop frame enforcing `MAX_ESTOP_FRAME_BYTES` (4 KiB).
+pub fn decode_estop_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize), IpcError> {
+    decode_frame_with_limit(bytes, MAX_ESTOP_FRAME_BYTES)
+}
+
+fn decode_frame_with_limit<T: DeserializeOwned>(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(T, usize), IpcError> {
     if bytes.len() < FRAME_HEADER_BYTES {
         return Err(IpcError::TruncatedFrame {
             expected: FRAME_HEADER_BYTES,
@@ -51,10 +75,10 @@ pub fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize), Ipc
     if len == 0 {
         return Err(IpcError::ZeroLengthFrame);
     }
-    if len > MAX_FRAME_BYTES {
+    if len > max_bytes {
         return Err(IpcError::FrameTooLarge {
             len,
-            max: MAX_FRAME_BYTES,
+            max: max_bytes,
         });
     }
     let total = FRAME_HEADER_BYTES + len;
@@ -156,6 +180,76 @@ pub enum LifecycleMode {
     Headless,
 }
 
+/// Explicit observable lifecycle state machine (R11-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeLifecycleState {
+    #[default]
+    UiOnlyConfirmed,
+    Starting,
+    Connecting,
+    Unified,
+    Headless,
+    DisableRequested,
+    Draining,
+    Stopping,
+    StoppedConfirmed,
+    Unreachable,
+    Unknown,
+    Failed,
+}
+
+/// Typed identity and session binding carried in `DeviceStatusSnapshot` (R11-04).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpcIdentityBinding {
+    #[serde(default)]
+    pub canonical_server_origin: Option<String>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_identity_id: Option<String>,
+    #[serde(default)]
+    pub os_user_sid: Option<String>,
+    #[serde(default)]
+    pub os_session_id: Option<u32>,
+    #[serde(default)]
+    pub ui_session_instance_id: Option<String>,
+    #[serde(default)]
+    pub transport_instance_id: Option<String>,
+    #[serde(default)]
+    pub device_connection_generation: u64,
+    #[serde(default)]
+    pub ipc_session_generation: u64,
+    #[serde(default)]
+    pub controller_lease_id: Option<String>,
+}
+
+/// Dedicated out-of-band Emergency Stop request sent over `\\.\pipe\aiagent-device-estop-v1-<sid_hash>` (R11-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmergencyStopRequest {
+    pub protocol_version: u32,
+    pub client_pid: u32,
+    pub request_id: String,
+    pub reason: String,
+}
+
+/// Dedicated out-of-band Emergency Stop acknowledgement returned by `aiagent-device` (R11-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmergencyStopAck {
+    pub protocol_version: u32,
+    pub request_id: String,
+    pub stopped_at_epoch_ms: u64,
+    pub control_persisted: bool,
+    pub server_pid: u32,
+}
+
 /// Local safety/policy configuration exposed over IPC (structured, bounded).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,16 +263,62 @@ pub struct LocalPolicyConfig {
     pub allowed_desktop_apps: Vec<String>,
     #[serde(default)]
     pub allowed_browser_origins: Vec<String>,
+    #[serde(default)]
+    pub allow_screen_capture_opt_in: bool,
+    #[serde(default)]
+    pub allow_desktop_input_opt_in: bool,
+}
+
+fn default_encoding_mode() -> String {
+    "auto".to_owned()
 }
 
 /// Native execution policy configuration (structured policy toggle only — never arbitrary shell).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeExecConfig {
     pub enabled: bool,
     pub max_concurrent_jobs: u32,
     pub timeout_secs: u64,
     pub allowlisted_profiles: Vec<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub allowed_operations: Vec<String>,
+    #[serde(default)]
+    pub cache_enabled: bool,
+    #[serde(default)]
+    pub cache_max_entries: u32,
+    #[serde(default)]
+    pub cache_max_bytes: u64,
+    #[serde(default)]
+    pub watch_filesystem: bool,
+    #[serde(default)]
+    pub max_output_bytes: u64,
+    #[serde(default = "default_encoding_mode")]
+    pub encoding_mode: String,
+}
+
+impl Default for NativeExecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_concurrent_jobs: 4,
+            timeout_secs: 30,
+            allowlisted_profiles: Vec::new(),
+            workspace_id: None,
+            workspace_root: None,
+            allowed_operations: Vec::new(),
+            cache_enabled: false,
+            cache_max_entries: 1024,
+            cache_max_bytes: 64 * 1024 * 1024,
+            watch_filesystem: true,
+            max_output_bytes: 256 * 1024,
+            encoding_mode: default_encoding_mode(),
+        }
+    }
 }
 
 /// Summary of the currently active controller lease.
@@ -249,13 +389,39 @@ pub struct DeviceStatusSnapshot {
     pub recent_audit_entries: Vec<AuditLogEntry>,
     pub snapshot_seq: u64,
     pub updated_at_epoch_ms: u64,
+    #[serde(default)]
+    pub identity_binding: IpcIdentityBinding,
+    #[serde(default)]
+    pub ca_pin_sha256: Option<String>,
+    #[serde(default)]
+    pub runtime_lifecycle_state: RuntimeLifecycleState,
+    #[serde(default)]
+    pub control_persisted: bool,
+    #[serde(default)]
+    pub cloud_authorized: bool,
+    #[serde(default)]
+    pub real_device_io_enabled: bool,
+    #[serde(default)]
+    pub capability_revision: u64,
+    #[serde(default)]
+    pub grant_expires_at_ms: Option<String>,
+    #[serde(default)]
+    pub target_windows: Vec<String>,
+    #[serde(default)]
+    pub keep_in_tray_on_close: bool,
+    #[serde(default)]
+    pub autostart_on_login: bool,
+    #[serde(default)]
+    pub tray_enabled: bool,
+    #[serde(default)]
+    pub auto_reconnect: bool,
 }
 
 impl Default for DeviceStatusSnapshot {
     fn default() -> Self {
         Self {
             device_id: None,
-            account_scope: "default".to_string(),
+            account_scope: String::new(),
             connection_state: DeviceConnectionState::Disconnected,
             pairing_state: PairingState::Unpaired,
             lifecycle_mode: LifecycleMode::UiOnly,
@@ -267,6 +433,19 @@ impl Default for DeviceStatusSnapshot {
             recent_audit_entries: Vec::new(),
             snapshot_seq: 0,
             updated_at_epoch_ms: 0,
+            identity_binding: IpcIdentityBinding::default(),
+            ca_pin_sha256: None,
+            runtime_lifecycle_state: RuntimeLifecycleState::UiOnlyConfirmed,
+            control_persisted: false,
+            cloud_authorized: false,
+            real_device_io_enabled: false,
+            capability_revision: 0,
+            grant_expires_at_ms: None,
+            target_windows: Vec::new(),
+            keep_in_tray_on_close: false,
+            autostart_on_login: false,
+            tray_enabled: false,
+            auto_reconnect: false,
         }
     }
 }
@@ -330,6 +509,14 @@ pub enum IpcCommand {
     StartPairing {
         gateway_url: String,
         account_scope: String,
+        #[serde(default)]
+        bootstrap_token: Option<String>,
+        #[serde(default)]
+        tenant_id: Option<String>,
+        #[serde(default)]
+        owner_user_id: Option<String>,
+        #[serde(default)]
+        server_origin: Option<String>,
     },
     CompletePairing {
         pairing_id: String,
@@ -361,6 +548,17 @@ pub enum IpcCommand {
     ConfigureLifecycle {
         mode: LifecycleMode,
         autostart_on_login: bool,
+        #[serde(default)]
+        persist_in_background_on_ui_close: bool,
+        #[serde(default)]
+        tray_enabled: bool,
+    },
+    UiClosing {
+        ui_instance_id: String,
+        keep_in_tray: bool,
+    },
+    ShutdownService {
+        reason: String,
     },
     SwitchAccountScope {
         account_scope: String,
@@ -401,6 +599,8 @@ impl IpcCommand {
             Self::Revoke { .. } => "revoke",
             Self::ReconcileUnknown { .. } => "reconcile_unknown",
             Self::ConfigureLifecycle { .. } => "configure_lifecycle",
+            Self::UiClosing { .. } => "ui_closing",
+            Self::ShutdownService { .. } => "shutdown_service",
             Self::SwitchAccountScope { .. } => "switch_account_scope",
             Self::Ping { .. } => "ping",
         }
@@ -497,6 +697,8 @@ pub enum CommandAck {
     PairingStarted {
         pairing_id: String,
         expires_at_epoch_ms: u64,
+        #[serde(default)]
+        verification_code: Option<String>,
     },
     Stopped {
         stopped_at_epoch_ms: u64,

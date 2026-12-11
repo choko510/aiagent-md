@@ -226,6 +226,12 @@ impl LeaseManager {
         Ok(false)
     }
 
+    /// Unconditionally clears any active controller lease (used by out-of-band Emergency Stop).
+    /// Returns `true` if a lease was active and cleared.
+    pub fn preempt_all(&mut self) -> bool {
+        self.active_lease.take().is_some()
+    }
+
     fn evict_if_expired(&mut self, now_epoch_ms: u64) {
         if let Some(lease) = &self.active_lease {
             if lease.is_expired(now_epoch_ms) {

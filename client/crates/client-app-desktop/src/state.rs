@@ -411,7 +411,7 @@ impl DesktopAppState {
                     principal_label: payload.auth_label.clone(),
                 };
                 self.device_panel.sync_ui_identity(
-                    Some(payload.auth_label.clone()),
+                    Some(payload.user_id.clone()),
                     self.active_server_url.clone(),
                 );
                 self.shell_state.pending_approval = derive_pending_approval(&payload.activity);
@@ -1350,6 +1350,68 @@ impl DesktopAppState {
                 });
             }
         }
+    }
+
+    /// Polls Windows system tray context-menu actions (no-op on non-Windows).
+    pub fn poll_windows_tray_actions(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        {
+            let actions = self.device_panel.drain_windows_tray_actions();
+            for act in actions {
+                match act {
+                    crate::windows_tray::TrayMenuAction::ShowUi => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        ctx.request_repaint();
+                    }
+                    crate::windows_tray::TrayMenuAction::PauseAgent => {
+                        let _ = self
+                            .device_panel
+                            .apply_local_action(DevicePanelAction::PauseLocal);
+                        ctx.request_repaint();
+                    }
+                    crate::windows_tray::TrayMenuAction::EmergencyStop => {
+                        let _ = self
+                            .trigger_trusted_shell_emergency_stop("windows_tray_emergency_stop");
+                        ctx.request_repaint();
+                    }
+                    crate::windows_tray::TrayMenuAction::ExitApp => {
+                        self.device_panel.force_exit_requested = true;
+                        self.device_panel.notify_ui_closing(
+                            &format!("desktop-ui-{}", std::process::id()),
+                            false,
+                        );
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = ctx;
+    }
+
+    /// Intercepts window close requests when `keep_in_tray_on_close && tray_enabled` on Windows.
+    /// Returns `true` if close was cancelled and the window was hidden to the system tray.
+    pub fn handle_window_close_requested(&mut self, ctx: &egui::Context) -> bool {
+        if !self.device_panel.force_exit_requested
+            && self.device_panel.should_hide_to_tray_on_close()
+        {
+            self.device_panel.ensure_windows_tray();
+            self.device_panel
+                .notify_ui_closing(&format!("desktop-ui-{}", std::process::id()), true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return true;
+        }
+        self.device_panel
+            .notify_ui_closing(&format!("desktop-ui-{}", std::process::id()), false);
+        false
+    }
+
+    /// Bounded clean shutdown invoked from `eframe::App::on_exit()`.
+    pub fn shutdown_on_exit(&mut self) {
+        self.device_panel.shutdown_on_exit();
     }
 
     /// Invokes the Trusted Shell Emergency Stop path (fail-closed if local IPC is unreachable).

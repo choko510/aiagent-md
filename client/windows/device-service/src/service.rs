@@ -11,11 +11,12 @@ use crate::dto::{
 use crate::lifecycle::InteractiveSessionGuard;
 use crate::store::{
     constant_time_eq, decode_hex_exact, default_identity_store_root, default_journal_path,
-    derive_https_origin, enrollment_file_path, generate_csprng_token, load_service_state,
-    purge_device_identity_key_scoped, save_service_state, securely_zeroize_and_delete_file,
-    validate_ca_pin_sha256, validate_wss_endpoint, write_enrollment_atomic,
-    PersistedConnectionConfig, PersistedControlState, PersistedEnrollment, PersistedLocalPolicy,
-    PersistedServiceState, ScopedPersistedState, SingleInstanceGuard, DEFAULT_UNCONNECTED_ENDPOINT,
+    derive_https_origin, enrollment_file_path, generate_csprng_token, is_unconnected_endpoint,
+    load_service_state, purge_device_identity_key_scoped, save_service_state,
+    securely_zeroize_and_delete_file, validate_ca_pin_sha256, validate_wss_endpoint,
+    write_enrollment_atomic, PersistedConnectionConfig, PersistedControlState, PersistedEnrollment,
+    PersistedLocalPolicy, PersistedNativeExecConfig, PersistedServiceState, ScopedPersistedState,
+    SingleInstanceGuard, DEFAULT_UNCONNECTED_ENDPOINT,
 };
 use crate::supervisor::{
     build_scope_from_enrollment, scope_binding_key_from_enrollment, sync_policy_to_driver_context,
@@ -96,22 +97,34 @@ fn build_channel_label() -> &'static str {
     }
 }
 
+/// Returns the authenticated OS user identity sourced strictly from the Windows kernel token SID
+/// on Windows (never from spoofable `USERNAME`/`USER` environment variables).
+pub fn current_os_user_identity() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        aiagent_device_core::security::current_user_sid()
+            .unwrap_or_else(|_| "os-sid-unavailable".to_owned())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "non-windows-test-user".to_owned()
+    }
+}
+
 pub fn default_local_scope() -> Scope {
-    let os_user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "local-user".into());
     Scope {
-        os_user,
-        tenant_id: "local-mock-tenant".into(),
-        owner_user_id: "local-mock-owner".into(),
+        os_user: current_os_user_identity(),
+        tenant_id: "unpaired-tenant".into(),
+        owner_user_id: "unpaired-owner".into(),
         device_identity_id: "unpaired-device-identity".into(),
         device_id: "unpaired-device".into(),
     }
 }
 
-fn local_policy_to_persisted(policy: &LocalPolicy) -> PersistedLocalPolicy {
+fn local_policy_to_persisted(
+    policy: &LocalPolicy,
+    extended: &PersistedLocalPolicy,
+) -> PersistedLocalPolicy {
     let mut desktop_apps: Vec<String> = policy.desktop_apps.iter().cloned().collect();
     desktop_apps.sort();
     let mut browser_origins: Vec<String> = policy.browser_origins.iter().cloned().collect();
@@ -121,7 +134,60 @@ fn local_policy_to_persisted(policy: &LocalPolicy) -> PersistedLocalPolicy {
         browser_origins,
         allow_mock_build: policy.allow_mock_build,
         allow_mock_android: policy.allow_mock_android,
+        allow_file_read: extended.allow_file_read,
+        allow_file_write: extended.allow_file_write,
+        allow_browser_relay: extended.allow_browser_relay,
+        require_confirmation_for_destructive: extended.require_confirmation_for_destructive,
+        allowed_workspace_roots: extended.allowed_workspace_roots.clone(),
+        allow_screen_capture_opt_in: extended.allow_screen_capture_opt_in,
+        allow_desktop_input_opt_in: extended.allow_desktop_input_opt_in,
     }
+}
+
+fn apply_persisted_native_exec_to_driver(
+    persisted: &PersistedNativeExecConfig,
+    driver_ctx: &mut RealDriverContext,
+) {
+    driver_ctx.config.native_exec.enabled = persisted.enabled;
+    driver_ctx.config.native_exec.cache_enabled = persisted.cache_enabled;
+    if persisted.cache_max_bytes > 0 {
+        driver_ctx.config.native_exec.max_cache_bytes =
+            usize::try_from(persisted.cache_max_bytes).unwrap_or(usize::MAX);
+    }
+    if persisted.cache_max_entries > 0 {
+        driver_ctx.config.native_exec.max_cache_entries = persisted.cache_max_entries as usize;
+    }
+    driver_ctx.config.native_exec.watch_filesystem = persisted.watch_filesystem;
+    if persisted.max_concurrent_jobs > 0 {
+        driver_ctx.config.native_exec.max_concurrency = persisted.max_concurrent_jobs as usize;
+    }
+    if persisted.timeout_secs > 0 {
+        driver_ctx.config.native_exec.default_timeout_ms =
+            persisted.timeout_secs.saturating_mul(1000);
+    }
+    if persisted.max_output_bytes > 0 {
+        driver_ctx.config.native_exec.max_output_bytes =
+            usize::try_from(persisted.max_output_bytes).unwrap_or(usize::MAX);
+    }
+    if !persisted.encoding_mode.trim().is_empty() {
+        driver_ctx.config.native_exec.encoding_mode = persisted.encoding_mode.clone();
+    }
+    driver_ctx.build_workspace = match (&persisted.workspace_id, &persisted.workspace_root) {
+        (Some(ws_id), Some(root)) if !ws_id.trim().is_empty() && !root.trim().is_empty() => {
+            TrustedProjectRoot::open_permitted(
+                ws_id.trim().to_owned(),
+                Path::new(root.trim()),
+                false,
+            )
+            .ok()
+        }
+        _ => None,
+    };
+    if driver_ctx.config.native_exec.enabled && driver_ctx.build_workspace.is_none() {
+        // Fail closed if persisted workspace root no longer exists or fails symlink checks.
+        driver_ctx.config.native_exec.enabled = false;
+    }
+    driver_ctx.rebuild_workspace_cache();
 }
 
 fn persisted_to_local_policy(
@@ -165,6 +231,8 @@ pub struct DeviceCoreState {
     pub journal_path: PathBuf,
     pub phase: ConnectionPhase,
     pub policy: LocalPolicy,
+    pub extended_policy: PersistedLocalPolicy,
+    pub persisted_native_exec: PersistedNativeExecConfig,
     pub driver_ctx: RealDriverContext,
     gateway_runtime: Option<GatewayRuntimeBinding>,
     pub capability_revision: u64,
@@ -223,6 +291,8 @@ impl DeviceCoreState {
         };
 
         let mut policy = LocalPolicy::default();
+        let mut extended_policy = PersistedLocalPolicy::default();
+        let mut persisted_native_exec = PersistedNativeExecConfig::default();
         let mut driver_ctx = RealDriverContext::default();
         let mut server_endpoint = DEFAULT_UNCONNECTED_ENDPOINT.to_owned();
         let mut ca_pin_sha256 = None;
@@ -235,7 +305,7 @@ impl DeviceCoreState {
 
         if let Some(ps) = persisted_opt {
             let validated: Result<(), ServiceError> = (|| {
-                if ps.connection.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
+                if !is_unconnected_endpoint(&ps.connection.server_endpoint) {
                     server_endpoint = validate_wss_endpoint(&ps.connection.server_endpoint)?;
                 }
                 if let Some(pin) = ps.connection.ca_pin_sha256.as_deref() {
@@ -244,6 +314,9 @@ impl DeviceCoreState {
                 let loaded_policy = persisted_to_local_policy(&ps.local_policy)?;
                 sync_policy_to_driver_context(&loaded_policy, &mut driver_ctx)?;
                 policy = loaded_policy;
+                extended_policy = ps.local_policy.clone();
+                persisted_native_exec = ps.native_exec.clone();
+                apply_persisted_native_exec_to_driver(&persisted_native_exec, &mut driver_ctx);
                 Ok(())
             })();
             if let Err(err) = validated {
@@ -308,7 +381,7 @@ impl DeviceCoreState {
 
                 let phase = if effective_revoked {
                     ConnectionPhase::Revoked
-                } else if server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
+                } else if !is_unconnected_endpoint(&server_endpoint) {
                     ConnectionPhase::PairedOffline
                 } else {
                     ConnectionPhase::Unpaired
@@ -322,6 +395,8 @@ impl DeviceCoreState {
                     journal_path: path.to_path_buf(),
                     phase,
                     policy,
+                    extended_policy,
+                    persisted_native_exec,
                     driver_ctx,
                     gateway_runtime: None,
                     capability_revision: 0,
@@ -384,6 +459,8 @@ impl DeviceCoreState {
             journal_path,
             phase: ConnectionPhase::Unpaired,
             policy: LocalPolicy::default(),
+            extended_policy: PersistedLocalPolicy::default(),
+            persisted_native_exec: PersistedNativeExecConfig::default(),
             driver_ctx: RealDriverContext::default(),
             gateway_runtime: None,
             capability_revision: 0,
@@ -493,7 +570,8 @@ impl DeviceCoreState {
                 server_endpoint: self.server_endpoint.clone(),
                 ca_pin_sha256: self.ca_pin_sha256.clone(),
             },
-            local_policy: local_policy_to_persisted(&self.policy),
+            local_policy: local_policy_to_persisted(&self.policy, &self.extended_policy),
+            native_exec: self.persisted_native_exec.clone(),
             control: PersistedControlState {
                 paused: self.paused,
                 stopped: self.is_effectively_stopped(),
@@ -520,7 +598,8 @@ impl DeviceCoreState {
                 server_endpoint: self.server_endpoint.clone(),
                 ca_pin_sha256: self.ca_pin_sha256.clone(),
             },
-            local_policy: local_policy_to_persisted(&self.policy),
+            local_policy: local_policy_to_persisted(&self.policy, &self.extended_policy),
+            native_exec: self.persisted_native_exec.clone(),
             control: PersistedControlState {
                 paused: self.paused,
                 stopped: self.is_effectively_stopped(),
@@ -837,6 +916,19 @@ impl DeviceCoreState {
         self.driver_ctx.win32_targets = preview_ctx.win32_targets;
         self.driver_ctx.chrome_policy = preview_ctx.chrome_policy;
         self.policy = next_policy;
+        self.extended_policy = PersistedLocalPolicy {
+            desktop_apps: self.policy.desktop_apps.iter().cloned().collect(),
+            browser_origins: self.policy.browser_origins.iter().cloned().collect(),
+            allow_mock_build: self.policy.allow_mock_build,
+            allow_mock_android: self.policy.allow_mock_android,
+            allow_file_read: input.allow_file_read,
+            allow_file_write: input.allow_file_write,
+            allow_browser_relay: input.allow_browser_relay,
+            require_confirmation_for_destructive: input.require_confirmation_for_destructive,
+            allowed_workspace_roots: input.allowed_workspace_roots,
+            allow_screen_capture_opt_in: input.allow_screen_capture_opt_in,
+            allow_desktop_input_opt_in: input.allow_desktop_input_opt_in,
+        };
         self.sync_capabilities();
         self.audit.push(format!(
             "LOCAL_POLICY_UPDATED: apps={} origins={} build={} android={}",
@@ -906,6 +998,41 @@ impl DeviceCoreState {
                 "workspace must be configured before enabling native exec",
             ));
         }
+        let mut next_exec_cfg = self.driver_ctx.config.native_exec.clone();
+        next_exec_cfg.enabled = input.enabled;
+        next_exec_cfg.cache_enabled = input.cache_enabled;
+        if let Some(cap) = input.max_cache_bytes {
+            next_exec_cfg.max_cache_bytes = cap;
+        }
+        if let Some(entries) = input.cache_max_entries {
+            if entries > 0 {
+                next_exec_cfg.max_cache_entries = entries as usize;
+            }
+        }
+        if let Some(watch) = input.watch_filesystem {
+            next_exec_cfg.watch_filesystem = watch;
+        }
+        if let Some(jobs) = input.max_concurrent_jobs {
+            if jobs > 0 {
+                next_exec_cfg.max_concurrency = jobs as usize;
+            }
+        }
+        if let Some(secs) = input.timeout_secs {
+            if secs > 0 {
+                next_exec_cfg.default_timeout_ms = secs.saturating_mul(1000);
+            }
+        }
+        if let Some(out_bytes) = input.max_output_bytes {
+            if out_bytes > 0 {
+                next_exec_cfg.max_output_bytes = usize::try_from(out_bytes).unwrap_or(usize::MAX);
+            }
+        }
+        if let Some(enc) = input.encoding_mode.as_deref() {
+            if !enc.trim().is_empty() {
+                next_exec_cfg.encoding_mode = enc.trim().to_owned();
+            }
+        }
+
         let rt_workspace = next_workspace
             .as_ref()
             .map(|ws| {
@@ -916,12 +1043,7 @@ impl DeviceCoreState {
         if let Some(rt) = self.gateway_runtime.as_ref() {
             match rt.handler.try_lock() {
                 Ok(mut h) => {
-                    h.update_native_exec_config(
-                        input.enabled,
-                        rt_workspace,
-                        input.cache_enabled,
-                        input.max_cache_bytes,
-                    );
+                    h.update_native_exec_config_full(next_exec_cfg.clone(), rt_workspace);
                 }
                 Err(TryLockError::WouldBlock) => {
                     return Err(ServiceError::recoverable(
@@ -937,13 +1059,33 @@ impl DeviceCoreState {
                 }
             }
         }
+        self.driver_ctx.workspace_cache.invalidate_all();
         self.driver_ctx.build_workspace = next_workspace;
-        self.driver_ctx.config.native_exec.enabled = input.enabled;
-        self.driver_ctx.config.native_exec.cache_enabled = input.cache_enabled;
-        if let Some(cap) = input.max_cache_bytes {
-            self.driver_ctx.config.native_exec.max_cache_bytes = cap;
-        }
+        self.driver_ctx.config.native_exec = next_exec_cfg.clone();
         self.driver_ctx.rebuild_workspace_cache();
+        self.persisted_native_exec = PersistedNativeExecConfig {
+            enabled: next_exec_cfg.enabled,
+            workspace_id: self
+                .driver_ctx
+                .build_workspace
+                .as_ref()
+                .map(|w| w.workspace_id.clone()),
+            workspace_root: self
+                .driver_ctx
+                .build_workspace
+                .as_ref()
+                .map(|w| w.root_path.to_string_lossy().into_owned()),
+            allowed_operations: input.allowed_operations,
+            allowlisted_profiles: input.allowlisted_profiles,
+            cache_enabled: next_exec_cfg.cache_enabled,
+            cache_max_entries: u32::try_from(next_exec_cfg.max_cache_entries).unwrap_or(u32::MAX),
+            cache_max_bytes: next_exec_cfg.max_cache_bytes as u64,
+            watch_filesystem: next_exec_cfg.watch_filesystem,
+            max_concurrent_jobs: u32::try_from(next_exec_cfg.max_concurrency).unwrap_or(u32::MAX),
+            timeout_secs: next_exec_cfg.default_timeout_ms / 1000,
+            max_output_bytes: next_exec_cfg.max_output_bytes as u64,
+            encoding_mode: next_exec_cfg.encoding_mode.clone(),
+        };
         self.sync_capabilities();
         self.audit.push(format!(
             "NATIVE_EXEC_CONFIGURED: enabled={} cache={} max_bytes={} workspace={}",
@@ -980,7 +1122,7 @@ impl DeviceCoreState {
         self.pending_admitted = None;
         self.paused = true;
         if !self.revoked {
-            self.phase = if self.server_endpoint == DEFAULT_UNCONNECTED_ENDPOINT {
+            self.phase = if is_unconnected_endpoint(&self.server_endpoint) {
                 ConnectionPhase::Unpaired
             } else {
                 ConnectionPhase::PairedOffline
@@ -1440,6 +1582,8 @@ impl DeviceCoreState {
             desktop_ocr: false,
             desktop_save: false,
             desktop_cloud_send: false,
+            desktop_input: self.extended_policy.allow_desktop_input_opt_in
+                && self.is_gateway_online_and_authorized(),
             cua_action: false,
             chrome_action: false,
             build_recipe: self.build_recipe_available(),
@@ -1736,6 +1880,8 @@ impl DeviceService {
     /// Returns `Ok(true)` if persisted synchronously, or `Ok(false)` if queued asynchronously.
     pub fn try_stop_local_fast(&self, reason: &str) -> Result<bool, ServiceError> {
         self.supervisor.trigger_emergency_stop();
+        self.supervisor.signal_control_and_shutdown("STOP");
+        self.supervisor.clear_live_control();
         if let Ok(mut pending) = self.pending_pairing.try_lock() {
             *pending = None;
         }
@@ -1743,15 +1889,12 @@ impl DeviceService {
             match self.core.try_lock() {
                 Ok(mut guard) => {
                     guard.emergency_stopped.store(true, Ordering::SeqCst);
-                    guard.stop_local_emergency()?;
+                    let stop_ok = guard.stop_local_emergency().is_ok();
                     guard
                         .audit
                         .push(format!("IPC_EMERGENCY_STOP: reason={reason}"));
-                    let _ = guard.persist_control();
-                    drop(guard);
-                    self.supervisor.signal_control_and_shutdown("STOP");
-                    self.supervisor.clear_live_control();
-                    return Ok(true);
+                    let persisted = stop_ok && guard.persist_control().is_ok();
+                    return Ok(persisted);
                 }
                 Err(TryLockError::WouldBlock) => {
                     if attempt < 4 {
@@ -1767,17 +1910,26 @@ impl DeviceService {
             }
         }
         // Contended: spawn background persistence task so durable stop state is guaranteed
-        // without blocking the emergency-stop fast path.
+        // without blocking the emergency-stop fast path, while returning honest `false`.
         let core_bg = Arc::clone(&self.core);
         let reason_bg = reason.to_owned();
         self.supervisor.tokio_handle().spawn_blocking(move || {
             if let Ok(mut guard) = core_bg.lock() {
                 guard.emergency_stopped.store(true, Ordering::SeqCst);
-                let _ = guard.stop_local_emergency();
+                if let Err(err) = guard.stop_local_emergency() {
+                    guard
+                        .audit
+                        .push(format!("IPC_EMERGENCY_STOP_ASYNC_WARN: {err}"));
+                }
                 guard
                     .audit
                     .push(format!("IPC_EMERGENCY_STOP_ASYNC: reason={reason_bg}"));
-                let _ = guard.persist_control();
+                if let Err(err) = guard.persist_control() {
+                    guard.control_persisted = false;
+                    guard
+                        .audit
+                        .push(format!("IPC_EMERGENCY_STOP_PERSIST_ERR: {err}"));
+                }
             }
         });
         Ok(false)
@@ -1852,7 +2004,7 @@ impl DeviceService {
             c.disconnect_local()?;
             c.audit
                 .push("UI_LOGOUT: stopped old account background execution".to_owned());
-            let _ = c.persist_control();
+            c.persist_control()?;
             Ok::<_, ServiceError>(c.snapshot())
         })?
     }
@@ -2041,6 +2193,7 @@ impl DeviceService {
             let next_policy = persisted_to_local_policy(&incoming.local_policy)?;
             let mut next_driver_ctx = RealDriverContext::default();
             sync_policy_to_driver_context(&next_policy, &mut next_driver_ctx)?;
+            apply_persisted_native_exec_to_driver(&incoming.native_exec, &mut next_driver_ctx);
 
             let effective_revoked = next_rec.revoked || incoming.control.revoked;
             let effective_stopped =
@@ -2054,6 +2207,8 @@ impl DeviceService {
             c.server_endpoint = incoming.connection.server_endpoint;
             c.ca_pin_sha256 = incoming.connection.ca_pin_sha256;
             c.policy = next_policy;
+            c.extended_policy = incoming.local_policy;
+            c.persisted_native_exec = incoming.native_exec;
             c.driver_ctx = next_driver_ctx;
             c.startup_prefs = incoming.startup_prefs;
             c.journal = Some(next_journal);
@@ -2067,7 +2222,7 @@ impl DeviceService {
                 .set_emergency_stopped_flag(effective_stopped);
             c.phase = if effective_revoked {
                 ConnectionPhase::Revoked
-            } else if c.server_endpoint != DEFAULT_UNCONNECTED_ENDPOINT {
+            } else if !is_unconnected_endpoint(&c.server_endpoint) {
                 ConnectionPhase::PairedOffline
             } else {
                 ConnectionPhase::Unpaired
@@ -2280,7 +2435,11 @@ impl DeviceService {
         let server_verifying_key = decode_hex_exact::<32>(&enr.server_verifying_key_hex)?;
         let configured_pin = self.with_core(|c| c.ca_pin_sha256.clone()).ok().flatten();
         let effective_pin = configured_pin.as_deref().or(enr.ca_pin_sha256.as_deref());
-        let bound_ep = BoundWssEndpoint::build(&enr.connect_url, None, effective_pin)?;
+        let auto_reconnect = self
+            .with_core(|c| c.startup_prefs.auto_reconnect)
+            .unwrap_or(true);
+        let bound_ep = BoundWssEndpoint::build(&enr.connect_url, None, effective_pin)?
+            .with_auto_reconnect(auto_reconnect);
         let provider = Arc::new(DpapiIdentityProvider {
             store_root: enr.identity_store_root.clone(),
             tenant_id: enr.tenant_id.clone(),

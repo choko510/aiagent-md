@@ -86,6 +86,12 @@ pub fn ensure_debug_only_feature_allowed(feature_name: &str) -> Result<(), Servi
 pub struct StartupPreferences {
     pub launch_at_login: bool,
     pub background_resident: bool,
+    #[serde(default)]
+    pub tray_enabled: bool,
+    #[serde(default)]
+    pub auto_reconnect: bool,
+    #[serde(default)]
+    pub lifecycle_mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +102,8 @@ pub struct DevicePermissions {
     pub desktop_ocr: bool,
     pub desktop_save: bool,
     pub desktop_cloud_send: bool,
+    #[serde(default)]
+    pub desktop_input: bool,
     pub cua_action: bool,
     pub chrome_action: bool,
     pub build_recipe: bool,
@@ -198,6 +206,20 @@ pub struct LocalPolicyInput {
     pub allowed_browser_origins: Vec<String>,
     pub allow_mock_build: bool,
     pub allow_mock_android: bool,
+    #[serde(default)]
+    pub allow_file_read: bool,
+    #[serde(default)]
+    pub allow_file_write: bool,
+    #[serde(default)]
+    pub allow_browser_relay: bool,
+    #[serde(default)]
+    pub require_confirmation_for_destructive: bool,
+    #[serde(default)]
+    pub allowed_workspace_roots: Vec<String>,
+    #[serde(default)]
+    pub allow_screen_capture_opt_in: bool,
+    #[serde(default)]
+    pub allow_desktop_input_opt_in: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +230,22 @@ pub struct NativeExecConfigInput {
     pub workspace_root: Option<String>,
     pub cache_enabled: bool,
     pub max_cache_bytes: Option<usize>,
+    #[serde(default)]
+    pub allowed_operations: Vec<String>,
+    #[serde(default)]
+    pub allowlisted_profiles: Vec<String>,
+    #[serde(default)]
+    pub cache_max_entries: Option<u32>,
+    #[serde(default)]
+    pub watch_filesystem: Option<bool>,
+    #[serde(default)]
+    pub max_concurrent_jobs: Option<u32>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_output_bytes: Option<u64>,
+    #[serde(default)]
+    pub encoding_mode: Option<String>,
 }
 
 /// Canonical account/origin scope binding tuple:

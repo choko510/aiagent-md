@@ -98,6 +98,145 @@ jobs:
           if (-not (Test-Path $zip)) { throw "Expected unified package not found: $zip" }
           $manifest = Get-Content -Raw "dist/aiagent-windows-x86_64/manifest.json" | ConvertFrom-Json
           if ([int]$manifest.ipc_protocol_version -ne 1) { throw "Unexpected IPC_PROTOCOL_VERSION: $($manifest.ipc_protocol_version)" }
+      - name: Real-Binary Windows Product E2E (CLI contract, Named Pipes, install/upgrade/uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $TempRoot = Join-Path $env:TEMP ("aiagent-r11-e2e-" + [guid]::NewGuid().ToString("N"))
+          $ExtractDir = Join-Path $TempRoot "extract"
+          $InstallDir = Join-Path $TempRoot "install"
+          New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null
+
+          try {
+            # 1. Extract unified ZIP and run per-user installer with startup enabled
+            Expand-Archive -Path "dist/aiagent-windows-x86_64.zip" -DestinationPath $ExtractDir -Force
+            & (Join-Path $ExtractDir "install-user.ps1") -InstallDir $InstallDir -EnableStartup
+            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "install-user.ps1 failed with exit code $LASTEXITCODE" }
+
+            $AgentExe = Join-Path $InstallDir "bin\aiagent-device.exe"
+            $GuiExe = Join-Path $InstallDir "bin\aiagent.exe"
+            if (-not (Test-Path $AgentExe)) { throw "Missing installed agent binary: $AgentExe" }
+            if (-not (Test-Path $GuiExe)) { throw "Missing installed GUI binary: $GuiExe" }
+
+            # Verify canonical HKCU Run entry
+            $RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+            $RunVal = (Get-ItemProperty -Path $RunKeyPath -Name "AiAgentDeviceService" -ErrorAction Stop).AiAgentDeviceService
+            $ExpectedRunVal = "`"$AgentExe`" --mode headless"
+            if ($RunVal -ne $ExpectedRunVal) {
+              throw "HKCU Run mismatch: expected '$ExpectedRunVal', got '$RunVal'"
+            }
+
+            # 2. Verify fail-closed CLI exit code 2 for unknown flag and unsupported ui_only mode
+            $pBogus = Start-Process -FilePath $AgentExe -ArgumentList @("--bogus-flag") -NoNewWindow -Wait -PassThru
+            if ($pBogus.ExitCode -ne 2) { throw "Expected exit code 2 for --bogus-flag, got $($pBogus.ExitCode)" }
+
+            $pUiOnly = Start-Process -FilePath $AgentExe -ArgumentList @("--mode", "ui_only") -NoNewWindow -Wait -PassThru
+            if ($pUiOnly.ExitCode -ne 2) { throw "Expected exit code 2 for --mode ui_only, got $($pUiOnly.ExitCode)" }
+
+            # 3. Verify real Windows Named Pipes bind for --mode unified, --mode headless, and --headless alias
+            $ModeCases = @(
+              ,@("--mode", "unified")
+              ,@("--mode", "headless")
+              ,@("--headless")
+            )
+            foreach ($modeArgs in $ModeCases) {
+              $label = ($modeArgs -join " ")
+              Write-Host "[r11-e2e] Testing aiagent-device.exe $label ..."
+              $proc = Start-Process -FilePath $AgentExe -ArgumentList $modeArgs -WorkingDirectory (Join-Path $InstallDir "bin") -PassThru
+              try {
+                $deadline = (Get-Date).AddSeconds(10)
+                $foundMain = $false
+                $foundEstop = $false
+                while ((Get-Date) -lt $deadline) {
+                  if ($proc.HasExited) {
+                    throw "aiagent-device.exe ($label) exited prematurely with code $($proc.ExitCode)"
+                  }
+                  $pipes = [System.IO.Directory]::GetFiles("\\.\pipe\")
+                  $foundMain = [bool]($pipes | Where-Object { $_ -like "*\aiagent-device-v1-*" } | Select-Object -First 1)
+                  $foundEstop = [bool]($pipes | Where-Object { $_ -like "*\aiagent-device-estop-v1-*" } | Select-Object -First 1)
+                  if ($foundMain -and $foundEstop) { break }
+                  Start-Sleep -Milliseconds 250
+                }
+                if (-not ($foundMain -and $foundEstop)) {
+                  throw "Named pipes not observed for $label (main=$foundMain, estop=$foundEstop)"
+                }
+                if ($proc.HasExited) {
+                  throw "aiagent-device.exe ($label) exited before stop check"
+                }
+                Write-Host "[r11-e2e] Verified real Named Pipes for $label (PID $($proc.Id))."
+              } finally {
+                if (-not $proc.HasExited) {
+                  Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                  $null = $proc.WaitForExit(5000)
+                }
+                Start-Sleep -Milliseconds 300
+              }
+            }
+
+            # 4. Seed user data, verify upgrade preserves it, uninstall preserves it & removes HKCU Run, then -PurgeData cleans up
+            $DataDir = Join-Path $InstallDir "data"
+            $SentinelFile = Join-Path $DataDir "r11-upgrade-sentinel.txt"
+            Set-Content -Path $SentinelFile -Value "preserve-me-r11" -Encoding UTF8
+
+            & (Join-Path $ExtractDir "install-user.ps1") -InstallDir $InstallDir -EnableStartup
+            if (-not (Test-Path $SentinelFile)) { throw "Upgrade did not preserve seeded data file: $SentinelFile" }
+
+            & (Join-Path $InstallDir "uninstall-user.ps1") -InstallDir $InstallDir
+            if (Test-Path (Join-Path $InstallDir "bin")) { throw "uninstall-user.ps1 did not remove bin/" }
+            if (-not (Test-Path $SentinelFile)) { throw "uninstall-user.ps1 did not preserve user data without -PurgeData" }
+            $RunAfter = Get-ItemProperty -Path $RunKeyPath -Name "AiAgentDeviceService" -ErrorAction SilentlyContinue
+            if ($null -ne $RunAfter) { throw "uninstall-user.ps1 did not remove HKCU Run entry AiAgentDeviceService" }
+
+            # Verify -PurgeData works even when invoked from inside $InstallDir
+            Push-Location $InstallDir
+            try {
+              & (Join-Path $InstallDir "uninstall-user.ps1") -InstallDir $InstallDir -PurgeData
+            } finally {
+              Pop-Location -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $InstallDir) { throw "uninstall-user.ps1 -PurgeData did not remove $InstallDir" }
+            Write-Host "[r11-e2e] Real-Binary Windows Product E2E PASSED."
+          } finally {
+            Get-Process -Name "aiagent-device" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "AiAgentDeviceService" -ErrorAction SilentlyContinue
+            if (Test-Path $TempRoot) { Remove-Item -Path $TempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+      - name: Emit Windows artifact sizes JSON
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $GuiPath = "dist/aiagent-windows-x86_64/aiagent.exe"
+          $AgentPath = "dist/aiagent-windows-x86_64/aiagent-device.exe"
+          $ZipPath = "dist/aiagent-windows-x86_64.zip"
+          $Report = [ordered]@{
+            git_sha = $env:GITHUB_SHA
+            runner_os = $env:RUNNER_OS
+            target = "x86_64-pc-windows-msvc"
+            generated_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            artifacts = [ordered]@{
+              "aiagent.exe" = [ordered]@{
+                bytes = (Get-Item $GuiPath).Length
+                sha256 = (Get-FileHash -Path $GuiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+              "aiagent-device.exe" = [ordered]@{
+                bytes = (Get-Item $AgentPath).Length
+                sha256 = (Get-FileHash -Path $AgentPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+              "aiagent-windows-x86_64.zip" = [ordered]@{
+                bytes = (Get-Item $ZipPath).Length
+                sha256 = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+            }
+          }
+          $OutPath = "dist/windows-artifact-sizes.json"
+          $Report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutPath -Encoding UTF8
+          Get-Content -Path $OutPath
+      - name: Upload Windows artifact sizes JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifact-sizes-${{ github.sha }}
+          path: client/dist/windows-artifact-sizes.json
+          if-no-files-found: error
   windows-device-e2e:
     runs-on: windows-2022
     timeout-minutes: 45

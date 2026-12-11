@@ -14,7 +14,13 @@ use std::sync::{Mutex, OnceLock};
 use url::Url;
 use zeroize::Zeroize;
 
-pub const DEFAULT_UNCONNECTED_ENDPOINT: &str = "未接続";
+pub const DEFAULT_UNCONNECTED_ENDPOINT: &str = "";
+
+/// Returns true if `endpoint` represents an unset/unpaired endpoint (including legacy sentinel).
+pub fn is_unconnected_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    trimmed.is_empty() || trimmed == "未接続"
+}
 const SERVICE_STATE_VERSION: u32 = 1;
 const IDENTITY_STORE_DIR_NAME: &str = "device-identities-v1";
 
@@ -67,6 +73,79 @@ pub struct PersistedLocalPolicy {
     pub allow_mock_build: bool,
     #[serde(default)]
     pub allow_mock_android: bool,
+    #[serde(default)]
+    pub allow_file_read: bool,
+    #[serde(default)]
+    pub allow_file_write: bool,
+    #[serde(default)]
+    pub allow_browser_relay: bool,
+    #[serde(default)]
+    pub require_confirmation_for_destructive: bool,
+    #[serde(default)]
+    pub allowed_workspace_roots: Vec<String>,
+    #[serde(default)]
+    pub allow_screen_capture_opt_in: bool,
+    #[serde(default)]
+    pub allow_desktop_input_opt_in: bool,
+}
+
+fn default_persisted_encoding_mode() -> String {
+    "auto".to_owned()
+}
+
+fn default_persisted_watch_filesystem() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedNativeExecConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub allowed_operations: Vec<String>,
+    #[serde(default)]
+    pub allowlisted_profiles: Vec<String>,
+    #[serde(default)]
+    pub cache_enabled: bool,
+    #[serde(default)]
+    pub cache_max_entries: u32,
+    #[serde(default)]
+    pub cache_max_bytes: u64,
+    #[serde(default = "default_persisted_watch_filesystem")]
+    pub watch_filesystem: bool,
+    #[serde(default)]
+    pub max_concurrent_jobs: u32,
+    #[serde(default)]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub max_output_bytes: u64,
+    #[serde(default = "default_persisted_encoding_mode")]
+    pub encoding_mode: String,
+}
+
+impl Default for PersistedNativeExecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            workspace_id: None,
+            workspace_root: None,
+            allowed_operations: Vec::new(),
+            allowlisted_profiles: Vec::new(),
+            cache_enabled: false,
+            cache_max_entries: 1024,
+            cache_max_bytes: 64 * 1024 * 1024,
+            watch_filesystem: true,
+            max_concurrent_jobs: 4,
+            timeout_secs: 30,
+            max_output_bytes: 256 * 1024,
+            encoding_mode: default_persisted_encoding_mode(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +164,8 @@ pub struct PersistedControlState {
 pub struct ScopedPersistedState {
     pub connection: PersistedConnectionConfig,
     pub local_policy: PersistedLocalPolicy,
+    #[serde(default)]
+    pub native_exec: PersistedNativeExecConfig,
     pub control: PersistedControlState,
     #[serde(default)]
     pub startup_prefs: StartupPreferences,
@@ -96,6 +177,8 @@ pub struct PersistedServiceState {
     pub version: u32,
     pub connection: PersistedConnectionConfig,
     pub local_policy: PersistedLocalPolicy,
+    #[serde(default)]
+    pub native_exec: PersistedNativeExecConfig,
     pub control: PersistedControlState,
     #[serde(default)]
     pub startup_prefs: StartupPreferences,
@@ -111,6 +194,7 @@ impl Default for PersistedServiceState {
             version: SERVICE_STATE_VERSION,
             connection: PersistedConnectionConfig::default(),
             local_policy: PersistedLocalPolicy::default(),
+            native_exec: PersistedNativeExecConfig::default(),
             control: PersistedControlState::default(),
             startup_prefs: StartupPreferences::default(),
             active_scope: None,
@@ -256,7 +340,12 @@ pub fn default_journal_path() -> Result<PathBuf, ServiceError> {
                 "could not resolve local application data directory",
             )
         })?;
-    Ok(base.join("aiagent-device-mock").join("journal.db"))
+    let canonical = base.join("aiagent").join("data").join("journal.db");
+    let legacy = base.join("aiagent-device-mock").join("journal.db");
+    if !canonical.exists() && legacy.exists() {
+        return Ok(legacy);
+    }
+    Ok(canonical)
 }
 
 pub fn enrollment_file_path(journal_path: &Path) -> PathBuf {
@@ -325,7 +414,8 @@ pub fn save_service_state(
                 format!("failed to create state directory: {e}"),
             )
         })?;
-        let _ = restrict_path_owner_only(parent, true);
+        restrict_path_owner_only(parent, true)
+            .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
     }
     let payload = serde_json::to_string_pretty(state).map_err(|e| {
         ServiceError::fatal(
@@ -360,7 +450,8 @@ pub fn save_service_state(
             )
         })?;
     }
-    let _ = restrict_path_owner_only(&tmp_path, false);
+    restrict_path_owner_only(&tmp_path, false)
+        .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
     fs::rename(&tmp_path, &path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         ServiceError::fatal(
@@ -368,7 +459,8 @@ pub fn save_service_state(
             format!("failed to atomically replace service state: {e}"),
         )
     })?;
-    let _ = restrict_path_owner_only(&path, false);
+    restrict_path_owner_only(&path, false)
+        .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
     Ok(())
 }
 
@@ -456,7 +548,8 @@ pub fn write_enrollment_atomic(
                 format!("failed to create enrollment directory: {e}"),
             )
         })?;
-        let _ = restrict_path_owner_only(parent, true);
+        restrict_path_owner_only(parent, true)
+            .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
     }
     let payload = serde_json::to_string_pretty(enrollment).map_err(|e| {
         ServiceError::fatal(
@@ -490,7 +583,8 @@ pub fn write_enrollment_atomic(
             )
         })?;
     }
-    let _ = restrict_path_owner_only(&tmp_path, false);
+    restrict_path_owner_only(&tmp_path, false)
+        .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
     fs::rename(&tmp_path, enr_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         ServiceError::fatal(
@@ -498,7 +592,8 @@ pub fn write_enrollment_atomic(
             format!("failed to atomically replace enrollment.json: {e}"),
         )
     })?;
-    let _ = restrict_path_owner_only(enr_path, false);
+    restrict_path_owner_only(enr_path, false)
+        .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
     Ok(())
 }
 
@@ -713,7 +808,8 @@ impl SingleInstanceGuard {
                     format!("failed to create journal directory: {e}"),
                 )
             })?;
-            let _ = restrict_path_owner_only(parent, true);
+            restrict_path_owner_only(parent, true)
+                .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
         }
 
         let lock_path = instance_lock_path(journal_path);
@@ -762,7 +858,8 @@ impl SingleInstanceGuard {
                     format!("failed to open instance lockfile: {e}"),
                 )
             })?;
-        let _ = restrict_path_owner_only(lock_path, false);
+        restrict_path_owner_only(lock_path, false)
+            .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
 
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -824,7 +921,8 @@ impl SingleInstanceGuard {
                 ));
             }
         };
-        let _ = restrict_path_owner_only(lock_path, false);
+        restrict_path_owner_only(lock_path, false)
+            .map_err(|e| ServiceError::fatal("ACL_ENFORCEMENT_FAILED", e))?;
 
         Ok(Self {
             canonical_lock_path: canonical.to_path_buf(),

@@ -77,26 +77,40 @@ function Stop-UserProcessGracefully {
     if (-not $procs) { return }
 
     Write-Host "[install-user] Stopping running $ProcessName.exe gracefully..."
+    $hasHeadless = $false
     foreach ($p in $procs) {
         try {
             if ($p.MainWindowHandle -ne 0) {
                 $null = $p.CloseMainWindow()
+            } else {
+                $hasHeadless = $true
+                # Headless/console daemons (e.g. aiagent-device.exe) have no main window;
+                # send a soft termination request via taskkill (without /F) before escalating.
+                Write-Host "[install-user]   PID $($p.Id) ($ProcessName.exe) has no main window (headless/console); requesting graceful exit..."
+                $taskkill = Get-Command "taskkill.exe" -ErrorAction SilentlyContinue
+                if ($taskkill) {
+                    & $taskkill.Source /PID $p.Id 2>$null | Out-Null
+                }
             }
         } catch {
-            # Ignore if process already exited or has no window
+            # Ignore if process already exited
         }
     }
 
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $waitSeconds = if ($hasHeadless) { [Math]::Min($TimeoutSeconds, 5) } else { $TimeoutSeconds }
+    $deadline = (Get-Date).AddSeconds($waitSeconds)
     while ((Get-Date) -lt $deadline) {
         $remaining = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
-        if (-not $remaining) { return }
+        if (-not $remaining) {
+            Write-Host "[install-user] $ProcessName.exe exited cleanly."
+            return
+        }
         Start-Sleep -Milliseconds 250
     }
 
     $stillRunning = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
     if ($stillRunning) {
-        Write-Host "[install-user] $ProcessName.exe did not exit within ${TimeoutSeconds}s; terminating..."
+        Write-Host "[install-user] $ProcessName.exe did not exit within ${waitSeconds}s; terminating with Stop-Process -Force..."
         foreach ($p in $stillRunning) {
             try {
                 Stop-Process -Id $p.Id -Force -ErrorAction Stop
@@ -111,7 +125,7 @@ function Stop-UserProcessGracefully {
 Stop-UserProcessGracefully -ProcessName "aiagent" -TimeoutSeconds 10
 Stop-UserProcessGracefully -ProcessName "aiagent-device" -TimeoutSeconds 10
 
-# 4. Prepare install layout while preserving %LOCALAPPDATA%\aiagent journal/enrollment/policy data
+# 4. Prepare install layout while preserving %LOCALAPPDATA%\aiagent\data (journal/enrollment/policy)
 $BinDir = Join-Path $InstallDir "bin"
 $DataDir = Join-Path $InstallDir "data"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -145,8 +159,9 @@ if ($EnableStartup) {
         New-Item -Path $RunKeyPath -Force | Out-Null
     }
     $AgentInstalledExe = Join-Path $BinDir "aiagent-device.exe"
-    Set-ItemProperty -Path $RunKeyPath -Name "AiAgentDeviceService" -Value "`"$AgentInstalledExe`""
-    Write-Host "[install-user] Registered per-user interactive startup entry: HKCU\...\Run\AiAgentDeviceService"
+    $StartupCommand = "`"$AgentInstalledExe`" --mode headless"
+    Set-ItemProperty -Path $RunKeyPath -Name "AiAgentDeviceService" -Value $StartupCommand
+    Write-Host "[install-user] Registered per-user interactive startup entry: HKCU\...\Run\AiAgentDeviceService = $StartupCommand"
 }
 
 # 6. Create per-user Start Menu shortcut if APPDATA is available
@@ -168,7 +183,7 @@ if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
     }
 }
 
-Write-Host "[install-user] Installation/upgrade complete. Existing user data in $InstallDir preserved."
+Write-Host "[install-user] Installation/upgrade complete. Existing user data in $DataDir preserved."
 Write-Host "[install-user] GUI binary   : $(Join-Path $BinDir 'aiagent.exe')"
 Write-Host "[install-user] Agent binary : $(Join-Path $BinDir 'aiagent-device.exe')"
 

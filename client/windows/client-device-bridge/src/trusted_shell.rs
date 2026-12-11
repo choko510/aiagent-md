@@ -66,6 +66,14 @@ pub enum PrivilegedCommand {
         gateway_url: String,
         account_scope: String,
     },
+    StartPairingScoped {
+        gateway_url: String,
+        account_scope: String,
+        bootstrap_token: Option<String>,
+        tenant_id: Option<String>,
+        owner_user_id: Option<String>,
+        server_origin: Option<String>,
+    },
     CompletePairing {
         pairing_id: String,
         confirmation_code: RedactedString,
@@ -97,6 +105,19 @@ pub enum PrivilegedCommand {
         mode: AgentLaunchMode,
         autostart_on_login: bool,
     },
+    ConfigureLifecycleExtended {
+        mode: AgentLaunchMode,
+        autostart_on_login: bool,
+        persist_in_background_on_ui_close: bool,
+        tray_enabled: bool,
+    },
+    UiClosing {
+        ui_instance_id: String,
+        keep_in_tray: bool,
+    },
+    ShutdownService {
+        reason: String,
+    },
     SwitchAccountScope {
         account_scope: String,
     },
@@ -120,6 +141,25 @@ impl PrivilegedCommand {
             } => IpcCommand::StartPairing {
                 gateway_url,
                 account_scope,
+                bootstrap_token: None,
+                tenant_id: None,
+                owner_user_id: None,
+                server_origin: None,
+            },
+            Self::StartPairingScoped {
+                gateway_url,
+                account_scope,
+                bootstrap_token,
+                tenant_id,
+                owner_user_id,
+                server_origin,
+            } => IpcCommand::StartPairing {
+                gateway_url,
+                account_scope,
+                bootstrap_token,
+                tenant_id,
+                owner_user_id,
+                server_origin,
             },
             Self::CompletePairing {
                 pairing_id,
@@ -146,7 +186,28 @@ impl PrivilegedCommand {
             } => IpcCommand::ConfigureLifecycle {
                 mode: LifecycleMode::from(mode),
                 autostart_on_login,
+                persist_in_background_on_ui_close: false,
+                tray_enabled: false,
             },
+            Self::ConfigureLifecycleExtended {
+                mode,
+                autostart_on_login,
+                persist_in_background_on_ui_close,
+                tray_enabled,
+            } => IpcCommand::ConfigureLifecycle {
+                mode: LifecycleMode::from(mode),
+                autostart_on_login,
+                persist_in_background_on_ui_close,
+                tray_enabled,
+            },
+            Self::UiClosing {
+                ui_instance_id,
+                keep_in_tray,
+            } => IpcCommand::UiClosing {
+                ui_instance_id,
+                keep_in_tray,
+            },
+            Self::ShutdownService { reason } => IpcCommand::ShutdownService { reason },
             Self::SwitchAccountScope { account_scope } => {
                 IpcCommand::SwitchAccountScope { account_scope }
             }

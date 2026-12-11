@@ -14,8 +14,8 @@
 use crate::dto::{ScopeBindingKey, ServiceError};
 use crate::service::default_local_scope;
 use crate::store::{
-    enrollment_file_path, load_service_state, save_service_state, validate_ca_pin_sha256,
-    validate_wss_endpoint, PersistedEnrollment, DEFAULT_UNCONNECTED_ENDPOINT,
+    enrollment_file_path, is_unconnected_endpoint, load_service_state, save_service_state,
+    validate_ca_pin_sha256, validate_wss_endpoint, PersistedEnrollment,
 };
 use aiagent_device_core::journal::EffectState;
 use aiagent_device_core::protocol::hex_digest;
@@ -110,7 +110,8 @@ impl ExclusiveMigrationLock {
                 ),
             )
         })?;
-        let _ = restrict_path_owner_only(data_dir, true);
+        restrict_path_owner_only(data_dir, true)
+            .map_err(|e| ServiceError::fatal("MIGRATION_ACL_FAILED", e))?;
 
         let lock_path = data_dir.join(MIGRATION_LOCK_FILENAME);
         let canonical = fs::canonicalize(data_dir)
@@ -159,7 +160,8 @@ impl ExclusiveMigrationLock {
                     format!("failed to open migration lockfile: {e}"),
                 )
             })?;
-        let _ = restrict_path_owner_only(lock_path, false);
+        restrict_path_owner_only(lock_path, false)
+            .map_err(|e| ServiceError::fatal("MIGRATION_ACL_FAILED", e))?;
 
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -195,7 +197,8 @@ impl ExclusiveMigrationLock {
                     format!("exclusive migration lockfile unavailable: {e}"),
                 )
             })?;
-        let _ = restrict_path_owner_only(lock_path, false);
+        restrict_path_owner_only(lock_path, false)
+            .map_err(|e| ServiceError::fatal("MIGRATION_ACL_FAILED", e))?;
 
         Ok(Self {
             canonical_path,
@@ -302,7 +305,8 @@ fn write_migration_state_atomic(
             )
         })?;
     }
-    let _ = restrict_path_owner_only(&tmp_path, false);
+    restrict_path_owner_only(&tmp_path, false)
+        .map_err(|e| ServiceError::fatal("MIGRATION_ACL_FAILED", e))?;
     fs::rename(&tmp_path, &marker_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         ServiceError::fatal(
@@ -310,7 +314,8 @@ fn write_migration_state_atomic(
             format!("failed to atomically replace migration-state.json: {e}"),
         )
     })?;
-    let _ = restrict_path_owner_only(&marker_path, false);
+    restrict_path_owner_only(&marker_path, false)
+        .map_err(|e| ServiceError::fatal("MIGRATION_ACL_FAILED", e))?;
     Ok(())
 }
 
@@ -606,7 +611,7 @@ impl DataMigrator {
         merged_state.control.paused = preserved_paused;
 
         if let Some(ref enr) = parsed_enrollment {
-            if merged_state.connection.server_endpoint == DEFAULT_UNCONNECTED_ENDPOINT {
+            if is_unconnected_endpoint(&merged_state.connection.server_endpoint) {
                 merged_state.connection.server_endpoint = enr.connect_url.clone();
             }
             if merged_state.connection.ca_pin_sha256.is_none() {
@@ -647,11 +652,12 @@ impl DataMigrator {
                         audit.push(
                             "DATA_MIGRATION_V1: monotonic control state preserved".to_owned(),
                         );
-                        let _ = j.save_control(&ControlRecord {
+                        j.save_control(&ControlRecord {
                             stopped: preserved_stopped,
                             revoked: preserved_revoked,
                             audit,
-                        });
+                        })
+                        .map_err(|e| ServiceError::fatal("MIGRATION_CONTROL_PERSIST_FAILED", e))?;
                     }
                 }
             }

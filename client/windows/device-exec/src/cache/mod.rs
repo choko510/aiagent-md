@@ -160,16 +160,18 @@ struct ContentLru {
     next_gen: u64,
     total_bytes: usize,
     max_bytes: usize,
+    max_entries: usize,
 }
 
 impl ContentLru {
-    fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             next_gen: 0,
             total_bytes: 0,
             max_bytes,
+            max_entries,
         }
     }
 
@@ -228,7 +230,9 @@ impl ContentLru {
             .len()
             .saturating_mul(MAX_CLOCK_REF as usize + 1)
             .saturating_add(4);
-        while self.total_bytes.saturating_add(cost) > self.max_bytes {
+        while self.total_bytes.saturating_add(cost) > self.max_bytes
+            || (self.max_entries > 0 && self.map.len() >= self.max_entries)
+        {
             if spins >= max_spins {
                 break;
             }
@@ -320,6 +324,8 @@ pub struct CacheStats {
 pub struct ScopedWorkspaceCache {
     enabled: AtomicBool,
     max_bytes: usize,
+    max_entries: usize,
+    watch_filesystem: bool,
     shards: Vec<CacheShard>,
     watchers: RwLock<HashMap<CacheScopeKey, Arc<DirWatcher>>>,
     inflight: Mutex<HashMap<InflightKey, Arc<InflightSlot>>>,
@@ -333,23 +339,45 @@ pub struct ScopedWorkspaceCache {
 
 impl ScopedWorkspaceCache {
     pub fn new(enabled: bool, max_bytes: usize) -> Arc<Self> {
+        Self::with_limits(
+            enabled,
+            max_bytes,
+            crate::config::DEFAULT_MAX_CACHE_ENTRIES,
+            true,
+        )
+    }
+
+    pub fn with_limits(
+        enabled: bool,
+        max_bytes: usize,
+        max_entries: usize,
+        watch_filesystem: bool,
+    ) -> Arc<Self> {
         let cap = if enabled {
             max_bytes.min(crate::config::HARD_MAX_CACHE_BYTES)
         } else {
             0
         };
+        let entry_cap = if enabled {
+            max_entries.clamp(1, crate::config::HARD_MAX_CACHE_ENTRIES)
+        } else {
+            0
+        };
         let per_shard = (cap / CACHE_SHARD_COUNT).max(if cap > 0 { 4096 } else { 0 });
+        let per_shard_entries = (entry_cap / CACHE_SHARD_COUNT).max(usize::from(entry_cap > 0));
         let mut shards = Vec::with_capacity(CACHE_SHARD_COUNT);
         for _ in 0..CACHE_SHARD_COUNT {
             shards.push(CacheShard {
-                lru: RwLock::new(ContentLru::new(per_shard)),
+                lru: RwLock::new(ContentLru::new(per_shard, per_shard_entries)),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
             });
         }
         Arc::new(Self {
-            enabled: AtomicBool::new(enabled && cap > 0),
+            enabled: AtomicBool::new(enabled && cap > 0 && entry_cap > 0),
             max_bytes: cap,
+            max_entries: entry_cap,
+            watch_filesystem,
             shards,
             watchers: RwLock::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
@@ -364,6 +392,14 @@ impl ScopedWorkspaceCache {
 
     pub fn default_64mib() -> Arc<Self> {
         Self::new(true, DEFAULT_MAX_CACHE_BYTES)
+    }
+
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    pub fn watch_filesystem(&self) -> bool {
+        self.watch_filesystem
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -530,7 +566,7 @@ impl ScopedWorkspaceCache {
         scope: CacheScopeKey,
         fence: WorkspacePathFence,
     ) -> ScopedCacheProvider {
-        if self.is_enabled() {
+        if self.is_enabled() && self.watch_filesystem {
             let _ = self.ensure_watcher(&scope, fence.root());
         }
         ScopedCacheProvider {

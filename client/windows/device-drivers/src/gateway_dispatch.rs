@@ -509,12 +509,25 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
         cache_enabled: bool,
         max_cache_bytes: Option<usize>,
     ) {
-        self.context.build_workspace = workspace;
-        self.context.config.native_exec.enabled = enabled;
-        self.context.config.native_exec.cache_enabled = cache_enabled;
+        let mut next = self.context.config.native_exec.clone();
+        next.enabled = enabled;
+        next.cache_enabled = cache_enabled;
         if let Some(cap) = max_cache_bytes {
-            self.context.config.native_exec.max_cache_bytes = cap;
+            next.max_cache_bytes = cap;
         }
+        self.update_native_exec_config_full(next, workspace);
+    }
+
+    /// Updates the complete `NativeExecConfig` and permitted workspace root on the live runtime
+    /// context, invalidating and rebuilding the scoped workspace cache on every change.
+    pub fn update_native_exec_config_full(
+        &mut self,
+        config: aiagent_device_exec::NativeExecConfig,
+        workspace: Option<TrustedProjectRoot>,
+    ) {
+        self.context.workspace_cache.invalidate_all();
+        self.context.build_workspace = workspace;
+        self.context.config.native_exec = config;
         self.context.rebuild_workspace_cache();
         self.control
             .swap_cache(Arc::clone(&self.context.workspace_cache));

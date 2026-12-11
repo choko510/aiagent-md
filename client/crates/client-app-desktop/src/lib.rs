@@ -14,12 +14,15 @@ pub mod shell;
 pub mod state;
 pub mod studio_panel;
 pub mod virtualizer;
+#[cfg(target_os = "windows")]
+pub mod windows_tray;
 pub mod workspace_links;
 
 pub use cli::{BenchMode, CliConfig, EXPERIMENTAL_BADGE_TEXT, READ_ONLY_APPROVAL_NOTICE};
 pub use device_panel::{
-    DesktopAgentLaunchMode, DevicePanelAction, DevicePanelState, DeviceSubTab,
-    LEGACY_CONTROL_PARITY_TABLE, LocalStopStatus, RemoteDevicesViewModel, UiLocale,
+    DesktopAgentLaunchMode, DesktopRuntimeLifecycleState, DevicePanelAction, DevicePanelState,
+    DeviceSubTab, LEGACY_CONTROL_PARITY_TABLE, LocalStopStatus, RemoteDevicesViewModel, UiLocale,
+    origins_match_server_and_gateway,
 };
 pub use shell::{
     DesktopShellRenderTelemetry, render_trusted_desktop_shell_bar,

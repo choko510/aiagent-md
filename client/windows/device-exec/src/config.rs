@@ -11,6 +11,10 @@ use tokio::sync::Notify;
 pub const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Hard ceiling for in-memory workspace cache size (256 MiB).
 pub const HARD_MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Default maximum cached entries across all shards.
+pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 1024;
+/// Hard ceiling for maximum cached entries across all shards.
+pub const HARD_MAX_CACHE_ENTRIES: usize = 16_384;
 /// Default maximum stdout/stderr bytes captured per external process stream (64 KiB).
 pub const DEFAULT_PROCESS_OUTPUT_BYTES: usize = 64 * 1024;
 /// Default maximum bytes returned by a single typed native read operation (256 KiB).
@@ -24,15 +28,33 @@ pub const HARD_MAX_CONCURRENCY: usize = 16;
 
 /// Configuration for the native device execution engine.
 /// Defaults to `enabled: false` (fail-closed) so no new execution surface is active by default.
+fn default_max_cache_entries() -> usize {
+    DEFAULT_MAX_CACHE_ENTRIES
+}
+
+fn default_watch_filesystem() -> bool {
+    true
+}
+
+fn default_encoding_mode() -> String {
+    "auto".to_owned()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeExecConfig {
     pub enabled: bool,
     pub cache_enabled: bool,
     pub max_cache_bytes: usize,
+    #[serde(default = "default_max_cache_entries")]
+    pub max_cache_entries: usize,
+    #[serde(default = "default_watch_filesystem")]
+    pub watch_filesystem: bool,
     pub max_concurrency: usize,
     pub default_timeout_ms: u64,
     pub max_output_bytes: usize,
+    #[serde(default = "default_encoding_mode")]
+    pub encoding_mode: String,
 }
 
 impl Default for NativeExecConfig {
@@ -41,9 +63,12 @@ impl Default for NativeExecConfig {
             enabled: false,
             cache_enabled: true,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
+            max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
+            watch_filesystem: true,
             max_concurrency: 4,
             default_timeout_ms: DEFAULT_TIMEOUT_MS,
             max_output_bytes: DEFAULT_NATIVE_OUTPUT_BYTES,
+            encoding_mode: default_encoding_mode(),
         }
     }
 }
@@ -65,6 +90,13 @@ impl NativeExecConfig {
             return 0;
         }
         self.max_cache_bytes.min(HARD_MAX_CACHE_BYTES)
+    }
+
+    pub fn effective_max_cache_entries(&self) -> usize {
+        if !self.cache_enabled {
+            return 0;
+        }
+        self.max_cache_entries.clamp(1, HARD_MAX_CACHE_ENTRIES)
     }
 
     pub fn effective_max_concurrency(&self) -> usize {

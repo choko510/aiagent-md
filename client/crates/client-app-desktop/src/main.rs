@@ -87,6 +87,12 @@ impl eframe::App for ExperimentalDesktopApp {
             tracker.record_frame_start(start);
         }
 
+        // Poll Windows tray actions (no-op on non-Windows) and handle window close interception (R11-06).
+        self.state.poll_windows_tray_actions(ui.ctx());
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            let _intercepted = self.state.handle_window_close_requested(ui.ctx());
+        }
+
         if self.cli.bench_mode == BenchMode::Scroll10k && bench_active {
             let total_h = self.state.virtualizer.total_height();
             let step = self.bench.as_ref().map_or(0, |t| t.scroll_step);
@@ -164,6 +170,10 @@ impl eframe::App for ExperimentalDesktopApp {
         {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.state.shutdown_on_exit();
     }
 }
 

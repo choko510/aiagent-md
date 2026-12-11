@@ -58,6 +58,7 @@ pub struct WssEndpointConfig {
     pub connect_url: String,
     pub pair_url: Option<String>,
     pub ca_pin_sha256: Option<String>,
+    pub auto_reconnect: bool,
     pub heartbeat_interval: Duration,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
@@ -73,6 +74,7 @@ impl WssEndpointConfig {
             connect_url: trimmed,
             pair_url: None,
             ca_pin_sha256: None,
+            auto_reconnect: true,
             heartbeat_interval: Duration::from_secs(5),
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(30),
@@ -86,6 +88,11 @@ impl WssEndpointConfig {
             .map_err(|_| "INVALID_WSS_PAIR_ENDPOINT")?;
         self.pair_url = Some(trimmed);
         Ok(self)
+    }
+
+    pub fn with_auto_reconnect(mut self, auto_reconnect: bool) -> Self {
+        self.auto_reconnect = auto_reconnect;
+        self
     }
 
     pub fn with_ca_pin_sha256(mut self, pin: Option<String>) -> Result<Self, &'static str> {
@@ -510,6 +517,13 @@ impl GatewayWssRuntime {
                             epoch,
                             reason: format!("IDENTITY_LOAD_FAILED:{err}"),
                         });
+                        if !endpoint.auto_reconnect {
+                            observer(WssRuntimeEvent::Stopped {
+                                epoch,
+                                reason: "AUTO_RECONNECT_DISABLED".to_string(),
+                            });
+                            break;
+                        }
                         if !sleep_backoff(
                             epoch,
                             &mut attempt,
@@ -532,6 +546,13 @@ impl GatewayWssRuntime {
                     Ok(s) => s,
                     Err(err) => {
                         observer(WssRuntimeEvent::Disconnected { epoch, reason: err });
+                        if !endpoint.auto_reconnect {
+                            observer(WssRuntimeEvent::Stopped {
+                                epoch,
+                                reason: "AUTO_RECONNECT_DISABLED".to_string(),
+                            });
+                            break;
+                        }
                         if !sleep_backoff(
                             epoch,
                             &mut attempt,
@@ -557,6 +578,13 @@ impl GatewayWssRuntime {
                             epoch,
                             reason: format!("SESSION_AUTH_FAILED:{err:?}"),
                         });
+                        if !endpoint.auto_reconnect {
+                            observer(WssRuntimeEvent::Stopped {
+                                epoch,
+                                reason: "AUTO_RECONNECT_DISABLED".to_string(),
+                            });
+                            break;
+                        }
                         if !sleep_backoff(
                             epoch,
                             &mut attempt,
@@ -581,6 +609,13 @@ impl GatewayWssRuntime {
                         epoch,
                         reason: format!("INITIAL_HEARTBEAT_FAILED:{err:?}"),
                     });
+                    if !endpoint.auto_reconnect {
+                        observer(WssRuntimeEvent::Stopped {
+                            epoch,
+                            reason: "AUTO_RECONNECT_DISABLED".to_string(),
+                        });
+                        break;
+                    }
                     if !sleep_backoff(
                         epoch,
                         &mut attempt,
@@ -636,6 +671,13 @@ impl GatewayWssRuntime {
                         epoch,
                         reason: format!("CAPABILITY_UPDATE_FAILED:{err:?}"),
                     });
+                    if !endpoint.auto_reconnect {
+                        observer(WssRuntimeEvent::Stopped {
+                            epoch,
+                            reason: "AUTO_RECONNECT_DISABLED".to_string(),
+                        });
+                        break;
+                    }
                     if !sleep_backoff(
                         epoch,
                         &mut attempt,

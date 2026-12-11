@@ -24,26 +24,38 @@ function Stop-UserProcessGracefully {
     if (-not $procs) { return }
 
     Write-Host "[uninstall-user] Stopping running $ProcessName.exe gracefully..."
+    $hasHeadless = $false
     foreach ($p in $procs) {
         try {
             if ($p.MainWindowHandle -ne 0) {
                 $null = $p.CloseMainWindow()
+            } else {
+                $hasHeadless = $true
+                Write-Host "[uninstall-user]   PID $($p.Id) ($ProcessName.exe) has no main window (headless/console); requesting graceful exit..."
+                $taskkill = Get-Command "taskkill.exe" -ErrorAction SilentlyContinue
+                if ($taskkill) {
+                    & $taskkill.Source /PID $p.Id 2>$null | Out-Null
+                }
             }
         } catch {
-            # Process already exited or has no main window
+            # Process already exited
         }
     }
 
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $waitSeconds = if ($hasHeadless) { [Math]::Min($TimeoutSeconds, 5) } else { $TimeoutSeconds }
+    $deadline = (Get-Date).AddSeconds($waitSeconds)
     while ((Get-Date) -lt $deadline) {
         $remaining = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
-        if (-not $remaining) { return }
+        if (-not $remaining) {
+            Write-Host "[uninstall-user] $ProcessName.exe exited cleanly."
+            return
+        }
         Start-Sleep -Milliseconds 250
     }
 
     $stillRunning = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
     if ($stillRunning) {
-        Write-Host "[uninstall-user] $ProcessName.exe did not exit within ${TimeoutSeconds}s; terminating..."
+        Write-Host "[uninstall-user] $ProcessName.exe did not exit within ${waitSeconds}s; terminating with Stop-Process -Force..."
         foreach ($p in $stillRunning) {
             try {
                 Stop-Process -Id $p.Id -Force -ErrorAction Stop
@@ -58,7 +70,7 @@ function Stop-UserProcessGracefully {
 Stop-UserProcessGracefully -ProcessName "aiagent" -TimeoutSeconds 10
 Stop-UserProcessGracefully -ProcessName "aiagent-device" -TimeoutSeconds 10
 
-# 2. Remove optional HKCU Run startup entries
+# 2. Remove optional HKCU Run startup entries (both legacy AiAgentDesktop and AiAgentDeviceService)
 $RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 if (Test-Path $RunKeyPath) {
     foreach ($valName in @("AiAgentDesktop", "AiAgentDeviceService")) {
@@ -82,8 +94,23 @@ if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
 # 4. Remove binaries and package metadata (preserve user data unless -PurgeData is passed)
 if ($PurgeData) {
     if (Test-Path $InstallDir) {
+        # Ensure current working directory is outside $InstallDir so Windows does not hold a directory lock
+        # when uninstall-user.ps1 -PurgeData is invoked from inside $InstallDir.
+        $ResolvedInstall = (Resolve-Path -Path $InstallDir).Path.TrimEnd('\', '/')
+        $CurrentLoc = (Get-Location).Path.TrimEnd('\', '/')
+        if ($CurrentLoc.Equals($ResolvedInstall, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $CurrentLoc.StartsWith("$ResolvedInstall\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $SafeDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path $env:TEMP)) {
+                $env:TEMP
+            } else {
+                Split-Path -Parent $ResolvedInstall
+            }
+            if (-not [string]::IsNullOrWhiteSpace($SafeDir) -and (Test-Path $SafeDir)) {
+                Set-Location -Path $SafeDir
+            }
+        }
         Write-Host "[uninstall-user] -PurgeData specified: removing binaries AND user data under $InstallDir..."
-        Remove-Item -Path $InstallDir -Recurse -Force
+        Remove-Item -Path $ResolvedInstall -Recurse -Force
     }
     Write-Host "[uninstall-user] Complete uninstall (including user data purge) finished."
 } else {
@@ -106,6 +133,6 @@ if ($PurgeData) {
             Remove-Item -Path $p -Force
         }
     }
-    Write-Host "[uninstall-user] Binaries removed. User journal/enrollment/policy data preserved under $InstallDir."
+    Write-Host "[uninstall-user] Binaries removed. User journal/enrollment/policy data preserved under $(Join-Path $InstallDir 'data')."
     Write-Host "[uninstall-user] Pass -PurgeData to also remove all local user data."
 }
