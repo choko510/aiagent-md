@@ -1198,12 +1198,12 @@ def main() -> int:
             for token_kv in line.split():
                 if "=" in token_kv:
                     k, v = token_kv.split("=", 1)
-                    if k in ("tenant_id", "user_id", "workspace_id", "token"):
+                    if k in ("tenant", "tenant_id", "user", "user_id", "workspace", "workspace_id", "token"):
                         tenant_info[k] = v.strip()
         tenant_mapped = {
-            "tenantId": tenant_info["tenant_id"],
-            "userId": tenant_info["user_id"],
-            "workspaceId": tenant_info["workspace_id"],
+            "tenantId": tenant_info.get("tenant") or tenant_info["tenant_id"],
+            "userId": tenant_info.get("user") or tenant_info["user_id"],
+            "workspaceId": tenant_info.get("workspace") or tenant_info["workspace_id"],
             "token": tenant_info["token"],
         }
 
