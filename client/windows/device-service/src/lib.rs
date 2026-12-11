@@ -22,7 +22,8 @@ pub mod supervisor;
 pub use dto::{
     ensure_debug_only_feature_allowed, guard_release_only_feature, AuditQueryFilter,
     AuditQueryResult, DevicePermissions, DeviceSnapshot, JournalEntryDto, LocalPolicyInput,
-    NativeExecConfigInput, PairingChallengeDto, PairingStartRequest, ScopeBindingKey, ServiceError,
+    NativeExecConfigInput, PairingChallengeDto, PairingStartRequest, ProfileBoundEnrollmentPlan,
+    QrPairingBundle, ScopeBindingKey, ServiceError,
     SessionBootstrapDto, StartupPreferences, TargetWindowDto,
 };
 pub use ipc_server::{parse_ipc_account_scope, DeviceIpcServer};

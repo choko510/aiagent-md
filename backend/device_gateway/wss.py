@@ -1,10 +1,11 @@
-"""Direct-TLS device connection candidate. No Tool dispatch or production routing."""
+"""Authenticated Device Gateway WSS handler (Direct TLS or verified trusted L7 edge hop)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import importlib.resources
+import ipaddress
 import json
 import logging
 import ssl
@@ -19,6 +20,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from .connections import ConnectionChannel, ConnectionRejected, ConnectionService
+from .gates import IpNetwork, emit_audit_log, parse_trusted_proxy_cidrs
 from .pairing import PairingRejected, PairingService
 
 MAX_BYTES = 8192
@@ -354,17 +356,61 @@ class DeviceWss:
         dispatcher: DeviceDispatcherPort | None = None,
         require_signed_receipt: bool = False,
         recv_timeout_s: float = 15.0,
+        trusted_edge_proxy: bool = False,
+        trusted_proxy_cidrs: str | list[str] | tuple[str, ...] = (),
     ) -> None:
         if type(max_connections) is not int or not 1 <= max_connections <= 256:
             raise ValueError("invalid connection limit")
         if not 1.0 <= float(recv_timeout_s) <= 120.0:
             raise ValueError("invalid recv timeout")
+        networks: tuple[IpNetwork, ...] = parse_trusted_proxy_cidrs(trusted_proxy_cidrs)
+        if trusted_edge_proxy and not networks:
+            raise ValueError("trusted_edge_proxy requires non-empty valid trusted_proxy_cidrs")
         self._service = service
         self._pairing = pairing
         self._dispatcher = dispatcher
         self._require_signed_receipt = require_signed_receipt
         self._recv_timeout_s = float(recv_timeout_s)
+        self._trusted_edge_proxy = bool(trusted_edge_proxy)
+        self._trusted_proxy_networks = networks
         self._slots = asyncio.Semaphore(max_connections)
+
+    def _is_transport_authenticated(self, socket: ServerConnection) -> tuple[bool, str]:
+        """Verify either direct TLS or an explicitly trusted L7 edge proxy hop."""
+        if socket.transport is not None and socket.transport.get_extra_info("ssl_object") is not None:
+            return True, "direct_tls"
+        if not self._trusted_edge_proxy or not self._trusted_proxy_networks:
+            return False, "TLS_REQUIRED"
+        if socket.request is None:
+            return False, "MISSING_REQUEST_HEADERS"
+        peer = getattr(socket, "remote_address", None)
+        if peer is None and socket.transport is not None:
+            peer = socket.transport.get_extra_info("peername")
+        peer_host = peer[0] if isinstance(peer, (tuple, list)) and peer else None
+        if not isinstance(peer_host, str) or not peer_host:
+            return False, "UNTRUSTED_PROXY_PEER"
+        try:
+            addr = ipaddress.ip_address(peer_host)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+        except ValueError:
+            return False, "UNTRUSTED_PROXY_PEER"
+        if not any(addr in net for net in self._trusted_proxy_networks):
+            return False, "UNTRUSTED_PROXY_PEER"
+        headers = socket.request.headers
+        raw_protos: list[str] = []
+        get_all = getattr(headers, "get_all", None)
+        if callable(get_all):
+            raw_protos = [str(v) for v in get_all("X-Forwarded-Proto")]
+        else:
+            val = headers.get("X-Forwarded-Proto")
+            if val is not None:
+                raw_protos = [str(val)]
+        # Flatten comma-separated values and require strictly "https"
+        proto_tokens = [tok.strip().lower() for item in raw_protos for tok in item.split(",") if tok.strip()]
+        if len(proto_tokens) != 1 or proto_tokens[0] != "https":
+            return False, "INVALID_FORWARDED_PROTO"
+        return True, "trusted_edge_proxy"
 
     async def _pair(self, socket: ServerConnection) -> None:
         if self._pairing is None:
@@ -424,11 +470,18 @@ class DeviceWss:
         wss_channel: DeviceWssChannel | None = None
         db_bound = False
         try:
+            transport_ok, transport_mode = self._is_transport_authenticated(socket)
             if (
-                socket.transport.get_extra_info("ssl_object") is None
+                not transport_ok
                 or socket.subprotocol != "aiagent-device.v1"
                 or socket.request is None
             ):
+                emit_audit_log(
+                    _LOGGER,
+                    "device_wss_transport_rejected",
+                    level=logging.WARNING,
+                    reason=transport_mode if not transport_ok else "INVALID_SUBPROTOCOL_OR_REQUEST",
+                )
                 raise InvalidFrame()
             if socket.request.path == "/v1/device/pair":
                 await self._pair(socket)
@@ -463,6 +516,15 @@ class DeviceWss:
                     "generation": str(session.generation),
                     "expiresMs": str(session.expires_ms),
                 },
+            )
+            emit_audit_log(
+                _LOGGER,
+                "device_wss_authenticated",
+                tenant_id=tenant,
+                owner_user_id=owner,
+                identity_id=str(identity),
+                generation=session.generation,
+                transport_mode=transport_mode,
             )
             sequence = 0
             if self._dispatcher is None:

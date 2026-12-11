@@ -22,7 +22,11 @@ from aiagent_core import config
 from aiagent_core.audit import record_audit
 from aiagent_core.commands import Scope
 from aiagent_domain import uuid7
-from aiagent_gateways.device_executor import device_gateway_wired, device_real_drivers_enabled
+from aiagent_gateways.device_executor import (
+    device_gateway_wired,
+    device_real_drivers_enabled,
+    evaluate_device_production_gates,
+)
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -193,27 +197,68 @@ def build_device_router(
 
     def _require_non_production_management() -> None:
         if config.profile() == "production":
-            raise HTTPException(503, detail={"error": "DEVICE_MANAGEMENT_DISABLED_IN_PRODUCTION"})
+            gate_status = evaluate_device_production_gates(profile="production")
+            if not gate_status.device_enabled:
+                raise HTTPException(
+                    503,
+                    detail={
+                        "error": "DEVICE_MANAGEMENT_DISABLED_IN_PRODUCTION",
+                        "remainingGates": list(gate_status.remaining_gates),
+                    },
+                )
+            if not gate_status.allowed:
+                raise HTTPException(
+                    503,
+                    detail={
+                        "error": "DEVICE_PRODUCTION_GATES_UNMET",
+                        "remainingGates": list(gate_status.remaining_gates),
+                    },
+                )
 
     @router.get("/capabilities")
     def device_capabilities(_: S) -> dict[str, Any]:
         prof = config.profile()
+        gate_status = evaluate_device_production_gates(profile=prof)
         flag_ok, flag_reason = device_real_drivers_enabled(profile=prof)
         wired = device_gateway_wired()
-        enabled = bool(flag_ok and wired)
-        reason = "ok" if enabled else (flag_reason if not flag_ok else "DEVICE_REAL_DRIVERS_UNWIRED")
-        state = "READY_DEV" if enabled else ("UNWIRED" if flag_ok and not wired else "DISABLED")
+        if prof == "production":
+            enabled = bool(gate_status.allowed and wired)
+            management_available = bool(gate_status.allowed)
+            production_ready = enabled
+            if enabled:
+                reason = "ok"
+                state = "READY_PRODUCTION"
+            elif not gate_status.device_enabled:
+                reason = "DEVICE_PRODUCTION_DISABLED"
+                state = "DISABLED"
+            elif not gate_status.allowed:
+                reason = "DEVICE_PRODUCTION_GATES_UNMET"
+                state = "GATES_UNMET"
+            else:
+                reason = "DEVICE_REAL_DRIVERS_UNWIRED"
+                state = "UNWIRED"
+            real_drivers_wired = enabled
+        else:
+            enabled = bool(flag_ok and wired)
+            management_available = True
+            production_ready = False
+            reason = "ok" if enabled else (flag_reason if not flag_ok else "DEVICE_REAL_DRIVERS_UNWIRED")
+            state = "READY_DEV" if enabled else ("UNWIRED" if flag_ok and not wired else "DISABLED")
+            real_drivers_wired = bool(wired)
         return {
             "state": state,
             "enabled": enabled,
             "reason": reason,
+            "deviceEnabled": gate_status.device_enabled,
             "realDriversFlagEnabled": flag_ok,
-            "managementAvailable": prof != "production",
+            "managementAvailable": management_available,
             "profile": prof,
             "realDriversDefaultOff": True,
-            "realDriversWired": bool(wired and prof != "production"),
+            "realDriversWired": real_drivers_wired,
             "mode": "live_relay" if enabled else "foundation_disabled",
-            "productionReady": False,
+            "productionReady": production_ready,
+            "productionGates": gate_status.to_capabilities_dict(),
+            "remainingGates": list(gate_status.remaining_gates),
         }
 
     @router.get("")

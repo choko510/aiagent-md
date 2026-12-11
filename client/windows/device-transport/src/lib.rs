@@ -272,12 +272,13 @@ impl ServerVerifiedSocket {
         Self::connect_with_pin(endpoint, None).await
     }
 
-    /// Production WebPKI connection with optional SHA-256 DER/SPKI certificate pin enforcement.
+    /// Production connection trusting both bundled `webpki-roots` and OS native root CAs,
+    /// with optional SHA-256 DER/SPKI certificate pin enforcement.
     pub async fn connect_with_pin(
         endpoint: &str,
         ca_pin_sha256: Option<&str>,
     ) -> Result<Self, TransportError> {
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let roots = load_native_and_webpki_roots();
         Self::connect_with_roots_and_pin(endpoint, roots, ca_pin_sha256).await
     }
 
@@ -472,6 +473,139 @@ impl ServerVerifiedSocket {
             let _ = timeout(IO_TIMEOUT, stream.close(None)).await;
         }
     }
+}
+
+
+fn decode_base64_pem_body(body: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let cleaned: Vec<u8> = body
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Extracts X.509 DER certificates from a PEM-encoded bundle.
+pub fn load_pem_certificates(pem_bytes: &[u8]) -> Vec<CertificateDer<'static>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let text = String::from_utf8_lossy(pem_bytes);
+    let mut certs = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start_idx) = rest.find(BEGIN) {
+        let after_begin = &rest[start_idx + BEGIN.len()..];
+        let Some(end_idx) = after_begin.find(END) else {
+            break;
+        };
+        let body = &after_begin[..end_idx];
+        if let Some(der) = decode_base64_pem_body(body) {
+            certs.push(CertificateDer::from(der));
+        }
+        rest = &after_begin[end_idx + END.len()..];
+    }
+    certs
+}
+
+/// Loads OS native root CA certificates without ever weakening TLS verification.
+pub fn load_os_native_root_certs() -> Vec<CertificateDer<'static>> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW, CERT_CONTEXT,
+        };
+        let mut certs = Vec::new();
+        let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+        unsafe {
+            let store = CertOpenSystemStoreW(0, store_name.as_ptr());
+            if !store.is_null() {
+                let mut prev: *const CERT_CONTEXT = std::ptr::null();
+                loop {
+                    let ctx = CertEnumCertificatesInStore(store, prev);
+                    if ctx.is_null() {
+                        break;
+                    }
+                    let encoded = std::slice::from_raw_parts(
+                        (*ctx).pbCertEncoded,
+                        (*ctx).cbCertEncoded as usize,
+                    );
+                    if !encoded.is_empty() {
+                        certs.push(CertificateDer::from(encoded.to_vec()));
+                    }
+                    prev = ctx;
+                }
+                let _ = CertCloseStore(store, 0);
+            }
+        }
+        certs
+    }
+    #[cfg(unix)]
+    {
+        let mut candidate_paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(env_path) = std::env::var("SSL_CERT_FILE") {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                candidate_paths.push(std::path::PathBuf::from(trimmed));
+            }
+        }
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/ca-bundle.pem",
+        ] {
+            candidate_paths.push(std::path::PathBuf::from(path));
+        }
+        for path in candidate_paths {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let parsed = load_pem_certificates(&bytes);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        Vec::new()
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        Vec::new()
+    }
+}
+
+/// Builds a production `RootCertStore` combining `webpki-roots` and OS native root CAs.
+pub fn load_native_and_webpki_roots() -> RootCertStore {
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in load_os_native_root_certs() {
+        let _ = roots.add(cert);
+    }
+    roots
 }
 
 fn validate_endpoint(input: &str) -> Result<Url, TransportError> {
@@ -815,5 +949,22 @@ mod tests {
             Some("after-idle")
         );
         socket.close().await;
+    }
+
+    #[test]
+    fn native_and_webpki_root_store_loads_webpki_and_parses_pem_bundle() {
+        let roots = load_native_and_webpki_roots();
+        assert!(roots.len() >= webpki_roots::TLS_SERVER_ROOTS.len());
+
+        let rcgen::CertifiedKey { cert, .. } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem_str = cert.pem();
+        let parsed = load_pem_certificates(pem_str.as_bytes());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].as_ref(), cert.der().as_ref());
+        assert_eq!(
+            spki_sha256(parsed[0].as_ref()),
+            spki_sha256(cert.der().as_ref())
+        );
     }
 }

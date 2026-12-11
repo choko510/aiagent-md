@@ -77,6 +77,7 @@ pub struct GatewayControlHandle {
     online: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     user_paused: Arc<AtomicBool>,
+    state_notify: Arc<tokio::sync::Notify>,
 }
 
 impl GatewayControlHandle {
@@ -89,7 +90,14 @@ impl GatewayControlHandle {
             online: Arc::new(AtomicBool::new(status.online)),
             paused: Arc::new(AtomicBool::new(status.paused)),
             user_paused: Arc::new(AtomicBool::new(status.paused)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Returns the shared `tokio::sync::Notify` triggered on control state transitions
+    /// (stop, revoke, disconnect, pause) so the WSS runtime wakes immediately without idle polling.
+    pub fn state_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.state_notify)
     }
 
     /// Immediately cancels any in-flight native execution, purges the active workspace cache,
@@ -103,6 +111,7 @@ impl GatewayControlHandle {
         if let Ok(cache) = self.live_cache.lock() {
             cache.invalidate_all();
         }
+        self.state_notify.notify_waiters();
     }
 
     /// Immediately cancels any in-flight native execution, purges the active workspace cache,
@@ -118,6 +127,7 @@ impl GatewayControlHandle {
         if let Ok(cache) = self.live_cache.lock() {
             cache.invalidate_all();
         }
+        self.state_notify.notify_waiters();
     }
 
     /// Immediately cancels any in-flight native execution, purges the active workspace cache,
@@ -131,6 +141,7 @@ impl GatewayControlHandle {
         if let Ok(cache) = self.live_cache.lock() {
             cache.invalidate_all();
         }
+        self.state_notify.notify_waiters();
     }
 
     /// Updates the live pause flag; pausing immediately cancels in-flight native work
@@ -155,6 +166,7 @@ impl GatewayControlHandle {
                 self.paused.store(false, Ordering::SeqCst);
             }
         }
+        self.state_notify.notify_waiters();
     }
 
     /// Atomically swaps in a fresh `CancelToken` and clears `paused` only if the handle

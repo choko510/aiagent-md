@@ -15,6 +15,7 @@ use aiagent_device_transport::{
     parse_ca_pin_sha256, validate_explicit_wss_endpoint, ServerVerifiedSocket,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +25,7 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-const POLL_TICK: Duration = Duration::from_millis(100);
+const MIN_BACKOFF: Duration = Duration::from_millis(50);
 /// Hard upper bound on concurrent in-flight DISPATCH execution workers per WSS session.
 pub const MAX_INFLIGHT_DISPATCHES: usize = 4;
 const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -50,6 +51,38 @@ fn now_ms() -> u64 {
             .unwrap_or(0),
     )
     .unwrap_or(0)
+}
+
+/// Computes bounded equal-jitter backoff (`[base/2, base]` clamped to `[50ms, max_backoff]`)
+/// to prevent thundering-herd reconnect storms on gateway restart.
+pub fn compute_jittered_backoff(base: Duration, max_backoff: Duration, entropy: u64) -> Duration {
+    let ceiling = max_backoff.max(MIN_BACKOFF);
+    let clamped = base.clamp(MIN_BACKOFF, ceiling);
+    let total_ms = u64::try_from(clamped.as_millis()).unwrap_or(u64::MAX);
+    let half_ms = total_ms / 2;
+    let spread = total_ms.saturating_sub(half_ms);
+    let jitter_ms = if spread == 0 {
+        0
+    } else {
+        entropy % (spread.saturating_add(1))
+    };
+    Duration::from_millis(half_ms.saturating_add(jitter_ms)).clamp(MIN_BACKOFF, ceiling)
+}
+
+fn backoff_entropy(epoch: u64, attempt: u32) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(epoch.to_le_bytes());
+    hasher.update(attempt.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 /// Endpoint and timing configuration for the authenticated WSS device connection.
@@ -709,8 +742,14 @@ impl GatewayWssRuntime {
                 let (worker_done_tx, mut worker_done_rx) =
                     mpsc::channel::<WorkerCompletion>(MAX_INFLIGHT_DISPATCHES * 2);
                 let mut inflight_guard = InflightCleanupGuard::new(Arc::clone(&handler));
+                let control_notify = control_for_task.state_notify();
 
                 loop {
+                    // Register Notify waiter BEFORE checking atomic control flags to avoid missed wakeups.
+                    let state_notified = control_notify.notified();
+                    tokio::pin!(state_notified);
+                    state_notified.as_mut().enable();
+
                     if *shutdown_rx.borrow() {
                         let _ = session.send_control("DISCONNECT").await;
                         terminal_stop = true;
@@ -742,8 +781,16 @@ impl GatewayWssRuntime {
                         last_hb = Instant::now();
                     }
 
+                    let recv_wait = hb_interval
+                        .saturating_sub(last_hb.elapsed())
+                        .max(Duration::from_millis(1));
+
                     tokio::select! {
                         biased;
+                        _ = &mut state_notified => {
+                            // Control state changed (stop/revoke/pause/disconnect); re-evaluate immediately.
+                            continue;
+                        }
                         maybe_sig = cmd_rx.recv() => {
                             match maybe_sig {
                                 Some(WssControlSignal::PushCapabilities { revision, capabilities }) => {
@@ -822,7 +869,7 @@ impl GatewayWssRuntime {
                             }
                             observer(WssRuntimeEvent::DispatchProcessed { epoch, status });
                         }
-                        inbound = session.receive_inbound_with_timeout(POLL_TICK) => {
+                        inbound = session.receive_inbound_with_timeout(recv_wait) => {
                             match inbound {
                                 Ok(Some(InboundSessionMessage::Dispatch(env))) => {
                                     let dispatch_id = env
@@ -1123,7 +1170,7 @@ where
         return false;
     }
     *attempt = attempt.saturating_add(1);
-    let wait = *backoff;
+    let wait = compute_jittered_backoff(*backoff, max_backoff, backoff_entropy(epoch, *attempt));
     *backoff = (*backoff * 2).min(max_backoff);
     observer(WssRuntimeEvent::Reconnecting {
         epoch,
@@ -1131,11 +1178,31 @@ where
         backoff_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
     });
 
+    let control_notify = control.state_notify();
     let sleep = tokio::time::sleep(wait);
     tokio::pin!(sleep);
     loop {
+        let state_notified = control_notify.notified();
+        tokio::pin!(state_notified);
+        state_notified.as_mut().enable();
+        if control.is_stopped_or_revoked() {
+            observer(WssRuntimeEvent::Stopped {
+                epoch,
+                reason: "STOPPED_DURING_BACKOFF".to_string(),
+            });
+            return false;
+        }
         tokio::select! {
             biased;
+            _ = &mut state_notified => {
+                if control.is_stopped_or_revoked() {
+                    observer(WssRuntimeEvent::Stopped {
+                        epoch,
+                        reason: "STOPPED_DURING_BACKOFF".to_string(),
+                    });
+                    return false;
+                }
+            }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     observer(WssRuntimeEvent::Stopped {
@@ -1282,5 +1349,91 @@ mod tests {
             handle.shutdown().await;
         });
         assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn backoff_jitter_stays_within_bounds_and_varies_across_entropy() {
+        let base = Duration::from_secs(4);
+        let max_b = Duration::from_secs(30);
+        let mut distinct = std::collections::HashSet::new();
+        for seed in 0u64..32 {
+            let d = compute_jittered_backoff(base, max_b, seed.wrapping_mul(137));
+            assert!(d >= Duration::from_secs(2) && d <= Duration::from_secs(4));
+            distinct.insert(d.as_millis());
+        }
+        assert!(distinct.len() > 8, "jitter should spread reconnect delays");
+    }
+
+    #[test]
+    fn wss_runtime_notify_wakes_immediately_on_local_stop_during_backoff() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_obs = Arc::clone(&stopped);
+        let status = DriverRuntimeStatus {
+            real_drivers_enabled: true,
+            online: false,
+            paused: false,
+            stopped: false,
+            emergency_stopped: false,
+            revoked: false,
+            server_verifying_key: [0u8; 32],
+            active_scope: DriverScopeBinding {
+                device_id: "d".into(),
+                user_id: "u".into(),
+                tenant_id: "t".into(),
+                workspace_id: "w".into(),
+                device_identity_id: "i".into(),
+                os_user: "o".into(),
+                run_id: "r".into(),
+                task_id: "k".into(),
+                attempt_id: "a".into(),
+                device_claim_epoch: Epoch(1),
+                lease_epoch: Epoch(1),
+                goal_revision: Epoch(1),
+                restore_incarnation: Epoch(0),
+                connection_generation: Epoch(1),
+                policy_revision: Epoch(1),
+                revocation_generation: Epoch(0),
+            },
+        };
+        let handler = GatewayDispatchHandler::new(status, RealDriverContext::default(), NoopFence);
+        let control = handler.control_handle();
+        let control_trigger = control.clone();
+        let shared = Arc::new(Mutex::new(handler));
+        let mut endpoint =
+            WssEndpointConfig::production("wss://127.0.0.1:1/v1/device/connect".into()).unwrap();
+        endpoint.initial_backoff = Duration::from_secs(30);
+        let start = Instant::now();
+        rt.block_on(async move {
+            let handle = GatewayWssRuntime::spawn(
+                &tokio::runtime::Handle::current(),
+                next_connection_epoch(),
+                endpoint,
+                Arc::new(FailingIdentityProvider),
+                shared,
+                control,
+                1,
+                move |evt| {
+                    if matches!(evt, WssRuntimeEvent::Stopped { .. }) {
+                        stopped_obs.store(true, Ordering::SeqCst);
+                    }
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Trigger local E-stop via GatewayControlHandle; Notify must wake backoff immediately.
+            control_trigger.trigger_local_stop();
+            for _ in 0..40 {
+                if handle.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(handle.is_finished(), "runtime should exit promptly on Notify");
+        });
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

@@ -1,7 +1,9 @@
 """Standalone Device Gateway server bridging authenticated WSS devices and ToolGateway/API RPC.
 
-Production hard-off: refuses to run when `AIAGENT_PROFILE=production` until dedicated
-device-gateway isolation & activation gates are separately approved.
+Production default-OFF: refuses to run when `AIAGENT_PROFILE=production` unless
+explicitly opted in (`AIAGENT_DEVICE_ENABLED=1` + `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1`)
+and ALL R6 production gates (RPC endpoint/key, Ed25519 control signing key,
+`require_signed_receipt=True`, and direct TLS or verified trusted L7 edge proxy) pass.
 """
 
 from __future__ import annotations
@@ -22,6 +24,13 @@ from websockets.asyncio.server import serve as ws_serve
 from websockets.typing import Subprotocol
 
 from .agent_store import AgentPostgresDeviceStore
+from .gates import (
+    emit_audit_log,
+    evaluate_device_production_gates,
+    is_truthy,
+    parse_hmac_rpc_keys,
+    parse_trusted_proxy_cidrs,
+)
 from .relay_rpc import build_device_relay_server
 from .wss import MAX_WSS_FRAME_BYTES, DeviceWss
 
@@ -257,6 +266,10 @@ class GatewayDeviceRegistry:
             )
         return res
 
+    async def active_count(self) -> int:
+        async with self._lock:
+            return len(self._channels)
+
     async def close_all(self) -> None:
         async with self._lock:
             channels = list(self._channels.values())
@@ -313,7 +326,11 @@ class DeviceGatewayServer:
         rpc_endpoint: str,
         wss_host: str,
         wss_port: int,
-        tls_context: ssl.SSLContext,
+        tls_context: ssl.SSLContext | None = None,
+        trusted_edge_proxy: bool = False,
+        trusted_proxy_cidrs: str | list[str] | tuple[str, ...] = (),
+        max_connections: int = 32,
+        max_queue: int = 4,
         health_host: str = "127.0.0.1",
         health_port: int | None = None,
         require_signed_receipt: bool = True,
@@ -321,25 +338,56 @@ class DeviceGatewayServer:
         recv_timeout_s: float = 15.0,
         pairing: Any = None,
     ) -> None:
-        if os.environ.get("AIAGENT_PROFILE", "development").strip().lower() == "production":
-            raise RuntimeError("DEVICE_PRODUCTION_DISABLED")
-        if wss_host not in ("127.0.0.1", "::1") and os.environ.get("AIAGENT_DEVICE_ALLOW_NON_LOOPBACK", "0") != "1":
+        if type(max_connections) is not int or not 1 <= max_connections <= 256:
+            raise ValueError("max_connections must be between 1 and 256")
+        if type(max_queue) is not int or not 1 <= max_queue <= 32:
+            raise ValueError("max_queue must be between 1 and 32")
+
+        has_direct_tls = tls_context is not None
+        if tls_context is not None:
+            if tls_context.protocol != ssl.PROTOCOL_TLS_SERVER or tls_context.minimum_version < ssl.TLSVersion.TLSv1_2:
+                raise ValueError("TLS 1.2+ server context required")
+        else:
+            networks = parse_trusted_proxy_cidrs(trusted_proxy_cidrs)
+            if not (trusted_edge_proxy and networks):
+                raise ValueError("TLS 1.2+ server context or trusted_edge_proxy with valid CIDRs required")
+
+        profile = os.environ.get("AIAGENT_PROFILE", "development").strip().lower()
+        if profile == "production":
+            gate_status = evaluate_device_production_gates(
+                profile="production",
+                require_signed_receipt=require_signed_receipt,
+                has_direct_tls_context=has_direct_tls,
+                rpc_endpoint_override=rpc_endpoint,
+                rpc_keys_override=rpc_keys,
+                trusted_edge_proxy_override=trusted_edge_proxy,
+                trusted_proxy_cidrs_override=trusted_proxy_cidrs,
+            )
+            if not gate_status.device_enabled:
+                raise RuntimeError("DEVICE_PRODUCTION_DISABLED")
+            if not gate_status.allowed:
+                raise RuntimeError(f"DEVICE_PRODUCTION_GATES_UNMET:{','.join(gate_status.remaining_gates)}")
+        elif wss_host not in ("127.0.0.1", "::1") and os.environ.get("AIAGENT_DEVICE_ALLOW_NON_LOOPBACK", "0") != "1":
             raise ValueError("development-only loopback required unless explicitly allowed")
-        if tls_context.protocol != ssl.PROTOCOL_TLS_SERVER or tls_context.minimum_version < ssl.TLSVersion.TLSv1_2:
-            raise ValueError("TLS 1.2+ server context required")
+
         self.registry = GatewayDeviceRegistry()
         self.store = AgentPostgresDeviceStore(dsn, restore_incarnation=restore_incarnation)
         self.wss = DeviceWss(
             self.store,
             pairing=pairing,
+            max_connections=max_connections,
             dispatcher=self.registry,
             require_signed_receipt=require_signed_receipt,
             recv_timeout_s=recv_timeout_s,
+            trusted_edge_proxy=trusted_edge_proxy,
+            trusted_proxy_cidrs=trusted_proxy_cidrs,
         )
         self.rpc_server = build_device_relay_server(rpc_keys, rpc_endpoint, self.registry)
         self._wss_host = wss_host
         self._wss_port = wss_port
         self._tls_context = tls_context
+        self._transport_mode = "direct_tls" if has_direct_tls else "trusted_edge_proxy"
+        self._max_queue = max_queue
         self._health_host = health_host
         self._health_port = health_port
         self._wss_server: Any = None
@@ -355,6 +403,11 @@ class DeviceGatewayServer:
     def rpc_port(self) -> int:
         return int(self.rpc_server.port)
 
+    @property
+    def health_port(self) -> int:
+        assert self._health_server is not None
+        return int(self._health_server.sockets[0].getsockname()[1])
+
     async def start(self) -> None:
         await self.rpc_server.start()
         self._wss_server = await ws_serve(
@@ -366,13 +419,20 @@ class DeviceGatewayServer:
             subprotocols=[Subprotocol("aiagent-device.v1")],
             compression=None,
             max_size=MAX_WSS_FRAME_BYTES,
-            max_queue=4,
+            max_queue=self._max_queue,
             open_timeout=10,
             server_header=None,
             logger=_LOGGER,
         )
         if self._health_port is not None:
             self._health_server = await asyncio.start_server(self._handle_health, self._health_host, self._health_port)
+        emit_audit_log(
+            _LOGGER,
+            "device_gateway_started",
+            wss_host=self._wss_host,
+            wss_port=self.wss_port,
+            transport_mode=self._transport_mode,
+        )
 
     async def _handle_health(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -383,8 +443,16 @@ class DeviceGatewayServer:
                 status, body = 200, json.dumps({"status": "alive", "service": "device_gateway"})
             elif path == "/readyz":
                 ready = not self.stopping.is_set() and self._wss_server is not None
+                active = await self.registry.active_count()
                 status = 200 if ready else 503
-                body = json.dumps({"ready": ready, "service": "device_gateway"})
+                body = json.dumps(
+                    {
+                        "ready": ready,
+                        "service": "device_gateway",
+                        "activeConnections": active,
+                        "transportMode": self._transport_mode,
+                    }
+                )
             else:
                 status, body = 404, "{}"
             payload = body.encode("utf-8")
@@ -402,9 +470,12 @@ class DeviceGatewayServer:
 
     async def close(self, grace_s: float = 10.0) -> None:
         self.stopping.set()
-        await self.registry.close_all()
+        active_before = await self.registry.active_count()
+        emit_audit_log(_LOGGER, "device_gateway_shutdown_start", active_connections=active_before)
         if self._wss_server is not None:
             self._wss_server.close()
+        await self.registry.close_all()
+        if self._wss_server is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._wss_server.wait_closed(), timeout=grace_s)
         await self.rpc_server.close(grace_s=grace_s)
@@ -412,30 +483,41 @@ class DeviceGatewayServer:
             self._health_server.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._health_server.wait_closed(), timeout=2.0)
+        emit_audit_log(_LOGGER, "device_gateway_shutdown_complete", drained_connections=active_before)
 
 
 async def _run_from_env() -> int:
     profile = os.environ.get("AIAGENT_PROFILE", "development").strip().lower()
+    gate_status = evaluate_device_production_gates(profile=profile)
     if profile == "production":
-        print("device_gateway: production hard-off active (DEVICE_PRODUCTION_DISABLED)", file=sys.stderr)
-        return 2
-    if os.environ.get("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+        if not gate_status.device_enabled:
+            print("device_gateway: production default-off active (DEVICE_PRODUCTION_DISABLED)", file=sys.stderr)
+            return 2
+        if not gate_status.allowed:
+            missing = ",".join(gate_status.remaining_gates)
+            print(f"device_gateway: production gates unmet ({missing})", file=sys.stderr)
+            return 2
+    elif not gate_status.real_drivers_enabled:
         print("device_gateway: AIAGENT_DEVICE_REAL_DRIVERS_ENABLED is off; exiting safely", file=sys.stderr)
         return 2
+
     dsn = _read_secret("AIAGENT_DEVICE_GATEWAY_DSN") or _read_secret("AIAGENT_TOOL_GATEWAY_DSN")
     rpc_keys_raw = _read_secret("AIAGENT_DEVICE_GATEWAY_RPC_KEYS") or _read_secret("AIAGENT_DEVICE_GATEWAY_RPC_KEY")
     rpc_endpoint = os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip()
     cert_path = os.environ.get("AIAGENT_DEVICE_TLS_CERT_FILE", "").strip()
     key_path = os.environ.get("AIAGENT_DEVICE_TLS_KEY_FILE", "").strip()
-    if not (dsn and rpc_keys_raw and rpc_endpoint and cert_path and key_path):
-        print("device_gateway: missing required DSN/RPC/TLS configuration", file=sys.stderr)
-        return 2
-    if "=" not in rpc_keys_raw:
-        rpc_keys = {"tool_gateway": bytes.fromhex(rpc_keys_raw), "api": bytes.fromhex(rpc_keys_raw)}
-    else:
-        rpc_keys = _parse_keys(rpc_keys_raw)
+    trusted_edge = is_truthy(os.environ.get("AIAGENT_DEVICE_TRUSTED_EDGE_PROXY", "0"))
+    trusted_cidrs = os.environ.get("AIAGENT_TRUSTED_PROXY_CIDRS", "").strip()
 
-    tls = build_tls_server_context(cert_path, key_path)
+    has_direct_tls = bool(cert_path and key_path)
+    if not (dsn and rpc_keys_raw and rpc_endpoint and (has_direct_tls or (trusted_edge and trusted_cidrs))):
+        print("device_gateway: missing required DSN/RPC/transport configuration", file=sys.stderr)
+        return 2
+    rpc_keys = parse_hmac_rpc_keys(rpc_keys_raw)
+
+    tls = build_tls_server_context(cert_path, key_path) if has_direct_tls else None
+    max_connections = int(os.environ.get("AIAGENT_DEVICE_MAX_CONNECTIONS", "32"))
+    max_queue = int(os.environ.get("AIAGENT_DEVICE_MAX_QUEUE", "4"))
     srv = DeviceGatewayServer(
         dsn=dsn,
         rpc_keys=rpc_keys,
@@ -443,8 +525,13 @@ async def _run_from_env() -> int:
         wss_host=os.environ.get("AIAGENT_DEVICE_WSS_HOST", "127.0.0.1"),
         wss_port=int(os.environ.get("AIAGENT_DEVICE_WSS_PORT", "8443")),
         tls_context=tls,
+        trusted_edge_proxy=trusted_edge,
+        trusted_proxy_cidrs=trusted_cidrs,
+        max_connections=max_connections,
+        max_queue=max_queue,
         health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"),
         health_port=(int(os.environ["AIAGENT_HEALTH_PORT"]) if os.environ.get("AIAGENT_HEALTH_PORT") else None),
+        require_signed_receipt=gate_status.require_signed_receipt,
     )
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):
