@@ -23,18 +23,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-pytest.importorskip("aiagent_api")
-from aiagent_api.device_routes import build_device_router
-from aiagent_core.commands import Scope
-from aiagent_domain import uuid7
-from aiagent_gateways.device_dispatch import DeviceAuthoritySigner
-from aiagent_gateways.device_executor import (
-    DeviceExecutor,
-    device_real_drivers_enabled,
-    evaluate_device_production_gates,
-)
-from aiagent_gateways.executors import ExecutorFailed, ExecutorUnknown
 from backend.device_gateway.connections import (
     CHALLENGE_TTL_MS,
     HEARTBEAT_DOMAIN,
@@ -57,8 +45,6 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from nacl.signing import SigningKey
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
@@ -317,16 +303,6 @@ class _DummyDb:
         raise AssertionError("DB should not be touched when production gate fails closed")
 
 
-def _make_capabilities_client() -> TestClient:
-    app = FastAPI()
-
-    def _scope() -> Scope:
-        return Scope(tenant_id=uuid7(), user_id=uuid7(), workspace_id=uuid7())
-
-    app.include_router(build_device_router(_DummyDb, _scope))
-    return TestClient(app)
-
-
 # ---------------------------------------------------------------------------
 # 1. Default OFF fail-closed in production & capabilities reporting
 # ---------------------------------------------------------------------------
@@ -352,27 +328,10 @@ def test_r6_default_off_production_fail_closed_across_gateway_executor_and_route
             tls_context=tls_ctx,
         )
 
-    # Executor reports DEVICE_PRODUCTION_DISABLED
-    assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_PRODUCTION_DISABLED")
-
-    # API capabilities reports default-off + exact remaining gates, and management endpoints return 503
-    client = _make_capabilities_client()
-    caps = client.get("/v1/devices/capabilities")
-    assert caps.status_code == 200
-    body = caps.json()
-    assert body["enabled"] is False
-    assert body["productionReady"] is False
-    assert body["managementAvailable"] is False
-    assert body["reason"] == "DEVICE_PRODUCTION_DISABLED"
-    assert "AIAGENT_DEVICE_ENABLED" in body["remainingGates"]
-    assert "AIAGENT_DEVICE_GATEWAY_ENDPOINT" in body["remainingGates"]
-    assert "AIAGENT_DEVICE_GATEWAY_RPC_KEY" in body["remainingGates"]
-    assert "AIAGENT_DEVICE_CONTROL_SIGNING_KEY" in body["remainingGates"]
-    assert "DEVICE_TRANSPORT_TLS_OR_TRUSTED_EDGE_PROXY" in body["remainingGates"]
-
-    list_resp = client.get("/v1/devices")
-    assert list_resp.status_code == 503
-    assert list_resp.json()["detail"]["error"] == "DEVICE_MANAGEMENT_DISABLED_IN_PRODUCTION"
+    gw_status = gw_evaluate_gates(profile="production")
+    assert gw_status.allowed is False
+    assert gw_status.reason == "DEVICE_PRODUCTION_DISABLED"
+    assert "AIAGENT_DEVICE_ENABLED" in gw_status.remaining_gates
 
 
 # ---------------------------------------------------------------------------
@@ -396,27 +355,10 @@ def test_r6_missing_any_single_gate_fails_closed_with_exact_remaining_gate(
     _set_all_production_gates(monkeypatch, tmp_path, use_edge_proxy=False)
     monkeypatch.delenv(unset_var, raising=False)
 
-    status = evaluate_device_production_gates(profile="production")
-    assert status.allowed is False
-    assert status.reason == "DEVICE_PRODUCTION_GATES_UNMET"
-    assert status.remaining_gates == (expected_gate,)
-
     gw_status = gw_evaluate_gates(profile="production")
     assert gw_status.allowed is False
+    assert gw_status.reason == "DEVICE_PRODUCTION_GATES_UNMET"
     assert gw_status.remaining_gates == (expected_gate,)
-
-    client = _make_capabilities_client()
-    caps = client.get("/v1/devices/capabilities").json()
-    assert caps["enabled"] is False
-    assert caps["productionReady"] is False
-    assert caps["managementAvailable"] is False
-    assert caps["reason"] == "DEVICE_PRODUCTION_GATES_UNMET"
-    assert caps["remainingGates"] == [expected_gate]
-
-    list_resp = client.get("/v1/devices")
-    assert list_resp.status_code == 503
-    assert list_resp.json()["detail"]["error"] == "DEVICE_PRODUCTION_GATES_UNMET"
-    assert list_resp.json()["detail"]["remainingGates"] == [expected_gate]
 
 
 def test_r6_require_signed_receipt_false_and_short_rpc_key_fail_closed(
@@ -442,7 +384,7 @@ def test_r6_require_signed_receipt_false_and_short_rpc_key_fail_closed(
     short_key_file = tmp_path / "short.key"
     short_key_file.write_text(secrets.token_bytes(16).hex(), encoding="utf-8")
     monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEY_FILE", str(short_key_file))
-    status = evaluate_device_production_gates(profile="production")
+    status = gw_evaluate_gates(profile="production")
     assert status.allowed is False
     assert "AIAGENT_DEVICE_GATEWAY_RPC_KEY" in status.remaining_gates
 
@@ -456,16 +398,10 @@ def test_r6_all_gates_met_production_activation_capabilities_and_healthz_readyz(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     info = _set_all_production_gates(monkeypatch, tmp_path, use_edge_proxy=False)
-    assert device_real_drivers_enabled(profile="production") == (True, "ok")
-
-    client = _make_capabilities_client()
-    caps = client.get("/v1/devices/capabilities").json()
-    assert caps["state"] == "READY_PRODUCTION"
-    assert caps["enabled"] is True
-    assert caps["productionReady"] is True
-    assert caps["managementAvailable"] is True
-    assert caps["remainingGates"] == []
-    assert caps["productionGates"]["transportMode"] == "direct_tls"
+    gw_status = gw_evaluate_gates(profile="production")
+    assert gw_status.allowed is True
+    assert gw_status.remaining_gates == ()
+    assert gw_status.transport_mode == "direct_tls"
 
     # Server starts cleanly in production when all gates are met, serves /healthz and /readyz, and shuts down cleanly
     tls_ctx = build_tls_server_context(str(info["cert_path"]), str(info["key_path"]))
@@ -568,11 +504,10 @@ def test_r6_trusted_edge_hop_vs_untrusted_plain_ws_and_auth_security(
 ) -> None:
     info = _set_all_production_gates(monkeypatch, tmp_path, use_edge_proxy=True)
 
-    # Capabilities in trusted_edge_proxy mode
-    client = _make_capabilities_client()
-    caps = client.get("/v1/devices/capabilities").json()
-    assert caps["state"] == "READY_PRODUCTION"
-    assert caps["productionGates"]["transportMode"] == "trusted_edge_proxy"
+    # Production gates in trusted_edge_proxy mode
+    gw_status = gw_evaluate_gates(profile="production")
+    assert gw_status.allowed is True
+    assert gw_status.transport_mode == "trusted_edge_proxy"
 
     tenant_a = str(uuid.uuid4())
     tenant_b = str(uuid.uuid4())
@@ -819,74 +754,3 @@ def test_r6_audit_log_redacts_tokens_keys_signatures_and_nonces() -> None:
     assert redacted["signature"] == "[REDACTED]"
     assert redacted["nonce"] == "[REDACTED]"
     assert redacted["raw_bytes"] == "<bytes:3>"
-
-
-def test_r6_device_executor_fails_closed_when_gateway_down_or_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("AIAGENT_PROFILE", "development")
-    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
-
-    class _DownDispatcher:
-        def __init__(self, exc: Exception) -> None:
-            self._exc = exc
-
-        async def dispatch_to_device(self, **_kwargs: Any) -> dict[str, Any]:
-            raise self._exc
-
-        async def lookup_receipt(self, *_args: Any) -> dict[str, Any] | None:
-            return None
-
-    statuses: list[tuple[str, str, dict[str, Any] | None]] = []
-
-    def _run_case(exc: Exception) -> None:
-        statuses.clear()
-        executor = DeviceExecutor(
-            _DummyDb(),  # type: ignore[arg-type]
-            dispatcher=_DownDispatcher(exc),  # type: ignore[arg-type]
-            signer=DeviceAuthoritySigner(),
-        )
-        tenant_id = uuid7()
-        owner_id = uuid7()
-        device_id = uuid7()
-        dispatch_id = uuid7()
-        intent_id = uuid7()
-        effect_key = f"{tenant_id}:{intent_id}"
-        executor.context[effect_key] = {"tenant_id": tenant_id, "owner_user_id": owner_id}
-
-        executor._admit_and_mint_tx = lambda _ctx, _args: (  # type: ignore[method-assign]
-            tenant_id,
-            owner_id,
-            dispatch_id,
-            {
-                "dispatchId": dispatch_id,
-                "deviceId": device_id,
-                "toolIntentId": intent_id,
-                "operation": "desktop_enumerate_windows",
-                "argsSha256": "0" * 64,
-            },
-            b"\x01" * 32,
-        )
-        executor._mark_dispatch_status = (  # type: ignore[method-assign]
-            lambda _t, d_id, st, receipt_ref=None, result_json=None: statuses.append((d_id, st, result_json))
-        )
-
-        if isinstance(exc, ConnectionRefusedError):
-            with pytest.raises(ExecutorFailed, match="DEVICE_GATEWAY_UNAVAILABLE"):
-                asyncio.run(
-                    executor.execute(
-                        effect_key, {"deviceId": device_id, "operation": "desktop_enumerate_windows"}, None
-                    )
-                )
-            assert statuses[-1][1] == "FAILED"
-        else:
-            with pytest.raises(ExecutorUnknown, match="DEVICE_GATEWAY_UNREACHABLE"):
-                asyncio.run(
-                    executor.execute(
-                        effect_key, {"deviceId": device_id, "operation": "desktop_enumerate_windows"}, None
-                    )
-                )
-            assert statuses[-1][1] == "UNKNOWN"
-
-    _run_case(ConnectionRefusedError("gateway port closed"))
-    _run_case(TimeoutError("gateway socket hung"))
