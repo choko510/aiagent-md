@@ -989,7 +989,7 @@ class DockerAsrProductE2ERunner:
             )
             if j_resp.status_code != 202:
                 raise RuntimeError(f"MMI audio parse job create failed ({j_resp.status_code}): {j_resp.text}")
-            mmi_job_id = str(j_resp.json()["id"])
+            mmi_job_id = str(j_resp.json()["jobId"])
 
             run_resp = client.post(
                 f"{self.base_url}/v1/multimodal/jobs/{mmi_job_id}/run",
@@ -1064,7 +1064,7 @@ class DockerAsrProductE2ERunner:
                         non_asr_rejected_code = csv_job.text
                     else:
                         csv_run = client.post(
-                            f"{self.base_url}/v1/multimodal/jobs/{csv_job.json()['id']}/run",
+                            f"{self.base_url}/v1/multimodal/jobs/{csv_job.json()['jobId']}/run",
                             headers=self._headers(self.token_a),
                         )
                         non_asr_status = csv_run.status_code
