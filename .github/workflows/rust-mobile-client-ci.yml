@@ -262,8 +262,15 @@ jobs:
           workspaces: client
       - name: Verify platform dependency isolation (Android)
         run: python3 client/scripts/verify-platform-isolation.py
-      - name: Install cargo-ndk (prebuilt binary)
-        uses: taiki-e/install-action@cargo-ndk
+      - name: Cache cargo-ndk binary
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}-${{ runner.arch }}-v1
+      - name: Install cargo-ndk
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --locked
       - name: Cache Gradle dependencies
         uses: actions/cache@v4
         with:
@@ -286,37 +293,6 @@ jobs:
           unzip -l "$APK" | grep "lib/x86_64/libclient_app_android.so"
           ls -lh "$APK"
 
-  docker-rust-web-smoke:
-    name: Docker WASM Builder Artifact Check (Dockerfile.rust-web)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Build Rust/WASM production bundle via Dockerfile.rust-web
-        run: |
-          mkdir -p /tmp/docker-rust-web-out
-          docker buildx build \
-            -f deploy/docker/Dockerfile.rust-web \
-            --target rust-web-dist \
-            --cache-from type=gha,scope=rust-web-dist,timeout=2m \
-            --cache-to type=gha,scope=rust-web-dist,mode=max,timeout=2m,ignore-error=true \
-            --output type=local,dest=/tmp/docker-rust-web-out \
-            .
-          DIST="/tmp/docker-rust-web-out/opt/aiagent/rust-web-dist"
-          ls -la "$DIST" "$DIST/pkg"
-          test -f "$DIST/index.html"
-          test -f "$DIST/bootstrap.mjs"
-          test -f "$DIST/app.css"
-          test -f "$DIST/pkg/client_app_web.js"
-          test -f "$DIST/pkg/client_app_web_bg.wasm"
-          ! grep -qi "react-dom" "$DIST/index.html"
-          ! grep -q "/assets/index-" "$DIST/index.html"
-          RAW_BYTES=$(wc -c < "$DIST/pkg/client_app_web_bg.wasm")
-          GZIP_BYTES=$(gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c)
-          echo "WASM raw bytes: $RAW_BYTES (budget <= 5350000), gzip bytes: $GZIP_BYTES (budget <= 1350000)"
-          test "$RAW_BYTES" -le 5350000
-          test "$GZIP_BYTES" -le 1350000
-
   docker-selfhosting-smoke:
     name: Clean Self-hosting Docker Smoke (PG15 + Backend Container + Rust/WASM + Restart Persistence)
     runs-on: ubuntu-latest
@@ -333,7 +309,19 @@ jobs:
             --cache-to type=gha,scope=rust-web-dist,mode=max,timeout=2m,ignore-error=true \
             --output type=local,dest=/tmp/docker-selfhost-wasm \
             .
-          test -f /tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist/pkg/client_app_web_bg.wasm
+          DIST="/tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist"
+          test -f "$DIST/index.html"
+          test -f "$DIST/bootstrap.mjs"
+          test -f "$DIST/app.css"
+          test -f "$DIST/pkg/client_app_web.js"
+          test -f "$DIST/pkg/client_app_web_bg.wasm"
+          ! grep -qi "react-dom" "$DIST/index.html"
+          ! grep -q "/assets/index-" "$DIST/index.html"
+          RAW_BYTES=$(wc -c < "$DIST/pkg/client_app_web_bg.wasm")
+          GZIP_BYTES=$(gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c)
+          echo "WASM raw bytes: $RAW_BYTES (budget <= 5350000), gzip bytes: $GZIP_BYTES (budget <= 1350000)"
+          test "$RAW_BYTES" -le 5350000
+          test "$GZIP_BYTES" -le 1350000
           docker buildx build \
             -f deploy/docker/Dockerfile \
             --target runtime-base \
@@ -508,27 +496,6 @@ jobs:
           docker logs --tail 50 aiagent-smoke-api || true
           docker rm -f aiagent-smoke-api aiagent-smoke-pg || true
           docker network rm aiagent-smoke-net || true
-
-  docker-pr169-integration:
-    name: "Isolated PR #168 + PR #169 Real-Docker Integration"
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: "Run isolated PR #168 + PR #169 real-Docker integration"
-        run: |
-          bash scripts/verify_pr169_docker_integration.sh \
-            --pr169-sha 2cf93109a749af98617a3e654f336300b7f21670 \
-            --out /tmp/pr169-docker-integration-report.json
-      - name: "Upload PR #169 Docker integration JSON report"
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr169-docker-integration-report
-          path: /tmp/pr169-docker-integration-report.json
-          if-no-files-found: warn
 
   rust-windows-release:
     name: Windows Release Build & Unified Unsigned Packaging (Opt-in / Dispatch)

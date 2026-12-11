@@ -302,11 +302,18 @@ jobs:
           mkdir -p deploy/compose/attestation
           printf '{}\n' > deploy/compose/isolation.json
           chmod 644 deploy/compose/isolation.json
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BENCH_PROFILES="core-2g"
+            BENCH_DURATION="15"
+          else
+            BENCH_PROFILES="core-2g,standard-4g,expanded-8g"
+            BENCH_DURATION="25"
+          fi
           TAG=ci AIAGENT_IMAGE_PREFIX=aiagent backend/.venv/bin/python backend/tools/docker_compose_bench.py \
-            --profiles core-2g,standard-4g,expanded-8g \
+            --profiles "$BENCH_PROFILES" \
             --workload-mode mixed \
             --provider-fixture \
-            --duration-s 25 \
+            --duration-s "$BENCH_DURATION" \
             --sample-interval-s 1.5 \
             --idle-reclaim-wait-s 5 \
             --postgres-user postgres \

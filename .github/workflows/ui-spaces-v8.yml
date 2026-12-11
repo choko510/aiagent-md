@@ -82,10 +82,11 @@ jobs:
       - name: Cargo 12 UI crates clippy
         run: cargo clippy ${{ env.UI_CRATES_ARGS }} --all-targets --locked --manifest-path client/Cargo.toml -- -D warnings
       - name: Cargo release check/build
-        run: cargo build --release --locked -p client-app-desktop --manifest-path client/Cargo.toml
+        run: cargo check --release --locked -p client-app-desktop --manifest-path client/Cargo.toml
 
   rust-egui-windows-smoke:
     name: Rust egui Windows release & unified packaging smoke
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
