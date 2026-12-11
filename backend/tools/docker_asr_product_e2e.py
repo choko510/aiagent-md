@@ -86,6 +86,13 @@ def _write_secret(path: Path, content: str | bytes, *, mode: int = 0o444) -> Non
     path.chmod(mode)
 
 
+_E2E_DEPLOY_ID = "r12-asr-product-e2e"
+_E2E_COMPOSE_PROJECT = "r12-asr-e2e"
+_E2E_ENGINE_ID = "docker-ci-engine"
+_E2E_COMPOSE_SHA = "1" * 64
+_E2E_NET_SHA = "2" * 64
+
+
 def _generate_signed_attestation(att_dir: Path, secrets_dir: Path) -> None:
     from aiagent_core import docker_attestation
     from cryptography.hazmat.primitives import serialization
@@ -112,11 +119,18 @@ def _generate_signed_attestation(att_dir: Path, secrets_dir: Path) -> None:
         "attestationPhase": docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
         "attestationGeneration": 1,
         "deploymentGeneration": 1,
+        "deploymentIdentity": _E2E_DEPLOY_ID,
+        "composeProject": _E2E_COMPOSE_PROJECT,
+        "engineIdentity": _E2E_ENGINE_ID,
+        "effectiveComposeSha256": _E2E_COMPOSE_SHA,
+        "networkSecurityConfigSha256": _E2E_NET_SHA,
+        "containerIds": {"api": "a" * 64, "asr": "b" * 64},
+        "imageDigests": {"api": "sha256:" + "c" * 64, "asr": "sha256:" + "d" * 64},
+        "containerDigests": {"api": "sha256:" + "c" * 64, "asr": "sha256:" + "d" * 64},
         "issuedAt": now_iso,
         "verifiedAt": now_iso,
         "expiresAt": (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
         "revoked": False,
-        "containerDigests": {"api": "sha256:" + "a" * 64, "asr": "sha256:" + "b" * 64},
     }
     for key in docker_attestation.REQUIRED_DOCKER_ATTESTATION:
         att[key] = True
@@ -628,6 +642,14 @@ class DockerAsrProductE2ERunner:
                 "AIAGENT_ATTESTATION_DIR=/run/aiagent/attestation",
                 "-e",
                 "AIAGENT_ATTESTATION_VERIFY_KEY_FILE=/run/secrets/attestation_verify_key",
+                "-e",
+                f"AIAGENT_DEPLOYMENT_IDENTITY={_E2E_DEPLOY_ID}",
+                "-e",
+                f"AIAGENT_COMPOSE_PROJECT={_E2E_COMPOSE_PROJECT}",
+                "-e",
+                f"AIAGENT_ENGINE_IDENTITY={_E2E_ENGINE_ID}",
+                "-e",
+                f"AIAGENT_EFFECTIVE_COMPOSE_SHA256={_E2E_COMPOSE_SHA}",
                 "-e",
                 "AIAGENT_API_DSN_FILE=/run/secrets/api_dsn",
                 "-e",
