@@ -190,6 +190,74 @@ def _generate_tls_cert(out_dir: Path) -> tuple[Path, Path, Path]:
     return cert_pem, key_pem, cert_der
 
 
+def _inspect_compose_project_all(
+    project: str,
+    *,
+    compose_files: tuple[Path, ...],
+    env: dict[str, str] | None = None,
+    profiles: tuple[str, ...] = (),
+) -> tuple[list[docker_attestation.ContainerInspection], set[str]]:
+    """Inspect all created or running containers in the compose project (`ps -a -q`)."""
+    cmd = ["docker", "compose", "-p", project]
+    for cf in compose_files:
+        cmd.extend(["-f", str(cf)])
+    for prof in profiles:
+        cmd.extend(["--profile", prof])
+    ps_res = _run([*cmd, "ps", "-a", "-q"], env=env, timeout=30)
+    cids = [ln.strip() for ln in ps_res.stdout.splitlines() if ln.strip()]
+    if not cids:
+        return [], set()
+    insp_res = _run(["docker", "inspect", *cids], timeout=30)
+    raw_list = json.loads(insp_res.stdout)
+    containers: list[docker_attestation.ContainerInspection] = []
+    network_names: set[str] = set()
+    for item in raw_list:
+        cfg = item.get("Config") or {}
+        hc = item.get("HostConfig") or {}
+        ns = item.get("NetworkSettings") or {}
+        labels = cfg.get("Labels") or {}
+        svc = str(labels.get("com.docker.compose.service") or item.get("Name", "").lstrip("/"))
+        nets = tuple(sorted((ns.get("Networks") or {}).keys()))
+        network_names.update(nets)
+        mounts: list[str] = []
+        secret_names: list[str] = []
+        for m in item.get("Mounts") or []:
+            mount_src = str(m.get("Source") or "")
+            mount_dst = str(m.get("Destination") or "")
+            if mount_dst.startswith("/run/secrets/"):
+                secret_names.append(mount_dst.removeprefix("/run/secrets/"))
+            else:
+                mounts.append(mount_src)
+        containers.append(
+            docker_attestation.ContainerInspection(
+                service=svc,
+                container_id=str(item.get("Id") or ""),
+                image_id=str(item.get("Image") or ""),
+                user=str(cfg.get("User") or ""),
+                privileged=bool(hc.get("Privileged")),
+                read_only_rootfs=bool(hc.get("ReadonlyRootfs")),
+                cap_drop=tuple(hc.get("CapDrop") or ()),
+                cap_add=tuple(hc.get("CapAdd") or ()),
+                security_opt=tuple(hc.get("SecurityOpt") or ()),
+                pid_mode=str(hc.get("PidMode") or ""),
+                ipc_mode=str(hc.get("IpcMode") or ""),
+                network_mode=str(hc.get("NetworkMode") or ""),
+                networks=nets,
+                mounts=tuple(mounts),
+                secrets=tuple(sorted(set(secret_names))),
+                memory_limit=int(hc.get("Memory") or 0),
+                pids_limit=int(hc.get("PidsLimit") or 0),
+            )
+        )
+    internal_nets: set[str] = set()
+    if network_names:
+        n_insp = _run(["docker", "network", "inspect", *sorted(network_names)], timeout=30)
+        for n in json.loads(n_insp.stdout):
+            if bool(n.get("Internal")):
+                internal_nets.add(str(n.get("Name") or ""))
+    return containers, internal_nets
+
+
 def _write_canonical_full_runtime_attestation(
     *,
     att_dir: Path,
@@ -201,14 +269,18 @@ def _write_canonical_full_runtime_attestation(
     engine_identity: str,
     effective_compose_sha: str,
     compose_files: tuple[Path, ...],
+    env: dict[str, str] | None = None,
+    profiles: tuple[str, ...] = (),
     generation: int = 1,
     ttl_seconds: int = 3600,
     expired: bool = False,
 ) -> dict[str, Any]:
     """Issue a canonical v2.1 `FULL_RUNTIME_VERIFIED` Docker attestation signed by Ed25519 `attestation_signing_key`."""
-    containers, internal_nets = docker_attestation.inspect_running_compose_project(
+    containers, internal_nets = _inspect_compose_project_all(
         project,
         compose_files=compose_files,
+        env=env,
+        profiles=profiles,
     )
     container_ids = {c.service: c.container_id for c in containers}
     image_digests = {c.service: c.image_id for c in containers}
@@ -241,19 +313,24 @@ def _write_canonical_full_runtime_attestation(
     }
     signed = docker_attestation.sign_docker_attestation(doc, signing_key)
     att_target = att_dir / "isolation.json"
+    legacy_target = compose_dir / "isolation.json"
     if expired:
         docker_attestation._atomic_write_json(att_target, signed)
-        docker_attestation._atomic_write_json(compose_dir / "isolation.json", signed)
+        docker_attestation._atomic_write_json(legacy_target, signed)
     else:
         ok, fails = docker_attestation.write_attestation_atomically(att_target, signed, verify_key=verify_key)
         if not ok:
             raise RuntimeError(f"Canonical attestation self-validation failed: {fails}")
+        docker_attestation._atomic_write_json(legacy_target, signed)
         docker_attestation.write_generation_floor_atomically(
             att_dir,
             generation,
             deployment_identity=deployment_identity,
             signing_key=signing_key,
         )
+    for fp in (att_target, legacy_target, att_dir / "attestation_floor.json"):
+        if fp.exists():
+            os.chmod(fp, 0o644)
     return signed
 
 
@@ -864,6 +941,23 @@ def main() -> int:
             "AIAGENT_DEVICE_ENABLED": "0",
             "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED": "0",
         }
+        base_cfg_json = _run([*compose_base, "config", "--format", "json"], env=env_local).stdout
+        base_eff_sha = docker_attestation.compute_canonical_compose_digest(base_cfg_json)
+        env_local["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = base_eff_sha
+        _run([*compose_base, "up", "--no-start"], env=env_local, timeout=180)
+        _write_canonical_full_runtime_attestation(
+            att_dir=att_dir,
+            compose_dir=COMPOSE_DIR,
+            signing_key=signing_key_bytes,
+            verify_key=verify_key_bytes,
+            project=args.project,
+            deployment_identity=deployment_identity,
+            engine_identity=engine_id,
+            effective_compose_sha=base_eff_sha,
+            compose_files=compose_base_files,
+            env=env_local,
+            generation=1,
+        )
         _run([*compose_base, "up", "-d"], env=env_local, timeout=180)
         _wait_http(f"http://127.0.0.1:{args.port}/healthz", expected_status=200, timeout_s=90)
 
@@ -919,16 +1013,9 @@ def main() -> int:
         eff_compose_sha = docker_attestation.compute_canonical_compose_digest(cfg_json_out)
         env_on["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = eff_compose_sha
 
-        # Start control plane & edge first, then issue canonical FULL_RUNTIME_VERIFIED attestation, then activate device-gateway
-        _run([*compose_full, "up", "-d", "--no-deps", "api", "tool-gateway", "edge"], env=env_on, timeout=180)
-        _wait_http(f"http://127.0.0.1:{args.port}/healthz", expected_status=200, timeout_s=90)
-        _record(
-            "step_03_exposure_mode_switch",
-            True,
-            {"ingressMode": "reverse_proxy", "effectiveComposeSha256": eff_compose_sha[:16]},
-        )
-
-        att_gen1 = _write_canonical_full_runtime_attestation(
+        # Create updated control plane + edge + device-gateway containers first so canonical FULL_RUNTIME_VERIFIED attestation binds exact Container IDs
+        _run([*compose_full, "--profile", "device", "up", "--no-start"], env=env_on, timeout=180)
+        att_gen2 = _write_canonical_full_runtime_attestation(
             att_dir=att_dir,
             compose_dir=COMPOSE_DIR,
             signing_key=signing_key_bytes,
@@ -938,19 +1025,28 @@ def main() -> int:
             engine_identity=engine_id,
             effective_compose_sha=eff_compose_sha,
             compose_files=compose_full_files,
-            generation=1,
+            env=env_on,
+            profiles=("device",),
+            generation=2,
+        )
+        _run([*compose_full, "--profile", "device", "up", "-d"], env=env_on, timeout=180)
+        _wait_http(f"http://127.0.0.1:{args.port}/healthz", expected_status=200, timeout_s=90)
+        _record(
+            "step_03_exposure_mode_switch",
+            True,
+            {"ingressMode": "reverse_proxy", "effectiveComposeSha256": eff_compose_sha[:16]},
         )
         _record(
             "step_04_canonical_full_runtime_attestation",
-            att_gen1.get("attestationPhase") == "FULL_RUNTIME_VERIFIED"
-            and str(att_gen1.get("signature", "")).startswith("ed25519:"),
-            {"generation": att_gen1["attestationGeneration"], "phase": att_gen1["attestationPhase"]},
+            att_gen2.get("attestationPhase") == "FULL_RUNTIME_VERIFIED"
+            and str(att_gen2.get("signature", "")).startswith("ed25519:")
+            and "device-gateway" in (att_gen2.get("containerIds") or {}),
+            {"generation": att_gen2["attestationGeneration"], "phase": att_gen2["attestationPhase"]},
         )
 
         # ------------------------------------------------------------------
         # STEP 5: Activate Device Gateway + HF-02 Live Authority & Secret Isolation
         # ------------------------------------------------------------------
-        _run([*compose_full, "--profile", "device", "up", "-d", "device-gateway"], env=env_on, timeout=180)
         dg_cid = _run([*compose_full, "--profile", "device", "ps", "-q", "device-gateway"], env=env_on).stdout.strip()
         readyz_json: dict[str, Any] = {}
         for _ in range(30):
@@ -1172,7 +1268,9 @@ def main() -> int:
             engine_identity=engine_id,
             effective_compose_sha=eff_compose_sha,
             compose_files=compose_full_files,
-            generation=2,
+            env=env_on,
+            profiles=("device",),
+            generation=3,
             expired=True,
         )
         time.sleep(2.0)
