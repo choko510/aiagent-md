@@ -9,18 +9,15 @@ checks, and preserves UNKNOWN effect semantics on lost ACK / timeout.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
+import hmac
 import json
 import os
+import sys
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from aiagent_core import config, control
 from aiagent_core.control import Claim
@@ -38,6 +35,38 @@ from .device_dispatch import (
     verify_device_signed_receipt,
 )
 from .executors import Destination, ExecutorFailed, ExecutorUnknown, valid_receipt
+
+
+def _load_gateway_gates() -> Any:
+    try:
+        from device_gateway import gates as gw_gates
+
+        return gw_gates
+    except ImportError:
+        pass
+    try:
+        from backend.device_gateway import gates as gw_gates
+
+        return gw_gates
+    except ImportError:
+        pass
+    backend_dir = str(Path(__file__).resolve().parents[4])
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+    from device_gateway import gates as gw_gates
+
+    return gw_gates
+
+
+_GATES = _load_gateway_gates()
+
+DeviceProductionGateStatus = _GATES.DeviceProductionGateStatus
+RpcKeyConfigError = _GATES.RpcKeyConfigError
+SigningKeyConfigError = _GATES.SigningKeyConfigError
+is_valid_gateway_endpoint = _GATES.is_valid_gateway_endpoint
+resolve_control_signing_key = _GATES.resolve_control_signing_key
+resolve_rpc_key_for_caller = _GATES.resolve_rpc_key_for_caller
+resolve_rpc_keys = _GATES.resolve_rpc_keys
 
 _CAPABILITY_BY_OP: dict[str, str] = {
     "desktop_enumerate_windows": "desktop_enumerate",
@@ -94,140 +123,11 @@ _WINDOW_BOUND_OPS = frozenset(
 )
 
 
-def _is_truthy(val: str | None) -> bool:
-    return (val or "").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _read_device_secret(name: str, env: Mapping[str, str] | None = None) -> str | None:
-    e = env if env is not None else os.environ
-    file_path = e.get(f"{name}_FILE", "").strip()
-    if file_path:
-        try:
-            raw = Path(file_path).read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        return raw or None
-    raw = e.get(name, "").strip()
-    return raw or None
-
-
-def _is_valid_gateway_endpoint(endpoint: str | None) -> bool:
-    ep = (endpoint or "").strip()
-    if not ep:
-        return False
-    if ep.startswith("unix:"):
-        return len(ep[5:].strip()) > 0
-    if ep.startswith("tcp:"):
-        rest = ep[4:].strip()
-        if ":" not in rest:
-            return False
-        host, port_s = rest.rsplit(":", 1)
-        if not host.strip() or not port_s.isdigit():
-            return False
-        return 0 <= int(port_s) <= 65535
-    return False
-
-
-def _is_valid_hmac_rpc_key(raw: str | None) -> bool:
-    spec = (raw or "").strip()
-    if not spec:
-        return False
-    try:
-        if "=" not in spec:
-            return len(bytes.fromhex(spec)) >= 32
-        found = False
-        for part in spec.replace("\n", ",").split(","):
-            entry = part.strip()
-            if not entry:
-                continue
-            name, sep, hexkey = entry.partition("=")
-            if not sep or not name.strip() or len(bytes.fromhex(hexkey.strip())) < 32:
-                return False
-            found = True
-        return found
-    except ValueError:
-        return False
-
-
-def _load_ed25519_private_key(raw: str | None) -> Ed25519PrivateKey | None:
-    val = (raw or "").strip()
-    if not val:
-        return None
-    if "-----BEGIN" in val:
-        try:
-            loaded = load_pem_private_key(val.encode("utf-8"), password=None)
-            return loaded if isinstance(loaded, Ed25519PrivateKey) else None
-        except Exception:
-            return None
-    try:
-        raw_bytes = bytes.fromhex(val)
-    except ValueError:
-        return None
-    if len(raw_bytes) == 32:
-        try:
-            return Ed25519PrivateKey.from_private_bytes(raw_bytes)
-        except Exception:
-            return None
-    if len(raw_bytes) == 64:
-        try:
-            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
-            sk = Ed25519PrivateKey.from_private_bytes(raw_bytes[:32])
-            pub = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-            return sk if pub == raw_bytes[32:] else None
-        except Exception:
-            return None
-    return None
-
-
 def _valid_trusted_proxy_cidrs(raw: str | None) -> bool:
-    parts = [p.strip() for p in (raw or "").replace("\n", ",").split(",") if p.strip()]
-    if not parts:
-        return False
     try:
-        for p_item in parts:
-            ipaddress.ip_network(p_item, strict=False)
-        return True
+        return len(_GATES.parse_trusted_proxy_cidrs(raw)) > 0
     except ValueError:
         return False
-
-
-def _file_exists(path: str | None) -> bool:
-    p_str = (path or "").strip()
-    if not p_str:
-        return False
-    try:
-        return Path(p_str).is_file()
-    except OSError:
-        return False
-
-
-@dataclass(frozen=True, slots=True)
-class DeviceProductionGateStatus:
-    allowed: bool
-    reason: str
-    profile: str
-    device_enabled: bool
-    real_drivers_enabled: bool
-    gateway_endpoint_valid: bool
-    gateway_rpc_key_valid: bool
-    control_signing_key_valid: bool
-    require_signed_receipt: bool
-    transport_security_valid: bool
-    transport_mode: str
-    remaining_gates: tuple[str, ...]
-
-    def to_capabilities_dict(self) -> dict[str, Any]:
-        return {
-            "deviceEnabled": self.device_enabled,
-            "realDriversEnabled": self.real_drivers_enabled,
-            "gatewayEndpoint": self.gateway_endpoint_valid,
-            "gatewayRpcKey": self.gateway_rpc_key_valid,
-            "controlSigningKey": self.control_signing_key_valid,
-            "requireSignedReceipt": self.require_signed_receipt,
-            "transportSecurity": self.transport_security_valid,
-            "transportMode": self.transport_mode,
-        }
 
 
 def evaluate_device_production_gates(
@@ -235,99 +135,14 @@ def evaluate_device_production_gates(
     profile: str | None = None,
     env: Mapping[str, str] | None = None,
     require_signed_receipt: bool | None = None,
-) -> DeviceProductionGateStatus:
-    """Evaluate all R6 production activation gates fail-closed."""
+) -> Any:
+    """Evaluate all R6/R10 production activation gates fail-closed via canonical `device_gateway.gates`."""
     e = env if env is not None else os.environ
     eff_profile = (profile if profile is not None else config.profile(e)).strip().lower()
-
-    device_enabled = _is_truthy(e.get("AIAGENT_DEVICE_ENABLED", "0"))
-    real_drivers_enabled = _is_truthy(e.get("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "0"))
-    gateway_endpoint_valid = _is_valid_gateway_endpoint(e.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT"))
-    rpc_raw = _read_device_secret("AIAGENT_DEVICE_GATEWAY_RPC_KEYS", e) or _read_device_secret(
-        "AIAGENT_DEVICE_GATEWAY_RPC_KEY", e
-    )
-    gateway_rpc_key_valid = _is_valid_hmac_rpc_key(rpc_raw)
-    control_signing_key_valid = (
-        _load_ed25519_private_key(_read_device_secret("AIAGENT_DEVICE_CONTROL_SIGNING_KEY", e)) is not None
-    )
-
-    if require_signed_receipt is not None:
-        signed_receipt_ok = bool(require_signed_receipt)
-    else:
-        raw_req = e.get("AIAGENT_DEVICE_REQUIRE_SIGNED_RECEIPT")
-        signed_receipt_ok = True if raw_req is None else _is_truthy(raw_req)
-
-    direct_tls_ok = _file_exists(e.get("AIAGENT_DEVICE_TLS_CERT_FILE")) and _file_exists(
-        e.get("AIAGENT_DEVICE_TLS_KEY_FILE")
-    )
-    edge_ok = _is_truthy(e.get("AIAGENT_DEVICE_TRUSTED_EDGE_PROXY", "0")) and _valid_trusted_proxy_cidrs(
-        e.get("AIAGENT_TRUSTED_PROXY_CIDRS")
-    )
-    if direct_tls_ok:
-        transport_security_valid = True
-        transport_mode = "direct_tls"
-    elif edge_ok:
-        transport_security_valid = True
-        transport_mode = "trusted_edge_proxy"
-    else:
-        transport_security_valid = False
-        transport_mode = "none"
-
-    remaining: list[str] = []
-    if not device_enabled:
-        remaining.append("AIAGENT_DEVICE_ENABLED")
-    if not real_drivers_enabled:
-        remaining.append("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED")
-    if not gateway_endpoint_valid:
-        remaining.append("AIAGENT_DEVICE_GATEWAY_ENDPOINT")
-    if not gateway_rpc_key_valid:
-        remaining.append("AIAGENT_DEVICE_GATEWAY_RPC_KEY")
-    if not control_signing_key_valid:
-        remaining.append("AIAGENT_DEVICE_CONTROL_SIGNING_KEY")
-    if not signed_receipt_ok:
-        remaining.append("REQUIRE_SIGNED_RECEIPT")
-    if not transport_security_valid:
-        remaining.append("DEVICE_TRANSPORT_TLS_OR_TRUSTED_EDGE_PROXY")
-
-    if eff_profile != "production":
-        return DeviceProductionGateStatus(
-            allowed=real_drivers_enabled,
-            reason="ok" if real_drivers_enabled else "DEVICE_REAL_DRIVERS_DISABLED",
-            profile=eff_profile,
-            device_enabled=device_enabled,
-            real_drivers_enabled=real_drivers_enabled,
-            gateway_endpoint_valid=gateway_endpoint_valid,
-            gateway_rpc_key_valid=gateway_rpc_key_valid,
-            control_signing_key_valid=control_signing_key_valid,
-            require_signed_receipt=signed_receipt_ok,
-            transport_security_valid=transport_security_valid,
-            transport_mode=transport_mode,
-            remaining_gates=tuple(remaining),
-        )
-
-    if not device_enabled:
-        reason = "DEVICE_PRODUCTION_DISABLED"
-        allowed = False
-    elif remaining:
-        reason = "DEVICE_PRODUCTION_GATES_UNMET"
-        allowed = False
-    else:
-        reason = "ok"
-        allowed = True
-
-    return DeviceProductionGateStatus(
-        allowed=allowed,
-        reason=reason,
+    return _GATES.evaluate_device_production_gates(
         profile=eff_profile,
-        device_enabled=device_enabled,
-        real_drivers_enabled=real_drivers_enabled,
-        gateway_endpoint_valid=gateway_endpoint_valid,
-        gateway_rpc_key_valid=gateway_rpc_key_valid,
-        control_signing_key_valid=control_signing_key_valid,
-        require_signed_receipt=signed_receipt_ok,
-        transport_security_valid=transport_security_valid,
-        transport_mode=transport_mode,
-        remaining_gates=tuple(remaining),
+        env=e,
+        require_signed_receipt=require_signed_receipt,
     )
 
 
@@ -345,14 +160,15 @@ def device_real_drivers_enabled(*, profile: str | None = None) -> tuple[bool, st
     return True, "ok"
 
 
-def device_gateway_wired() -> bool:
-    """True only when cross-process Device Gateway relay endpoint + >=32-byte RPC key are both configured."""
-    if not _is_valid_gateway_endpoint(os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT")):
+def device_gateway_wired(*, env: Mapping[str, str] | None = None) -> bool:
+    """True only when cross-process Device Gateway relay endpoint + valid `tool_gateway` RPC key are configured."""
+    e = env if env is not None else os.environ
+    if not is_valid_gateway_endpoint(e.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT")):
         return False
-    rpc_raw = _read_device_secret("AIAGENT_DEVICE_GATEWAY_RPC_KEYS") or _read_device_secret(
-        "AIAGENT_DEVICE_GATEWAY_RPC_KEY"
-    )
-    return _is_valid_hmac_rpc_key(rpc_raw)
+    try:
+        return resolve_rpc_key_for_caller("tool_gateway", env=e, required=True) is not None
+    except RpcKeyConfigError:
+        return False
 
 
 def device_tool_surface_allowed(
@@ -383,14 +199,26 @@ class DeviceExecutor:
         self.db = db
         self.dispatcher_wired: bool = dispatcher is not None
         self.dispatcher: DeviceDispatcher = dispatcher or ActiveDeviceRegistry()
+        prof = config.profile()
         if signer is not None:
+            if prof == "production":
+                try:
+                    resolved = resolve_control_signing_key(required=True)
+                except SigningKeyConfigError as exc:
+                    raise RuntimeError(str(exc)) from exc
+                assert resolved is not None
+                if not isinstance(signer, DeviceAuthoritySigner) or not hmac.compare_digest(
+                    signer.public_key_bytes(), resolved.public_key_bytes
+                ):
+                    raise RuntimeError("DEVICE_CONTROL_SIGNING_KEY_MISMATCH")
             self.signer = signer
         else:
-            loaded_key = _load_ed25519_private_key(_read_device_secret("AIAGENT_DEVICE_CONTROL_SIGNING_KEY"))
-            if loaded_key is not None:
-                self.signer = DeviceAuthoritySigner(loaded_key)
-            elif config.profile() == "production":
-                raise RuntimeError("DEVICE_CONTROL_SIGNING_KEY_REQUIRED")
+            try:
+                resolved = resolve_control_signing_key(required=(prof == "production"))
+            except SigningKeyConfigError as exc:
+                raise RuntimeError(str(exc)) from exc
+            if resolved is not None:
+                self.signer = DeviceAuthoritySigner(resolved.to_ed25519_private_key())
             else:
                 self.signer = DeviceAuthoritySigner()
         self.context: dict[str, dict[str, Any]] = {}

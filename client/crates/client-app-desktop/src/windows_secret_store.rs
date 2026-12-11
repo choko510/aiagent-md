@@ -9,12 +9,13 @@
 #![allow(clippy::upper_case_acronyms, non_camel_case_types)]
 
 use client_transport::{
-    PlatformSecretBridge, SecretStore, SecretString, TransportError,
-    WindowsCredentialStoreAdapter, WindowsCredentialStorePolicy,
+    PlatformSecretBridge, SecretStore, SecretString, TransportError, WindowsCredentialStoreAdapter,
+    WindowsCredentialStorePolicy,
 };
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+use std::sync::atomic::{Ordering, compiler_fence};
 
 type BOOL = i32;
 type DWORD = u32;
@@ -25,6 +26,56 @@ const CRED_TYPE_GENERIC: DWORD = 1;
 const CRED_PERSIST_LOCAL_MACHINE: DWORD = 2;
 const CRYPTPROTECT_UI_FORBIDDEN: DWORD = 0x01;
 const ERROR_NOT_FOUND: DWORD = 1168;
+
+/// Zero-dependency RAII wrapper around sensitive plaintext byte buffers that guarantees
+/// volatile zeroization on drop (including early error returns).
+struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    fn zeroize_slice(buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Consumes the decrypted plaintext buffer directly into a [`SecretString`] without
+    /// creating an extra unzeroed clone. On any validation error, `self` drops and zeroizes
+    /// the plaintext bytes automatically.
+    fn into_secret_string(mut self) -> Result<SecretString, TransportError> {
+        let s_ref = std::str::from_utf8(&self.0).map_err(|_| {
+            TransportError::SecretStoreError("decrypted secret is not valid UTF-8".to_string())
+        })?;
+        if s_ref.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(TransportError::Protocol(
+                "secret header value contains unsafe control characters".to_string(),
+            ));
+        }
+        let owned_bytes = std::mem::take(&mut self.0);
+        // SAFETY: UTF-8 validity was just verified by `std::str::from_utf8` above.
+        let owned = unsafe { String::from_utf8_unchecked(owned_bytes) };
+        SecretString::new(owned)
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        Self::zeroize_slice(&mut self.0);
+        self.0.clear();
+    }
+}
 
 #[repr(C)]
 struct FILETIME {
@@ -110,7 +161,7 @@ fn target_name(service: &str, key: &str) -> String {
 }
 
 fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
-    let mut input_copy = plaintext.to_vec();
+    let mut input_copy = ZeroizingBytes::new(plaintext.to_vec());
     let in_blob = DATA_BLOB {
         cb_data: u32::try_from(input_copy.len()).map_err(|_| {
             TransportError::SecretStoreError("secret too large for DPAPI".to_string())
@@ -132,9 +183,7 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
             &mut out_blob,
         )
     };
-    for b in &mut input_copy {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
+    drop(input_copy);
     if ok == 0 || out_blob.pb_data.is_null() {
         let code = unsafe { GetLastError() };
         return Err(TransportError::SecretStoreError(format!(
@@ -149,12 +198,11 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
     Ok(protected)
 }
 
-fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
+fn dpapi_unprotect(ciphertext: &[u8]) -> Result<ZeroizingBytes, TransportError> {
     let mut cipher_copy = ciphertext.to_vec();
     let in_blob = DATA_BLOB {
-        cb_data: u32::try_from(cipher_copy.len()).map_err(|_| {
-            TransportError::SecretStoreError("DPAPI blob too large".to_string())
-        })?,
+        cb_data: u32::try_from(cipher_copy.len())
+            .map_err(|_| TransportError::SecretStoreError("DPAPI blob too large".to_string()))?,
         pb_data: cipher_copy.as_mut_ptr(),
     };
     let mut out_blob = DATA_BLOB {
@@ -180,10 +228,8 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
     }
     let slice =
         unsafe { std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize) };
-    let plain = slice.to_vec();
-    for b in slice.iter_mut() {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
+    let plain = ZeroizingBytes::new(slice.to_vec());
+    ZeroizingBytes::zeroize_slice(slice);
     unsafe {
         LocalFree(out_blob.pb_data.cast());
     }
@@ -237,14 +283,8 @@ impl PlatformSecretBridge for WindowsCredentialStoreBridge {
         if blob.is_empty() {
             return Ok(None);
         }
-        let mut plain = dpapi_unprotect(&blob)?;
-        let decoded = String::from_utf8(plain.clone()).map_err(|_| {
-            TransportError::SecretStoreError("decrypted secret is not valid UTF-8".to_string())
-        });
-        for b in &mut plain {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        Ok(Some(SecretString::new(decoded?)?))
+        let plain = dpapi_unprotect(&blob)?;
+        Ok(Some(plain.into_secret_string()?))
     }
 
     fn write_secret(

@@ -759,16 +759,18 @@ impl SseControlSignal {
     }
 
     fn current_reset_seq(&self) -> u64 {
-        self.state
-            .lock()
-            .map(|g| g.reset_backoff_seq)
-            .unwrap_or(0)
+        self.state.lock().map(|g| g.reset_backoff_seq).unwrap_or(0)
     }
 
     /// Waits up to `total_ms` without polling.
     /// Returns `Ok(true)` if woken early by a network/foreground reset signal,
     /// `Ok(false)` if the full backoff elapsed, or `Err(())` if cancelled.
-    fn wait_backoff(&self, total_ms: u64, cancel_flag: &AtomicBool, seen_reset_seq: &mut u64) -> Result<bool, ()> {
+    fn wait_backoff(
+        &self,
+        total_ms: u64,
+        cancel_flag: &AtomicBool,
+        seen_reset_seq: &mut u64,
+    ) -> Result<bool, ()> {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(());
         }
@@ -788,15 +790,11 @@ impl SseControlSignal {
         let target_seq = *seen_reset_seq;
         let (guard, _timeout_res) = self
             .condvar
-            .wait_timeout_while(
-                guard,
-                std::time::Duration::from_millis(total_ms),
-                |st| {
-                    !st.cancelled
-                        && !cancel_flag.load(Ordering::SeqCst)
-                        && st.reset_backoff_seq == target_seq
-                },
-            )
+            .wait_timeout_while(guard, std::time::Duration::from_millis(total_ms), |st| {
+                !st.cancelled
+                    && !cancel_flag.load(Ordering::SeqCst)
+                    && st.reset_backoff_seq == target_seq
+            })
             .unwrap_or_else(|e| e.into_inner());
 
         if guard.cancelled || cancel_flag.load(Ordering::SeqCst) {
@@ -2538,8 +2536,8 @@ impl RuntimeExecutor {
                     _ => TlsTrustPolicy::SystemRoots,
                 };
 
-                let has_explicit_creds = credentials.bearer_token.is_some()
-                    || credentials.cookie.is_some();
+                let has_explicit_creds =
+                    credentials.bearer_token.is_some() || credentials.cookie.is_some();
 
                 match build_runtime_client_with_options(
                     &profile.canonical_origin,
@@ -4212,7 +4210,11 @@ fn run_worker_loop(
                                             (IDLE_EOF_BASE_MS.saturating_mul(1u64 << shift))
                                                 .min(IDLE_EOF_MAX_MS)
                                         };
-                                        match signal.wait_backoff(delay_ms, &cancel, &mut seen_reset_seq) {
+                                        match signal.wait_backoff(
+                                            delay_ms,
+                                            &cancel,
+                                            &mut seen_reset_seq,
+                                        ) {
                                             Ok(true) => {
                                                 durable.reset_attempts();
                                                 consecutive_idle_eofs = 0;
@@ -4254,7 +4256,11 @@ fn run_worker_loop(
                                             notify(&wk);
                                             break;
                                         };
-                                        match signal.wait_backoff(delay_ms, &cancel, &mut seen_reset_seq) {
+                                        match signal.wait_backoff(
+                                            delay_ms,
+                                            &cancel,
+                                            &mut seen_reset_seq,
+                                        ) {
                                             Ok(true) => {
                                                 durable.reset_attempts();
                                                 consecutive_idle_eofs = 0;
@@ -4274,7 +4280,9 @@ fn run_worker_loop(
                                 notify(&wk);
                                 break;
                             }
-                            Err(TransportError::HttpStatus { status, message, .. }) => {
+                            Err(TransportError::HttpStatus {
+                                status, message, ..
+                            }) => {
                                 let _ = tx.send(RuntimeEvent::SseStatus {
                                     envelope: envelope.clone(),
                                     status_code: status,

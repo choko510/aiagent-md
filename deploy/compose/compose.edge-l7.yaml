@@ -1,4 +1,4 @@
-# Universal L7 Edge overlay (ADR-046, R1)
+# Universal L7 Edge overlay (ADR-046, R1/R10-01)
 # Replaces the legacy L4 TCP forwarder with a minimal-footprint Nginx L7 edge (~6-12 MiB RSS,
 # fitting within the 48m `core-2g` budget) with zero secrets on [edge, web].
 #
@@ -23,6 +23,7 @@ services:
     environment: !reset
       AIAGENT_API_UPSTREAM: ${AIAGENT_API_UPSTREAM:-http://api:8080}
       AIAGENT_DEVICE_GATEWAY_UPSTREAM: ${AIAGENT_DEVICE_GATEWAY_UPSTREAM:-http://device-gateway:8443}
+      AIAGENT_EDGE_TRUSTED_PROXY_CIDR: ${AIAGENT_EDGE_TRUSTED_PROXY_CIDR:-127.0.0.1/32}
       NGINX_ENVSUBST_FILTER: "^AIAGENT_"
     volumes: !reset
       - ../ingress/edge/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro

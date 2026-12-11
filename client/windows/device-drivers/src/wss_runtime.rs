@@ -1431,7 +1431,10 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert!(handle.is_finished(), "runtime should exit promptly on Notify");
+            assert!(
+                handle.is_finished(),
+                "runtime should exit promptly on Notify"
+            );
         });
         assert!(stopped.load(Ordering::SeqCst));
         assert!(start.elapsed() < Duration::from_secs(2));

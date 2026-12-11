@@ -1,12 +1,50 @@
-# Universal L7 Edge (Nginx) for aiagent-md (ADR-046, R1)
+# Universal L7 Edge (Nginx) for aiagent-md (ADR-046, R1/R10-01)
 # - Zero secrets; sits on [edge, web] networks only.
 # - Demultiplexes /v1/device/connect & /v1/device/pair (WSS) to device-gateway:8443.
 # - Routes all other HTTP/SSE/WS traffic to api:8080 with non-buffering SSE.
-# - Strips client-supplied X-Forwarded-* and Forwarded headers to prevent spoofing.
+# - Multi-hop proxy trust hardening (R10-01): NEVER unconditionally trust client-supplied
+#   X-Forwarded-* headers. Only preserve upstream X-Forwarded-Proto / X-Forwarded-Host and
+#   append X-Forwarded-For when $remote_addr matches AIAGENT_EDGE_TRUSTED_PROXY_CIDR
+#   (default 127.0.0.1/32); strip/overwrite spoofed headers from untrusted peers.
 
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      close;
+}
+
+# Explicit upstream reverse-proxy trust gate keyed on direct peer $remote_addr
+geo $remote_addr $aiagent_trusted_upstream {
+    default 0;
+    ${AIAGENT_EDGE_TRUSTED_PROXY_CIDR} 1;
+}
+
+# Sanitize upstream X-Forwarded-Proto to strict http|https; reject arbitrary/conflicting values
+map $http_x_forwarded_proto $aiagent_sanitized_xfp {
+    ~*^https$ https;
+    ~*^http$  http;
+    default   $scheme;
+}
+
+map $aiagent_trusted_upstream $aiagent_effective_proto {
+    1       $aiagent_sanitized_xfp;
+    default $scheme;
+}
+
+# Append X-Forwarded-For ONLY from trusted upstream proxies; overwrite with $remote_addr otherwise
+map $aiagent_trusted_upstream $aiagent_effective_xff {
+    1       $proxy_add_x_forwarded_for;
+    default $remote_addr;
+}
+
+# Preserve upstream X-Forwarded-Host ONLY from trusted upstream proxies (when non-empty)
+map $http_x_forwarded_host $aiagent_sanitized_xfh {
+    ""      $http_host;
+    default $http_x_forwarded_host;
+}
+
+map $aiagent_trusted_upstream $aiagent_effective_xfh {
+    1       $aiagent_sanitized_xfh;
+    default $http_host;
 }
 
 server {
@@ -31,11 +69,11 @@ server {
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
 
-        # Overwrite forwarded headers (strip client-supplied spoofing attempts)
+        # Trusted-upstream-gated forwarded headers; strip RFC 7239 Forwarded to avoid conflicts
         proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-For $aiagent_effective_xff;
+        proxy_set_header X-Forwarded-Proto $aiagent_effective_proto;
+        proxy_set_header X-Forwarded-Host $aiagent_effective_xfh;
         proxy_set_header Forwarded "";
 
         proxy_buffering off;
@@ -55,11 +93,11 @@ server {
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
 
-        # Overwrite forwarded headers (strip client-supplied spoofing attempts)
+        # Trusted-upstream-gated forwarded headers; strip RFC 7239 Forwarded to avoid conflicts
         proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-For $aiagent_effective_xff;
+        proxy_set_header X-Forwarded-Proto $aiagent_effective_proto;
+        proxy_set_header X-Forwarded-Host $aiagent_effective_xfh;
         proxy_set_header Forwarded "";
 
         # Disable buffering & caching for SSE (/events/stream) and live streams

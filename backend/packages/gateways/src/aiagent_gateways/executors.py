@@ -389,22 +389,28 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
 
         out["multimodal"] = MultimodalToolExecutor(db)
     from .device_dispatch import DeviceAuthoritySigner, RpcDeviceDispatcher
-    from .device_executor import DeviceExecutor, device_real_drivers_enabled
+    from .device_executor import (
+        DeviceExecutor,
+        device_real_drivers_enabled,
+        resolve_control_signing_key,
+        resolve_rpc_key_for_caller,
+    )
 
-    dev_ok, _ = device_real_drivers_enabled(profile=config.profile())
+    dev_profile = config.profile()
+    dev_ok, _ = device_real_drivers_enabled(profile=dev_profile)
     dev_endpoint = os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip()
     if db is not None and dev_ok and dev_endpoint:
-        dev_rpc_key = secret("AIAGENT_DEVICE_GATEWAY_RPC_KEY")
+        dev_rpc_key = resolve_rpc_key_for_caller("tool_gateway", required=True)
         assert dev_rpc_key is not None
-        auth_seed = secret("AIAGENT_DEVICE_AUTHORITY_SIGNING_KEY", required=False)
+        resolved_signing = resolve_control_signing_key(required=(dev_profile == "production"))
         signer = (
-            DeviceAuthoritySigner.from_seed_bytes(bytes.fromhex(auth_seed.reveal()))
-            if auth_seed is not None
+            DeviceAuthoritySigner(resolved_signing.to_ed25519_private_key())
+            if resolved_signing is not None
             else DeviceAuthoritySigner()
         )
         out["device"] = DeviceExecutor(
             db,
-            dispatcher=RpcDeviceDispatcher(dev_endpoint, bytes.fromhex(dev_rpc_key.reveal())),
+            dispatcher=RpcDeviceDispatcher(dev_endpoint, dev_rpc_key, caller="tool_gateway"),
             signer=signer,
         )
 

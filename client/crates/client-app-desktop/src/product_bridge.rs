@@ -784,7 +784,13 @@ fn run_worker_loop(
                 } else {
                     AuthCredentials::None
                 };
-                match build_runtime_client_with_store(&server_url, bearer_token, cookie, csrf_token, desktop_platform_secret_store()) {
+                match build_runtime_client_with_store(
+                    &server_url,
+                    bearer_token,
+                    cookie,
+                    csrf_token,
+                    desktop_platform_secret_store(),
+                ) {
                     Ok(c) => {
                         v2_client = CustomizationV2HttpClient::new(
                             ProductClientConfig::new(c.origin().clone(), v2_creds.clone()),
@@ -838,7 +844,13 @@ fn run_worker_loop(
                 token,
                 ttl_seconds,
             } => {
-                match build_runtime_client_with_store(&server_url, None, None, None, desktop_platform_secret_store()) {
+                match build_runtime_client_with_store(
+                    &server_url,
+                    None,
+                    None,
+                    None,
+                    desktop_platform_secret_store(),
+                ) {
                     Ok(c) => {
                         if let Some(cancel) = active_sse_cancel.take() {
                             cancel.store(true, Ordering::SeqCst);
@@ -2344,8 +2356,8 @@ fn send_err(tx: &IdentityEventSender, session_epoch: u64, context: &str, err: Tr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client_runtime::build_runtime_client;
     use crate::cli::CliConfig;
+    use client_runtime::build_runtime_client;
     #[cfg(feature = "allow-loopback-http")]
     use serde_json::json;
     #[cfg(feature = "allow-loopback-http")]

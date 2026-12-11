@@ -847,6 +847,8 @@ def public_origin(env: Mapping[str, str] | None = None) -> str | None:
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise ConfigError("AIAGENT_PUBLIC_ORIGIN is missing a hostname")
+    if hostname == "trycloudflare.com" or hostname.endswith(".trycloudflare.com"):
+        raise ConfigError("AIAGENT_PUBLIC_ORIGIN must not use ephemeral trycloudflare.com Quick Tunnel domains")
     try:
         port = parsed.port
     except ValueError as exc:
@@ -945,6 +947,13 @@ def rate_limit_rpm(env: Mapping[str, str] | None = None) -> int:
     if not val_s.isascii() or not val_s.isdigit():
         raise ConfigError("AIAGENT_RATE_LIMIT_RPM must be a non-negative integer")
     return int(val_s)
+
+
+def rate_limit_store_path(env: Mapping[str, str] | None = None) -> str | None:
+    """Read optional `AIAGENT_RATE_LIMIT_STORE_PATH` for shared SQLite multi-worker rate limiting."""
+    e = env if env is not None else os.environ
+    raw = e.get("AIAGENT_RATE_LIMIT_STORE_PATH", "").strip()
+    return raw or None
 
 
 def server_identity_id(env: Mapping[str, str] | None = None) -> str:

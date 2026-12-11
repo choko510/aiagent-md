@@ -23,17 +23,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from nacl.signing import SigningKey
-from websockets.asyncio.client import connect as ws_connect
-from websockets.exceptions import ConnectionClosed
-from websockets.typing import Subprotocol
-
 from aiagent_api.device_routes import build_device_router
 from aiagent_core.commands import Scope
 from aiagent_domain import uuid7
@@ -59,10 +48,19 @@ from backend.device_gateway.gates import (
 from backend.device_gateway.gates import sanitize_audit_fields
 from backend.device_gateway.server import (
     DeviceGatewayServer,
-    GatewayDeviceRegistry,
     build_tls_server_context,
 )
 from backend.device_gateway.wss import DeviceWss
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from nacl.signing import SigningKey
+from websockets.asyncio.client import connect as ws_connect
+from websockets.exceptions import ConnectionClosed
+from websockets.typing import Subprotocol
 
 
 def _build_self_signed_tls(tmp_path: Path) -> tuple[Path, Path]:
@@ -325,7 +323,7 @@ def _make_capabilities_client() -> TestClient:
     def _scope() -> Scope:
         return Scope(tenant_id=uuid7(), user_id=uuid7(), workspace_id=uuid7())
 
-    app.include_router(build_device_router(lambda: _DummyDb(), _scope))
+    app.include_router(build_device_router(_DummyDb, _scope))
     return TestClient(app)
 
 
@@ -818,7 +816,7 @@ def test_r6_audit_log_redacts_tokens_keys_signatures_and_nonces() -> None:
         }
     )
     assert redacted["tenant_id"] == "t-1"
-    assert redacted["token"] == "[REDACTED]"
+    assert redacted["token"] == "[REDACTED]"  # noqa: S105
     assert redacted["rpc_key"] == "[REDACTED]"
     assert redacted["signing_key"] == "[REDACTED]"
     assert redacted["signature"] == "[REDACTED]"

@@ -6,8 +6,7 @@ use crate::dto::{
     ensure_debug_only_feature_allowed, AuditQueryFilter, AuditQueryResult, DevicePermissions,
     DeviceSnapshot, JournalEntryDto, LocalPolicyInput, NativeExecConfigInput, PairingChallengeDto,
     PairingStartRequest, ProfileBoundEnrollmentPlan, QrPairingBundle, ScopeBindingKey,
-    ServiceError, SessionBootstrapDto, StartupPreferences,
-    TargetWindowDto,
+    ServiceError, SessionBootstrapDto, StartupPreferences, TargetWindowDto,
 };
 use crate::lifecycle::InteractiveSessionGuard;
 use crate::store::{
@@ -2545,7 +2544,8 @@ impl DeviceService {
         expected_profile_id: Option<&str>,
         now_ms: u64,
     ) -> Result<PairingChallengeDto, ServiceError> {
-        let plan = self.prepare_profile_bound_enrollment(raw_bundle, expected_profile_id, now_ms)?;
+        let plan =
+            self.prepare_profile_bound_enrollment(raw_bundle, expected_profile_id, now_ms)?;
         self.with_core(|c| {
             if c.ca_pin_sha256.is_none() {
                 c.ca_pin_sha256 = plan.ca_pin_sha256.clone();

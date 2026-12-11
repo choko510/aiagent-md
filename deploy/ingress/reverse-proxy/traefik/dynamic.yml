@@ -1,5 +1,6 @@
-# Traefik v3 Dynamic Configuration Preset for aiagent-md (R2 / ADR-046)
-# Configure a `letsencrypt` ACME certResolver and `websecure` (:443) entryPoint in traefik.yml.
+# Traefik v3 Dynamic Configuration Preset for aiagent-md (R2 / R10-01 / ADR-046)
+# Configure a `letsencrypt` ACME certResolver and `websecure` (:443) entryPoint in traefik.yml
+# with `forwardedHeaders.insecure: false` (see README.md in this directory).
 # Set AIAGENT_PUBLIC_ORIGIN=https://ai.example.com and AIAGENT_INGRESS_MODE=reverse_proxy on `api`.
 
 http:
@@ -27,7 +28,9 @@ http:
         contentTypeNosniff: true
         referrerPolicy: "strict-origin-when-cross-origin"
         customRequestHeaders:
+          # Pin canonical scheme and host; strip RFC 7239 Forwarded to prevent spoofing/conflicts
           X-Forwarded-Proto: "https"
+          X-Forwarded-Host: "ai.example.com"
           Forwarded: ""
         customResponseHeaders:
           X-Accel-Buffering: "no"

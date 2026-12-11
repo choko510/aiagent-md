@@ -5,12 +5,12 @@
 //! - `RuntimeEvent::SseReconnectExhausted` emission on backoff exhaustion
 //! - `NotifyNetworkChanged` / `NotifyForegroundResume` immediate Condvar wakeup & backoff reset
 
+#[cfg(feature = "allow-loopback-http")]
+use client_runtime::{ArtifactPolicy, ObservePolicy, RuntimeWorker};
 use client_runtime::{
     RuntimeCommand, RuntimeCredentials, RuntimeEvent, RuntimeExecutor, RuntimeScope,
     RuntimeScopeEnvelope, ServerProfile,
 };
-#[cfg(feature = "allow-loopback-http")]
-use client_runtime::{ArtifactPolicy, ObservePolicy, RuntimeWorker};
 #[cfg(feature = "allow-loopback-http")]
 use client_transport::SseReconnectPolicy;
 use client_transport::{
@@ -313,7 +313,13 @@ fn notify_network_changed_wakes_condvar_backoff_immediately() {
     let mut saw_503 = false;
     while Instant::now() < deadline_503 {
         for ev in worker.try_recv_events() {
-            if matches!(ev, RuntimeEvent::SseStatus { status_code: 503, .. }) {
+            if matches!(
+                ev,
+                RuntimeEvent::SseStatus {
+                    status_code: 503,
+                    ..
+                }
+            ) {
                 saw_503 = true;
             }
         }

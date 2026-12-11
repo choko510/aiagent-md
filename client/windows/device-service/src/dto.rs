@@ -199,7 +199,6 @@ pub struct PairingStartRequest {
     pub real_drivers_enabled: bool,
 }
 
-
 /// Profile-bound QR pairing bundle scanned or imported from the paired UI.
 ///
 /// SECURITY INVARIANT:
@@ -238,9 +237,7 @@ pub struct ProfileBoundEnrollmentPlan {
 
 fn validate_clean_id(val: &str, field: &str, max_len: usize) -> Result<String, ServiceError> {
     let trimmed = val.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > max_len
-        || trimmed.bytes().any(|b| b < 32 || b == 127)
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.bytes().any(|b| b < 32 || b == 127)
     {
         return Err(ServiceError::recoverable(
             "INVALID_QR_PAIRING_BUNDLE",
@@ -282,10 +279,7 @@ impl QrPairingBundle {
             })?
         } else if trimmed.starts_with("aiagent-pair://") {
             let parsed = Url::parse(trimmed).map_err(|_| {
-                ServiceError::recoverable(
-                    "INVALID_QR_PAIRING_BUNDLE",
-                    "malformed aiagent-pair URI",
-                )
+                ServiceError::recoverable("INVALID_QR_PAIRING_BUNDLE", "malformed aiagent-pair URI")
             })?;
             let version = parsed.host_str().unwrap_or("").trim().to_owned();
             let mut map = std::collections::BTreeMap::<String, String>::new();
@@ -305,14 +299,18 @@ impl QrPairingBundle {
                     )
                 })
             };
-            let issued_ms = take(&mut map, "issuedMs")?
-                .parse::<u64>()
-                .map_err(|_| ServiceError::recoverable("INVALID_QR_PAIRING_BUNDLE", "invalid issuedMs"))?;
-            let expires_ms = take(&mut map, "expiresMs")?
-                .parse::<u64>()
-                .map_err(|_| ServiceError::recoverable("INVALID_QR_PAIRING_BUNDLE", "invalid expiresMs"))?;
+            let issued_ms = take(&mut map, "issuedMs")?.parse::<u64>().map_err(|_| {
+                ServiceError::recoverable("INVALID_QR_PAIRING_BUNDLE", "invalid issuedMs")
+            })?;
+            let expires_ms = take(&mut map, "expiresMs")?.parse::<u64>().map_err(|_| {
+                ServiceError::recoverable("INVALID_QR_PAIRING_BUNDLE", "invalid expiresMs")
+            })?;
             let bundle = Self {
-                version: if version == "v1" { "1".to_owned() } else { version },
+                version: if version == "v1" {
+                    "1".to_owned()
+                } else {
+                    version
+                },
                 profile_id: take(&mut map, "profileId")?,
                 pair_url: take(&mut map, "pairUrl")?,
                 connect_url: take(&mut map, "connectUrl")?,
@@ -353,7 +351,8 @@ impl QrPairingBundle {
         let profile_id = validate_clean_id(&bundle.profile_id, "profileId", 128)?;
         let tenant_id = validate_clean_id(&bundle.tenant_id, "tenantId", 128)?;
         let owner_user_id = validate_clean_id(&bundle.owner_user_id, "ownerUserId", 128)?;
-        let device_identity_id = validate_clean_id(&bundle.device_identity_id, "deviceIdentityId", 128)?;
+        let device_identity_id =
+            validate_clean_id(&bundle.device_identity_id, "deviceIdentityId", 128)?;
         let device_id = validate_clean_id(&bundle.device_id, "deviceId", 128)?;
         let workspace_id = validate_clean_id(&bundle.workspace_id, "workspaceId", 128)?;
         let task_id = validate_clean_id(&bundle.task_id, "taskId", 128)?;
@@ -383,15 +382,16 @@ impl QrPairingBundle {
             ));
         }
 
-        let server_verifying_key_hex =
-            validate_hex_len(&bundle.server_verifying_key_hex, 64, "serverVerifyingKeyHex")?;
+        let server_verifying_key_hex = validate_hex_len(
+            &bundle.server_verifying_key_hex,
+            64,
+            "serverVerifyingKeyHex",
+        )?;
         let pairing_id_hex = validate_hex_len(&bundle.pairing_id_hex, 32, "pairingIdHex")?;
         let nonce_hex = validate_hex_len(&bundle.nonce_hex, 64, "nonceHex")?;
         let token_hex = validate_hex_len(&bundle.token_hex, 64, "tokenHex")?;
         let ca_pin_sha256 = match bundle.ca_pin_sha256.as_deref() {
-            Some(pin) if !pin.trim().is_empty() => {
-                Some(validate_hex_len(pin, 64, "caPinSha256")?)
-            }
+            Some(pin) if !pin.trim().is_empty() => Some(validate_hex_len(pin, 64, "caPinSha256")?),
             _ => None,
         };
 

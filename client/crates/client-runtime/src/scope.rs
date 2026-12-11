@@ -259,7 +259,8 @@ pub fn build_runtime_client_with_options(
         AuthCredentials::None
     };
 
-    let mut config = ProductClientConfig::new(origin, creds).with_tls_trust_policy(tls_trust_policy);
+    let mut config =
+        ProductClientConfig::new(origin, creds).with_tls_trust_policy(tls_trust_policy);
     if let Some(pid) = profile_id {
         config = config.with_profile_id(pid);
     }

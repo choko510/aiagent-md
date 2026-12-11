@@ -21,6 +21,7 @@ pub use artifact::{
 pub use client_transport::routes::{
     SessionInstanceId, TransportIdentityEnvelope, TransportIdentityMismatch, TransportInstanceId,
 };
+pub use client_transport::{ServerConnectionState, ServerProfile};
 pub use executor::{
     EffectExecutionReport, RuntimeCommand, RuntimeEvent, RuntimeExecutor, RuntimeWorker,
     WakeupCallback,
@@ -40,7 +41,6 @@ pub use observe::{
     decode_observe_status_to_action, parse_observe_freshness, prepare_observe_handshake,
     validate_observe_ws_url, wire_meta_to_core,
 };
-pub use client_transport::{ServerConnectionState, ServerProfile};
 pub use scope::{
     RuntimeCredentials, RuntimeScope, RuntimeScopeEnvelope, build_runtime_client,
     build_runtime_client_with_options, build_runtime_client_with_store, is_stale_envelope,

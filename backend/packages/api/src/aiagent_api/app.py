@@ -565,11 +565,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        if storage_key_ring is None and config.profile() == "production":
-            config.require_production_safety(
-                "api",
-                {"browser storage key ring configured": _load_api_storage_keyring() is not None},
-            )
+        if config.profile() == "production":
+            if storage_key_ring is None:
+                config.require_production_safety(
+                    "api",
+                    {"browser storage key ring configured": _load_api_storage_keyring() is not None},
+                )
+            if config.ingress_mode() != "local_only":
+                config.require_production_safety(
+                    "api",
+                    {"AIAGENT_PUBLIC_ORIGIN configured for non-local ingress": config.public_origin() is not None},
+                )
         state["db"] = db or Database(
             config.secret("AIAGENT_API_DSN").reveal(),  # type: ignore[union-attr]
             max_size=resources.db_pool_max_size("api", default=16),
@@ -685,12 +691,12 @@ def create_app(
 
     app = FastAPI(title="aiagent-md API", version="0.3.0", lifespan=lifespan)
     from .connectivity import (
+        ConnectivityASGIMiddleware,
         build_connectivity_router,
-        create_connectivity_middleware,
         resolve_trusted_forwarded_context,
     )
 
-    app.middleware("http")(create_connectivity_middleware())
+    app.add_middleware(ConnectivityASGIMiddleware)
     if config.profile() == "production":
         app.middleware("http")(production_gate)
     app.include_router(build_connectivity_router())
@@ -1045,8 +1051,15 @@ def create_app(
         if raw_cookie and len(raw_cookie) <= 256:
             s_hash = sha256_bytes(raw_cookie.encode("utf-8"))
             await asyncio.to_thread(get_db().one, "SELECT agent.revoke_web_session(%s)", (s_hash,))
+        is_secure = resolve_trusted_forwarded_context(request).scheme == "https" or config.profile() == "production"
         resp = JSONResponse({"schemaVersion": "1.0", "authenticated": False})
-        resp.delete_cookie(key=_SESSION_COOKIE, path="/")
+        resp.delete_cookie(
+            key=_SESSION_COOKIE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=is_secure,
+        )
         return resp
 
     @app.get("/healthz")

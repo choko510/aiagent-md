@@ -1,33 +1,39 @@
-"""R6 Production Device Gateway explicit opt-in gates & structured audit logging.
+"""R6/R10 Production Device Gateway explicit opt-in gates, canonical key resolvers & structured audit logging.
 
 Default-OFF in production (`AIAGENT_DEVICE_ENABLED=0`). Production activation requires
 ALL four gate groups to be verified simultaneously:
 1. Explicit opt-in: `AIAGENT_DEVICE_ENABLED=1` AND `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1`
-2. Gateway RPC: valid `AIAGENT_DEVICE_GATEWAY_ENDPOINT` + `AIAGENT_DEVICE_GATEWAY_RPC_KEY` (>= 32 bytes HMAC)
-3. Signing & receipts: valid `AIAGENT_DEVICE_CONTROL_SIGNING_KEY` (Ed25519) & `require_signed_receipt=True`
+2. Gateway RPC: valid `AIAGENT_DEVICE_GATEWAY_ENDPOINT` + valid `AIAGENT_DEVICE_GATEWAY_RPC_KEY(_FILE)`
+   or `AIAGENT_DEVICE_GATEWAY_RPC_KEYS(_FILE)` (>= 32 bytes HMAC per caller, no conflicts/duplicates/unknown callers)
+3. Signing & receipts: valid `AIAGENT_DEVICE_CONTROL_SIGNING_KEY(_FILE)` (Ed25519) & `require_signed_receipt=True`
 4. Transport security: direct TLS (`AIAGENT_DEVICE_TLS_CERT_FILE` + `AIAGENT_DEVICE_TLS_KEY_FILE`)
-   OR explicit trusted L7 edge hop (`AIAGENT_DEVICE_TRUSTED_EDGE_PROXY=1` + non-empty `AIAGENT_TRUSTED_PROXY_CIDRS`)
+   OR explicit trusted L7 edge hop (`AIAGENT_DEVICE_TRUSTED_EDGE_PROXY=1` + non-empty `AIAGENT_TRUSTED_PROXY_CIDRS`
+   with no `/0` wildcard CIDRs)
 """
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-
-from nacl.signing import SigningKey
+from typing import Any, Literal
 
 IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+ALLOWED_RPC_CALLERS: frozenset[str] = frozenset({"tool_gateway", "api", "ops"})
 
 _SENSITIVE_KEY_FRAGMENTS = (
     "token",
     "secret",
     "password",
+    "passwd",
+    "passphrase",
+    "credential",
     "signature",
     "nonce",
     "authorization",
@@ -42,6 +48,30 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "apikey",
     "hmac",
 )
+
+_MAX_AUDIT_DEPTH = 32
+
+
+class SigningKeyConfigError(ValueError):
+    """Raised when `AIAGENT_DEVICE_CONTROL_SIGNING_KEY(_FILE)` is missing, conflicting, or invalid."""
+
+
+class RpcKeyConfigError(ValueError):
+    """Raised when `AIAGENT_DEVICE_GATEWAY_RPC_KEY(S)(_FILE)` is missing, conflicting, or invalid."""
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedControlSigningKey:
+    """Validated Ed25519 control signing key. Raw seed is never shown in repr/logs."""
+
+    seed: bytes = field(repr=False)
+    public_key_bytes: bytes
+    source: str
+
+    def to_ed25519_private_key(self) -> Any:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        return Ed25519PrivateKey.from_private_bytes(self.seed)
 
 
 def is_truthy(value: str | None) -> bool:
@@ -62,6 +92,37 @@ def read_secret_value(name: str, env: Mapping[str, str] | None = None) -> str | 
     return raw or None
 
 
+def _read_strict_secret_pair(
+    name: str,
+    env: Mapping[str, str],
+    *,
+    error_cls: type[ValueError],
+) -> tuple[str | None, str | None]:
+    """Read `<name>_FILE` and `<name>` strictly: reject unreadable/empty files and mismatched duplicates."""
+    file_var = f"{name}_FILE"
+    file_path = env.get(file_var, "").strip()
+    inline_val = env.get(name, "").strip()
+
+    file_val: str | None = None
+    if file_path:
+        try:
+            file_val = Path(file_path).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise error_cls(f"{file_var}_UNREADABLE") from exc
+        if not file_val:
+            raise error_cls(f"{file_var}_EMPTY")
+
+    if file_val is not None and inline_val:
+        if not hmac.compare_digest(file_val, inline_val):
+            raise error_cls(f"{name}_FILE_INLINE_CONFLICT")
+        return file_val, file_var
+    if file_val is not None:
+        return file_val, file_var
+    if inline_val:
+        return inline_val, name
+    return None, None
+
+
 def is_valid_gateway_endpoint(endpoint: str | None) -> bool:
     ep = (endpoint or "").strip()
     if not ep:
@@ -80,30 +141,96 @@ def is_valid_gateway_endpoint(endpoint: str | None) -> bool:
     return False
 
 
-def parse_hmac_rpc_keys(spec: str) -> dict[str, bytes]:
+def parse_hmac_rpc_keys(
+    spec: str,
+    *,
+    mode: Literal["auto", "singular", "plural"] = "auto",
+    allowed_callers: frozenset[str] = ALLOWED_RPC_CALLERS,
+) -> dict[str, bytes]:
+    """Parse and strictly validate HMAC RPC key specifications without leaking key material."""
     raw_spec = spec.strip()
     if not raw_spec:
-        raise ValueError("empty RPC key spec")
-    if "=" not in raw_spec:
-        key = bytes.fromhex(raw_spec)
+        raise RpcKeyConfigError("RPC_KEY_EMPTY")
+
+    eff_mode = mode
+    if eff_mode == "auto":
+        eff_mode = "plural" if "=" in raw_spec else "singular"
+
+    if eff_mode == "singular":
+        if "=" in raw_spec or "," in raw_spec or "\n" in raw_spec:
+            raise RpcKeyConfigError("RPC_KEY_SINGULAR_FORMAT_INVALID")
+        try:
+            key = bytes.fromhex(raw_spec)
+        except ValueError as exc:
+            raise RpcKeyConfigError("RPC_KEY_INVALID_HEX") from exc
         if len(key) < 32:
-            raise ValueError("rpc key must be at least 32 bytes")
+            raise RpcKeyConfigError("RPC_KEY_TOO_SHORT")
         return {"tool_gateway": key, "api": key}
+
     out: dict[str, bytes] = {}
     for raw in raw_spec.replace("\n", ",").split(","):
         part = raw.strip()
         if not part:
             continue
         name, sep, hexkey = part.partition("=")
-        if not sep or not name.strip():
-            raise ValueError("invalid RPC key entry")
-        key = bytes.fromhex(hexkey.strip())
+        caller = name.strip()
+        if not sep or not caller:
+            raise RpcKeyConfigError("RPC_KEYS_ENTRY_INVALID")
+        if caller not in allowed_callers:
+            raise RpcKeyConfigError(f"UNKNOWN_RPC_CALLER:{caller}")
+        if caller in out:
+            raise RpcKeyConfigError(f"DUPLICATE_RPC_CALLER:{caller}")
+        try:
+            key = bytes.fromhex(hexkey.strip())
+        except ValueError as exc:
+            raise RpcKeyConfigError(f"RPC_KEY_INVALID_HEX:{caller}") from exc
         if len(key) < 32:
-            raise ValueError("rpc keys must be at least 32 bytes")
-        out[name.strip()] = key
+            raise RpcKeyConfigError(f"RPC_KEY_TOO_SHORT:{caller}")
+        out[caller] = key
     if not out:
-        raise ValueError("no RPC keys configured")
+        raise RpcKeyConfigError("RPC_KEY_EMPTY")
     return out
+
+
+def resolve_rpc_keys(
+    *,
+    env: Mapping[str, str] | None = None,
+    required: bool = False,
+    allowed_callers: frozenset[str] = ALLOWED_RPC_CALLERS,
+) -> dict[str, bytes]:
+    """Canonical RPC key resolver for `AIAGENT_DEVICE_GATEWAY_RPC_KEY(_FILE)` and `..._RPC_KEYS(_FILE)`."""
+    e = env if env is not None else os.environ
+    plural_raw, _ = _read_strict_secret_pair("AIAGENT_DEVICE_GATEWAY_RPC_KEYS", e, error_cls=RpcKeyConfigError)
+    singular_raw, _ = _read_strict_secret_pair("AIAGENT_DEVICE_GATEWAY_RPC_KEY", e, error_cls=RpcKeyConfigError)
+
+    if plural_raw is not None and singular_raw is not None:
+        raise RpcKeyConfigError("RPC_KEY_ENV_CONFLICT")
+    if plural_raw is not None:
+        return parse_hmac_rpc_keys(plural_raw, mode="plural", allowed_callers=allowed_callers)
+    if singular_raw is not None:
+        return parse_hmac_rpc_keys(singular_raw, mode="singular", allowed_callers=allowed_callers)
+    if required:
+        raise RpcKeyConfigError("RPC_KEY_MISSING")
+    return {}
+
+
+def resolve_rpc_key_for_caller(
+    caller: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    required: bool = False,
+    allowed_callers: frozenset[str] = ALLOWED_RPC_CALLERS,
+) -> bytes | None:
+    """Resolve the exact HMAC RPC key for `caller`. Never falls back to an arbitrary other caller's key."""
+    if caller not in allowed_callers:
+        raise RpcKeyConfigError(f"UNKNOWN_RPC_CALLER:{caller}")
+    keys = resolve_rpc_keys(env=env, required=required, allowed_callers=allowed_callers)
+    if not keys:
+        return None
+    key = keys.get(caller)
+    if key is None:
+        raise RpcKeyConfigError(f"RPC_KEY_MISSING_FOR_CALLER:{caller}")
+    return key
 
 
 def is_valid_hmac_rpc_key(raw: str | None) -> bool:
@@ -116,41 +243,111 @@ def is_valid_hmac_rpc_key(raw: str | None) -> bool:
         return False
 
 
-def is_valid_ed25519_signing_key(raw: str | None) -> bool:
-    """Validate an Ed25519 private signing key (32-byte hex seed, 64-byte NaCl hex, or PEM)."""
+def _derive_ed25519_public_key(seed_32: bytes) -> bytes:
+    """Derive 32-byte raw Ed25519 public key from 32-byte seed using cryptography (fallback: PyNaCl)."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        sk = Ed25519PrivateKey.from_private_bytes(seed_32)
+        return sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    except ImportError:
+        from nacl.signing import SigningKey
+
+        return bytes(SigningKey(seed_32).verify_key)
+
+
+def parse_ed25519_signing_key(raw: str) -> tuple[bytes, bytes]:
+    """Validate and parse an Ed25519 private signing key into `(seed_32, pub_32)` without leaking key material."""
     val = (raw or "").strip()
     if not val:
-        return False
+        raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_EMPTY")
     if "-----BEGIN" in val:
         try:
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-            from cryptography.hazmat.primitives.serialization import load_pem_private_key
+            from cryptography.hazmat.primitives.serialization import (
+                Encoding,
+                NoEncryption,
+                PrivateFormat,
+                PublicFormat,
+                load_pem_private_key,
+            )
 
             loaded = load_pem_private_key(val.encode("utf-8"), password=None)
-            return isinstance(loaded, Ed25519PrivateKey)
-        except Exception:
-            return False
+            if not isinstance(loaded, Ed25519PrivateKey):
+                raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_NOT_ED25519")
+            seed = loaded.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+            pub = loaded.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            if len(seed) != 32 or len(pub) != 32:
+                raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_INVALID")
+            return seed, pub
+        except SigningKeyConfigError:
+            raise
+        except Exception as exc:
+            raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_INVALID_PEM") from exc
+
     try:
         raw_bytes = bytes.fromhex(val)
-    except ValueError:
-        return False
+    except ValueError as exc:
+        raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_INVALID_HEX") from exc
+
     if len(raw_bytes) == 32:
         try:
-            SigningKey(raw_bytes)
-            return True
-        except Exception:
-            return False
+            pub = _derive_ed25519_public_key(raw_bytes)
+        except Exception as exc:
+            raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_INVALID") from exc
+        return raw_bytes, pub
+
     if len(raw_bytes) == 64:
+        seed = raw_bytes[:32]
+        embedded_pub = raw_bytes[32:]
         try:
-            sk = SigningKey(raw_bytes[:32])
-            return bytes(sk.verify_key) == raw_bytes[32:]
-        except Exception:
-            return False
-    return False
+            derived_pub = _derive_ed25519_public_key(seed)
+        except Exception as exc:
+            raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_INVALID") from exc
+        if not hmac.compare_digest(derived_pub, embedded_pub):
+            raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_PUBLIC_MISMATCH")
+        return seed, derived_pub
+
+    raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_INVALID_LENGTH")
+
+
+def resolve_control_signing_key(
+    *,
+    env: Mapping[str, str] | None = None,
+    required: bool = False,
+) -> ResolvedControlSigningKey | None:
+    """Canonical resolver for `AIAGENT_DEVICE_CONTROL_SIGNING_KEY(_FILE)`. Never reads legacy env vars."""
+    e = env if env is not None else os.environ
+    raw, source = _read_strict_secret_pair(
+        "AIAGENT_DEVICE_CONTROL_SIGNING_KEY",
+        e,
+        error_cls=SigningKeyConfigError,
+    )
+    if raw is None or source is None:
+        if required:
+            raise SigningKeyConfigError("DEVICE_CONTROL_SIGNING_KEY_REQUIRED")
+        return None
+    seed, pub = parse_ed25519_signing_key(raw)
+    return ResolvedControlSigningKey(seed=seed, public_key_bytes=pub, source=source)
+
+
+def is_valid_ed25519_signing_key(raw: str | None) -> bool:
+    """Validate an Ed25519 private signing key (32-byte hex seed, 64-byte NaCl hex, or PEM)."""
+    if not raw or not raw.strip():
+        return False
+    try:
+        parse_ed25519_signing_key(raw)
+        return True
+    except SigningKeyConfigError:
+        return False
 
 
 def parse_trusted_proxy_cidrs(raw: str | list[str] | tuple[str, ...] | None) -> tuple[IpNetwork, ...]:
-    """Parse comma/newline-separated CIDR strings into validated IPv4/IPv6 network objects."""
+    """Parse comma/newline-separated CIDR strings into validated IPv4/IPv6 network objects.
+
+    Rejects wildcard `/0` CIDRs (e.g. `0.0.0.0/0`, `::/0`) to prevent trusting arbitrary internet peers.
+    """
     if raw is None:
         return ()
     if isinstance(raw, str):
@@ -159,7 +356,10 @@ def parse_trusted_proxy_cidrs(raw: str | list[str] | tuple[str, ...] | None) -> 
         parts = [str(p).strip() for p in raw if str(p).strip()]
     networks: list[IpNetwork] = []
     for part in parts:
-        networks.append(ipaddress.ip_network(part, strict=False))
+        net = ipaddress.ip_network(part, strict=False)
+        if net.prefixlen == 0:
+            raise ValueError("wildcard /0 trusted proxy CIDR is forbidden")
+        networks.append(net)
     return tuple(networks)
 
 
@@ -212,7 +412,7 @@ def evaluate_device_production_gates(
     trusted_edge_proxy_override: bool | None = None,
     trusted_proxy_cidrs_override: str | list[str] | tuple[str, ...] | None = None,
 ) -> DeviceProductionGateStatus:
-    """Evaluate all R6 production activation gates fail-closed."""
+    """Evaluate all R6/R10 production activation gates fail-closed."""
     e = env if env is not None else os.environ
     eff_profile = (profile if profile is not None else e.get("AIAGENT_PROFILE", "development")).strip().lower()
 
@@ -224,16 +424,19 @@ def evaluate_device_production_gates(
 
     if rpc_keys_override is not None:
         gateway_rpc_key_valid = bool(rpc_keys_override) and all(
-            isinstance(v, bytes) and len(v) >= 32 for v in rpc_keys_override.values()
+            k in ALLOWED_RPC_CALLERS and isinstance(v, bytes) and len(v) >= 32 for k, v in rpc_keys_override.items()
         )
     else:
-        rpc_raw = read_secret_value("AIAGENT_DEVICE_GATEWAY_RPC_KEYS", e) or read_secret_value(
-            "AIAGENT_DEVICE_GATEWAY_RPC_KEY", e
-        )
-        gateway_rpc_key_valid = is_valid_hmac_rpc_key(rpc_raw)
+        try:
+            resolved_rpc = resolve_rpc_keys(env=e, required=True)
+            gateway_rpc_key_valid = bool(resolved_rpc)
+        except RpcKeyConfigError:
+            gateway_rpc_key_valid = False
 
-    signing_key_raw = read_secret_value("AIAGENT_DEVICE_CONTROL_SIGNING_KEY", e)
-    control_signing_key_valid = is_valid_ed25519_signing_key(signing_key_raw)
+    try:
+        control_signing_key_valid = resolve_control_signing_key(env=e, required=True) is not None
+    except SigningKeyConfigError:
+        control_signing_key_valid = False
 
     if require_signed_receipt is not None:
         signed_receipt_ok = bool(require_signed_receipt)
@@ -345,17 +548,36 @@ def evaluate_device_production_gates(
     )
 
 
+def _is_sensitive_key(key: Any) -> bool:
+    lower_k = str(key).lower()
+    return any(frag in lower_k for frag in _SENSITIVE_KEY_FRAGMENTS)
+
+
+def _sanitize_audit_value(value: Any, *, _depth: int = 0) -> Any:
+    if _depth > _MAX_AUDIT_DEPTH:
+        return "[TRUNCATED]"
+    if isinstance(value, Mapping):
+        return {
+            k: "[REDACTED]" if _is_sensitive_key(k) else _sanitize_audit_value(v, _depth=_depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_audit_value(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_audit_value(item, _depth=_depth + 1) for item in value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes:{len(value)}>"
+    return value
+
+
 def sanitize_audit_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
-    """Strip or redact sensitive tokens/keys/signatures before structured audit logging."""
+    """Recursively strip or redact sensitive tokens/keys/signatures before structured audit logging."""
     safe: dict[str, Any] = {}
     for k, v in fields.items():
-        lower_k = str(k).lower()
-        if any(frag in lower_k for frag in _SENSITIVE_KEY_FRAGMENTS):
+        if _is_sensitive_key(k):
             safe[k] = "[REDACTED]"
-        elif isinstance(v, (bytes, bytearray, memoryview)):
-            safe[k] = f"<bytes:{len(v)}>"
         else:
-            safe[k] = v
+            safe[k] = _sanitize_audit_value(v, _depth=1)
     return safe
 
 

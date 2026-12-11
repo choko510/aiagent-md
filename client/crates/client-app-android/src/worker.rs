@@ -29,9 +29,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2931,15 +2931,9 @@ impl AndroidSseSignal {
         let target_seq = *seen_network_seq;
         let (guard, _) = self
             .condvar
-            .wait_timeout_while(
-                guard,
-                std::time::Duration::from_millis(total_ms),
-                |st| {
-                    !st.cancelled
-                        && !cancel_flag.load(Ordering::SeqCst)
-                        && st.network_seq == target_seq
-                },
-            )
+            .wait_timeout_while(guard, std::time::Duration::from_millis(total_ms), |st| {
+                !st.cancelled && !cancel_flag.load(Ordering::SeqCst) && st.network_seq == target_seq
+            })
             .unwrap_or_else(|e| e.into_inner());
         if guard.cancelled || cancel_flag.load(Ordering::SeqCst) {
             return Err(());

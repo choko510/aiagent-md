@@ -587,8 +587,10 @@ def test_r1_r2_nginx_templates_syntax_valid(tmp_path: Path) -> None:
 
     # 1. Validate deploy/ingress/edge/nginx.conf.template
     edge_tpl = (REPO_ROOT / "deploy" / "ingress" / "edge" / "nginx.conf.template").read_text(encoding="utf-8")
-    rendered_edge = edge_tpl.replace("${AIAGENT_API_UPSTREAM}", "http://127.0.0.1:18080").replace(
-        "${AIAGENT_DEVICE_GATEWAY_UPSTREAM}", "http://127.0.0.1:18443"
+    rendered_edge = (
+        edge_tpl.replace("${AIAGENT_API_UPSTREAM}", "http://127.0.0.1:18080")
+        .replace("${AIAGENT_DEVICE_GATEWAY_UPSTREAM}", "http://127.0.0.1:18443")
+        .replace("${AIAGENT_EDGE_TRUSTED_PROXY_CIDR}", "127.0.0.1/32")
     )
     edge_inc = tmp_path / "edge.conf"
     edge_inc.write_text(rendered_edge, encoding="utf-8")

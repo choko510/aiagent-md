@@ -17,7 +17,6 @@ import signal
 import ssl
 import sys
 from collections import OrderedDict
-from pathlib import Path
 from typing import Any
 
 from websockets.asyncio.server import serve as ws_serve
@@ -25,11 +24,14 @@ from websockets.typing import Subprotocol
 
 from .agent_store import AgentPostgresDeviceStore
 from .gates import (
+    ALLOWED_RPC_CALLERS,
+    RpcKeyConfigError,
     emit_audit_log,
     evaluate_device_production_gates,
     is_truthy,
-    parse_hmac_rpc_keys,
     parse_trusted_proxy_cidrs,
+    read_secret_value,
+    resolve_rpc_keys,
 )
 from .relay_rpc import build_device_relay_server
 from .wss import MAX_WSS_FRAME_BYTES, DeviceWss
@@ -282,32 +284,6 @@ class GatewayDeviceRegistry:
                     await close_fn("DEVICE_GATEWAY_SHUTDOWN")
 
 
-def _read_secret(name: str) -> str | None:
-    file_path = os.environ.get(f"{name}_FILE", "").strip()
-    if file_path:
-        return Path(file_path).read_text(encoding="utf-8").strip()
-    raw = os.environ.get(name, "").strip()
-    return raw or None
-
-
-def _parse_keys(spec: str) -> dict[str, bytes]:
-    out: dict[str, bytes] = {}
-    for raw in spec.replace("\n", ",").split(","):
-        part = raw.strip()
-        if not part:
-            continue
-        name, sep, hexkey = part.partition("=")
-        if not sep:
-            raise ValueError("invalid RPC key entry")
-        key = bytes.fromhex(hexkey.strip())
-        if len(key) < 32:
-            raise ValueError("rpc keys must be at least 32 bytes")
-        out[name.strip()] = key
-    if not out:
-        raise ValueError("no RPC keys configured")
-    return out
-
-
 def build_tls_server_context(cert_path: str, key_path: str) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -342,6 +318,13 @@ class DeviceGatewayServer:
             raise ValueError("max_connections must be between 1 and 256")
         if type(max_queue) is not int or not 1 <= max_queue <= 32:
             raise ValueError("max_queue must be between 1 and 32")
+        if not rpc_keys:
+            raise RpcKeyConfigError("RPC_KEY_MISSING")
+        for caller_name, caller_key in rpc_keys.items():
+            if caller_name not in ALLOWED_RPC_CALLERS:
+                raise RpcKeyConfigError(f"UNKNOWN_RPC_CALLER:{caller_name}")
+            if not isinstance(caller_key, bytes) or len(caller_key) < 32:
+                raise RpcKeyConfigError(f"RPC_KEY_TOO_SHORT:{caller_name}")
 
         has_direct_tls = tls_context is not None
         if tls_context is not None:
@@ -501,8 +484,12 @@ async def _run_from_env() -> int:
         print("device_gateway: AIAGENT_DEVICE_REAL_DRIVERS_ENABLED is off; exiting safely", file=sys.stderr)
         return 2
 
-    dsn = _read_secret("AIAGENT_DEVICE_GATEWAY_DSN") or _read_secret("AIAGENT_TOOL_GATEWAY_DSN")
-    rpc_keys_raw = _read_secret("AIAGENT_DEVICE_GATEWAY_RPC_KEYS") or _read_secret("AIAGENT_DEVICE_GATEWAY_RPC_KEY")
+    dsn = read_secret_value("AIAGENT_DEVICE_GATEWAY_DSN") or read_secret_value("AIAGENT_TOOL_GATEWAY_DSN")
+    try:
+        rpc_keys = resolve_rpc_keys(required=True)
+    except RpcKeyConfigError as exc:
+        print(f"device_gateway: invalid RPC key configuration ({exc})", file=sys.stderr)
+        return 2
     rpc_endpoint = os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip()
     cert_path = os.environ.get("AIAGENT_DEVICE_TLS_CERT_FILE", "").strip()
     key_path = os.environ.get("AIAGENT_DEVICE_TLS_KEY_FILE", "").strip()
@@ -510,10 +497,9 @@ async def _run_from_env() -> int:
     trusted_cidrs = os.environ.get("AIAGENT_TRUSTED_PROXY_CIDRS", "").strip()
 
     has_direct_tls = bool(cert_path and key_path)
-    if not (dsn and rpc_keys_raw and rpc_endpoint and (has_direct_tls or (trusted_edge and trusted_cidrs))):
+    if not (dsn and rpc_endpoint and (has_direct_tls or (trusted_edge and trusted_cidrs))):
         print("device_gateway: missing required DSN/RPC/transport configuration", file=sys.stderr)
         return 2
-    rpc_keys = parse_hmac_rpc_keys(rpc_keys_raw)
 
     tls = build_tls_server_context(cert_path, key_path) if has_direct_tls else None
     max_connections = int(os.environ.get("AIAGENT_DEVICE_MAX_CONNECTIONS", "32"))
