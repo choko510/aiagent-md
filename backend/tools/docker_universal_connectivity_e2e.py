@@ -1450,6 +1450,7 @@ def main() -> int:
             "    print(json.dumps({'failedClosed': True, 'error': type(exc).__name__}))\n"
             "asyncio.run(main())\n"
         )
+        tg_cid = _run([*compose_full, "--profile", "device", "ps", "-q", "tool-gateway"], env=env_on).stdout.strip()
         gw_down_res = _run(["docker", "exec", tg_cid, "python", "-c", gw_down_script])
         gw_down_json = json.loads(gw_down_res.stdout.strip().splitlines()[-1])
         _record(
