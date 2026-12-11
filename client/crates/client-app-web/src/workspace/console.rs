@@ -9,7 +9,7 @@ use client_core::product_workspace::{
     EventSubscriptionItem, ExtractionRecordItem, GeneratedArtifactItem, IntelligenceReportItem,
     MemoryConsentItem, MemoryItem, NotificationBindingItem, NotificationOutboxItem,
     ProductWorkspaceState, RadarItem, ReconciliationUiStatus, TaskApprovalSummary,
-    TaskDetailSnapshot,
+    TaskDetailSnapshot, XMonitorItem, XProviderStatusItem,
 };
 use client_transport::routes;
 use client_view_model::escape_html;
@@ -576,6 +576,147 @@ fn render_device_subtab(ws: &ProductWorkspaceState) -> String {
     )
 }
 
+fn render_x_connector_section(ws: &ProductWorkspaceState) -> String {
+    let mut provider_rows = String::new();
+    if ws.x_providers.is_empty() {
+        provider_rows.push_str(
+            "<li class=\"v8-muted\">X Connector ステータスを取得中または未初期化です。</li>",
+        );
+    } else {
+        for xp in &ws.x_providers {
+            let toggle_action = if xp.enabled {
+                "x_provider_disable"
+            } else {
+                "x_provider_enable"
+            };
+            let toggle_label = if xp.enabled { "無効化" } else { "有効化" };
+            let acct_info = match (&xp.connected_username, &xp.connected_account_id) {
+                (Some(u), Some(id)) => format!("@{u} ({id})"),
+                (None, Some(id)) => format!("Account {id}"),
+                _ => "未接続".to_owned(),
+            };
+            let is_official = xp.provider_id == "official_x_api";
+            let connect_action = if is_official {
+                "connector_oauth_start"
+            } else {
+                "x_handoff_start"
+            };
+            let connect_label = if is_official {
+                "OAuth 接続 (公式 X API)"
+            } else {
+                match xp.connection_state.to_ascii_lowercase().as_str() {
+                    "needs_reauth" | "revoked" => "再認証 (Browser Takeover)",
+                    "connected_read_only" | "connected_read_write" => "再認証 (Browser Takeover)",
+                    _ => "アカウント接続 (Browser Takeover)",
+                }
+            };
+            let perm_scopes = format!(
+                "read:{} / write:{}",
+                if xp.permission_read_allowed {
+                    "可"
+                } else {
+                    "不可"
+                },
+                if xp.permission_write_allowed {
+                    "可"
+                } else {
+                    "不可"
+                },
+            );
+            let perm_hosts = if xp.permission_allowed_hosts.is_empty() {
+                "-".to_owned()
+            } else {
+                xp.permission_allowed_hosts.join(", ")
+            };
+            let perm_rev = xp
+                .permission_policy_revision
+                .map(|r| format!("rev={r}"))
+                .unwrap_or_else(|| "rev=-".to_owned());
+            let reason_badge = xp
+                .reason_code
+                .as_deref()
+                .map(|r| format!(" <span class=\"v8-muted\">({})</span>", escape_html(r)))
+                .unwrap_or_default();
+            let avail_text = if xp.available {
+                "available"
+            } else {
+                "unavailable"
+            };
+            provider_rows.push_str(&format!(
+                "<li data-x-provider-id=\"{pid}\">                   <div>                     <strong>{pid}</strong> [{st}] ({avail} / {enabled_label}){reason_badge}                   </div>                   <div class=\"v8-muted\">                     アカウント: {acct} / Cred v{cver} / Mode: {smode}                   </div>                   <div class=\"v8-muted\">                     Permission: {pstat} ({pscopes}, {prev}, hosts: {phosts})                   </div>                   <div class=\"v8-actions\">                     <button type=\"button\" class=\"v8-btn\" data-ws-action=\"{toggle_action}\" data-target-id=\"{pid}\">{toggle_label}</button>                     <button type=\"button\" class=\"v8-btn\" data-ws-action=\"{connect_action}\" data-target-id=\"{pid}\">{connect_label}</button>                     <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"x_disconnect\" data-target-id=\"{pid}\">切断</button>                   </div>                 </li>",
+                pid = escape_html(&xp.provider_id),
+                st = escape_html(&xp.connection_state),
+                avail = escape_html(avail_text),
+                enabled_label = if xp.enabled { "ON" } else { "OFF" },
+                reason_badge = reason_badge,
+                acct = escape_html(&acct_info),
+                cver = xp.credential_version,
+                smode = escape_html(&xp.session_mode),
+                pstat = escape_html(&xp.permission_status),
+                pscopes = escape_html(&perm_scopes),
+                prev = escape_html(&perm_rev),
+                phosts = escape_html(&perm_hosts),
+                toggle_action = toggle_action,
+                toggle_label = toggle_label,
+                connect_action = connect_action,
+                connect_label = connect_label,
+            ));
+        }
+    }
+
+    let handoff_card = if let Some(ref h) = ws.x_active_handoff {
+        let bsid_display = h
+            .browser_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("-");
+        let takeover_btn = match h
+            .browser_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(bsid) => format!(
+                "<button type=\"button\" class=\"v8-btn\" data-ws-action=\"x_handoff_open_takeover\" data-target-id=\"{bsid}\">管理ブラウザで Takeover 開始</button>",
+                bsid = escape_html(bsid),
+            ),
+            None => "<span class=\"v8-muted\">管理ブラウザセッション未割当</span>".to_owned(),
+        };
+        format!(
+            "<div class=\"v8-card\" id=\"v8-x-handoff-active\" data-handoff-id=\"{hid}\" data-provider-id=\"{pid}\" data-browser-session-id=\"{bsid}\">               <h5>Human Browser Takeover Handoff 進行中 ({pid})</h5>               <p>状態: <strong>{st}</strong> / Handoff ID: <code>{hid}</code> / Browser Session: <code>{bsid}</code> / 期限: {exp}</p>               <p class=\"v8-muted\">管理対象ブラウザセッション上でログインしてください（生Cookie・パスワードの手動入力は禁止）。</p>               <div class=\"v8-actions\">                 {takeover_btn}                 <button type=\"button\" class=\"v8-btn\" data-ws-action=\"x_handoff_complete\" data-target-id=\"{hid}\">ログイン完了・本人確認</button>                 <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"x_handoff_abort\" data-target-id=\"{hid}\">中断</button>               </div>             </div>",
+            hid = escape_html(&h.handoff_id),
+            pid = escape_html(&h.provider_id),
+            bsid = escape_html(bsid_display),
+            st = escape_html(&h.state),
+            exp = escape_html(&h.expires_at),
+            takeover_btn = takeover_btn,
+        )
+    } else {
+        String::new()
+    };
+
+    let mut monitor_rows = String::new();
+    if ws.x_monitors.is_empty() {
+        monitor_rows.push_str("<li class=\"v8-muted\">X 監視サブスクリプションはありません。</li>");
+    } else {
+        for m in &ws.x_monitors {
+            monitor_rows.push_str(&format!(
+                "<li data-x-monitor-id=\"{sid}\">                   <strong>{q}</strong> ({mk} / {tr}) [{st}] ({iv}s)                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"x_monitor_pause\" data-target-id=\"{sid}\">一時停止</button>                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"x_monitor_resume\" data-target-id=\"{sid}\">再開</button>                   <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"x_monitor_stop\" data-target-id=\"{sid}\">停止</button>                 </li>",
+                sid = escape_html(&m.subscription_id),
+                q = escape_html(&m.query),
+                mk = escape_html(&m.monitor_kind),
+                tr = escape_html(&m.transport),
+                st = escape_html(&m.state),
+                iv = m.interval_s,
+            ));
+        }
+    }
+
+    format!(
+        "<section class=\"v8-section\" id=\"v8-x-connector-section\">           <h4>X Connector 2.0 (TwiFork / twscrape / Official X API)</h4>           {handoff_card}           <ul class=\"v8-list\" id=\"v8-x-providers-list\">{provider_rows}</ul>           <h5>X 監視 (Monitoring)</h5>           <form id=\"v8-x-monitor-create-form\" class=\"v8-inline-form\">             <select id=\"v8-x-monitor-transport\" aria-label=\"X Monitor Transport\">               <option value=\"x_twifork_poll\">TwiFork Poll</option>               <option value=\"x_twscrape_poll\">twscrape Poll</option>               <option value=\"x_official_poll\">Official X API Poll</option>             </select>             <select id=\"v8-x-monitor-kind\" aria-label=\"X Monitor Kind\">               <option value=\"keyword_watch\">キーワード監視</option>               <option value=\"account_watch\">アカウント監視</option>               <option value=\"reply_watch\">リプライ監視</option>             </select>             <input id=\"v8-x-monitor-query\" type=\"text\" placeholder=\"監視クエリ / @handle\" required />             <input id=\"v8-x-monitor-interval\" type=\"number\" min=\"10\" max=\"86400\" value=\"60\" aria-label=\"Interval seconds\" />             <button type=\"submit\" class=\"v8-btn\">監視を作成</button>           </form>           <ul class=\"v8-list\" id=\"v8-x-monitors-list\">{monitor_rows}</ul>         </section>"
+    )
+}
+
 fn render_extraction_subtab(ws: &ProductWorkspaceState) -> String {
     let mut rows = String::new();
     if ws.extraction_records.is_empty() {
@@ -672,7 +813,7 @@ fn render_artifacts_subtab(ws: &ProductWorkspaceState) -> String {
     )
 }
 
-fn render_connectors_subtab(ws: &ProductWorkspaceState) -> String {
+pub fn render_connectors_subtab(ws: &ProductWorkspaceState) -> String {
     let mut rows = String::new();
     if ws.connectors.is_empty() {
         rows.push_str("<li class=\"v8-muted\">コネクタプロバイダはありません。</li>");
@@ -703,6 +844,7 @@ fn render_connectors_subtab(ws: &ProductWorkspaceState) -> String {
             ));
         }
     }
+    let x_section = render_x_connector_section(ws);
     format!(
         "<div class=\"v8-panel\" id=\"v8-connectors-panel\">\
            <h3>Connectors</h3>\
@@ -722,6 +864,7 @@ fn render_connectors_subtab(ws: &ProductWorkspaceState) -> String {
              <button type=\"submit\" class=\"v8-btn\">API Key登録</button>\
            </form>\
            <ul class=\"v8-list\">{rows}</ul>\
+           {x_section}\
          </div>"
     )
 }
@@ -1441,6 +1584,128 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                 .collect();
         }
         ConsoleSubTab::Connectors => {
+            let is_x_status = val.get("ui_contract_version").and_then(|x| x.as_str())
+                == Some("x-connector-ui-v2");
+            if is_x_status {
+                ws.x_providers = arr_of(&["providers"])
+                    .into_iter()
+                    .take(16)
+                    .filter_map(|v| {
+                        let pid = v.get("provider_id").and_then(|x| x.as_str())?.to_owned();
+                        let conn = v.get("connection");
+                        let perm = v.get("permission");
+                        let opt_str = |obj: Option<&serde_json::Value>, key: &str| {
+                            obj.and_then(|o| o.get(key))
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        };
+                        let allowed_hosts = perm
+                            .and_then(|p| p.get("allowed_hosts"))
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|h| h.as_str().map(ToOwned::to_owned))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        Some(XProviderStatusItem {
+                            provider_id: pid,
+                            registered: v
+                                .get("registered")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            available: v
+                                .get("available")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+                            connection_state: opt_str(conn, "state")
+                                .unwrap_or_else(|| "disconnected".to_owned()),
+                            connected_account_id: opt_str(conn, "connected_account_id"),
+                            connected_username: opt_str(conn, "connected_username"),
+                            credential_version: conn
+                                .and_then(|c| c.get("credential_version"))
+                                .and_then(|x| x.as_i64())
+                                .unwrap_or(0),
+                            session_mode: opt_str(conn, "session_mode")
+                                .unwrap_or_else(|| "shared_serialized".to_owned()),
+                            read_enabled: conn
+                                .and_then(|c| c.get("read_enabled"))
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            write_enabled: conn
+                                .and_then(|c| c.get("write_enabled"))
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            last_validated_at: opt_str(conn, "last_validated_at"),
+                            reason_code: opt_str(conn, "reason_code"),
+                            permission_status: opt_str(perm, "status")
+                                .unwrap_or_else(|| "missing".to_owned()),
+                            permission_read_allowed: perm
+                                .and_then(|p| p.get("read_allowed"))
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            permission_write_allowed: perm
+                                .and_then(|p| p.get("write_allowed"))
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            permission_purpose: opt_str(perm, "purpose"),
+                            permission_policy_revision: perm
+                                .and_then(|p| p.get("policy_revision"))
+                                .and_then(|x| x.as_i64()),
+                            permission_allowed_hosts: allowed_hosts,
+                            permission_expires_at: opt_str(perm, "expires_at"),
+                        })
+                    })
+                    .collect();
+                ws.x_monitors = arr_of(&["monitors"])
+                    .into_iter()
+                    .take(100)
+                    .filter_map(|v| {
+                        let sid = v
+                            .get("subscription_id")
+                            .or_else(|| v.get("id"))
+                            .and_then(|x| x.as_str())?
+                            .to_owned();
+                        Some(XMonitorItem {
+                            subscription_id: sid,
+                            transport: v
+                                .get("transport")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("x_twifork_poll")
+                                .to_owned(),
+                            monitor_kind: v
+                                .get("monitor_kind")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("keyword_watch")
+                                .to_owned(),
+                            query: v
+                                .get("query")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                            state: v
+                                .get("status")
+                                .or_else(|| v.get("state"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("active")
+                                .to_owned(),
+                            interval_s: v
+                                .get("interval_s")
+                                .and_then(|x| x.as_f64())
+                                .map(|f| f.round() as i64)
+                                .unwrap_or(60),
+                            provider_id: v
+                                .get("provider_id")
+                                .and_then(|x| x.as_str())
+                                .map(ToOwned::to_owned),
+                        })
+                    })
+                    .collect();
+                return;
+            }
             ws.connectors = arr_of(&["providers", "connectors", "items"])
                 .into_iter()
                 .take(100)
@@ -1692,5 +1957,163 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                     .collect();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod x_connector_ui_tests {
+    use super::*;
+    use client_core::product_workspace::{ConsoleSubTab, XHandoffActiveState};
+
+    #[test]
+    fn x_connector_status_hydrates_renders_and_purges_cleanly() {
+        let mut ws = ProductWorkspaceState {
+            active_console_sub_tab: ConsoleSubTab::Connectors,
+            ..Default::default()
+        };
+        let payload = serde_json::json!({
+            "ui_contract_version": "x-connector-ui-v2",
+            "providers": [
+                {
+                    "provider_id": "twifork",
+                    "registered": true,
+                    "available": true,
+                    "enabled": true,
+                    "connection": {
+                        "state": "connected_read_only",
+                        "connected_account_id": "90001001",
+                        "connected_username": "r19_user",
+                        "credential_version": 3,
+                        "session_mode": "shared_serialized",
+                        "read_enabled": true,
+                        "write_enabled": false,
+                        "last_validated_at": "2026-12-10T17:00:00Z"
+                    },
+                    "permission": {
+                        "status": "active",
+                        "read_allowed": true,
+                        "write_allowed": false,
+                        "purpose": "chat",
+                        "policy_revision": 2,
+                        "allowed_hosts": ["x.com", "api.x.com"],
+                        "expires_at": "2027-01-01T00:00:00Z"
+                    }
+                },
+                {
+                    "provider_id": "twscrape",
+                    "registered": true,
+                    "available": true,
+                    "enabled": false,
+                    "connection": {
+                        "state": "needs_reauth",
+                        "reason_code": "session_expired"
+                    },
+                    "permission": {
+                        "status": "missing",
+                        "read_allowed": false,
+                        "write_allowed": false
+                    }
+                },
+                {
+                    "provider_id": "official_x_api",
+                    "registered": true,
+                    "available": true,
+                    "enabled": true,
+                    "connection": {
+                        "state": "disconnected"
+                    },
+                    "permission": {
+                        "status": "not_required",
+                        "read_allowed": true,
+                        "write_allowed": false
+                    }
+                }
+            ],
+            "monitors": [
+                {
+                    "subscription_id": "sub_x_01",
+                    "transport": "x_twifork_poll",
+                    "monitor_kind": "keyword_watch",
+                    "query": "aiagent-r19",
+                    "status": "paused",
+                    "interval_s": 60.0
+                }
+            ]
+        })
+        .to_string();
+
+        apply_console_subtab_payload(&mut ws, ConsoleSubTab::Connectors, &payload);
+        assert_eq!(ws.x_providers.len(), 3);
+        assert_eq!(
+            ws.x_providers[0].connected_account_id.as_deref(),
+            Some("90001001")
+        );
+        assert_eq!(
+            ws.x_providers[0].connected_username.as_deref(),
+            Some("r19_user")
+        );
+        assert_eq!(ws.x_providers[0].credential_version, 3);
+        assert_eq!(ws.x_providers[0].permission_status, "active");
+        assert_eq!(
+            ws.x_providers[0].permission_allowed_hosts,
+            vec!["x.com", "api.x.com"]
+        );
+        assert_eq!(ws.x_monitors.len(), 1);
+        assert_eq!(ws.x_monitors[0].subscription_id, "sub_x_01");
+        assert_eq!(ws.x_monitors[0].state, "paused");
+
+        ws.x_active_handoff = Some(XHandoffActiveState {
+            handoff_id: "xhnd_live_1".to_owned(),
+            provider_id: "twifork".to_owned(),
+            login_url: "https://x.com/i/flow/login".to_owned(),
+            browser_session_id: Some("bs_live_1".to_owned()),
+            state: "waiting_user_login".to_owned(),
+            expires_at: "2026-12-10T18:00:00Z".to_owned(),
+        });
+
+        let html = render_connectors_subtab(&ws);
+        assert!(html.contains("id=\"v8-x-connector-section\""));
+        assert!(html.contains("data-x-provider-id=\"twifork\""));
+        assert!(html.contains("data-x-provider-id=\"twscrape\""));
+        assert!(html.contains("data-x-provider-id=\"official_x_api\""));
+        assert!(html.contains("@r19_user (90001001)"));
+        assert!(html.contains("Cred v3"));
+        assert!(html.contains("x.com, api.x.com"));
+        assert!(html.contains("data-ws-action=\"x_provider_disable\""));
+        assert!(html.contains("data-ws-action=\"x_provider_enable\""));
+        assert!(html.contains("data-ws-action=\"x_handoff_start\""));
+        assert!(html.contains("data-ws-action=\"x_handoff_complete\""));
+        assert!(html.contains("data-ws-action=\"x_handoff_abort\""));
+        assert!(html.contains("data-ws-action=\"x_disconnect\""));
+        assert!(html.contains("id=\"v8-x-monitor-create-form\""));
+        assert!(html.contains("data-ws-action=\"x_monitor_pause\""));
+        assert!(html.contains("data-ws-action=\"x_monitor_resume\""));
+        assert!(html.contains("data-ws-action=\"x_monitor_stop\""));
+        assert!(!html.contains("target=\"_blank\""));
+        assert!(
+            html.contains(
+                "data-ws-action=\"x_handoff_open_takeover\" data-target-id=\"bs_live_1\""
+            )
+        );
+        assert!(html.contains(
+            "data-ws-action=\"connector_oauth_start\" data-target-id=\"official_x_api\""
+        ));
+        assert!(
+            !html.contains("data-ws-action=\"x_handoff_start\" data-target-id=\"official_x_api\"")
+        );
+        // Zero raw cookie input field
+        assert!(!html.contains("auth_token"));
+        assert!(!html.contains("ct0"));
+
+        // Ensure javascript: URL in login_url is never rendered as an anchor href
+        ws.x_active_handoff.as_mut().unwrap().login_url = "javascript:alert(1)".to_owned();
+        let xss_html = render_connectors_subtab(&ws);
+        assert!(!xss_html.contains("href=\"javascript:"));
+
+        // Ensure purge clears all tenant-scoped X Connector state
+        ws.purge();
+        assert!(ws.x_providers.is_empty());
+        assert!(ws.x_monitors.is_empty());
+        assert!(ws.x_active_handoff.is_none());
     }
 }

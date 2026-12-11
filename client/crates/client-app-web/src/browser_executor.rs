@@ -9310,6 +9310,9 @@ pub mod wasm_net {
                 client_core::ConsoleSubTab::Development => {
                     &[client_transport::routes::ROUTE_DEVELOPMENT_CYCLES]
                 }
+                client_core::ConsoleSubTab::Connectors => {
+                    &[client_transport::routes::ROUTE_X_CONNECTOR_STATUS]
+                }
                 _ => &[],
             };
             for extra in extra_routes {
@@ -11494,6 +11497,123 @@ pub mod wasm_net {
                                 .map_err(|e| e.to_owned())
                         })
                     }
+                    // Console: X Connector 2.0
+                    "x_provider_enable" | "x_provider_disable" => {
+                        let enabled = action == "x_provider_enable";
+                        let body = crate::workspace_contracts::build_x_provider_toggle_request(enabled)
+                            .to_string();
+                        check_seg(&target_id)
+                            .map(|()| (
+                                HttpMethod::Post,
+                                client_transport::routes::route_x_provider_toggle(&target_id),
+                                Some(body),
+                                "refresh_console",
+                            ))
+                            .map_err(|e| e.to_owned())
+                    }
+                    "x_handoff_start" => crate::workspace_contracts::build_x_handoff_start_request(
+                        &target_id,
+                        true,
+                        "chat",
+                        true,
+                        false,
+                    )
+                    .map(|v| (
+                        HttpMethod::Post,
+                        client_transport::routes::ROUTE_X_CONNECTOR_HANDOFF_START.to_owned(),
+                        Some(v.to_string()),
+                        "x_handoff_started",
+                    ))
+                    .map_err(|e| e.to_string()),
+                    "x_handoff_complete" => {
+                        let mut active_handoff: Option<client_core::product_workspace::XHandoffActiveState> = None;
+                        with_ctrl(&mut |c| {
+                            active_handoff = c.state.workspace.x_active_handoff.clone();
+                        });
+                        let (hid, bsid, pid) = if let Some(h) = active_handoff {
+                            (h.handoff_id, h.browser_session_id, h.provider_id)
+                        } else {
+                            (target_id.clone(), None, "twifork".to_owned())
+                        };
+                        crate::workspace_contracts::build_x_handoff_complete_request(
+                            &hid,
+                            bsid.as_deref(),
+                            &pid,
+                            false,
+                        )
+                        .map(|v| (
+                            HttpMethod::Post,
+                            client_transport::routes::ROUTE_X_CONNECTOR_HANDOFF_COMPLETE.to_owned(),
+                            Some(v.to_string()),
+                            "x_handoff_finished",
+                        ))
+                        .map_err(|e| e.to_string())
+                    }
+                    "x_handoff_open_takeover" => {
+                        let mut bound_bsid: Option<String> = None;
+                        with_ctrl(&mut |c| {
+                            if let Some(ref h) = c.state.workspace.x_active_handoff {
+                                bound_bsid = h.browser_session_id.clone();
+                            }
+                            let eff = bound_bsid.clone().unwrap_or_else(|| target_id.clone());
+                            if !eff.trim().is_empty() {
+                                c.state.workspace.selected_browser_session_id = Some(eff);
+                            }
+                        });
+                        let eff_bsid = bound_bsid.unwrap_or_else(|| target_id.clone());
+                        check_seg(&eff_bsid)
+                            .map(|()| (
+                                HttpMethod::Post,
+                                client_transport::routes::route_browser_takeover(&eff_bsid, "start"),
+                                Some("{}".to_owned()),
+                                "x_handoff_takeover_opened",
+                            ))
+                            .map_err(|e| e.to_owned())
+                    }
+                    "x_handoff_abort" => {
+                        let mut active_handoff: Option<client_core::product_workspace::XHandoffActiveState> = None;
+                        with_ctrl(&mut |c| {
+                            active_handoff = c.state.workspace.x_active_handoff.clone();
+                        });
+                        let (hid, bsid, pid) = if let Some(h) = active_handoff {
+                            (h.handoff_id, h.browser_session_id, h.provider_id)
+                        } else {
+                            (target_id.clone(), None, "twifork".to_owned())
+                        };
+                        crate::workspace_contracts::build_x_handoff_abort_request(
+                            &hid,
+                            &pid,
+                            bsid.as_deref(),
+                        )
+                        .map(|v| (
+                            HttpMethod::Post,
+                            client_transport::routes::ROUTE_X_CONNECTOR_HANDOFF_ABORT.to_owned(),
+                            Some(v.to_string()),
+                            "x_handoff_finished",
+                        ))
+                        .map_err(|e| e.to_string())
+                    }
+                    "x_disconnect" => crate::workspace_contracts::build_x_disconnect_request(
+                        if target_id.trim().is_empty() { None } else { Some(&target_id) },
+                    )
+                    .map(|v| (
+                        HttpMethod::Post,
+                        client_transport::routes::ROUTE_X_CONNECTOR_DISCONNECT.to_owned(),
+                        Some(v.to_string()),
+                        "x_handoff_finished",
+                    ))
+                    .map_err(|e| e.to_string()),
+                    "x_monitor_pause" | "x_monitor_resume" | "x_monitor_stop" => {
+                        let suffix = action.trim_start_matches("x_monitor_");
+                        check_seg(&target_id)
+                            .map(|()| (
+                                HttpMethod::Post,
+                                client_transport::routes::route_x_monitor_action(&target_id, suffix),
+                                Some("{}".to_owned()),
+                                "refresh_console",
+                            ))
+                            .map_err(|e| e.to_owned())
+                    }
                     // Console: Intelligence
                     "intelligence_override" => check_seg(&target_id)
                         .map(|()| (
@@ -11982,6 +12102,27 @@ pub mod wasm_net {
                                 c.state.workspace.multimodal_jobs.clear();
                             }
                             "refresh_mkt" => should_refresh_mkt = true,
+                            "x_handoff_started" => {
+                                if let Ok(h) =
+                                    crate::workspace_contracts::parse_x_handoff_start_response(&raw)
+                                {
+                                    if let Some(ref bsid) = h.browser_session_id {
+                                        c.state.workspace.selected_browser_session_id =
+                                            Some(bsid.clone());
+                                    }
+                                    c.state.workspace.x_active_handoff = Some(h);
+                                }
+                                should_refresh_console = true;
+                            }
+                            "x_handoff_takeover_opened" => {
+                                c.state.workspace.active_console_sub_tab =
+                                    client_core::product_workspace::ConsoleSubTab::Browser;
+                                should_refresh_console = true;
+                            }
+                            "x_handoff_finished" => {
+                                c.state.workspace.x_active_handoff = None;
+                                should_refresh_console = true;
+                            }
                             "refresh_console" => should_refresh_console = true,
                             "refresh_dev_cycle" => {
                                 c.state.workspace.dev_demo_decision = Some("APPROVED".to_owned());
@@ -12010,8 +12151,19 @@ pub mod wasm_net {
                     if action == "task_inspect" {
                         set_task_url_param(&target_id);
                         spawn_task_sse_stream(target_id.clone(), with_ctrl, patch_ui);
-                    } else if action == "browser_takeover_start" {
-                        spawn_browser_observe(target_id.clone(), with_ctrl, patch_ui);
+                    } else if action == "browser_takeover_start"
+                        || action == "x_handoff_open_takeover"
+                    {
+                        let mut obs_sid = target_id.clone();
+                        if action == "x_handoff_open_takeover" {
+                            with_ctrl(&mut |c| {
+                                if let Some(ref sid) = c.state.workspace.selected_browser_session_id
+                                {
+                                    obs_sid = sid.clone();
+                                }
+                            });
+                        }
+                        spawn_browser_observe(obs_sid, with_ctrl, patch_ui);
                     }
                     if should_refresh_mkt {
                         spawn_refresh_marketplace(with_ctrl, patch_ui);

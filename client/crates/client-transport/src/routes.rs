@@ -285,6 +285,12 @@ pub const ROUTE_NOTIFICATIONS_BINDINGS: &str = "/v1/notifications/bindings";
 pub const ROUTE_NOTIFICATIONS_OUTBOX: &str = "/v1/notifications/outbox";
 pub const ROUTE_DEVICES: &str = "/v1/devices";
 pub const ROUTE_CONNECTORS: &str = "/v1/connectors/providers";
+pub const ROUTE_X_CONNECTOR_STATUS: &str = "/v1/connectors/x/status";
+pub const ROUTE_X_CONNECTOR_HANDOFF_START: &str = "/v1/connectors/x/handoff/start";
+pub const ROUTE_X_CONNECTOR_HANDOFF_COMPLETE: &str = "/v1/connectors/x/handoff/complete";
+pub const ROUTE_X_CONNECTOR_HANDOFF_ABORT: &str = "/v1/connectors/x/handoff/abort";
+pub const ROUTE_X_CONNECTOR_DISCONNECT: &str = "/v1/connectors/x/disconnect";
+pub const ROUTE_X_CONNECTOR_MONITORS: &str = "/v1/connectors/x/monitors";
 pub const ROUTE_EVENTS_SUBSCRIPTIONS: &str = "/v1/events/subscriptions";
 pub const ROUTE_DEVELOPMENT_PROJECTS: &str = "/v1/development/projects";
 pub const ROUTE_DEVELOPMENT_CYCLES: &str = "/v1/development/cycles";
@@ -324,6 +330,16 @@ pub fn route_campaign_action(campaign_id: &str, action: &str) -> String {
 #[must_use]
 pub fn route_browser_takeover(session_id: &str, action: &str) -> String {
     format!("/v1/browser/sessions/{session_id}/takeover/{action}")
+}
+
+#[must_use]
+pub fn route_x_provider_toggle(provider_id: &str) -> String {
+    format!("/v1/connectors/x/providers/{provider_id}/toggle")
+}
+
+#[must_use]
+pub fn route_x_monitor_action(subscription_id: &str, action: &str) -> String {
+    format!("/v1/connectors/x/monitors/{subscription_id}/{action}")
 }
 
 #[must_use]

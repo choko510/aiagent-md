@@ -1,4 +1,4 @@
-"""R11-05 real PostgreSQL verification for migration 0067 (workspace_read_native) and consent/permit parity."""
+"""R11-05 real PostgreSQL verification for migration 0068 (workspace_read_native) and consent/permit parity."""
 
 from __future__ import annotations
 
@@ -96,26 +96,26 @@ def _seed_paired_device(
     return identity_id
 
 
-def test_r11_05_migration_0067_up_down_up_idempotency(pg: PgEnv) -> None:
-    """Apply migrations 0001..0067 and verify 0067 down+up idempotency against real PostgreSQL."""
+def test_r11_05_migration_0068_up_down_up_idempotency(pg: PgEnv) -> None:
+    """Apply migrations 0001..0068 and verify 0068 down+up idempotency against real PostgreSQL."""
     del pg
-    env = make_database("aiagent_r11_0067")
+    env = make_database("aiagent_r11_0068")
     try:
-        assert migrate.APP_SCHEMA_VERSION == 67
+        assert migrate.APP_SCHEMA_VERSION == 68
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 66) == [67]
-        assert migrate.up(env.owner) == [67]
+        assert migrate.down(env.owner, 67) == [68]
+        assert migrate.up(env.owner) == [68]
         # Repeat down+up to verify idempotent constraint replacement.
-        assert migrate.down(env.owner, 66) == [67]
-        assert migrate.up(env.owner) == [67]
+        assert migrate.down(env.owner, 67) == [68]
+        assert migrate.up(env.owner) == [68]
         assert migrate.up(env.owner) == []
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             row = c.execute(
-                "SELECT version, name FROM aiagent_meta.schema_migrations WHERE version = 67"
+                "SELECT version, name FROM aiagent_meta.schema_migrations WHERE version = 68"
             ).fetchone()
             assert row is not None
-            assert int(row["version"]) == 67
+            assert int(row["version"]) == 68
             assert str(row["name"]) == "device_consents_workspace_read_native"
     finally:
         os.environ.pop("AIAGENT_ALLOW_DOWN", None)

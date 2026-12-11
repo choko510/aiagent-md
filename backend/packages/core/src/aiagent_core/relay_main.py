@@ -74,12 +74,53 @@ def _build_optional_runners(
             if event_ingestion_availability_decision(profile=prof)[0]:
                 ring = load_secret_ring_from_env(profile=prof)
                 store = PostgresEventIngestionStore(db, key_ring=ring)
+                _relay_x_mon_box: list[Any] = []
+
+                def _get_relay_x_monitor() -> Any:
+                    if _relay_x_mon_box:
+                        return _relay_x_mon_box[0]
+                    try:
+                        from aiagent_connectors.x_v2.composition import build_x_connector_bundle
+
+                        relay_permit_issuer: Any = None
+                        _relay_sentinel_ep = os.environ.get("AIAGENT_SENTINEL_ENDPOINT", "").strip()
+                        _relay_sentinel_key = config.secret(
+                            "AIAGENT_RELAY_SENTINEL_RPC_KEY", required=False
+                        ) or config.secret("AIAGENT_API_SENTINEL_RPC_KEY", required=False)
+                        if _relay_sentinel_ep and _relay_sentinel_key is not None:
+                            from aiagent_gateways.sentinel_port import RpcSentinel, SentinelConnectorPermitIssuer
+
+                            from aiagent_core.rpc import RpcClient
+
+                            relay_sentinel = RpcSentinel(
+                                RpcClient(_relay_sentinel_ep, "relay", bytes.fromhex(_relay_sentinel_key.reveal()))
+                            )
+                            relay_permit_issuer = SentinelConnectorPermitIssuer(relay_sentinel)
+
+                        bundle = build_x_connector_bundle(
+                            profile=prof,
+                            db=db,
+                            egress_proxy_url=os.environ.get("AIAGENT_EGRESS_PROXY"),
+                            permit_issuer=relay_permit_issuer,
+                        )
+                        _relay_x_mon_box.append(bundle.monitor_service)
+                        return bundle.monitor_service
+                    except Exception as exc:
+                        log(
+                            logging.getLogger("aiagent.relay"),
+                            logging.WARNING,
+                            "relay_x_monitor_init_failed",
+                            error_type=type(exc).__name__,
+                        )
+                        return None
+
                 event_supervisor = EventWorkerSupervisor(
                     store,
                     db=db,
                     worker_id=f"event-relay:{owner}",
                     process_role="relay",
                     governor=governor,
+                    x_monitor_service_getter=_get_relay_x_monitor,
                 )
     return watch_runner, event_supervisor
 

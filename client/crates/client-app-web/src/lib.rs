@@ -6886,6 +6886,42 @@ mod wasm_entry {
             }
             return;
         }
+        if id == "v8-x-monitor-create-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let transport = read_input(&doc, "v8-x-monitor-transport");
+                let monitor_kind = read_input(&doc, "v8-x-monitor-kind");
+                let query = read_input(&doc, "v8-x-monitor-query");
+                let interval_raw = read_input(&doc, "v8-x-monitor-interval");
+                clear_input(&doc, "v8-x-monitor-query");
+                let interval_s: f64 = interval_raw.parse().unwrap_or(60.0);
+                if let Ok(body_val) = crate::workspace_contracts::build_x_monitor_create_request(
+                    if transport.is_empty() {
+                        "x_twifork_poll"
+                    } else {
+                        &transport
+                    },
+                    if monitor_kind.is_empty() {
+                        "keyword_watch"
+                    } else {
+                        &monitor_kind
+                    },
+                    &query,
+                    interval_s,
+                    true,
+                ) {
+                    wasm_net::spawn_workspace_json_post(
+                        "x_monitor_create".to_owned(),
+                        client_transport::routes::ROUTE_X_CONNECTOR_MONITORS.to_owned(),
+                        body_val.to_string(),
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
         if id == "v8-intelligence-analyze-form" {
             ev.prevent_default();
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {

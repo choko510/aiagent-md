@@ -808,7 +808,7 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             ) as disc_prov_v1:
                 mcp_row_v1.locator("button[data-ws-action='mcp_verify']").click()
             assert disc_prov_v1.value.status == 200, f"Per-provider discover v1 failed: {disc_prov_v1.value.text()}"
-            page.wait_for_selector(".v8-mcp-discovery-entry", timeout=15_000)
+            page.wait_for_selector(".v8-mcp-discovery-entry[data-mcp-id]", timeout=15_000)
             page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_pin']").click()
             _assert_confirm_modal_has_summary_and_sha256(page)
             with page.expect_response(

@@ -1,4 +1,4 @@
--- 0067: Allow 'workspace_read_native' capability_kind in agent.device_consents (R11-05).
+-- 0068: Allow 'workspace_read_native' capability_kind in agent.device_consents (R11-05).
 -- Additive forward-only constraint update aligning PostgreSQL schema with ALLOWED_CAPABILITY_KINDS.
 
 ALTER TABLE agent.device_consents

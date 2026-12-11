@@ -252,3 +252,5 @@ TwiForkは公式APIの`GET /2/tweets/search/recent`と同じ件数・精度・`n
 - **維持:** Evidence/provenance、stable ID、引用関係、coverage、RunFence、分離したEvent Router、read/write権限分離、秘密をLLMへ渡さない制約。
 - **横断差分:** CHAT_13 `docs/13-event-ingestion/event-driven-agent.md` は旧公式APIベースのstreamを現在も提案しており、`x_twifork_poll` の契約へ**Owner側の後続変更が必要**。このPRで共有型やEvent Router正本を黙って書き換えない。CHAT_04/08/09へのHandoff・credential連携も未実装。
 - **未検証:** 実際のユーザーX許可、ログイン済みCookieの安全な移送、SDKの現在の取得成功率、ユーザーID/投稿の取得欠落、現在のrate制限、CI/ライブ検証。これらをVerified/Production-readyと表示しない。
+
+> **R11–R15 Production Integration Update**: Backend Composition Root, PostgreSQL 15.20 durability (`APP_SCHEMA_VERSION=62`), Sentinel Forward Proxy fail-closed egress, trusted `XPermissionAuthority`, Agent Tools (`x.*`), Deep Research (`POST /v1/intelligence/x-research`), and `aiagent.basic.v1` UI IR are implemented on `integration/x-connector-v2` (PR #172). Current verdict: `X_CONNECTOR_BLOCKED_INTERNAL_INTEGRATION` (awaiting PR #168 Rust client merge and Wave E independent review sign-off; live X execution remains under External Verification Gates).

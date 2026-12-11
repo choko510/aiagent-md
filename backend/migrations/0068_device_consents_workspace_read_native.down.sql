@@ -1,6 +1,6 @@
 REVOKE UPDATE (updated_at) ON agent.device_consents FROM aiagent_tool_gateway;
 
--- 0067 down: Roll back 'workspace_read_native' from agent.device_consents capability_kind CHECK (dev/test rollback).
+-- 0068 down: Roll back 'workspace_read_native' from agent.device_consents capability_kind CHECK (dev/test rollback).
 
 DELETE FROM agent.device_consents
 WHERE capability_kind = 'workspace_read_native';
