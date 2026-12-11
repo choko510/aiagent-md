@@ -160,7 +160,7 @@ mod windows_real_process_e2e {
     }
 
     fn mint_test_token() -> client_device_bridge::TrustedShellToken {
-        let authority = TrustedShellAuthority::new_for_ui_shell(std::process::id());
+        let authority = TrustedShellAuthority::new_for_ui_shell(u64::from(std::process::id()));
         authority.mint_token()
     }
 

@@ -828,25 +828,23 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
 
                 async def _exercise_sse_cycle(cycle_idx: int) -> None:
                     nonlocal sse_events_received, sse_reconnects, last_sse_event_id, reconnect_count
-                    # Post a new message to the soak channel so SSE has fresh event data
-                    r_msg = await http_client.post(
-                        f"/v1/ui/channels/{soak_channel_id}/messages",
-                        json={"content": f"R12-06 SSE probe cycle={cycle_idx}"},
+                    # Submit a real task so /v1/tasks/{task_id}/events/stream emits domain_events SSE frames
+                    r_task = await http_client.post(
+                        "/v1/tasks",
+                        json={"goal": f"R12-06 SSE probe cycle={cycle_idx}", "model": "fake-gateway"},
                         headers={"X-CSRF-Token": csrf_token},
                     )
-                    if r_msg.status_code != 201:
-                        raise RuntimeError(f"SSE probe message POST failed: {r_msg.status_code}")
-
-                    headers: dict[str, str] = {"Accept": "text/event-stream"}
-                    if last_sse_event_id:
-                        headers["Last-Event-ID"] = last_sse_event_id
+                    if r_task.status_code not in (200, 201):
+                        raise RuntimeError(f"SSE probe task POST failed: {r_task.status_code} {r_task.text[:160]}")
+                    task_id = r_task.json()["taskId"]
 
                     received_this_cycle = 0
+                    cycle_last_id: str | None = None
+                    # 1st connection: read initial event(s), then intentionally disconnect
                     async with http_client.stream(
                         "GET",
-                        f"/v1/ui/channels/{soak_channel_id}/stream",
-                        params={"follow": "true", "maxPolls": "3"},
-                        headers=headers,
+                        f"/v1/tasks/{task_id}/events/stream",
+                        headers={"Accept": "text/event-stream"},
                         timeout=15.0,
                     ) as resp_stream:
                         if resp_stream.status_code != 200:
@@ -855,18 +853,41 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                             if raw_line.startswith("id:"):
                                 val = raw_line[3:].strip()
                                 if val:
+                                    cycle_last_id = val
+                                    last_sse_event_id = val
+                            elif raw_line.startswith("data:"):
+                                received_this_cycle += 1
+                                sse_events_received += 1
+                                if received_this_cycle >= 1:
+                                    break
+
+                    # 2nd connection: reconnect with Last-Event-ID to verify resumable SSE stream
+                    reconn_headers: dict[str, str] = {"Accept": "text/event-stream"}
+                    if cycle_last_id:
+                        reconn_headers["Last-Event-ID"] = cycle_last_id
+                    async with http_client.stream(
+                        "GET",
+                        f"/v1/tasks/{task_id}/events/stream",
+                        headers=reconn_headers,
+                        timeout=15.0,
+                    ) as resp_reconn:
+                        if resp_reconn.status_code != 200:
+                            raise RuntimeError(f"SSE reconnect HTTP {resp_reconn.status_code}")
+                        async for raw_line in resp_reconn.aiter_lines():
+                            if raw_line.startswith("id:"):
+                                val = raw_line[3:].strip()
+                                if val:
                                     last_sse_event_id = val
                             elif raw_line.startswith("data:"):
                                 received_this_cycle += 1
                                 sse_events_received += 1
                                 if received_this_cycle >= 2:
-                                    # Intentional disconnect to exercise reconnect on next cycle
                                     break
+
                     if received_this_cycle == 0:
                         raise RuntimeError(f"SSE stream yielded 0 data events on cycle {cycle_idx}")
-                    if cycle_idx > 1:
-                        sse_reconnects += 1
-                        reconnect_count += 1
+                    sse_reconnects += 1
+                    reconnect_count += 1
 
                 async def _exercise_ws_cycle(cycle_idx: int) -> None:
                     nonlocal wss_messages_received, wss_reconnects, connect_count, reconnect_count
