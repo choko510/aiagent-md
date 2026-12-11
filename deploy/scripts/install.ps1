@@ -39,7 +39,13 @@ param(
     [int]$IntervalHours = 6,
     [int]$DriftIntervalMinutes = 1,
     [int]$MinRemainingSeconds = 7200,
-    [string]$BackupFile = ""
+    [string]$BackupFile = "",
+
+    [ValidateSet("", "local_only", "cloudflare_tunnel", "tailscale", "reverse_proxy", "custom")]
+    [string]$Ingress = "",
+    [string]$PublicOrigin = "",
+    [switch]$Interactive,
+    [switch]$NonInteractive
 )
 
 Set-StrictMode -Version Latest
@@ -421,6 +427,10 @@ try {
             if ($DryRun) { $bootArgs += "--dry-run" }
             if ($NoStart) { $bootArgs += "--no-start" }
             if ($NoAutoRenew) { $bootArgs += "--no-auto-renew" }
+            if ($Ingress) { $bootArgs += @("--ingress", $Ingress) }
+            if ($PublicOrigin) { $bootArgs += @("--public-origin", $PublicOrigin) }
+            if ($Interactive) { $bootArgs += "--interactive" }
+            if ($NonInteractive) { $bootArgs += "--non-interactive" }
             Invoke-AiagentOps -OpsArgs $bootArgs
             if ($EffMode -eq "docker" -and -not $NoStart) {
                 if ($NoAutoRenew) {

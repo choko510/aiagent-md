@@ -44,7 +44,7 @@ try:
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
-from . import config, docker_attestation, platform_doctor
+from . import config, connectivity_setup, docker_attestation, platform_doctor
 
 try:
     from aiagent_domain import uuid7
@@ -1674,6 +1674,18 @@ def _compose_env_for(
                 if att_eng:
                     eff_env["AIAGENT_ENGINE_IDENTITY"] = att_eng
     eff_env["AIAGENT_PROFILE"] = profile
+    conn_cfg = None
+    try:
+        conn_cfg = connectivity_setup.load_connectivity_config(paths.compose_file.parent)
+    except connectivity_setup.ConnectivityConfigError:
+        conn_cfg = None
+    if conn_cfg is not None:
+        eff_env.setdefault("AIAGENT_INGRESS_MODE", conn_cfg.ingressMode)
+        eff_env.setdefault("AIAGENT_BIND_HOST", conn_cfg.bindHost)
+        if conn_cfg.publicOrigin:
+            eff_env.setdefault("AIAGENT_PUBLIC_ORIGIN", conn_cfg.publicOrigin)
+        eff_env.setdefault("AIAGENT_TRUSTED_PROXY_CIDRS", ",".join(conn_cfg.trustedProxyCidrs))
+        eff_env.setdefault("AIAGENT_DEVICE_ENABLED", "1" if conn_cfg.deviceGatewayEnabled else "0")
     if extra_env:
         eff_env.update(extra_env)
     return eff_env
@@ -5666,6 +5678,21 @@ def main(argv: list[str] | None = None) -> int:
     p_boot.add_argument("--allow-switch", action="store_true")
     p_boot.add_argument("--no-auto-renew", action="store_true")
     p_boot.add_argument("--readiness-timeout", type=float, default=60.0)
+    p_boot.add_argument("--ingress", choices=list(connectivity_setup.VALID_INGRESS_MODES), default=None)
+    p_boot.add_argument("--public-origin", default=None)
+    p_boot.add_argument("--interactive", action="store_true")
+    p_boot.add_argument("--non-interactive", action="store_true")
+
+    p_conn = sub.add_parser("connectivity", parents=[common])
+    p_conn.add_argument("conn_action", choices=["setup", "status", "diagnose", "unpublish", "validate"])
+    p_conn.add_argument("--ingress", choices=list(connectivity_setup.VALID_INGRESS_MODES), default=None)
+    p_conn.add_argument("--public-origin", default=None)
+    p_conn.add_argument("--bind-host", default="127.0.0.1")
+    p_conn.add_argument("--trusted-proxy-cidrs", default=None)
+    p_conn.add_argument("--enable-device-gateway", action="store_true")
+    p_conn.add_argument("--interactive", action="store_true")
+    p_conn.add_argument("--non-interactive", action="store_true")
+    p_conn.add_argument("--dry-run", action="store_true")
 
     p_start = sub.add_parser("start", parents=[common])
     p_start.add_argument("--project", default=None)
@@ -5807,6 +5834,25 @@ def main(argv: list[str] | None = None) -> int:
         exit_code = 0
 
         if args.cmd == "bootstrap":
+            compose_dir = paths.compose_file.parent
+            existing_conn = connectivity_setup.load_connectivity_config(compose_dir)
+            if not bool(args.dry_run):
+                if args.ingress is not None or args.public_origin is not None:
+                    mode_val = args.ingress or (existing_conn.ingressMode if existing_conn else "local_only")
+                    new_conn = connectivity_setup.ConnectivityConfig(
+                        ingressMode=mode_val,
+                        externalExposureEnabled=(mode_val != "local_only"),
+                        bindHost=existing_conn.bindHost if existing_conn else "127.0.0.1",
+                        publicOrigin=args.public_origin if args.public_origin is not None else (existing_conn.publicOrigin if existing_conn else None),
+                    )
+                    connectivity_setup.save_connectivity_config_with_rollback(compose_dir, new_conn)
+                elif bool(args.interactive) and not bool(args.non_interactive) and sys.stdin.isatty() and existing_conn is None:
+                    chosen = connectivity_setup.interactive_connectivity_prompt(existing_conn)
+                    connectivity_setup.save_connectivity_config_with_rollback(compose_dir, chosen)
+                elif existing_conn is None:
+                    connectivity_setup.save_connectivity_config_with_rollback(
+                        compose_dir, connectivity_setup.ConnectivityConfig(ingressMode="local_only")
+                    )
             out = cold_bootstrap(
                 paths,
                 deployment_mode=eff_cfg["deploymentMode"],
@@ -5827,6 +5873,60 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not out.get("ok") or out.get("state") in BOOTSTRAP_FAILURE_STATES:
                 exit_code = 2
+        elif args.cmd == "connectivity":
+            compose_dir = paths.compose_file.parent
+            existing_conn = connectivity_setup.load_connectivity_config(compose_dir)
+            if args.conn_action == "status":
+                out = {
+                    "kind": "ops_connectivity_status",
+                    "configured": existing_conn is not None,
+                    "config": (existing_conn or connectivity_setup.ConnectivityConfig()).to_dict(),
+                }
+            elif args.conn_action == "validate":
+                cfg = existing_conn or connectivity_setup.ConnectivityConfig()
+                if args.ingress is not None:
+                    cfg.ingressMode = args.ingress
+                if args.public_origin is not None:
+                    cfg.publicOrigin = args.public_origin
+                validated = connectivity_setup.validate_connectivity_config(cfg)
+                out = {"kind": "ops_connectivity_validate", "ok": True, "config": validated.to_dict()}
+            elif args.conn_action == "diagnose":
+                target = args.public_origin or (existing_conn.publicOrigin if existing_conn else None)
+                port_val = saved_state.port if saved_state else 8080
+                out = {
+                    "kind": "ops_connectivity_diagnose",
+                    **connectivity_setup.run_connectivity_diagnostics(target, local_port=port_val),
+                }
+                if not out.get("overallOk"):
+                    exit_code = 2
+            elif args.conn_action == "unpublish":
+                if args.dry_run:
+                    out = {"kind": "ops_connectivity_unpublish", "dryRun": True, "ingressMode": "local_only"}
+                else:
+                    out = {"kind": "ops_connectivity_unpublish", **connectivity_setup.unpublish_connectivity(compose_dir)}
+            else:  # setup
+                if bool(args.interactive) and not bool(args.non_interactive) and sys.stdin.isatty() and args.ingress is None:
+                    cfg = connectivity_setup.interactive_connectivity_prompt(existing_conn)
+                else:
+                    mode_val = args.ingress or (existing_conn.ingressMode if existing_conn else "local_only")
+                    cidrs_val = (
+                        [c.strip() for c in args.trusted_proxy_cidrs.split(",") if c.strip()]
+                        if args.trusted_proxy_cidrs is not None
+                        else (existing_conn.trustedProxyCidrs if existing_conn else connectivity_setup.ConnectivityConfig().trustedProxyCidrs)
+                    )
+                    cfg = connectivity_setup.ConnectivityConfig(
+                        ingressMode=mode_val,
+                        externalExposureEnabled=(mode_val != "local_only"),
+                        bindHost=args.bind_host,
+                        publicOrigin=args.public_origin if args.public_origin is not None else (existing_conn.publicOrigin if existing_conn else None),
+                        trustedProxyCidrs=cidrs_val,
+                        deviceGatewayEnabled=bool(args.enable_device_gateway),
+                    )
+                if args.dry_run:
+                    validated = connectivity_setup.validate_connectivity_config(cfg)
+                    out = {"kind": "ops_connectivity_setup", "dryRun": True, "config": validated.to_dict()}
+                else:
+                    out = {"kind": "ops_connectivity_setup", **connectivity_setup.save_connectivity_config_with_rollback(compose_dir, cfg)}
         elif args.cmd == "doctor":
             out = doctor(paths, profile=prof, owner_dsn=dsn, min_disk_bytes=int(args.min_disk_gb * (1024**3)))
             if saved_state is not None:
