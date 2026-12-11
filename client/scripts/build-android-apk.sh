@@ -18,6 +18,7 @@ mkdir -p "${TMPDIR}"
 
 SKIP_APK=0
 CLEAN_JNILIBS=0
+RELEASE=0
 
 usage() {
   cat <<EOF
@@ -25,6 +26,7 @@ Usage: $(basename "$0") [OPTIONS]
 
 Options:
   --skip-apk       Skip Gradle assembleDebug even if Gradle Wrapper is present
+  --release        Assemble signed release APK (assembleRelease) instead of debug
   --clean-jnilibs  Remove generated .so files after APK assembly and verification
   -h, --help       Show this help message
 EOF
@@ -34,6 +36,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-apk)
       SKIP_APK=1
+      shift
+      ;;
+    --release)
+      RELEASE=1
       shift
       ;;
     --clean-jnilibs)
@@ -155,12 +161,18 @@ PYTRUST
       fi
       export GRADLE_OPTS="${GRADLE_OPTS:-} -Djavax.net.ssl.trustStore=${USER_TRUSTSTORE} -Djavax.net.ssl.trustStorePassword=changeit -Djavax.net.ssl.trustStoreType=PKCS12"
     fi
-    echo "[build-android-apk] Running Gradle assembleDebug via ${GRADLE_CMD}..."
+    if [[ "${RELEASE}" -eq 1 ]]; then
+      GRADLE_TASK="assembleRelease"
+      APK_PATH="${ANDROID_DIR}/app/build/outputs/apk/release/app-release.apk"
+    else
+      GRADLE_TASK="assembleDebug"
+      APK_PATH="${ANDROID_DIR}/app/build/outputs/apk/debug/app-debug.apk"
+    fi
+    echo "[build-android-apk] Running Gradle ${GRADLE_TASK} via ${GRADLE_CMD}..."
     (
       cd "${ANDROID_DIR}"
-      "${GRADLE_CMD}" --no-daemon assembleDebug
+      "${GRADLE_CMD}" --no-daemon "${GRADLE_TASK}"
     )
-    APK_PATH="${ANDROID_DIR}/app/build/outputs/apk/debug/app-debug.apk"
     if [[ ! -f "${APK_PATH}" ]]; then
       echo "[build-android-apk] ERROR: Expected APK missing: ${APK_PATH}" >&2
       exit 1
@@ -191,7 +203,7 @@ with zipfile.ZipFile(apk, "r") as zf:
         print(f"  - APK entry OK: {r} ({info.file_size} bytes, compressed {info.compress_size} bytes)")
 PY
 
-    APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+    APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
     if [[ -x "${APKSIGNER}" ]]; then
       echo "[build-android-apk] Verifying APK signature via apksigner..."
       "${APKSIGNER}" verify --print-certs "${APK_PATH}"
