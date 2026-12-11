@@ -727,32 +727,39 @@ class ConnectivityASGIMiddleware:
         # 4. Incremental streaming body byte cap (Transfer-Encoding: chunked, HTTP/2, missing Content-Length)
         received_bytes = 0
         response_started = False
+        payload_too_large = False
 
         async def bounded_receive() -> dict[str, Any]:
-            nonlocal received_bytes
+            nonlocal received_bytes, payload_too_large
             message = await receive()
             if message.get("type") == "http.request":
                 chunk = message.get("body") or b""
                 received_bytes += len(chunk)
                 if received_bytes > max_bytes:
+                    payload_too_large = True
                     raise _PayloadTooLargeError(max_bytes)
             return message
 
         async def tracking_send(message: dict[str, Any]) -> None:
             nonlocal response_started
+            if payload_too_large and not response_started:
+                # Suppress inner framework fallback responses (e.g., FastAPI body-parser 400)
+                return
             if message.get("type") == "http.response.start":
                 response_started = True
             await send(message)
 
         try:
             await self.app(scope, bounded_receive, tracking_send)
-        except _PayloadTooLargeError as exc:
-            if not response_started:
-                resp = JSONResponse(
-                    {"error": "PAYLOAD_TOO_LARGE", "maxBytes": exc.max_bytes},
-                    status_code=413,
-                )
-                await resp(scope, receive, send)
+        except _PayloadTooLargeError:
+            payload_too_large = True
+
+        if payload_too_large and not response_started:
+            resp = JSONResponse(
+                {"error": "PAYLOAD_TOO_LARGE", "maxBytes": max_bytes},
+                status_code=413,
+            )
+            await resp(scope, receive, send)
 
 
 def create_connectivity_middleware(

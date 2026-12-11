@@ -1,3 +1,4 @@
+
 """Unit tests for AI-03 local device executor, Ed25519 grant/permit signing, and /v1/devices routes."""
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from aiagent_gateways.device_dispatch import (
 from aiagent_gateways.device_executor import DeviceExecutor, device_real_drivers_enabled
 from aiagent_gateways.executors import ExecutorFailed, ExecutorUnknown
 from aiagent_gateways.executors import from_env as executors_from_env
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -703,7 +705,7 @@ def test_device_routes_lifecycle_and_cross_owner_denial(monkeypatch: pytest.Monk
         json={
             "pairingId": pid,
             "pairingTokenHex": pair_data["pairingTokenHex"],
-            "publicKeyHex": secrets.token_hex(32),
+            "publicKeyHex": Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex(),
             "bindingDigestHex": secrets.token_hex(32),
         },
     )

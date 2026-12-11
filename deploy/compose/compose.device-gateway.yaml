@@ -37,7 +37,7 @@ services:
       tool-gateway: {condition: service_healthy}
     secrets:
       - tool_gateway_dsn
-      - tool_gateway_rpc_keys
+      - device_gateway_rpc_keys
       - device_control_signing_key
       - attestation_verify_key
     environment:
@@ -58,7 +58,7 @@ services:
       AIAGENT_DEVICE_ALLOW_NON_LOOPBACK: "1"
       AIAGENT_DEVICE_GATEWAY_ENDPOINT: tcp:0.0.0.0:7104
       AIAGENT_TOOL_GATEWAY_DSN_FILE: /run/secrets/tool_gateway_dsn
-      AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE: ${AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE:-/run/secrets/tool_gateway_rpc_keys}
+      AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE: ${AIAGENT_DEVICE_GATEWAY_RPC_KEYS_FILE:-/run/secrets/device_gateway_rpc_keys}
       AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE: ${AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE:-/run/secrets/device_control_signing_key}
       AIAGENT_DEVICE_TRUSTED_EDGE_PROXY: ${AIAGENT_DEVICE_TRUSTED_EDGE_PROXY:-0}
       AIAGENT_TRUSTED_PROXY_CIDRS: ${AIAGENT_TRUSTED_PROXY_CIDRS:-}
@@ -82,5 +82,7 @@ services:
         limits: {cpus: "0.25", memory: 128m, pids: 64}
 
 secrets:
+  device_gateway_rpc_keys:
+    file: ${AIAGENT_DEVICE_GATEWAY_RPC_KEYS_HOST_FILE:-./secrets/device_gateway_rpc_keys}
   device_control_signing_key:
     file: ${AIAGENT_DEVICE_CONTROL_SIGNING_KEY_HOST_FILE:-./secrets/device_control_signing_key}

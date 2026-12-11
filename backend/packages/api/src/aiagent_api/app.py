@@ -696,9 +696,10 @@ def create_app(
         resolve_trusted_forwarded_context,
     )
 
-    app.add_middleware(ConnectivityASGIMiddleware)
     if config.profile() == "production":
         app.middleware("http")(production_gate)
+    # Registered last so ConnectivityASGIMiddleware runs outermost (Starlette LIFO ordering)
+    app.add_middleware(ConnectivityASGIMiddleware)
     app.include_router(build_connectivity_router())
 
     def get_db() -> Database:

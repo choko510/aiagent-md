@@ -536,6 +536,12 @@ def test_r10_05_wildcard_zero_cidr_rejected_everywhere(monkeypatch: pytest.Monke
     monkeypatch.setenv("AIAGENT_DEVICE_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "tcp:127.0.0.1:7104")
+    monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEYS", f"tool_gateway={('aa' * 32)},api={('bb' * 32)}")
+    monkeypatch.setenv("AIAGENT_DEVICE_CONTROL_SIGNING_KEY", "42" * 32)
+    monkeypatch.setenv("AIAGENT_DEVICE_TRUSTED_EDGE_PROXY", "1")
+    monkeypatch.setenv("AIAGENT_TRUSTED_PROXY_CIDRS", "172.16.0.0/12")
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "tcp:127.0.0.1:7104")
     monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEY", secrets.token_bytes(32).hex())
     monkeypatch.setenv("AIAGENT_DEVICE_CONTROL_SIGNING_KEY", secrets.token_bytes(32).hex())
     monkeypatch.setenv("AIAGENT_DEVICE_TRUSTED_EDGE_PROXY", "1")
@@ -853,3 +859,91 @@ def test_r10_05_real_postgres_pairing_pop_replay_and_persistent_lockout(
     )
     assert r_s3_locked.status_code == 409
     assert r_s3_locked.json()["detail"]["error"] == "PAIRING_LOCKED"
+
+
+def test_r10_r2_gates_require_both_tool_gateway_and_api_rpc_callers_and_dedicated_compose_secret(
+    tmp_path: Path,
+) -> None:
+    """R10-B2-P1-01 & R10-B2-P2-02: production gates require both tool_gateway and api keys; compose uses dedicated secret."""
+    key_file = tmp_path / "signing.key"
+    key_file.write_text(bytes([0x42] * 32).hex(), encoding="utf-8")
+    base_env = {
+        "AIAGENT_PROFILE": "production",
+        "AIAGENT_DEVICE_ENABLED": "1",
+        "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED": "1",
+        "AIAGENT_DEVICE_GATEWAY_ENDPOINT": "tcp:127.0.0.1:7104",
+        "AIAGENT_DEVICE_CONTROL_SIGNING_KEY_FILE": str(key_file),
+        "AIAGENT_DEVICE_TRUSTED_EDGE_PROXY": "1",
+        "AIAGENT_TRUSTED_PROXY_CIDRS": "172.16.0.0/12",
+    }
+    # Missing api caller must fail closed
+    env_missing_api = dict(base_env, AIAGENT_DEVICE_GATEWAY_RPC_KEYS=f"tool_gateway={('aa' * 32)}")
+    res_missing_api = evaluate_device_production_gates(env=env_missing_api)
+    assert not res_missing_api.allowed
+    assert "AIAGENT_DEVICE_GATEWAY_RPC_KEY" in res_missing_api.remaining_gates
+
+    # Only ops caller must fail closed
+    env_only_ops = dict(base_env, AIAGENT_DEVICE_GATEWAY_RPC_KEYS=f"ops={('bb' * 32)}")
+    res_only_ops = evaluate_device_production_gates(env=env_only_ops)
+    assert not res_only_ops.allowed
+
+    # Both tool_gateway and api present passes
+    env_both = dict(
+        base_env,
+        AIAGENT_DEVICE_GATEWAY_RPC_KEYS=f"tool_gateway={('aa' * 32)},api={('bb' * 32)}",
+    )
+    res_both = evaluate_device_production_gates(env=env_both)
+    assert res_both.allowed, res_both.remaining_gates
+
+    # Compose file must use dedicated device_gateway_rpc_keys secret, not tool_gateway_rpc_keys
+    compose_text = (
+        Path(__file__).resolve().parents[2] / "deploy" / "compose" / "compose.device-gateway.yaml"
+    ).read_text(encoding="utf-8")
+    assert "device_gateway_rpc_keys" in compose_text
+    assert "/run/secrets/device_gateway_rpc_keys" in compose_text
+    assert "/run/secrets/tool_gateway_rpc_keys" not in compose_text
+
+
+def test_r10_r2_production_pair_attach_requires_local_commitment_hex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R10-B2-P2-01: production /pair/attach must fail closed if localCommitmentHex is omitted."""
+    from nacl.signing import SigningKey
+    from test_device_executor_and_routes import OWNER_A, TENANT_A, WORKSPACE_A, _FakeDeviceDb
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_DEVICE_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "tcp:127.0.0.1:7104")
+    monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEYS", f"tool_gateway={('aa' * 32)},api={('bb' * 32)}")
+    monkeypatch.setenv("AIAGENT_DEVICE_CONTROL_SIGNING_KEY", "42" * 32)
+    monkeypatch.setenv("AIAGENT_DEVICE_TRUSTED_EDGE_PROXY", "1")
+    monkeypatch.setenv("AIAGENT_TRUSTED_PROXY_CIDRS", "172.16.0.0/12")
+    db = _FakeDeviceDb()
+    app = FastAPI()
+    app.include_router(build_device_router(lambda: db, lambda: Scope(TENANT_A, OWNER_A, WORKSPACE_A)))
+    client = TestClient(app)
+
+    r_start = client.post(
+        "/v1/devices/pair/start",
+        json={"displayName": "ProdPC", "origin": "https://ai.example.com"},
+    )
+    assert r_start.status_code == 200
+    started = r_start.json()
+
+    sk = SigningKey.generate()
+    pub_hex = bytes(sk.verify_key).hex()
+    r_attach = client.post(
+        "/v1/devices/pair/attach",
+        json={
+            "pairingId": started["pairingId"],
+            "pairingTokenHex": started["pairingTokenHex"],
+            "publicKeyHex": pub_hex,
+            "bindingDigestHex": "11" * 32,
+            "signatureHex": "22" * 64,
+            # localCommitmentHex intentionally omitted
+        },
+    )
+    assert r_attach.status_code == 403
+    assert r_attach.json()["detail"]["error"] == "PAIRING_BINDING_REQUIRED"
+    assert r_attach.json()["detail"]["failures"] == 1

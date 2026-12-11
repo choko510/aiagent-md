@@ -541,27 +541,27 @@ def build_device_router(
 
                 if not hmac.compare_digest(bytes(row["token_digest"]), token_digest):
                     _fail_attach("PAIRING_TOKEN_INVALID")
+                elif not validate_ed25519_public_key(pub_bytes):
+                    _fail_attach("PAIRING_PUBLIC_KEY_INVALID")
                 elif require_pop:
                     if body.signatureHex is None:
                         _fail_attach("PAIRING_PROOF_REQUIRED")
-                    elif not validate_ed25519_public_key(pub_bytes):
-                        _fail_attach("PAIRING_PUBLIC_KEY_INVALID")
+                    elif body.localCommitmentHex is None:
+                        _fail_attach("PAIRING_BINDING_REQUIRED")
                     else:
-                        binding_ok = True
-                        if body.localCommitmentHex is not None:
-                            try:
-                                expected_binding = pairing_server_binding_digest(
-                                    bytes.fromhex(body.localCommitmentHex),
-                                    s.tenant_id,
-                                    s.user_id,
-                                    str(row["identity_id"]),
-                                    str(row["device_id"]),
-                                    str(row["origin"]),
-                                    0,
-                                )
-                                binding_ok = hmac.compare_digest(binding_bytes, expected_binding)
-                            except ValueError:
-                                binding_ok = False
+                        try:
+                            expected_binding = pairing_server_binding_digest(
+                                bytes.fromhex(body.localCommitmentHex),
+                                s.tenant_id,
+                                s.user_id,
+                                str(row["identity_id"]),
+                                str(row["device_id"]),
+                                str(row["origin"]),
+                                0,
+                            )
+                            binding_ok = hmac.compare_digest(binding_bytes, expected_binding)
+                        except ValueError:
+                            binding_ok = False
                         if not binding_ok:
                             _fail_attach("PAIRING_BINDING_MISMATCH")
                         else:
@@ -587,8 +587,6 @@ def build_device_router(
                                 sig_ok = False
                             if not sig_ok:
                                 _fail_attach("PAIRING_PROOF_INVALID")
-                elif pub_bytes == bytes(32):
-                    _fail_attach("PAIRING_PUBLIC_KEY_INVALID")
 
                 if error_resp is None:
                     c.execute(

@@ -34,6 +34,7 @@ from aiagent_api.connectivity import (
 from aiagent_core import config
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel as _R10R2BaseModel
 from starlette.datastructures import Headers
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -772,3 +773,78 @@ def test_r10_e2e_multihop_nginx_tls_proxy_to_edge_to_api_and_direct_spoofing_blo
                 p.kill()
         server.should_exit = True
         api_thread.join(timeout=5)
+
+
+class _R10R2Item(_R10R2BaseModel):
+    data: str
+
+
+def test_r10_r2_pydantic_route_chunked_body_returns_413_not_400() -> None:
+    """R10-R2-A-P2-01: FastAPI Pydantic body routes must return 413 PAYLOAD_TOO_LARGE, not 400."""
+    app = FastAPI()
+    env = {"AIAGENT_MAX_REQUEST_BYTES": "128", "AIAGENT_RATE_LIMIT_RPM": "0"}
+    app.add_middleware(ConnectivityASGIMiddleware, env=env)
+
+    @app.post("/pydantic-echo")
+    async def pydantic_echo(item: _R10R2Item) -> dict[str, int]:
+        return {"len": len(item.data)}
+
+    # Send a chunked ASGI request with no Content-Length exceeding 128 bytes
+    async def _run() -> list[dict[str, object]]:
+        sent: list[dict[str, object]] = []
+        payload = b'{"data":"' + b"x" * 200 + b'"}'
+        chunks = [payload[:80], payload[80:]]
+        idx = 0
+
+        async def _recv() -> dict[str, object]:
+            nonlocal idx
+            if idx < len(chunks):
+                chunk = chunks[idx]
+                idx += 1
+                return {"type": "http.request", "body": chunk, "more_body": idx < len(chunks)}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/pydantic-echo",
+            "raw_path": b"/pydantic-echo",
+            "query_string": b"",
+            "headers": [(b"host", b"localhost"), (b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 55000),
+            "server": ("127.0.0.1", 8000),
+        }
+        await app(scope, _recv, _send)
+        return sent
+
+    import asyncio
+
+    messages = asyncio.run(_run())
+    starts = [m for m in messages if m.get("type") == "http.response.start"]
+    assert len(starts) == 1
+    assert starts[0]["status"] == 413
+    body_bytes = b"".join(m.get("body", b"") for m in messages if m.get("type") == "http.response.body")
+    assert b"PAYLOAD_TOO_LARGE" in body_bytes
+
+
+def test_r10_r2_production_middleware_ordering_connectivity_outermost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R10-R2-A-P2-02: ConnectivityASGIMiddleware must run outside production_gate in production."""
+    from aiagent_api.app import create_app
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_PUBLIC_ORIGIN", "https://ai.example.com")
+    monkeypatch.setenv("AIAGENT_RATE_LIMIT_RPM", "100")
+
+    class _DummyDb:
+        def close(self) -> None:
+            pass
+
+    app = create_app(db=_DummyDb())  # type: ignore[arg-type]
+    # First middleware in user_middleware is outermost in Starlette
+    assert app.user_middleware[0].cls is ConnectivityASGIMiddleware

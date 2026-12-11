@@ -422,14 +422,19 @@ def evaluate_device_production_gates(
     endpoint_val = rpc_endpoint_override if rpc_endpoint_override is not None else e.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT")
     gateway_endpoint_valid = is_valid_gateway_endpoint(endpoint_val)
 
+    required_rpc_callers = {"tool_gateway", "api"}
     if rpc_keys_override is not None:
-        gateway_rpc_key_valid = bool(rpc_keys_override) and all(
-            k in ALLOWED_RPC_CALLERS and isinstance(v, bytes) and len(v) >= 32 for k, v in rpc_keys_override.items()
+        gateway_rpc_key_valid = (
+            required_rpc_callers.issubset(rpc_keys_override.keys())
+            and all(
+                k in ALLOWED_RPC_CALLERS and isinstance(v, bytes) and len(v) >= 32
+                for k, v in rpc_keys_override.items()
+            )
         )
     else:
         try:
             resolved_rpc = resolve_rpc_keys(env=e, required=True)
-            gateway_rpc_key_valid = bool(resolved_rpc)
+            gateway_rpc_key_valid = required_rpc_callers.issubset(resolved_rpc.keys())
         except RpcKeyConfigError:
             gateway_rpc_key_valid = False
 
