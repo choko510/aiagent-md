@@ -312,7 +312,7 @@ jobs:
                       # 1. Verify unauthenticated / wrong-key RPC calls are rejected.
                       bad_raw = RpcClient(endpoint, "api", b"\x00" * 32, timeout_s=10.0)
                       try:
-                          bad_raw.call("asr.health", {})
+                          await bad_raw.call("asr.health", {})
                           raise AssertionError("Unauthenticated RPC call unexpectedly succeeded")
                       except RpcAuthError:
                           print("[e2e] Unauthenticated RPC rejected with RpcAuthError")
