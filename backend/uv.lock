@@ -48,6 +48,7 @@ dependencies = [
     { name = "aiagent-web-extraction" },
     { name = "fastapi" },
     { name = "uvicorn" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -64,6 +65,7 @@ requires-dist = [
     { name = "aiagent-web-extraction", editable = "packages/web_extraction" },
     { name = "fastapi", specifier = ">=0.120" },
     { name = "uvicorn", specifier = ">=0.38" },
+    { name = "websockets", specifier = ">=14.0" },
 ]
 
 [[package]]
