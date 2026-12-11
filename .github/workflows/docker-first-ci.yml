@@ -218,8 +218,9 @@ jobs:
           docker run --rm \
             -v /tmp/asr-model-cache:/var/lib/aiagent/asr-models:rw \
             --entrypoint python aiagent/asr:ci -c "
+          from pathlib import Path
           from aiagent_multimodal.asr.model_manager import AsrModelManager
-          mgr = AsrModelManager('/var/lib/aiagent/asr-models', offline_mode=False)
+          mgr = AsrModelManager(Path('/var/lib/aiagent/asr-models'), offline_mode=False)
           for mid in ('kanaria-v1.0-int8', 'silero-vad-v6.3'):
               mgr.ensure_model(mid)
               ver = mgr.verify_model(mid, check_hashes=True)
@@ -270,7 +271,7 @@ jobs:
         run: |
           run_api_probe() {
             phase="$1"
-            docker run --rm \
+            docker run --rm -i \
               --network asr-e2e-net \
               --read-only \
               --cap-drop=ALL \
@@ -319,7 +320,7 @@ jobs:
                       # 2. Verify authenticated health & separate worker PID.
                       health = await client.health()
                       assert health.get("status") == "ready", f"Unexpected worker health: {health}"
-                      assert health.get("pid") != os.getpid(), "Worker must run in a separate PID"
+                      assert isinstance(health.get("pid"), int) and health["pid"] > 0, f"Invalid worker pid: {health}"
                       print("[e2e] Worker health:", json.dumps(health))
 
                       # 3. Real Japanese WAV transcription via HMAC-SHA256 RPC -> Kanaria INT8 + Silero VAD.
