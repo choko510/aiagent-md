@@ -35,6 +35,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,31 @@ for pkg_src in (
         sys.path.insert(0, str(pkg_src))
 
 from aiagent_core import connectivity_setup, docker_attestation, ops  # noqa: E402
+
+
+class _ProductCheckError(RuntimeError):
+    """Raised when a product-level E2E assertion fails (distinct from harness/infra errors)."""
+
+    def __init__(self, check: str, detail: dict[str, Any]) -> None:
+        self.check = check
+        self.detail = detail
+        super().__init__(f"R11-E2E check failed: {check}: {detail}")
+
+
+_SECRET_PATTERNS = (
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}"), "[REDACTED_ANTHROPIC_KEY]"),
+    (re.compile(r"""([?&](?:token|secret|key|api_key)=)[^&\s"']+"""), r"\1[REDACTED]"),
+    (re.compile(r"""\b(token|password|secret|private_key)=([^\s,;"']{8,})""", re.IGNORECASE), r"\1=[REDACTED]"),
+    (re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64,}(?![0-9a-fA-F])"), "[REDACTED_HEX_SECRET]"),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    out = text
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
 
 
 def _run(
@@ -751,13 +777,46 @@ def main() -> int:
 
     checks: list[dict[str, Any]] = []
     bench: dict[str, Any] = {"profile": "core-2g", "measuredAt": datetime.now(tz=UTC).isoformat()}
+    out_path = Path(args.out)
+    bench_out_path = Path(args.bench_out)
+
+    def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+
+    def _flush_reports(*, ok: bool, failure: dict[str, Any] | None = None) -> None:
+        report_payload: dict[str, Any] = {
+            "ok": ok,
+            "campaign": "R11-Final",
+            "project": args.project,
+            "updatedAt": datetime.now(tz=UTC).isoformat(),
+            "checksCompleted": len(checks),
+            "checksPassed": sum(1 for c in checks if c.get("passed") is True),
+            "checks": checks,
+            "benchmark": bench,
+        }
+        if ok:
+            report_payload["completedAt"] = report_payload["updatedAt"]
+        if failure is not None:
+            report_payload["failure"] = failure
+        _atomic_write_json(out_path, report_payload)
+        _atomic_write_json(bench_out_path, bench)
+
+    _flush_reports(ok=False)
 
     def _record(name: str, ok: bool, detail: dict[str, Any] | None = None) -> None:
         entry = {"check": name, "passed": ok, "detail": detail or {}}
         checks.append(entry)
-        print(f"[R11-E2E] {'PASS' if ok else 'FAIL'}: {name} {json.dumps(detail or {}, separators=(',', ':'))}")
+        _flush_reports(ok=False)
+        print(
+            f"[R11-E2E] {'PASS' if ok else 'FAIL'}: {name} "
+            f"{_redact_secrets(json.dumps(detail or {}, separators=(',', ':')))}",
+            flush=True,
+        )
         if not ok:
-            raise RuntimeError(f"R11-E2E check failed: {name}: {detail}")
+            raise _ProductCheckError(name, detail or {})
 
     # ------------------------------------------------------------------
     # STEP 1: Formal Images, Idempotent Secrets & HF-01 Real Cloudflared Distroless Check
@@ -1484,22 +1543,42 @@ def main() -> int:
                 deviceGatewayEnabled=False,
             ),
         )
+        partial_mutation_applied = False
         rollback_executed = False
+        rollback_error: str | None = None
+        apply_error: str | None = None
 
-        def _failing_live_apply(_cfg: connectivity_setup.ConnectivityConfig) -> None:
-            raise ops.OpsError("simulated_live_apply_failure_for_rollback_test")
-
-        def _real_live_rollback(prev_cfg: connectivity_setup.ConnectivityConfig) -> None:
-            nonlocal rollback_executed
+        def _failing_live_apply(new_cfg: connectivity_setup.ConnectivityConfig) -> None:
+            nonlocal partial_mutation_applied
+            # Mutate the live Docker Compose topology to reverse_proxy first, then fail
+            # mid-flight so rollback must genuinely revert live containers back to local_only.
             ops.apply_connectivity_lifecycle(
                 deploy_paths,
-                prev_cfg,
+                new_cfg,
                 profile="production",
                 project=args.project,
                 stop_managed_tunnels=True,
-                is_rollback=True,
+                readiness_timeout_s=30.0,
             )
-            rollback_executed = True
+            partial_mutation_applied = True
+            raise ops.OpsError("simulated_post_mutate_apply_failure_for_rollback_test")
+
+        def _real_live_rollback(prev_cfg: connectivity_setup.ConnectivityConfig) -> None:
+            nonlocal rollback_executed, rollback_error
+            try:
+                ops.apply_connectivity_lifecycle(
+                    deploy_paths,
+                    prev_cfg,
+                    profile="production",
+                    project=args.project,
+                    stop_managed_tunnels=True,
+                    readiness_timeout_s=30.0,
+                    is_rollback=True,
+                )
+                rollback_executed = True
+            except Exception as rb_exc:
+                rollback_error = _redact_secrets(f"{type(rb_exc).__name__}: {rb_exc}")
+                raise
 
         rollback_raised = False
         try:
@@ -1514,25 +1593,34 @@ def main() -> int:
                 apply_fn=_failing_live_apply,
                 rollback_fn=_real_live_rollback,
             )
-        except connectivity_setup.ConnectivityConfigError:
+        except connectivity_setup.ConnectivityConfigError as cfg_exc:
             rollback_raised = True
+            apply_error = _redact_secrets(str(cfg_exc))
 
+        _wait_http(f"http://127.0.0.1:{args.port}/healthz", expected_status=200, timeout_s=60)
         restored_cfg = connectivity_setup.load_connectivity_config(COMPOSE_DIR)
-        code_post_rb, _, _body_post_rb = _http_request(
+        code_post_rb, _, body_post_rb = _http_request(
             f"http://127.0.0.1:{args.port}/v1/devices/capabilities",
             headers={"Host": "agent.example.com"},
         )
         _record(
             "step_18_hf04_real_transactional_rollback",
-            rollback_raised
+            partial_mutation_applied
+            and rollback_raised
             and rollback_executed
+            and rollback_error is None
             and restored_cfg is not None
             and restored_cfg.ingressMode == "local_only"
-            and code_post_rb == 421,
+            and code_post_rb == 421
+            and "LOCAL_ONLY_EXTERNAL_HOST_BLOCKED" in body_post_rb,
             {
+                "partialMutationApplied": partial_mutation_applied,
                 "rollbackRaised": rollback_raised,
                 "rollbackExecuted": rollback_executed,
+                "rollbackError": rollback_error,
+                "applyError": apply_error,
                 "restoredMode": restored_cfg.ingressMode if restored_cfg else None,
+                "postRollbackExternalHostStatus": code_post_rb,
             },
         )
 
@@ -1556,28 +1644,38 @@ def main() -> int:
             },
         )
 
-        report = {
-            "ok": True,
-            "campaign": "R11-Final",
-            "project": args.project,
-            "completedAt": datetime.now(tz=UTC).isoformat(),
-            "checks": checks,
-            "benchmark": bench,
-        }
-        Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        Path(args.bench_out).write_text(json.dumps(bench, indent=2) + "\n", encoding="utf-8")
-        print(f"[R11-E2E] ALL {len(checks)} CHECKS PASSED. Report: {args.out}")
+        _flush_reports(ok=True)
+        print(f"[R11-E2E] ALL {len(checks)} CHECKS PASSED. Report: {args.out}", flush=True)
         return 0
-    except Exception:
+    except Exception as exc:
+        is_product = isinstance(exc, _ProductCheckError)
+        failure_info = {
+            "category": "product" if is_product else "harness",
+            "failedCheck": exc.check if is_product else None,
+            "lastCompletedCheck": checks[-1]["check"] if checks else None,
+            "errorType": type(exc).__name__,
+            "errorMessage": _redact_secrets(str(exc))[:1000],
+        }
+        _flush_reports(ok=False, failure=failure_info)
+        print(
+            f"[R11-E2E] FAILURE ({failure_info['category']}): {json.dumps(failure_info, separators=(',', ':'))}",
+            flush=True,
+        )
         ps_dbg = _run([*compose_full, "--profile", "device", "ps", "-a"], env=base_env, check=False)
-        print("[R11-E2E] DIAGNOSTIC ps -a:\n" + ps_dbg.stdout + ps_dbg.stderr, flush=True)
+        print("[R11-E2E] DIAGNOSTIC ps -a:\n" + _redact_secrets(ps_dbg.stdout + ps_dbg.stderr), flush=True)
         plg = _run(["docker", "logs", "--tail", "30", proxy_container], check=False)
         if plg.stdout or plg.stderr:
-            print("[R11-E2E] DIAGNOSTIC logs(cf_compat_proxy):\n" + (plg.stdout + plg.stderr)[-1200:], flush=True)
+            print(
+                "[R11-E2E] DIAGNOSTIC logs(cf_compat_proxy):\n" + _redact_secrets((plg.stdout + plg.stderr)[-1200:]),
+                flush=True,
+            )
         for svc in ("model-gateway", "tool-gateway", "api", "device-gateway", "edge", "sentinel"):
             lg = _run([*compose_full, "--profile", "device", "logs", "--tail", "30", svc], env=base_env, check=False)
             if lg.stdout or lg.stderr:
-                print(f"[R11-E2E] DIAGNOSTIC logs({svc}):\n" + (lg.stdout + lg.stderr)[-1200:], flush=True)
+                print(
+                    f"[R11-E2E] DIAGNOSTIC logs({svc}):\n" + _redact_secrets((lg.stdout + lg.stderr)[-1200:]),
+                    flush=True,
+                )
         raise
     finally:
         _run(["docker", "rm", "-f", proxy_container, spoof_container], check=False)
