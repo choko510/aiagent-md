@@ -21,6 +21,8 @@ from aiagent_connectors.x_v2.agent_tools import XAgentToolDispatcher
 from aiagent_connectors.x_v2.auth_lifecycle import XAccountLifecycleManager
 from aiagent_connectors.x_v2.browser_handoff_bridge import PostgresBrowserHandoffBridge
 from aiagent_connectors.x_v2.contracts import (
+    WRITE_CAPABILITIES,
+    XCapability,
     XErrorCode,
     XExecutionContext,
     XProviderError,
@@ -38,6 +40,7 @@ from aiagent_connectors.x_v2.pg_credential_store import PostgresXCredentialBroke
 from aiagent_connectors.x_v2.pg_write_bridge import PostgresXApprovalEffectBridge, PostgresXEffectLedger
 from aiagent_connectors.x_v2.port import (
     OfficialXApiV2Provider,
+    XProviderPort,
     XProviderRegistry,
     XProviderRouter,
 )
@@ -49,9 +52,45 @@ from aiagent_connectors.x_v2.sentinel_transport import (
     SentinelPermitContext,
     adapt_sentinel_permit_issuer,
 )
-from aiagent_connectors.x_v2.twifork_adapter import TwiForkProvider
-from aiagent_connectors.x_v2.twscrape_adapter import TwscrapeCredentials, TwscrapeProvider
 from aiagent_connectors.x_v2.write_controller import XControlledWriteController
+
+# Static capability metadata matching twifork_adapter._READ_CAPABILITIES and
+# twscrape_adapter.TWSCRAPE_SUPPORTED_CAPABILITIES so startup diagnostics and discovery
+# never force eager import of heavy optional runtimes (twikit/js2py, twscrape).
+_TWIFORK_READ_CAPABILITIES: frozenset[XCapability] = frozenset(
+    {
+        XCapability.SESSION_VERIFY,
+        XCapability.SEARCH_POSTS,
+        XCapability.GET_POST,
+        XCapability.GET_USER,
+        XCapability.SEARCH_USERS,
+        XCapability.GET_USER_TIMELINE,
+        XCapability.GET_REPLIES,
+        XCapability.GET_QUOTES,
+        XCapability.GET_TRENDS,
+        XCapability.GET_HOME_TIMELINE,
+        XCapability.GET_BOOKMARKS,
+        XCapability.GET_LISTS,
+        XCapability.GET_COMMUNITIES,
+        XCapability.GET_NOTIFICATIONS,
+    }
+)
+_TWSCRAPE_SUPPORTED_CAPABILITIES: frozenset[XCapability] = frozenset(
+    {
+        XCapability.SESSION_VERIFY,
+        XCapability.SEARCH_POSTS,
+        XCapability.GET_POST,
+        XCapability.GET_USER,
+        XCapability.SEARCH_USERS,
+        XCapability.GET_USER_TIMELINE,
+        XCapability.GET_REPLIES,
+        XCapability.GET_QUOTES,
+        XCapability.GET_TRENDS,
+        XCapability.GET_BOOKMARKS,
+        XCapability.GET_LISTS,
+        XCapability.GET_COMMUNITIES,
+    }
+)
 
 
 def resolve_x_vault_crypto(
@@ -528,27 +567,19 @@ def build_x_connector_bundle(
     def _lease_validator(lease: Any, purpose: str, ctx: XExecutionContext, host: str | None = None) -> None:
         eff_lifecycle.validate_active_lease(lease, purpose=purpose, ctx=ctx, host=host)
 
-    twifork_provider = TwiForkProvider(
-        cookie_provider=_twifork_cookie_provider,
-        egress_policy=eff_policy,
-        inner_transport_factory=eff_inner_factory,
-        enable_write_capabilities=enable_write_capabilities,
-        lease_acquirer=_twifork_lease_acquirer,
-        lease_validator=_lease_validator,
-    )
+    def _build_twifork_provider() -> XProviderPort:
+        from aiagent_connectors.x_v2.twifork_adapter import TwiForkProvider
+
+        return TwiForkProvider(
+            cookie_provider=_twifork_cookie_provider,
+            egress_policy=eff_policy,
+            inner_transport_factory=eff_inner_factory,
+            enable_write_capabilities=enable_write_capabilities,
+            lease_acquirer=_twifork_lease_acquirer,
+            lease_validator=_lease_validator,
+        )
 
     # 2. TwscrapeProvider (optional deep-research provider, default disabled)
-    async def _twscrape_credential_resolver(ctx: XExecutionContext) -> TwscrapeCredentials:
-        async with eff_lifecycle.acquire_provider_lease(
-            ctx.tenant_id,
-            ctx.owner_id,
-            "twscrape",
-            scope="read",
-            workspace_id=ctx.workspace_id,
-            credential_ref=ctx.credential_ref,
-        ) as lease:
-            return TwscrapeCredentials(cookies=lease.get_cookies())
-
     def _twscrape_lease_acquirer(ctx: XExecutionContext, scope: str) -> Any:
         return eff_lifecycle.acquire_provider_lease(
             ctx.tenant_id,
@@ -560,14 +591,28 @@ def build_x_connector_bundle(
             purpose=ctx.purpose,
         )
 
-    twscrape_provider = TwscrapeProvider(
-        credential_resolver=_twscrape_credential_resolver,
-        egress_policy=eff_policy,
-        inner_transport_factory=eff_inner_factory,
-        sentinel_forward_proxy_url=eff_proxy,
-        lease_acquirer=_twscrape_lease_acquirer,
-        lease_validator=_lease_validator,
-    )
+    def _build_twscrape_provider() -> XProviderPort:
+        from aiagent_connectors.x_v2.twscrape_adapter import TwscrapeCredentials, TwscrapeProvider
+
+        async def _twscrape_credential_resolver(ctx: XExecutionContext) -> TwscrapeCredentials:
+            async with eff_lifecycle.acquire_provider_lease(
+                ctx.tenant_id,
+                ctx.owner_id,
+                "twscrape",
+                scope="read",
+                workspace_id=ctx.workspace_id,
+                credential_ref=ctx.credential_ref,
+            ) as lease:
+                return TwscrapeCredentials(cookies=lease.get_cookies())
+
+        return TwscrapeProvider(
+            credential_resolver=_twscrape_credential_resolver,
+            egress_policy=eff_policy,
+            inner_transport_factory=eff_inner_factory,
+            sentinel_forward_proxy_url=eff_proxy,
+            lease_acquirer=_twscrape_lease_acquirer,
+            lease_validator=_lease_validator,
+        )
 
     # 3. OfficialXApiV2Provider (backward-compatible Official X API v2)
     eff_official_fetch = official_transport_fetch or _build_official_api_transport_fetch(
@@ -585,8 +630,16 @@ def build_x_connector_bundle(
 
     eff_config_store = PostgresXProviderConfigStore(db) if db is not None else None
     registry = XProviderRegistry(config_store=eff_config_store)
-    registry.register(twifork_provider, enabled_by_default=True)
-    registry.register(twscrape_provider, enabled_by_default=False)
+    twifork_caps = (
+        _TWIFORK_READ_CAPABILITIES | WRITE_CAPABILITIES if enable_write_capabilities else _TWIFORK_READ_CAPABILITIES
+    )
+    registry.register_lazy("twifork", _build_twifork_provider, capabilities=twifork_caps, enabled_by_default=True)
+    registry.register_lazy(
+        "twscrape",
+        _build_twscrape_provider,
+        capabilities=_TWSCRAPE_SUPPORTED_CAPABILITIES,
+        enabled_by_default=False,
+    )
     registry.register(official_provider, enabled_by_default=True)
 
     router = XProviderRouter(registry, permission_authority=eff_perm_auth)

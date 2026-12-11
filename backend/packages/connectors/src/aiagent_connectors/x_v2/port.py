@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -198,7 +199,11 @@ class XProviderRegistry:
         rate_budget: XRateLimitBudget | None = None,
         config_store: Any = None,
     ) -> None:
+        self._lock = threading.Lock()
         self._providers: dict[XProviderId, XProviderPort] = {}
+        self._lazy_factories: dict[XProviderId, Callable[[], XProviderPort]] = {}
+        self._lazy_capabilities: dict[XProviderId, frozenset[XCapability]] = {}
+        self._provider_order: list[XProviderId] = []
         self._enabled_by_tenant: dict[str, set[XProviderId]] = {}
         self._default_enabled: set[XProviderId] = {"twifork", "official_x_api"}
         self._config_store = config_store
@@ -206,17 +211,59 @@ class XProviderRegistry:
         self.rate_budget = rate_budget or XRateLimitBudget()
 
     def register(self, provider: XProviderPort, *, enabled_by_default: bool | None = None) -> None:
-        self._providers[provider.provider_id] = provider
-        if enabled_by_default is True:
-            self._default_enabled.add(provider.provider_id)
-        elif enabled_by_default is False:
-            self._default_enabled.discard(provider.provider_id)
+        with self._lock:
+            pid = provider.provider_id
+            self._providers[pid] = provider
+            self._lazy_factories.pop(pid, None)
+            self._lazy_capabilities.pop(pid, None)
+            if pid not in self._provider_order:
+                self._provider_order.append(pid)
+            if enabled_by_default is True:
+                self._default_enabled.add(pid)
+            elif enabled_by_default is False:
+                self._default_enabled.discard(pid)
+
+    def register_lazy(
+        self,
+        provider_id: XProviderId,
+        factory: Callable[[], XProviderPort],
+        *,
+        capabilities: frozenset[XCapability],
+        enabled_by_default: bool | None = None,
+    ) -> None:
+        """Register a provider factory that materializes on first get() without eager heavy imports."""
+        with self._lock:
+            self._providers.pop(provider_id, None)
+            self._lazy_factories[provider_id] = factory
+            self._lazy_capabilities[provider_id] = capabilities
+            if provider_id not in self._provider_order:
+                self._provider_order.append(provider_id)
+            if enabled_by_default is True:
+                self._default_enabled.add(provider_id)
+            elif enabled_by_default is False:
+                self._default_enabled.discard(provider_id)
 
     def get(self, provider_id: XProviderId) -> XProviderPort | None:
-        return self._providers.get(provider_id)
+        provider = self._providers.get(provider_id)
+        if provider is not None:
+            return provider
+        if provider_id not in self._lazy_factories:
+            return None
+        with self._lock:
+            provider = self._providers.get(provider_id)
+            if provider is not None:
+                return provider
+            factory = self._lazy_factories.get(provider_id)
+            if factory is None:
+                return None
+            provider = factory()
+            self._providers[provider_id] = provider
+            self._lazy_factories.pop(provider_id, None)
+            self._lazy_capabilities.pop(provider_id, None)
+            return provider
 
     def list_providers(self) -> tuple[XProviderId, ...]:
-        return tuple(self._providers.keys())
+        return tuple(self._provider_order)
 
     def set_tenant_provider_enabled(
         self,
@@ -252,7 +299,7 @@ class XProviderRegistry:
         return 0
 
     def is_enabled(self, tenant_id: str, provider_id: XProviderId) -> bool:
-        if provider_id not in self._providers:
+        if provider_id not in self._providers and provider_id not in self._lazy_factories:
             return False
         if self._config_store is not None:
             st = self._config_store.get_provider_enabled(tenant_id, provider_id)
@@ -264,14 +311,14 @@ class XProviderRegistry:
 
     def discover_capabilities(self, provider_id: XProviderId) -> frozenset[XCapability]:
         provider = self._providers.get(provider_id)
-        if provider is None:
-            return frozenset()
-        return provider.supported_capabilities()
+        if provider is not None:
+            return provider.supported_capabilities()
+        return self._lazy_capabilities.get(provider_id, frozenset())
 
     def capability_matrix(self, tenant_id: str = "global") -> dict[str, dict[str, str]]:
         matrix: dict[str, dict[str, str]] = {}
-        for pid, provider in self._providers.items():
-            caps = provider.supported_capabilities()
+        for pid in self._provider_order:
+            caps = self.discover_capabilities(pid)
             health = self.circuit_breaker.health_map(pid, caps, tenant_id=tenant_id)
             matrix[pid] = {cap.value: health[cap.value].value for cap in sorted(caps, key=lambda c: c.value)}
         return matrix

@@ -424,3 +424,45 @@ def test_intelligence_routes_post_x_research_endpoint(monkeypatch: pytest.Monkey
     )
     resp_503 = TestClient(app_no_x).post("/v1/intelligence/x-research", json={"topic": "test"})
     assert resp_503.status_code == 503
+
+
+def test_composition_lazy_loads_unofficial_providers_without_eager_imports() -> None:
+    """Startup composition and diagnostics must not eagerly import twikit/js2py or twscrape."""
+    import ast
+    from pathlib import Path
+
+    x_v2_dir = Path(__file__).resolve().parents[1] / "src" / "aiagent_connectors" / "x_v2"
+    for filename in ("__init__.py", "composition.py"):
+        tree = ast.parse((x_v2_dir / filename).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(("twikit", "twscrape")), (
+                        f"Eager import in {filename}: {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.endswith(("twifork_adapter", "twscrape_adapter")), (
+                    f"Eager adapter import in {filename}: {node.module}"
+                )
+
+    bundle = build_x_connector_bundle(profile="test")
+    assert set(bundle.registry._lazy_factories.keys()) == {"twifork", "twscrape"}
+    assert "twifork" not in bundle.registry._providers
+    assert "twscrape" not in bundle.registry._providers
+
+    # Metadata & diagnostics calls must not trigger materialization
+    diag = bundle.diagnostics()
+    assert set(diag["registered"]) == {"twifork", "twscrape", "official_x_api"}
+    assert bundle.registry.is_enabled("tenant-lazy", "twifork") is True
+    assert bundle.registry.is_enabled("tenant-lazy", "twscrape") is False
+    _ = bundle.registry.capability_matrix("tenant-lazy")
+    assert "twifork" not in bundle.registry._providers
+    assert "twscrape" not in bundle.registry._providers
+
+    # First get() materializes the real providers with identical capability sets
+    tf = bundle.registry.get("twifork")
+    ts = bundle.registry.get("twscrape")
+    assert isinstance(tf, TwiForkProvider)
+    assert isinstance(ts, TwscrapeProvider)
+    assert set(diag["providers"]["twifork"]["capabilities"]) == {c.value for c in tf.supported_capabilities()}
+    assert set(diag["providers"]["twscrape"]["capabilities"]) == {c.value for c in ts.supported_capabilities()}
