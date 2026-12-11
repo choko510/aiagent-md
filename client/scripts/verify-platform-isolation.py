@@ -116,7 +116,7 @@ def cargo_tree_names(manifest: Path, pkg_name: str, target: str) -> list[str]:
         "-p",
         pkg_name,
         "-e",
-        "normal,build,features",
+        "normal",
         "--prefix",
         "none",
         "--format",

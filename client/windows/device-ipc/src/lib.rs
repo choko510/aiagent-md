@@ -12,6 +12,9 @@ pub mod transport;
 #[cfg(target_os = "windows")]
 pub mod windows_pipe;
 
+#[cfg(target_os = "windows")]
+pub use windows_pipe::current_user_sid_string;
+
 pub use error::IpcError;
 pub use protocol::{
     decode_frame, encode_frame, read_frame, write_frame, AuditLogEntry, CommandAck,
