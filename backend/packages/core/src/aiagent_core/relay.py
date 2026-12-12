@@ -65,13 +65,19 @@ class OutboxRelay:
         with self.db.tx() as c:
             enqueue(c, m.topic, m.tenant_id, f"outbox:{m.id}", m.payload)
 
-    def mark(self, m: OutboxClaim, *, error: str | None = None) -> bool:
+    def mark(self, m: OutboxClaim, *, error: str | None = None, terminal: bool = False) -> bool:
         with self.db.conn() as c:
             if error is None:
                 cur = c.execute(
                     "UPDATE agent.outbox_messages SET dispatched_at=now(), relay_lease_until=NULL, last_error_code=NULL"
                     " WHERE tenant_id=%s AND id=%s AND relay_lease_epoch=%s AND relay_owner_ref=%s AND dispatched_at IS NULL",
                     (m.tenant_id, m.id, m.relay_fence, self.owner),
+                )
+            elif terminal:
+                cur = c.execute(
+                    "UPDATE agent.outbox_messages SET dispatched_at=now(), relay_lease_until=NULL, last_error_code=%s"
+                    " WHERE tenant_id=%s AND id=%s AND relay_lease_epoch=%s AND relay_owner_ref=%s AND dispatched_at IS NULL",
+                    (error, m.tenant_id, m.id, m.relay_fence, self.owner),
                 )
             else:
                 cur = c.execute(
@@ -88,17 +94,26 @@ class OutboxRelay:
         inc_row = self.db.one("SELECT restore_incarnation FROM agent.schema_control")
         assert inc_row is not None
         n = 0
+        from aiagent_core.metrics import record_outbox_event
+        from aiagent_core.telemetry import with_restored_trace_context
+
         for m in self.claim_batch():
             _fault("relay_after_claim")
             if m.incarnation != inc_row["restore_incarnation"]:
-                self.mark(m, error="RESTORE_STALE")  # kept for audit, never dispatched
+                self.mark(m, error="RESTORE_STALE", terminal=True)  # retired terminally for audit, never re-polled
+                record_outbox_event("restore_stale")
                 continue
             try:
-                self.publish(m)
+                with with_restored_trace_context(
+                    m.payload, "outbox.publish", kind="PRODUCER", attributes={"outbox.topic": m.topic}
+                ):
+                    self.publish(m)
             except Exception:
                 self.mark(m, error="PUBLISH_FAILED")
+                record_outbox_event("failed")
                 continue
             _fault("relay_after_publish")
             if self.mark(m):
+                record_outbox_event("dispatched")
                 n += 1
         return n

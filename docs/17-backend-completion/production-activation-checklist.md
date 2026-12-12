@@ -23,10 +23,10 @@ All production safety guards remain intact and fail-closed:
 | `BE-60` (24h/72h Soak) | `PARKED_EXTERNAL` | Long-lived staging host | Run 24h/72h continuous soak test with Prometheus/RSS tracking |
 
 ## 4. Deployment & Backup/Restore Runbook Summary
-1. Verify `evaluate_production_preflight(profile="production", ...)` passes with KVM attestation, Sentinel reachability, PostgreSQL RLS, and intact hard-off guards.
-2. Apply migrations sequentially (`0001`..`0052`); never mutate applied migrations.
-3. On backup restore, invoke `RestoreIncarnationFence.bump_incarnation_on_restore()` before unpausing workers so stale pre-restore workers and duplicate deliveries are rejected.
-4. Monitor `HostResourceGovernor` admission rejections, worker RSS recycle events, and `ObservabilityCostTracer` p50/p95 latency & cost metrics.
+1. Verify `aiagent_core.capability_gate.capability_matrix(profile="production")` and `aiagent_core.fault_injection.validate_fault_injection_config()` pass with fail-closed profile defaults, Sentinel reachability, PostgreSQL RLS, and intact hard-off guards.
+2. Apply migrations sequentially (`0001`..`0070`+; current `APP_SCHEMA_VERSION = 70` on `main`); never mutate applied migrations.
+3. Perform encrypted backups via `aiagent_core.ops.backup()` (AES-256-GCM + `manifest.hmac`) and restore via `aiagent_core.ops.restore()` into an isolated target DB; `OutboxRelay` terminally retires pre-restore `RESTORE_STALE` rows without re-polling.
+4. Monitor `aiagent_core.resources.ResourceGovernor` admission rejections, worker RSS, OpenTelemetry traces (`aiagent_core.telemetry`), and Prometheus `/metrics` (`aiagent_core.metrics`).
 
 ## 5. Parallel UI Campaign Handoff
 - Zero files modified under `web/`, `ui-shared/`, `ui-experiments/`, `docs/08-interfaces/ui-reference/`, `docs/08-interfaces/ui-implementation-progress/`, or PR #149 files.

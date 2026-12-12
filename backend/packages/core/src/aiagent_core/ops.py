@@ -3650,6 +3650,68 @@ def _logical_restore_db(target_dsn: str, dump_file: Path) -> None:
             c.execute("SELECT setval(%s, %s, %s)", (f"{ss}.{sn}", last_val, is_called))
 
 
+
+def _load_backup_keyring(
+    *,
+    encryption_key: bytes | None = None,
+    keyring: dict[str, bytes] | None = None,
+    active_key_id: str = "k1",
+) -> tuple[str | None, dict[str, bytes]]:
+    """Resolve backup AEAD/HMAC keyring from explicit args or env (AIAGENT_BACKUP_KEYS / AIAGENT_BACKUP_KEY / _FILE)."""
+    if keyring is not None:
+        if active_key_id not in keyring:
+            raise OpsError(f"active backup key id {active_key_id!r} not in keyring")
+        return active_key_id, dict(keyring)
+    if encryption_key is not None:
+        if len(encryption_key) != 32:
+            raise OpsError("backup encryption_key must be exactly 32 bytes (AES-256)")
+        return active_key_id, {active_key_id: encryption_key}
+
+    raw_keys = os.environ.get("AIAGENT_BACKUP_KEYS", "").strip()
+    if raw_keys:
+        parsed = json.loads(raw_keys)
+        act = str(parsed["active"])
+        resolved = {str(k): bytes.fromhex(str(v)) for k, v in parsed["keys"].items()}
+        for k, v in resolved.items():
+            if len(v) != 32:
+                raise OpsError(f"backup key {k!r} must be 32 bytes")
+        if act not in resolved:
+            raise OpsError(f"active backup key {act!r} missing from AIAGENT_BACKUP_KEYS")
+        return act, resolved
+
+    raw_single = os.environ.get("AIAGENT_BACKUP_KEY", "").strip()
+    if not raw_single:
+        key_file = os.environ.get("AIAGENT_BACKUP_KEY_FILE", "").strip()
+        if key_file and Path(key_file).is_file():
+            raw_single = Path(key_file).read_text(encoding="utf-8").strip()
+    if raw_single:
+        key_bytes = bytes.fromhex(raw_single) if len(raw_single) == 64 else hashlib.sha256(raw_single.encode("utf-8")).digest()
+        return "env-k1", {"env-k1": key_bytes}
+    return None, {}
+
+
+def _backup_aead_encrypt(key: bytes, plaintext: bytes, aad: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce = os.urandom(12)
+    return nonce + AESGCM(key).encrypt(nonce, plaintext, aad)
+
+
+def _backup_aead_decrypt(key: bytes, blob: bytes, aad: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if len(blob) < 28:
+        raise OpsError("restore refused: encrypted backup payload too short")
+    nonce, ct = blob[:12], blob[12:]
+    try:
+        return AESGCM(key).decrypt(nonce, ct, aad)
+    except Exception as exc:
+        raise OpsError("restore refused: AEAD decryption/authentication failed (wrong key or tampered dump)") from exc
+
+
+def _backup_manifest_hmac(key: bytes, manifest_bytes: bytes) -> str:
+    return hmac.new(key, manifest_bytes, hashlib.sha256).hexdigest()
+
 def backup(
     paths: DeployPaths,
     owner_dsn: str,
@@ -3658,6 +3720,9 @@ def backup(
     artifact_dirs: dict[str, Path] | None = None,
     key_ref_files: dict[str, Path] | None = None,
     db_format: str = "auto",
+    encryption_key: bytes | None = None,
+    keyring: dict[str, bytes] | None = None,
+    active_key_id: str = "k1",
 ) -> dict[str, Any]:
     """Create a manifest-verified, secret-free backup bundle (DB + encrypted artifacts + key references).
 
@@ -3735,8 +3800,32 @@ def backup(
             key_refs[kname] = {"present": False}
 
     backup_id = uuid7()
+    eff_key_id, resolved_keyring = _load_backup_keyring(
+        encryption_key=encryption_key, keyring=keyring, active_key_id=active_key_id
+    )
+    if eff_key_id is None and resolve_profile() == "production":
+        dump_path.unlink(missing_ok=True)
+        raise OpsError("backup refused: production profile requires AIAGENT_BACKUP_KEY/AIAGENT_BACKUP_KEYS or encryption_key")
+
+    plaintext_dump_sha = _sha256_file(dump_path)
+    encryption_meta: dict[str, Any] | None = None
+    if eff_key_id is not None:
+        enc_key = resolved_keyring[eff_key_id]
+        enc_name = f"{dump_name}.enc"
+        enc_path = backup_dir / enc_name
+        aad = f"aiagent-backup-v1:{backup_id}:{dump_name}:{eff_key_id}".encode()
+        enc_bytes = _backup_aead_encrypt(enc_key, dump_path.read_bytes(), aad)
+        enc_path.write_bytes(enc_bytes)
+        dump_path.unlink()  # remove plaintext dump from disk
+        encryption_meta = {
+            "algorithm": "AES-256-GCM",
+            "keyId": eff_key_id,
+            "encryptedDumpFile": enc_name,
+            "encryptedDumpSha256": _sha256_file(enc_path),
+        }
+
     manifest: dict[str, Any] = {
-        "schemaVersion": 1,
+        "schemaVersion": 2 if encryption_meta is not None else 1,
         "backupId": backup_id,
         "createdAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "dbVersion": str(pg_ver_row["v"]) if pg_ver_row else "unknown",
@@ -3746,13 +3835,15 @@ def backup(
         "restoreIncarnation": int(ctrl["restore_incarnation"]),
         "dbDumpFile": dump_name,
         "dbDumpFormat": actual_format,
-        "dbDumpSha256": _sha256_file(dump_path),
+        "dbDumpSha256": plaintext_dump_sha,
         "artifacts": artifacts_manifest,
         "keyRefs": key_refs,
         "containsPlaintextSecrets": False,
         "state": "SEALED",
         "restoreVerified": False,
     }
+    if encryption_meta is not None:
+        manifest["encryption"] = encryption_meta
     assert_secret_free_payload(manifest, forbidden_values=tuple(forbidden_secrets))
 
     manifest_path = backup_dir / "manifest.json"
@@ -3760,6 +3851,9 @@ def backup(
     manifest_path.write_bytes(manifest_bytes)
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     (backup_dir / "manifest.sha256").write_text(f"{manifest_sha}  manifest.json\n", encoding="utf-8")
+    if eff_key_id is not None:
+        mac = _backup_manifest_hmac(resolved_keyring[eff_key_id], manifest_bytes)
+        (backup_dir / "manifest.hmac").write_text(f"{eff_key_id}:{mac}\n", encoding="utf-8")
 
     summary = {
         "kind": "ops_backup",
@@ -3786,6 +3880,9 @@ def restore(
     target_dsn: str,
     artifact_restore_dir: Path | None = None,
     ack_isolated_target: bool = False,
+    encryption_key: bytes | None = None,
+    keyring: dict[str, bytes] | None = None,
+    active_key_id: str = "k1",
 ) -> dict[str, Any]:
     """Verify manifest integrity, restore into an isolated target DB, and force post-restore quarantine (DEP-05)."""
     if not ack_isolated_target:
@@ -3805,11 +3902,49 @@ def restore(
     if manifest.get("containsPlaintextSecrets") is not False:
         raise OpsError("restore refused: unexpected manifest plaintext secret flag")
 
-    dump_path = backup_dir / str(manifest["dbDumpFile"])
-    if not dump_path.is_file():
-        raise OpsError(f"restore refused: missing DB dump file {dump_path.name}")
-    if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
-        raise OpsError("restore refused: DB dump checksum mismatch")
+    _, resolved_keyring = _load_backup_keyring(
+        encryption_key=encryption_key, keyring=keyring, active_key_id=active_key_id
+    )
+    manifest_hmac_path = backup_dir / "manifest.hmac"
+    manifest_raw_bytes = manifest_path.read_bytes()
+    if manifest_hmac_path.is_file():
+        hmac_line = manifest_hmac_path.read_text(encoding="utf-8").strip()
+        if ":" not in hmac_line:
+            raise OpsError("restore refused: malformed manifest.hmac")
+        hmac_kid, expected_mac = hmac_line.split(":", 1)
+        hmac_secret = resolved_keyring.get(hmac_kid)
+        if hmac_secret is None:
+            raise OpsError(f"restore refused: missing backup key {hmac_kid!r} for manifest.hmac verification")
+        actual_mac = _backup_manifest_hmac(hmac_secret, manifest_raw_bytes)
+        if not hmac.compare_digest(expected_mac, actual_mac):
+            raise OpsError("restore refused: manifest.hmac mismatch (tampered manifest or wrong key)")
+
+    _temp_decrypt_dir: tempfile.TemporaryDirectory[str] | None = None
+    enc_meta = manifest.get("encryption")
+    if isinstance(enc_meta, dict):
+        enc_kid = str(enc_meta.get("keyId", ""))
+        dec_key = resolved_keyring.get(enc_kid)
+        if dec_key is None:
+            raise OpsError(f"restore refused: missing decryption key {enc_kid!r}")
+        enc_path = backup_dir / str(enc_meta["encryptedDumpFile"])
+        if not enc_path.is_file():
+            raise OpsError(f"restore refused: missing encrypted DB dump file {enc_path.name}")
+        if not hmac.compare_digest(_sha256_file(enc_path), str(enc_meta["encryptedDumpSha256"])):
+            raise OpsError("restore refused: encrypted DB dump checksum mismatch")
+        aad = f"aiagent-backup-v1:{manifest['backupId']}:{manifest['dbDumpFile']}:{enc_kid}".encode()
+        plaintext_dump = _backup_aead_decrypt(dec_key, enc_path.read_bytes(), aad)
+        _temp_decrypt_dir = tempfile.TemporaryDirectory(prefix="aiagent-restore-")
+        dump_path = Path(_temp_decrypt_dir.name) / str(manifest["dbDumpFile"])
+        dump_path.write_bytes(plaintext_dump)
+        if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
+            _temp_decrypt_dir.cleanup()
+            raise OpsError("restore refused: decrypted DB dump checksum mismatch")
+    else:
+        dump_path = backup_dir / str(manifest["dbDumpFile"])
+        if not dump_path.is_file():
+            raise OpsError(f"restore refused: missing DB dump file {dump_path.name}")
+        if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
+            raise OpsError("restore refused: DB dump checksum mismatch")
 
     for item in manifest.get("artifacts", []):
         art_file = backup_dir / str(item["bundlePath"])
@@ -3885,6 +4020,8 @@ def restore(
             "Reconcile UNKNOWN side effects and run `aiagent-admin memory-reconcile` before `aiagent-admin adopt-runs`."
         ),
     }
+    if _temp_decrypt_dir is not None:
+        _temp_decrypt_dir.cleanup()
     _record_ops_audit(paths, "restore", report)
     assert_secret_free_payload(report)
     return report
