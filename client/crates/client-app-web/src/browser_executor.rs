@@ -12205,7 +12205,8 @@ pub mod wasm_net {
                                         c.state.workspace.selected_artifact_repair_state = Some(rs);
                                     }
                                     c.state.workspace.feedback_banner = Some(
-                                        "ロールバック版を作成しました (Rollback complete).".to_owned(),
+                                        "ロールバック版を作成しました (Rollback complete)."
+                                            .to_owned(),
                                     );
                                 }
                                 should_refresh_console = true;

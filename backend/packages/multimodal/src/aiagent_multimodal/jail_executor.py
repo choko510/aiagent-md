@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import hashlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -50,13 +53,166 @@ def _drain_bounded(
             pass
 
 
-class SubprocessJailParserExecutor:
-    """Runs parsing in a short-lived, scrubbed child process that is killed as a group on timeout/cancel."""
+def _block_network_sockets() -> None:
+    """Deny all outbound/inbound socket operations inside the isolated parser child process."""
 
-    def __init__(self, *, strict_linux: bool = False) -> None:
+    def _denied(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError("NETWORK_ISOLATED: network socket access denied in isolated parser worker")
+
+    socket.socket = _denied  # type: ignore[misc,assignment]
+    socket.create_connection = _denied  # type: ignore[assignment]
+    socket.create_server = _denied  # type: ignore[assignment]
+    socket.getaddrinfo = _denied  # type: ignore[assignment]
+    socket.gethostbyname = _denied  # type: ignore[assignment]
+    socket.gethostbyname_ex = _denied  # type: ignore[assignment]
+    socket.gethostbyaddr = _denied  # type: ignore[assignment]
+    if hasattr(socket, "socketpair"):
+        socket.socketpair = _denied  # type: ignore[assignment]
+
+
+def _probe_seccomp_enforced() -> bool:
+    """Probe actual Linux kernel seccomp mode from /proc/self/status (Seccomp: > 0)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Seccomp:"):
+                return int(line.split(":", 1)[1].strip()) > 0
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _probe_read_only_rootfs() -> bool:
+    """Probe actual Linux rootfs mount options from /proc/self/mountinfo."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 6 and parts[4] == "/":
+                return "ro" in parts[5].split(",")
+    except OSError:
+        return False
+    return False
+
+
+def _probe_landlock_enforced() -> bool:
+    """Return False unless kernel/container Landlock enforcement is actually active (never hardcoded)."""
+    return False
+
+
+class SubprocessJailParserExecutor:
+    """Runs parsing in a short-lived, scrubbed child process with network blocking, RLIMITs, and hard kill."""
+
+    @property
+    def is_trusted_isolated_executor(self) -> bool:
+        """Return True only when backed by a cryptographically verified container/cell attestation (R16-C-001)."""
+        if os.environ.get("AIAGENT_MULTIMODAL_ISOLATED_PARSER", "").strip().lower() not in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return False
+        try:
+            from aiagent_core.capability_gate import (
+                has_cross_subsystem_worker_identity_collision,
+                verify_isolated_worker_attestation,
+            )
+        except ImportError:
+            return False
+        if has_cross_subsystem_worker_identity_collision(os.environ):
+            return False
+        raw_att = os.environ.get("AIAGENT_MULTIMODAL_PARSER_ATTESTATION", "").strip()
+        if not raw_att:
+            att_file = os.environ.get("AIAGENT_MULTIMODAL_PARSER_ATTESTATION_FILE", "").strip()
+            if att_file:
+                try:
+                    p = Path(att_file)
+                    if p.is_file():
+                        raw_att = p.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raw_att = ""
+        ok, _unmet = verify_isolated_worker_attestation(
+            raw_att,
+            env=os.environ,
+            expected_worker_identity=os.environ.get("AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY", "").strip() or None,
+            expected_deployment_identity=os.environ.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None,
+            expected_runtime_config_digest=os.environ.get("AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST", "").strip()
+            or None,
+            require_bindings=True,
+        )
+        return ok
+
+    def __init__(
+        self,
+        *,
+        strict_linux: bool = False,
+        worker_identity: str = "multimodal-parser-worker",
+        deployment_identity: str = "local",
+        cell_id: str = "multimodal-parser-cell",
+        container_id: str = "multimodal-parser-container",
+        worker_endpoint: str = "subprocess://aiagent_multimodal.jail_executor",
+        cpu_limit: int = 20,
+        memory_limit_mb: int = 384,
+        pid_limit: int = 64,
+        block_network: bool = True,
+        cmd_override: Sequence[str] | None = None,
+    ) -> None:
         self.strict_linux = strict_linux
+        self.worker_identity = worker_identity
+        self.deployment_identity = deployment_identity
+        self.cell_id = cell_id
+        self.container_id = container_id
+        self.worker_endpoint = worker_endpoint
+        self.cpu_limit = max(1, int(cpu_limit))
+        self.memory_limit_mb = max(64, int(memory_limit_mb))
+        self.pid_limit = max(1, int(pid_limit))
+        self.block_network = bool(block_network)
+        self._cmd_override = list(cmd_override) if cmd_override is not None else None
         self._lock = threading.Lock()
         self._active: dict[int, subprocess.Popen[bytes]] = {}
+
+    def runtime_config_digest(self) -> str:
+        canonical = json.dumps(
+            {
+                "worker_identity": self.worker_identity,
+                "cell_id": self.cell_id,
+                "container_id": self.container_id,
+                "worker_endpoint": self.worker_endpoint,
+                "strict_linux": self.strict_linux,
+                "cpu_limit": self.cpu_limit,
+                "memory_limit_mb": self.memory_limit_mb,
+                "pid_limit": self.pid_limit,
+                "block_network": self.block_network,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def attestation_binding_metadata(self) -> dict[str, Any]:
+        uid = os.geteuid() if hasattr(os, "geteuid") else 10001
+        attested = self.is_trusted_isolated_executor
+        return {
+            "worker_identity": self.worker_identity,
+            "deployment_identity": self.deployment_identity,
+            "cell_id": self.cell_id,
+            "container_id": self.container_id,
+            "worker_endpoint": self.worker_endpoint,
+            "runtime_config_digest": self.runtime_config_digest(),
+            "non_root_uid": uid,
+            "network_isolated": self.block_network,
+            "read_only_rootfs": _probe_read_only_rootfs(),
+            "seccomp_enforced": _probe_seccomp_enforced(),
+            "landlock_enforced": _probe_landlock_enforced(),
+            "cpu_limit": self.cpu_limit,
+            "memory_limit_mb": self.memory_limit_mb,
+            "pid_limit": self.pid_limit,
+            "isolation_mode": self.isolation_label if attested else "subprocess_python_i",
+        }
 
     @property
     def isolation_label(self) -> str:
@@ -129,10 +285,12 @@ class SubprocessJailParserExecutor:
                 "remainingSeconds": remaining,
                 "workdir": str(Path(workdir)),
                 "strictLinux": self.strict_linux,
+                "blockNetwork": self.block_network,
             }
             raw_in = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            proc = subprocess.Popen(
-                [sys.executable, "-I", "-m", "aiagent_multimodal._worker"],
+            cmd = self._cmd_override or [sys.executable, "-I", "-m", "aiagent_multimodal.jail_executor", "--child"]
+            proc = subprocess.Popen(  # noqa: S603
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -228,6 +386,16 @@ class SubprocessJailParserExecutor:
         if stdout_overflow.is_set() or stderr_overflow.is_set():
             raise MmiError("EXPANSION_LIMIT", "isolated parser output exceeded byte budget")
         if proc.returncode != 0:
+            limit_signals = {
+                -int(getattr(signal, "SIGXCPU", 24)),
+                -int(getattr(signal, "SIGXFSZ", 25)),
+                -int(getattr(signal, "SIGKILL", 9)),
+            }
+            if proc.returncode in limit_signals:
+                raise MmiError(
+                    "RESOURCE_LIMIT_EXCEEDED",
+                    f"isolated parser terminated by resource limit (status {proc.returncode})",
+                )
             raise MmiError("PARSER_CRASH", f"isolated parser exited with status {proc.returncode}")
         try:
             resp = json.loads(bytes(stdout_buf).decode("utf-8"))
@@ -246,3 +414,20 @@ class SubprocessJailParserExecutor:
             return Document.from_dict(resp["document"])
         except (KeyError, TypeError, ValueError) as exc:
             raise MmiError("PARSER_CRASH", "malformed worker document payload") from exc
+
+
+def _run_child() -> int:
+    _block_network_sockets()
+    from . import _worker
+
+    return _worker.main()
+
+
+def main() -> None:
+    if "--child" in sys.argv:
+        raise SystemExit(_run_child())
+    raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    main()

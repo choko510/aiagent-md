@@ -334,7 +334,9 @@ pub fn build_revision_request_json(
                 return Err("slide number must be between 1 and 100".to_owned());
             }
             if !fmt.is_empty() && fmt != "pptx" {
-                return Err(format!("slide target is only supported for pptx (got '{fmt}')"));
+                return Err(format!(
+                    "slide target is only supported for pptx (got '{fmt}')"
+                ));
             }
             if target_title.is_some() || target_content.is_some() {
                 let slide_title = target_title.unwrap_or("Updated Slide");
@@ -477,11 +479,7 @@ pub fn build_revision_request_json(
                         .lines()
                         .map(str::trim)
                         .filter(|l| !l.is_empty())
-                        .map(|line| {
-                            line.split(',')
-                                .map(|cell| parse_scalar_cell_json(cell))
-                                .collect()
-                        })
+                        .map(|line| line.split(',').map(parse_scalar_cell_json).collect())
                         .collect();
                     if !append_rows.is_empty() {
                         patch.insert("appendRows".to_owned(), json!(append_rows));
@@ -511,10 +509,7 @@ pub fn build_rollback_request_json(
 ) -> Result<Value, String> {
     let mut obj = Map::new();
     if let Some(tid) = target_artifact_id.map(str::trim).filter(|s| !s.is_empty()) {
-        obj.insert(
-            "targetArtifactId".to_owned(),
-            Value::String(tid.to_owned()),
-        );
+        obj.insert("targetArtifactId".to_owned(), Value::String(tid.to_owned()));
     } else if let Some(ver) = target_version {
         if ver < 1 {
             return Err("targetVersion must be >= 1".to_owned());
@@ -597,7 +592,10 @@ pub fn parse_repair_state_from_value(val: &Value) -> Option<ArtifactRepairStateS
                 .take(20)
                 .map(|d| {
                     let code = d.get("code").and_then(Value::as_str).unwrap_or("DEFECT");
-                    let loc = d.get("location").and_then(Value::as_str).unwrap_or("document");
+                    let loc = d
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .unwrap_or("document");
                     let msg = d.get("message").and_then(Value::as_str).unwrap_or("");
                     if msg.is_empty() {
                         format!("{code} @ {loc}")
@@ -687,7 +685,11 @@ pub fn parse_artifact_detail_response(raw_json: &str) -> Result<ParsedArtifactDe
                         .and_then(Value::as_str)?
                         .to_owned();
                     let ver = v.get("version").and_then(Value::as_i64).unwrap_or(1);
-                    let sha = v.get("sha256").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let sha = v
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
                     let sha_prefix: String = sha.chars().take(12).collect();
                     let file_name = v
                         .get("fileName")
@@ -747,7 +749,9 @@ pub fn parse_artifact_detail_response(raw_json: &str) -> Result<ParsedArtifactDe
 }
 
 /// Parses `GET /v1/artifacts/generated/{id}/compare?other_id=...` into [`ArtifactComparisonSnapshot`].
-pub fn parse_artifact_compare_response(raw_json: &str) -> Result<ArtifactComparisonSnapshot, String> {
+pub fn parse_artifact_compare_response(
+    raw_json: &str,
+) -> Result<ArtifactComparisonSnapshot, String> {
     let val: Value =
         serde_json::from_str(raw_json).map_err(|e| format!("invalid compare JSON: {e}"))?;
     let base = val.get("baseArtifact");
@@ -896,14 +900,20 @@ mod tests {
                 instruction: "Update slide 2 bullets".into(),
                 scope: ArtifactRevisionScope::Slide { slide_number: 2 },
                 target_title: Some("Q4 Highlights".into()),
-                target_content: Some("Revenue up 18%
-Margin improved".into()),
+                target_content: Some(
+                    "Revenue up 18%
+Margin improved"
+                        .into(),
+                ),
             },
         )
         .expect("slide patch");
         assert_eq!(slide_req["editMode"], "plan_regeneration");
         assert_eq!(slide_req["slideUpdates"][0]["slideNumber"], 2);
-        assert_eq!(slide_req["slideUpdates"][0]["slide"]["title"], "Q4 Highlights");
+        assert_eq!(
+            slide_req["slideUpdates"][0]["slide"]["title"],
+            "Q4 Highlights"
+        );
 
         let cell_req = build_revision_request_json(
             "xlsx",
@@ -933,7 +943,10 @@ Margin improved".into()),
         )
         .expect("section patch");
         assert_eq!(sec_req["sectionUpdates"][0]["sectionIndex"], 1);
-        assert_eq!(sec_req["sectionUpdates"][0]["newHeading"], "Executive Summary");
+        assert_eq!(
+            sec_req["sectionUpdates"][0]["newHeading"],
+            "Executive Summary"
+        );
 
         assert!(validate_cell_ref("A1").is_ok());
         assert!(validate_cell_ref("AA12").is_ok());

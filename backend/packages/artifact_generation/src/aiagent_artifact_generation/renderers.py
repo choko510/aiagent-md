@@ -58,13 +58,14 @@ from .contracts import (
     sanitize_spreadsheet_text,
 )
 from .deckcraft_protocol import (
-    DEFAULT_TIMEOUT_SECONDS as DECKCRAFT_DEFAULT_TIMEOUT_SECONDS,
-)
-from .deckcraft_protocol import (
+    DECKCRAFT_EXTERNAL_GATE_ID,
     DeckCraftGatewayHook,
     DeckCraftRenderResult,
     inspect_deckcraft_backend,
     render_deck_via_deckcraft,
+)
+from .deckcraft_protocol import (
+    DEFAULT_TIMEOUT_SECONDS as DECKCRAFT_DEFAULT_TIMEOUT_SECONDS,
 )
 
 _CJK_FONT_CANDIDATES_NAMES = (
@@ -199,12 +200,19 @@ class PythonPptxDeckRenderer:
                 body_box = slide.shapes.add_textbox(Inches(0.7), Inches(top_offset), body_width, Inches(4.8))
                 btf = body_box.text_frame
                 btf.word_wrap = True
+                total_b_chars = sum(len(b) for b in slide_spec.bullets)
+                if len(slide_spec.bullets) <= 4 and total_b_chars <= 220:
+                    bullet_pt, bullet_space = 18, 10
+                elif len(slide_spec.bullets) <= 6 and total_b_chars <= 420:
+                    bullet_pt, bullet_space = 16, 8
+                else:
+                    bullet_pt, bullet_space = 14, 6
                 for b_idx, bullet in enumerate(slide_spec.bullets):
                     bp = btf.paragraphs[0] if b_idx == 0 else btf.add_paragraph()
-                    bp.space_after = Pt(8)
+                    bp.space_after = Pt(bullet_space)
                     brun = bp.add_run()
                     brun.text = f"• {bullet}"
-                    brun.font.size = Pt(16)
+                    brun.font.size = Pt(bullet_pt)
                     brun.font.color.rgb = RGBColor(0x28, 0x35, 0x47)  # type: ignore[no-untyped-call]
                     _set_pptx_east_asia_font(brun, font_name)
 
@@ -744,7 +752,11 @@ def render_plan(
                 renderer=outcome.renderer,
                 renderer_version=outcome.renderer_version,
                 font_status=outcome.font_status,
-                warnings=[*outcome.warnings, "DECKCRAFT_UNCONFIGURED_FALLBACK_PYTHON_PPTX"],
+                warnings=[
+                    *outcome.warnings,
+                    "DECKCRAFT_UNCONFIGURED_FALLBACK_PYTHON_PPTX",
+                    f"{DECKCRAFT_EXTERNAL_GATE_ID}:UPSTREAM_BINARY_UNVERIFIED",
+                ],
                 formulas_evaluated=outcome.formulas_evaluated,
             )
         backend = _DECK_RENDERERS.get(plan.deckBackend)

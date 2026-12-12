@@ -276,7 +276,16 @@ def test_strict_allowlist_blocks_run_command_gui_tools_and_path_escapes(tmp_path
     assert len(DECKCRAFT_ALLOWED_TOOLS) == 12
 
     # Blocked tools (run_command + GUI + batch + open_presentation + unknown)
-    for forbidden_tool in ("run_command", "call_app", "screenshot", "pointer", "key", "type_text", "batch", "evil_tool"):
+    for forbidden_tool in (
+        "run_command",
+        "call_app",
+        "screenshot",
+        "pointer",
+        "key",
+        "type_text",
+        "batch",
+        "evil_tool",
+    ):
         with pytest.raises(ArtifactGenError) as exc:
             validate_tool_call(
                 forbidden_tool,

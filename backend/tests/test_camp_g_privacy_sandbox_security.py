@@ -41,6 +41,7 @@ from aiagent_core.capability_gate import (
     CAPABILITY_CONTRACTS,
     CapabilityDeniedError,
     evaluate_capability,
+    issue_worker_isolation_attestation,
     require_capability,
     verify_isolated_worker_attestation,
 )
@@ -64,19 +65,33 @@ from aiagent_multimodal.errors import MmiError
 from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
 from aiagent_multimodal.limits import MmiLimits, mmi_availability_decision
 
-_VALID_JSON_ATTESTATION = json.dumps(
-    {
-        "cellId": "camp-g-isolated-cell-01",
-        "nonRoot": True,
-        "noNetwork": True,
-        "resourceBounded": True,
-    }
+_TEST_HMAC_KEY = b"camp-g-r16-test-attestation-key-32bytes!!"
+_VALID_SIGNED_ARTGEN_ATTESTATION = json.dumps(
+    issue_worker_isolation_attestation(
+        signing_key=_TEST_HMAC_KEY,
+        worker_identity="artgen-worker-01",
+        deployment_identity="deploy-camp-g-01",
+        container_id="container-artgen-01",
+        cell_id="camp-g-isolated-cell-01",
+        runtime_config_digest="a" * 64,
+        worker_endpoint="subprocess://aiagent_artifact_generation.worker",
+    )
 )
-_VALID_KV_ATTESTATION = "cell_id=camp-g-cell-02,non_root=1,no_network=1,resource_bounded=1"
+_VALID_SIGNED_PARSER_ATTESTATION = json.dumps(
+    issue_worker_isolation_attestation(
+        signing_key=_TEST_HMAC_KEY,
+        worker_identity="parser-worker-01",
+        deployment_identity="deploy-camp-g-01",
+        container_id="container-parser-01",
+        cell_id="camp-g-cell-02",
+        runtime_config_digest="b" * 64,
+        worker_endpoint="subprocess://aiagent_multimodal.jail_executor",
+    )
+)
 
 
 # ---------------------------------------------------------------------------
-# 1. CAMP-K Capability Gate & Worker Isolation (SPEC-GAP-0066)
+# 1. CAMP-K Capability Gate & Worker Isolation (SPEC-GAP-0066 / R16-01)
 # ---------------------------------------------------------------------------
 
 
@@ -90,28 +105,43 @@ def test_verify_isolated_worker_attestation_rejects_bare_and_incomplete_claims()
         "not-json-or-kv",
         "{bad json",
         "[]",
-        json.dumps({"cellId": "cell-1", "nonRoot": True, "noNetwork": True}),  # missing resourceBounded
-        json.dumps({"cellId": "cell-1", "nonRoot": False, "noNetwork": True, "resourceBounded": True}),
-        json.dumps({"cellId": "cell-1", "nonRoot": True, "noNetwork": False, "resourceBounded": True}),
-        json.dumps({"cellId": "default", "nonRoot": True, "noNetwork": True, "resourceBounded": True}),
-        "non_root=1,no_network=1,resource_bounded=1",  # missing cell_id
+        json.dumps({"cellId": "cell-1", "nonRoot": True, "noNetwork": True, "resourceBounded": True}),  # unsigned
+        "cell_id=camp-g-cell-02,non_root=1,no_network=1,resource_bounded=1",  # arbitrary key=value rejected
+        "non_root=1,no_network=1,resource_bounded=1",
     ):
-        ok, unmet = verify_isolated_worker_attestation(bad)
+        ok, unmet = verify_isolated_worker_attestation(bad, verify_key=_TEST_HMAC_KEY)
         assert ok is False, f"Attestation {bad!r} must fail closed"
         assert len(unmet) >= 1
 
-    ok_json, unmet_json = verify_isolated_worker_attestation(_VALID_JSON_ATTESTATION)
-    assert ok_json is True
-    assert unmet_json == ()
+    # Missing required bindings fails closed by default (R16-C-002)
+    ok_missing, unmet_missing = verify_isolated_worker_attestation(
+        _VALID_SIGNED_ARTGEN_ATTESTATION,
+        verify_key=_TEST_HMAC_KEY,
+        env={},
+    )
+    assert ok_missing is False
+    assert "expected_worker_identity_missing" in unmet_missing
+    assert "expected_deployment_identity_missing" in unmet_missing
+    assert "expected_runtime_config_digest_missing" in unmet_missing
 
-    ok_kv, unmet_kv = verify_isolated_worker_attestation(_VALID_KV_ATTESTATION)
-    assert ok_kv is True
-    assert unmet_kv == ()
+    ok_signed, unmet_signed = verify_isolated_worker_attestation(
+        _VALID_SIGNED_ARTGEN_ATTESTATION,
+        verify_key=_TEST_HMAC_KEY,
+        expected_worker_identity="artgen-worker-01",
+        expected_deployment_identity="deploy-camp-g-01",
+        expected_runtime_config_digest="a" * 64,
+    )
+    assert ok_signed is True
+    assert unmet_signed == ()
 
 
 def test_artifact_generation_capability_gate_fail_closed_and_attested_unlock(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    key_file = tmp_path / "att.key"
+    key_file.write_bytes(_TEST_HMAC_KEY)
+    monkeypatch.setenv("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", str(key_file))
     contract = CAPABILITY_CONTRACTS["artifact_generation"]
     assert contract.category == "gated_by_contract"
     assert contract.owner_campaign == "CAMP-G"
@@ -144,14 +174,32 @@ def test_artifact_generation_capability_gate_fail_closed_and_attested_unlock(
     assert d_bare.allowed is False
     assert d_bare.reason == "ARTGEN_PRODUCTION_DISABLED"
 
-    # Attested isolated worker unlocks cleanly in production
+    # Missing binding env vars fail closed in production (R16-C-002)
+    d_missing_bindings = evaluate_capability(
+        "artifact_generation",
+        profile="production",
+        env={
+            "AIAGENT_ARTIFACT_GEN_ENABLED": "1",
+            "AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER": "1",
+            "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION": _VALID_SIGNED_ARTGEN_ATTESTATION,
+            "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(key_file),
+        },
+    )
+    assert d_missing_bindings.allowed is False
+    assert d_missing_bindings.reason == "ARTGEN_PRODUCTION_DISABLED"
+
+    # Attested isolated worker with required bindings unlocks cleanly in production
     d_attested = evaluate_capability(
         "artifact_generation",
         profile="production",
         env={
             "AIAGENT_ARTIFACT_GEN_ENABLED": "1",
             "AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER": "1",
-            "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION": _VALID_JSON_ATTESTATION,
+            "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION": _VALID_SIGNED_ARTGEN_ATTESTATION,
+            "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(key_file),
+            "AIAGENT_ARTIFACT_GEN_WORKER_IDENTITY": "artgen-worker-01",
+            "AIAGENT_DEPLOYMENT_IDENTITY": "deploy-camp-g-01",
+            "AIAGENT_ARTIFACT_GEN_RUNTIME_CONFIG_DIGEST": "a" * 64,
         },
     )
     assert d_attested.allowed is True
@@ -190,7 +238,10 @@ def test_artifact_generation_capability_gate_fail_closed_and_attested_unlock(
     )
 
     monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER", "1")
-    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION", _VALID_JSON_ATTESTATION)
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION", _VALID_SIGNED_ARTGEN_ATTESTATION)
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_WORKER_IDENTITY", "artgen-worker-01")
+    monkeypatch.setenv("AIAGENT_DEPLOYMENT_IDENTITY", "deploy-camp-g-01")
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_RUNTIME_CONFIG_DIGEST", "a" * 64)
     assert artgen_availability_decision(profile="production", enabled_env="1") == (
         True,
         "OK_ISOLATED_WORKER",
@@ -203,7 +254,11 @@ def test_artifact_generation_capability_gate_fail_closed_and_attested_unlock(
 
 def test_multimodal_general_capability_gate_fail_closed_asr_and_attested_parser(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    key_file = tmp_path / "att.key"
+    key_file.write_bytes(_TEST_HMAC_KEY)
+    monkeypatch.setenv("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", str(key_file))
     for var in (
         "AIAGENT_ASR_ENABLED",
         "AIAGENT_ASR_EXECUTION_MODE",
@@ -245,17 +300,37 @@ def test_multimodal_general_capability_gate_fail_closed_asr_and_attested_parser(
     assert d_asr.allowed is True
     assert d_asr.reason == "OK_ASR_WORKER_ONLY"
 
-    # Attested isolated parser sandbox unlocks OK_ISOLATED_PARSER cleanly
+    # Missing binding env vars fail closed in production (R16-C-002)
+    d_parser_missing_bindings = evaluate_capability(
+        "multimodal_general",
+        profile="production",
+        env={
+            "AIAGENT_MULTIMODAL_ISOLATED_PARSER": "1",
+            "AIAGENT_MULTIMODAL_PARSER_ATTESTATION": _VALID_SIGNED_PARSER_ATTESTATION,
+            "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(key_file),
+        },
+    )
+    assert d_parser_missing_bindings.allowed is False
+    assert d_parser_missing_bindings.reason == "MMI_PRODUCTION_DISABLED"
+
+    # Attested isolated parser sandbox with required bindings unlocks OK_ISOLATED_PARSER cleanly
     parser_env = {
         "AIAGENT_MULTIMODAL_ISOLATED_PARSER": "1",
-        "AIAGENT_MULTIMODAL_PARSER_ATTESTATION": _VALID_KV_ATTESTATION,
+        "AIAGENT_MULTIMODAL_PARSER_ATTESTATION": _VALID_SIGNED_PARSER_ATTESTATION,
+        "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(key_file),
+        "AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY": "parser-worker-01",
+        "AIAGENT_DEPLOYMENT_IDENTITY": "deploy-camp-g-01",
+        "AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST": "b" * 64,
     }
     d_parser = evaluate_capability("multimodal_general", profile="production", env=parser_env)
     assert d_parser.allowed is True
     assert d_parser.reason == "OK_ISOLATED_PARSER"
 
     monkeypatch.setenv("AIAGENT_MULTIMODAL_ISOLATED_PARSER", "1")
-    monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_ATTESTATION", _VALID_KV_ATTESTATION)
+    monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_ATTESTATION", _VALID_SIGNED_PARSER_ATTESTATION)
+    monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY", "parser-worker-01")
+    monkeypatch.setenv("AIAGENT_DEPLOYMENT_IDENTITY", "deploy-camp-g-01")
+    monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST", "b" * 64)
     assert mmi_availability_decision(profile="production") == (True, "OK_ISOLATED_PARSER")
     assert mmi_availability_decision(profile="production", tool_enabled=False) == (False, "MMI_TOOL_DISABLED")
 
@@ -284,7 +359,7 @@ def test_no_blanket_unlock_other_pending_and_safety_gates_stay_closed() -> None:
                 env={
                     "AIAGENT_ARTIFACT_GEN_ENABLED": "1",
                     "AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER": "1",
-                    "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION": _VALID_JSON_ATTESTATION,
+                    "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION": _VALID_SIGNED_ARTGEN_ATTESTATION,
                 },
             )
         assert exc_info.value.reason == CAPABILITY_CONTRACTS[fid].disabled_reason
@@ -363,7 +438,11 @@ class _FakeCanonicalPrivacyConn:
             owner = params[1] if len(params) > 1 else None
             revoked: list[dict[str, Any]] = []
             for row in self.mmi_artifacts:
-                if row["tenant_id"] == tid and row["revoked_at"] is None and (owner is None or row["owner_user_id"] == owner):
+                if (
+                    row["tenant_id"] == tid
+                    and row["revoked_at"] is None
+                    and (owner is None or row["owner_user_id"] == owner)
+                ):
                     row["revoked_at"] = datetime.now(UTC)
                     revoked.append({"id": row["id"], "storage_key": row.get("storage_key")})
             return _FakeCursor(rows=revoked, rowcount=len(revoked))
@@ -518,14 +597,44 @@ def test_privacy_erasure_cascades_canonical_records_with_zero_orphans() -> None:
     )
     conn.canonical_observations.extend(
         [
-            {"tenant_id": tid, "observation_id": "obs-a1", "owner_id": owner_a, "workspace_id": ws_a, "source_artifact_id": "art-a1", "created_at": now},
-            {"tenant_id": tid, "observation_id": "obs-b1", "owner_id": owner_b, "workspace_id": ws_b, "source_artifact_id": "art-b1", "created_at": now},
+            {
+                "tenant_id": tid,
+                "observation_id": "obs-a1",
+                "owner_id": owner_a,
+                "workspace_id": ws_a,
+                "source_artifact_id": "art-a1",
+                "created_at": now,
+            },
+            {
+                "tenant_id": tid,
+                "observation_id": "obs-b1",
+                "owner_id": owner_b,
+                "workspace_id": ws_b,
+                "source_artifact_id": "art-b1",
+                "created_at": now,
+            },
         ]
     )
     conn.canonical_evidence.extend(
         [
-            {"tenant_id": tid, "evidence_id": "ev-a1", "owner_id": owner_a, "workspace_id": ws_a, "observation_id": "obs-a1", "source_artifact_id": "art-a1", "created_at": now},
-            {"tenant_id": tid, "evidence_id": "ev-b1", "owner_id": owner_b, "workspace_id": ws_b, "observation_id": "obs-b1", "source_artifact_id": "art-b1", "created_at": now},
+            {
+                "tenant_id": tid,
+                "evidence_id": "ev-a1",
+                "owner_id": owner_a,
+                "workspace_id": ws_a,
+                "observation_id": "obs-a1",
+                "source_artifact_id": "art-a1",
+                "created_at": now,
+            },
+            {
+                "tenant_id": tid,
+                "evidence_id": "ev-b1",
+                "owner_id": owner_b,
+                "workspace_id": ws_b,
+                "observation_id": "obs-b1",
+                "source_artifact_id": "art-b1",
+                "created_at": now,
+            },
         ]
     )
     # Cross-edge referencing ev-a1 -> ev-b1 MUST also be removed so zero orphaned claim edges remain
@@ -547,6 +656,9 @@ def test_privacy_erasure_cascades_canonical_records_with_zero_orphans() -> None:
         "job-1",
         only_stores={"pg_mmi_artifacts"},
     )
+
+    # R16-C-005: Post-delete residual count check for canonical_evidence_claim_edges MUST execute
+    assert any("SELECT count(*) AS cnt FROM agent.canonical_evidence_claim_edges" in sql for sql in conn.executed_sql)
 
     # Zero observations, evidence, or claim edges remain for owner_a
     assert [o for o in conn.canonical_observations if o["owner_id"] == owner_a] == []
@@ -571,14 +683,44 @@ def test_privacy_retention_gc_respects_legal_hold_for_canonical_records() -> Non
 
     conn.canonical_observations.extend(
         [
-            {"tenant_id": tid, "observation_id": "obs-held", "owner_id": held_owner, "workspace_id": ws_held, "source_artifact_id": "art-held", "created_at": old_ts},
-            {"tenant_id": tid, "observation_id": "obs-exp", "owner_id": normal_owner, "workspace_id": ws_normal, "source_artifact_id": "art-exp", "created_at": old_ts},
+            {
+                "tenant_id": tid,
+                "observation_id": "obs-held",
+                "owner_id": held_owner,
+                "workspace_id": ws_held,
+                "source_artifact_id": "art-held",
+                "created_at": old_ts,
+            },
+            {
+                "tenant_id": tid,
+                "observation_id": "obs-exp",
+                "owner_id": normal_owner,
+                "workspace_id": ws_normal,
+                "source_artifact_id": "art-exp",
+                "created_at": old_ts,
+            },
         ]
     )
     conn.canonical_evidence.extend(
         [
-            {"tenant_id": tid, "evidence_id": "ev-held", "owner_id": held_owner, "workspace_id": ws_held, "observation_id": "obs-held", "source_artifact_id": "art-held", "created_at": old_ts},
-            {"tenant_id": tid, "evidence_id": "ev-exp", "owner_id": normal_owner, "workspace_id": ws_normal, "observation_id": "obs-exp", "source_artifact_id": "art-exp", "created_at": old_ts},
+            {
+                "tenant_id": tid,
+                "evidence_id": "ev-held",
+                "owner_id": held_owner,
+                "workspace_id": ws_held,
+                "observation_id": "obs-held",
+                "source_artifact_id": "art-held",
+                "created_at": old_ts,
+            },
+            {
+                "tenant_id": tid,
+                "evidence_id": "ev-exp",
+                "owner_id": normal_owner,
+                "workspace_id": ws_normal,
+                "observation_id": "obs-exp",
+                "source_artifact_id": "art-exp",
+                "created_at": old_ts,
+            },
         ]
     )
     conn.canonical_evidence_claim_edges.append(
@@ -810,7 +952,9 @@ def test_resource_governor_lease_admission_ceiling_and_drain_pressure() -> None:
     cap = prof.class_limits[rc].max_concurrency
     leases = [lease1]
     for i in range(1, cap):
-        leases.append(gov.admit(rc, owner_key=f"owner-{i + 1}", task_id=f"task-{i + 1}", run_id=f"run-{i + 1}", lease_epoch=1))
+        leases.append(
+            gov.admit(rc, owner_key=f"owner-{i + 1}", task_id=f"task-{i + 1}", run_id=f"run-{i + 1}", lease_epoch=1)
+        )
     assert gov.active_leases(rc) == cap
 
     with pytest.raises(ResourceExhaustedError):

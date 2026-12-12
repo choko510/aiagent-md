@@ -48,6 +48,7 @@ from aiagent_multimodal.vision_fallback import (
     ModelGatewayVisionAdapter,
     RedactedCrop,
     VisionConsent,
+    VisionConsentVerifier,
     VisionGatewayResponse,
     VisionProposal,
     VisionProviderAttestation,
@@ -58,9 +59,30 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+_TEST_TENANT_ID = "01980000-0000-7000-8000-000000000001"
+_TEST_USER_ID = "01980000-0000-7000-8000-000000000002"
+_TEST_WORKSPACE_ID = "01980000-0000-7000-8000-000000000003"
+_TEST_CONSENT_VERIFIER = VisionConsentVerifier(secret="camp-g-test-consent-secret")
+
 
 def _iso_now(offset_seconds: int = 0) -> str:
     return (datetime.now(UTC) + timedelta(seconds=offset_seconds)).isoformat().replace("+00:00", "Z")
+
+
+def _issue_signed_consent(
+    artifact_id: str,
+    *,
+    provider_id: str = "gateway-openai",
+    consented_retention_policies: tuple[str, ...] = (),
+) -> VisionConsent:
+    return _TEST_CONSENT_VERIFIER.issue_consent(
+        user_id=_TEST_USER_ID,
+        tenant_id=_TEST_TENANT_ID,
+        workspace_id=_TEST_WORKSPACE_ID,
+        artifact_id=artifact_id,
+        provider_id=provider_id,
+        consented_retention_policies=consented_retention_policies,
+    )
 
 
 def _make_request(
@@ -149,6 +171,7 @@ def _make_attested_gateway(
         attest_fn=_attest,
         invoke_fn=_invoke,
         cost_guard=cost_guard,
+        consent_verifier=_TEST_CONSENT_VERIFIER,
     )
 
 
@@ -166,7 +189,7 @@ def test_r10_local_first_makes_zero_external_calls_when_local_sufficient() -> No
     sha = hashlib.sha256(csv_bytes).hexdigest()
     detection = pipeline.detect(csv_bytes, file_name="price.csv", declared_mime="text/csv")
     req = _make_request("art-csv-1", requested_fields=("amount",), allow_external_vision=True)
-    consent = VisionConsent(granted=True, consent_token="consent-tok-1")
+    consent = _issue_signed_consent("art-csv-1")
 
     res = pipeline.process(
         source_artifact_id="art-csv-1",
@@ -225,7 +248,7 @@ def test_r10_gate2_provider_capability_requires_model_gateway_attestation() -> N
     img_bytes = _make_jpeg_with_exif_and_pii()
     sha = hashlib.sha256(img_bytes).hexdigest()
     req = _make_request("art-img-2", requested_fields=("amount",), allow_external_vision=True)
-    consent = VisionConsent(granted=True, consent_token="consent-tok-2")
+    consent = _issue_signed_consent("art-img-2")
 
     # No gateway wired (default safe local-only)
     pipe_default = Pipeline(MmiLimits(), InProcessParserExecutor())
@@ -262,7 +285,7 @@ def test_r10_gate3_pricing_and_cost_guard_budget_enforced() -> None:
     img_bytes = _make_jpeg_with_exif_and_pii()
     sha = hashlib.sha256(img_bytes).hexdigest()
     req = _make_request("art-img-3", requested_fields=("amount",), allow_external_vision=True)
-    consent = VisionConsent(granted=True, consent_token="consent-tok-3")
+    consent = _issue_signed_consent("art-img-3")
 
     # Exceeds $0.20 ceiling
     calls_cost: list[Any] = []
@@ -275,6 +298,9 @@ def test_r10_gate3_pricing_and_cost_guard_budget_enforced() -> None:
         raw=img_bytes,
         request=req,
         detection=det,
+        tenant_id=_TEST_TENANT_ID,
+        user_id=_TEST_USER_ID,
+        workspace_id=_TEST_WORKSPACE_ID,
         vision_consent=consent,
     )
     assert len(calls_cost) == 0
@@ -291,6 +317,9 @@ def test_r10_gate3_pricing_and_cost_guard_budget_enforced() -> None:
         raw=img_bytes,
         request=req,
         detection=det,
+        tenant_id=_TEST_TENANT_ID,
+        user_id=_TEST_USER_ID,
+        workspace_id=_TEST_WORKSPACE_ID,
         vision_consent=consent,
     )
     assert len(calls_tok) == 0
@@ -311,6 +340,9 @@ def test_r10_gate3_pricing_and_cost_guard_budget_enforced() -> None:
         raw=img_bytes,
         request=req,
         detection=det,
+        tenant_id=_TEST_TENANT_ID,
+        user_id=_TEST_USER_ID,
+        workspace_id=_TEST_WORKSPACE_ID,
         vision_consent=consent,
     )
     assert len(calls_guard) == 0
@@ -335,7 +367,10 @@ def test_r10_gate4_data_retention_policy_enforced() -> None:
         raw=img_bytes,
         request=req,
         detection=det,
-        vision_consent=VisionConsent(granted=True, consent_token="consent-tok-4"),
+        tenant_id=_TEST_TENANT_ID,
+        user_id=_TEST_USER_ID,
+        workspace_id=_TEST_WORKSPACE_ID,
+        vision_consent=_issue_signed_consent("art-img-4"),
     )
     assert len(calls) == 0
     assert res_blocked.vision_decision is not None
@@ -348,9 +383,11 @@ def test_r10_gate4_data_retention_policy_enforced() -> None:
         raw=img_bytes,
         request=req,
         detection=det,
-        vision_consent=VisionConsent(
-            granted=True,
-            consent_token="consent-tok-4b",
+        tenant_id=_TEST_TENANT_ID,
+        user_id=_TEST_USER_ID,
+        workspace_id=_TEST_WORKSPACE_ID,
+        vision_consent=_issue_signed_consent(
+            "art-img-4",
             consented_retention_policies=("30d_abuse_logging",),
         ),
     )
@@ -411,7 +448,10 @@ def test_r10_gate5_exif_strip_pii_redaction_and_scope_limits() -> None:
         raw=img_bytes,
         request=req,
         detection=det,
-        vision_consent=VisionConsent(granted=True, consent_token="tok-scope"),
+        tenant_id=_TEST_TENANT_ID,
+        user_id=_TEST_USER_ID,
+        workspace_id=_TEST_WORKSPACE_ID,
+        vision_consent=_issue_signed_consent("art-pii-1"),
         vision_crops=four_crops,
     )
     assert len(calls) == 0
@@ -435,7 +475,10 @@ def test_r10_gate6_provenance_and_unverified_until_reanchored() -> None:
         raw=img_bytes,
         request=req,
         detection=det,
-        vision_consent=VisionConsent(granted=True, consent_token="tok-6"),
+        tenant_id=_TEST_TENANT_ID,
+        user_id=_TEST_USER_ID,
+        workspace_id=_TEST_WORKSPACE_ID,
+        vision_consent=_issue_signed_consent("art-img-6"),
         vision_redaction_boxes=((0.0, 0.0, 0.5, 0.5),),
     )
     assert len(calls) == 1

@@ -2426,7 +2426,10 @@ pub fn parse_artifact_repair_state(
                 .take(20)
                 .map(|d| {
                     let code = d.get("code").and_then(Value::as_str).unwrap_or("DEFECT");
-                    let loc = d.get("location").and_then(Value::as_str).unwrap_or("document");
+                    let loc = d
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .unwrap_or("document");
                     let msg = d.get("message").and_then(Value::as_str).unwrap_or("");
                     if msg.is_empty() {
                         format!("{code} @ {loc}")
@@ -2437,18 +2440,20 @@ pub fn parse_artifact_repair_state(
                 .collect()
         })
         .unwrap_or_default();
-    Some(client_core::product_workspace::ArtifactRepairStateSnapshot {
-        status,
-        rounds_attempted,
-        repaired,
-        rolled_back,
-        original_defect_count,
-        final_defect_count,
-        defects_fixed: original_defect_count.saturating_sub(final_defect_count),
-        rejected_count,
-        passed,
-        defects,
-    })
+    Some(
+        client_core::product_workspace::ArtifactRepairStateSnapshot {
+            status,
+            rounds_attempted,
+            repaired,
+            rolled_back,
+            original_defect_count,
+            final_defect_count,
+            defects_fixed: original_defect_count.saturating_sub(final_defect_count),
+            rejected_count,
+            passed,
+            defects,
+        },
+    )
 }
 
 /// Parses `GET /v1/artifacts/generated/{id}` into version lineage and repair state.
@@ -2483,7 +2488,11 @@ pub fn parse_artifact_detail_response(
                         .and_then(Value::as_str)?
                         .to_owned();
                     let ver = v.get("version").and_then(Value::as_i64).unwrap_or(1);
-                    let sha = v.get("sha256").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let sha = v
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
                     let sha_prefix: String = sha.chars().take(12).collect();
                     let file_name = v
                         .get("fileName")
@@ -3496,7 +3505,10 @@ mod tests {
         .expect("slide revise payload");
         assert_eq!(slide_payload["editMode"], "plan_regeneration");
         assert_eq!(slide_payload["slideUpdates"][0]["slideNumber"], 2);
-        assert_eq!(slide_payload["slideUpdates"][0]["slide"]["title"], "Revenue Slide");
+        assert_eq!(
+            slide_payload["slideUpdates"][0]["slide"]["title"],
+            "Revenue Slide"
+        );
 
         let cell_payload = build_artifact_revise_request(
             Some("xlsx"),
@@ -3524,17 +3536,19 @@ mod tests {
         assert_eq!(sec_payload["sectionUpdates"][0]["sectionIndex"], 2);
         assert_eq!(sec_payload["sectionUpdates"][0]["newHeading"], "Conclusion");
 
-        assert!(build_artifact_revise_request(
-            Some("xlsx"),
-            None,
-            "Bad cell",
-            Some(&ArtifactRevisionTarget::Sheet {
-                sheet_name: "Summary".into(),
-                cell_ref: Some("Z0".into()),
-            }),
-            Some("42"),
-        )
-        .is_err());
+        assert!(
+            build_artifact_revise_request(
+                Some("xlsx"),
+                None,
+                "Bad cell",
+                Some(&ArtifactRevisionTarget::Sheet {
+                    sheet_name: "Summary".into(),
+                    cell_ref: Some("Z0".into()),
+                }),
+                Some("42"),
+            )
+            .is_err()
+        );
 
         let rb = build_artifact_rollback_request(Some("art-v1"), None).expect("rollback");
         assert_eq!(rb["targetArtifactId"], "art-v1");

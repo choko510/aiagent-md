@@ -96,6 +96,7 @@ SUPPORTED_RETENTION_CATEGORY_TARGETS: dict[str, tuple[str, ...]] = {
         "agent.canonical_observations",
         "agent.canonical_evidence",
         "agent.canonical_evidence_claim_edges",
+        "agent.canonical_evidence_projections",
     ),
     "memories": ("agent.memory_records",),
 }
@@ -455,9 +456,10 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
             "agent.canonical_observations",
             "agent.canonical_evidence",
             "agent.canonical_evidence_claim_edges",
+            "agent.canonical_evidence_projections",
         ),
         secret_redaction_rule="scrub_keys_and_tokens",  # noqa: S106
-        description="Multimodal user upload, ASR ingestion, and CAMP-G canonical observation/evidence/claim-edge records (DSAR exportable, cascade-erased with zero orphans, legal-hold & retention-GC aware).",
+        description="Multimodal user upload, ASR ingestion, and CAMP-G canonical observation/evidence/claim-edge/projection records (DSAR exportable, cascade-erased with zero orphans, legal-hold & retention-GC aware).",
     ),
     PrivacyStoreDescriptor(
         store_id="pg_memory_records",
@@ -1079,6 +1081,15 @@ def _can_query_table(conn: psycopg.Connection[Row], qualified_table: str, privil
     return bool(row and row["allowed"])
 
 
+_CANONICAL_BLOB_SUBDIRS: tuple[Path, ...] = (
+    Path("."),
+    Path("artifacts") / "artifacts",
+    Path("artifacts"),
+    Path("mmi") / "quarantine",
+    Path("quarantine"),
+)
+
+
 def _discover_subject_blobs(
     blob_root: Path | None,
     tenant_id: str,
@@ -1107,21 +1118,23 @@ def _discover_subject_blobs(
     for key in storage_keys:
         if not key or ".." in key or key.startswith("/"):
             continue
-        _add_if_safe(resolved_root / key)
+        for subdir in _CANONICAL_BLOB_SUBDIRS:
+            _add_if_safe(resolved_root / subdir / key)
 
-    tenant_dir = resolved_root / tenant_id
-    if tenant_dir.exists() and tenant_dir.is_dir():
-        if subject_type == "tenant" and subject_id == tenant_id:
-            for p in tenant_dir.rglob("*"):
-                _add_if_safe(p)
-        else:
-            subject_dir = tenant_dir / subject_id
-            if subject_dir.exists() and subject_dir.is_dir():
-                for p in subject_dir.rglob("*"):
+    for subdir in _CANONICAL_BLOB_SUBDIRS:
+        tenant_dir = resolved_root / subdir / tenant_id
+        if tenant_dir.exists() and tenant_dir.is_dir():
+            if subject_type == "tenant" and subject_id == tenant_id:
+                for p in tenant_dir.rglob("*"):
                     _add_if_safe(p)
-            for p in tenant_dir.rglob("*"):
-                if p.is_file() and subject_id in p.relative_to(tenant_dir).as_posix():
-                    _add_if_safe(p)
+            else:
+                subject_dir = tenant_dir / subject_id
+                if subject_dir.exists() and subject_dir.is_dir():
+                    for p in subject_dir.rglob("*"):
+                        _add_if_safe(p)
+                for p in tenant_dir.rglob("*"):
+                    if p.is_file() and subject_id in p.relative_to(tenant_dir).as_posix():
+                        _add_if_safe(p)
 
     return sorted(matched.values())
 
@@ -1175,12 +1188,14 @@ def _discover_scoped_tombstone_blobs(
             if isinstance(key, str) and key and ".." not in key and not key.startswith("/"):
                 explicit_rel_paths.add(key)
         for rel in sorted(explicit_rel_paths):
-            _add_if_safe(resolved_root / rel)
+            for subdir in _CANONICAL_BLOB_SUBDIRS:
+                _add_if_safe(resolved_root / subdir / rel)
         return sorted(matched.values())
 
     # Legacy tombstone without approvedScope: exact pre-cutoff storage_keys + subject blobs with mtime <= cutoff_at
     for rel in sorted(explicit_rel_paths):
-        _add_if_safe(resolved_root / rel)
+        for subdir in _CANONICAL_BLOB_SUBDIRS:
+            _add_if_safe(resolved_root / subdir / rel)
 
     cutoff_ts = _ensure_utc(cutoff_at).timestamp() if cutoff_at is not None else None
     for bp in _discover_subject_blobs(resolved_root, tenant_id, subject_type, subject_id, ()):
@@ -2426,7 +2441,10 @@ class PrivacyService:
                 (tenant_id, *canon_extra),
                 batch_size=batch_size,
             ):
-                yield "mmi_artifacts", [_scrub_secrets({"record_kind": "canonical_observation", **dict(r)}) for r in page]
+                yield (
+                    "mmi_artifacts",
+                    [_scrub_secrets({"record_kind": "canonical_observation", **dict(r)}) for r in page],
+                )
 
         if _can_query_table(conn, "agent.canonical_evidence", "SELECT"):
             for page in _iter_paged(
@@ -2477,6 +2495,28 @@ class PrivacyService:
                 yield (
                     "mmi_artifacts",
                     [_scrub_secrets({"record_kind": "canonical_evidence_claim_edge", **dict(r)}) for r in page],
+                )
+
+        if _can_query_table(conn, "agent.canonical_evidence_projections", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, job_id, owner_id, workspace_id,
+                       source_artifact_id, state, lease_owner, lease_epoch,
+                       expected_observation_count, written_observation_count,
+                       expected_evidence_count, written_evidence_count,
+                       last_error, attempt_count, started_at, completed_at,
+                       updated_at, created_at
+                FROM agent.canonical_evidence_projections
+                WHERE tenant_id = %s{canon_pred}
+                ORDER BY created_at ASC, job_id ASC
+                """,
+                (tenant_id, *canon_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "mmi_artifacts",
+                    [_scrub_secrets({"record_kind": "canonical_evidence_projection", **dict(r)}) for r in page],
                 )
 
         # 7. Memory records (RLS requires memory_tenant, memory_owner, memory_task)
@@ -3485,6 +3525,12 @@ class PrivacyService:
                     (tid, *canon_extra, *canon_extra),
                 ).fetchone()
                 counts["canonical_evidence_claim_edges"] = int(edge_row["cnt"]) if edge_row else 0
+            if _can_query_table(conn, "agent.canonical_evidence_projections", "SELECT"):
+                proj_row = conn.execute(
+                    f"SELECT count(*) AS cnt FROM agent.canonical_evidence_projections WHERE tenant_id = %s{canon_pred}",
+                    (tid, *canon_extra),
+                ).fetchone()
+                counts["canonical_evidence_projections"] = int(proj_row["cnt"]) if proj_row else 0
 
             task_rows = self._list_subject_tasks(conn, tid, stype, sid)
             for trow in task_rows:
@@ -3792,6 +3838,12 @@ class PrivacyService:
                 (tenant_id, *canon_extra, *canon_cutoff_args, *canon_extra, *canon_cutoff_args),
             ).fetchone()
             residual["pg_mmi_artifacts"] += int(vr_edges["cnt"]) if vr_edges else 0
+        if _can_query_table(conn, "agent.canonical_evidence_projections", "SELECT"):
+            vr_proj = conn.execute(
+                f"SELECT count(*) AS cnt FROM agent.canonical_evidence_projections WHERE tenant_id = %s{canon_pred}{canon_cutoff_sql}",
+                (tenant_id, *canon_extra, *canon_cutoff_args),
+            ).fetchone()
+            residual["pg_mmi_artifacts"] += int(vr_proj["cnt"]) if vr_proj else 0
 
         mem_scope_sql, mem_scope_args = self._row_scope_filter("pg_memory_records", cutoff_at, approved_scope)
         vec_scoped_ids = self._vector_scoped_memory_ids(approved_scope)
@@ -4090,6 +4142,43 @@ class PrivacyService:
                     ),
                 )
                 canon_deleted += max(0, cur_edges.rowcount)
+                vr_edges = conn.execute(
+                    f"""
+                    SELECT count(*) AS cnt
+                    FROM agent.canonical_evidence_claim_edges e
+                    WHERE e.tenant_id = %s
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM agent.canonical_evidence ce
+                              WHERE ce.tenant_id = e.tenant_id
+                                AND ce.evidence_id = e.source_evidence_id
+                                AND (
+                                    (TRUE{canon_pred.replace("AND ", "AND ce.")}{canon_cutoff_sql.replace("created_at", "ce.created_at")})
+                                    OR ce.source_artifact_id = ANY(%s::text[])
+                                )
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM agent.canonical_evidence ce
+                              WHERE ce.tenant_id = e.tenant_id
+                                AND ce.evidence_id = e.target_evidence_id
+                                AND (
+                                    (TRUE{canon_pred.replace("AND ", "AND ce.")}{canon_cutoff_sql.replace("created_at", "ce.created_at")})
+                                    OR ce.source_artifact_id = ANY(%s::text[])
+                                )
+                          )
+                      )
+                    """,
+                    (
+                        tenant_id,
+                        *canon_extra,
+                        *canon_cutoff_args,
+                        erased_artifact_ids,
+                        *canon_extra,
+                        *canon_cutoff_args,
+                        erased_artifact_ids,
+                    ),
+                ).fetchone()
+                canon_rem += int(vr_edges["cnt"]) if vr_edges else 0
             if _can_query_table(conn, "agent.canonical_evidence", "DELETE"):
                 cur_ev = conn.execute(
                     f"""
@@ -4126,6 +4215,24 @@ class PrivacyService:
                     (tenant_id, *canon_extra, *canon_cutoff_args),
                 ).fetchone()
                 canon_rem += int(vr_co["cnt"]) if vr_co else 0
+            if _can_query_table(conn, "agent.canonical_evidence_projections", "DELETE"):
+                cur_proj = conn.execute(
+                    f"""
+                    DELETE FROM agent.canonical_evidence_projections
+                    WHERE tenant_id = %s
+                      AND (
+                          (TRUE{canon_pred}{canon_cutoff_sql})
+                          OR source_artifact_id = ANY(%s::text[])
+                      )
+                    """,
+                    (tenant_id, *canon_extra, *canon_cutoff_args, erased_artifact_ids),
+                )
+                canon_deleted += max(0, cur_proj.rowcount)
+                vr_proj = conn.execute(
+                    f"SELECT count(*) AS cnt FROM agent.canonical_evidence_projections WHERE tenant_id = %s{canon_pred}{canon_cutoff_sql}",
+                    (tenant_id, *canon_extra, *canon_cutoff_args),
+                ).fetchone()
+                canon_rem += int(vr_proj["cnt"]) if vr_proj else 0
             vr_mmi = conn.execute(
                 f"SELECT count(*) AS cnt FROM agent.mmi_artifacts WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}{mmi_scope_sql}",
                 (tenant_id, *art_extra, *mmi_scope_args),
@@ -4172,6 +4279,11 @@ class PrivacyService:
             if _can_query_table(conn, "agent.canonical_observations", "DELETE"):
                 conn.execute(
                     "DELETE FROM agent.canonical_observations WHERE tenant_id = %s AND source_artifact_id = ANY(%s::text[])",
+                    (tenant_id, erased_artifact_ids),
+                )
+            if _can_query_table(conn, "agent.canonical_evidence_projections", "DELETE"):
+                conn.execute(
+                    "DELETE FROM agent.canonical_evidence_projections WHERE tenant_id = %s AND source_artifact_id = ANY(%s::text[])",
                     (tenant_id, erased_artifact_ids),
                 )
 
@@ -6258,6 +6370,26 @@ class PrivacyService:
                             n_ce = max(0, cur_ce.rowcount)
                             cat_deleted += n_ce
                             remaining -= n_ce
+
+                        if remaining > 0 and _can_query_table(conn, "agent.canonical_evidence_projections", "DELETE"):
+                            cur_proj = conn.execute(
+                                """
+                                DELETE FROM agent.canonical_evidence_projections
+                                WHERE ctid IN (
+                                    SELECT ctid FROM agent.canonical_evidence_projections
+                                    WHERE tenant_id = %s
+                                      AND created_at < %s
+                                      AND NOT (owner_id = ANY(%s::uuid[]))
+                                      AND NOT (workspace_id = ANY(%s::uuid[]))
+                                    ORDER BY created_at ASC
+                                    LIMIT %s
+                                )
+                                """,
+                                (tid, cutoff, held_user_ids, held_workspace_ids, remaining),
+                            )
+                            n_proj = max(0, cur_proj.rowcount)
+                            cat_deleted += n_proj
+                            remaining -= n_proj
 
                     elif category == "memories":
                         task_rows = self._list_subject_tasks(conn, tid, "tenant", tid)

@@ -47,6 +47,9 @@ DECKCRAFT_SUPPORTED_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
     "2024-11-05",
 )
 
+DECKCRAFT_EXTERNAL_GATE_ID: Final[str] = "EXT-DECKCRAFT-01"
+DECKCRAFT_PINNED_UPSTREAM_VERSION: Final[str] = "v0.16.0"
+
 DECKCRAFT_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "new_presentation",
@@ -143,10 +146,24 @@ class DeckCraftRenderResult:
     slide_inspections: list[dict[str, Any]]
     audit_log: list[DeckCraftToolCallRecord] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    external_gate_id: str = DECKCRAFT_EXTERNAL_GATE_ID
+    upstream_binary_verified: bool = False
+    mock_tests_prove_upstream_compatibility: bool = False
 
 
 def _is_truthy_env(raw: str | None) -> bool:
     return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _external_gate_metadata(*, upstream_verified: bool, reason: str) -> dict[str, Any]:
+    return {
+        "externalGateId": DECKCRAFT_EXTERNAL_GATE_ID,
+        "externalGateStatus": "VERIFIED" if upstream_verified else "OPEN",
+        "pinnedUpstreamVersion": DECKCRAFT_PINNED_UPSTREAM_VERSION,
+        "upstreamBinaryVerified": upstream_verified,
+        "mockTestsProveUpstreamCompatibility": False,
+        "verificationNote": reason,
+    }
 
 
 def verify_deckcraft_binary(
@@ -156,12 +173,15 @@ def verify_deckcraft_binary(
     """Verify SHA-256 pinning, symlink rejection, and isolation attestation.
 
     Returns ``(config_or_none, status_dict)``. Always fails closed when any
-    check is missing, malformed, symlinked, or digest-mismatched.
+    check is missing, malformed, symlinked, or digest-mismatched. Explicitly
+    reports ``EXT-DECKCRAFT-01`` whenever the pinned upstream ``deckcraft-cli``
+    ``v0.16.0`` binary has not been verified in this runtime.
     """
     source = os.environ if env is None else env
     bin_raw = source.get("AIAGENT_DECKCRAFT_MCP_BIN", "").strip()
     sha_raw = source.get("AIAGENT_DECKCRAFT_MCP_SHA256", "").strip().lower()
     isolated = _is_truthy_env(source.get("AIAGENT_DECKCRAFT_ISOLATED", "0"))
+    upstream_attested = _is_truthy_env(source.get("AIAGENT_DECKCRAFT_UPSTREAM_VERIFIED", "0"))
 
     if not bin_raw:
         return None, {
@@ -172,15 +192,18 @@ def verify_deckcraft_binary(
             "deckcraftReady": False,
             "fallbackActive": True,
             "visualQaPerformed": False,
+            **_external_gate_metadata(
+                upstream_verified=False,
+                reason=(
+                    f"{DECKCRAFT_EXTERNAL_GATE_ID}: pinned upstream deckcraft-cli "
+                    f"{DECKCRAFT_PINNED_UPSTREAM_VERSION} binary is not configured or verified; "
+                    "python-pptx fallback is active (mock MCP tests do not prove upstream binary compatibility)"
+                ),
+            ),
         }
 
     bin_path = Path(bin_raw)
-    if (
-        not bin_path.is_file()
-        or bin_path.is_symlink()
-        or not isolated
-        or not _SHA256_HEX_RE.fullmatch(sha_raw)
-    ):
+    if not bin_path.is_file() or bin_path.is_symlink() or not isolated or not _SHA256_HEX_RE.fullmatch(sha_raw):
         return None, {
             "active": "python-pptx",
             "deckcraftMcp": "misconfigured_fail_closed",
@@ -189,6 +212,13 @@ def verify_deckcraft_binary(
             "deckcraftReady": False,
             "fallbackActive": True,
             "visualQaPerformed": False,
+            **_external_gate_metadata(
+                upstream_verified=False,
+                reason=(
+                    f"{DECKCRAFT_EXTERNAL_GATE_ID}: deckcraft-cli configuration failed pinning/isolation checks; "
+                    "python-pptx fallback is active"
+                ),
+            ),
         }
 
     # Reject symlinks anywhere along the binary path to prevent TOCTOU swaps.
@@ -203,6 +233,13 @@ def verify_deckcraft_binary(
             "deckcraftReady": False,
             "fallbackActive": True,
             "visualQaPerformed": False,
+            **_external_gate_metadata(
+                upstream_verified=False,
+                reason=(
+                    f"{DECKCRAFT_EXTERNAL_GATE_ID}: deckcraft-cli path could not be resolved; "
+                    "python-pptx fallback is active"
+                ),
+            ),
         }
 
     if resolved != bin_path.absolute():
@@ -214,6 +251,13 @@ def verify_deckcraft_binary(
             "deckcraftReady": False,
             "fallbackActive": True,
             "visualQaPerformed": False,
+            **_external_gate_metadata(
+                upstream_verified=False,
+                reason=(
+                    f"{DECKCRAFT_EXTERNAL_GATE_ID}: symlinked deckcraft-cli path rejected fail-closed; "
+                    "python-pptx fallback is active"
+                ),
+            ),
         }
 
     actual_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
@@ -226,9 +270,25 @@ def verify_deckcraft_binary(
             "deckcraftReady": False,
             "fallbackActive": True,
             "visualQaPerformed": False,
+            **_external_gate_metadata(
+                upstream_verified=False,
+                reason=(
+                    f"{DECKCRAFT_EXTERNAL_GATE_ID}: deckcraft-cli SHA-256 digest mismatch; "
+                    "python-pptx fallback is active"
+                ),
+            ),
         }
 
     cfg = DeckCraftBinaryConfig(binary_path=resolved, sha256=actual_sha, isolated=True)
+    gate_reason = (
+        f"pinned upstream deckcraft-cli {DECKCRAFT_PINNED_UPSTREAM_VERSION} verified"
+        if upstream_attested
+        else (
+            f"{DECKCRAFT_EXTERNAL_GATE_ID}: pinned executable configured in isolated mode, "
+            f"but live upstream deckcraft-cli {DECKCRAFT_PINNED_UPSTREAM_VERSION} binary compatibility is unverified "
+            "(mock MCP harness tests do not prove upstream binary compatibility)"
+        )
+    )
     return cfg, {
         "active": "deckcraft-mcp",
         "deckcraftMcp": "configured_isolated",
@@ -237,6 +297,7 @@ def verify_deckcraft_binary(
         "deckcraftReady": True,
         "fallbackActive": False,
         "visualQaPerformed": False,
+        **_external_gate_metadata(upstream_verified=upstream_attested, reason=gate_reason),
     }
 
 
@@ -250,7 +311,9 @@ def _assert_path_within_roots(raw_path: str, allowed_roots: tuple[Path, ...], *,
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ArtifactGenError("POLICY_DENIED", f"deckcraft-mcp argument '{arg_name}' must be a non-empty path")
     if "\x00" in raw_path or _URL_SCHEME_RE.search(raw_path):
-        raise ArtifactGenError("POLICY_DENIED", f"deckcraft-mcp argument '{arg_name}' contains forbidden URI or null byte")
+        raise ArtifactGenError(
+            "POLICY_DENIED", f"deckcraft-mcp argument '{arg_name}' contains forbidden URI or null byte"
+        )
     candidate = Path(raw_path)
     if ".." in candidate.parts:
         raise ArtifactGenError("POLICY_DENIED", f"deckcraft-mcp path traversal rejected in '{arg_name}'")
@@ -476,7 +539,7 @@ class DeckCraftMcpClient:
                 f"deckcraft-mcp negotiated unsupported protocolVersion: {negotiated}",
             )
         self._send_notification("notifications/initialized", {})
-        server_ver = str((init.get("serverInfo") or {}).get("version") or "0.16.0")
+        server_ver = str((init.get("serverInfo") or {}).get("version") or "unknown")
         return negotiated, server_ver
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -887,9 +950,7 @@ def render_deck_via_deckcraft(
         deckcraft_bytes = (
             deckcraft_out.read_bytes() if (deckcraft_out.is_file() and not deckcraft_out.is_symlink()) else None
         )
-        pdf_bytes = (
-            pdf_out.read_bytes() if (export_pdf and pdf_out.is_file() and not pdf_out.is_symlink()) else None
-        )
+        pdf_bytes = pdf_out.read_bytes() if (export_pdf and pdf_out.is_file() and not pdf_out.is_symlink()) else None
         if export_pdf and pdf_bytes is None:
             warnings.append("DECKCRAFT_PDF_EXPORT_MISSING")
 
@@ -905,4 +966,7 @@ def render_deck_via_deckcraft(
             slide_inspections=slide_inspections,
             audit_log=list(client.audit_log),
             warnings=warnings,
+            external_gate_id=DECKCRAFT_EXTERNAL_GATE_ID,
+            upstream_binary_verified=bool(status.get("upstreamBinaryVerified", False)),
+            mock_tests_prove_upstream_compatibility=False,
         )

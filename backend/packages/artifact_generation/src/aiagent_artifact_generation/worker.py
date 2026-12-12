@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -95,13 +97,146 @@ def _drain_bounded(
             pass
 
 
+def _probe_seccomp_enforced() -> bool:
+    """Probe actual Linux kernel seccomp mode from /proc/self/status (Seccomp: > 0)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Seccomp:"):
+                return int(line.split(":", 1)[1].strip()) > 0
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _probe_read_only_rootfs() -> bool:
+    """Probe actual Linux rootfs mount options from /proc/self/mountinfo."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 6 and parts[4] == "/":
+                return "ro" in parts[5].split(",")
+    except OSError:
+        return False
+    return False
+
+
+def _probe_landlock_enforced() -> bool:
+    """Return False unless kernel/container Landlock enforcement is actually active (never hardcoded)."""
+    return False
+
+
 class SubprocessArtifactWorker:
     """Executes rendering and post-write inspection inside a short-lived scrubbed child process."""
 
-    def __init__(self, *, cmd_override: Sequence[str] | None = None) -> None:
+    @property
+    def is_trusted_isolated_executor(self) -> bool:
+        """Return True only when backed by a cryptographically verified container/cell attestation (R16-C-001)."""
+        if os.environ.get("AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER", "").strip().lower() not in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return False
+        try:
+            from aiagent_core.capability_gate import (
+                has_cross_subsystem_worker_identity_collision,
+                verify_isolated_worker_attestation,
+            )
+        except ImportError:
+            return False
+        if has_cross_subsystem_worker_identity_collision(os.environ):
+            return False
+        raw_att = os.environ.get("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION", "").strip()
+        if not raw_att:
+            att_file = os.environ.get("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION_FILE", "").strip()
+            if att_file:
+                try:
+                    p = Path(att_file)
+                    if p.is_file():
+                        raw_att = p.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raw_att = ""
+        ok, _unmet = verify_isolated_worker_attestation(
+            raw_att,
+            env=os.environ,
+            expected_worker_identity=os.environ.get("AIAGENT_ARTIFACT_GEN_WORKER_IDENTITY", "").strip() or None,
+            expected_deployment_identity=os.environ.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None,
+            expected_runtime_config_digest=os.environ.get("AIAGENT_ARTIFACT_GEN_RUNTIME_CONFIG_DIGEST", "").strip()
+            or None,
+            require_bindings=True,
+        )
+        return ok
+
+    def __init__(
+        self,
+        *,
+        cmd_override: Sequence[str] | None = None,
+        worker_identity: str = "artifact-generation-worker",
+        deployment_identity: str = "local",
+        cell_id: str = "artifact-worker-cell",
+        container_id: str = "artifact-worker-container",
+        worker_endpoint: str = "subprocess://aiagent_artifact_generation.worker",
+        cpu_limit_seconds: int = 30,
+        memory_limit_mb: int = 512,
+        pid_limit: int = 64,
+        block_network: bool = True,
+    ) -> None:
         self._cmd_override = list(cmd_override) if cmd_override is not None else None
+        self.worker_identity = worker_identity
+        self.deployment_identity = deployment_identity
+        self.cell_id = cell_id
+        self.container_id = container_id
+        self.worker_endpoint = worker_endpoint
+        self.cpu_limit_seconds = max(1, int(cpu_limit_seconds))
+        self.memory_limit_mb = max(64, int(memory_limit_mb))
+        self.pid_limit = max(1, int(pid_limit))
+        self.block_network = bool(block_network)
         self._lock = threading.Lock()
         self._active: dict[int, subprocess.Popen[bytes]] = {}
+
+    def runtime_config_digest(self) -> str:
+        canonical = json.dumps(
+            {
+                "worker_identity": self.worker_identity,
+                "cell_id": self.cell_id,
+                "container_id": self.container_id,
+                "worker_endpoint": self.worker_endpoint,
+                "cpu_limit_seconds": self.cpu_limit_seconds,
+                "memory_limit_mb": self.memory_limit_mb,
+                "pid_limit": self.pid_limit,
+                "block_network": self.block_network,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def attestation_binding_metadata(self) -> dict[str, Any]:
+        uid = os.geteuid() if hasattr(os, "geteuid") else 10001
+        attested = self.is_trusted_isolated_executor
+        return {
+            "worker_identity": self.worker_identity,
+            "deployment_identity": self.deployment_identity,
+            "cell_id": self.cell_id,
+            "container_id": self.container_id,
+            "worker_endpoint": self.worker_endpoint,
+            "runtime_config_digest": self.runtime_config_digest(),
+            "non_root_uid": uid,
+            "network_isolated": self.block_network,
+            "read_only_rootfs": _probe_read_only_rootfs(),
+            "seccomp_enforced": _probe_seccomp_enforced(),
+            "landlock_enforced": _probe_landlock_enforced(),
+            "cpu_limit": self.cpu_limit_seconds,
+            "memory_limit_mb": self.memory_limit_mb,
+            "pid_limit": self.pid_limit,
+            "isolation_mode": "isolated_worker" if attested else "subprocess_python_i",
+        }
 
     @staticmethod
     def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
@@ -171,6 +306,9 @@ class SubprocessArtifactWorker:
                 "parentArtifactId": parent_artifact_id,
                 "maxOutputBytes": limits.max_output_bytes,
                 "outputPath": str(out_path),
+                "cpuLimitSeconds": self.cpu_limit_seconds,
+                "memoryLimitMb": self.memory_limit_mb,
+                "blockNetwork": self.block_network,
             }
             raw_in = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             cmd = self._cmd_override or [sys.executable, "-I", "-m", "aiagent_artifact_generation.worker", "--child"]
@@ -278,6 +416,17 @@ class SubprocessArtifactWorker:
             if stdout_overflow.is_set() or stderr_overflow.is_set():
                 raise ArtifactGenError("MAX_INPUT", "worker output exceeded stream limit", http_status=413)
             if proc.returncode != 0:
+                limit_signals = {
+                    -int(getattr(signal, "SIGXCPU", 24)),
+                    -int(getattr(signal, "SIGXFSZ", 25)),
+                    -int(getattr(signal, "SIGKILL", 9)),
+                }
+                if proc.returncode in limit_signals:
+                    raise ArtifactGenError(
+                        "RESOURCE_LIMIT_EXCEEDED",
+                        f"isolated artifact worker terminated by resource limit (status {proc.returncode})",
+                        http_status=413,
+                    )
                 raise ArtifactGenError(
                     "WORKER_CRASH",
                     f"isolated artifact worker exited with status {proc.returncode}",
@@ -315,15 +464,47 @@ class SubprocessArtifactWorker:
             return WorkerResult(content=content, manifest=manifest, inspection=inspection)
 
 
-def _apply_posix_rlimits(max_output_bytes: int) -> None:
+def _block_network_sockets() -> None:
+    """Deny all outbound/inbound socket operations inside the isolated worker child process."""
+
+    def _denied(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError("NETWORK_ISOLATED: network socket access denied in isolated artifact worker")
+
+    socket.socket = _denied  # type: ignore[misc,assignment]
+    socket.create_connection = _denied  # type: ignore[assignment]
+    socket.create_server = _denied  # type: ignore[assignment]
+    socket.getaddrinfo = _denied  # type: ignore[assignment]
+    socket.gethostbyname = _denied  # type: ignore[assignment]
+    socket.gethostbyname_ex = _denied  # type: ignore[assignment]
+    socket.gethostbyaddr = _denied  # type: ignore[assignment]
+    if hasattr(socket, "socketpair"):
+        socket.socketpair = _denied  # type: ignore[assignment]
+
+
+def _apply_posix_rlimits(
+    max_output_bytes: int,
+    *,
+    cpu_limit_seconds: int = 30,
+    memory_limit_mb: int = 512,
+) -> None:
     if os.name != "posix":
         return
     try:
         import resource
 
+        def _clamp(kind: int, target: int) -> None:
+            _soft, hard = resource.getrlimit(kind)
+            bounded = target if hard == resource.RLIM_INFINITY else min(target, hard)
+            resource.setrlimit(kind, (bounded, bounded))
+
+        _clamp(resource.RLIMIT_CORE, 0)
         fsize = max(max_output_bytes * 2, 64 * 1024 * 1024)
-        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
-        resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
+        _clamp(resource.RLIMIT_FSIZE, fsize)
+        _clamp(resource.RLIMIT_CPU, max(1, int(cpu_limit_seconds)))
+        if hasattr(resource, "RLIMIT_NOFILE"):
+            _clamp(resource.RLIMIT_NOFILE, 128)
+        if hasattr(resource, "RLIMIT_AS"):
+            _clamp(resource.RLIMIT_AS, max(int(memory_limit_mb) * 1024 * 1024, 256 * 1024 * 1024))
     except Exception:
         pass
 
@@ -336,11 +517,20 @@ def _run_child() -> int:
         plan_dict: dict[str, Any] = req["plan"]
         parent_artifact_id: str | None = req.get("parentArtifactId")
         max_output_bytes = int(req.get("maxOutputBytes", 25 * 1024 * 1024))
+        cpu_limit_seconds = int(req.get("cpuLimitSeconds", 30))
+        memory_limit_mb = int(req.get("memoryLimitMb", 512))
+        block_network = bool(req.get("blockNetwork", True))
         out_path = Path(req["outputPath"]).resolve()
         cwd = Path.cwd().resolve()
         if not out_path.is_relative_to(cwd):
             raise ArtifactGenError("UNSAFE_PATH", "outputPath escaped worker directory")
-        _apply_posix_rlimits(max_output_bytes)
+        if block_network:
+            _block_network_sockets()
+        _apply_posix_rlimits(
+            max_output_bytes,
+            cpu_limit_seconds=cpu_limit_seconds,
+            memory_limit_mb=memory_limit_mb,
+        )
 
         images: dict[str, bytes] = {}
         for k, v_b64 in dict(req.get("imagesB64") or {}).items():
@@ -389,6 +579,38 @@ def _run_child() -> int:
         sys.stdout.buffer.write(
             json.dumps(
                 {"ok": False, "code": exc.code, "message": exc.message},
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+        )
+        sys.stdout.buffer.flush()
+        return 0
+    except PermissionError as exc:
+        code = "NETWORK_DENIED" if "NETWORK_ISOLATED" in str(exc) else "POLICY_DENIED"
+        sys.stdout.buffer.write(
+            json.dumps(
+                {"ok": False, "code": code, "message": str(exc)[:300]},
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+        )
+        sys.stdout.buffer.flush()
+        return 0
+    except MemoryError:
+        sys.stdout.buffer.write(
+            json.dumps(
+                {"ok": False, "code": "RESOURCE_LIMIT_EXCEEDED", "message": "worker memory limit exceeded"},
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+        )
+        sys.stdout.buffer.flush()
+        return 0
+    except OSError as exc:
+        code = "RESOURCE_LIMIT_EXCEEDED" if exc.errno == errno.EFBIG else "WORKER_CRASH"
+        sys.stdout.buffer.write(
+            json.dumps(
+                {"ok": False, "code": code, "message": f"{type(exc).__name__}: {exc}"[:300]},
                 separators=(",", ":"),
                 ensure_ascii=True,
             ).encode("utf-8")

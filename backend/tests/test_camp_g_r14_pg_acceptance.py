@@ -113,7 +113,8 @@ def test_r14_canonical_evidence_pg_persistence_contradiction_revocation_and_rest
             normalized_value_json={"amount": "12000", "currency": "JPY"},
             verification_status="verified",
             confidence=0.98,
-        )
+        ),
+        verifier_authority="test_verifier",
     )
     ev2 = store1.record_evidence(
         CanonicalEvidenceV1(
@@ -128,7 +129,8 @@ def test_r14_canonical_evidence_pg_persistence_contradiction_revocation_and_rest
             normalized_value_json={"amount": "15000", "currency": "JPY"},
             verification_status="verified",
             confidence=0.91,
-        )
+        ),
+        verifier_authority="test_verifier",
     )
     store1.link_claim_relation(
         tenant_id,
@@ -205,7 +207,8 @@ def test_r14_pg_rls_tenant_isolation_under_least_privilege_role() -> None:
                 claim_summary="Tenant A secret",
                 verification_status="verified",
                 confidence=0.95,
-            )
+            ),
+            verifier_authority="test_verifier",
         )
 
         # Query as least-privilege role aiagent_api with tenant_b GUC -> must see 0 rows!
@@ -291,7 +294,8 @@ def test_r14_privacy_erasure_and_retention_gc_on_live_pg() -> None:
                 claim_summary="User address from PDF",
                 verification_status="verified",
                 confidence=0.95,
-            )
+            ),
+            verifier_authority="test_verifier",
         )
         ev2 = store.record_evidence(
             CanonicalEvidenceV1(
@@ -305,7 +309,8 @@ def test_r14_privacy_erasure_and_retention_gc_on_live_pg() -> None:
                 claim_summary="Duplicate address check",
                 verification_status="verified",
                 confidence=0.90,
-            )
+            ),
+            verifier_authority="test_verifier",
         )
         store.link_claim_relation(
             tenant_id,

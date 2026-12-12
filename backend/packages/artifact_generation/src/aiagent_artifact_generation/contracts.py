@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 
 from aiagent_domain import is_uuid7
@@ -77,27 +79,47 @@ def artgen_availability_decision(
     profile: str | None = None,
     enabled_env: str | None = None,
     attested_worker_env: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Default-off and production fail-closed availability policy aligned with capability_gate (SPEC-GAP-0066)."""
+    """Default-off and production fail-closed availability policy aligned with capability_gate (R16-01 / SPEC-GAP-0066)."""
     del attested_worker_env  # bare env self-assertion must never unlock production
+    eff_env = env if env is not None else os.environ
     enabled = (
-        (enabled_env if enabled_env is not None else os.environ.get("AIAGENT_ARTIFACT_GEN_ENABLED", "0"))
-        .strip()
-        .lower()
+        (enabled_env if enabled_env is not None else eff_env.get("AIAGENT_ARTIFACT_GEN_ENABLED", "0")).strip().lower()
     )
     if enabled not in {"1", "true", "yes", "on"}:
         return False, "ARTGEN_DISABLED"
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
+    eff_profile = (profile if profile is not None else eff_env.get("AIAGENT_PROFILE", "production")).strip().lower()
     if eff_profile == "production":
-        isolated_worker = os.environ.get("AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER", "").strip().lower()
+        isolated_worker = eff_env.get("AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER", "").strip().lower()
         if isolated_worker in {"1", "true", "yes", "on"}:
-            from aiagent_core.capability_gate import verify_isolated_worker_attestation
-
-            attested_ok, _unmet = verify_isolated_worker_attestation(
-                os.environ.get("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION", "")
+            from aiagent_core.capability_gate import (
+                has_cross_subsystem_worker_identity_collision,
+                verify_isolated_worker_attestation,
             )
-            if attested_ok:
-                return True, "OK_ISOLATED_WORKER"
+
+            if not has_cross_subsystem_worker_identity_collision(eff_env):
+                raw_att = eff_env.get("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION", "").strip()
+                if not raw_att:
+                    att_file = eff_env.get("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION_FILE", "").strip()
+                    if att_file:
+                        try:
+                            p = Path(att_file)
+                            if p.is_file():
+                                raw_att = p.read_text(encoding="utf-8").strip()
+                        except OSError:
+                            raw_att = ""
+                attested_ok, _unmet = verify_isolated_worker_attestation(
+                    raw_att,
+                    env=eff_env,
+                    expected_worker_identity=eff_env.get("AIAGENT_ARTIFACT_GEN_WORKER_IDENTITY", "").strip() or None,
+                    expected_deployment_identity=eff_env.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None,
+                    expected_runtime_config_digest=eff_env.get("AIAGENT_ARTIFACT_GEN_RUNTIME_CONFIG_DIGEST", "").strip()
+                    or None,
+                    require_bindings=True,
+                )
+                if attested_ok:
+                    return True, "OK_ISOLATED_WORKER"
         return False, "ARTGEN_PRODUCTION_DISABLED"
     return True, "OK"
 

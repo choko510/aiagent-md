@@ -36,12 +36,97 @@ from aiagent_core.capability_gate import (
     evaluate_capability,
     require_capability,
 )
+from aiagent_core.privacy_storage import is_ephemeral_temp_path, resolve_privacy_storage_root
 from aiagent_core.resources import ResourceClass, ResourceExhaustedError, ResourceGovernor
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 _MAX_BODY_BYTES = 2 * 1024 * 1024
+
+
+def resolve_artifact_gen_blob_root(
+    *,
+    profile: str,
+    blob_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve artifact generation blob storage root using canonical shared storage rules (R16-10)."""
+    e = env if env is not None else os.environ
+    eff_profile = profile.strip().lower()
+    if blob_root is not None:
+        if eff_profile == "production" and is_ephemeral_temp_path(blob_root):
+            raise HTTPException(
+                503,
+                detail={
+                    "error": "STORAGE_UNCONFIGURED",
+                    "message": "Artifact generation storage points to ephemeral temp space in production.",
+                },
+            )
+        return blob_root
+    configured = str(e.get("AIAGENT_ARTIFACT_GEN_BLOB_ROOT", "") or "").strip()
+    if configured:
+        cand = Path(configured).expanduser()
+        if eff_profile == "production" and is_ephemeral_temp_path(cand):
+            raise HTTPException(
+                503,
+                detail={
+                    "error": "STORAGE_UNCONFIGURED",
+                    "message": "AIAGENT_ARTIFACT_GEN_BLOB_ROOT points to ephemeral temp space in production.",
+                },
+            )
+        return cand.resolve()
+    shared_env = {
+        k: v
+        for k, v in e.items()
+        if k in {"AIAGENT_PRIVACY_STORAGE_DIR", "AIAGENT_BLOB_DIR", "AIAGENT_PRIVACY_BLOB_ROOT"}
+    }
+    shared_root = resolve_privacy_storage_root(shared_env, profile=eff_profile, strict=False)
+    if shared_root is not None:
+        return (shared_root / "artifacts").resolve()
+    if eff_profile == "production":
+        raise HTTPException(
+            503,
+            detail={
+                "error": "STORAGE_UNCONFIGURED",
+                "message": "Artifact generation shared persistent storage is unconfigured in production.",
+            },
+        )
+    return Path(tempfile.gettempdir()) / "aiagent-artifact-gen"
+
+
+def resolve_artifact_gen_mmi_blob_root(
+    *,
+    profile: str,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve the MMI blob root used for admitted image resolution (R16-10)."""
+    e = env if env is not None else os.environ
+    eff_profile = profile.strip().lower()
+    mmi_raw = str(e.get("AIAGENT_MMI_BLOB_ROOT", "") or "").strip()
+    if mmi_raw:
+        cand = Path(mmi_raw).expanduser()
+        if eff_profile == "production" and is_ephemeral_temp_path(cand):
+            raise HTTPException(
+                503,
+                detail={
+                    "error": "STORAGE_UNCONFIGURED",
+                    "message": "AIAGENT_MMI_BLOB_ROOT points to ephemeral temp space in production.",
+                },
+            )
+        return cand.resolve()
+    shared_root = resolve_privacy_storage_root(e, profile=eff_profile, strict=False)
+    if shared_root is not None:
+        return (shared_root / "mmi").resolve()
+    if eff_profile == "production":
+        raise HTTPException(
+            503,
+            detail={
+                "error": "STORAGE_UNCONFIGURED",
+                "message": "MMI shared persistent storage is unconfigured in production.",
+            },
+        )
+    return None
 
 
 def _artgen_runtime_probe(eff_profile: str, _env: Mapping[str, str]) -> tuple[bool, str, tuple[str, ...]]:
@@ -65,14 +150,7 @@ def build_artifact_gen_router(
     holder: dict[str, ArtifactGenerationService] = {}
 
     def _root() -> Path:
-        if blob_root is not None:
-            return blob_root
-        configured = os.environ.get("AIAGENT_ARTIFACT_GEN_BLOB_ROOT", "").strip()
-        if configured:
-            return Path(configured)
-        if profile == "production":
-            raise HTTPException(503, detail={"error": "ARTGEN_STORAGE_UNAVAILABLE"})
-        return Path(tempfile.gettempdir()) / "aiagent-artifact-gen"
+        return resolve_artifact_gen_blob_root(profile=profile, blob_root=blob_root)
 
     def get_service() -> ArtifactGenerationService:
         try:
@@ -85,6 +163,18 @@ def build_artifact_gen_router(
             raise HTTPException(exc.http_status, detail={"error": exc.reason}) from None
         with lock:
             if "service" not in holder:
+                eff_worker = worker or SubprocessArtifactWorker()
+                if profile == "production":
+                    if getattr(eff_worker, "is_trusted_isolated_executor", False) is not True:
+                        raise HTTPException(503, detail={"error": "NON_ISOLATED_EXECUTOR_REJECTED"})
+                    isolation_note = "attested isolated artifact worker active in production"
+                elif isinstance(eff_worker, SubprocessArtifactWorker):
+                    isolation_note = (
+                        "scrubbed subprocess artifact worker (non-production; "
+                        "production requires attested isolated worker)"
+                    )
+                else:
+                    isolation_note = "custom artifact worker (non-production; isolation unattested)"
                 limits = GenerationLimits()
                 keyring = load_artgen_key_ring_from_env(profile=profile)
                 blobs = ArtifactGenBlobStore(
@@ -95,8 +185,7 @@ def build_artifact_gen_router(
                     require_encryption=(profile == "production"),
                 )
                 eff_store: ArtifactGenStore = store if store is not None else PostgresArtifactGenStore(get_db())
-                mmi_raw = os.environ.get("AIAGENT_MMI_BLOB_ROOT", "").strip()
-                mmi_root = Path(mmi_raw) if mmi_raw else None
+                mmi_root = resolve_artifact_gen_mmi_blob_root(profile=profile)
                 eff_resolver = image_resolver or CompositeAdmittedImageResolver(
                     artgen_store=eff_store,
                     artgen_blobs=blobs,
@@ -104,14 +193,13 @@ def build_artifact_gen_router(
                     mmi_blob_root=mmi_root,
                     mmi_profile=profile,
                 )
-                eff_worker = worker or SubprocessArtifactWorker()
                 holder["service"] = ArtifactGenerationService(
                     store=eff_store,
                     blobs=blobs,
                     worker=eff_worker,
                     image_resolver=eff_resolver,
                     limits=limits,
-                    isolation_note="isolated subprocess worker (python -I)",
+                    isolation_note=isolation_note,
                 )
             return holder["service"]
 

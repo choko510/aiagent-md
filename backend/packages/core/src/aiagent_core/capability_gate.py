@@ -23,6 +23,7 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -30,6 +31,13 @@ from urllib.parse import urlsplit
 from aiagent_core import config as _core_config
 from aiagent_core.config import PROFILES, ConfigError
 from aiagent_core.config import profile as _config_profile
+from aiagent_core.docker_attestation import (
+    AttestationPhase,
+    load_attestation_verify_key,
+    normalize_attestation_phase,
+    sign_docker_attestation,
+    verify_docker_attestation_signature,
+)
 
 CapabilityCategory = Literal[
     "live_runtime_gated",
@@ -283,65 +291,290 @@ def _evaluate_memory_semantic_live(
 
 
 _INVALID_CELL_IDS = frozenset({"", "0", "false", "no", "off", "none", "null", "default", "true", "1"})
+_FORBIDDEN_ISOLATION_MODES = frozenset(
+    {
+        "in_process",
+        "inprocess",
+        "in_process_dev",
+        "none",
+        "unisolated",
+        "non_isolated",
+        "non-isolated",
+        "python_i",
+        "python_i_only",
+        "python_-i",
+        "python -i",
+        "env_stripping",
+        "env_strip_only",
+        "subprocess_only",
+        "subprocess_python_i",
+    }
+)
 
 
-def verify_isolated_worker_attestation(raw: str | None) -> tuple[bool, tuple[str, ...]]:
-    """Verify structured non-root, no-network, resource-bounded isolated worker/parser attestation.
+def has_cross_subsystem_worker_identity_collision(env: Mapping[str, str]) -> bool:
+    """Return True when artifact-generation and multimodal-parser worker identities collide (R16-C-002)."""
+    artgen_id = env.get("AIAGENT_ARTIFACT_GEN_WORKER_IDENTITY", "").strip()
+    parser_id = env.get("AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY", "").strip()
+    return bool(artgen_id and parser_id and artgen_id == parser_id)
 
-    Rejects empty strings, bare boolean self-assertions (e.g. "1" or "true"), and any
-    attestation missing a worker cell identifier or any confinement claim (SPEC-GAP-0066).
+
+def _parse_attestation_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt
+
+
+def _read_attestation_from_env(env: Mapping[str, str], direct_var: str, file_var: str) -> str:
+    direct = env.get(direct_var, "").strip()
+    if direct:
+        return direct
+    file_path = env.get(file_var, "").strip()
+    if not file_path:
+        return ""
+    try:
+        p = Path(file_path)
+        if not p.is_file():
+            return ""
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def issue_worker_isolation_attestation(
+    *,
+    signing_key: bytes,
+    worker_identity: str,
+    deployment_identity: str,
+    container_id: str,
+    runtime_config_digest: str,
+    worker_endpoint: str,
+    cell_id: str | None = None,
+    non_root_uid: int = 10001,
+    network_isolated: bool = True,
+    read_only_rootfs: bool = True,
+    seccomp_enforced: bool = True,
+    landlock_enforced: bool = True,
+    cpu_limit: float = 2.0,
+    memory_limit_mb: int = 512,
+    pid_limit: int = 64,
+    phase: str = AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+    revoked: bool = False,
+    isolation_mode: str = "isolated_worker",
+    ttl_seconds: int = 3600,
+    now: datetime | None = None,
+    issued_at: str | None = None,
+    expires_at: str | None = None,
+) -> dict[str, Any]:
+    """Issue and cryptographically sign a Worker Isolation Attestation payload (R16-01)."""
+    now_dt = now or datetime.now(UTC)
+    issued_str = issued_at or now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    expires_str = expires_at or (now_dt + timedelta(seconds=ttl_seconds)).replace(microsecond=0).isoformat().replace(
+        "+00:00", "Z"
+    )
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "worker_identity": worker_identity,
+        "deployment_identity": deployment_identity,
+        "container_id": container_id,
+        "cell_id": cell_id if cell_id is not None else container_id,
+        "issued_at": issued_str,
+        "expires_at": expires_str,
+        "runtime_config_digest": runtime_config_digest,
+        "non_root_uid": non_root_uid,
+        "network_isolated": network_isolated,
+        "read_only_rootfs": read_only_rootfs,
+        "seccomp_enforced": seccomp_enforced,
+        "landlock_enforced": landlock_enforced,
+        "cpu_limit": cpu_limit,
+        "memory_limit_mb": memory_limit_mb,
+        "pid_limit": pid_limit,
+        "worker_endpoint": worker_endpoint,
+        "phase": phase,
+        "revoked": revoked,
+        "isolation_mode": isolation_mode,
+    }
+    return sign_docker_attestation(payload, signing_key)
+
+
+def verify_isolated_worker_attestation(
+    raw: str | Mapping[str, Any] | None,
+    *,
+    verify_key: bytes | None = None,
+    env: Mapping[str, str] | None = None,
+    now: datetime | None = None,
+    expected_worker_identity: str | None = None,
+    expected_deployment_identity: str | None = None,
+    expected_runtime_config_digest: str | None = None,
+    require_bindings: bool = True,
+) -> tuple[bool, tuple[str, ...]]:
+    """Cryptographically verify a signed Worker Isolation Attestation (R16-01 / SPEC-GAP-0066).
+
+    Strictly rejects bare env self-assertions, arbitrary key=value strings, unsigned JSON,
+    forged signatures, expired/revoked attestations, cross-worker reuse, config drift,
+    non-isolated executors, and python -I / env-stripping-only claims. Fails closed when
+    the verification key or attestation is missing or invalid.
     """
-    text = (raw or "").strip()
-    if not text or text.lower() in _TRUTHY or text.lower() in _FALSY:
-        return False, ("worker_cell_id", "non_root", "no_network", "resource_bounded")
-
-    parsed: dict[str, Any] = {}
-    if text.startswith("{"):
+    eff_env = _effective_env(env)
+    parsed: dict[str, Any]
+    if isinstance(raw, Mapping):
+        parsed = dict(raw)
+    else:
+        text = (raw or "").strip()
+        if not text or text.lower() in _TRUTHY or text.lower() in _FALSY:
+            return False, ("attestation_missing",)
+        if not text.startswith("{"):
+            return False, ("invalid_attestation_format",)
         try:
             loaded = json.loads(text)
         except (ValueError, TypeError):
-            return False, ("worker_cell_id", "non_root", "no_network", "resource_bounded")
-        if not isinstance(loaded, dict):
-            return False, ("worker_cell_id", "non_root", "no_network", "resource_bounded")
+            return False, ("invalid_attestation_format",)
+        if not isinstance(loaded, dict) or not loaded:
+            return False, ("invalid_attestation_format",)
         parsed = loaded
-    else:
-        for token in text.replace(";", ",").split(","):
-            part = token.strip()
-            if not part or "=" not in part:
-                continue
-            k, v = part.split("=", 1)
-            parsed[k.strip()] = v.strip()
 
-    normalized: dict[str, Any] = {
-        str(k).strip().lower().replace("_", "").replace("-", ""): v for k, v in parsed.items()
-    }
+    eff_key = verify_key if verify_key is not None else load_attestation_verify_key(eff_env)
+    if eff_key is None:
+        return False, ("verify_key_missing",)
 
-    def _is_true_claim(val: Any) -> bool:
-        if isinstance(val, bool):
-            return val is True
-        if isinstance(val, int):
-            return val == 1
-        if isinstance(val, str):
-            return val.strip().lower() in _TRUTHY
-        return False
-
-    cell_raw = (
-        normalized.get("cellid")
-        or normalized.get("workercell")
-        or normalized.get("sandboxid")
-        or normalized.get("attestationid")
-        or ""
-    )
-    cell_str = str(cell_raw).strip() if isinstance(cell_raw, str) else ""
     unmet: list[str] = []
-    if not cell_str or cell_str.lower() in _INVALID_CELL_IDS:
-        unmet.append("worker_cell_id")
-    if not _is_true_claim(normalized.get("nonroot")):
-        unmet.append("non_root")
-    if not _is_true_claim(normalized.get("nonetwork")):
-        unmet.append("no_network")
-    if not _is_true_claim(normalized.get("resourcebounded")):
-        unmet.append("resource_bounded")
+
+    raw_sig = parsed.get("signature")
+    if (
+        not isinstance(raw_sig, str)
+        or not (raw_sig.startswith("hmac-sha256:") or raw_sig.startswith("ed25519:"))
+        or not verify_docker_attestation_signature(parsed, eff_key)
+    ):
+        unmet.append("invalid_signature")
+
+    def _get(snake: str, camel: str | None = None) -> Any:
+        if snake in parsed:
+            return parsed[snake]
+        if camel is not None and camel in parsed:
+            return parsed[camel]
+        return None
+
+    raw_phase = _get("phase", "attestationPhase")
+    canonical_phase = normalize_attestation_phase(raw_phase) if isinstance(raw_phase, str) else None
+
+    revoked_val = _get("revoked")
+    if revoked_val is True or canonical_phase == AttestationPhase.REVOKED:
+        unmet.append("attestation_revoked")
+    elif revoked_val is not False:
+        unmet.append("revoked_flag_missing")
+
+    if canonical_phase != AttestationPhase.FULL_RUNTIME_VERIFIED:
+        unmet.append("phase_not_full_runtime_verified")
+
+    now_dt = now or datetime.now(UTC)
+    issued_dt = _parse_attestation_iso_utc(_get("issued_at", "issuedAt"))
+    if issued_dt is None or issued_dt > now_dt + timedelta(seconds=300):
+        unmet.append("issued_at_invalid")
+
+    expires_dt = _parse_attestation_iso_utc(_get("expires_at", "expiresAt"))
+    if expires_dt is None:
+        unmet.append("expires_at_invalid")
+    elif expires_dt <= now_dt:
+        unmet.append("attestation_expired")
+    elif issued_dt is not None and expires_dt <= issued_dt:
+        unmet.append("expires_at_invalid")
+
+    def _valid_id(val: Any) -> str:
+        if not isinstance(val, str):
+            return ""
+        s = val.strip()
+        return "" if (not s or s.lower() in _INVALID_CELL_IDS) else s
+
+    worker_identity = _valid_id(_get("worker_identity", "workerIdentity"))
+    if not worker_identity:
+        unmet.append("worker_identity_missing")
+
+    deployment_identity = _valid_id(_get("deployment_identity", "deploymentIdentity"))
+    if not deployment_identity:
+        unmet.append("deployment_identity_missing")
+
+    container_id = _valid_id(_get("container_id", "containerId"))
+    cell_id = _valid_id(_get("cell_id", "cellId"))
+    if not container_id and not cell_id:
+        unmet.append("container_or_cell_id_missing")
+
+    raw_digest = _get("runtime_config_digest", "runtimeConfigDigest")
+    runtime_config_digest = (
+        raw_digest.strip()
+        if isinstance(raw_digest, str)
+        and len(raw_digest.strip()) >= 16
+        and not any(c.isspace() for c in raw_digest.strip())
+        else ""
+    )
+    if not runtime_config_digest:
+        unmet.append("runtime_config_digest_missing")
+
+    worker_endpoint = _valid_id(_get("worker_endpoint", "workerEndpoint"))
+    if not worker_endpoint:
+        unmet.append("worker_endpoint_missing")
+
+    non_root_uid = _get("non_root_uid", "nonRootUid")
+    if isinstance(non_root_uid, bool) or not isinstance(non_root_uid, int) or non_root_uid <= 0:
+        unmet.append("non_root_uid_invalid")
+
+    if _get("network_isolated", "networkIsolated") is not True:
+        unmet.append("network_not_isolated")
+
+    if _get("read_only_rootfs", "readOnlyRootfs") is not True:
+        unmet.append("rootfs_not_read_only")
+
+    seccomp_ok = _get("seccomp_enforced", "seccompEnforced") is True
+    landlock_ok = _get("landlock_enforced", "landlockEnforced") is True
+    if not (seccomp_ok or landlock_ok):
+        unmet.append("kernel_confinement_missing")
+
+    cpu_limit = _get("cpu_limit", "cpuLimit")
+    if isinstance(cpu_limit, bool) or not isinstance(cpu_limit, (int, float)) or cpu_limit <= 0:
+        unmet.append("cpu_limit_invalid")
+
+    memory_limit_mb = _get("memory_limit_mb", "memoryLimitMb")
+    if isinstance(memory_limit_mb, bool) or not isinstance(memory_limit_mb, (int, float)) or memory_limit_mb <= 0:
+        unmet.append("memory_limit_mb_invalid")
+
+    pid_limit = _get("pid_limit", "pidLimit")
+    if isinstance(pid_limit, bool) or not isinstance(pid_limit, int) or pid_limit <= 0:
+        unmet.append("pid_limit_invalid")
+
+    for mode_key in ("isolation_mode", "isolationMode", "executor_type", "executorType", "sandbox_mode", "sandboxMode"):
+        raw_mode = parsed.get(mode_key)
+        if isinstance(raw_mode, str) and raw_mode.strip().lower() in _FORBIDDEN_ISOLATION_MODES:
+            unmet.append("non_isolated_executor_rejected")
+            break
+    if parsed.get("isolated") is False and "non_isolated_executor_rejected" not in unmet:
+        unmet.append("non_isolated_executor_rejected")
+
+    eff_expected_worker = (expected_worker_identity or "").strip()
+    eff_expected_dep = (expected_deployment_identity or "").strip()
+    if not eff_expected_dep:
+        eff_expected_dep = eff_env.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip()
+    eff_expected_digest = (expected_runtime_config_digest or "").strip()
+
+    if require_bindings:
+        if not eff_expected_worker:
+            unmet.append("expected_worker_identity_missing")
+        if not eff_expected_dep:
+            unmet.append("expected_deployment_identity_missing")
+        if not eff_expected_digest:
+            unmet.append("expected_runtime_config_digest_missing")
+
+    if eff_expected_worker and worker_identity and worker_identity != eff_expected_worker:
+        unmet.append("worker_identity_mismatch")
+    if eff_expected_dep and deployment_identity and deployment_identity != eff_expected_dep:
+        unmet.append("deployment_identity_mismatch")
+    if eff_expected_digest and runtime_config_digest and runtime_config_digest != eff_expected_digest:
+        unmet.append("runtime_config_digest_drift")
+
     if unmet:
         return False, tuple(unmet)
     return True, ()
@@ -368,9 +601,22 @@ def _evaluate_artifact_generation_live(
     if not enabled:
         unmet_live.append("artifact_gen_enabled")
     isolated_flag = env.get("AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER", "").strip().lower() in _TRUTHY
-    attested_ok, _attested_unmet = verify_isolated_worker_attestation(
-        env.get("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION", "")
+    raw_att = _read_attestation_from_env(
+        env,
+        "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION",
+        "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION_FILE",
     )
+    if has_cross_subsystem_worker_identity_collision(env):
+        attested_ok = False
+    else:
+        attested_ok, _attested_unmet = verify_isolated_worker_attestation(
+            raw_att,
+            env=env,
+            expected_worker_identity=env.get("AIAGENT_ARTIFACT_GEN_WORKER_IDENTITY", "").strip() or None,
+            expected_deployment_identity=env.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None,
+            expected_runtime_config_digest=env.get("AIAGENT_ARTIFACT_GEN_RUNTIME_CONFIG_DIGEST", "").strip() or None,
+            require_bindings=True,
+        )
     if not (isolated_flag and attested_ok):
         unmet_live.append("isolated_worker_attested")
     if unmet_live:
@@ -396,9 +642,23 @@ def _evaluate_multimodal_general_live(
             return False, "MMI_PRODUCTION_DISABLED", unmet
         return True, "ok", ()
     isolated_parser = env.get("AIAGENT_MULTIMODAL_ISOLATED_PARSER", "").strip().lower() in _TRUTHY
-    parser_attested, _parser_unmet = verify_isolated_worker_attestation(
-        env.get("AIAGENT_MULTIMODAL_PARSER_ATTESTATION", "")
+    raw_att = _read_attestation_from_env(
+        env,
+        "AIAGENT_MULTIMODAL_PARSER_ATTESTATION",
+        "AIAGENT_MULTIMODAL_PARSER_ATTESTATION_FILE",
     )
+    if has_cross_subsystem_worker_identity_collision(env):
+        parser_attested = False
+    else:
+        parser_attested, _parser_unmet = verify_isolated_worker_attestation(
+            raw_att,
+            env=env,
+            expected_worker_identity=env.get("AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY", "").strip() or None,
+            expected_deployment_identity=env.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None,
+            expected_runtime_config_digest=env.get("AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST", "").strip()
+            or None,
+            require_bindings=True,
+        )
     if isolated_parser and parser_attested:
         return True, "OK_ISOLATED_PARSER", ()
     asr_ok, _asr_reason, _asr_unmet = _evaluate_kanaria_asr_worker_live(eff_profile, env, None)

@@ -21,8 +21,9 @@ from .contracts import (
     sanitize_filename,
     validate_plan,
 )
+from .inspector import summarize_visual_qa_status
 from .repair import RepairBounds, run_bounded_repair_loop
-from .revision import diff_plans, plan_and_apply_revision
+from .revision import ModelGatewayRevisionAdapter, diff_plans, plan_and_apply_revision
 from .storage_port import ScopedArtifactReadPort
 from .store import (
     AdmittedImageResolver,
@@ -88,6 +89,7 @@ class ArtifactGenerationService:
         isolation_note: str = "isolated subprocess worker",
         repair_bounds: RepairBounds | None = None,
         repair_planner: Any = None,
+        revision_gateway_adapter: ModelGatewayRevisionAdapter | None = None,
     ) -> None:
         self.store = store
         self.blobs = blobs
@@ -103,6 +105,18 @@ class ArtifactGenerationService:
         self.read_port = ScopedArtifactReadPort(artgen_store=store, artgen_blobs=blobs)
         self.repair_bounds = repair_bounds or RepairBounds(max_candidate_bytes=self.limits.max_output_bytes)
         self._repair_planner = repair_planner
+        self._revision_gateway_adapter = revision_gateway_adapter
+
+    @staticmethod
+    def _enrich_inspection_status(inspection_dict: dict[str, Any]) -> dict[str, Any]:
+        enriched = dict(inspection_dict)
+        vqa = summarize_visual_qa_status(
+            visual_qa_performed=bool(enriched.get("visualQaPerformed", False)),
+            defects=list(enriched.get("defects") or []),
+            structural_passed=bool(enriched.get("passed", False)),
+        )
+        enriched.update(vqa)
+        return enriched
 
     def _unseal_record(
         self, principal: Principal, rec: GeneratedArtifactRecord
@@ -181,6 +195,8 @@ class ArtifactGenerationService:
         request: GenerationRequestV1,
         *,
         cancel_event: threading.Event | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        rss_mb_provider: Callable[[], float] | None = None,
         pre_commit_fence: Callable[[], None] | None = None,
         commit_tx_fence: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
@@ -285,8 +301,13 @@ class ArtifactGenerationService:
             timeout_seconds=timeout_s,
             bounds=self.repair_bounds,
             cancel_event=cancel_event,
+            cancel_check=cancel_check,
+            rss_mb_provider=rss_mb_provider,
             repair_planner=self._repair_planner,
         )
+        if repair_state.get("cancelled") or (cancel_check is not None and cancel_check()):
+            self.store.finish_job_failed(principal, job_id, status="cancelled", error_code="CANCELLED")
+            raise ArtifactGenError("CANCELLED", "generation cancelled during repair loop", http_status=409)
         if not worker_res.inspection.passed:
             self.store.finish_job_failed(principal, job_id, status="failed", error_code="QUALITY_CHECK_FAILED")
             defect_codes = [str(d.get("code")) for d in worker_res.inspection.defects if d.get("severity") == "error"]
@@ -303,7 +324,7 @@ class ArtifactGenerationService:
         storage_key, sha256_hex_val, byte_len = self.blobs.put_blob(principal, artifact_id, worker_res.content)
         manifest_dict = worker_res.manifest.to_dict()
         manifest_dict["repairState"] = repair_state
-        inspection_dict = worker_res.inspection.to_dict()
+        inspection_dict = self._enrich_inspection_status(worker_res.inspection.to_dict())
         plan_dict = effective_plan_dict
         if self.blobs.encrypted_at_rest:
             stored_manifest = self.blobs.seal_json(
@@ -425,7 +446,9 @@ class ArtifactGenerationService:
         revision: RevisionRequestV1,
         *,
         cancel_event: threading.Event | None = None,
+        cancel_check: Callable[[], bool] | None = None,
         commit_tx_fence: Callable[[Any], None] | None = None,
+        gateway_adapter: ModelGatewayRevisionAdapter | None = None,
     ) -> dict[str, Any]:
         safe_parent_id = assert_safe_artifact_id(parent_artifact_id, field_name="parentArtifactId")
         parent = self.store.get_artifact(principal, safe_parent_id)
@@ -458,6 +481,7 @@ class ArtifactGenerationService:
             revision,
             parent_artifact_id=parent.id,
             parent_file_name=parent.file_name,
+            gateway_adapter=gateway_adapter or self._revision_gateway_adapter,
         )
         next_file_name = (
             sanitize_filename(revision.fileName, parent.format) if revision.fileName is not None else parent.file_name
@@ -482,10 +506,18 @@ class ArtifactGenerationService:
             runId=parent.run_id,
             timeoutSeconds=revision.timeoutSeconds,
         )
-        out = self.generate(principal, req, cancel_event=cancel_event, commit_tx_fence=commit_tx_fence)
+        out = self.generate(
+            principal,
+            req,
+            cancel_event=cancel_event,
+            cancel_check=cancel_check,
+            commit_tx_fence=commit_tx_fence,
+        )
         out["reviseMode"] = "plan_regeneration"
         out["roundTripEditSupported"] = False
         out["parentSha256"] = parent.content_sha256
+        out["revisionStatus"] = rev_plan.status
+        out["editClassification"] = rev_plan.edit_classification
         out["revisionPlan"] = rev_plan.to_dict()
         return out
 
@@ -602,7 +634,7 @@ class ArtifactGenerationService:
         return {
             "artifact": artifact_ref_dict(rec, manifest=manifest),
             "manifest": manifest,
-            "inspection": inspection,
+            "inspection": self._enrich_inspection_status(inspection),
             "versions": versions,
         }
 
@@ -615,7 +647,7 @@ class ArtifactGenerationService:
     ) -> dict[str, Any]:
         rec = self._require_live_artifact(principal, artifact_id)
         manifest, raw_inspection, _ = self._unseal_record(principal, rec)
-        inspection = dict(raw_inspection)
+        inspection = self._enrich_inspection_status(raw_inspection)
         art_ref = artifact_ref_dict(rec, manifest=manifest)
         if preview_mode == "visual" and not inspection.get("visualPreviewAvailable", False):
             return {

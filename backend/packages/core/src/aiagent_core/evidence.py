@@ -1,16 +1,19 @@
-"""Canonical Artifact / Observation / Evidence contracts and store (SPEC-GAP-0068, EVD-001..EVD-017).
+"""Canonical Artifact / Observation / Evidence contracts and store (SPEC-GAP-0068, EVD-001..EVD-017, R16-03/04).
 
 Provides:
 - CanonicalObservationV1: immutable, locator-anchored observation projected from an artifact without duplicating raw bytes.
 - CanonicalEvidenceV1: claim-keyed evidence derived from a CanonicalObservationV1 with explicit verification status.
 - EvidenceClaimEdgeV1: directed support/refutation/supersession/corroboration edges between evidence records.
-- CanonicalEvidenceStore: unified PostgreSQL (Database or psycopg Connection) and thread-safe in-memory store,
-  with verifier export (CAMP-A ResultVerifier) and external observation ingestion (CAMP-D Extraction Sink).
+- CanonicalProjectionStateV1: durable resumable projection state machine (pending/projecting/partial/completed/failed/revoked).
+- CanonicalEvidenceStore: unified PostgreSQL (Database or psycopg Connection) and thread-safe in-memory store
+  (in-memory strictly forbidden in production profile), enforcing tenant/owner/workspace/artifact/task/run authority,
+  immutability, non-resurrection of revoked records, and verified-promotion guards.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import uuid
@@ -63,7 +66,30 @@ CLAIM_RELATIONS: Final[frozenset[str]] = frozenset(
     }
 )
 
+PROJECTION_STATES: Final[frozenset[str]] = frozenset(
+    {
+        "pending",
+        "projecting",
+        "partial",
+        "completed",
+        "failed",
+        "revoked",
+    }
+)
+
 _SHA256_RE: Final = re.compile(r"^[0-9a-f]{64}$")
+
+
+class EvidenceAuthorityError(PermissionError):
+    """Raised when a caller violates tenant/owner/workspace/artifact/task/run or verifier authority."""
+
+
+class EvidenceImmutabilityError(ValueError):
+    """Raised when a mutation violates content_hash, source_artifact_id, revision, or revocation immutability."""
+
+
+class EvidenceConfigurationError(RuntimeError):
+    """Raised when CanonicalEvidenceStore is misconfigured (e.g. in-memory fallback attempted in production)."""
 
 
 def _utc_now() -> str:
@@ -97,6 +123,11 @@ def _validate_sha256(value: str) -> str:
     return value
 
 
+def _validate_optional_id(name: str, value: str | None) -> None:
+    if value is not None and (not isinstance(value, str) or not value or len(value) > 128):
+        raise ValueError(f"{name} must be None or 1..128 characters")
+
+
 def _ensure_json_obj(value: Any) -> dict[str, Any]:
     if value is None:
         return {}
@@ -117,6 +148,23 @@ def _ensure_json_list(value: Any) -> tuple[str, ...]:
     if isinstance(value, (list, tuple)):
         return tuple(str(x) for x in value)
     return ()
+
+
+def _is_trusted_verifier_authority(verifier_authority: str | None) -> bool:
+    return isinstance(verifier_authority, str) and bool(verifier_authority.strip())
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceAuthorityScope:
+    """Explicit authority context enforced across CanonicalEvidenceStore operations."""
+
+    tenant_id: str
+    owner_id: str | None = None
+    workspace_id: str | None = None
+    source_artifact_id: str | None = None
+    task_id: str | None = None
+    run_id: str | None = None
+    verifier_authority: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +194,8 @@ class CanonicalObservationV1:
     retention_until: str | None = None
     access_authority: str = "owner_private"
     created_at: str = field(default_factory=_utc_now)
+    task_id: str | None = None
+    run_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.observation_id or len(self.observation_id) > 128:
@@ -160,6 +210,8 @@ class CanonicalObservationV1:
             raise ValueError("parser_version must be 1..128 characters")
         if self.revision_number < 1:
             raise ValueError("revision_number must be >= 1")
+        _validate_optional_id("task_id", self.task_id)
+        _validate_optional_id("run_id", self.run_id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,6 +239,8 @@ class CanonicalObservationV1:
             "revocationReason": self.revocation_reason,
             "retentionUntil": self.retention_until,
             "accessAuthority": self.access_authority,
+            "taskId": self.task_id,
+            "runId": self.run_id,
             "createdAt": self.created_at,
         }
 
@@ -218,6 +272,8 @@ class CanonicalObservationV1:
             retention_until=_iso(row.get("retention_until")),
             access_authority=str(row.get("access_authority", "owner_private")),
             created_at=_iso(row.get("created_at")) or _utc_now(),
+            task_id=str(row["task_id"]) if row.get("task_id") is not None else None,
+            run_id=str(row["run_id"]) if row.get("run_id") is not None else None,
         )
 
 
@@ -244,6 +300,8 @@ class CanonicalEvidenceV1:
     retention_until: str | None = None
     access_authority: str = "owner_private"
     created_at: str = field(default_factory=_utc_now)
+    task_id: str | None = None
+    run_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.evidence_id or len(self.evidence_id) > 128:
@@ -257,6 +315,12 @@ class CanonicalEvidenceV1:
             raise ValueError("revision_number must be >= 1")
         if (self.verification_status == "revoked") != (self.revoked_at is not None):
             raise ValueError("revoked verification_status requires revoked_at (and vice versa)")
+        if self.verification_status == "superseded" and not (
+            isinstance(self.superseded_by_id, str) and self.superseded_by_id.strip()
+        ):
+            raise ValueError("superseded verification_status requires superseded_by_id")
+        _validate_optional_id("task_id", self.task_id)
+        _validate_optional_id("run_id", self.run_id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -280,6 +344,8 @@ class CanonicalEvidenceV1:
             "revocationReason": self.revocation_reason,
             "retentionUntil": self.retention_until,
             "accessAuthority": self.access_authority,
+            "taskId": self.task_id,
+            "runId": self.run_id,
             "createdAt": self.created_at,
         }
 
@@ -307,6 +373,8 @@ class CanonicalEvidenceV1:
             retention_until=_iso(row.get("retention_until")),
             access_authority=str(row.get("access_authority", "owner_private")),
             created_at=_iso(row.get("created_at")) or _utc_now(),
+            task_id=str(row["task_id"]) if row.get("task_id") is not None else None,
+            run_id=str(row["run_id"]) if row.get("run_id") is not None else None,
         )
 
 
@@ -355,25 +423,209 @@ class EvidenceClaimEdgeV1:
         )
 
 
-class CanonicalEvidenceStore:
-    """Canonical Observation / Evidence / Claim-Edge store supporting PostgreSQL and in-memory execution."""
+@dataclass(frozen=True, slots=True)
+class CanonicalProjectionStateV1:
+    """Durable resumable state machine for job -> canonical evidence projection (R16-03)."""
 
-    def __init__(self, *, db: Any = None, conn: Any = None) -> None:
+    tenant_id: str
+    job_id: str
+    owner_id: str
+    workspace_id: str
+    source_artifact_id: str
+    state: str = "pending"
+    lease_owner: str | None = None
+    lease_epoch: int = 0
+    expected_observation_count: int = 0
+    written_observation_count: int = 0
+    expected_evidence_count: int = 0
+    written_evidence_count: int = 0
+    last_error: str | None = None
+    attempt_count: int = 0
+    started_at: str | None = None
+    completed_at: str | None = None
+    updated_at: str = field(default_factory=_utc_now)
+    created_at: str = field(default_factory=_utc_now)
+
+    def __post_init__(self) -> None:
+        if not self.job_id or len(self.job_id) > 128:
+            raise ValueError("job_id must be 1..128 characters")
+        if self.state not in PROJECTION_STATES:
+            raise ValueError(f"unsupported projection state: {self.state}")
+        if self.lease_epoch < 0 or self.attempt_count < 0:
+            raise ValueError("lease_epoch and attempt_count must be >= 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tenantId": self.tenant_id,
+            "jobId": self.job_id,
+            "ownerId": self.owner_id,
+            "workspaceId": self.workspace_id,
+            "sourceArtifactId": self.source_artifact_id,
+            "state": self.state,
+            "leaseOwner": self.lease_owner,
+            "leaseEpoch": self.lease_epoch,
+            "expectedObservationCount": self.expected_observation_count,
+            "writtenObservationCount": self.written_observation_count,
+            "expectedEvidenceCount": self.expected_evidence_count,
+            "writtenEvidenceCount": self.written_evidence_count,
+            "lastError": self.last_error,
+            "attemptCount": self.attempt_count,
+            "startedAt": self.started_at,
+            "completedAt": self.completed_at,
+            "updatedAt": self.updated_at,
+            "createdAt": self.created_at,
+        }
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> CanonicalProjectionStateV1:
+        return cls(
+            tenant_id=str(row["tenant_id"]),
+            job_id=str(row["job_id"]),
+            owner_id=str(row["owner_id"]),
+            workspace_id=str(row["workspace_id"]),
+            source_artifact_id=str(row["source_artifact_id"]),
+            state=str(row["state"]),
+            lease_owner=str(row["lease_owner"]) if row.get("lease_owner") is not None else None,
+            lease_epoch=int(row.get("lease_epoch", 0)),
+            expected_observation_count=int(row.get("expected_observation_count", 0)),
+            written_observation_count=int(row.get("written_observation_count", 0)),
+            expected_evidence_count=int(row.get("expected_evidence_count", 0)),
+            written_evidence_count=int(row.get("written_evidence_count", 0)),
+            last_error=str(row["last_error"]) if row.get("last_error") is not None else None,
+            attempt_count=int(row.get("attempt_count", 0)),
+            started_at=_iso(row.get("started_at")),
+            completed_at=_iso(row.get("completed_at")),
+            updated_at=_iso(row.get("updated_at")) or _utc_now(),
+            created_at=_iso(row.get("created_at")) or _utc_now(),
+        )
+
+
+def _check_write_authority(
+    record: CanonicalObservationV1 | CanonicalEvidenceV1,
+    authority: EvidenceAuthorityScope | None,
+) -> None:
+    if authority is None:
+        return
+    if record.tenant_id != authority.tenant_id:
+        raise EvidenceAuthorityError("tenant_id does not match caller authority")
+    if authority.owner_id is not None and record.owner_id != authority.owner_id:
+        raise EvidenceAuthorityError("owner_id does not match caller authority")
+    if authority.workspace_id is not None and record.workspace_id != authority.workspace_id:
+        raise EvidenceAuthorityError("workspace_id does not match caller authority")
+    if authority.source_artifact_id is not None and record.source_artifact_id != authority.source_artifact_id:
+        raise EvidenceAuthorityError("source_artifact_id does not match caller authority")
+    if authority.task_id is not None and record.task_id != authority.task_id:
+        raise EvidenceAuthorityError("task_id does not match caller authority")
+    if authority.run_id is not None and record.run_id != authority.run_id:
+        raise EvidenceAuthorityError("run_id does not match caller authority")
+
+
+def _matches_scope(
+    record: CanonicalObservationV1 | CanonicalEvidenceV1,
+    *,
+    owner_id: str | None = None,
+    workspace_id: str | None = None,
+    source_artifact_id: str | None = None,
+    task_id: str | None = None,
+    run_id: str | None = None,
+) -> bool:
+    if owner_id is not None and record.owner_id != owner_id:
+        return False
+    if workspace_id is not None and record.workspace_id != workspace_id:
+        return False
+    if source_artifact_id is not None and record.source_artifact_id != source_artifact_id:
+        return False
+    if task_id is not None and record.task_id != task_id:
+        return False
+    return not (run_id is not None and record.run_id != run_id)
+
+
+def _validate_observation_upsert(
+    existing: CanonicalObservationV1,
+    incoming: CanonicalObservationV1,
+) -> None:
+    if existing.owner_id != incoming.owner_id or existing.workspace_id != incoming.workspace_id:
+        raise EvidenceAuthorityError("cross-owner or cross-workspace observation overwrite is forbidden")
+    if existing.source_artifact_id != incoming.source_artifact_id:
+        raise EvidenceImmutabilityError("source_artifact_id is immutable on existing observation")
+    if existing.content_hash != incoming.content_hash:
+        raise EvidenceImmutabilityError("content_hash is immutable on existing observation")
+    if existing.task_id is not None and incoming.task_id != existing.task_id:
+        raise EvidenceAuthorityError("task_id mismatch or stripping on existing observation")
+    if existing.run_id is not None and incoming.run_id != existing.run_id:
+        raise EvidenceAuthorityError("run_id mismatch or stripping on existing observation")
+    if incoming.revision_number < existing.revision_number:
+        raise EvidenceImmutabilityError(
+            f"cannot overwrite observation revision {existing.revision_number} with older revision {incoming.revision_number}"
+        )
+    if existing.revoked_at is not None and incoming.revoked_at is None:
+        raise EvidenceImmutabilityError("cannot resurrect revoked observation")
+
+
+def _validate_evidence_upsert(
+    existing: CanonicalEvidenceV1,
+    incoming: CanonicalEvidenceV1,
+    *,
+    verifier_authority: str | None,
+) -> None:
+    if existing.owner_id != incoming.owner_id or existing.workspace_id != incoming.workspace_id:
+        raise EvidenceAuthorityError("cross-owner or cross-workspace evidence overwrite is forbidden")
+    if existing.source_artifact_id != incoming.source_artifact_id:
+        raise EvidenceImmutabilityError("source_artifact_id is immutable on existing evidence")
+    if existing.observation_id != incoming.observation_id:
+        raise EvidenceImmutabilityError("observation_id is immutable on existing evidence")
+    if existing.task_id is not None and incoming.task_id != existing.task_id:
+        raise EvidenceAuthorityError("task_id mismatch or stripping on existing evidence")
+    if existing.run_id is not None and incoming.run_id != existing.run_id:
+        raise EvidenceAuthorityError("run_id mismatch or stripping on existing evidence")
+    if incoming.revision_number < existing.revision_number:
+        raise EvidenceImmutabilityError(
+            f"cannot overwrite evidence revision {existing.revision_number} with older revision {incoming.revision_number}"
+        )
+    if existing.verification_status == "revoked" and incoming.verification_status != "revoked":
+        raise EvidenceImmutabilityError("cannot resurrect or supersede revoked evidence")
+    if incoming.verification_status == "verified" and not _is_trusted_verifier_authority(verifier_authority):
+        raise EvidenceAuthorityError("writing or promoting evidence as verified requires explicit verifier_authority")
+
+
+class CanonicalEvidenceStore:
+    """Canonical Observation / Evidence / Claim-Edge / Projection store supporting PostgreSQL and in-memory execution."""
+
+    def __init__(
+        self,
+        *,
+        db: Any = None,
+        conn: Any = None,
+        profile: str | None = None,
+    ) -> None:
         if db is not None and conn is not None:
             raise ValueError("specify at most one of db or conn")
+        eff_profile = (
+            profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")
+        ).strip().lower() or "production"
+        if db is None and conn is None and eff_profile == "production":
+            raise EvidenceConfigurationError(
+                "CanonicalEvidenceStore forbids silent in-memory fallback in production profile; "
+                "a PostgreSQL db or conn is required"
+            )
+        self._profile = eff_profile
         self._db = db
         self._conn = conn
         self._lock = threading.RLock()
         self._observations: dict[tuple[str, str], CanonicalObservationV1] = {}
         self._evidence: dict[tuple[str, str], CanonicalEvidenceV1] = {}
         self._edges: dict[tuple[str, str], EvidenceClaimEdgeV1] = {}
+        self._projections: dict[tuple[str, str], CanonicalProjectionStateV1] = {}
 
     @property
     def is_postgres(self) -> bool:
         return self._db is not None or self._conn is not None
 
     @contextmanager
-    def _pg(self, tenant_id: str) -> Iterator[Any]:
+    def _pg(self, tenant_id: str, *, conn: Any = None) -> Iterator[Any]:
+        if conn is not None:
+            yield conn
+            return
         if self._db is not None:
             with self._db.tx(tenant=tenant_id) as c:
                 yield c
@@ -384,12 +636,28 @@ class CanonicalEvidenceStore:
             yield self._conn
 
     # ------------------------------------------------------------- observations
-    def record_observation(self, obs: CanonicalObservationV1) -> CanonicalObservationV1:
-        if not self.is_postgres:
+    def record_observation(
+        self,
+        obs: CanonicalObservationV1,
+        *,
+        authority: EvidenceAuthorityScope | None = None,
+        conn: Any = None,
+    ) -> CanonicalObservationV1:
+        _check_write_authority(obs, authority)
+        if not self.is_postgres and conn is None:
             with self._lock:
+                existing = self._observations.get((obs.tenant_id, obs.observation_id))
+                if existing is not None:
+                    _validate_observation_upsert(existing, obs)
                 self._observations[(obs.tenant_id, obs.observation_id)] = obs
                 return obs
-        with self._pg(obs.tenant_id) as c:
+        with self._pg(obs.tenant_id, conn=conn) as c:
+            existing_row = c.execute(
+                "SELECT * FROM agent.canonical_observations WHERE tenant_id=%s AND observation_id=%s FOR UPDATE",
+                (obs.tenant_id, obs.observation_id),
+            ).fetchone()
+            if existing_row is not None:
+                _validate_observation_upsert(CanonicalObservationV1.from_row(existing_row), obs)
             row = c.execute(
                 """
                 INSERT INTO agent.canonical_observations (
@@ -398,14 +666,16 @@ class CanonicalEvidenceStore:
                     observation_type, payload_json, locator_json, confidence,
                     quality_flags_json, provenance_json, observed_at, fetched_at,
                     published_at, valid_until, revision_number, superseded_by_id,
-                    revoked_at, revocation_reason, retention_until, access_authority, created_at
+                    revoked_at, revocation_reason, retention_until, access_authority,
+                    task_id, run_id, created_at
                 ) VALUES (
                     %s, %s, %s, %s,
                     %s, %s, %s, %s,
                     %s, %s::jsonb, %s::jsonb, %s,
                     %s::jsonb, %s::jsonb, %s, %s,
                     %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s
+                    %s, %s, %s, %s,
+                    %s, %s, %s
                 )
                 ON CONFLICT (tenant_id, observation_id) DO UPDATE SET
                     payload_json = EXCLUDED.payload_json,
@@ -417,6 +687,20 @@ class CanonicalEvidenceStore:
                     superseded_by_id = EXCLUDED.superseded_by_id,
                     revoked_at = EXCLUDED.revoked_at,
                     revocation_reason = EXCLUDED.revocation_reason
+                WHERE agent.canonical_observations.owner_id = EXCLUDED.owner_id
+                  AND agent.canonical_observations.workspace_id = EXCLUDED.workspace_id
+                  AND agent.canonical_observations.source_artifact_id = EXCLUDED.source_artifact_id
+                  AND agent.canonical_observations.content_hash = EXCLUDED.content_hash
+                  AND (
+                      agent.canonical_observations.task_id IS NULL
+                      OR agent.canonical_observations.task_id IS NOT DISTINCT FROM EXCLUDED.task_id
+                  )
+                  AND (
+                      agent.canonical_observations.run_id IS NULL
+                      OR agent.canonical_observations.run_id IS NOT DISTINCT FROM EXCLUDED.run_id
+                  )
+                  AND EXCLUDED.revision_number >= agent.canonical_observations.revision_number
+                  AND (agent.canonical_observations.revoked_at IS NULL OR EXCLUDED.revoked_at IS NOT NULL)
                 RETURNING *
                 """,
                 (
@@ -444,20 +728,60 @@ class CanonicalEvidenceStore:
                     obs.revocation_reason,
                     obs.retention_until,
                     obs.access_authority,
+                    obs.task_id,
+                    obs.run_id,
                     obs.created_at,
                 ),
             ).fetchone()
-            return CanonicalObservationV1.from_row(row) if row is not None else obs
+            if row is None:
+                raise EvidenceImmutabilityError("observation upsert rejected by immutability/authority guard")
+            return CanonicalObservationV1.from_row(row)
 
-    def get_observation(self, tenant_id: str, observation_id: str) -> CanonicalObservationV1 | None:
-        if not self.is_postgres:
+    def get_observation(
+        self,
+        tenant_id: str,
+        observation_id: str,
+        *,
+        owner_id: str | None = None,
+        workspace_id: str | None = None,
+        source_artifact_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        conn: Any = None,
+    ) -> CanonicalObservationV1 | None:
+        if not self.is_postgres and conn is None:
             with self._lock:
-                return self._observations.get((tenant_id, observation_id))
-        with self._pg(tenant_id) as c:
-            row = c.execute(
-                "SELECT * FROM agent.canonical_observations WHERE tenant_id=%s AND observation_id=%s",
-                (tenant_id, observation_id),
-            ).fetchone()
+                obs = self._observations.get((tenant_id, observation_id))
+                if obs is None or not _matches_scope(
+                    obs,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    source_artifact_id=source_artifact_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                ):
+                    return None
+                return obs
+        clauses = ["tenant_id=%s", "observation_id=%s"]
+        params: list[Any] = [tenant_id, observation_id]
+        if owner_id is not None:
+            clauses.append("owner_id=%s")
+            params.append(owner_id)
+        if workspace_id is not None:
+            clauses.append("workspace_id=%s")
+            params.append(workspace_id)
+        if source_artifact_id is not None:
+            clauses.append("source_artifact_id=%s")
+            params.append(source_artifact_id)
+        if task_id is not None:
+            clauses.append("task_id=%s")
+            params.append(task_id)
+        if run_id is not None:
+            clauses.append("run_id=%s")
+            params.append(run_id)
+        sql = f"SELECT * FROM agent.canonical_observations WHERE {' AND '.join(clauses)}"
+        with self._pg(tenant_id, conn=conn) as c:
+            row = c.execute(sql, params).fetchone()
             return CanonicalObservationV1.from_row(row) if row is not None else None
 
     def list_observations_by_artifact(
@@ -466,16 +790,26 @@ class CanonicalEvidenceStore:
         source_artifact_id: str,
         *,
         owner_id: str | None = None,
+        workspace_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
         include_revoked: bool = False,
+        conn: Any = None,
     ) -> list[CanonicalObservationV1]:
-        if not self.is_postgres:
+        if not self.is_postgres and conn is None:
             with self._lock:
                 out = [
                     o
                     for (t, _), o in self._observations.items()
                     if t == tenant_id
                     and o.source_artifact_id == source_artifact_id
-                    and (owner_id is None or o.owner_id == owner_id)
+                    and _matches_scope(
+                        o,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                    )
                     and (include_revoked or o.revoked_at is None)
                 ]
                 out.sort(key=lambda o: (o.created_at, o.observation_id))
@@ -485,21 +819,79 @@ class CanonicalEvidenceStore:
         if owner_id is not None:
             clauses.append("owner_id=%s")
             params.append(owner_id)
+        if workspace_id is not None:
+            clauses.append("workspace_id=%s")
+            params.append(workspace_id)
+        if task_id is not None:
+            clauses.append("task_id=%s")
+            params.append(task_id)
+        if run_id is not None:
+            clauses.append("run_id=%s")
+            params.append(run_id)
         if not include_revoked:
             clauses.append("revoked_at IS NULL")
         sql = f"SELECT * FROM agent.canonical_observations WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, observation_id ASC"
-        with self._pg(tenant_id) as c:
+        with self._pg(tenant_id, conn=conn) as c:
             return [CanonicalObservationV1.from_row(r) for r in c.execute(sql, params).fetchall()]
 
     # ----------------------------------------------------------------- evidence
-    def record_evidence(self, ev: CanonicalEvidenceV1) -> CanonicalEvidenceV1:
-        if not self.is_postgres:
+    def record_evidence(
+        self,
+        ev: CanonicalEvidenceV1,
+        *,
+        authority: EvidenceAuthorityScope | None = None,
+        verifier_authority: str | None = None,
+        conn: Any = None,
+    ) -> CanonicalEvidenceV1:
+        _check_write_authority(ev, authority)
+        eff_verifier = verifier_authority or (authority.verifier_authority if authority is not None else None)
+        if ev.verification_status == "verified" and not _is_trusted_verifier_authority(eff_verifier):
+            raise EvidenceAuthorityError("writing verified evidence requires explicit non-empty verifier_authority")
+
+        if not self.is_postgres and conn is None:
             with self._lock:
-                if (ev.tenant_id, ev.observation_id) not in self._observations:
+                obs = self._observations.get((ev.tenant_id, ev.observation_id))
+                if obs is None:
                     raise KeyError(f"observation_id {ev.observation_id!r} not found in tenant {ev.tenant_id!r}")
+                if (
+                    obs.owner_id != ev.owner_id
+                    or obs.workspace_id != ev.workspace_id
+                    or obs.source_artifact_id != ev.source_artifact_id
+                ):
+                    raise EvidenceAuthorityError(
+                        "evidence owner/workspace/source_artifact_id must match parent observation"
+                    )
+                existing = self._evidence.get((ev.tenant_id, ev.evidence_id))
+                if existing is not None:
+                    _validate_evidence_upsert(existing, ev, verifier_authority=eff_verifier)
                 self._evidence[(ev.tenant_id, ev.evidence_id)] = ev
                 return ev
-        with self._pg(ev.tenant_id) as c:
+        with self._pg(ev.tenant_id, conn=conn) as c:
+            obs_row = c.execute(
+                "SELECT owner_id, workspace_id, source_artifact_id FROM agent.canonical_observations"
+                " WHERE tenant_id=%s AND observation_id=%s",
+                (ev.tenant_id, ev.observation_id),
+            ).fetchone()
+            if obs_row is None:
+                raise KeyError(f"observation_id {ev.observation_id!r} not found in tenant {ev.tenant_id!r}")
+            if (
+                str(obs_row["owner_id"]) != ev.owner_id
+                or str(obs_row["workspace_id"]) != ev.workspace_id
+                or str(obs_row["source_artifact_id"]) != ev.source_artifact_id
+            ):
+                raise EvidenceAuthorityError(
+                    "evidence owner/workspace/source_artifact_id must match parent observation"
+                )
+            existing_row = c.execute(
+                "SELECT * FROM agent.canonical_evidence WHERE tenant_id=%s AND evidence_id=%s FOR UPDATE",
+                (ev.tenant_id, ev.evidence_id),
+            ).fetchone()
+            if existing_row is not None:
+                _validate_evidence_upsert(
+                    CanonicalEvidenceV1.from_row(existing_row),
+                    ev,
+                    verifier_authority=eff_verifier,
+                )
             row = c.execute(
                 """
                 INSERT INTO agent.canonical_evidence (
@@ -507,13 +899,15 @@ class CanonicalEvidenceStore:
                     observation_id, source_artifact_id, claim_key, claim_summary,
                     normalized_value_json, verification_status, confidence, provenance_json,
                     observed_at, valid_until, revision_number, superseded_by_id,
-                    revoked_at, revocation_reason, retention_until, access_authority, created_at
+                    revoked_at, revocation_reason, retention_until, access_authority,
+                    task_id, run_id, created_at
                 ) VALUES (
                     %s, %s, %s, %s,
                     %s, %s, %s, %s,
                     %s::jsonb, %s, %s, %s::jsonb,
                     %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s
+                    %s, %s, %s, %s,
+                    %s, %s, %s
                 )
                 ON CONFLICT (tenant_id, evidence_id) DO UPDATE SET
                     claim_summary = EXCLUDED.claim_summary,
@@ -525,6 +919,20 @@ class CanonicalEvidenceStore:
                     superseded_by_id = EXCLUDED.superseded_by_id,
                     revoked_at = EXCLUDED.revoked_at,
                     revocation_reason = EXCLUDED.revocation_reason
+                WHERE agent.canonical_evidence.owner_id = EXCLUDED.owner_id
+                  AND agent.canonical_evidence.workspace_id = EXCLUDED.workspace_id
+                  AND agent.canonical_evidence.source_artifact_id = EXCLUDED.source_artifact_id
+                  AND agent.canonical_evidence.observation_id = EXCLUDED.observation_id
+                  AND (
+                      agent.canonical_evidence.task_id IS NULL
+                      OR agent.canonical_evidence.task_id IS NOT DISTINCT FROM EXCLUDED.task_id
+                  )
+                  AND (
+                      agent.canonical_evidence.run_id IS NULL
+                      OR agent.canonical_evidence.run_id IS NOT DISTINCT FROM EXCLUDED.run_id
+                  )
+                  AND EXCLUDED.revision_number >= agent.canonical_evidence.revision_number
+                  AND agent.canonical_evidence.verification_status <> 'revoked'
                 RETURNING *
                 """,
                 (
@@ -548,20 +956,60 @@ class CanonicalEvidenceStore:
                     ev.revocation_reason,
                     ev.retention_until,
                     ev.access_authority,
+                    ev.task_id,
+                    ev.run_id,
                     ev.created_at,
                 ),
             ).fetchone()
-            return CanonicalEvidenceV1.from_row(row) if row is not None else ev
+            if row is None:
+                raise EvidenceImmutabilityError("evidence upsert rejected by immutability/authority guard")
+            return CanonicalEvidenceV1.from_row(row)
 
-    def get_evidence(self, tenant_id: str, evidence_id: str) -> CanonicalEvidenceV1 | None:
-        if not self.is_postgres:
+    def get_evidence(
+        self,
+        tenant_id: str,
+        evidence_id: str,
+        *,
+        owner_id: str | None = None,
+        workspace_id: str | None = None,
+        source_artifact_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        conn: Any = None,
+    ) -> CanonicalEvidenceV1 | None:
+        if not self.is_postgres and conn is None:
             with self._lock:
-                return self._evidence.get((tenant_id, evidence_id))
-        with self._pg(tenant_id) as c:
-            row = c.execute(
-                "SELECT * FROM agent.canonical_evidence WHERE tenant_id=%s AND evidence_id=%s",
-                (tenant_id, evidence_id),
-            ).fetchone()
+                ev = self._evidence.get((tenant_id, evidence_id))
+                if ev is None or not _matches_scope(
+                    ev,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    source_artifact_id=source_artifact_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                ):
+                    return None
+                return ev
+        clauses = ["tenant_id=%s", "evidence_id=%s"]
+        params: list[Any] = [tenant_id, evidence_id]
+        if owner_id is not None:
+            clauses.append("owner_id=%s")
+            params.append(owner_id)
+        if workspace_id is not None:
+            clauses.append("workspace_id=%s")
+            params.append(workspace_id)
+        if source_artifact_id is not None:
+            clauses.append("source_artifact_id=%s")
+            params.append(source_artifact_id)
+        if task_id is not None:
+            clauses.append("task_id=%s")
+            params.append(task_id)
+        if run_id is not None:
+            clauses.append("run_id=%s")
+            params.append(run_id)
+        sql = f"SELECT * FROM agent.canonical_evidence WHERE {' AND '.join(clauses)}"
+        with self._pg(tenant_id, conn=conn) as c:
+            row = c.execute(sql, params).fetchone()
             return CanonicalEvidenceV1.from_row(row) if row is not None else None
 
     def query_evidence_by_artifact(
@@ -570,17 +1018,29 @@ class CanonicalEvidenceStore:
         source_artifact_id: str,
         *,
         owner_id: str | None = None,
+        workspace_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
         include_revoked: bool = False,
+        include_superseded: bool = True,
+        conn: Any = None,
     ) -> list[CanonicalEvidenceV1]:
-        if not self.is_postgres:
+        if not self.is_postgres and conn is None:
             with self._lock:
                 out = [
                     e
                     for (t, _), e in self._evidence.items()
                     if t == tenant_id
                     and e.source_artifact_id == source_artifact_id
-                    and (owner_id is None or e.owner_id == owner_id)
+                    and _matches_scope(
+                        e,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                    )
                     and (include_revoked or e.verification_status != "revoked")
+                    and (include_superseded or e.verification_status != "superseded")
                 ]
                 out.sort(key=lambda e: (e.created_at, e.evidence_id))
                 return out
@@ -589,10 +1049,21 @@ class CanonicalEvidenceStore:
         if owner_id is not None:
             clauses.append("owner_id=%s")
             params.append(owner_id)
+        if workspace_id is not None:
+            clauses.append("workspace_id=%s")
+            params.append(workspace_id)
+        if task_id is not None:
+            clauses.append("task_id=%s")
+            params.append(task_id)
+        if run_id is not None:
+            clauses.append("run_id=%s")
+            params.append(run_id)
         if not include_revoked:
             clauses.append("verification_status <> 'revoked'")
+        if not include_superseded:
+            clauses.append("verification_status <> 'superseded'")
         sql = f"SELECT * FROM agent.canonical_evidence WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, evidence_id ASC"
-        with self._pg(tenant_id) as c:
+        with self._pg(tenant_id, conn=conn) as c:
             return [CanonicalEvidenceV1.from_row(r) for r in c.execute(sql, params).fetchall()]
 
     def query_evidence_by_claim(
@@ -601,17 +1072,31 @@ class CanonicalEvidenceStore:
         claim_key: str,
         *,
         owner_id: str | None = None,
+        workspace_id: str | None = None,
+        source_artifact_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
         include_revoked: bool = False,
+        include_superseded: bool = True,
+        conn: Any = None,
     ) -> list[CanonicalEvidenceV1]:
-        if not self.is_postgres:
+        if not self.is_postgres and conn is None:
             with self._lock:
                 out = [
                     e
                     for (t, _), e in self._evidence.items()
                     if t == tenant_id
                     and e.claim_key == claim_key
-                    and (owner_id is None or e.owner_id == owner_id)
+                    and _matches_scope(
+                        e,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        source_artifact_id=source_artifact_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                    )
                     and (include_revoked or e.verification_status != "revoked")
+                    and (include_superseded or e.verification_status != "superseded")
                 ]
                 out.sort(key=lambda e: (e.created_at, e.evidence_id))
                 return out
@@ -620,13 +1105,57 @@ class CanonicalEvidenceStore:
         if owner_id is not None:
             clauses.append("owner_id=%s")
             params.append(owner_id)
+        if workspace_id is not None:
+            clauses.append("workspace_id=%s")
+            params.append(workspace_id)
+        if source_artifact_id is not None:
+            clauses.append("source_artifact_id=%s")
+            params.append(source_artifact_id)
+        if task_id is not None:
+            clauses.append("task_id=%s")
+            params.append(task_id)
+        if run_id is not None:
+            clauses.append("run_id=%s")
+            params.append(run_id)
         if not include_revoked:
             clauses.append("verification_status <> 'revoked'")
+        if not include_superseded:
+            clauses.append("verification_status <> 'superseded'")
         sql = f"SELECT * FROM agent.canonical_evidence WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, evidence_id ASC"
-        with self._pg(tenant_id) as c:
+        with self._pg(tenant_id, conn=conn) as c:
             return [CanonicalEvidenceV1.from_row(r) for r in c.execute(sql, params).fetchall()]
 
     # -------------------------------------------------------- claim relations
+    def _validate_edge_endpoints(
+        self,
+        source: CanonicalEvidenceV1,
+        target: CanonicalEvidenceV1,
+        *,
+        owner_id: str | None,
+        workspace_id: str | None,
+        task_id: str | None,
+        run_id: str | None,
+    ) -> None:
+        if source.tenant_id != target.tenant_id:
+            raise EvidenceAuthorityError("claim edge endpoints must belong to the same tenant")
+        if source.workspace_id != target.workspace_id:
+            raise EvidenceAuthorityError("claim edge endpoints must belong to the same workspace")
+        if source.owner_id != target.owner_id and (
+            source.access_authority == "owner_private" or target.access_authority == "owner_private"
+        ):
+            raise EvidenceAuthorityError("cannot link owner_private evidence across different owners")
+        for endpoint in (source, target):
+            if owner_id is not None and endpoint.owner_id != owner_id and endpoint.access_authority == "owner_private":
+                raise EvidenceAuthorityError("caller is not authorized to link evidence owned by another user")
+            if workspace_id is not None and endpoint.workspace_id != workspace_id:
+                raise EvidenceAuthorityError("claim edge endpoint is outside caller workspace_id")
+            if task_id is not None and endpoint.task_id != task_id:
+                raise EvidenceAuthorityError("claim edge endpoint is outside caller task_id")
+            if run_id is not None and endpoint.run_id != run_id:
+                raise EvidenceAuthorityError("claim edge endpoint is outside caller run_id")
+        if source.verification_status == "revoked" or target.verification_status == "revoked":
+            raise EvidenceImmutabilityError("cannot create claim relation edge involving revoked evidence")
+
     def link_claim_relation(
         self,
         tenant_id: str,
@@ -637,6 +1166,11 @@ class CanonicalEvidenceStore:
         relation: str,
         rationale: str = "",
         edge_id: str | None = None,
+        owner_id: str | None = None,
+        workspace_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        conn: Any = None,
     ) -> EvidenceClaimEdgeV1:
         edge = EvidenceClaimEdgeV1(
             edge_id=edge_id or _new_id("edge"),
@@ -647,13 +1181,22 @@ class CanonicalEvidenceStore:
             relation=relation,
             rationale=rationale,
         )
-        if not self.is_postgres:
+        if not self.is_postgres and conn is None:
             with self._lock:
-                if (tenant_id, source_evidence_id) not in self._evidence:
+                source = self._evidence.get((tenant_id, source_evidence_id))
+                if source is None:
                     raise KeyError(f"source_evidence_id {source_evidence_id!r} not found")
                 target = self._evidence.get((tenant_id, target_evidence_id))
                 if target is None:
                     raise KeyError(f"target_evidence_id {target_evidence_id!r} not found")
+                self._validate_edge_endpoints(
+                    source,
+                    target,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                )
                 self._edges[(tenant_id, edge.edge_id)] = edge
                 if relation == "supersedes" and target.verification_status != "revoked":
                     self._evidence[(tenant_id, target_evidence_id)] = replace(
@@ -662,7 +1205,27 @@ class CanonicalEvidenceStore:
                         superseded_by_id=source_evidence_id,
                     )
                 return edge
-        with self._pg(tenant_id) as c:
+        with self._pg(tenant_id, conn=conn) as c:
+            src_row = c.execute(
+                "SELECT * FROM agent.canonical_evidence WHERE tenant_id=%s AND evidence_id=%s FOR UPDATE",
+                (tenant_id, source_evidence_id),
+            ).fetchone()
+            if src_row is None:
+                raise KeyError(f"source_evidence_id {source_evidence_id!r} not found")
+            tgt_row = c.execute(
+                "SELECT * FROM agent.canonical_evidence WHERE tenant_id=%s AND evidence_id=%s FOR UPDATE",
+                (tenant_id, target_evidence_id),
+            ).fetchone()
+            if tgt_row is None:
+                raise KeyError(f"target_evidence_id {target_evidence_id!r} not found")
+            self._validate_edge_endpoints(
+                CanonicalEvidenceV1.from_row(src_row),
+                CanonicalEvidenceV1.from_row(tgt_row),
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+            )
             row = c.execute(
                 """
                 INSERT INTO agent.canonical_evidence_claim_edges (
@@ -699,30 +1262,58 @@ class CanonicalEvidenceStore:
         *,
         claim_key: str | None = None,
         evidence_id: str | None = None,
+        owner_id: str | None = None,
+        workspace_id: str | None = None,
+        conn: Any = None,
     ) -> list[EvidenceClaimEdgeV1]:
-        if not self.is_postgres:
+        if not self.is_postgres and conn is None:
             with self._lock:
-                out = [
-                    e
-                    for (t, _), e in self._edges.items()
-                    if t == tenant_id
-                    and (claim_key is None or e.claim_key == claim_key)
-                    and (
-                        evidence_id is None or evidence_id in (e.source_evidence_id, e.target_evidence_id)
-                    )
-                ]
+                out: list[EvidenceClaimEdgeV1] = []
+                for (t, _), ed in self._edges.items():
+                    if t != tenant_id:
+                        continue
+                    if claim_key is not None and ed.claim_key != claim_key:
+                        continue
+                    if evidence_id is not None and evidence_id not in (ed.source_evidence_id, ed.target_evidence_id):
+                        continue
+                    if owner_id is not None or workspace_id is not None:
+                        src = self._evidence.get((tenant_id, ed.source_evidence_id))
+                        tgt = self._evidence.get((tenant_id, ed.target_evidence_id))
+                        if src is None or tgt is None:
+                            continue
+                        if not (
+                            _matches_scope(src, owner_id=owner_id, workspace_id=workspace_id)
+                            and _matches_scope(tgt, owner_id=owner_id, workspace_id=workspace_id)
+                        ):
+                            continue
+                    out.append(ed)
                 out.sort(key=lambda e: (e.created_at, e.edge_id))
                 return out
-        clauses = ["tenant_id=%s"]
+        clauses = ["e.tenant_id=%s"]
         params: list[Any] = [tenant_id]
         if claim_key is not None:
-            clauses.append("claim_key=%s")
+            clauses.append("e.claim_key=%s")
             params.append(claim_key)
         if evidence_id is not None:
-            clauses.append("(source_evidence_id=%s OR target_evidence_id=%s)")
+            clauses.append("(e.source_evidence_id=%s OR e.target_evidence_id=%s)")
             params.extend([evidence_id, evidence_id])
-        sql = f"SELECT * FROM agent.canonical_evidence_claim_edges WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, edge_id ASC"
-        with self._pg(tenant_id) as c:
+        join_sql = ""
+        if owner_id is not None or workspace_id is not None:
+            join_sql = (
+                " JOIN agent.canonical_evidence s ON s.tenant_id=e.tenant_id AND s.evidence_id=e.source_evidence_id"
+                " JOIN agent.canonical_evidence t ON t.tenant_id=e.tenant_id AND t.evidence_id=e.target_evidence_id"
+            )
+            if owner_id is not None:
+                clauses.append("s.owner_id=%s AND t.owner_id=%s")
+                params.extend([owner_id, owner_id])
+            if workspace_id is not None:
+                clauses.append("s.workspace_id=%s AND t.workspace_id=%s")
+                params.extend([workspace_id, workspace_id])
+        sql = (
+            f"SELECT e.* FROM agent.canonical_evidence_claim_edges e{join_sql}"
+            f" WHERE {' AND '.join(clauses)} ORDER BY e.created_at ASC, e.edge_id ASC"
+        )
+        with self._pg(tenant_id, conn=conn) as c:
             return [EvidenceClaimEdgeV1.from_row(r) for r in c.execute(sql, params).fetchall()]
 
     # --------------------------------------------------------- contradictions
@@ -733,26 +1324,56 @@ class CanonicalEvidenceStore:
         claim_key: str | None = None,
         source_artifact_id: str | None = None,
         owner_id: str | None = None,
+        workspace_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Detect explicit refutations and normalized value conflicts among active evidence records."""
         if claim_key is not None:
-            items = self.query_evidence_by_claim(tenant_id, claim_key, include_revoked=False)
+            items = self.query_evidence_by_claim(
+                tenant_id,
+                claim_key,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                source_artifact_id=source_artifact_id,
+                task_id=task_id,
+                run_id=run_id,
+                include_revoked=False,
+                include_superseded=False,
+            )
         elif source_artifact_id is not None:
-            items = self.query_evidence_by_artifact(tenant_id, source_artifact_id, include_revoked=False)
+            items = self.query_evidence_by_artifact(
+                tenant_id,
+                source_artifact_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+                include_revoked=False,
+                include_superseded=False,
+            )
         else:
-            items = self._list_all_evidence(tenant_id, include_revoked=False)
+            items = self._list_all_evidence(
+                tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+                include_revoked=False,
+            )
 
-        active = [
-            e for e in items
-            if e.verification_status not in {"revoked", "superseded"}
-            and (owner_id is None or e.owner_id == owner_id)
-        ]
+        active = [e for e in items if e.verification_status not in {"revoked", "superseded"}]
         active_by_id = {e.evidence_id: e for e in active}
         by_claim: dict[str, list[CanonicalEvidenceV1]] = {}
         for ev in active:
             by_claim.setdefault(ev.claim_key, []).append(ev)
 
-        edges = self.list_claim_edges(tenant_id, claim_key=claim_key)
+        edges = self.list_claim_edges(
+            tenant_id,
+            claim_key=claim_key,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+        )
         contradictions: list[dict[str, Any]] = []
 
         for ckey, group in sorted(by_claim.items()):
@@ -810,21 +1431,53 @@ class CanonicalEvidenceStore:
 
         return contradictions
 
-    def _list_all_evidence(self, tenant_id: str, *, include_revoked: bool = False) -> list[CanonicalEvidenceV1]:
+    def _list_all_evidence(
+        self,
+        tenant_id: str,
+        *,
+        owner_id: str | None = None,
+        workspace_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        include_revoked: bool = False,
+    ) -> list[CanonicalEvidenceV1]:
         if not self.is_postgres:
             with self._lock:
                 out = [
                     e
                     for (t, _), e in self._evidence.items()
-                    if t == tenant_id and (include_revoked or e.verification_status != "revoked")
+                    if t == tenant_id
+                    and _matches_scope(
+                        e,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                    )
+                    and (include_revoked or e.verification_status != "revoked")
                 ]
                 out.sort(key=lambda e: (e.created_at, e.evidence_id))
                 return out
-        clause = "tenant_id=%s" if include_revoked else "tenant_id=%s AND verification_status <> 'revoked'"
+        clauses = ["tenant_id=%s"]
+        params: list[Any] = [tenant_id]
+        if owner_id is not None:
+            clauses.append("owner_id=%s")
+            params.append(owner_id)
+        if workspace_id is not None:
+            clauses.append("workspace_id=%s")
+            params.append(workspace_id)
+        if task_id is not None:
+            clauses.append("task_id=%s")
+            params.append(task_id)
+        if run_id is not None:
+            clauses.append("run_id=%s")
+            params.append(run_id)
+        if not include_revoked:
+            clauses.append("verification_status <> 'revoked'")
         with self._pg(tenant_id) as c:
             rows = c.execute(
-                f"SELECT * FROM agent.canonical_evidence WHERE {clause} ORDER BY created_at ASC, evidence_id ASC",
-                (tenant_id,),
+                f"SELECT * FROM agent.canonical_evidence WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, evidence_id ASC",
+                params,
             ).fetchall()
             return [CanonicalEvidenceV1.from_row(r) for r in rows]
 
@@ -835,13 +1488,29 @@ class CanonicalEvidenceStore:
         *,
         evidence_id: str | None = None,
         source_artifact_id: str | None = None,
+        owner_id: str | None = None,
+        workspace_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
         reason: str = "owner_revoked",
+        conn: Any = None,
     ) -> int:
         if evidence_id is None and source_artifact_id is None:
             raise ValueError("revoke_evidence requires evidence_id or source_artifact_id")
         now = _utc_now()
-        if not self.is_postgres:
+        if not self.is_postgres and conn is None:
             with self._lock:
+                if evidence_id is not None:
+                    target = self._evidence.get((tenant_id, evidence_id))
+                    if target is not None and not _matches_scope(
+                        target,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        source_artifact_id=source_artifact_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                    ):
+                        raise EvidenceAuthorityError("caller is not authorized to revoke target evidence")
                 count = 0
                 for key, ev in list(self._evidence.items()):
                     if key[0] != tenant_id:
@@ -849,6 +1518,14 @@ class CanonicalEvidenceStore:
                     if evidence_id is not None and ev.evidence_id != evidence_id:
                         continue
                     if source_artifact_id is not None and ev.source_artifact_id != source_artifact_id:
+                        continue
+                    if not _matches_scope(
+                        ev,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                    ):
                         continue
                     if ev.verification_status != "revoked":
                         self._evidence[key] = replace(
@@ -860,10 +1537,51 @@ class CanonicalEvidenceStore:
                         count += 1
                 if source_artifact_id is not None:
                     for okey, obs in list(self._observations.items()):
-                        if okey[0] == tenant_id and obs.source_artifact_id == source_artifact_id and obs.revoked_at is None:
+                        if (
+                            okey[0] == tenant_id
+                            and obs.source_artifact_id == source_artifact_id
+                            and _matches_scope(
+                                obs,
+                                owner_id=owner_id,
+                                workspace_id=workspace_id,
+                                task_id=task_id,
+                                run_id=run_id,
+                            )
+                            and obs.revoked_at is None
+                        ):
                             self._observations[okey] = replace(obs, revoked_at=now, revocation_reason=reason)
+                    for pkey, proj in list(self._projections.items()):
+                        if (
+                            pkey[0] == tenant_id
+                            and proj.source_artifact_id == source_artifact_id
+                            and (owner_id is None or proj.owner_id == owner_id)
+                            and (workspace_id is None or proj.workspace_id == workspace_id)
+                            and proj.state != "revoked"
+                        ):
+                            self._projections[pkey] = replace(
+                                proj,
+                                state="revoked",
+                                last_error=reason,
+                                updated_at=now,
+                            )
                 return count
-        with self._pg(tenant_id) as c:
+        with self._pg(tenant_id, conn=conn) as c:
+            if evidence_id is not None and (
+                owner_id is not None or workspace_id is not None or task_id is not None or run_id is not None
+            ):
+                existing = c.execute(
+                    "SELECT * FROM agent.canonical_evidence WHERE tenant_id=%s AND evidence_id=%s",
+                    (tenant_id, evidence_id),
+                ).fetchone()
+                if existing is not None and not _matches_scope(
+                    CanonicalEvidenceV1.from_row(existing),
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    source_artifact_id=source_artifact_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                ):
+                    raise EvidenceAuthorityError("caller is not authorized to revoke target evidence")
             clauses = ["tenant_id=%s", "verification_status <> 'revoked'"]
             params: list[Any] = [now, reason, tenant_id]
             if evidence_id is not None:
@@ -872,17 +1590,214 @@ class CanonicalEvidenceStore:
             if source_artifact_id is not None:
                 clauses.append("source_artifact_id=%s")
                 params.append(source_artifact_id)
+            if owner_id is not None:
+                clauses.append("owner_id=%s")
+                params.append(owner_id)
+            if workspace_id is not None:
+                clauses.append("workspace_id=%s")
+                params.append(workspace_id)
+            if task_id is not None:
+                clauses.append("task_id=%s")
+                params.append(task_id)
+            if run_id is not None:
+                clauses.append("run_id=%s")
+                params.append(run_id)
             cur = c.execute(
                 f"UPDATE agent.canonical_evidence SET verification_status='revoked', revoked_at=%s, revocation_reason=%s WHERE {' AND '.join(clauses)}",
                 params,
             )
             if source_artifact_id is not None:
+                obs_clauses = ["tenant_id=%s", "source_artifact_id=%s", "revoked_at IS NULL"]
+                obs_params: list[Any] = [now, reason, tenant_id, source_artifact_id]
+                if owner_id is not None:
+                    obs_clauses.append("owner_id=%s")
+                    obs_params.append(owner_id)
+                if workspace_id is not None:
+                    obs_clauses.append("workspace_id=%s")
+                    obs_params.append(workspace_id)
+                if task_id is not None:
+                    obs_clauses.append("task_id=%s")
+                    obs_params.append(task_id)
+                if run_id is not None:
+                    obs_clauses.append("run_id=%s")
+                    obs_params.append(run_id)
                 c.execute(
-                    "UPDATE agent.canonical_observations SET revoked_at=%s, revocation_reason=%s"
-                    " WHERE tenant_id=%s AND source_artifact_id=%s AND revoked_at IS NULL",
-                    (now, reason, tenant_id, source_artifact_id),
+                    f"UPDATE agent.canonical_observations SET revoked_at=%s, revocation_reason=%s WHERE {' AND '.join(obs_clauses)}",
+                    obs_params,
+                )
+                proj_clauses = ["tenant_id=%s", "source_artifact_id=%s", "state <> 'revoked'"]
+                proj_params: list[Any] = [reason, now, tenant_id, source_artifact_id]
+                if owner_id is not None:
+                    proj_clauses.append("owner_id=%s")
+                    proj_params.append(owner_id)
+                if workspace_id is not None:
+                    proj_clauses.append("workspace_id=%s")
+                    proj_params.append(workspace_id)
+                c.execute(
+                    f"UPDATE agent.canonical_evidence_projections SET state='revoked', last_error=%s, updated_at=%s WHERE {' AND '.join(proj_clauses)}",
+                    proj_params,
                 )
             return int(cur.rowcount or 0)
+
+    # ---------------------------------------------- Projection state machine
+    def upsert_projection_state(
+        self,
+        proj: CanonicalProjectionStateV1,
+        *,
+        conn: Any = None,
+    ) -> CanonicalProjectionStateV1:
+        if not self.is_postgres and conn is None:
+            with self._lock:
+                existing = self._projections.get((proj.tenant_id, proj.job_id))
+                if existing is not None:
+                    if existing.owner_id != proj.owner_id or existing.workspace_id != proj.workspace_id:
+                        raise EvidenceAuthorityError("cross-owner projection state overwrite is forbidden")
+                    if existing.source_artifact_id != proj.source_artifact_id:
+                        raise EvidenceImmutabilityError("source_artifact_id is immutable on projection state")
+                    if existing.state == "revoked" and proj.state != "revoked":
+                        raise EvidenceImmutabilityError("cannot transition revoked projection back to active state")
+                self._projections[(proj.tenant_id, proj.job_id)] = proj
+                return proj
+        with self._pg(proj.tenant_id, conn=conn) as c:
+            existing_row = c.execute(
+                "SELECT * FROM agent.canonical_evidence_projections WHERE tenant_id=%s AND job_id=%s FOR UPDATE",
+                (proj.tenant_id, proj.job_id),
+            ).fetchone()
+            if existing_row is not None:
+                existing = CanonicalProjectionStateV1.from_row(existing_row)
+                if existing.owner_id != proj.owner_id or existing.workspace_id != proj.workspace_id:
+                    raise EvidenceAuthorityError("cross-owner projection state overwrite is forbidden")
+                if existing.source_artifact_id != proj.source_artifact_id:
+                    raise EvidenceImmutabilityError("source_artifact_id is immutable on projection state")
+                if existing.state == "revoked" and proj.state != "revoked":
+                    raise EvidenceImmutabilityError("cannot transition revoked projection back to active state")
+            row = c.execute(
+                """
+                INSERT INTO agent.canonical_evidence_projections (
+                    tenant_id, job_id, owner_id, workspace_id, source_artifact_id,
+                    state, lease_owner, lease_epoch,
+                    expected_observation_count, written_observation_count,
+                    expected_evidence_count, written_evidence_count,
+                    last_error, attempt_count, started_at, completed_at, updated_at, created_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s,
+                    %s, %s,
+                    %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (tenant_id, job_id) DO UPDATE SET
+                    state = EXCLUDED.state,
+                    lease_owner = EXCLUDED.lease_owner,
+                    lease_epoch = EXCLUDED.lease_epoch,
+                    expected_observation_count = EXCLUDED.expected_observation_count,
+                    written_observation_count = EXCLUDED.written_observation_count,
+                    expected_evidence_count = EXCLUDED.expected_evidence_count,
+                    written_evidence_count = EXCLUDED.written_evidence_count,
+                    last_error = EXCLUDED.last_error,
+                    attempt_count = EXCLUDED.attempt_count,
+                    started_at = COALESCE(agent.canonical_evidence_projections.started_at, EXCLUDED.started_at),
+                    completed_at = EXCLUDED.completed_at,
+                    updated_at = EXCLUDED.updated_at
+                WHERE agent.canonical_evidence_projections.owner_id = EXCLUDED.owner_id
+                  AND agent.canonical_evidence_projections.workspace_id = EXCLUDED.workspace_id
+                  AND agent.canonical_evidence_projections.source_artifact_id = EXCLUDED.source_artifact_id
+                  AND (agent.canonical_evidence_projections.state <> 'revoked' OR EXCLUDED.state = 'revoked')
+                RETURNING *
+                """,
+                (
+                    proj.tenant_id,
+                    proj.job_id,
+                    proj.owner_id,
+                    proj.workspace_id,
+                    proj.source_artifact_id,
+                    proj.state,
+                    proj.lease_owner,
+                    proj.lease_epoch,
+                    proj.expected_observation_count,
+                    proj.written_observation_count,
+                    proj.expected_evidence_count,
+                    proj.written_evidence_count,
+                    proj.last_error,
+                    proj.attempt_count,
+                    proj.started_at,
+                    proj.completed_at,
+                    proj.updated_at,
+                    proj.created_at,
+                ),
+            ).fetchone()
+            if row is None:
+                raise EvidenceImmutabilityError("projection state upsert rejected by authority/revocation guard")
+            return CanonicalProjectionStateV1.from_row(row)
+
+    def get_projection_state(
+        self,
+        tenant_id: str,
+        job_id: str,
+        *,
+        owner_id: str | None = None,
+        workspace_id: str | None = None,
+        conn: Any = None,
+    ) -> CanonicalProjectionStateV1 | None:
+        if not self.is_postgres and conn is None:
+            with self._lock:
+                proj = self._projections.get((tenant_id, job_id))
+                if proj is None:
+                    return None
+                if owner_id is not None and proj.owner_id != owner_id:
+                    return None
+                if workspace_id is not None and proj.workspace_id != workspace_id:
+                    return None
+                return proj
+        clauses = ["tenant_id=%s", "job_id=%s"]
+        params: list[Any] = [tenant_id, job_id]
+        if owner_id is not None:
+            clauses.append("owner_id=%s")
+            params.append(owner_id)
+        if workspace_id is not None:
+            clauses.append("workspace_id=%s")
+            params.append(workspace_id)
+        with self._pg(tenant_id, conn=conn) as c:
+            row = c.execute(
+                f"SELECT * FROM agent.canonical_evidence_projections WHERE {' AND '.join(clauses)}",
+                params,
+            ).fetchone()
+            return CanonicalProjectionStateV1.from_row(row) if row is not None else None
+
+    def list_incomplete_projections(
+        self,
+        tenant_id: str,
+        *,
+        owner_id: str | None = None,
+        workspace_id: str | None = None,
+    ) -> list[CanonicalProjectionStateV1]:
+        incomplete = {"pending", "projecting", "partial", "failed"}
+        if not self.is_postgres:
+            with self._lock:
+                out = [
+                    p
+                    for (t, _), p in self._projections.items()
+                    if t == tenant_id
+                    and p.state in incomplete
+                    and (owner_id is None or p.owner_id == owner_id)
+                    and (workspace_id is None or p.workspace_id == workspace_id)
+                ]
+                out.sort(key=lambda p: (p.updated_at, p.job_id))
+                return out
+        clauses = ["tenant_id=%s", "state IN ('pending', 'projecting', 'partial', 'failed')"]
+        params: list[Any] = [tenant_id]
+        if owner_id is not None:
+            clauses.append("owner_id=%s")
+            params.append(owner_id)
+        if workspace_id is not None:
+            clauses.append("workspace_id=%s")
+            params.append(workspace_id)
+        with self._pg(tenant_id) as c:
+            rows = c.execute(
+                f"SELECT * FROM agent.canonical_evidence_projections WHERE {' AND '.join(clauses)} ORDER BY updated_at ASC, job_id ASC",
+                params,
+            ).fetchall()
+            return [CanonicalProjectionStateV1.from_row(r) for r in rows]
 
     # ---------------------------------------------- CAMP-A / CAMP-D adapters
     def export_for_verifier(
@@ -892,20 +1807,43 @@ class CanonicalEvidenceStore:
         source_artifact_id: str | None = None,
         claim_key: str | None = None,
         owner_id: str | None = None,
+        workspace_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         """Export active canonical evidence + observation provenance for CAMP-A ResultVerifier."""
         if claim_key is not None:
-            evidence_list = self.query_evidence_by_claim(tenant_id, claim_key, owner_id=owner_id, include_revoked=False)
+            evidence_list = self.query_evidence_by_claim(
+                tenant_id,
+                claim_key,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                source_artifact_id=source_artifact_id,
+                task_id=task_id,
+                run_id=run_id,
+                include_revoked=False,
+                include_superseded=False,
+            )
         elif source_artifact_id is not None:
             evidence_list = self.query_evidence_by_artifact(
-                tenant_id, source_artifact_id, owner_id=owner_id, include_revoked=False
+                tenant_id,
+                source_artifact_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+                include_revoked=False,
+                include_superseded=False,
             )
         else:
-            evidence_list = [
-                e
-                for e in self._list_all_evidence(tenant_id, include_revoked=False)
-                if owner_id is None or e.owner_id == owner_id
-            ]
+            evidence_list = self._list_all_evidence(
+                tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+                include_revoked=False,
+            )
 
         active = [e for e in evidence_list if e.verification_status not in {"revoked", "superseded"}]
         records: list[dict[str, Any]] = []
@@ -913,7 +1851,12 @@ class CanonicalEvidenceStore:
         for ev in active:
             if ev.verification_status in counts:
                 counts[ev.verification_status] += 1
-            obs = self.get_observation(tenant_id, ev.observation_id)
+            obs = self.get_observation(
+                tenant_id,
+                ev.observation_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+            )
             records.append(
                 {
                     "evidenceId": ev.evidence_id,
@@ -944,6 +1887,9 @@ class CanonicalEvidenceStore:
             claim_key=claim_key,
             source_artifact_id=source_artifact_id,
             owner_id=owner_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            run_id=run_id,
         )
         return {
             "schema": "canonical.evidence.verifier_export/1",
@@ -988,6 +1934,9 @@ class CanonicalEvidenceStore:
         access_authority: str = "owner_private",
         observation_id: str | None = None,
         evidence_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        verifier_authority: str | None = None,
     ) -> tuple[CanonicalObservationV1, CanonicalEvidenceV1 | None]:
         """Ingestion entry point for CAMP-D Extraction Sink and external artifact producers."""
         now = _utc_now()
@@ -1013,6 +1962,8 @@ class CanonicalEvidenceStore:
             retention_until=retention_until,
             access_authority=access_authority,
             created_at=now,
+            task_id=task_id,
+            run_id=run_id,
         )
         saved_obs = self.record_observation(obs)
         if not claim_key:
@@ -1035,18 +1986,26 @@ class CanonicalEvidenceStore:
             retention_until=retention_until,
             access_authority=access_authority,
             created_at=now,
+            task_id=task_id,
+            run_id=run_id,
         )
-        saved_ev = self.record_evidence(ev)
+        saved_ev = self.record_evidence(ev, verifier_authority=verifier_authority)
         return saved_obs, saved_ev
 
 
 __all__ = [
     "CLAIM_RELATIONS",
     "OBSERVATION_TYPES",
+    "PROJECTION_STATES",
     "SOURCE_ARTIFACT_KINDS",
     "VERIFICATION_STATUSES",
     "CanonicalEvidenceStore",
     "CanonicalEvidenceV1",
     "CanonicalObservationV1",
+    "CanonicalProjectionStateV1",
+    "EvidenceAuthorityError",
+    "EvidenceAuthorityScope",
     "EvidenceClaimEdgeV1",
+    "EvidenceConfigurationError",
+    "EvidenceImmutabilityError",
 ]

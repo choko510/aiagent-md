@@ -174,7 +174,7 @@ def test_r7_canonical_evidence_store_lifecycle_contradictions_and_revocation() -
         verification_status="unverified",
         confidence=0.85,
     )
-    store.record_evidence(ev1)
+    store.record_evidence(ev1, verifier_authority="test_verifier")
     store.record_evidence(ev2)
 
     # Tenant isolation check
@@ -225,6 +225,7 @@ def test_r7_canonical_evidence_store_lifecycle_contradictions_and_revocation() -
         claim_summary="Corroborates 12,800 JPY",
         normalized_value={"amount": "12800", "currency": "JPY"},
         verification_status="verified",
+        verifier_authority="test_verifier",
     )
     assert ext_ev is not None
     store.link_claim_relation(
@@ -279,7 +280,9 @@ def test_r7_multimodal_service_projects_canonical_evidence_and_revokes(tmp_path:
 
     # Revoking artifact also revokes canonical evidence
     service.revoke_artifact(principal, art["artifactId"])
-    assert evidence_store.query_evidence_by_artifact(principal.tenant_id, art["artifactId"], include_revoked=False) == []
+    assert (
+        evidence_store.query_evidence_by_artifact(principal.tenant_id, art["artifactId"], include_revoked=False) == []
+    )
 
 
 # =============================================================================

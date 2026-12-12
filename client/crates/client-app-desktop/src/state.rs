@@ -875,6 +875,83 @@ impl DesktopAppState {
                 self.status_notice =
                     format!("Downloaded artifact '{artifact_id}' ({byte_length} bytes).");
             }
+            BridgeEvent::ArtifactDetailLoaded {
+                artifact_id,
+                response_json,
+                ..
+            } => {
+                self.artifact_workspace_panel.job_progress = None;
+                match self
+                    .artifact_workspace_panel
+                    .apply_detail_response(&response_json)
+                {
+                    Ok(()) => {
+                        self.artifact_workspace_panel.error_detail = None;
+                        self.status_notice = format!(
+                            "Loaded artifact detail & version lineage for '{artifact_id}'."
+                        );
+                    }
+                    Err(err) => {
+                        self.artifact_workspace_panel.error_detail =
+                            Some(client_core::product_workspace::ArtifactErrorDetail {
+                                code: "ARTIFACT_DETAIL_PARSE_ERROR".to_string(),
+                                message: err.clone(),
+                                retryable: false,
+                                fields: Vec::new(),
+                            });
+                        self.status_notice =
+                            format!("Failed to parse artifact detail for '{artifact_id}': {err}");
+                    }
+                }
+            }
+            BridgeEvent::ArtifactComparisonLoaded {
+                base_artifact_id,
+                other_artifact_id,
+                response_json,
+                ..
+            } => {
+                self.artifact_workspace_panel.job_progress = None;
+                match self
+                    .artifact_workspace_panel
+                    .apply_compare_response(&response_json)
+                {
+                    Ok(()) => {
+                        self.artifact_workspace_panel.error_detail = None;
+                        self.status_notice = format!(
+                            "Loaded version comparison: '{base_artifact_id}' vs '{other_artifact_id}'."
+                        );
+                    }
+                    Err(err) => {
+                        self.artifact_workspace_panel.error_detail =
+                            Some(client_core::product_workspace::ArtifactErrorDetail {
+                                code: "ARTIFACT_COMPARE_PARSE_ERROR".to_string(),
+                                message: err.clone(),
+                                retryable: false,
+                                fields: Vec::new(),
+                            });
+                        self.status_notice = format!(
+                            "Failed to parse version comparison ('{base_artifact_id}' vs '{other_artifact_id}'): {err}"
+                        );
+                    }
+                }
+            }
+            BridgeEvent::ArtifactOperationFailed {
+                artifact_id,
+                operation,
+                error,
+                ..
+            } => {
+                self.artifact_workspace_panel.job_progress = None;
+                self.artifact_workspace_panel.error_detail =
+                    Some(client_core::product_workspace::ArtifactErrorDetail {
+                        code: "ARTIFACT_REQUEST_FAILED".to_string(),
+                        message: error.clone(),
+                        retryable: true,
+                        fields: Vec::new(),
+                    });
+                self.status_notice =
+                    format!("Artifact {operation} failed for '{artifact_id}': {error}");
+            }
             BridgeEvent::RemoteDevicesLoaded {
                 session_epoch,
                 capabilities,
@@ -2874,8 +2951,13 @@ impl DesktopAppState {
                 self.artifact_workspace_panel.base.selected_artifact_id = Some(artifact_id.clone());
                 self.artifact_workspace_panel.error_detail = None;
                 if self.is_live_mode {
-                    self.status_notice =
-                        format!("Queued artifact detail & version lineage refresh for '{artifact_id}'.");
+                    self.bridge.send(BridgeCommand::FetchArtifactDetail {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        artifact_id: artifact_id.clone(),
+                    });
+                    self.status_notice = format!(
+                        "Fetching artifact detail & version lineage for '{artifact_id}'..."
+                    );
                 } else {
                     self.status_notice = format!(
                         "Artifact detail refresh for '{artifact_id}' requires a live backend connection (--server)."
@@ -2886,7 +2968,6 @@ impl DesktopAppState {
                 artifact_id,
                 request_json,
             } => {
-                let job_id = self.next_logical_op_id("art-rev");
                 let summary = request_json
                     .get("instruction")
                     .and_then(|v| v.as_str())
@@ -2896,60 +2977,98 @@ impl DesktopAppState {
                 if let Some(ref s) = summary {
                     self.artifact_workspace_panel.last_revision_plan_summary = Some(s.clone());
                 }
-                self.artifact_workspace_panel.error_detail = None;
-                self.artifact_workspace_panel.job_progress =
-                    Some(client_core::product_workspace::ArtifactJobProgress {
-                        job_id: Some(job_id.clone()),
-                        operation: "revise".to_string(),
-                        status: if self.is_live_mode {
-                            "running".to_string()
-                        } else {
-                            "queued".to_string()
-                        },
-                        progress_label: format!("Applying targeted revision to {artifact_id}"),
-                        cancellable: true,
-                    });
-                self.status_notice = format!(
-                    "Submitted targeted revision for artifact '{artifact_id}' (job={job_id})."
-                );
+                if self.is_live_mode {
+                    // Never leave job_progress stuck in "running" without a live POST transport hook.
+                    self.artifact_workspace_panel.job_progress = None;
+                    let msg = format!(
+                        "Live artifact revision for '{artifact_id}' is not yet wired in the desktop transport client; use the Web Console to submit /revise."
+                    );
+                    self.artifact_workspace_panel.error_detail =
+                        Some(client_core::product_workspace::ArtifactErrorDetail {
+                            code: "DESKTOP_REVISION_UNAVAILABLE".to_string(),
+                            message: msg.clone(),
+                            retryable: false,
+                            fields: Vec::new(),
+                        });
+                    self.status_notice = msg;
+                } else {
+                    let job_id = self.next_logical_op_id("art-rev");
+                    self.artifact_workspace_panel.error_detail = None;
+                    self.artifact_workspace_panel.job_progress =
+                        Some(client_core::product_workspace::ArtifactJobProgress {
+                            job_id: Some(job_id.clone()),
+                            operation: "revise".to_string(),
+                            status: "queued".to_string(),
+                            progress_label: format!(
+                                "Queued offline targeted revision for {artifact_id}"
+                            ),
+                            cancellable: true,
+                        });
+                    self.status_notice = format!(
+                        "Queued offline targeted revision for artifact '{artifact_id}' (job={job_id})."
+                    );
+                }
             }
             ArtifactPanelAction::CompareVersions {
                 base_artifact_id,
                 other_artifact_id,
             } => {
                 self.artifact_workspace_panel.error_detail = None;
-                self.status_notice = format!(
-                    "Queued version comparison: '{base_artifact_id}' vs '{other_artifact_id}'."
-                );
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::CompareArtifactVersions {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        base_artifact_id: base_artifact_id.clone(),
+                        other_artifact_id: other_artifact_id.clone(),
+                    });
+                    self.status_notice = format!(
+                        "Comparing artifact versions: '{base_artifact_id}' vs '{other_artifact_id}'..."
+                    );
+                } else {
+                    self.status_notice = format!(
+                        "Version comparison ('{base_artifact_id}' vs '{other_artifact_id}') requires a live backend connection (--server)."
+                    );
+                }
             }
             ArtifactPanelAction::RollbackVersion {
                 artifact_id,
                 target_artifact_id,
             } => {
-                let job_id = self.next_logical_op_id("art-rb");
-                self.artifact_workspace_panel.error_detail = None;
-                self.artifact_workspace_panel.job_progress =
-                    Some(client_core::product_workspace::ArtifactJobProgress {
-                        job_id: Some(job_id.clone()),
-                        operation: "rollback".to_string(),
-                        status: if self.is_live_mode {
-                            "running".to_string()
-                        } else {
-                            "queued".to_string()
-                        },
-                        progress_label: format!(
-                            "Rolling back {artifact_id} to {target_artifact_id}"
-                        ),
-                        cancellable: true,
-                    });
-                self.status_notice = format!(
-                    "Queued rollback for artifact '{artifact_id}' to '{target_artifact_id}' (job={job_id})."
-                );
+                if self.is_live_mode {
+                    // Never leave job_progress stuck in "running" without a live POST transport hook.
+                    self.artifact_workspace_panel.job_progress = None;
+                    let msg = format!(
+                        "Live rollback for '{artifact_id}' to '{target_artifact_id}' is not yet wired in the desktop transport client; use the Web Console to submit /rollback."
+                    );
+                    self.artifact_workspace_panel.error_detail =
+                        Some(client_core::product_workspace::ArtifactErrorDetail {
+                            code: "DESKTOP_ROLLBACK_UNAVAILABLE".to_string(),
+                            message: msg.clone(),
+                            retryable: false,
+                            fields: Vec::new(),
+                        });
+                    self.status_notice = msg;
+                } else {
+                    let job_id = self.next_logical_op_id("art-rb");
+                    self.artifact_workspace_panel.error_detail = None;
+                    self.artifact_workspace_panel.job_progress =
+                        Some(client_core::product_workspace::ArtifactJobProgress {
+                            job_id: Some(job_id.clone()),
+                            operation: "rollback".to_string(),
+                            status: "queued".to_string(),
+                            progress_label: format!(
+                                "Queued offline rollback of {artifact_id} to {target_artifact_id}"
+                            ),
+                            cancellable: true,
+                        });
+                    self.status_notice = format!(
+                        "Queued offline rollback for artifact '{artifact_id}' to '{target_artifact_id}' (job={job_id})."
+                    );
+                }
             }
             ArtifactPanelAction::CancelActiveJob { job_id } => {
                 self.artifact_workspace_panel.job_progress = None;
                 self.status_notice = format!(
-                    "Cancelled active artifact job ({}).",
+                    "Cleared local artifact job state ({}).",
                     job_id.as_deref().unwrap_or("active")
                 );
             }
@@ -3173,5 +3292,57 @@ mod r15_artifact_workspace_tests {
             Some("art-v1")
         );
         assert_eq!(app.recorded_artifact_actions.len(), 6);
+    }
+
+    #[test]
+    fn rev_a_003_live_mode_artifact_actions_never_leave_stuck_running_jobs() {
+        let ctx = egui::Context::default();
+        let cli = CliConfig::default();
+        let mut app = DesktopAppState::new(&cli, &ctx, LoadedFontInfo::default());
+        app.is_live_mode = true;
+
+        app.handle_artifact_panel_action(ArtifactPanelAction::SubmitRevision {
+            artifact_id: "art-v2".into(),
+            request_json: json!({ "instruction": "Update slide 2" }),
+        });
+        assert!(app.artifact_workspace_panel.job_progress.is_none());
+        assert_eq!(
+            app.artifact_workspace_panel
+                .error_detail
+                .as_ref()
+                .map(|e| e.code.as_str()),
+            Some("DESKTOP_REVISION_UNAVAILABLE")
+        );
+
+        app.handle_artifact_panel_action(ArtifactPanelAction::RollbackVersion {
+            artifact_id: "art-v2".into(),
+            target_artifact_id: "art-v1".into(),
+        });
+        assert!(app.artifact_workspace_panel.job_progress.is_none());
+        assert_eq!(
+            app.artifact_workspace_panel
+                .error_detail
+                .as_ref()
+                .map(|e| e.code.as_str()),
+            Some("DESKTOP_ROLLBACK_UNAVAILABLE")
+        );
+
+        app.handle_artifact_panel_action(ArtifactPanelAction::FetchArtifactDetail {
+            artifact_id: "art-v2".into(),
+        });
+        assert!(app.artifact_workspace_panel.job_progress.is_none());
+        assert!(app.status_notice.contains("Fetching artifact detail"));
+
+        app.handle_artifact_panel_action(ArtifactPanelAction::CompareVersions {
+            base_artifact_id: "art-v2".into(),
+            other_artifact_id: "art-v1".into(),
+        });
+        assert!(app.artifact_workspace_panel.job_progress.is_none());
+        assert!(app.status_notice.contains("Comparing artifact versions"));
+
+        app.handle_artifact_panel_action(ArtifactPanelAction::CancelActiveJob {
+            job_id: Some("job-1".into()),
+        });
+        assert!(app.artifact_workspace_panel.job_progress.is_none());
     }
 }

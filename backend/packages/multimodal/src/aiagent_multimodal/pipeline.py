@@ -151,6 +151,8 @@ class Pipeline:
         vision_consent: VisionConsent | None = None,
         vision_crops: Sequence[CropSpec | RedactedCrop] | None = None,
         vision_redaction_boxes: Sequence[tuple[float, float, float, float]] = (),
+        vision_budget_key: str | None = None,
+        vision_attempt_key: str | None = None,
     ) -> ProcessResult:
         if owner_revoked:
             raise MmiError("OWNER_REVOKED", "owner revoked access before parse")
@@ -302,6 +304,11 @@ class Pipeline:
                         source_sha256=source_sha256,
                         parser_build_digest=self.registry.build_digest,
                         policy=self.vision_policy,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        workspace_id=workspace_id,
+                        budget_key=vision_budget_key,
+                        attempt_key=vision_attempt_key,
                     )
                     vision_decision = fb_result.decision
                     if fb_result.decision.code == DECISION_ALLOWED and fb_result.candidates:

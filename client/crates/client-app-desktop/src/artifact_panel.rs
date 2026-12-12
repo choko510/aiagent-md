@@ -712,11 +712,19 @@ impl ArtifactWorkspacePanelState {
             scope,
             target_title: {
                 let t = self.revision_target_title.trim();
-                if t.is_empty() { None } else { Some(t.to_owned()) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
             },
             target_content: {
                 let c = self.revision_target_content.trim();
-                if c.is_empty() { None } else { Some(c.to_owned()) }
+                if c.is_empty() {
+                    None
+                } else {
+                    Some(c.to_owned())
+                }
             },
         };
         build_revision_request_json(&self.selected_format, &draft)
@@ -761,9 +769,11 @@ pub fn render_artifact_workspace_panel(
                         && job.status == "running"
                         && ui.button("Cancel Job").clicked()
                     {
-                        telemetry.actions.push(ArtifactPanelAction::CancelActiveJob {
-                            job_id: job.job_id.clone(),
-                        });
+                        telemetry
+                            .actions
+                            .push(ArtifactPanelAction::CancelActiveJob {
+                                job_id: job.job_id.clone(),
+                            });
                     }
                 });
             });
@@ -792,7 +802,9 @@ pub fn render_artifact_workspace_panel(
                         ui.label(format!("fields: {}", err.fields.join(", ")));
                     }
                     if ui.button("Dismiss").clicked() {
-                        telemetry.actions.push(ArtifactPanelAction::ClearErrorDetail);
+                        telemetry
+                            .actions
+                            .push(ArtifactPanelAction::ClearErrorDetail);
                     }
                 });
             });
@@ -946,16 +958,20 @@ pub fn render_artifact_workspace_panel(
                             });
                     }
                     if ui.button(format!("Compare v{}", ver.version)).clicked() {
-                        telemetry.actions.push(ArtifactPanelAction::CompareVersions {
-                            base_artifact_id: active_id_str.to_owned(),
-                            other_artifact_id: ver.artifact_id.clone(),
-                        });
+                        telemetry
+                            .actions
+                            .push(ArtifactPanelAction::CompareVersions {
+                                base_artifact_id: active_id_str.to_owned(),
+                                other_artifact_id: ver.artifact_id.clone(),
+                            });
                     }
                     if ui.button(format!("Rollback to v{}", ver.version)).clicked() {
-                        telemetry.actions.push(ArtifactPanelAction::RollbackVersion {
-                            artifact_id: active_id_str.to_owned(),
-                            target_artifact_id: ver.artifact_id.clone(),
-                        });
+                        telemetry
+                            .actions
+                            .push(ArtifactPanelAction::RollbackVersion {
+                                artifact_id: active_id_str.to_owned(),
+                                target_artifact_id: ver.artifact_id.clone(),
+                            });
                     }
                 }
             });

@@ -1998,19 +1998,23 @@ mod tests {
 
     #[test]
     fn product_workspace_purge_clears_r12_artifact_state() {
-        let mut ws = ProductWorkspaceState::default();
-        ws.selected_artifact_id = Some("art-2".into());
-        ws.selected_artifact_preview = Some(ArtifactPreviewSnapshot {
-            artifact_id: "art-2".into(),
-            title: "deck.pptx".into(),
-            format: "pptx".into(),
-            mime_type: "application/vnd.openxmlformats-officedocument.presentationml.presentation".into(),
-            preview_kind: "structured_summary".into(),
-            content: "{}".into(),
-            download_url: Some("/v1/artifacts/generated/art-2/download".into()),
-            version: 2,
-            sha256: "a".repeat(64),
-        });
+        let mut ws = ProductWorkspaceState {
+            selected_artifact_id: Some("art-2".into()),
+            selected_artifact_preview: Some(ArtifactPreviewSnapshot {
+                artifact_id: "art-2".into(),
+                title: "deck.pptx".into(),
+                format: "pptx".into(),
+                mime_type:
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                        .into(),
+                preview_kind: "structured_summary".into(),
+                content: "{}".into(),
+                download_url: Some("/v1/artifacts/generated/art-2/download".into()),
+                version: 2,
+                sha256: "a".repeat(64),
+            }),
+            ..ProductWorkspaceState::default()
+        };
         ws.artifact_versions.push(ArtifactVersionItem {
             artifact_id: "art-1".into(),
             version: 1,

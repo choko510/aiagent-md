@@ -7,6 +7,7 @@ request body.
 """
 
 import asyncio
+import os
 import shutil
 import tempfile
 import threading
@@ -21,6 +22,7 @@ from aiagent_core.capability_gate import (
     require_capability,
 )
 from aiagent_core.evidence import CanonicalEvidenceStore
+from aiagent_core.privacy_storage import is_ephemeral_temp_path, resolve_privacy_storage_root
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_multimodal.blobstore import QuarantineBlobStore, load_key_ring_from_env
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
@@ -34,13 +36,61 @@ from aiagent_multimodal.service import MultimodalService, ServiceConfig
 from aiagent_multimodal.store import PostgresStore, Principal
 from aiagent_multimodal.vision_fallback import (
     DECISION_PROVIDER_UNAVAILABLE,
+    DEFAULT_VISION_CONSENT_SCOPE,
+    CropSpec,
     ModelGatewayVisionAdapter,
+    VisionConsent,
     VisionFallbackPolicy,
 )
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 _MAX_JSON = 16 * 1024
+
+
+def resolve_mmi_blob_root(
+    *,
+    profile: str,
+    blob_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve multimodal quarantine blob root using canonical shared storage rules (R16-10)."""
+    e = env if env is not None else os.environ
+    eff_profile = profile.strip().lower()
+    if blob_root is not None:
+        if eff_profile == "production" and is_ephemeral_temp_path(blob_root):
+            raise HTTPException(
+                503,
+                detail={
+                    "error": "STORAGE_UNCONFIGURED",
+                    "message": "MMI storage points to ephemeral temp space in production.",
+                },
+            )
+        return blob_root
+    configured = str(e.get("AIAGENT_MMI_BLOB_ROOT", "") or "").strip()
+    if configured:
+        cand = Path(configured).expanduser()
+        if eff_profile == "production" and is_ephemeral_temp_path(cand):
+            raise HTTPException(
+                503,
+                detail={
+                    "error": "STORAGE_UNCONFIGURED",
+                    "message": "AIAGENT_MMI_BLOB_ROOT points to ephemeral temp space in production.",
+                },
+            )
+        return cand.resolve()
+    shared_root = resolve_privacy_storage_root(e, profile=eff_profile, strict=False)
+    if shared_root is not None:
+        return (shared_root / "mmi").resolve()
+    if eff_profile == "production":
+        raise HTTPException(
+            503,
+            detail={
+                "error": "STORAGE_UNCONFIGURED",
+                "message": "MMI shared persistent storage is unconfigured in production.",
+            },
+        )
+    return Path(tempfile.gettempdir()) / "aiagent-mmi-quarantine"
 
 
 def _mmi_runtime_probe(eff_profile: str, _env: Mapping[str, str]) -> tuple[bool, str, tuple[str, ...]]:
@@ -68,6 +118,101 @@ async def production_gate(request: Request, call_next: Callable[[Request], Await
     return await call_next(request)
 
 
+def _parse_bbox(raw: Any, *, field_name: str) -> tuple[float, float, float, float]:
+    if not isinstance(raw, list) or len(raw) != 4:
+        raise HTTPException(422, detail={"error": f"INVALID_{field_name.upper()}"})
+    try:
+        vals = tuple(float(v) for v in raw)
+    except (TypeError, ValueError):
+        raise HTTPException(422, detail={"error": f"INVALID_{field_name.upper()}"}) from None
+    x0, y0, x1, y1 = vals
+    if any(v < 0.0 or v > 1.0 for v in vals) or x1 <= x0 or y1 <= y0:
+        raise HTTPException(422, detail={"error": f"INVALID_{field_name.upper()}"})
+    return (x0, y0, x1, y1)
+
+
+def _parse_redaction_boxes(raw: Any) -> tuple[tuple[float, float, float, float], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > 64:
+        raise HTTPException(422, detail={"error": "INVALID_VISION_REDACTION_BOXES"})
+    return tuple(_parse_bbox(item, field_name="VISION_REDACTION_BOXES") for item in raw)
+
+
+def _parse_vision_crops(raw: Any) -> list[CropSpec] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) > 16:
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CROPS"})
+    crops: list[CropSpec] = []
+    for idx, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(422, detail={"error": "INVALID_VISION_CROPS"})
+        crop_id = item.get("cropId") or f"crop:{idx}"
+        if not isinstance(crop_id, str) or not crop_id.strip() or len(crop_id) > 128:
+            raise HTTPException(422, detail={"error": "INVALID_VISION_CROPS"})
+        bbox = (
+            _parse_bbox(item["normalizedBbox"], field_name="VISION_CROPS")
+            if "normalizedBbox" in item and item["normalizedBbox"] is not None
+            else (0.0, 0.0, 1.0, 1.0)
+        )
+        redactions = _parse_redaction_boxes(item.get("redactedRegions"))
+        page1 = item.get("page1")
+        if page1 is not None and (type(page1) is not int or page1 < 1):
+            raise HTTPException(422, detail={"error": "INVALID_VISION_CROPS"})
+        crops.append(
+            CropSpec(
+                crop_id=crop_id.strip(),
+                normalized_bbox=bbox,
+                redacted_regions=redactions,
+                page1=page1,
+            )
+        )
+    return crops
+
+
+def _parse_vision_consent(raw: Any, principal: Principal, *, artifact_id: str | None = None) -> VisionConsent | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT"})
+    granted = raw.get("granted", False)
+    if type(granted) is not bool:
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT"})
+    token = raw.get("consentToken", "")
+    if not isinstance(token, str) or len(token) > 4096:
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT"})
+    raw_policies = raw.get("consentedRetentionPolicies", [])
+    if not isinstance(raw_policies, list) or any(not isinstance(x, str) or len(x) > 64 for x in raw_policies):
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT"})
+    provider_id = raw.get("providerId")
+    if provider_id is not None and (not isinstance(provider_id, str) or len(provider_id) > 128):
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT"})
+    scope = raw.get("scope", DEFAULT_VISION_CONSENT_SCOPE)
+    if not isinstance(scope, str) or not scope.strip() or len(scope) > 64:
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT"})
+    expires_at = raw.get("expiresAt")
+    if expires_at is not None and (not isinstance(expires_at, str) or len(expires_at) > 64):
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT"})
+    consent_id = raw.get("consentId")
+    if consent_id is not None and (not isinstance(consent_id, str) or len(consent_id) > 128):
+        raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT"})
+    # Always bind principal identity from authenticated scope, never from request body.
+    return VisionConsent(
+        granted=granted,
+        consent_token=token,
+        consented_retention_policies=tuple(raw_policies),
+        granted_by_user_id=principal.owner_user_id,
+        tenant_id=principal.tenant_id,
+        workspace_id=principal.workspace_id,
+        artifact_id=artifact_id,
+        provider_id=provider_id,
+        scope=scope.strip(),
+        expires_at=expires_at,
+        consent_id=consent_id,
+    )
+
+
 def build_router(
     get_db: Callable[[], Any],
     auth_scope: Callable[..., Any],
@@ -83,6 +228,7 @@ def build_router(
     router = APIRouter(prefix="/v1/multimodal", tags=["multimodal"])
     lock = threading.Lock()
     holder: dict[str, MultimodalService] = {}
+    job_vision_opts: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     def _external_vision_capability(*, allow_ready: bool) -> tuple[bool, dict[str, Any]]:
         eff_policy = vision_policy or (vision_gateway.policy if vision_gateway is not None else VisionFallbackPolicy())
@@ -91,16 +237,7 @@ def build_router(
         return vision_gateway.capability_metadata()
 
     def _root() -> Path:
-        if blob_root is not None:
-            return blob_root
-        import os
-
-        configured = os.environ.get("AIAGENT_MMI_BLOB_ROOT")
-        if configured:
-            return Path(configured)
-        if profile == "production":
-            raise HTTPException(503, detail={"error": "MMI_STORAGE_UNAVAILABLE"})
-        return Path(tempfile.gettempdir()) / "aiagent-mmi-quarantine"
+        return resolve_mmi_blob_root(profile=profile, blob_root=blob_root)
 
     def get_service() -> MultimodalService:
         try:
@@ -136,6 +273,18 @@ def build_router(
                         elif os.environ.get("AIAGENT_MMI_ALLOW_SUBPROCESS_JAIL", "1") == "1":
                             strict_linux = os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
                             chosen = SubprocessJailParserExecutor(strict_linux=strict_linux)
+                if profile == "production":
+                    if reason == "OK_ASR_WORKER_ONLY":
+                        if not isinstance(chosen, AsrWorkerOnlyParserExecutor):
+                            raise HTTPException(503, detail={"error": "NON_ISOLATED_EXECUTOR_REJECTED"})
+                    elif chosen is not None and (
+                        isinstance(chosen, InProcessParserExecutor)
+                        or (
+                            not isinstance(chosen, AsrWorkerOnlyParserExecutor)
+                            and getattr(chosen, "is_trusted_isolated_executor", False) is not True
+                        )
+                    ):
+                        raise HTTPException(503, detail={"error": "NON_ISOLATED_EXECUTOR_REJECTED"})
                 limits = MmiLimits()
                 keyring = load_key_ring_from_env(profile=profile)
                 blobs = QuarantineBlobStore(
@@ -159,7 +308,10 @@ def build_router(
                     limits=limits,
                     config=ServiceConfig(),
                     isolation_note=note,
-                    evidence_store=CanonicalEvidenceStore(db=db),
+                    evidence_store=CanonicalEvidenceStore(db=db, profile=profile),
+                    vision_gateway=vision_gateway,
+                    vision_policy=vision_policy,
+                    profile=profile,
                 )
             return holder["service"]
 
@@ -241,7 +393,19 @@ def build_router(
                         "localOcr": "tesseract" if shutil.which("tesseract") else "unavailable",
                         "encryptedAtRest": keyring is not None,
                         "supportedFormats": sorted(
-                            {"pdf", "png", "jpeg", "webp", "docx", "xlsx", "pptx", "csv", "txt", "md", *AUDIO_VIDEO_FORMATS}
+                            {
+                                "pdf",
+                                "png",
+                                "jpeg",
+                                "webp",
+                                "docx",
+                                "xlsx",
+                                "pptx",
+                                "csv",
+                                "txt",
+                                "md",
+                                *AUDIO_VIDEO_FORMATS,
+                            }
                         ),
                         "unsupportedFormats": _unsupported_formats,
                         "ocrVerificationPolicy": "unverified_without_independent_verification",
@@ -386,6 +550,10 @@ def build_router(
         locale = body.get("preferredLocale")
         if locale is not None and (not isinstance(locale, str) or len(locale) > 35):
             raise HTTPException(422, detail={"error": "INVALID_PREFERRED_LOCALE"})
+        allow_external_vision = _flag(body, "allowExternalVision")
+        vision_consent = _parse_vision_consent(body.get("visionConsent"), p, artifact_id=artifact_id)
+        vision_crops = _parse_vision_crops(body.get("visionCrops"))
+        vision_redaction_boxes = _parse_redaction_boxes(body.get("visionRedactionBoxes"))
         try:
             artifact = service.get_artifact(p, artifact_id)
             request_v1 = MmiRequestV1(
@@ -394,7 +562,7 @@ def build_router(
                 requested_fields=tuple(fields),
                 preferred_locale=locale,
                 allow_local_ocr=_flag(body, "allowLocalOcr"),
-                allow_external_vision=False,
+                allow_external_vision=allow_external_vision,
                 idempotency_key=_string(body, "idempotencyKey", max_len=256),
                 deadline_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
             )
@@ -405,6 +573,13 @@ def build_router(
                 request=request_v1,
                 idempotency_key=request_v1.idempotency_key,
             )
+            if vision_consent is not None or vision_crops is not None or vision_redaction_boxes:
+                with lock:
+                    job_vision_opts[(p.tenant_id, p.owner_user_id, job.id)] = {
+                        "vision_consent": vision_consent,
+                        "vision_crops": vision_crops,
+                        "vision_redaction_boxes": vision_redaction_boxes,
+                    }
         except MmiError as exc:
             raise _http(exc) from None
         except ValueError:
@@ -412,10 +587,26 @@ def build_router(
         return JSONResponse(await asyncio.to_thread(service.get_job, p, job.id), status_code=202)
 
     @router.post("/jobs/{job_id}/run")
-    async def run_job(job_id: str, p: P) -> JSONResponse:
+    async def run_job(job_id: str, request: Request, p: P) -> JSONResponse:
         service = get_service()
         if service.pipeline is None:
             raise HTTPException(503, detail={"error": "PARSER_ISOLATION_UNAVAILABLE"})
+        body = await _json(request)
+        with lock:
+            stashed = job_vision_opts.pop((p.tenant_id, p.owner_user_id, job_id), {})
+        vision_consent = (
+            _parse_vision_consent(body.get("visionConsent"), p)
+            if "visionConsent" in body
+            else stashed.get("vision_consent")
+        )
+        vision_crops = (
+            _parse_vision_crops(body.get("visionCrops")) if "visionCrops" in body else stashed.get("vision_crops")
+        )
+        vision_redaction_boxes = (
+            _parse_redaction_boxes(body.get("visionRedactionBoxes"))
+            if "visionRedactionBoxes" in body
+            else stashed.get("vision_redaction_boxes", ())
+        )
         lease = None
         if resource_governor is not None:
             try:
@@ -440,7 +631,14 @@ def build_router(
         try:
             # Parsing and verification are CPU/IO-bound synchronous code. Running them
             # directly in the event loop would stall every other request in this worker.
-            await asyncio.to_thread(service.run_job, p, job_id)
+            await asyncio.to_thread(
+                service.run_job,
+                p,
+                job_id,
+                vision_consent=vision_consent,
+                vision_crops=vision_crops,
+                vision_redaction_boxes=vision_redaction_boxes,
+            )
             return JSONResponse(await asyncio.to_thread(service.get_job, p, job_id))
         except MmiError as exc:
             raise _http(exc) from None

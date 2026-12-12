@@ -874,7 +874,10 @@ fn render_artifacts_subtab(ws: &ProductWorkspaceState) -> String {
             } else {
                 ""
             };
-            let controls = if !v.is_active && !current_aid.is_empty() && v.artifact_id != current_aid {
+            let controls = if !v.is_active
+                && !current_aid.is_empty()
+                && v.artifact_id != current_aid
+            {
                 format!(
                     "<button type=\"button\" class=\"v8-btn\" data-ws-action=\"artifact_preview\" data-target-id=\"{vid}\">表示</button>\
                      <button type=\"button\" class=\"v8-btn\" data-ws-action=\"artifact_compare\" data-target-id=\"{cur}\" data-extra=\"{vid}\">比較 (Compare)</button>\
@@ -965,7 +968,9 @@ fn render_artifacts_subtab(ws: &ProductWorkspaceState) -> String {
                 .as_deref()
                 .filter(|u| u.starts_with("/v1/artifacts/generated/"))
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("/v1/artifacts/generated/{}/download", prev.artifact_id));
+                .unwrap_or_else(|| {
+                    format!("/v1/artifacts/generated/{}/download", prev.artifact_id)
+                });
             format!(
                 "<div class=\"v8-artifact-image-preview\"><img src=\"{src}\" alt=\"{title}\" /></div>",
                 src = escape_html(&img_src),
@@ -980,7 +985,12 @@ fn render_artifacts_subtab(ws: &ProductWorkspaceState) -> String {
         let rev_plan_note = ws
             .last_revision_plan_summary
             .as_deref()
-            .map(|s| format!("<p class=\"v8-muted\" id=\"v8-artifact-revision-plan\">Last revision: {}</p>", escape_html(s)))
+            .map(|s| {
+                format!(
+                    "<p class=\"v8-muted\" id=\"v8-artifact-revision-plan\">Last revision: {}</p>",
+                    escape_html(s)
+                )
+            })
             .unwrap_or_default();
         format!(
             "<div class=\"v8-detail-card\" id=\"v8-artifact-preview-card\" data-artifact-id=\"{aid}\" data-artifact-format=\"{fmt}\">\
@@ -1018,7 +1028,9 @@ fn render_artifacts_subtab(ws: &ProductWorkspaceState) -> String {
             mime = escape_html(&prev.mime_type),
         )
     } else if !repair_html.is_empty() || !versions_html.is_empty() || !compare_html.is_empty() {
-        format!("<div class=\"v8-detail-card\" id=\"v8-artifact-detail-card\">{repair_html}{versions_html}{compare_html}</div>")
+        format!(
+            "<div class=\"v8-detail-card\" id=\"v8-artifact-detail-card\">{repair_html}{versions_html}{compare_html}</div>"
+        )
     } else {
         String::new()
     };
@@ -2370,8 +2382,10 @@ mod x_connector_ui_tests {
 
     #[test]
     fn r12_artifacts_subtab_renders_sandbox_iframe_composer_lineage_compare_repair_and_errors() {
-        let mut ws = ProductWorkspaceState::default();
-        ws.active_console_sub_tab = ConsoleSubTab::Artifacts;
+        let mut ws = ProductWorkspaceState {
+            active_console_sub_tab: ConsoleSubTab::Artifacts,
+            ..Default::default()
+        };
         ws.selected_artifact_id = Some("art-v2".into());
         ws.generated_artifacts.push(GeneratedArtifactItem {
             id: "art-v2".into(),
@@ -2384,19 +2398,19 @@ mod x_connector_ui_tests {
             byte_size: 2048,
             mime_type: "text/html".into(),
         });
-        ws.selected_artifact_preview = Some(
-            client_core::product_workspace::ArtifactPreviewSnapshot {
+        ws.selected_artifact_preview =
+            Some(client_core::product_workspace::ArtifactPreviewSnapshot {
                 artifact_id: "art-v2".into(),
                 title: "report.html".into(),
                 format: "html".into(),
                 mime_type: "text/html".into(),
                 preview_kind: "html_sandbox".into(),
-                content: "<html><body><h1>Report</h1><script>alert(1)</script></body></html>".into(),
+                content: "<html><body><h1>Report</h1><script>alert(1)</script></body></html>"
+                    .into(),
                 download_url: Some("/v1/artifacts/generated/art-v2/download".into()),
                 version: 2,
                 sha256: "abcdef1234567890".into(),
-            },
-        );
+            });
         ws.artifact_versions = vec![
             client_core::product_workspace::ArtifactVersionItem {
                 artifact_id: "art-v1".into(),
@@ -2437,8 +2451,8 @@ mod x_connector_ui_tests {
                 defects: vec![],
             },
         );
-        ws.selected_artifact_comparison = Some(
-            client_core::product_workspace::ArtifactComparisonSnapshot {
+        ws.selected_artifact_comparison =
+            Some(client_core::product_workspace::ArtifactComparisonSnapshot {
                 base_artifact_id: "art-v2".into(),
                 base_version: 2,
                 other_artifact_id: "art-v1".into(),
@@ -2455,8 +2469,7 @@ mod x_connector_ui_tests {
                 base_passed: true,
                 other_passed: true,
                 defect_count_delta: 0,
-            },
-        );
+            });
         ws.artifact_job_progress = Some(client_core::product_workspace::ArtifactJobProgress {
             job_id: Some("job-42".into()),
             operation: "revise".into(),

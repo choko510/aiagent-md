@@ -365,7 +365,9 @@ def _extract_pdf_text_chunks(raw: bytes) -> list[str]:
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 _MOJIBAKE_RE = re.compile(r"(?:\ufffd|ï¿½|Ã[\x80-\xbf]|ã[\x80-\xbf]{2}|â€[™œ”˜“]|æ—¥æœ¬)")
 _EXCEL_ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
-_FORMULA_SHEET_REF_RE = re.compile(r"(?:'([^']+)'|([A-Za-z0-9_\u3000-\u9FFF-]+))!(\$?[A-Z]{1,3}\$?[1-9][0-9]{0,5}(?::\$?[A-Z]{1,3}\$?[1-9][0-9]{0,5})?)")
+_FORMULA_SHEET_REF_RE = re.compile(
+    r"(?:'([^']+)'|([A-Za-z0-9_\u3000-\u9FFF-]+))!(\$?[A-Z]{1,3}\$?[1-9][0-9]{0,5}(?::\$?[A-Z]{1,3}\$?[1-9][0-9]{0,5})?)"
+)
 _FORMULA_RANGE_RE = re.compile(r"\$?([A-Z]{1,3})\$?([1-9][0-9]{0,5}):\$?([A-Z]{1,3})\$?([1-9][0-9]{0,5})")
 _SIMPLE_RANGE_RE = re.compile(
     r"^(?:(?:'([^']+)'|([A-Za-z0-9_\u3000-\u9FFF-]+))!)?\$?([A-Z]{1,3})\$?([1-9][0-9]{0,5})(?::\$?([A-Z]{1,3})\$?([1-9][0-9]{0,5}))?$"
@@ -414,7 +416,10 @@ def detect_visual_qa_capabilities() -> dict[str, Any]:
                 "structuralQa": True,
                 "visualRasterQa": False,
                 "tools": ["openpyxl", "formula-audit", "chart-ref-audit", "page-setup-audit"],
-                "limitations": ["spreadsheet formulas not evaluated in-process", "visual raster QA not applied to xlsx"],
+                "limitations": [
+                    "spreadsheet formulas not evaluated in-process",
+                    "visual raster QA not applied to xlsx",
+                ],
             },
             "png": {
                 "structuralQa": True,
@@ -435,6 +440,54 @@ def detect_visual_qa_capabilities() -> dict[str, Any]:
                 "limitations": ["static HTML inspected structurally without headless browser rendering"],
             },
         },
+    }
+
+
+def _visual_unverified_defect(fmt: ArtifactFormat, reason: str, detail_msg: str) -> InspectionDefectV1:
+    return InspectionDefectV1(
+        code="VISUAL_UNVERIFIED",
+        severity="warning",
+        location="document",
+        message=f"Visual QA unverified for {fmt}: {detail_msg}",
+        repairable=False,
+        details={
+            "visualQaStatus": "VISUAL_UNVERIFIED",
+            "visualQaPassed": False,
+            "reason": reason,
+        },
+    )
+
+
+def summarize_visual_qa_status(
+    *,
+    visual_qa_performed: bool,
+    defects: list[InspectionDefectV1] | list[dict[str, Any]],
+    structural_passed: bool,
+) -> dict[str, Any]:
+    """Compute honest visual QA status; NEVER claims visual_qa_passed=True when only structural QA ran."""
+    visual_defect_codes = {"VISUAL_BLANK_PAGE", "VISUAL_CLIPPING_OVERFLOW", "VISUAL_UNVERIFIED"}
+    has_visual_defect = False
+    for d in defects:
+        code = d.code if isinstance(d, InspectionDefectV1) else str(d.get("code") or "")
+        if code in visual_defect_codes:
+            has_visual_defect = True
+            break
+    if not visual_qa_performed:
+        status = "VISUAL_UNVERIFIED"
+        visual_passed = False
+    elif has_visual_defect:
+        status = "VISUAL_DEFECTS_DETECTED"
+        visual_passed = False
+    else:
+        status = "VERIFIED"
+        visual_passed = True
+    return {
+        "visualQaStatus": status,
+        "visual_qa_status": status,
+        "visualQaPassed": visual_passed,
+        "visual_qa_passed": visual_passed,
+        "visualQaPerformed": bool(visual_qa_performed),
+        "structuralQaPassed": bool(structural_passed),
     }
 
 
@@ -493,9 +546,7 @@ def _analyze_pil_image_metrics(img: Image.Image, *, page_label: str) -> tuple[di
             row_off = y * width
             border_pixels.extend(raw_pixels[row_off : row_off + margin])
             border_pixels.extend(raw_pixels[row_off + width - margin : row_off + width])
-    border_ink_ratio = (
-        sum(1 for px in border_pixels if px < 220) / max(1, len(border_pixels)) if border_pixels else 0.0
-    )
+    border_ink_ratio = sum(1 for px in border_pixels if px < 220) / max(1, len(border_pixels)) if border_pixels else 0.0
 
     defects: list[InspectionDefectV1] = []
     if whitespace_ratio > 0.9985 and std_dev < 1.5:
@@ -540,23 +591,41 @@ def _run_visual_raster_qa(
     """Render PDF/DOCX/PPTX to PNG pages in a temp dir via pdftoppm (+ soffice for Office) and run PIL QA."""
     caps = detect_visual_qa_capabilities()
     if caps["disabledByEnv"]:
-        reason = "PDF_PREVIEW_RENDERER_UNAVAILABLE" if fmt == "pdf" else "OFFICE_RASTER_PREVIEW_UNAVAILABLE"
-        return False, False, reason, None, [], ["VISUAL_QA_DISABLED_BY_ENV"]
+        if fmt in {"pdf", "docx", "pptx"}:
+            reason = "PDF_PREVIEW_RENDERER_UNAVAILABLE" if fmt == "pdf" else "OFFICE_RASTER_PREVIEW_UNAVAILABLE"
+            return (
+                False,
+                False,
+                reason,
+                None,
+                [_visual_unverified_defect(fmt, reason, "visual QA disabled by environment")],
+                ["VISUAL_QA_DISABLED_BY_ENV"],
+            )
+        return False, False, None, None, [], ["VISUAL_QA_DISABLED_BY_ENV"]
 
     pdftoppm_bin = shutil.which("pdftoppm")
     soffice_bin = shutil.which("soffice") or shutil.which("libreoffice")
 
     if fmt == "pdf":
         if not pdftoppm_bin:
-            return False, False, "PDF_PREVIEW_RENDERER_UNAVAILABLE", None, [], ["pdftoppm not installed"]
-    elif fmt in {"docx", "pptx"}:
-        if not pdftoppm_bin or not soffice_bin:
+            reason = "PDF_PREVIEW_RENDERER_UNAVAILABLE"
             return (
                 False,
                 False,
-                "OFFICE_RASTER_PREVIEW_UNAVAILABLE",
+                reason,
                 None,
-                [],
+                [_visual_unverified_defect(fmt, reason, "pdftoppm not installed")],
+                ["pdftoppm not installed"],
+            )
+    elif fmt in {"docx", "pptx"}:
+        if not pdftoppm_bin or not soffice_bin:
+            reason = "OFFICE_RASTER_PREVIEW_UNAVAILABLE"
+            return (
+                False,
+                False,
+                reason,
+                None,
+                [_visual_unverified_defect(fmt, reason, "soffice or pdftoppm not installed")],
                 ["soffice or pdftoppm not installed"],
             )
     else:
@@ -593,13 +662,15 @@ def _run_visual_raster_qa(
                 )
                 pdf_path = tmp / "input.pdf"
                 if conv.returncode != 0 or not pdf_path.is_file():
+                    reason = "OFFICE_RASTER_PREVIEW_UNAVAILABLE"
+                    msg = f"soffice conversion failed (rc={conv.returncode})"
                     return (
                         False,
                         False,
-                        "OFFICE_RASTER_PREVIEW_UNAVAILABLE",
+                        reason,
                         None,
-                        [],
-                        [f"soffice conversion failed (rc={conv.returncode})"],
+                        [_visual_unverified_defect(fmt, reason, msg)],
+                        [msg],
                     )
                 tool_label = "soffice+pdftoppm+PIL"
 
@@ -613,7 +684,8 @@ def _run_visual_raster_qa(
             pngs = sorted(tmp.glob("page-*.png"))
             if rast.returncode != 0 or not pngs:
                 reason = "PDF_PREVIEW_RENDERER_UNAVAILABLE" if fmt == "pdf" else "OFFICE_RASTER_PREVIEW_UNAVAILABLE"
-                return False, False, reason, None, [], [f"pdftoppm failed (rc={rast.returncode})"]
+                msg = f"pdftoppm failed (rc={rast.returncode})"
+                return False, False, reason, None, [_visual_unverified_defect(fmt, reason, msg)], [msg]
 
             page_metrics: list[dict[str, Any]] = []
             visual_defects: list[InspectionDefectV1] = []
@@ -633,7 +705,8 @@ def _run_visual_raster_qa(
             return True, True, None, metrics_summary, visual_defects, []
     except Exception as exc:
         reason = "PDF_PREVIEW_RENDERER_UNAVAILABLE" if fmt == "pdf" else "OFFICE_RASTER_PREVIEW_UNAVAILABLE"
-        return False, False, reason, None, [], [f"visual raster QA error: {type(exc).__name__}"]
+        msg = f"visual raster QA error: {type(exc).__name__}"
+        return False, False, reason, None, [_visual_unverified_defect(fmt, reason, msg)], [msg]
 
 
 def _inspect_docx(raw: bytes, plan: DocxPlanV1, *, font_status: str, warnings: list[str]) -> InspectionReportV1:
@@ -704,9 +777,10 @@ def _inspect_docx(raw: bytes, plan: DocxPlanV1, *, font_status: str, warnings: l
     defects.extend(vis_defects)
     rendered_pages = vis_metrics["renderedPages"] if vis_metrics else None
 
-    caps = detect_visual_qa_capabilities()["perFormat"]["docx"]
+    caps = dict(detect_visual_qa_capabilities()["perFormat"]["docx"])
     eff_limitations = list(limitations) or list(caps["limitations"])
     passed = not any(d.severity == "error" for d in defects)
+    caps.update(summarize_visual_qa_status(visual_qa_performed=vis_qa, defects=defects, structural_passed=passed))
 
     return InspectionReportV1(
         passed=passed,
@@ -844,7 +918,12 @@ def _inspect_xlsx(raw: bytes, plan: XlsxPlanV1, *, font_status: str, warnings: l
                                     )
                             # Validate range bounds (start <= end)
                             for rm in _FORMULA_RANGE_RE.finditer(val):
-                                c1, r1, c2, r2 = _col_to_num(rm.group(1)), int(rm.group(2)), _col_to_num(rm.group(3)), int(rm.group(4))
+                                c1, r1, c2, r2 = (
+                                    _col_to_num(rm.group(1)),
+                                    int(rm.group(2)),
+                                    _col_to_num(rm.group(3)),
+                                    int(rm.group(4)),
+                                )
                                 if c1 > c2 or r1 > r2:
                                     defects.append(
                                         InspectionDefectV1(
@@ -904,7 +983,10 @@ def _inspect_xlsx(raw: bytes, plan: XlsxPlanV1, *, font_status: str, warnings: l
                             repairable=False,
                         )
                     )
-                for rng_label, rng_str in (("categoriesRange", c_spec.categoriesRange), ("valuesRange", c_spec.valuesRange)):
+                for rng_label, rng_str in (
+                    ("categoriesRange", c_spec.categoriesRange),
+                    ("valuesRange", c_spec.valuesRange),
+                ):
                     rm = _SIMPLE_RANGE_RE.fullmatch(rng_str.strip())
                     if rm is None:
                         defects.append(
@@ -973,8 +1055,9 @@ def _inspect_xlsx(raw: bytes, plan: XlsxPlanV1, *, font_status: str, warnings: l
 
         defects.extend(_detect_cjk_garbling("\n".join(all_texts), "\n".join(expected_texts), location="workbook"))
 
-        caps = detect_visual_qa_capabilities()["perFormat"]["xlsx"]
+        caps = dict(detect_visual_qa_capabilities()["perFormat"]["xlsx"])
         passed = not any(d.severity == "error" for d in defects)
+        caps.update(summarize_visual_qa_status(visual_qa_performed=False, defects=defects, structural_passed=passed))
 
         return InspectionReportV1(
             passed=passed,
@@ -1177,9 +1260,10 @@ def _inspect_pptx(raw: bytes, plan: PptxPlanV1, *, font_status: str, warnings: l
     vis_avail, vis_qa, vis_reason, vis_metrics, vis_defects, limitations = _run_visual_raster_qa(raw, "pptx")
     defects.extend(vis_defects)
 
-    caps = detect_visual_qa_capabilities()["perFormat"]["pptx"]
+    caps = dict(detect_visual_qa_capabilities()["perFormat"]["pptx"])
     eff_limitations = list(limitations) or list(caps["limitations"])
     passed = not any(d.severity == "error" for d in defects)
+    caps.update(summarize_visual_qa_status(visual_qa_performed=vis_qa, defects=defects, structural_passed=passed))
 
     return InspectionReportV1(
         passed=passed,
@@ -1306,9 +1390,10 @@ def _inspect_pdf(raw: bytes, plan: PdfPlanV1, *, font_status: str, warnings: lis
     vis_avail, vis_qa, vis_reason, vis_metrics, vis_defects, limitations = _run_visual_raster_qa(raw, "pdf")
     defects.extend(vis_defects)
 
-    caps = detect_visual_qa_capabilities()["perFormat"]["pdf"]
+    caps = dict(detect_visual_qa_capabilities()["perFormat"]["pdf"])
     eff_limitations = list(limitations) or list(caps["limitations"])
     passed = not any(d.severity == "error" for d in defects)
+    caps.update(summarize_visual_qa_status(visual_qa_performed=vis_qa, defects=defects, structural_passed=passed))
 
     return InspectionReportV1(
         passed=passed,
@@ -1353,8 +1438,9 @@ def _inspect_png(raw: bytes, plan: ChartImagePlanV1, *, font_status: str, warnin
                 f"PNG dimensions {width}x{height} mismatch planned {plan.widthPx}x{plan.heightPx}",
             )
         metrics, vis_defects = _analyze_pil_image_metrics(img, page_label="image:1")
-    caps = detect_visual_qa_capabilities()["perFormat"]["png"]
+    caps = dict(detect_visual_qa_capabilities()["perFormat"]["png"])
     passed = not any(d.severity == "error" for d in vis_defects)
+    caps.update(summarize_visual_qa_status(visual_qa_performed=True, defects=vis_defects, structural_passed=passed))
     return InspectionReportV1(
         passed=passed,
         format="png",
@@ -1395,8 +1481,9 @@ def _inspect_svg(raw: bytes, plan: ChartImagePlanV1, *, font_status: str, warnin
     if not root.tag.endswith("svg"):
         raise ArtifactGenError("VERIFICATION_FAILED", "root element is not svg")
     defects = _detect_cjk_garbling(text, plan.title, location="svg:1")
-    caps = detect_visual_qa_capabilities()["perFormat"]["svg"]
+    caps = dict(detect_visual_qa_capabilities()["perFormat"]["svg"])
     passed = not any(d.severity == "error" for d in defects)
+    caps.update(summarize_visual_qa_status(visual_qa_performed=False, defects=defects, structural_passed=passed))
     return InspectionReportV1(
         passed=passed,
         format="svg",
@@ -1456,8 +1543,9 @@ def _inspect_html(raw: bytes, plan: HtmlPlanV1, *, font_status: str, warnings: l
                     )
                 )
     defects.extend(_detect_cjk_garbling(text, "\n".join(expected_texts), location="document"))
-    caps = detect_visual_qa_capabilities()["perFormat"]["html"]
+    caps = dict(detect_visual_qa_capabilities()["perFormat"]["html"])
     passed = not any(d.severity == "error" for d in defects)
+    caps.update(summarize_visual_qa_status(visual_qa_performed=False, defects=defects, structural_passed=passed))
     return InspectionReportV1(
         passed=passed,
         format="html",

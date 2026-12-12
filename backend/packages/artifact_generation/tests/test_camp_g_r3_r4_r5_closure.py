@@ -192,9 +192,7 @@ def test_r3_xlsx_formula_error_invalid_ref_chart_ref_and_print_layout() -> None:
     assert exc_corrupt.value.code == "VERIFICATION_FAILED"
 
 
-def test_r3_visual_raster_qa_active_and_unavailable_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_r3_visual_raster_qa_active_and_unavailable_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     svc = _make_service(tmp_path)
     owner = _principal("1")
     caps = detect_visual_qa_capabilities()
@@ -248,8 +246,7 @@ def test_r4_pptx_overflow_auto_repair_changes_bytes_fixes_defects_and_preserves_
 
     # Inject a real TEXT_OVERFLOW defect (10 bullets with numeric values and citations)
     bullets = [
-        f"項目{i}: 売上高 12,{300 + i}円 を達成し、自動化率 {80 + i}% を記録しました [ev-{i}]。"
-        for i in range(1, 11)
+        f"項目{i}: 売上高 12,{300 + i}円 を達成し、自動化率 {80 + i}% を記録しました [ev-{i}]。" for i in range(1, 11)
     ]
     res = svc.generate(
         owner,
@@ -281,9 +278,7 @@ def test_r4_pptx_overflow_auto_repair_changes_bytes_fixes_defects_and_preserves_
     _, raw = svc.download_artifact(owner, res["artifact"]["artifactId"])
     prs = pptx.Presentation(io.BytesIO(raw))
     assert len(prs.slides) > 2
-    all_slide_text = "\n".join(
-        sh.text_frame.text for sl in prs.slides for sh in sl.shapes if sh.has_text_frame
-    )
+    all_slide_text = "\n".join(sh.text_frame.text for sl in prs.slides for sh in sl.shapes if sh.has_text_frame)
     for i in range(1, 11):
         assert f"12,{300 + i}" in all_slide_text
         assert f"{80 + i}%" in all_slide_text
@@ -334,7 +329,9 @@ def test_r4_degraded_or_fidelity_violating_repair_candidate_is_rejected_and_roll
     assert "CONTENT_FIDELITY_VIOLATION" in rs["rejectedRevisions"][0]["reason"]
 
     # 2. Planner that increases defects (adds a blank slide while keeping overflow) -> rejected & rolled back
-    def _worsening_planner(fmt: Any, plan_dict: dict[str, Any], defects: list[dict[str, Any]], *, round_number: int = 1):
+    def _worsening_planner(
+        fmt: Any, plan_dict: dict[str, Any], defects: list[dict[str, Any]], *, round_number: int = 1
+    ):
         import copy
 
         mutated = copy.deepcopy(plan_dict)

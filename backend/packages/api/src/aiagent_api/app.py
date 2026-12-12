@@ -778,12 +778,32 @@ def create_app(
     app.include_router(build_idempotency_receipt_router(get_db, scope))
     app.include_router(build_asr_router(scope, container=asr_container))
 
+    resolved_multimodal_executor = multimodal_executor
+    if resolved_multimodal_executor is None:
+        from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
+        from aiagent_multimodal.limits import mmi_availability_decision
+        from aiagent_multimodal.pipeline import AsrWorkerOnlyParserExecutor
+
+        _mmi_profile = config.profile()
+        _mmi_ok, _mmi_reason = mmi_availability_decision(profile=_mmi_profile, require_worker_rpc_secret=False)
+        if _mmi_profile == "production":
+            if _mmi_ok and _mmi_reason == "OK_ISOLATED_PARSER":
+                resolved_multimodal_executor = SubprocessJailParserExecutor(
+                    strict_linux=os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
+                )
+            elif _mmi_ok and _mmi_reason == "OK_ASR_WORKER_ONLY":
+                resolved_multimodal_executor = AsrWorkerOnlyParserExecutor()
+        elif os.environ.get("AIAGENT_MMI_ALLOW_INPROCESS") != "1":
+            resolved_multimodal_executor = SubprocessJailParserExecutor(
+                strict_linux=os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
+            )
+
     app.include_router(
         build_router(
             get_db,
             scope,
             blob_root=multimodal_blob_root,
-            executor=multimodal_executor,
+            executor=resolved_multimodal_executor,
             profile=config.profile(),
             resource_governor=governor,
         )

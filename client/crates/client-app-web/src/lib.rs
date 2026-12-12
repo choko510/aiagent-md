@@ -5096,7 +5096,8 @@ mod wasm_entry {
                         job.cancellable = false;
                         job.progress_label = "キャンセルされました (Cancelled)".to_owned();
                     }
-                    ws.feedback_banner = Some("アーティファクト処理をキャンセルしました。".to_owned());
+                    ws.feedback_banner =
+                        Some("アーティファクト処理をキャンセルしました。".to_owned());
                 });
                 patch_dom();
                 return;
@@ -5132,13 +5133,14 @@ mod wasm_entry {
                 CONTROLLER.with(|c| {
                     let ws = &mut c.borrow_mut().state.workspace;
                     ws.artifact_error_detail = None;
-                    ws.artifact_job_progress = Some(client_core::product_workspace::ArtifactJobProgress {
-                        job_id: Some(target_id.clone()),
-                        operation: "rollback".to_owned(),
-                        status: "running".to_owned(),
-                        progress_label: "バージョンをロールバック中...".to_owned(),
-                        cancellable: true,
-                    });
+                    ws.artifact_job_progress =
+                        Some(client_core::product_workspace::ArtifactJobProgress {
+                            job_id: Some(target_id.clone()),
+                            operation: "rollback".to_owned(),
+                            status: "running".to_owned(),
+                            progress_label: "バージョンをロールバック中...".to_owned(),
+                            cancellable: true,
+                        });
                 });
                 patch_dom();
                 wasm_net::spawn_workspace_action(
@@ -6884,15 +6886,14 @@ mod wasm_entry {
                             CONTROLLER.with(|c| {
                                 let ws = &mut c.borrow_mut().state.workspace;
                                 ws.artifact_error_detail = None;
-                                ws.artifact_job_progress = Some(
-                                    client_core::product_workspace::ArtifactJobProgress {
+                                ws.artifact_job_progress =
+                                    Some(client_core::product_workspace::ArtifactJobProgress {
                                         job_id: None,
                                         operation: "generate".to_owned(),
                                         status: "running".to_owned(),
                                         progress_label: format!("Generating {kind}: {title}..."),
                                         cancellable: true,
-                                    },
-                                );
+                                    });
                             });
                             patch_dom();
                             let body = body_val.to_string();
@@ -6909,14 +6910,13 @@ mod wasm_entry {
                             CONTROLLER.with(|c| {
                                 let ws = &mut c.borrow_mut().state.workspace;
                                 ws.error_banner = Some(err.to_string());
-                                ws.artifact_error_detail = Some(
-                                    client_core::product_workspace::ArtifactErrorDetail {
+                                ws.artifact_error_detail =
+                                    Some(client_core::product_workspace::ArtifactErrorDetail {
                                         code: "INVALID_REQUEST".to_owned(),
                                         message: err.to_string(),
                                         retryable: false,
                                         fields: Vec::new(),
-                                    },
-                                );
+                                    });
                             });
                             patch_dom();
                         }
@@ -6953,7 +6953,11 @@ mod wasm_entry {
                         sheet_name: sheet_raw.trim().to_owned(),
                         cell_ref: {
                             let c = cell_raw.trim();
-                            if c.is_empty() { None } else { Some(c.to_owned()) }
+                            if c.is_empty() {
+                                None
+                            } else {
+                                Some(c.to_owned())
+                            }
                         },
                     },
                     _ => crate::workspace_contracts::ArtifactRevisionTarget::Full,
@@ -6994,15 +6998,14 @@ mod wasm_entry {
                         CONTROLLER.with(|c| {
                             let ws = &mut c.borrow_mut().state.workspace;
                             ws.artifact_error_detail = None;
-                            ws.artifact_job_progress = Some(
-                                client_core::product_workspace::ArtifactJobProgress {
+                            ws.artifact_job_progress =
+                                Some(client_core::product_workspace::ArtifactJobProgress {
                                     job_id: Some(aid.clone()),
                                     operation: "revise".to_owned(),
                                     status: "running".to_owned(),
                                     progress_label: format!("Revising artifact {aid}..."),
                                     cancellable: true,
-                                },
-                            );
+                                });
                         });
                         patch_dom();
                         wasm_net::spawn_workspace_json_post(
@@ -7021,14 +7024,13 @@ mod wasm_entry {
                         CONTROLLER.with(|c| {
                             let ws = &mut c.borrow_mut().state.workspace;
                             ws.error_banner = Some(err.to_string());
-                            ws.artifact_error_detail = Some(
-                                client_core::product_workspace::ArtifactErrorDetail {
+                            ws.artifact_error_detail =
+                                Some(client_core::product_workspace::ArtifactErrorDetail {
                                     code: "INVALID_REQUEST".to_owned(),
                                     message: err.to_string(),
                                     retryable: false,
                                     fields: Vec::new(),
-                                },
-                            );
+                                });
                         });
                         patch_dom();
                     }
