@@ -990,7 +990,8 @@ class ObservabilityMiddleware:
             attributes={"http.request.method": method},
         ) as span:
             traceparent_bytes = span.context.to_traceparent().encode("ascii")
-            tracestate_bytes = span.context.trace_state.encode("ascii") if span.context.trace_state else b""
+            safe_ts = "".join(ch for ch in span.context.trace_state if 0x20 <= ord(ch) <= 0x7E)[:512] if span.context.trace_state else ""
+            tracestate_bytes = safe_ts.encode("ascii") if safe_ts else b""
 
             async def send_wrapper(message: MutableMapping[str, Any]) -> None:
                 nonlocal status_code
@@ -1043,8 +1044,11 @@ def install_observability(
     mount_metrics: bool = True,
     metrics_path: str = "/metrics",
     metrics_auth_dependency: Callable[..., Any] | None = None,
+    configure: bool = True,
 ) -> None:
     """Install `ObservabilityMiddleware` and (optionally) `/metrics` on a FastAPI app."""
+    if configure:
+        configure_telemetry(service_name=service_name)
     app.add_middleware(
         ObservabilityMiddleware,
         service_name=service_name,

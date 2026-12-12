@@ -532,3 +532,32 @@ def test_metrics_token_file_auth_in_production(monkeypatch: pytest.MonkeyPatch, 
     resp = client.get("/metrics", headers={"Authorization": "Bearer file-mounted-secret-token"})
     assert resp.status_code == 200
     assert "aiagent_process_resident_memory_bytes" in resp.text
+
+
+def test_k1_rev_003_non_ascii_tracestate_does_not_500() -> None:
+    import asyncio
+
+    sent: list[dict[str, object]] = []
+
+    async def inner(scope: dict[str, object], receive: object, send: object) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})  # type: ignore[operator]
+        await send({"type": "http.response.body", "body": b"ok"})  # type: ignore[operator]
+
+    async def _send(msg: dict[str, object]) -> None:
+        sent.append(msg)
+
+    async def _recv() -> dict[str, object]:
+        return {"type": "http.request", "body": b""}
+
+    mw = telemetry.ObservabilityMiddleware(inner, service_name="test-api")
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/ping",
+        "headers": [
+            (b"traceparent", b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            (b"tracestate", b"vendor=h\xe9llo"),
+        ],
+    }
+    asyncio.run(mw(scope, _recv, _send))
+    assert any(m.get("status") == 200 for m in sent)

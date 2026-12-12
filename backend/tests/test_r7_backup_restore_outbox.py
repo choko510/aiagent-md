@@ -190,3 +190,24 @@ def test_compose_egress_and_checklist_reconciled() -> None:
     assert "aiagent_core.telemetry" in checklist
     assert "aiagent_core.metrics" in checklist
     assert "manifest.hmac" in checklist
+
+
+def test_k1_rev_002_and_005_hmac_strip_and_retired_k1_keyring(
+    pg, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    paths = _make_paths(tmp_path)
+    k2 = os.urandom(32)
+    bdir = tmp_path / "b_k2_only"
+
+    backup(paths, pg.owner, bdir, db_format="logical", keyring={"k2": k2}, active_key_id="k2")
+
+    # K1-REV-005: restore() with keyring that no longer contains default active_key_id="k1" must succeed on key lookup
+    # (fails only because target DB already has schema, NOT because k1 is missing)
+    with pytest.raises(OpsError, match="target database already contains schema"):
+        restore(paths, bdir, target_dsn=pg.owner, ack_isolated_target=True, keyring={"k2": k2})
+
+    # K1-REV-002: stripping manifest.hmac from an encrypted backup must be rejected
+    (bdir / "manifest.hmac").unlink()
+    with pytest.raises(OpsError, match="manifest.hmac missing"):
+        restore(paths, bdir, target_dsn=pg.owner, ack_isolated_target=True, keyring={"k2": k2})

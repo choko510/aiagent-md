@@ -3656,12 +3656,16 @@ def _load_backup_keyring(
     encryption_key: bytes | None = None,
     keyring: dict[str, bytes] | None = None,
     active_key_id: str = "k1",
+    require_active: bool = True,
 ) -> tuple[str | None, dict[str, bytes]]:
     """Resolve backup AEAD/HMAC keyring from explicit args or env (AIAGENT_BACKUP_KEYS / AIAGENT_BACKUP_KEY / _FILE)."""
     if keyring is not None:
-        if active_key_id not in keyring:
+        for k, v in keyring.items():
+            if len(v) != 32:
+                raise OpsError(f"backup key {k!r} must be exactly 32 bytes (AES-256)")
+        if require_active and active_key_id not in keyring:
             raise OpsError(f"active backup key id {active_key_id!r} not in keyring")
-        return active_key_id, dict(keyring)
+        return (active_key_id if active_key_id in keyring else next(iter(keyring), None)), dict(keyring)
     if encryption_key is not None:
         if len(encryption_key) != 32:
             raise OpsError("backup encryption_key must be exactly 32 bytes (AES-256)")
@@ -3903,10 +3907,17 @@ def restore(
         raise OpsError("restore refused: unexpected manifest plaintext secret flag")
 
     _, resolved_keyring = _load_backup_keyring(
-        encryption_key=encryption_key, keyring=keyring, active_key_id=active_key_id
+        encryption_key=encryption_key, keyring=keyring, active_key_id=active_key_id, require_active=False
     )
+    enc_meta = manifest.get("encryption")
+    is_prod = resolve_profile() == "production"
     manifest_hmac_path = backup_dir / "manifest.hmac"
     manifest_raw_bytes = manifest_path.read_bytes()
+    require_hmac = bool(enc_meta is not None or is_prod or resolved_keyring)
+    if require_hmac and not manifest_hmac_path.is_file():
+        raise OpsError("restore refused: manifest.hmac missing (required for encrypted/production backups)")
+    if (is_prod or resolved_keyring) and not isinstance(enc_meta, dict):
+        raise OpsError("restore refused: plaintext backup bundle rejected when encryption is required")
     if manifest_hmac_path.is_file():
         hmac_line = manifest_hmac_path.read_text(encoding="utf-8").strip()
         if ":" not in hmac_line:
@@ -3920,111 +3931,112 @@ def restore(
             raise OpsError("restore refused: manifest.hmac mismatch (tampered manifest or wrong key)")
 
     _temp_decrypt_dir: tempfile.TemporaryDirectory[str] | None = None
-    enc_meta = manifest.get("encryption")
-    if isinstance(enc_meta, dict):
-        enc_kid = str(enc_meta.get("keyId", ""))
-        dec_key = resolved_keyring.get(enc_kid)
-        if dec_key is None:
-            raise OpsError(f"restore refused: missing decryption key {enc_kid!r}")
-        enc_path = backup_dir / str(enc_meta["encryptedDumpFile"])
-        if not enc_path.is_file():
-            raise OpsError(f"restore refused: missing encrypted DB dump file {enc_path.name}")
-        if not hmac.compare_digest(_sha256_file(enc_path), str(enc_meta["encryptedDumpSha256"])):
-            raise OpsError("restore refused: encrypted DB dump checksum mismatch")
-        aad = f"aiagent-backup-v1:{manifest['backupId']}:{manifest['dbDumpFile']}:{enc_kid}".encode()
-        plaintext_dump = _backup_aead_decrypt(dec_key, enc_path.read_bytes(), aad)
-        _temp_decrypt_dir = tempfile.TemporaryDirectory(prefix="aiagent-restore-")
-        dump_path = Path(_temp_decrypt_dir.name) / str(manifest["dbDumpFile"])
-        dump_path.write_bytes(plaintext_dump)
-        if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
-            _temp_decrypt_dir.cleanup()
-            raise OpsError("restore refused: decrypted DB dump checksum mismatch")
-    else:
-        dump_path = backup_dir / str(manifest["dbDumpFile"])
-        if not dump_path.is_file():
-            raise OpsError(f"restore refused: missing DB dump file {dump_path.name}")
-        if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
-            raise OpsError("restore refused: DB dump checksum mismatch")
+    try:
+        if isinstance(enc_meta, dict):
+            enc_kid = str(enc_meta.get("keyId", ""))
+            dec_key = resolved_keyring.get(enc_kid)
+            if dec_key is None:
+                raise OpsError(f"restore refused: missing decryption key {enc_kid!r}")
+            enc_path = backup_dir / str(enc_meta["encryptedDumpFile"])
+            if not enc_path.is_file():
+                raise OpsError(f"restore refused: missing encrypted DB dump file {enc_path.name}")
+            if not hmac.compare_digest(_sha256_file(enc_path), str(enc_meta["encryptedDumpSha256"])):
+                raise OpsError("restore refused: encrypted DB dump checksum mismatch")
+            aad = f"aiagent-backup-v1:{manifest['backupId']}:{manifest['dbDumpFile']}:{enc_kid}".encode()
+            plaintext_dump = _backup_aead_decrypt(dec_key, enc_path.read_bytes(), aad)
+            _temp_decrypt_dir = tempfile.TemporaryDirectory(prefix="aiagent-restore-")
+            dump_path = Path(_temp_decrypt_dir.name) / str(manifest["dbDumpFile"])
+            dump_path.write_bytes(plaintext_dump)
+            if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
+                _temp_decrypt_dir.cleanup()
+                raise OpsError("restore refused: decrypted DB dump checksum mismatch")
+        else:
+            dump_path = backup_dir / str(manifest["dbDumpFile"])
+            if not dump_path.is_file():
+                raise OpsError(f"restore refused: missing DB dump file {dump_path.name}")
+            if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
+                raise OpsError("restore refused: DB dump checksum mismatch")
 
-    for item in manifest.get("artifacts", []):
-        art_file = backup_dir / str(item["bundlePath"])
-        if not art_file.is_file():
-            raise OpsError(f"restore refused: missing artifact {item['bundlePath']}")
-        if not hmac.compare_digest(_sha256_file(art_file), str(item["sha256"])):
-            raise OpsError(f"restore refused: artifact checksum mismatch for {item['bundlePath']}")
-
-    # Refuse restoring directly over a live non-empty database unless it is empty/freshly created.
-    with connect(target_dsn) as c:
-        has_agent = c.execute("SELECT to_regclass('agent.tenants') AS t").fetchone()["t"] is not None  # type: ignore[index]
-        if has_agent:
-            raise OpsError("restore refused: target database already contains schema; restore into a fresh isolated DB")
-
-    if artifact_restore_dir is not None:
-        if artifact_restore_dir.exists() and any(artifact_restore_dir.iterdir()):
-            raise OpsError(f"restore refused: artifact target directory is not empty: {artifact_restore_dir}")
-        artifact_restore_dir.mkdir(parents=True, exist_ok=True)
         for item in manifest.get("artifacts", []):
-            src = backup_dir / str(item["bundlePath"])
-            dest = artifact_restore_dir / str(item["label"]) / str(item["relativePath"])
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
-            if not hmac.compare_digest(_sha256_file(dest), str(item["sha256"])):
-                raise OpsError(f"restore verification failed on restored artifact {item['relativePath']}")
+            art_file = backup_dir / str(item["bundlePath"])
+            if not art_file.is_file():
+                raise OpsError(f"restore refused: missing artifact {item['bundlePath']}")
+            if not hmac.compare_digest(_sha256_file(art_file), str(item["sha256"])):
+                raise OpsError(f"restore refused: artifact checksum mismatch for {item['bundlePath']}")
 
-    fmt = manifest.get("dbDumpFormat")
-    if fmt == "pg_custom":
-        pg_restore_bin = shutil.which("pg_restore")
-        if not pg_restore_bin:
-            raise OpsError("pg_restore binary not found for pg_custom dump")
-        pg_env = _pg_env_from_dsn(target_dsn)
-        res = _run_cmd(
-            [
-                pg_restore_bin,
-                "--clean",
-                "--if-exists",
-                "--no-owner",
-                "--no-privileges",
-                "-d",
-                pg_env["PGDATABASE"],
-                str(dump_path),
-            ],
-            env=pg_env,
-            timeout=600,
-        )
-        if res.returncode != 0:
-            raise OpsError(f"pg_restore failed (rc={res.returncode}): {res.stderr.strip()}")
-    elif fmt == "logical-json-v1":
-        _logical_restore_db(target_dsn, dump_path)
-    else:
-        raise OpsError(f"unsupported backup dump format: {fmt!r}")
+        # Refuse restoring directly over a live non-empty database unless it is empty/freshly created.
+        with connect(target_dsn) as c:
+            has_agent = c.execute("SELECT to_regclass('agent.tenants') AS t").fetchone()["t"] is not None  # type: ignore[index]
+            if has_agent:
+                raise OpsError("restore refused: target database already contains schema; restore into a fresh isolated DB")
 
-    quarantine = admin.quarantine_after_restore(target_dsn)
-    with connect(target_dsn) as c:
-        migrate.check_compatible(c, writer=True)
-        unknown_effects = c.execute(
-            "SELECT count(*) AS n FROM agent.side_effect_records WHERE outcome_code = 'UNKNOWN'"
-        ).fetchone()
-        unknown_cnt = int(unknown_effects["n"]) if unknown_effects else 0
+        if artifact_restore_dir is not None:
+            if artifact_restore_dir.exists() and any(artifact_restore_dir.iterdir()):
+                raise OpsError(f"restore refused: artifact target directory is not empty: {artifact_restore_dir}")
+            artifact_restore_dir.mkdir(parents=True, exist_ok=True)
+            for item in manifest.get("artifacts", []):
+                src = backup_dir / str(item["bundlePath"])
+                dest = artifact_restore_dir / str(item["label"]) / str(item["relativePath"])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+                if not hmac.compare_digest(_sha256_file(dest), str(item["sha256"])):
+                    raise OpsError(f"restore verification failed on restored artifact {item['relativePath']}")
 
-    report = {
-        "kind": "ops_restore",
-        "backupId": manifest["backupId"],
-        "restoreSucceeded": True,
-        "quarantined": True,
-        "dispatchPaused": True,
-        "incarnation": quarantine["incarnation"],
-        "quarantineDetails": quarantine,
-        "unknownEffectsCount": unknown_cnt,
-        "targetDatabase": redact_dsn(target_dsn),
-        "nextStep": (
-            "Reconcile UNKNOWN side effects and run `aiagent-admin memory-reconcile` before `aiagent-admin adopt-runs`."
-        ),
-    }
-    if _temp_decrypt_dir is not None:
-        _temp_decrypt_dir.cleanup()
-    _record_ops_audit(paths, "restore", report)
-    assert_secret_free_payload(report)
-    return report
+        fmt = manifest.get("dbDumpFormat")
+        if fmt == "pg_custom":
+            pg_restore_bin = shutil.which("pg_restore")
+            if not pg_restore_bin:
+                raise OpsError("pg_restore binary not found for pg_custom dump")
+            pg_env = _pg_env_from_dsn(target_dsn)
+            res = _run_cmd(
+                [
+                    pg_restore_bin,
+                    "--clean",
+                    "--if-exists",
+                    "--no-owner",
+                    "--no-privileges",
+                    "-d",
+                    pg_env["PGDATABASE"],
+                    str(dump_path),
+                ],
+                env=pg_env,
+                timeout=600,
+            )
+            if res.returncode != 0:
+                raise OpsError(f"pg_restore failed (rc={res.returncode}): {res.stderr.strip()}")
+        elif fmt == "logical-json-v1":
+            _logical_restore_db(target_dsn, dump_path)
+        else:
+            raise OpsError(f"unsupported backup dump format: {fmt!r}")
+
+        quarantine = admin.quarantine_after_restore(target_dsn)
+        with connect(target_dsn) as c:
+            migrate.check_compatible(c, writer=True)
+            unknown_effects = c.execute(
+                "SELECT count(*) AS n FROM agent.side_effect_records WHERE outcome_code = 'UNKNOWN'"
+            ).fetchone()
+            unknown_cnt = int(unknown_effects["n"]) if unknown_effects else 0
+
+        report = {
+            "kind": "ops_restore",
+            "backupId": manifest["backupId"],
+            "restoreSucceeded": True,
+            "quarantined": True,
+            "dispatchPaused": True,
+            "incarnation": quarantine["incarnation"],
+            "quarantineDetails": quarantine,
+            "unknownEffectsCount": unknown_cnt,
+            "targetDatabase": redact_dsn(target_dsn),
+            "nextStep": (
+                "Reconcile UNKNOWN side effects and run `aiagent-admin memory-reconcile` before `aiagent-admin adopt-runs`."
+            ),
+        }
+        _record_ops_audit(paths, "restore", report)
+        assert_secret_free_payload(report)
+        return report
+    finally:
+        if _temp_decrypt_dir is not None:
+            _temp_decrypt_dir.cleanup()
 
 
 # ------------------------------------------------------------------ R2-08 Attestation Renewal, Restart & Update Lifecycle
