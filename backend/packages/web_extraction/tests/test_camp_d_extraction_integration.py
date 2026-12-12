@@ -163,7 +163,11 @@ class _FakePgDb:
             if q.startswith("SELECT * FROM agent.web_extraction_jobs"):
                 tenant_id, jid, owner_uid, ws_id = params
                 found_job = self._db.jobs.get((str(tenant_id), str(jid)))
-                if found_job is not None and found_job["owner_user_id"] == owner_uid and found_job["workspace_id"] == ws_id:
+                if (
+                    found_job is not None
+                    and found_job["owner_user_id"] == owner_uid
+                    and found_job["workspace_id"] == ws_id
+                ):
                     return _FakeCursor([found_job])
                 return _FakeCursor([])
 
@@ -171,14 +175,22 @@ class _FakePgDb:
                 if len(params) == 4:
                     tenant_id, jid, owner_uid, ws_id = params
                     found_run = self._db.jobs.get((str(tenant_id), str(jid)))
-                    if found_run is not None and found_run["owner_user_id"] == owner_uid and found_run["workspace_id"] == ws_id:
+                    if (
+                        found_run is not None
+                        and found_run["owner_user_id"] == owner_uid
+                        and found_run["workspace_id"] == ws_id
+                    ):
                         found_run["status"] = "RUNNING"
                         found_run["updated_at"] = datetime.now(UTC)
                         return _FakeCursor([found_run], rowcount=1)
                     return _FakeCursor([])
                 status_val, err_code, res_json, tenant_id, jid, owner_uid, ws_id = params
                 found_fin = self._db.jobs.get((str(tenant_id), str(jid)))
-                if found_fin is not None and found_fin["owner_user_id"] == owner_uid and found_fin["workspace_id"] == ws_id:
+                if (
+                    found_fin is not None
+                    and found_fin["owner_user_id"] == owner_uid
+                    and found_fin["workspace_id"] == ws_id
+                ):
                     found_fin["status"] = status_val
                     found_fin["error_code"] = err_code
                     found_fin["result_json"] = getattr(res_json, "obj", res_json)
@@ -245,9 +257,7 @@ def test_production_gate_fails_closed_when_prerequisites_missing(tmp_path: Path)
     assert "sentinel_egress_proxy" in unmet
 
     # Flag enabled only -> still fails closed with exact unmet gates
-    ok2, reason2, unmet2 = evaluate_web_extraction_production_gates(
-        env={"AIAGENT_WEB_EXTRACTION_ENABLED": "1"}
-    )
+    ok2, reason2, unmet2 = evaluate_web_extraction_production_gates(env={"AIAGENT_WEB_EXTRACTION_ENABLED": "1"})
     assert ok2 is False
     assert reason2 == "WEB_EXTRACTION_PRODUCTION_DISABLED"
     assert unmet2 == ("artifact_encryption_key_ring", "sentinel_egress_proxy")
@@ -520,9 +530,7 @@ def test_large_content_bounded_truncation_sets_truncated_bounded_quality_state()
     svc = WebExtractionService()
     owner = _owner()
     # Build large HTML payload exceeding max_raw_bytes, max_text_chars, and max_tables
-    tables_html = "".join(
-        f"<table><tr><th>H{i}</th></tr><tr><td>Row {i} value</td></tr></table>" for i in range(6)
-    )
+    tables_html = "".join(f"<table><tr><th>H{i}</th></tr><tr><td>Row {i} value</td></tr></table>" for i in range(6))
     body_text = "<p>" + ("Long product specification sentence. " * 250) + "</p>"
     huge_html = f"<html><body><h1>Large Catalog</h1>{body_text}{tables_html}</body></html>".encode()
 

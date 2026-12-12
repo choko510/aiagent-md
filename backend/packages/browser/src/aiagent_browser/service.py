@@ -1165,7 +1165,11 @@ class BrowserSessionService:
 
         if act in ("wait", "wait_selector"):
             entry = await self._operation(session_id, authority, "wait")
-            cond = "selector" if (act == "wait_selector" or target is not None) else str(step.params.get("condition") or "timeout")
+            cond = (
+                "selector"
+                if (act == "wait_selector" or target is not None)
+                else str(step.params.get("condition") or "timeout")
+            )
             async with entry.lock:
                 await self._operation(session_id, authority, "wait")
                 st = await worker.wait(session_id, condition=cond, target=target, timeout_ms=timeout_ms)
@@ -1235,7 +1239,11 @@ class BrowserSessionService:
         async def _auth_approval(_fence: RunSessionFence, step: RecordedBrowserStep) -> bool:
             if self._approval is None:
                 return False
-            target = BrowserTarget(step.kind, step.selector, step.role_name) if step.selector.strip() else BrowserTarget("css", "body")
+            target = (
+                BrowserTarget(step.kind, step.selector, step.role_name)
+                if step.selector.strip()
+                else BrowserTarget("css", "body")
+            )
             try:
                 await self._approval.approve(authority, session_id, target)
                 return True

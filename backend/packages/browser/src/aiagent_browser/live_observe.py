@@ -55,6 +55,65 @@ def _read_hex_rpc_key(env: Mapping[str, str], base_var: str) -> bytes | None:
     return key_bytes if len(key_bytes) >= 32 else None
 
 
+def verify_browser_isolation_attestation(
+    env: Mapping[str, str],
+    *,
+    require_attestation: bool = False,
+) -> tuple[bool, tuple[str, ...]]:
+    """Verify CAMP-K signed Docker isolation attestation when configured or required (R16-06)."""
+    att_path_raw = (
+        env.get("AIAGENT_BROWSER_ISOLATION_ATTESTATION_FILE") or env.get("AIAGENT_DOCKER_ATTESTATION_FILE") or ""
+    ).strip()
+    must_verify = (
+        require_attestation
+        or bool(att_path_raw)
+        or (env.get("AIAGENT_BROWSER_REQUIRE_ISOLATION_ATTESTATION") or "").strip().lower() in _TRUTHY_VALUES
+        or (env.get("AIAGENT_REQUIRE_DOCKER_ATTESTATION") or "").strip().lower() in _TRUTHY_VALUES
+    )
+    if not must_verify:
+        return True, ()
+    if not att_path_raw:
+        return False, ("isolation_attestation_missing",)
+    att_path = Path(att_path_raw)
+    if not att_path.is_file():
+        return False, ("isolation_attestation_file_missing",)
+    try:
+        import json
+
+        att_doc = json.loads(att_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, ("isolation_attestation_invalid_json",)
+    if not isinstance(att_doc, dict):
+        return False, ("isolation_attestation_invalid_format",)
+    try:
+        from aiagent_core.docker_attestation import (
+            AttestationPhase,
+            load_attestation_hmac_key,
+            load_attestation_verify_key,
+            validate_docker_attestation,
+        )
+    except Exception:
+        return False, ("isolation_attestation_verifier_unavailable",)
+
+    verify_key = load_attestation_verify_key(env) or load_attestation_hmac_key(env)
+    if verify_key is None:
+        return False, ("isolation_attestation_verify_key_missing",)
+
+    ok, failures = validate_docker_attestation(
+        att_doc,
+        hmac_key=verify_key,
+        require_signature=True,
+        expected_phase=AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+        expected_deployment_identity=(env.get("AIAGENT_DEPLOYMENT_IDENTITY") or "").strip() or None,
+        expected_compose_project=(env.get("AIAGENT_COMPOSE_PROJECT") or "").strip() or None,
+        expected_effective_compose_sha256=(env.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256") or "").strip() or None,
+        expected_engine_identity=(env.get("AIAGENT_ENGINE_IDENTITY") or "").strip() or None,
+    )
+    if not ok:
+        return False, tuple(failures)
+    return True, ()
+
+
 def _is_valid_egress_proxy(raw_proxy: str) -> bool:
     cleaned = raw_proxy.strip()
     if not cleaned:
@@ -93,6 +152,10 @@ def evaluate_browser_live_observe_production_gates(
     raw_sandbox = (eff_env.get("AIAGENT_BROWSER_SANDBOX_ENFORCED") or "").strip().lower()
     if raw_sandbox in _FALSY_VALUES:
         unmet.append("browser_sandbox_enforced")
+
+    att_ok, att_failures = verify_browser_isolation_attestation(eff_env)
+    if not att_ok:
+        unmet.extend(att_failures)
 
     raw_proxy = eff_env.get("AIAGENT_EGRESS_PROXY") or ""
     if not _is_valid_egress_proxy(raw_proxy):
@@ -136,9 +199,7 @@ def browser_live_observe_availability_decision(
     return True, "OK"
 
 
-def browser_live_observe_enabled(
-    *, profile: str | None = None, env: Mapping[str, str] | None = None
-) -> bool:
+def browser_live_observe_enabled(*, profile: str | None = None, env: Mapping[str, str] | None = None) -> bool:
     """Default-off feature flag for Browser Live Observation."""
     return browser_live_observe_availability_decision(profile=profile, env=env)[0]
 

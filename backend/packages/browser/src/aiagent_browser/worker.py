@@ -404,7 +404,8 @@ class PlaywrightBrowserWorker:
                 return
             await route.continue_()
 
-        await context.unroute("**/*")
+        if hasattr(context, "unroute"):
+            await context.unroute("**/*")
         await context.route("**/*", _egress_route)
 
     async def start(
@@ -972,12 +973,7 @@ class PlaywrightBrowserWorker:
         timeout_ms: int = 3000,
         tab_id: str | None = None,
     ) -> str:
-        if (
-            not isinstance(key, str)
-            or not key.strip()
-            or len(key) > 64
-            or any(c in key for c in ("\r", "\n", "\0"))
-        ):
+        if not isinstance(key, str) or not key.strip() or len(key) > 64 or any(c in key for c in ("\r", "\n", "\0")):
             raise BrowserError("INVALID_KEY")
         clamped = clamp_action_timeout("press", timeout_ms)
         async with self._lock:
@@ -1475,8 +1471,10 @@ class PlaywrightBrowserWorker:
         async with self._lock:
             tenant_id, user_id, task_id = self._session_scopes.get(session_id, ("default", "default", "default"))
             prev_obj = self._pages.get(session_id)
-            effective_policy = network_policy if network_policy is not None else (
-                prev_obj.network_policy if prev_obj is not None else None
+            effective_policy = (
+                network_policy
+                if network_policy is not None
+                else (prev_obj.network_policy if prev_obj is not None else None)
             )
             await self._close_locked(session_id, shutdown_if_idle=False)
         await self.start(
@@ -1771,6 +1769,101 @@ class PlaywrightBrowserWorker:
         self._lifecycle.close_session(session_id)
         if shutdown_if_idle and self._auto_shutdown_when_idle and not self._pages:
             await self._shutdown_browser()
+
+    async def apply_takeover_input(
+        self,
+        session_id: str,
+        event: Any,
+        *,
+        timeout_ms: int = 8_000,
+    ) -> dict[str, Any]:
+        """Execute a human takeover input event directly inside the real Playwright BrowserContext and await completion (R16-05)."""
+        clamped = max(500, min(int(timeout_ms), 12_000))
+        async with self._lock:
+            obj = self._pages.get(session_id)
+            if obj is None or self._browser is None or not self._browser.is_connected():
+                raise BrowserError("BROWSER_CRASHED")
+            tab = self._tab(session_id, None)
+            page = tab.page
+            kind = str(getattr(event, "kind", "") or "").strip().lower()
+            try:
+                if kind == "click":
+                    selector = getattr(event, "selector", None)
+                    x = getattr(event, "x", None)
+                    y = getattr(event, "y", None)
+                    if selector:
+                        await page.locator(str(selector)).first.click(timeout=clamped)
+                    elif x is not None and y is not None:
+                        await page.mouse.click(float(x), float(y))
+                    else:
+                        raise BrowserError("INVALID_TAKEOVER_INPUT")
+                elif kind == "type":
+                    text = getattr(event, "text", None)
+                    if text is None:
+                        raise BrowserError("INVALID_TAKEOVER_INPUT")
+                    selector = getattr(event, "selector", None)
+                    if selector:
+                        await page.locator(str(selector)).first.fill(str(text), timeout=clamped)
+                    else:
+                        await page.keyboard.insert_text(str(text))
+                elif kind == "key":
+                    key = getattr(event, "key", None)
+                    if not key:
+                        raise BrowserError("INVALID_TAKEOVER_INPUT")
+                    selector = getattr(event, "selector", None)
+                    if selector:
+                        await page.locator(str(selector)).first.press(str(key), timeout=clamped)
+                    else:
+                        await page.keyboard.press(str(key))
+                elif kind == "scroll":
+                    dx = int(getattr(event, "delta_x", 0) or 0)
+                    dy = int(getattr(event, "delta_y", 0) or 0)
+                    await page.mouse.wheel(dx, dy)
+                elif kind == "navigate":
+                    url = str(getattr(event, "url", "") or "").strip()
+                    if not url:
+                        raise BrowserError("INVALID_TAKEOVER_INPUT")
+                    allowed, reason = obj.network_policy.is_url_allowed(url)
+                    if not allowed:
+                        self._record_blocked(obj.blocked_requests, f"takeover_nav:{reason}", "document")
+                        raise BrowserError("EGRESS_DENIED")
+                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=clamped)
+                    if resp is not None and resp.headers.get("x-aiagent-egress-denied") == "1":
+                        raise BrowserError("EGRESS_DENIED")
+                    final_url = str(page.url or "")
+                    if final_url and final_url != "about:blank":
+                        final_ok, final_reason = obj.network_policy.is_url_allowed(final_url)
+                        if not final_ok:
+                            self._record_blocked(obj.blocked_requests, f"takeover_redirect:{final_reason}", "document")
+                            raise BrowserError("EGRESS_DENIED")
+                    tab.logical_url = final_url or url
+                elif kind == "submit":
+                    selector = getattr(event, "selector", None)
+                    if selector:
+                        await page.locator(str(selector)).first.click(timeout=clamped)
+                    else:
+                        await page.keyboard.press("Enter")
+                else:
+                    raise BrowserError("UNSUPPORTED_TAKEOVER_INPUT")
+                tab.page_generation += 1
+                title = ""
+                with contextlib.suppress(Exception):
+                    title = str(await page.title())[:120]
+                return {
+                    "applied": True,
+                    "executed": True,
+                    "kind": kind,
+                    "tabId": tab.tab_id,
+                    "pageGeneration": tab.page_generation,
+                    "title": title,
+                    "safeOrigin": safe_origin_of(str(page.url or tab.logical_url or "")),
+                }
+            except BrowserError:
+                raise
+            except Exception as exc:
+                raise self._classify_error(
+                    session_id, exc, timeout_code="ACTION_TIMEOUT", default_code="ACTION_FAILED"
+                ) from exc
 
     async def close(self, session_id: str) -> None:
         async with self._lock:

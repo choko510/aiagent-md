@@ -240,11 +240,7 @@ class _FakeLearnedActionsPgConn:
             only_active = "ACTIVE = TRUE" in norm
             matched: list[dict[str, Any]] = []
             for r in reversed(self.rows):
-                if (
-                    r["tenant_id"] == tenant_id
-                    and r["owner_user_id"] == owner_id
-                    and r["workspace_id"] == workspace_id
-                ):
+                if r["tenant_id"] == tenant_id and r["owner_user_id"] == owner_id and r["workspace_id"] == workspace_id:
                     if only_active and not r["active"]:
                         continue
                     if origin_filter is not None and r["origin"] != origin_filter:
@@ -353,7 +349,9 @@ class _NoopRedactor:
         return text
 
 
-def _make_authority(*, lease_epoch: str = "1", owner_user_id: str = "11111111-1111-7111-8111-111111111111") -> Authority:
+def _make_authority(
+    *, lease_epoch: str = "1", owner_user_id: str = "11111111-1111-7111-8111-111111111111"
+) -> Authority:
     return Authority(
         tenant_id="00000000-0000-7000-8000-000000000001",
         owner_user_id=owner_user_id,
@@ -912,7 +910,12 @@ async def test_r11_browser_session_executor_wiring_end_to_end(
             workspace_id=wid,
             intent="executor_filter",
             steps=[
-                {"action": "fill", "kind": "test_id", "selector": "filter-input", "params": {"value": "gadgets", "allowLiteralValue": True}},
+                {
+                    "action": "fill",
+                    "kind": "test_id",
+                    "selector": "filter-input",
+                    "params": {"value": "gadgets", "allowLiteralValue": True},
+                },
                 {"action": "select", "kind": "test_id", "selector": "category-select", "params": {"value": "starter"}},
                 {"action": "click", "kind": "test_id", "selector": "apply-btn"},
             ],

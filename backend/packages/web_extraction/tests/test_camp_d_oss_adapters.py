@@ -117,7 +117,7 @@ def test_r6_adaptive_dom_matcher_rejects_removed_element_no_false_positive() -> 
 
 def test_r6_real_dom_extraction_benchmark_metrics_and_deprecation() -> None:
     metrics = ScraplingAdapter.evaluate_on_dom_fixtures(iterations=50)
-    print('BENCHMARK_METRICS:', json.dumps(metrics.__dict__, ensure_ascii=False))
+    print("BENCHMARK_METRICS:", json.dumps(metrics.__dict__, ensure_ascii=False))
     assert metrics.cases_evaluated == 3
     assert metrics.total_fields == 10
     assert metrics.static_v1_matched == 11
@@ -258,7 +258,9 @@ class _MockLightpandaCdpServer:
 
             if headers.get("upgrade", "").lower() == "websocket":
                 ws_key = headers["sec-websocket-key"]
-                accept = base64.b64encode(hashlib.sha1((ws_key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()).decode("ascii")
+                accept = base64.b64encode(
+                    hashlib.sha1((ws_key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()
+                ).decode("ascii")
                 writer.write(
                     (
                         "HTTP/1.1 101 Switching Protocols\r\n"

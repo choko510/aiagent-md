@@ -348,7 +348,7 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         "mock_search": search_exec,
         "http_fetch": HttpFetchExecutor(proxy=proxy_url, allow_private_addrs=allow_priv),
     }
-    bf = browser_from_env(db)
+    bf = browser_from_env(db, search_executor=search_exec)
     if bf is not None:
         out["browser_fixture"] = bf
     url = os.environ.get("AIAGENT_MESSAGE_RECEIVER_URL")

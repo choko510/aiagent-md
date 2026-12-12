@@ -209,7 +209,9 @@ def _make_worker() -> PlaywrightBrowserWorker:
     return PlaywrightBrowserWorker(executable_path=_CHROMIUM_BIN)
 
 
-def _policy_for_fixture(base_url: str, *, js_policy: str = "allowlist", allow_subresources: bool = True) -> BrowserNetworkPolicy:
+def _policy_for_fixture(
+    base_url: str, *, js_policy: str = "allowlist", allow_subresources: bool = True
+) -> BrowserNetworkPolicy:
     return BrowserNetworkPolicy(
         js_policy=js_policy,  # type: ignore[arg-type]
         js_allowed_origins=frozenset({base_url}) if js_policy == "allowlist" else frozenset(),
@@ -232,8 +234,12 @@ def test_r8_action_policies_side_effect_classes_and_timeout_caps() -> None:
 
     assert get_action_policy("tab_manage", sub_operation="list").side_effect_class is ActionSideEffectClass.READ_ONLY
     assert get_action_policy("tab_manage", sub_operation="switch").side_effect_class is ActionSideEffectClass.READ_ONLY
-    assert get_action_policy("tab_manage", sub_operation="open").side_effect_class is ActionSideEffectClass.STATE_MUTATING
-    assert get_action_policy("tab_manage", sub_operation="close").side_effect_class is ActionSideEffectClass.STATE_MUTATING
+    assert (
+        get_action_policy("tab_manage", sub_operation="open").side_effect_class is ActionSideEffectClass.STATE_MUTATING
+    )
+    assert (
+        get_action_policy("tab_manage", sub_operation="close").side_effect_class is ActionSideEffectClass.STATE_MUTATING
+    )
 
     for act in ("click", "fill", "select", "press", "download"):
         pol = get_action_policy(act)
@@ -537,7 +543,12 @@ async def test_r8_executor_approval_gate_blocks_unapproved_external_commit() -> 
         "spa_root_shell",
         "empty_body_with_scripts",
     )
-    assert detect_js_required_signals("<html><body><p>" + ("hello world " * 20) + "</p></body></html>", "hello world " * 20) == ()
+    assert (
+        detect_js_required_signals(
+            "<html><body><p>" + ("hello world " * 20) + "</p></body></html>", "hello world " * 20
+        )
+        == ()
+    )
     assert BrowserSessionService is not None and BrowserSessionExecutor is not None
 
 
@@ -550,7 +561,13 @@ def test_r14_commit_hints_and_press_approval_policy() -> None:
         is_external_commit_hint,
     )
 
-    for sel in ("#btn_buy_now", "#buyNow", "#deleteAccount", "button:has-text('購入する')", "button:has-text('アカウント削除')"):
+    for sel in (
+        "#btn_buy_now",
+        "#buyNow",
+        "#deleteAccount",
+        "button:has-text('購入する')",
+        "button:has-text('アカウント削除')",
+    ):
         assert is_external_commit_hint(target=BrowserTarget("css", sel)), f"expected commit hint for {sel}"
 
     p_enter = get_action_policy("press", key="Enter")

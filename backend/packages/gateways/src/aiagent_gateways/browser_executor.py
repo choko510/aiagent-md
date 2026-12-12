@@ -487,9 +487,7 @@ class BrowserSessionExecutor:
             await self._ensure_lease_current(session_id, scope_key, authority)
             await self._sync_takeover_resume_if_needed(session_id, authority)
             _, _, cur_url, _ = self._service.session_details(session_id, authority)
-            live_fp = await self._service.compute_live_dom_fingerprint(
-                session_id, authority, current_url=cur_url
-            )
+            live_fp = await self._service.compute_live_dom_fingerprint(session_id, authority, current_url=cur_url)
             pre = preconditions
             if pre is None:
                 pre = ActionPreconditions(
@@ -506,9 +504,7 @@ class BrowserSessionExecutor:
                 post = ActionPostcondition.from_dict(post)
 
             if persist_pg:
-                step_dicts = [
-                    s.to_dict() if isinstance(s, RecordedBrowserStep) else dict(s) for s in steps
-                ]
+                step_dicts = [s.to_dict() if isinstance(s, RecordedBrowserStep) else dict(s) for s in steps]
                 with self._db.tx() as c:
                     aid = self._service.save_learned_action_pg(
                         c,
@@ -661,9 +657,7 @@ class BrowserSessionExecutor:
         )
         return resp.status, resp.body, resp.content_type, resp.truncated
 
-    async def _orchestrator_js_render(
-        self, url: str, policy: BrowserNetworkPolicy
-    ) -> tuple[str, str | None, bool]:
+    async def _orchestrator_js_render(self, url: str, policy: BrowserNetworkPolicy) -> tuple[str, str | None, bool]:
         if not policy.is_js_allowed_for_url(url):
             raise BrowserError("JS_POLICY_DENIED")
         render_sid = f"js-render-{uuid7()}"
@@ -1479,7 +1473,10 @@ class BrowserSessionExecutor:
                     intent_hint=str(args.get("intentHint") or ""),
                 )
                 click_timeout = clamp_action_timeout("click", args.get("timeoutMs"))
-                if click_policy.requires_approval or click_policy.side_effect_class is ActionSideEffectClass.EXTERNAL_COMMIT:
+                if (
+                    click_policy.requires_approval
+                    or click_policy.side_effect_class is ActionSideEffectClass.EXTERNAL_COMMIT
+                ):
                     self.context["__active_effect_key__"][sid] = effect_key
                     try:
                         await self._approval_port.approve(authority, sid, target)
@@ -1870,6 +1867,21 @@ class BrowserSessionExecutor:
             return {"status": status}
         raise BrowserError("UNSUPPORTED_ACTION")
 
+    def forward_takeover_input(self, session_id: str, event: Any) -> dict[str, Any]:
+        """Forward a human takeover input event to the real PlaywrightBrowserWorker and await completion (R16-05)."""
+        if not hasattr(self._worker, "apply_takeover_input"):
+            raise BrowserError("TAKEOVER_INPUT_SINK_UNAVAILABLE")
+
+        async def _op() -> dict[str, Any]:
+            return await self._worker.apply_takeover_input(session_id, event)  # type: ignore[attr-defined,no-any-return]
+
+        return dict(self._run_on_persistent_loop_sync(_op()))
+
+    def _run_on_persistent_loop_sync(self, coro: Any) -> Any:
+        loop = self._ensure_loop()
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=15.0)
+
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:
         del effect_key, permit
         return None
@@ -1878,7 +1890,7 @@ class BrowserSessionExecutor:
 BrowserFixtureExecutor = BrowserSessionExecutor
 
 
-def browser_from_env(db: Database | None) -> BrowserSessionExecutor | None:
+def browser_from_env(db: Database | None, *, search_executor: Any = None) -> BrowserSessionExecutor | None:
     if db is None:
         return None
     from .servers import load_browser_key_ring
@@ -1902,13 +1914,32 @@ def browser_from_env(db: Database | None) -> BrowserSessionExecutor | None:
                     allow_priv = frozenset(
                         x.strip() for x in os.environ["AIAGENT_WEB_FETCH_ALLOW_PRIVATE"].split(",") if x.strip()
                     )
-                async def _env_search_fn(query: str) -> list[dict[str, Any]]:
-                    from .search_router import SearchRequest, build_router_from_env
+                shared_search_exec = search_executor
+                if shared_search_exec is None:
+                    from .search_router import search_executor_from_env
 
-                    router = build_router_from_env()
-                    resp = await router.search(SearchRequest(query=query))
+                    shared_search_exec = search_executor_from_env(
+                        proxy=os.environ.get("AIAGENT_EGRESS_PROXY"),
+                        allow_private_addrs=allow_priv,
+                    )
+
+                async def _env_search_fn(
+                    query: str,
+                    *,
+                    permit: str | None = None,
+                    effect_key: str | None = None,
+                ) -> list[dict[str, Any]]:
+                    resp = await shared_search_exec.execute(
+                        effect_key or f"browser-search:{uuid7()}",
+                        {"query": query},
+                        permit,
+                    )
                     raw_results = resp.get("results") if isinstance(resp, dict) else []
-                    return [item for item in raw_results if isinstance(item, dict)] if isinstance(raw_results, list) else []
+                    return (
+                        [item for item in raw_results if isinstance(item, dict)]
+                        if isinstance(raw_results, list)
+                        else []
+                    )
 
                 executor = BrowserSessionExecutor(
                     db,

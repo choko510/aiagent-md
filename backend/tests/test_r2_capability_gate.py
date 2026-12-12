@@ -505,12 +505,16 @@ def test_camp_d_required_gates_match_runtime_evaluators_verbatim() -> None:
     )
     assert blo_allowed is False
     assert blo_reason == "BROWSER_LIVE_OBSERVE_DISABLED"
-    assert blo_contract.required_gates == blo_unmet == (
-        "live_observe_enabled",
-        "browser_sandbox_enforced",
-        "egress_proxy_configured",
-        "tool_gateway_rpc_key_valid",
-        "allowed_origins_configured",
+    assert (
+        blo_contract.required_gates
+        == blo_unmet
+        == (
+            "live_observe_enabled",
+            "browser_sandbox_enforced",
+            "egress_proxy_configured",
+            "tool_gateway_rpc_key_valid",
+            "allowed_origins_configured",
+        )
     )
     blo_override = evaluate_capability(
         "browser_live_observe",
@@ -528,11 +532,15 @@ def test_camp_d_required_gates_match_runtime_evaluators_verbatim() -> None:
     )
     assert wex_allowed is False
     assert wex_reason == "WEB_EXTRACTION_DISABLED"
-    assert wex_contract.required_gates == wex_unmet == (
-        "web_extraction_enabled",
-        "artifact_encryption_key_ring",
-        "isolated_subprocess_worker",
-        "sentinel_egress_proxy",
+    assert (
+        wex_contract.required_gates
+        == wex_unmet
+        == (
+            "web_extraction_enabled",
+            "artifact_encryption_key_ring",
+            "isolated_subprocess_worker",
+            "sentinel_egress_proxy",
+        )
     )
     wex_override = evaluate_capability(
         "web_extraction",

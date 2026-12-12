@@ -52,9 +52,7 @@ FIELD_KINDS: Final[frozenset[str]] = frozenset(
 )
 RESULT_STATUSES: Final[frozenset[str]] = frozenset({"complete", "partial", "unavailable", "failed"})
 QualityState = Literal["complete", "partial", "truncated_bounded", "degraded", "failed"]
-QUALITY_STATES: Final[frozenset[str]] = frozenset(
-    {"complete", "partial", "truncated_bounded", "degraded", "failed"}
-)
+QUALITY_STATES: Final[frozenset[str]] = frozenset({"complete", "partial", "truncated_bounded", "degraded", "failed"})
 TRUST_LEVEL_UNTRUSTED_WEB: Final[Literal["UNTRUSTED_WEB_CONTENT"]] = "UNTRUSTED_WEB_CONTENT"
 ProvenanceKind = Literal["SERVER_FETCH", "SERVER_BROWSER", "USER_PROVIDED"]
 PROVENANCE_KINDS: Final[frozenset[str]] = frozenset({"SERVER_FETCH", "SERVER_BROWSER", "USER_PROVIDED"})
@@ -995,6 +993,63 @@ class WebExtractionArtifact:
             "untrusted_data": self.untrusted_data,
         }
 
+    def to_camp_g_observation_payload(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        observation_id: str | None = None,
+        observation_type: Literal[
+            "text_span",
+            "table",
+            "ocr_region",
+            "audio_transcript",
+            "video_keyframe",
+            "claim_candidate",
+            "structured_metric",
+        ] = "text_span",
+        confidence: float = 0.85,
+        access_authority: str = "owner_private",
+    ) -> dict[str, Any]:
+        """Project this WebExtractionArtifact to CAMP-G CanonicalObservationV1 (no parallel Evidence Store)."""
+        import uuid as _uuid
+
+        obs_id = observation_id or f"obs_{_uuid.uuid4().hex}"
+        quality_flags: list[str] = [self.quality_state]
+        if self.prompt_injection_signals:
+            quality_flags.append("prompt_injection_isolated")
+        return {
+            "observation_id": obs_id,
+            "tenant_id": tenant_id,
+            "owner_id": owner_id,
+            "workspace_id": workspace_id,
+            "source_artifact_id": self.artifact_id or self.evidence_reference,
+            "source_artifact_kind": "web_extraction",
+            "content_hash": self.content_hash,
+            "parser_version": str(self.provenance.get("extraction_worker_version") or self.extraction_method),
+            "observation_type": observation_type,
+            "payload_json": {
+                "text": self.text,
+                "structured_fields": [dict(f) for f in self.structured_fields],
+                "tables": [dict(t) for t in self.tables],
+                "trust_level": self.trust_level,
+                "executable_instructions": self.executable_instructions,
+                "untrusted_data": self.untrusted_data,
+            },
+            "locator_json": {
+                "source_url": self.source_url,
+                "extraction_method": self.extraction_method,
+                "evidence_reference": self.evidence_reference,
+            },
+            "confidence": max(0.0, min(1.0, float(confidence))),
+            "quality_flags_json": tuple(quality_flags),
+            "provenance_json": dict(self.provenance),
+            "observed_at": utc_now_iso(),
+            "fetched_at": self.retrieved_at,
+            "access_authority": access_authority,
+        }
+
 
 def build_web_extraction_artifact(
     result: ExtractResult,
@@ -1007,8 +1062,10 @@ def build_web_extraction_artifact(
     evidence_reference: str | None = None,
 ) -> WebExtractionArtifact:
     """Materialize the 10-field canonical WebExtractionArtifact from an ExtractResult."""
-    eff_method = extraction_method or result.extraction_method or (
-        "browser_dom" if source_kind == "browser_snapshot" else "lxml_subprocess"
+    eff_method = (
+        extraction_method
+        or result.extraction_method
+        or ("browser_dom" if source_kind == "browser_snapshot" else "lxml_subprocess")
     )
     eff_fetcher = fetcher or (
         "browser_snapshot"

@@ -481,7 +481,10 @@ class JevAdvisoryAdapter:
                 usage=usage,
                 fallback_reason="UNKNOWN_PROVIDER",
             )
-        if request.provider_version not in manifest.allowed_versions or manifest.version not in manifest.allowed_versions:
+        if (
+            request.provider_version not in manifest.allowed_versions
+            or manifest.version not in manifest.allowed_versions
+        ):
             usage = _make_usage(outcome="rejected", error_code="UNPINNED_PROVIDER_VERSION")
             return JevJudgmentOutcome(
                 enabled=True,
@@ -630,7 +633,9 @@ class JevAdvisoryAdapter:
                 fallback_reason="DEADLINE_EXCEEDED",
             )
         except Exception as exc:
-            usage = _make_usage(outcome="transport_error", error_code=f"TRANSPORT_FAILED:{type(exc).__name__}", steps_used=1)
+            usage = _make_usage(
+                outcome="transport_error", error_code=f"TRANSPORT_FAILED:{type(exc).__name__}", steps_used=1
+            )
             return JevJudgmentOutcome(
                 enabled=True,
                 kind="fallback",
@@ -769,7 +774,11 @@ class JevAdvisoryAdapter:
             if not isinstance(action, str) or not isinstance(selector, str) or not selector.strip():
                 rejected.append((prop_id, "invalid_proposal_schema"))
                 continue
-            if not isinstance(confidence, (int, float)) or not math.isfinite(float(confidence)) or not (0.0 <= float(confidence) <= 1.0):
+            if (
+                not isinstance(confidence, (int, float))
+                or not math.isfinite(float(confidence))
+                or not (0.0 <= float(confidence) <= 1.0)
+            ):
                 rejected.append((prop_id, "invalid_confidence"))
                 continue
 

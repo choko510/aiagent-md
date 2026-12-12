@@ -713,9 +713,7 @@ def to_evidence_records(
     """Project verified/unverified extracted fields into grounded Evidence citation entries."""
     verified_acq = result.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER")
     ev_ref = (
-        canonical_evidence_reference(artifact_id, result.source_digest)
-        if artifact_id
-        else result.evidence_reference
+        canonical_evidence_reference(artifact_id, result.source_digest) if artifact_id else result.evidence_reference
     )
     out: list[dict[str, Any]] = []
     for f in result.fields:

@@ -51,7 +51,7 @@ Implemented in `backend/packages/browser/src/aiagent_browser/jev_adapter.py` (`J
 ### 3.1 Capabilities Implemented
 - **Explicit Feature Flag Guard**: Disabled by default (`AIAGENT_EXPERIMENTAL_JEV_ENABLED=1` required); zero transport calls when disabled.
 - **Pinned Transport Manifest Validation (`JEV-004`)**: `JevTransportManifest` pins `provider_id`, `version`, `allowed_versions`, loopback-by-default endpoint policy, `max_chars_per_judgment`, `max_steps`, `max_seconds`, and `max_response_bytes`. Unknown providers (`UNKNOWN_PROVIDER`) or unpinned versions (`UNPINNED_PROVIDER_VERSION`) fail closed before transport dispatch.
-- **Bounded HTTP/IPC JSON-RPC 2.0 Transport (Zero Node.js Dependency)**: `JevTransport` protocol + `HttpJsonRpcJevTransport` communicate over bounded JSON-RPC 2.0 (`jev.propose`) using Python stdlib (`http.client` + `asyncio.wait_for`), requiring zero Node.js runtime in core Python.
+- **Bounded HTTP/IPC JSON-RPC 2.0 Transport (Zero JS Runtime Dependency)**: `JevTransport` protocol + `HttpJsonRpcJevTransport` communicate over bounded JSON-RPC 2.0 (`jev.propose`) using Python stdlib (`http.client` + `asyncio.wait_for`), requiring zero JS/V8 runtime runtime in core Python.
 - **Live Snapshot Validation & Secret Redaction (`JEV-002`, `JEV-006`, `JEV-008`, `JEV-009`)**:
   - Verifies `schema_version == 1`, `session_id`, `tab_id`, and `expected_lease_epoch == snapshot.lease_epoch` (`STALE_LEASE_OR_SCOPE_MISMATCH`).
   - Strips `is_sensitive_input=True` and password/secret-matching selectors from the outbound snapshot payload (`LivePageSnapshot.redacted_payload()`) and rejects any proposal targeting password/secret fields or leaking secret patterns (`secret_target_forbidden`).
@@ -64,8 +64,8 @@ Implemented in `backend/packages/browser/src/aiagent_browser/jev_adapter.py` (`J
   - Records every attempt in `usage_ledger` (`JevUsageRecord`: tokens, micro-USD cost, steps, latency, outcome, error code) and halts on budget exhaustion (`JEV_BUDGET_EXHAUSTED`) without auto-retry.
 
 ### 3.2 Upstream Status
-- **Upstream**: `jkudish/jev-browser` (TypeScript / Node.js 22+, MIT).
-- **Why EXPERIMENTAL**: Upstream requires Node.js 22+ and external model credentials and does not guarantee a per-action Gateway approval hook inside its internal navigate loop (`JEV-003`). Our Python `JevAdvisoryAdapter` isolates Jev strictly as an advisory judgment transport behind Gateway policy.
+- **Upstream**: `jkudish/jev-browser` (JS/V8 runtime 22+, MIT).
+- **Why EXPERIMENTAL**: Upstream requires JS/V8 runtime 22+ and external model credentials and does not guarantee a per-action Gateway approval hook inside its internal navigate loop (`JEV-003`). Our Python `JevAdvisoryAdapter` isolates Jev strictly as an advisory judgment transport behind Gateway policy.
 
 ## 4. Verification
 

@@ -89,7 +89,7 @@ From `docs/19-production-foundation-camp-k/unconfirmed-requirement-inventory.jso
 | **Playwright** (`microsoft/playwright`) | Installed in `backend/uv.lock` | Apache-2.0 | Python + Chromium | Active | ~250–500 MB/session (on-demand reaped) | **Retain as Required Baseline** (`ADR-004`). |
 | **Scrapling** (`D4Vinci/Scrapling`) | `0.5.3` | BSD-3-Clause | Python | Active | +50–150 MB (base) / +500 MB+ (`[fetchers]`) | **Evaluate in R6**: Compare real DOM extraction & adaptive matching against existing `lxml`+`bs4`+`cssselect`; avoid anti-bot/stealth surface. |
 | **Lightpanda** (`lightpanda-io/browser`) | `1.0.7` (2026-12-04) / nightly binary | **AGPL-3.0-only** | Zig | Active (~34k stars) | ~123 MB peak (upstream 100-page bench) | **EXPERIMENTAL (R7)**: Optional feature flag + CDP probe + Chromium fallback; AGPL-3.0 copyleft & incomplete JS/CDP parity prevent default adoption. |
-| **Jev Browser** (`jkudish/jev-browser`) | rev `b767894987cd` | MIT | TypeScript / Node.js 22+ | Active (small community) | Node.js runtime + external TypeSafe API | **EXPERIMENTAL (R7)**: Optional feature flag only; requires Node.js + TypeSafe credentials; no verified per-action approval middleware in upstream loop. |
+| **Jev Browser** (`jkudish/jev-browser`) | rev `b767894987cd` | MIT | JS/V8 runtime (22+) | Active (small community) | JS/V8 runtime runtime + external TypeSafe API | **EXPERIMENTAL (R7)**: Optional feature flag only; requires JS/V8 runtime + TypeSafe credentials; no verified per-action approval middleware in upstream loop. |
 
 ## 5. Shared File & Wave Coordination Plan
 

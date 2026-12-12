@@ -190,7 +190,6 @@ def local_fixture_server() -> Any:
     server.server_close()
 
 
-
 def _make_browser_service(worker: PlaywrightBrowserWorker) -> BrowserSessionService:
     class _Allow:
         def __getattr__(self, _name: str) -> Any:
@@ -271,7 +270,9 @@ def test_r13_capability_gate_and_resource_governor() -> None:
 
 
 @pytest.mark.asyncio
-async def test_r14_search_production_authority_fusion_and_failover(local_fixture_server: str, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_r14_search_production_authority_fusion_and_failover(
+    local_fixture_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """R14: No fake search results in production; real SearXNG+Brave dedup/fusion & 429 failover."""
     # 1. Production with no search config MUST NOT return mock results
     monkeypatch.setenv("AIAGENT_PROFILE", "production")

@@ -3017,6 +3017,73 @@ class ToolGateway:
         except BrowserError as exc:
             raise RpcError(exc.code) from None
 
+    async def browser_takeover_input(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+        event: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Authenticated cross-process Human Takeover input RPC (R16-05)."""
+        from aiagent_browser.takeover_controller import ALLOWED_TAKEOVER_INPUT_KINDS, TakeoverInputEvent
+
+        if not tenant_id.strip() or not owner_user_id.strip() or not is_uuid7(session_id):
+            raise RpcError("BAD_REQUEST")
+        kind = str(event.get("kind") or "").strip().lower()
+        if kind not in ALLOWED_TAKEOVER_INPUT_KINDS:
+            raise RpcError("UNSUPPORTED_INPUT_KIND")
+        ex = self._browser_executor()
+        if ex is None or not hasattr(ex, "forward_takeover_input"):
+            raise RpcError("UNAVAILABLE", "TAKEOVER_INPUT_SINK_UNAVAILABLE")
+        if isinstance(self.db, Database):
+
+            def _check_takeover_db() -> dict[str, Any] | None:
+                with self.db.tx(tenant=tenant_id) as c:
+                    return c.execute(
+                        "SELECT bs.state, bs.mode, bs.closed_at"
+                        " FROM agent.browser_sessions bs"
+                        " JOIN agent.tasks t ON t.tenant_id = bs.tenant_id AND t.id = bs.task_id"
+                        " WHERE bs.tenant_id = %s AND bs.owner_user_id = %s AND bs.id = %s"
+                        " AND agent.scope_active(%s, %s, t.workspace_id)",
+                        (tenant_id, owner_user_id, session_id, tenant_id, owner_user_id),
+                    ).fetchone()
+
+            row = await asyncio.to_thread(_check_takeover_db)
+            if row is None:
+                raise RpcError("NOT_FOUND")
+            if row["closed_at"] is not None or row["state"] == "CLOSED":
+                raise RpcError("SESSION_CLOSED")
+            if row["mode"] != "HUMAN":
+                raise RpcError("TAKEOVER_LEASE_NOT_ACTIVE")
+
+        evt = TakeoverInputEvent(
+            kind=kind,  # type: ignore[arg-type]
+            x=float(event["x"]) if event.get("x") is not None else None,
+            y=float(event["y"]) if event.get("y") is not None else None,
+            selector=str(event["selector"]) if event.get("selector") is not None else None,
+            text=str(event["text"]) if event.get("text") is not None else None,
+            key=str(event["key"]) if event.get("key") is not None else None,
+            delta_x=int(event["deltaX"]) if event.get("deltaX") is not None else None,
+            delta_y=int(event["deltaY"]) if event.get("deltaY") is not None else None,
+            url=str(event["url"]) if event.get("url") is not None else None,
+            sensitive=bool(event.get("sensitive", False)),
+        )
+        try:
+            result = await asyncio.to_thread(ex.forward_takeover_input, session_id, evt)
+        except BrowserError as exc:
+            raise RpcError(exc.code) from None
+        except Exception as exc:
+            raise RpcError("TAKEOVER_INPUT_EXECUTION_FAILED", str(exc)[:200]) from None
+        if isinstance(result, dict):
+            return {
+                "accepted": bool(result.get("accepted", True)),
+                "executed": bool(result.get("executed", True)),
+                "kind": kind,
+                "safeUrl": result.get("safeUrl"),
+            }
+        return {"accepted": True, "executed": True, "kind": kind}
+
     # ------------------------------------------------------------------ reconciliation (operator / api)
     async def reconcile(self, tenant_id: str, intent_id: str, *, owner_user_id: str | None = None) -> dict[str, Any]:
         initial = self.db.one(

@@ -74,9 +74,7 @@ _EXTERNAL_COMMIT_HINT_RE = re.compile(
     r"change\s+password|change\s+email|grant\s+access|revoke\s+key)\b",
     re.IGNORECASE,
 )
-_EXTERNAL_COMMIT_CJK_RE = re.compile(
-    r"(?:購入|削除|送信|決済|退会|確定|注文|送金|解約|支払い|パスワード変更|権限付与)"
-)
+_EXTERNAL_COMMIT_CJK_RE = re.compile(r"(?:購入|削除|送信|決済|退会|確定|注文|送金|解約|支払い|パスワード変更|権限付与)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -913,3 +911,80 @@ def validate_browser_url(
 
 
 IdFactory = Callable[[], str]
+
+
+_EXTERNAL_COMMIT_DOM_TOKENS: frozenset[str] = frozenset(
+    {
+        "purchase",
+        "checkout",
+        "pay",
+        "payment",
+        "buy",
+        "order",
+        "place order",
+        "submit",
+        "delete",
+        "remove",
+        "destroy",
+        "publish",
+        "send",
+        "transfer",
+        "wire",
+        "authorize",
+        "approve",
+        "revoke",
+        "confirm",
+        "close account",
+        "change password",
+        "book",
+        "reserve",
+    }
+)
+
+
+def classify_dom_side_effect(
+    action: str,
+    *,
+    selector: str | None = None,
+    label: str | None = None,
+    dom_attributes: dict[str, object] | None = None,
+    form_method: str | None = None,
+    form_action: str | None = None,
+    current_url: str | None = None,
+) -> ActionSideEffectClass:
+    """Classify browser action side-effect using DOM/form/URL context, not just tool name (R16-07)."""
+    base = get_action_policy(action).side_effect_class
+    if base == ActionSideEffectClass.EXTERNAL_COMMIT:
+        return ActionSideEffectClass.EXTERNAL_COMMIT
+
+    meth = (form_method or "").strip().upper()
+    if meth in ("POST", "PUT", "PATCH", "DELETE"):
+        return ActionSideEffectClass.EXTERNAL_COMMIT
+
+    attrs = dom_attributes or {}
+    attr_type = str(attrs.get("type") or "").strip().lower()
+    if attr_type == "submit":
+        return ActionSideEffectClass.EXTERNAL_COMMIT
+
+    haystack_parts = [
+        selector or "",
+        label or "",
+        form_action or "",
+        str(attrs.get("aria-label") or ""),
+        str(attrs.get("name") or ""),
+        str(attrs.get("id") or ""),
+        str(attrs.get("data-action") or ""),
+        str(attrs.get("data-testid") or ""),
+        str(attrs.get("value") or ""),
+    ]
+    haystack = " ".join(haystack_parts).lower()
+    if any(tok in haystack for tok in _EXTERNAL_COMMIT_DOM_TOKENS):
+        return ActionSideEffectClass.EXTERNAL_COMMIT
+
+    url_low = (current_url or "").lower()
+    if action in ("click", "press", "submit") and any(
+        seg in url_low for seg in ("/checkout", "/payment", "/billing", "/transfer", "/delete", "/admin/delete")
+    ):
+        return ActionSideEffectClass.EXTERNAL_COMMIT
+
+    return base

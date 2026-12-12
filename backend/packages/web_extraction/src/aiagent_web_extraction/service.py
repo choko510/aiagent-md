@@ -104,6 +104,25 @@ def evaluate_web_extraction_production_gates(
     if not _is_valid_egress_proxy_url(eff_env.get("AIAGENT_EGRESS_PROXY", "")):
         unmet.append("sentinel_egress_proxy")
 
+    att_path_raw = (
+        eff_env.get("AIAGENT_BROWSER_ISOLATION_ATTESTATION_FILE")
+        or eff_env.get("AIAGENT_DOCKER_ATTESTATION_FILE")
+        or ""
+    ).strip()
+    if (
+        att_path_raw
+        or eff_env.get("AIAGENT_REQUIRE_DOCKER_ATTESTATION", "0").strip().lower() in _TRUTHY
+        or eff_env.get("AIAGENT_WEB_EXTRACTION_REQUIRE_ISOLATION_ATTESTATION", "0").strip().lower() in _TRUTHY
+    ):
+        try:
+            from aiagent_browser.live_observe import verify_browser_isolation_attestation
+
+            att_ok, att_failures = verify_browser_isolation_attestation(eff_env, require_attestation=True)
+            if not att_ok:
+                unmet.extend(att_failures)
+        except Exception:
+            unmet.append("isolation_attestation_verifier_unavailable")
+
     if unmet:
         reason = "WEB_EXTRACTION_DISABLED" if not flag_enabled else "WEB_EXTRACTION_PRODUCTION_DISABLED"
         return False, reason, tuple(unmet)
@@ -838,8 +857,10 @@ class PostgresWebArtifactStore:
         if self._require_encryption is not None:
             return self._require_encryption
         eff_profile = (
-            self._profile if self._profile is not None else os.environ.get("AIAGENT_PROFILE", "production")
-        ).strip().lower()
+            (self._profile if self._profile is not None else os.environ.get("AIAGENT_PROFILE", "production"))
+            .strip()
+            .lower()
+        )
         return eff_profile == "production"
 
     def put(
@@ -1054,8 +1075,7 @@ class PostgresWebArtifactStore:
                 ).fetchall()
             else:
                 c.execute(
-                    "DELETE FROM agent.web_extraction_jobs"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s",
+                    "DELETE FROM agent.web_extraction_jobs WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s",
                     (owner.tenant_id, owner.owner_user_id, owner.workspace_id),
                 )
                 rows = c.execute(
@@ -1632,3 +1652,24 @@ class WebExtractionService:
             redirect_chain=redirect_chain,
         )
         return stored, res, wex_artifact
+
+    def load_provenance_summary(self, owner: OwnerPrincipal, artifact_id: str) -> dict[str, Any]:
+        """Load durable provenance metadata directly from the backing store (survives worker restart)."""
+        stored = self.store.get(owner, artifact_id)
+        art = stored.artifact
+        return {
+            "artifact_id": stored.artifact_id,
+            "tenant_id": stored.owner.tenant_id,
+            "owner_user_id": stored.owner.owner_user_id,
+            "workspace_id": stored.owner.workspace_id,
+            "source_url": art.base_url,
+            "source_digest": art.source_digest,
+            "source_kind": art.source_kind,
+            "provenance_kind": art.provenance_kind,
+            "status_code": art.status_code,
+            "content_type": art.content_type,
+            "fetched_at": art.fetched_at,
+            "truncated": art.truncated,
+            "evidence_reference": f"evidence:wex:{stored.artifact_id}:{art.source_digest[:16]}",
+            "durable_store": type(self.store).__name__,
+        }

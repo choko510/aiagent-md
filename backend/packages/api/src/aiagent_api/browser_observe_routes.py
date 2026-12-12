@@ -586,6 +586,14 @@ class RpcLiveObservationRelay:
                 session_generation=int(body["sessionGeneration"]),
             )
             return res
+        if method == "browser.takeover.input":
+            res = await gw.browser_takeover_input(
+                tenant_id=str(body["tenantId"]),
+                owner_user_id=str(body["ownerUserId"]),
+                session_id=str(body["sessionId"]),
+                event=dict(body["event"]),
+            )
+            return res
         raise RpcError("FORBIDDEN_METHOD")
 
     async def _stream_subscribe(self, body: dict[str, Any]) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
@@ -891,6 +899,49 @@ class RpcLiveObservationRelay:
             if isinstance(res.get("revocationCounter"), int):
                 self._rev_cache[session_id] = int(res["revocationCounter"])
 
+    async def forward_takeover_input(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+        event: TakeoverInputEvent,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "kind": event.kind,
+            "sensitive": bool(event.sensitive),
+        }
+        if event.x is not None:
+            payload["x"] = event.x
+        if event.y is not None:
+            payload["y"] = event.y
+        if event.selector is not None:
+            payload["selector"] = event.selector
+        if event.text is not None:
+            payload["text"] = event.text
+        if event.key is not None:
+            payload["key"] = event.key
+        if event.delta_x is not None:
+            payload["deltaX"] = event.delta_x
+        if event.delta_y is not None:
+            payload["deltaY"] = event.delta_y
+        if event.url is not None:
+            payload["url"] = event.url
+        try:
+            return await self._call(
+                "browser.takeover.input",
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "sessionId": session_id,
+                    "event": payload,
+                },
+            )
+        except RpcError as exc:
+            if exc.code in ("UNSUPPORTED_INPUT_KIND", "TAKEOVER_LEASE_NOT_ACTIVE", "SESSION_CLOSED"):
+                raise TakeoverError(exc.code, code=exc.code) from None
+            raise TakeoverError("TAKEOVER_INPUT_SINK_UNAVAILABLE", code="TAKEOVER_INPUT_SINK_UNAVAILABLE") from None
+
 
 class BrowserObserveHub:
     """Combines LiveObservationManager / RpcLiveObservationRelay and ObserveTicketRegistry for API + Worker."""
@@ -923,17 +974,13 @@ class BrowserObserveHub:
     def has_backend(self) -> bool:
         return self.manager is not None or self.relay is not None
 
-    def register_takeover_input_sink(
-        self, session_id: str, sink: Callable[[str, TakeoverInputEvent], Any]
-    ) -> None:
+    def register_takeover_input_sink(self, session_id: str, sink: Callable[[str, TakeoverInputEvent], Any]) -> None:
         self._session_takeover_sinks[session_id] = sink
 
     def unregister_takeover_input_sink(self, session_id: str) -> None:
         self._session_takeover_sinks.pop(session_id, None)
 
-    def resolve_takeover_input_sink(
-        self, session_id: str
-    ) -> Callable[[str, TakeoverInputEvent], Any] | None:
+    def resolve_takeover_input_sink(self, session_id: str) -> Callable[[str, TakeoverInputEvent], Any] | None:
         return self._session_takeover_sinks.get(session_id) or self.takeover_input_sink
 
     async def revoke_session(
@@ -1025,6 +1072,8 @@ class TakeoverInputRequest(_StrictModel):
     delta_y: int | None = Field(default=None, alias="deltaY")
     url: str | None = Field(default=None, max_length=2048)
     sensitive: bool = Field(default=False)
+    sequence: int | None = Field(default=None, ge=1)
+    idempotency_key: str | None = Field(default=None, alias="idempotencyKey", min_length=1, max_length=128)
 
 
 class TakeoverHandbackRequest(_StrictModel):
@@ -1047,6 +1096,8 @@ def build_browser_observe_router(
 ) -> APIRouter:
     router = APIRouter(tags=["browser-live-observation"])
     lookup_admission: AdmissionLookupFn = hub.admission_lookup or pg_admission_lookup(get_db)
+    if hub.takeover_manager._db is None and get_db is not None:
+        hub.takeover_manager.bind_db(get_db)
 
     def _is_available() -> tuple[bool, str]:
         env_profile = os.environ.get("AIAGENT_PROFILE", "").strip().lower()
@@ -1741,6 +1792,7 @@ def build_browser_observe_router(
                 await asyncio.gather(reader_task, writer_task, return_exceptions=True)
             hub.tickets.revoke(subscription_id, reason=close_reason)
             await hub.unsubscribe(subscription_id)
+
     def _raise_takeover_http(exc: TakeoverError) -> None:
         code = exc.code
         if code in ("TICKET_OWNER_MISMATCH", "TICKET_INVALID", "FORBIDDEN_NAVIGATION_SCHEME"):
@@ -1753,6 +1805,8 @@ def build_browser_observe_router(
             "AGENT_PAUSED_FOR_TAKEOVER",
             "TAKEOVER_LEASE_NOT_ACTIVE",
             "TAKEOVER_LEASE_MISMATCH",
+            "SESSION_CLOSED",
+            "TAKEOVER_INPUT_OUT_OF_ORDER",
         ):
             raise HTTPException(409, detail={"error": code}) from None
         if code == "TAKEOVER_INPUT_LIMIT_EXCEEDED":
@@ -1901,17 +1955,51 @@ def build_browser_observe_router(
             delta_y=req_model.delta_y,
             url=req_model.url,
             sensitive=req_model.sensitive,
+            sequence=req_model.sequence,
+            idempotency_key=req_model.idempotency_key,
         )
+        resolved_sink = hub.resolve_takeover_input_sink(session_id)
         try:
-            res = hub.takeover_manager.forward_human_input(
-                lease_id=req_model.lease_id,
-                tenant_id=tenant_id,
-                owner_id=user_id,
-                workspace_id=eff_workspace,
-                session_id=session_id,
-                event=evt,
-                sink=hub.resolve_takeover_input_sink(session_id),
-            )
+            if resolved_sink is not None:
+                res = await asyncio.to_thread(
+                    hub.takeover_manager.forward_human_input,
+                    lease_id=req_model.lease_id,
+                    tenant_id=tenant_id,
+                    owner_id=user_id,
+                    workspace_id=eff_workspace,
+                    session_id=session_id,
+                    event=evt,
+                    sink=resolved_sink,
+                )
+            elif hub.relay is not None:
+                active_lease = hub.takeover_manager.get_active_lease(session_id)
+                if active_lease is None:
+                    raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
+                if active_lease.lease_id != req_model.lease_id:
+                    raise TakeoverError("TAKEOVER_LEASE_MISMATCH", code="TAKEOVER_LEASE_MISMATCH")
+                if (
+                    active_lease.tenant_id != tenant_id
+                    or active_lease.owner_id != user_id
+                    or active_lease.workspace_id != eff_workspace
+                ):
+                    raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
+                rpc_res = await hub.relay.forward_takeover_input(
+                    tenant_id=tenant_id,
+                    owner_user_id=user_id,
+                    session_id=session_id,
+                    event=evt,
+                )
+                res = hub.takeover_manager.forward_human_input(
+                    lease_id=req_model.lease_id,
+                    tenant_id=tenant_id,
+                    owner_id=user_id,
+                    workspace_id=eff_workspace,
+                    session_id=session_id,
+                    event=evt,
+                    sink=lambda _sid, _ev: rpc_res,
+                )
+            else:
+                raise TakeoverError("TAKEOVER_INPUT_SINK_UNAVAILABLE", code="TAKEOVER_INPUT_SINK_UNAVAILABLE")
         except TakeoverError as exc:
             _raise_takeover_http(exc)
         return {"schemaVersion": "1.0", **res}
@@ -1957,6 +2045,12 @@ def build_browser_observe_router(
             )
         except TakeoverError as exc:
             _raise_takeover_http(exc)
+        await hub.reattach_session(
+            session_id,
+            session_generation=int(res.get("generation") or 1),
+            tenant_id=tenant_id,
+            owner_user_id=user_id,
+        )
         return {"schemaVersion": "1.0", **res}
 
     @router.get("/v1/browser/sessions/{session_id}/takeover/status")
@@ -1972,7 +2066,7 @@ def build_browser_observe_router(
         snap = await lookup_admission(tenant_id, user_id, session_id)
         if snap is None:
             raise HTTPException(404)
-        return {"schemaVersion": "1.0", **hub.takeover_manager.status_snapshot(session_id)}
+        return {"schemaVersion": "1.0", **hub.takeover_manager.status_snapshot(session_id, tenant_id=tenant_id)}
 
     return router
 
@@ -2024,6 +2118,21 @@ def build_default_observe_hub(tool_gateway: Any = None, *, profile: str = "produ
                 if callable(candidate):
                     wired_sink = candidate
                     break
+    if relay is None and wired_sink is None:
+        if tool_gateway is not None and hasattr(tool_gateway, "browser_takeover_input"):
+            relay = RpcLiveObservationRelay(tool_gateway=tool_gateway)
+        else:
+            endpoint = (os.environ.get("AIAGENT_TOOL_GATEWAY_ENDPOINT") or "").strip()
+            rpc_key = config.secret("AIAGENT_API_TOOL_GATEWAY_RPC_KEY", required=False) or config.secret(
+                "AIAGENT_API_TOOL_RPC_KEY", required=False
+            )
+            if endpoint and rpc_key is not None:
+                try:
+                    key_bytes = bytes.fromhex(rpc_key.reveal().strip())
+                except ValueError:
+                    key_bytes = b""
+                if len(key_bytes) >= 32:
+                    relay = RpcLiveObservationRelay(client=RpcClient(endpoint, "api", key_bytes))
     return BrowserObserveHub(
         manager=mgr,
         relay=relay,

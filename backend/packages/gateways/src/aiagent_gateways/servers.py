@@ -474,6 +474,20 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
             session_generation=gen,
         )
 
+    async def takeover_input(_caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        tenant_id = str(body.get("tenantId") or "")
+        owner_user_id = str(body.get("ownerUserId") or "")
+        session_id = str(body.get("sessionId") or "")
+        event = body.get("event")
+        if not isinstance(event, dict):
+            raise RpcError("BAD_REQUEST")
+        return await gw.browser_takeover_input(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+            event=event,
+        )
+
     srv.register("tool.submit", submit, {"runtime"})
     srv.register("tool.list_mcp_tools", list_mcp_tools, {"runtime"})
     srv.register("tool.list_run_skills", list_run_skills, {"runtime"})
@@ -500,6 +514,7 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("browser.observe.subscribe", observe_subscribe, {"api"}, streaming=True)
     srv.register("browser.observe.revoke", observe_revoke, {"api"})
     srv.register("browser.observe.reattach", observe_reattach, {"api"})
+    srv.register("browser.takeover.input", takeover_input, {"api"})
     return srv
 
 

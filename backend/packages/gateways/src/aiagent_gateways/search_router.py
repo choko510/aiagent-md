@@ -36,6 +36,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsp
 from aiagent_core import config
 from aiagent_core.config import Secret, secret
 from aiagent_core.logging import redact as redact_secrets
+from aiagent_domain import uuid7
 from aiagent_sentinel.netpolicy import EgressDenied, is_public, normalize_host
 
 from .executors import Destination, ExecutorFailed, ExecutorUnknown
@@ -295,6 +296,100 @@ class QuotaTracker:
         }
 
 
+@dataclass(frozen=True)
+class SearchExecutionContext:
+    """Authoritative run/security context propagated through canonical Search Router (R16-01)."""
+
+    tenant_id: str = "default"
+    owner_user_id: str = "default"
+    workspace_id: str = "default"
+    task_id: str = ""
+    run_id: str = ""
+    goal_revision: str = "0"
+    lease_epoch: str = "0"
+    budget_reserver: Any = None
+    permit_validator: Any = None
+
+
+def is_explicit_searxng_service_url(url: str) -> bool:
+    """Return True ONLY for the explicitly configured internal SearXNG service destination (R16-03).
+
+    Never loosens general private-IP / SSRF restrictions for arbitrary internal hosts.
+    """
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in {"http", "https"}:
+        return False
+    host = (parts.hostname or "").lower()
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    allowed_raw = os.environ.get("AIAGENT_SEARXNG_INTERNAL_HOST", "searxng:8080").strip().lower()
+    allowed_host, _, allowed_port_str = allowed_raw.partition(":")
+    allowed_port = int(allowed_port_str) if allowed_port_str.isdigit() else 8080
+    return bool(host and host == allowed_host and port == allowed_port)
+
+
+class PostgresQuotaTracker(QuotaTracker):
+    """Atomic multi-process quota enforcer backed by PostgreSQL advisory locks + agent.cost_usage_records (R16-02).
+
+    Reuses the existing agent.cost_usage_records table (0001_core.up.sql) without creating a duplicate billing table.
+    """
+
+    def __init__(self, quota: QuotaConfig, *, db: Any, provider_id: str) -> None:
+        super().__init__(quota)
+        self._db = db
+        self._provider_id = provider_id
+
+    def try_reserve(
+        self,
+        *,
+        now_mono: float | None = None,
+        now_utc: datetime | None = None,
+        tenant_id: str = "00000000-0000-0000-0000-000000000000",
+        task_id: str | None = None,
+        run_id: str | None = None,
+        cost_usd: float = 0.0,
+    ) -> tuple[bool, str | None]:
+        if self._db is None or not task_id:
+            return super().try_reserve(now_mono=now_mono, now_utc=now_utc)
+        now_dt = datetime.now(UTC) if now_utc is None else now_utc
+        day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        minute_start = now_dt.replace(second=0, microsecond=0)
+        lock_key = f"search_quota:{self._provider_id}:{day_start.strftime('%Y-%m-%d')}"
+        usage_id = uuid7()
+        usage_key = f"search_quota:{self._provider_id}:{usage_id}"
+        cost_micro_usd = max(0, round(cost_usd * 1_000_000))
+        with self._db.tx(tenant=tenant_id) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+            if self.quota.daily_limit is not None:
+                row = conn.execute(
+                    "SELECT count(*) AS cnt FROM agent.cost_usage_records "
+                    "WHERE provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA' AND measured_at >= %s",
+                    (self._provider_id, day_start),
+                ).fetchone()
+                day_cnt = int(row["cnt"] if isinstance(row, dict) else row[0])
+                if day_cnt >= self.quota.daily_limit:
+                    return False, "daily_quota_exceeded"
+            if self.quota.per_minute_limit is not None:
+                row = conn.execute(
+                    "SELECT count(*) AS cnt FROM agent.cost_usage_records "
+                    "WHERE provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA' AND measured_at >= %s",
+                    (self._provider_id, minute_start),
+                ).fetchone()
+                min_cnt = int(row["cnt"] if isinstance(row, dict) else row[0])
+                if min_cnt >= self.quota.per_minute_limit:
+                    return False, "minute_quota_exceeded"
+            conn.execute(
+                "INSERT INTO agent.cost_usage_records "
+                "(tenant_id, id, task_id, run_id, usage_key, metering_kind_code, usage_kind, "
+                "provider_key, input_units, output_units, estimated_cost_micro_usd, measured_at) "
+                "VALUES (%s, %s, %s, %s, %s, 'SEARCH_QUOTA', 'MEASURED', %s, 1, 0, %s, %s)",
+                (tenant_id, usage_id, task_id, run_id, usage_key, self._provider_id, cost_micro_usd, now_dt),
+            )
+        return True, None
+
+
 @dataclass
 class ProviderHealth:
     """Per-provider health and circuit breaker state (SRCH-025)."""
@@ -415,7 +510,9 @@ class ProviderConfig:
         parsed = parse_safe_http_url(self.endpoint_url)
         return Destination(parsed.scheme, parsed.host, parsed.port, "GET")
 
-    def contract_summary(self, *, health: ProviderHealth | None = None, quota_tracker: QuotaTracker | None = None) -> dict[str, Any]:
+    def contract_summary(
+        self, *, health: ProviderHealth | None = None, quota_tracker: QuotaTracker | None = None
+    ) -> dict[str, Any]:
         return {
             "provider_id": self.provider_id,
             "kind": self.kind,
@@ -806,7 +903,9 @@ def _extract_header(headers: tuple[tuple[str, str], ...], name: str) -> str | No
     return None
 
 
-def _classify_http_status(status: int, *, backend_kind: str, retry_after_s: float | None = None) -> tuple[ErrorClassification, str]:
+def _classify_http_status(
+    status: int, *, backend_kind: str, retry_after_s: float | None = None
+) -> tuple[ErrorClassification, str]:
     if status == 401:
         return "auth_error", "http_401"
     if status == 403:
@@ -977,9 +1076,7 @@ class UnifiedSearchRouter:
         default_fanout: bool = False,
         max_retry_after_sleep_s: float = 5.0,
     ) -> None:
-        self._providers: list[ProviderConfig] = sorted(
-            providers, key=lambda p: (p.priority, p.provider_id)
-        )
+        self._providers: list[ProviderConfig] = sorted(providers, key=lambda p: (p.priority, p.provider_id))
         self._health: dict[str, ProviderHealth] = {
             p.provider_id: ProviderHealth(
                 failure_threshold=p.failure_threshold,
@@ -987,9 +1084,7 @@ class UnifiedSearchRouter:
             )
             for p in self._providers
         }
-        self._quotas: dict[str, QuotaTracker] = {
-            p.provider_id: QuotaTracker(p.quota) for p in self._providers
-        }
+        self._quotas: dict[str, QuotaTracker] = {p.provider_id: QuotaTracker(p.quota) for p in self._providers}
         self.proxy = proxy
         self.resolver = resolver
         self.allow_private_addrs = allow_private_addrs
@@ -1077,6 +1172,7 @@ class UnifiedSearchRouter:
         primary_dest: Destination | None,
         primary_permit: str | None,
         permit_issuer: Any = None,
+        exec_ctx: SearchExecutionContext | None = None,
     ) -> tuple[list[RawSearchHit], dict[str, Any]]:
         from .web_fetch import HARD_MAX_FETCH_BYTES, safe_http_get
 
@@ -1090,14 +1186,36 @@ class UnifiedSearchRouter:
         query_url, headers, filters_applied, filters_unverified = adapter.build_request(request, cfg)
         dest = cfg.destination()
 
+        if cfg.cost_per_request_usd is None or float(cfg.cost_per_request_usd) < 0:
+            raise ConfigurationError(
+                f"unknown_provider_cost: provider {cfg.provider_id} must declare non-negative cost_per_request_usd",
+                code="unknown_provider_cost",
+            )
         permit_to_use: str | None = primary_permit
-        if self.proxy and dest != primary_dest:
-            if permit_issuer is None:
-                raise ProviderError(cfg.provider_id, "egress_denied", "permit_issuer_unavailable_for_provider")
-            try:
-                permit_to_use = await permit_issuer(dest)
-            except Exception as exc:
-                raise ProviderError(cfg.provider_id, "egress_denied", str(exc)) from exc
+        if self.proxy:
+            if dest != primary_dest:
+                if permit_issuer is None:
+                    raise ProviderError(cfg.provider_id, "egress_denied", "permit_issuer_unavailable_for_provider")
+                try:
+                    permit_to_use = await permit_issuer(dest)
+                except Exception as exc:
+                    raise ProviderError(cfg.provider_id, "egress_denied", str(exc)) from exc
+            if not permit_to_use:
+                if permit_issuer is not None:
+                    try:
+                        permit_to_use = await permit_issuer(dest)
+                    except Exception as exc:
+                        raise ProviderError(cfg.provider_id, "egress_denied", str(exc)) from exc
+                if not permit_to_use:
+                    raise ProviderError(cfg.provider_id, "egress_denied", "missing_egress_permit")
+            if exec_ctx is not None and exec_ctx.permit_validator is not None:
+                valid_ok, valid_reason = exec_ctx.permit_validator(permit_to_use, dest)
+                if not valid_ok:
+                    raise ProviderError(cfg.provider_id, "egress_denied", valid_reason or "invalid_or_expired_permit")
+        if exec_ctx is not None and exec_ctx.budget_reserver is not None:
+            b_ok, b_reason = exec_ctx.budget_reserver(cfg.provider_id, float(cfg.cost_per_request_usd), exec_ctx)
+            if not b_ok:
+                raise ProviderError(cfg.provider_id, "quota_exceeded", b_reason or "budget_reservation_denied")
 
         retries = 0
         total_cost = 0.0
@@ -1138,9 +1256,7 @@ class UnifiedSearchRouter:
 
             if resp.status >= 400:
                 retry_after_s = parse_retry_after(_extract_header(resp.response_headers, "retry-after"))
-                err_cls, detail = _classify_http_status(
-                    resp.status, backend_kind=cfg.kind, retry_after_s=retry_after_s
-                )
+                err_cls, detail = _classify_http_status(resp.status, backend_kind=cfg.kind, retry_after_s=retry_after_s)
                 err = ProviderError(
                     cfg.provider_id,
                     err_cls,
@@ -1183,12 +1299,18 @@ class UnifiedSearchRouter:
         *,
         permit: str | None = None,
         permit_issuer: Any = None,
+        exec_ctx: SearchExecutionContext | None = None,
     ) -> dict[str, Any]:
         """Execute search across configured providers with failover or optional parallel fanout."""
         if not self._providers:
             raise CapabilityUnavailableError(
                 "search_provider_unconfigured: configure AIAGENT_SEARCH_URL (SearXNG) or AIAGENT_BRAVE_SEARCH_API_KEY",
                 code="search_provider_unconfigured",
+            )
+        if self.require_proxy and not self.proxy:
+            raise ConfigurationError(
+                "search_proxy_required: production search requires AIAGENT_EGRESS_PROXY (no direct HTTP fallback)",
+                code="search_proxy_required",
             )
 
         eligible, attempts = self._eligible_providers()
@@ -1217,6 +1339,7 @@ class UnifiedSearchRouter:
                     primary_dest=primary_dest,
                     primary_permit=permit,
                     permit_issuer=permit_issuer,
+                    exec_ctx=exec_ctx,
                 )
                 for cfg in eligible
             ]
@@ -1224,7 +1347,11 @@ class UnifiedSearchRouter:
             for cfg, outcome in zip(eligible, outcomes, strict=True):
                 if isinstance(outcome, BaseException):
                     had_failure = True
-                    pe = outcome if isinstance(outcome, ProviderError) else _classify_exception(Exception(str(outcome)), cfg.provider_id)
+                    pe = (
+                        outcome
+                        if isinstance(outcome, ProviderError)
+                        else _classify_exception(Exception(str(outcome)), cfg.provider_id)
+                    )
                     attempts.append(
                         {
                             "provider_id": cfg.provider_id,
@@ -1264,6 +1391,7 @@ class UnifiedSearchRouter:
                         primary_dest=primary_dest,
                         primary_permit=permit,
                         permit_issuer=permit_issuer,
+                        exec_ctx=exec_ctx,
                     )
                 except ProviderError as pe:
                     had_failure = True
@@ -1346,9 +1474,13 @@ def _parse_optional_int(env_name: str) -> int | None:
         return None
     try:
         val = int(raw)
-        return val if val >= 0 else None
-    except ValueError:
-        return None
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"invalid_quota_config: {env_name} must be a non-negative integer", code="invalid_quota_config"
+        ) from exc
+    if val < 0:
+        raise ConfigurationError(f"invalid_quota_config: {env_name} must be >= 0", code="invalid_quota_config")
+    return val
 
 
 def build_router_from_env(
@@ -1423,7 +1555,11 @@ def build_router_from_env(
             )
         elif kind == "brave":
             key = brave_api_key or (generic_api_key if backend_kind == "brave" else None)
-            endpoint = search_url if (search_url and backend_kind == "brave" and not os.environ.get("AIAGENT_BRAVE_SEARCH_URL")) else brave_url
+            endpoint = (
+                search_url
+                if (search_url and backend_kind == "brave" and not os.environ.get("AIAGENT_BRAVE_SEARCH_URL"))
+                else brave_url
+            )
             if key is None:
                 continue
             configs.append(
@@ -1485,7 +1621,11 @@ def search_executor_from_env(
     from .executors import MockSearchExecutor
     from .web_fetch import SearchRouterExecutor
 
-    router = build_router_from_env(proxy=proxy, allow_private_addrs=allow_private_addrs)
+    router = build_router_from_env(
+        proxy=proxy,
+        allow_private_addrs=allow_private_addrs,
+        require_proxy=(config.profile() == "production"),
+    )
     if router.providers:
         return SearchRouterExecutor(router=router, proxy=proxy, allow_private_addrs=allow_private_addrs)
     if allow_mock or config.profile() == "test":

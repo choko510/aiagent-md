@@ -132,7 +132,11 @@ def mock_search_server() -> Iterator[tuple[str, _MockSearchState]]:
                                 {"title": "Data URI", "url": "data:text/html,<h1>x</h1>", "content": "bad"},
                                 {"title": "File URI", "url": "file:///etc/passwd", "content": "bad"},
                                 {"title": "Loopback", "url": "http://127.0.0.1:8080/admin", "content": "bad"},
-                                {"title": "Metadata", "url": "http://169.254.169.254/latest/meta-data", "content": "bad"},
+                                {
+                                    "title": "Metadata",
+                                    "url": "http://169.254.169.254/latest/meta-data",
+                                    "content": "bad",
+                                },
                                 {"title": "IPv6 Loopback", "url": "http://[::1]/secret", "content": "bad"},
                                 {"title": "Private 10", "url": "http://10.0.0.1/internal", "content": "bad"},
                                 {"title": "Userinfo", "url": "https://user:pass@example.com/x", "content": "bad"},

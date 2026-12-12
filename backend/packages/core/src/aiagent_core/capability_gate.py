@@ -304,7 +304,6 @@ def _evaluate_multimodal_general_live(
     return False, "MMI_PRODUCTION_DISABLED", ("isolated_parser_sandbox_or_asr_worker_rpc",)
 
 
-
 def _evaluate_browser_live_observe_live(
     eff_profile: str,
     env: Mapping[str, str],

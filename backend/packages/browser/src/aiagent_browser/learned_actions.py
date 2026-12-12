@@ -104,6 +104,42 @@ _SENSITIVE_SELECTOR_RE = re.compile(
 )
 
 
+_SENSITIVE_AUTOCOMPLETE_VALUES: frozenset[str] = frozenset(
+    {
+        "current-password",
+        "new-password",
+        "one-time-code",
+        "cc-number",
+        "cc-csc",
+        "cc-exp",
+        "cc-exp-month",
+        "cc-exp-year",
+        "cc-name",
+    }
+)
+
+
+def is_sensitive_dom_attributes(dom_attributes: dict[str, Any] | None) -> bool:
+    """Detect sensitive input fields via DOM attributes even when the CSS selector is opaque (R16-08)."""
+    if not dom_attributes:
+        return False
+    input_type = str(dom_attributes.get("type") or "").strip().lower()
+    if input_type == "password":
+        return True
+    autocomplete = str(dom_attributes.get("autocomplete") or "").strip().lower()
+    if autocomplete in _SENSITIVE_AUTOCOMPLETE_VALUES:
+        return True
+    for key in ("name", "id", "aria-label", "placeholder", "data-testid", "data-field"):
+        raw_val = dom_attributes.get(key)
+        if isinstance(raw_val, str) and raw_val.strip() and is_sensitive_selector(raw_val):
+            return True
+    if input_type == "hidden":
+        name_val = str(dom_attributes.get("name") or "")
+        if is_sensitive_selector(name_val) or "csrf" in name_val.lower():
+            return True
+    return False
+
+
 def is_sensitive_selector(selector: str) -> bool:
     """Detect sensitive input selectors including underscore and camelCase forms."""
     if not selector:
@@ -113,6 +149,7 @@ def is_sensitive_selector(selector: str) -> bool:
     normalized = _CAMEL_SPLIT_RE.sub(r"\1 \2", selector)
     normalized = re.sub(r"""[\-_./:#\[\]()"'=]+""", " ", normalized)
     return bool(_SENSITIVE_SELECTOR_RE.search(normalized))
+
 
 _SENSITIVE_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Bearer / JWT / API tokens
@@ -151,7 +188,9 @@ def _is_sensitive_key(key: str) -> bool:
     norm = key.strip().lower().replace("-", "_")
     if norm in _SENSITIVE_KEY_TOKENS:
         return True
-    return any(tok in norm for tok in ("password", "passwd", "secret", "token", "cookie", "auth", "ssn", "cvv", "credit_card"))
+    return any(
+        tok in norm for tok in ("password", "passwd", "secret", "token", "cookie", "auth", "ssn", "cvv", "credit_card")
+    )
 
 
 def sanitize_text_value(value: str) -> str:
@@ -338,9 +377,7 @@ def sanitize_and_validate_step(
     act = step.action.strip().lower()
     if not act:
         raise RecipeError("step action must be non-empty")
-    if is_sensitive_selector(step.selector or "") or (
-        step.role_name and is_sensitive_selector(step.role_name)
-    ):
+    if is_sensitive_selector(step.selector or "") or (step.role_name and is_sensitive_selector(step.role_name)):
         raise RecipeError(f"sensitive input selector {step.selector!r} cannot be recorded")
 
     if act in FORBIDDEN_REPLAY_ACTIONS:
@@ -894,9 +931,7 @@ class LearnedBrowserActionEngine:
             return
         payload = {
             "records": [rec.to_dict() for rec in self._records.values()],
-            "versions": {
-                f"{k[0]}|{k[1]}|{k[2]}|{k[3]}": v for k, v in self._version_counters.items()
-            },
+            "versions": {f"{k[0]}|{k[1]}|{k[2]}|{k[3]}": v for k, v in self._version_counters.items()},
         }
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1248,9 +1283,7 @@ class LearnedBrowserActionEngine:
             act = step.action.strip().lower()
             if act in FORBIDDEN_REPLAY_ACTIONS or act not in READ_ONLY_ACTIONS:
                 raise RecipeError(f"action {step.action!r} is forbidden for learned browser replay")
-            sanitized.append(
-                sanitize_and_validate_step(step, allow_state_mutating=False, allow_approval_gated=False)
-            )
+            sanitized.append(sanitize_and_validate_step(step, allow_state_mutating=False, allow_approval_gated=False))
         rid = hashlib.sha256(
             f"{tenant_id}|{owner_id}|{fingerprint.origin}|{fingerprint.url_pattern}|{purpose}".encode()
         ).hexdigest()[:16]

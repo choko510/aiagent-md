@@ -348,7 +348,9 @@ class AdaptiveDomMatcher:
     def _attr_and_aria_similarity(fp: ElementFingerprint, el: lxml_html.HtmlElement) -> float:
         fp_attrs = dict(fp.attributes)
         actual_role_raw = el.get("role")
-        actual_role = actual_role_raw.strip().lower() if isinstance(actual_role_raw, str) and actual_role_raw.strip() else None
+        actual_role = (
+            actual_role_raw.strip().lower() if isinstance(actual_role_raw, str) and actual_role_raw.strip() else None
+        )
 
         score_parts: list[float] = []
         if fp.aria_role is not None:
@@ -993,7 +995,9 @@ class _MinimalAsyncWebSocket:
             await writer.wait_closed()
             raise ConnectionError(f"ws_handshake_failed:{lines[0] if lines else 'empty'}")
 
-        expected_accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()
+        ).decode("ascii")
         headers: dict[str, str] = {}
         for line in lines[1:]:
             if ":" in line:
@@ -1504,7 +1508,9 @@ class LightpandaExperimentalAdapter:
 
         ws: _MinimalAsyncWebSocket | None = None
         try:
-            info = await asyncio.to_thread(_http_get_json_loopback, cdp_http_endpoint, "/json/version", min(timeout_s, 3.0))
+            info = await asyncio.to_thread(
+                _http_get_json_loopback, cdp_http_endpoint, "/json/version", min(timeout_s, 3.0)
+            )
             ws_url = str(info.get("webSocketDebuggerUrl") or "")
             engine_version = str(info.get("Browser") or "Lightpanda")
             if not ws_url:
@@ -1577,7 +1583,9 @@ class LightpandaExperimentalAdapter:
                 )
 
             raw_val = result_obj.get("result", {}).get("value") if isinstance(result_obj, dict) else None
-            payload = json.loads(raw_val) if isinstance(raw_val, str) else (raw_val if isinstance(raw_val, dict) else {})
+            payload = (
+                json.loads(raw_val) if isinstance(raw_val, str) else (raw_val if isinstance(raw_val, dict) else {})
+            )
             if payload.get("jsError"):
                 return await self._fallback_to_chromium(
                     url=url,
@@ -1600,7 +1608,9 @@ class LightpandaExperimentalAdapter:
 
             html_str = str(payload.get("html") or "")
             # Enforce memory/size guard proportional to max_memory_mb
-            if len(html_str.encode("utf-8", errors="replace")) > min(4 * 1024 * 1024, self._pin.max_memory_mb * 1024 * 1024):
+            if len(html_str.encode("utf-8", errors="replace")) > min(
+                4 * 1024 * 1024, self._pin.max_memory_mb * 1024 * 1024
+            ):
                 return await self._fallback_to_chromium(
                     url=url,
                     reason="DOM_SIZE_CAP_EXCEEDED",
@@ -1623,7 +1633,15 @@ class LightpandaExperimentalAdapter:
                 cdp_ws_redacted=True,
                 duration_ms=round((time.monotonic() - started) * 1000.0, 2),
             )
-        except (TimeoutError, EOFError, ConnectionError, OSError, PermissionError, ValueError, json.JSONDecodeError) as exc:
+        except (
+            TimeoutError,
+            EOFError,
+            ConnectionError,
+            OSError,
+            PermissionError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
             return await self._fallback_to_chromium(
                 url=url,
                 reason=f"CDP_TRANSPORT_FAILURE:{type(exc).__name__}",
