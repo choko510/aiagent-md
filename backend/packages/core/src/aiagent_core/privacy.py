@@ -370,9 +370,7 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     # PEM private keys
-    re.compile(
-        r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----"
-    ),
+    re.compile(r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----"),
     # Platform API tokens
     re.compile(r"\baiag_[A-Za-z0-9_\-]{12,}\b"),
     # OpenAI / Anthropic / Stripe / Slack / GitHub style keys
@@ -716,9 +714,7 @@ class PrivacyService:
         if kind is not None and kind not in VALID_JOB_KINDS:
             raise PrivacyValidationError("INVALID_JOB_KIND", f"kind must be one of {sorted(VALID_JOB_KINDS)}")
         if status is not None and status not in VALID_JOB_STATUSES:
-            raise PrivacyValidationError(
-                "INVALID_JOB_STATUS", f"status must be one of {sorted(VALID_JOB_STATUSES)}"
-            )
+            raise PrivacyValidationError("INVALID_JOB_STATUS", f"status must be one of {sorted(VALID_JOB_STATUSES)}")
         eff_limit = max(1, min(int(limit), 200))
         clauses = ["tenant_id = %s"]
         params: list[Any] = [tid]
@@ -818,9 +814,7 @@ class PrivacyService:
             }
 
             # 1. Workspaces
-            ws_pred, ws_extra = self._subject_predicate(
-                stype, sid, user_col="owner_user_id", workspace_col="id"
-            )
+            ws_pred, ws_extra = self._subject_predicate(stype, sid, user_col="owner_user_id", workspace_col="id")
             for row in _iter_cursor(
                 conn,
                 f"SELECT tenant_id, id, owner_user_id, created_at, disabled_at FROM agent.workspaces WHERE tenant_id = %s{ws_pred} ORDER BY created_at ASC",
@@ -1738,7 +1732,12 @@ class PrivacyService:
         """Run bounded retention GC respecting ResourceGovernor backpressure and active legal holds."""
         tid = _validate_uuid(tenant_id, "tenant_id")
         aid = _validate_uuid(actor_id, "actor_id")
-        if not isinstance(batch_limit, int) or isinstance(batch_limit, bool) or batch_limit < 1 or batch_limit > MAX_GC_BATCH_LIMIT:
+        if (
+            not isinstance(batch_limit, int)
+            or isinstance(batch_limit, bool)
+            or batch_limit < 1
+            or batch_limit > MAX_GC_BATCH_LIMIT
+        ):
             raise PrivacyValidationError(
                 "INVALID_BATCH_LIMIT",
                 f"batch_limit must be an integer between 1 and {MAX_GC_BATCH_LIMIT}",
@@ -1817,9 +1816,7 @@ class PrivacyService:
                     (tid,),
                 ).fetchall()
                 serialized_holds = [_serialize_hold(h) for h in all_active_holds]
-                tenant_holds = [
-                    h for h in serialized_holds if h["subjectType"] == "tenant" and h["subjectId"] == tid
-                ]
+                tenant_holds = [h for h in serialized_holds if h["subjectType"] == "tenant" and h["subjectId"] == tid]
                 if tenant_holds:
                     hold_receipt: dict[str, Any] = {
                         "jobId": job_id,
@@ -1859,9 +1856,7 @@ class PrivacyService:
                         "job": job_dict,
                     }
 
-                held_user_ids = sorted(
-                    {h["subjectId"] for h in serialized_holds if h["subjectType"] == "user"}
-                )
+                held_user_ids = sorted({h["subjectId"] for h in serialized_holds if h["subjectType"] == "user"})
                 held_workspace_ids = sorted(
                     {h["subjectId"] for h in serialized_holds if h["subjectType"] == "workspace"}
                 )

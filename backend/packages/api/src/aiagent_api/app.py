@@ -3504,9 +3504,7 @@ def create_app(
 
     from .privacy_routes import build_privacy_router
 
-    app.include_router(
-        build_privacy_router(get_db, scope, resource_governor=governor, blob_root=multimodal_blob_root)
-    )
+    app.include_router(build_privacy_router(get_db, scope, resource_governor=governor, blob_root=multimodal_blob_root))
     install_observability(app, service_name="aiagent-api", mount_metrics=True)
     return app
 

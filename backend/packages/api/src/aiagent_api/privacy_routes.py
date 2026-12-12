@@ -72,7 +72,6 @@ def _resolve_subject_id(scope: Any, subject_type: str, explicit_subject_id: str 
     return str(scope.user_id)
 
 
-
 _PRIVACY_ADMIN_ROLES = frozenset({"admin", "owner", "compliance", "system"})
 
 

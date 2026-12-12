@@ -218,9 +218,7 @@ def test_migration_0071_schema_and_rls_cross_tenant_isolation(
     svc = PrivacyService(dbs["api"])
 
     # Tenant A creates legal hold, retention policy, and privacy job
-    hold_a = svc.place_legal_hold(
-        ta["tenantId"], "user", ta["userId"], "Litigation hold #1", ta["userId"]
-    )
+    hold_a = svc.place_legal_hold(ta["tenantId"], "user", ta["userId"], "Litigation hold #1", ta["userId"])
     pol_a = svc.upsert_retention_policy(ta["tenantId"], "messages", 30, ta["userId"])
     dsar_a = svc.create_dsar_export(ta["tenantId"], "user", ta["userId"], ta["userId"])
 
@@ -400,12 +398,8 @@ def test_erasure_workflow_legal_hold_token_validation_and_blob_deletion(
     blob_b.write_bytes(b"tenant-b-must-stay")
 
     # Step A: Active legal hold blocks erasure at preview time
-    hold = svc.place_legal_hold(
-        ta["tenantId"], "user", ta["userId"], "Regulatory hold", ta["userId"]
-    )
-    blocked_preview = svc.preview_erasure(
-        ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path
-    )
+    hold = svc.place_legal_hold(ta["tenantId"], "user", ta["userId"], "Regulatory hold", ta["userId"])
+    blocked_preview = svc.preview_erasure(ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path)
     assert blocked_preview["status"] == "blocked_legal_hold"
     assert blocked_preview["blockedByLegalHold"] is True
     assert blocked_preview["confirmToken"] is None
@@ -417,9 +411,7 @@ def test_erasure_workflow_legal_hold_token_validation_and_blob_deletion(
     assert released["active"] is False
     assert released["releasedAt"] is not None
 
-    preview = svc.preview_erasure(
-        ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path
-    )
+    preview = svc.preview_erasure(ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path)
     assert preview["status"] == "previewed"
     assert preview["blockedByLegalHold"] is False
     token = preview["confirmToken"]
@@ -441,28 +433,20 @@ def test_erasure_workflow_legal_hold_token_validation_and_blob_deletion(
 
     # Step C: Invalid confirm token is rejected without deleting anything
     with pytest.raises(PrivacyValidationError) as exc_info:
-        svc.confirm_erasure(
-            ta["tenantId"], preview["jobId"], "erasure_wrong_token", ta["userId"], blob_root=tmp_path
-        )
+        svc.confirm_erasure(ta["tenantId"], preview["jobId"], "erasure_wrong_token", ta["userId"], blob_root=tmp_path)
     assert exc_info.value.code == "INVALID_CONFIRM_TOKEN"
     assert blob_a.exists()
 
     # Step D: Hold placed BETWEEN preview and confirm fails closed!
-    hold2 = svc.place_legal_hold(
-        ta["tenantId"], "tenant", ta["tenantId"], "Emergency tenant hold", ta["userId"]
-    )
-    blocked_confirm = svc.confirm_erasure(
-        ta["tenantId"], preview["jobId"], token, ta["userId"], blob_root=tmp_path
-    )
+    hold2 = svc.place_legal_hold(ta["tenantId"], "tenant", ta["tenantId"], "Emergency tenant hold", ta["userId"])
+    blocked_confirm = svc.confirm_erasure(ta["tenantId"], preview["jobId"], token, ta["userId"], blob_root=tmp_path)
     assert blocked_confirm["status"] == "blocked_legal_hold"
     assert blocked_confirm["blockedByLegalHold"] is True
     assert blob_a.exists()
 
     # Step E: Release hold -> fresh preview -> confirm deletes PG rows + Tenant A blob + persists receipt
     svc.release_legal_hold(ta["tenantId"], hold2["id"], ta["userId"])
-    preview2 = svc.preview_erasure(
-        ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path
-    )
+    preview2 = svc.preview_erasure(ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path)
     confirmed = svc.confirm_erasure(
         ta["tenantId"], preview2["jobId"], preview2["confirmToken"], ta["userId"], blob_root=tmp_path
     )
