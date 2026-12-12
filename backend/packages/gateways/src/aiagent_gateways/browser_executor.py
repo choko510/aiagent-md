@@ -1921,6 +1921,7 @@ def browser_from_env(db: Database | None, *, search_executor: Any = None) -> Bro
                     shared_search_exec = search_executor_from_env(
                         proxy=os.environ.get("AIAGENT_EGRESS_PROXY"),
                         allow_private_addrs=allow_priv,
+                        db=db,
                     )
 
                 async def _env_search_fn(

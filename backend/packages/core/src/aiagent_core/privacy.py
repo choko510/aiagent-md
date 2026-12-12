@@ -536,6 +536,9 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
         restore_reappearance_prevention=True,
         implemented_tables=(
             "agent.browser_sessions",
+            "agent.browser_takeover_tickets",
+            "agent.browser_takeover_leases",
+            "agent.browser_takeover_input_receipts",
             "agent.learned_browser_actions",
             "agent.web_sessions",
         ),
@@ -2676,6 +2679,64 @@ class PrivacyService:
                 yield (
                     "browser_sessions",
                     [_scrub_secrets({"record_kind": "learned_browser_action", **dict(r)}) for r in page],
+                )
+
+        if _can_query_table(conn, "agent.browser_takeover_leases", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, lease_id, session_id, owner_user_id, workspace_id,
+                       generation, control_state, granted_at, expires_at, revoked_at,
+                       last_sequence, input_count
+                FROM agent.browser_takeover_leases
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY granted_at ASC, lease_id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "browser_sessions",
+                    [_scrub_secrets({"record_kind": "browser_takeover_lease", **dict(r)}) for r in page],
+                )
+
+        if _can_query_table(conn, "agent.browser_takeover_input_receipts", "SELECT"):
+            if subject_type == "user":
+                rc_sql = """
+                    SELECT tenant_id, session_id, lease_id, owner_user_id,
+                           idempotency_key, sequence_no, input_kind, status,
+                           created_at, updated_at
+                    FROM agent.browser_takeover_input_receipts
+                    WHERE tenant_id = %s AND owner_user_id = %s
+                    ORDER BY created_at ASC, idempotency_key ASC
+                """
+                rc_params: tuple[Any, ...] = (tenant_id, subject_id)
+            elif subject_type == "workspace":
+                rc_sql = """
+                    SELECT r.tenant_id, r.session_id, r.lease_id, r.owner_user_id,
+                           r.idempotency_key, r.sequence_no, r.input_kind, r.status,
+                           r.created_at, r.updated_at
+                    FROM agent.browser_takeover_input_receipts r
+                    JOIN agent.browser_takeover_leases l
+                      ON l.tenant_id = r.tenant_id AND l.lease_id = r.lease_id
+                    WHERE r.tenant_id = %s AND l.workspace_id = %s
+                    ORDER BY r.created_at ASC, r.idempotency_key ASC
+                """
+                rc_params = (tenant_id, subject_id)
+            else:
+                rc_sql = """
+                    SELECT tenant_id, session_id, lease_id, owner_user_id,
+                           idempotency_key, sequence_no, input_kind, status,
+                           created_at, updated_at
+                    FROM agent.browser_takeover_input_receipts
+                    WHERE tenant_id = %s
+                    ORDER BY created_at ASC, idempotency_key ASC
+                """
+                rc_params = (tenant_id,)
+            for page in _iter_paged(conn, rc_sql, rc_params, batch_size=batch_size):
+                yield (
+                    "browser_sessions",
+                    [_scrub_secrets({"record_kind": "browser_takeover_input_receipt", **dict(r)}) for r in page],
                 )
 
         # 16. Devices & consents (pg_devices; pairing tokens and public key digests excluded)

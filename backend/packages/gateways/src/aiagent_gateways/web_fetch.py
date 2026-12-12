@@ -668,7 +668,7 @@ class SearchRouterExecutor:
         return self._router.primary_destination()
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
-        from .search_router import DEFAULT_RESULT_COUNT, SearchRequest
+        from .search_router import DEFAULT_RESULT_COUNT, SearchExecutionContext, SearchRequest
 
         ctx = self.context.pop(effect_key, {})
         raw_count = args.get("result_count", args.get("count", DEFAULT_RESULT_COUNT))
@@ -682,10 +682,24 @@ class SearchRouterExecutor:
             timeout_s=float(args["timeout_s"]) if args.get("timeout_s") is not None else None,
             fanout=bool(args.get("fanout", False)),
         )
+        exec_ctx: SearchExecutionContext | None = None
+        if ctx:
+            exec_ctx = SearchExecutionContext(
+                tenant_id=str(ctx.get("tenant_id") or ""),
+                owner_user_id=str(ctx.get("owner_user_id") or ""),
+                workspace_id=str(ctx.get("workspace_id") or ""),
+                task_id=str(ctx.get("task_id") or ""),
+                run_id=str(ctx.get("run_id") or ""),
+                goal_revision=str(ctx.get("goal_revision") or "0"),
+                lease_epoch=str(ctx.get("lease_epoch") or "0"),
+                budget_reserver=ctx.get("budget_reserver"),
+                permit_validator=ctx.get("permit_validator"),
+            )
         return await self._router.search(
             req,
             permit=permit,
             permit_issuer=ctx.get("permit_issuer"),
+            exec_ctx=exec_ctx,
         )
 
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:

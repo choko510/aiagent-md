@@ -587,11 +587,25 @@ class RpcLiveObservationRelay:
             )
             return res
         if method == "browser.takeover.input":
+            extra_kw: dict[str, Any] = {}
+            if body.get("workspaceId") is not None:
+                extra_kw["workspace_id"] = str(body["workspaceId"])
+            if body.get("leaseId") is not None:
+                extra_kw["lease_id"] = str(body["leaseId"])
+            if body.get("generation") is not None:
+                extra_kw["generation"] = int(body["generation"])
+            if body.get("sequence") is not None:
+                extra_kw["sequence"] = int(body["sequence"])
+            if body.get("idempotencyKey") is not None:
+                extra_kw["idempotency_key"] = str(body["idempotencyKey"])
+            if body.get("requestDigest") is not None:
+                extra_kw["request_digest"] = str(body["requestDigest"])
             res = await gw.browser_takeover_input(
                 tenant_id=str(body["tenantId"]),
                 owner_user_id=str(body["ownerUserId"]),
                 session_id=str(body["sessionId"]),
                 event=dict(body["event"]),
+                **extra_kw,
             )
             return res
         raise RpcError("FORBIDDEN_METHOD")
@@ -906,6 +920,12 @@ class RpcLiveObservationRelay:
         owner_user_id: str,
         session_id: str,
         event: TakeoverInputEvent,
+        workspace_id: str | None = None,
+        lease_id: str | None = None,
+        generation: int | None = None,
+        sequence: int | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "kind": event.kind,
@@ -927,18 +947,43 @@ class RpcLiveObservationRelay:
             payload["deltaY"] = event.delta_y
         if event.url is not None:
             payload["url"] = event.url
+        rpc_body: dict[str, Any] = {
+            "tenantId": tenant_id,
+            "ownerUserId": owner_user_id,
+            "sessionId": session_id,
+            "event": payload,
+        }
+        if workspace_id is not None:
+            rpc_body["workspaceId"] = workspace_id
+        if lease_id is not None:
+            rpc_body["leaseId"] = lease_id
+        if generation is not None:
+            rpc_body["generation"] = int(generation)
+        if sequence is not None:
+            rpc_body["sequence"] = int(sequence)
+        if idempotency_key is not None:
+            rpc_body["idempotencyKey"] = idempotency_key
+        if request_digest is not None:
+            rpc_body["requestDigest"] = request_digest
         try:
-            return await self._call(
-                "browser.takeover.input",
-                {
-                    "tenantId": tenant_id,
-                    "ownerUserId": owner_user_id,
-                    "sessionId": session_id,
-                    "event": payload,
-                },
-            )
+            return await self._call("browser.takeover.input", rpc_body)
         except RpcError as exc:
-            if exc.code in ("UNSUPPORTED_INPUT_KIND", "TAKEOVER_LEASE_NOT_ACTIVE", "SESSION_CLOSED"):
+            if exc.code in (
+                "UNSUPPORTED_INPUT_KIND",
+                "FORBIDDEN_NAVIGATION_SCHEME",
+                "TAKEOVER_LEASE_NOT_ACTIVE",
+                "TAKEOVER_LEASE_MISMATCH",
+                "TAKEOVER_LEASE_EXPIRED",
+                "TAKEOVER_GENERATION_STALE",
+                "TICKET_OWNER_MISMATCH",
+                "TAKEOVER_INPUT_OUT_OF_ORDER",
+                "IDEMPOTENCY_PAYLOAD_MISMATCH",
+                "TAKEOVER_INPUT_ALREADY_FINALIZED",
+                "TAKEOVER_INPUT_LIMIT_EXCEEDED",
+                "TAKEOVER_AUTHORITY_UNAVAILABLE",
+                "SESSION_CLOSED",
+                "SESSION_NOT_FOUND",
+            ):
                 raise TakeoverError(exc.code, code=exc.code) from None
             raise TakeoverError("TAKEOVER_INPUT_SINK_UNAVAILABLE", code="TAKEOVER_INPUT_SINK_UNAVAILABLE") from None
 
@@ -1799,19 +1844,27 @@ def build_browser_observe_router(
             raise HTTPException(403, detail={"error": code}) from None
         if code in ("TICKET_EXPIRED", "TICKET_REVOKED"):
             raise HTTPException(410, detail={"error": code}) from None
+        if code == "SESSION_NOT_FOUND":
+            raise HTTPException(404, detail={"error": code}) from None
         if code in (
             "TICKET_REPLAYED",
             "CONCURRENT_TAKEOVER_DENIED",
             "AGENT_PAUSED_FOR_TAKEOVER",
             "TAKEOVER_LEASE_NOT_ACTIVE",
             "TAKEOVER_LEASE_MISMATCH",
+            "TAKEOVER_LEASE_EXPIRED",
+            "TAKEOVER_GENERATION_STALE",
             "SESSION_CLOSED",
             "TAKEOVER_INPUT_OUT_OF_ORDER",
+            "IDEMPOTENCY_PAYLOAD_MISMATCH",
+            "TAKEOVER_INPUT_ALREADY_FINALIZED",
+            "TAKEOVER_INPUT_IN_FLIGHT",
+            "TAKEOVER_INPUT_OUTCOME_UNKNOWN",
         ):
             raise HTTPException(409, detail={"error": code}) from None
         if code == "TAKEOVER_INPUT_LIMIT_EXCEEDED":
             raise HTTPException(429, detail={"error": code}) from None
-        if code == "TAKEOVER_INPUT_SINK_UNAVAILABLE":
+        if code in ("TAKEOVER_INPUT_SINK_UNAVAILABLE", "TAKEOVER_AUTHORITY_UNAVAILABLE"):
             raise HTTPException(503, detail={"error": code}) from None
         raise HTTPException(422, detail={"error": code}) from None
 
@@ -1972,32 +2025,94 @@ def build_browser_observe_router(
                     sink=resolved_sink,
                 )
             elif hub.relay is not None:
-                active_lease = hub.takeover_manager.get_active_lease(session_id)
-                if active_lease is None:
-                    raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
-                if active_lease.lease_id != req_model.lease_id:
-                    raise TakeoverError("TAKEOVER_LEASE_MISMATCH", code="TAKEOVER_LEASE_MISMATCH")
-                if (
-                    active_lease.tenant_id != tenant_id
-                    or active_lease.owner_id != user_id
-                    or active_lease.workspace_id != eff_workspace
-                ):
-                    raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
-                rpc_res = await hub.relay.forward_takeover_input(
-                    tenant_id=tenant_id,
-                    owner_user_id=user_id,
-                    session_id=session_id,
-                    event=evt,
-                )
-                res = hub.takeover_manager.forward_human_input(
+                # R17-02: Authorize, sequence-check, and reserve receipt BEFORE RPC side effect!
+                resv = await asyncio.to_thread(
+                    hub.takeover_manager.reserve_human_input,
                     lease_id=req_model.lease_id,
                     tenant_id=tenant_id,
                     owner_id=user_id,
                     workspace_id=eff_workspace,
                     session_id=session_id,
                     event=evt,
-                    sink=lambda _sid, _ev: rpc_res,
                 )
+                if resv.get("deduplicated"):
+                    res = dict(resv["cachedResult"])
+                else:
+                    try:
+                        rpc_res = await hub.relay.forward_takeover_input(
+                            tenant_id=tenant_id,
+                            owner_user_id=user_id,
+                            workspace_id=eff_workspace,
+                            session_id=session_id,
+                            lease_id=req_model.lease_id,
+                            generation=int(resv["generation"]),
+                            sequence=int(resv["sequence"]),
+                            idempotency_key=str(resv["idempotencyKey"]),
+                            request_digest=str(resv["requestDigest"]),
+                            event=evt,
+                        )
+                    except TakeoverError as exc:
+                        final_status = (
+                            "REJECTED"
+                            if exc.code
+                            in (
+                                "UNSUPPORTED_INPUT_KIND",
+                                "FORBIDDEN_NAVIGATION_SCHEME",
+                                "TAKEOVER_LEASE_NOT_ACTIVE",
+                                "TAKEOVER_LEASE_MISMATCH",
+                                "TAKEOVER_LEASE_EXPIRED",
+                                "TAKEOVER_GENERATION_STALE",
+                                "TICKET_OWNER_MISMATCH",
+                                "SESSION_CLOSED",
+                                "SESSION_NOT_FOUND",
+                            )
+                            else "UNKNOWN"
+                        )
+                        await asyncio.to_thread(
+                            hub.takeover_manager.finalize_human_input,
+                            tenant_id=tenant_id,
+                            owner_id=user_id,
+                            workspace_id=eff_workspace,
+                            session_id=session_id,
+                            lease_id=req_model.lease_id,
+                            idempotency_key=str(resv["idempotencyKey"]),
+                            request_digest=str(resv["requestDigest"]),
+                            event=evt,
+                            input_count=int(resv["inputCount"]),
+                            status=final_status,
+                            sink_result=None,
+                        )
+                        raise
+                    except Exception:
+                        await asyncio.to_thread(
+                            hub.takeover_manager.finalize_human_input,
+                            tenant_id=tenant_id,
+                            owner_id=user_id,
+                            workspace_id=eff_workspace,
+                            session_id=session_id,
+                            lease_id=req_model.lease_id,
+                            idempotency_key=str(resv["idempotencyKey"]),
+                            request_digest=str(resv["requestDigest"]),
+                            event=evt,
+                            input_count=int(resv["inputCount"]),
+                            status="UNKNOWN",
+                            sink_result=None,
+                        )
+                        raise
+                    res = await asyncio.to_thread(
+                        hub.takeover_manager.finalize_human_input,
+                        tenant_id=tenant_id,
+                        owner_id=user_id,
+                        workspace_id=eff_workspace,
+                        session_id=session_id,
+                        lease_id=req_model.lease_id,
+                        idempotency_key=str(resv["idempotencyKey"]),
+                        request_digest=str(resv["requestDigest"]),
+                        event=evt,
+                        input_count=int(resv["inputCount"]),
+                        status="APPLIED",
+                        sink_result=rpc_res,
+                    )
             else:
                 raise TakeoverError("TAKEOVER_INPUT_SINK_UNAVAILABLE", code="TAKEOVER_INPUT_SINK_UNAVAILABLE")
         except TakeoverError as exc:

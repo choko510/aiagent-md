@@ -2236,6 +2236,7 @@ class ToolGateway:
                 "tool": tool,
                 "tenant_id": claim.tenant_id,
                 "owner_user_id": claim.owner_user_id,
+                "workspace_id": str(intent.get("workspace_id") or args.get("workspaceId") or ""),
                 "task_id": claim.task_id,
                 "run_id": claim.run_id,
                 "intent_id": intent["id"],
@@ -3024,38 +3025,37 @@ class ToolGateway:
         owner_user_id: str,
         session_id: str,
         event: dict[str, Any],
+        workspace_id: str | None = None,
+        lease_id: str | None = None,
+        generation: int | None = None,
+        sequence: int | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
     ) -> dict[str, Any]:
-        """Authenticated cross-process Human Takeover input RPC (R16-05)."""
-        from aiagent_browser.takeover_controller import ALLOWED_TAKEOVER_INPUT_KINDS, TakeoverInputEvent
+        """Authenticated cross-process Human Takeover input RPC with pre-side-effect authority check (R17-02)."""
+        from urllib.parse import urlsplit
+
+        from aiagent_browser.takeover_controller import (
+            ALLOWED_TAKEOVER_INPUT_KINDS,
+            TakeoverError,
+            TakeoverHandoffManager,
+            TakeoverInputEvent,
+            compute_input_request_digest,
+        )
 
         if not tenant_id.strip() or not owner_user_id.strip() or not is_uuid7(session_id):
             raise RpcError("BAD_REQUEST")
         kind = str(event.get("kind") or "").strip().lower()
         if kind not in ALLOWED_TAKEOVER_INPUT_KINDS:
             raise RpcError("UNSUPPORTED_INPUT_KIND")
-        ex = self._browser_executor()
-        if ex is None or not hasattr(ex, "forward_takeover_input"):
-            raise RpcError("UNAVAILABLE", "TAKEOVER_INPUT_SINK_UNAVAILABLE")
-        if isinstance(self.db, Database):
-
-            def _check_takeover_db() -> dict[str, Any] | None:
-                with self.db.tx(tenant=tenant_id) as c:
-                    return c.execute(
-                        "SELECT bs.state, bs.mode, bs.closed_at"
-                        " FROM agent.browser_sessions bs"
-                        " JOIN agent.tasks t ON t.tenant_id = bs.tenant_id AND t.id = bs.task_id"
-                        " WHERE bs.tenant_id = %s AND bs.owner_user_id = %s AND bs.id = %s"
-                        " AND agent.scope_active(%s, %s, t.workspace_id)",
-                        (tenant_id, owner_user_id, session_id, tenant_id, owner_user_id),
-                    ).fetchone()
-
-            row = await asyncio.to_thread(_check_takeover_db)
-            if row is None:
-                raise RpcError("NOT_FOUND")
-            if row["closed_at"] is not None or row["state"] == "CLOSED":
-                raise RpcError("SESSION_CLOSED")
-            if row["mode"] != "HUMAN":
-                raise RpcError("TAKEOVER_LEASE_NOT_ACTIVE")
+        raw_url = str(event["url"]) if event.get("url") is not None else None
+        if kind == "navigate" and raw_url is not None:
+            try:
+                scheme = urlsplit(raw_url.strip()).scheme.lower()
+            except ValueError:
+                scheme = ""
+            if scheme not in ("http", "https"):
+                raise RpcError("FORBIDDEN_NAVIGATION_SCHEME")
 
         evt = TakeoverInputEvent(
             kind=kind,  # type: ignore[arg-type]
@@ -3066,9 +3066,48 @@ class ToolGateway:
             key=str(event["key"]) if event.get("key") is not None else None,
             delta_x=int(event["deltaX"]) if event.get("deltaX") is not None else None,
             delta_y=int(event["deltaY"]) if event.get("deltaY") is not None else None,
-            url=str(event["url"]) if event.get("url") is not None else None,
+            url=raw_url,
             sensitive=bool(event.get("sensitive", False)),
+            sequence=sequence,
+            idempotency_key=idempotency_key,
         )
+
+        ex = self._browser_executor()
+        if ex is None or not hasattr(ex, "forward_takeover_input"):
+            raise RpcError("UNAVAILABLE", "TAKEOVER_INPUT_SINK_UNAVAILABLE")
+
+        if isinstance(self.db, Database):
+            if (
+                not lease_id
+                or not workspace_id
+                or generation is None
+                or sequence is None
+                or not idempotency_key
+                or not request_digest
+            ):
+                raise RpcError("TAKEOVER_LEASE_MISMATCH")
+            computed_digest = compute_input_request_digest(evt)
+            if computed_digest != request_digest:
+                raise RpcError("IDEMPOTENCY_PAYLOAD_MISMATCH")
+
+            def _verify_gateway_authority() -> None:
+                mgr = TakeoverHandoffManager(db=self.db)
+                mgr.verify_gateway_input_authority(
+                    tenant_id=tenant_id,
+                    owner_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    session_id=session_id,
+                    lease_id=lease_id,
+                    generation=generation,
+                    sequence=sequence,
+                    idempotency_key=idempotency_key,
+                    request_digest=request_digest,
+                )
+
+            try:
+                await asyncio.to_thread(_verify_gateway_authority)
+            except TakeoverError as exc:
+                raise RpcError(exc.code) from None
         try:
             result = await asyncio.to_thread(ex.forward_takeover_input, session_id, evt)
         except BrowserError as exc:

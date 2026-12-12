@@ -342,7 +342,7 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     if config.profile() != "production" and os.environ.get("AIAGENT_WEB_FETCH_ALLOW_PRIVATE"):
         allow_priv = frozenset(x.strip() for x in os.environ["AIAGENT_WEB_FETCH_ALLOW_PRIVATE"].split(",") if x.strip())
 
-    search_exec: Executor = search_executor_from_env(proxy=proxy_url, allow_private_addrs=allow_priv)
+    search_exec: Executor = search_executor_from_env(proxy=proxy_url, allow_private_addrs=allow_priv, db=db)
 
     out: dict[str, Executor] = {
         "mock_search": search_exec,

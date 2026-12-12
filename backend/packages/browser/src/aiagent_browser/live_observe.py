@@ -59,6 +59,7 @@ def verify_browser_isolation_attestation(
     env: Mapping[str, str],
     *,
     require_attestation: bool = False,
+    expected_worker_identity: str | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Verify CAMP-K signed Docker isolation attestation when configured or required (R16-06)."""
     att_path_raw = (
@@ -111,6 +112,16 @@ def verify_browser_isolation_attestation(
     )
     if not ok:
         return False, tuple(failures)
+    eff_worker_id = (expected_worker_identity or env.get("AIAGENT_BROWSER_WORKER_IDENTITY") or "").strip()
+    if eff_worker_id:
+        att_worker_id = str(
+            att_doc.get("worker_identity")
+            or (att_doc.get("claims") or {}).get("worker_identity")
+            or att_doc.get("deployment_identity")
+            or ""
+        ).strip()
+        if att_worker_id != eff_worker_id:
+            return False, ("isolation_attestation_worker_identity_mismatch",)
     return True, ()
 
 

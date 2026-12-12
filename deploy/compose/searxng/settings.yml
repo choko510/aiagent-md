@@ -18,8 +18,7 @@ search:
 server:
   bind_address: "0.0.0.0"
   port: 8080
-  # Override via SEARXNG_SECRET environment variable in Docker Compose.
-  secret_key: "replace-via-searxng-secret-env"
+  # Supplied strictly via required SEARXNG_SECRET environment variable (no hardcoded default).
   limiter: true
   public_instance: false
   image_proxy: false

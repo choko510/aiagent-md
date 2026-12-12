@@ -81,7 +81,7 @@ def _migrated_pg_url(base_url: str):
 
     env = make_database("camp_d_e2e")
     try:
-        yield env.url
+        yield env.owner
     finally:
         drop_database(env.name)
 

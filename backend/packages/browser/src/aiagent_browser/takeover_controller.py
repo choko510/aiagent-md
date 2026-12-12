@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import threading
@@ -142,6 +143,26 @@ def classify_challenge_route(
 
 def _hash_takeover_ticket(raw_ticket: str) -> str:
     return hashlib.sha256(raw_ticket.encode("utf-8")).hexdigest()
+
+
+MAX_LEASE_TTL_SECONDS = 1800
+
+
+def compute_input_request_digest(event: TakeoverInputEvent) -> str:
+    """Compute a deterministic SHA-256 digest of a takeover input payload (never logs/stores plaintext)."""
+    payload = {
+        "kind": event.kind,
+        "x": event.x,
+        "y": event.y,
+        "selector": event.selector,
+        "text": event.text,
+        "key": event.key,
+        "delta_y": event.delta_y,
+        "url": event.url,
+        "sensitive": bool(event.sensitive),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _now_iso(ts: float | None = None) -> str:
@@ -462,6 +483,16 @@ class TakeoverHandoffManager:
             return None
         return lease
 
+    def _use_pg_authority(self, tenant_id: str, session_id: str, owner_id: str | None = None) -> Any:
+        db = self._resolve_db()
+        if db is None:
+            return None
+        if not (self._is_uuid_like(tenant_id) and self._is_uuid_like(session_id)):
+            return None
+        if owner_id is not None and not self._is_uuid_like(owner_id):
+            return None
+        return db
+
     def issue_ticket(
         self,
         *,
@@ -486,6 +517,45 @@ class TakeoverHandoffManager:
 
         with self._lock:
             now = self._clock()
+            db = self._use_pg_authority(tenant_id, session_id, owner_id)
+            if db is not None:
+                if not self._is_uuid_like(workspace_id):
+                    raise TakeoverError("INVALID_TICKET_SCOPE", code="INVALID_TICKET_SCOPE")
+                try:
+                    with db.tx(tenant=tenant_id) as c:
+                        c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
+                        srow = c.execute(
+                            "SELECT state, mode, closed_at FROM agent.browser_sessions"
+                            " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s FOR UPDATE",
+                            (tenant_id, owner_id, session_id),
+                        ).fetchone()
+                        if srow is None:
+                            raise TakeoverError("SESSION_NOT_FOUND", code="SESSION_NOT_FOUND")
+                        if srow["closed_at"] is not None or srow["state"] == "CLOSED":
+                            raise TakeoverError("SESSION_CLOSED", code="SESSION_CLOSED")
+                        c.execute(
+                            "INSERT INTO agent.browser_takeover_tickets "
+                            "(tenant_id, ticket_hash, ticket_id, owner_user_id, workspace_id, session_id, reason, issued_at, expires_at) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, to_timestamp(%s), to_timestamp(%s))",
+                            (
+                                tenant_id,
+                                ticket_hash,
+                                ticket_id,
+                                owner_id,
+                                workspace_id,
+                                session_id,
+                                clean_reason,
+                                now,
+                                now + eff_ttl,
+                            ),
+                        )
+                except TakeoverError:
+                    raise
+                except Exception as exc:
+                    raise TakeoverError(
+                        "TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE"
+                    ) from exc
+
             rec = TakeoverTicketRecord(
                 ticket_id=ticket_id,
                 ticket_hash=ticket_hash,
@@ -524,9 +594,191 @@ class TakeoverHandoffManager:
         """Atomically verify and consume a one-time handoff ticket, acquiring an exclusive control lease."""
         if not isinstance(raw_ticket, str) or not raw_ticket.strip():
             raise TakeoverError("TICKET_INVALID", code="TICKET_INVALID")
+        eff_lease_ttl = self._default_lease_ttl_s if lease_ttl_seconds is None else int(lease_ttl_seconds)
+        if eff_lease_ttl <= 0 or eff_lease_ttl > MAX_LEASE_TTL_SECONDS:
+            raise TakeoverError("INVALID_LEASE_TTL", code="INVALID_LEASE_TTL")
         cand_hash = _hash_takeover_ticket(raw_ticket.strip())
 
         with self._lock:
+            now = self._clock()
+            db = self._use_pg_authority(tenant_id, session_id, owner_id)
+            if db is not None:
+                if not self._is_uuid_like(workspace_id):
+                    raise TakeoverError("INVALID_TICKET_SCOPE", code="INVALID_TICKET_SCOPE")
+                lease_id = f"lease_{secrets.token_hex(12)}"
+                try:
+                    with db.tx(tenant=tenant_id) as c:
+                        c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
+                        srow = c.execute(
+                            "SELECT state, mode, generation, closed_at FROM agent.browser_sessions"
+                            " WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                            (tenant_id, session_id),
+                        ).fetchone()
+                        if srow is None:
+                            raise TakeoverError("SESSION_NOT_FOUND", code="SESSION_NOT_FOUND")
+                        if srow["closed_at"] is not None or srow["state"] == "CLOSED":
+                            raise TakeoverError("SESSION_CLOSED", code="SESSION_CLOSED")
+
+                        trow = c.execute(
+                            "SELECT ticket_id, owner_user_id, workspace_id, session_id, reason, "
+                            "EXTRACT(EPOCH FROM expires_at) AS expires_epoch, consumed_at, revoked_at "
+                            "FROM agent.browser_takeover_tickets "
+                            "WHERE tenant_id=%s AND ticket_hash=%s FOR UPDATE",
+                            (tenant_id, cand_hash),
+                        ).fetchone()
+                        if trow is None:
+                            raise TakeoverError("TICKET_INVALID", code="TICKET_INVALID")
+                        if (
+                            str(trow["owner_user_id"]) != owner_id
+                            or str(trow["workspace_id"]) != workspace_id
+                            or str(trow["session_id"]) != session_id
+                        ):
+                            self._record_audit(
+                                event_type="ticket_owner_mismatch",
+                                session_id=session_id,
+                                tenant_id=tenant_id,
+                                owner_id=owner_id,
+                                workspace_id=workspace_id,
+                                detail={"ticketId": str(trow["ticket_id"])},
+                            )
+                            raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
+                        if trow["revoked_at"] is not None:
+                            raise TakeoverError("TICKET_REVOKED", code="TICKET_REVOKED")
+                        if trow["consumed_at"] is not None:
+                            self._record_audit(
+                                event_type="ticket_replayed",
+                                session_id=session_id,
+                                tenant_id=tenant_id,
+                                owner_id=owner_id,
+                                workspace_id=workspace_id,
+                                detail={"ticketId": str(trow["ticket_id"])},
+                            )
+                            raise TakeoverError("TICKET_REPLAYED", code="TICKET_REPLAYED")
+                        if now >= float(trow["expires_epoch"]):
+                            raise TakeoverError("TICKET_EXPIRED", code="TICKET_EXPIRED")
+
+                        lrow = c.execute(
+                            "SELECT lease_id, EXTRACT(EPOCH FROM expires_at) AS expires_epoch "
+                            "FROM agent.browser_takeover_leases "
+                            "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL AND control_state='HUMAN' "
+                            "FOR UPDATE",
+                            (tenant_id, session_id),
+                        ).fetchone()
+                        if lrow is not None:
+                            if now < float(lrow["expires_epoch"]):
+                                self._record_audit(
+                                    event_type="concurrent_takeover_denied",
+                                    session_id=session_id,
+                                    tenant_id=tenant_id,
+                                    owner_id=owner_id,
+                                    workspace_id=workspace_id,
+                                    detail={"ticketId": str(trow["ticket_id"]), "activeLeaseId": str(lrow["lease_id"])},
+                                )
+                                raise TakeoverError("CONCURRENT_TAKEOVER_DENIED", code="CONCURRENT_TAKEOVER_DENIED")
+                            c.execute(
+                                "UPDATE agent.browser_takeover_leases "
+                                "SET control_state='PAUSED', revoked_at=to_timestamp(%s) "
+                                "WHERE tenant_id=%s AND lease_id=%s",
+                                (now, tenant_id, str(lrow["lease_id"])),
+                            )
+
+                        try:
+                            n_row = c.execute(
+                                "INSERT INTO agent.human_takeover_nonces (nonce, tenant_id, session_id, expires_at) "
+                                "VALUES (%s, %s, %s, to_timestamp(%s)) "
+                                "ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
+                                (f"tk:{cand_hash}", tenant_id, session_id, float(trow["expires_epoch"])),
+                            ).fetchone()
+                        except Exception as exc:
+                            raise TakeoverError(
+                                "TAKEOVER_NONCE_PERSISTENCE_FAILED", code="TAKEOVER_NONCE_PERSISTENCE_FAILED"
+                            ) from exc
+                        if n_row is None:
+                            raise TakeoverError("TICKET_REPLAYED", code="TICKET_REPLAYED")
+
+                        c.execute(
+                            "UPDATE agent.browser_takeover_tickets SET consumed_at=to_timestamp(%s) "
+                            "WHERE tenant_id=%s AND ticket_hash=%s AND consumed_at IS NULL",
+                            (now, tenant_id, cand_hash),
+                        )
+
+                        if srow["mode"] == "AGENT":
+                            st_row = c.execute(
+                                "SELECT generation FROM agent.browser_session_takeover_start(%s,%s,%s,%s)",
+                                (tenant_id, session_id, owner_id, str(trow["reason"])),
+                            ).fetchone()
+                            if st_row is None:
+                                raise TakeoverError("TAKEOVER_NOT_ALLOWED", code="TAKEOVER_NOT_ALLOWED")
+                            next_gen = int(st_row["generation"])
+                        else:
+                            g_row = c.execute(
+                                "UPDATE agent.browser_sessions SET generation = generation + 1, updated_at = to_timestamp(%s) "
+                                "WHERE tenant_id=%s AND id=%s RETURNING generation",
+                                (now, tenant_id, session_id),
+                            ).fetchone()
+                            next_gen = int(g_row["generation"])
+
+                        c.execute(
+                            "INSERT INTO agent.browser_takeover_leases "
+                            "(tenant_id, lease_id, session_id, owner_user_id, workspace_id, ticket_hash, "
+                            "generation, control_state, granted_at, expires_at, last_sequence, input_count, max_inputs) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, 'HUMAN', to_timestamp(%s), to_timestamp(%s), 0, 0, %s)",
+                            (
+                                tenant_id,
+                                lease_id,
+                                session_id,
+                                owner_id,
+                                workspace_id,
+                                cand_hash,
+                                next_gen,
+                                now,
+                                now + eff_lease_ttl,
+                                self._max_inputs_per_lease,
+                            ),
+                        )
+                        ticket_id_str = str(trow["ticket_id"])
+                        reason_str = str(trow["reason"])
+                except TakeoverError:
+                    raise
+                except Exception as exc:
+                    raise TakeoverError(
+                        "TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE"
+                    ) from exc
+
+                self._session_generations[session_id] = next_gen
+                self._paused_sessions.pop(session_id, None)
+                self._last_input_seq.pop(lease_id, None)
+                self._session_states[session_id] = TakeoverState.HUMAN
+                lease = TakeoverLease(
+                    lease_id=lease_id,
+                    ticket_id=ticket_id_str,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    session_id=session_id,
+                    reason=reason_str,
+                    acquired_at=now,
+                    expires_at=now + eff_lease_ttl,
+                    agent_paused=True,
+                    active=True,
+                    generation=next_gen,
+                )
+                self._active_leases[session_id] = lease
+                self._record_audit(
+                    event_type="takeover_acquired",
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    detail={
+                        "ticketId": ticket_id_str,
+                        "leaseId": lease.lease_id,
+                        "reason": reason_str,
+                        "generation": next_gen,
+                    },
+                )
+                return lease
+
             matched: TakeoverTicketRecord | None = None
             for rec in self._tickets_by_id.values():
                 if hmac.compare_digest(rec.ticket_hash, cand_hash):
@@ -534,7 +786,6 @@ class TakeoverHandoffManager:
                     break
             if matched is None:
                 raise TakeoverError("TICKET_INVALID", code="TICKET_INVALID")
-
             if (
                 matched.tenant_id != tenant_id
                 or matched.owner_id != owner_id
@@ -550,7 +801,6 @@ class TakeoverHandoffManager:
                     detail={"ticketId": matched.ticket_id},
                 )
                 raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
-
             if matched.revoked:
                 raise TakeoverError("TICKET_REVOKED", code="TICKET_REVOKED")
             if matched.consumed:
@@ -563,8 +813,6 @@ class TakeoverHandoffManager:
                     detail={"ticketId": matched.ticket_id},
                 )
                 raise TakeoverError("TICKET_REPLAYED", code="TICKET_REPLAYED")
-
-            now = self._clock()
             if now >= matched.expires_at:
                 raise TakeoverError("TICKET_EXPIRED", code="TICKET_EXPIRED")
 
@@ -580,55 +828,9 @@ class TakeoverHandoffManager:
                 )
                 raise TakeoverError("CONCURRENT_TAKEOVER_DENIED", code="CONCURRENT_TAKEOVER_DENIED")
 
-            pg_gen: int | None = None
-            db = self._resolve_db()
-            if (
-                db is not None
-                and self._is_uuid_like(tenant_id)
-                and self._is_uuid_like(owner_id)
-                and self._is_uuid_like(session_id)
-            ):
-                with db.tx(tenant=tenant_id) as c:
-                    c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
-                    row = c.execute(
-                        "SELECT state, mode, generation, closed_at FROM agent.browser_sessions"
-                        " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s FOR UPDATE",
-                        (tenant_id, owner_id, session_id),
-                    ).fetchone()
-                    if row is not None:
-                        if row["closed_at"] is not None or row["state"] == "CLOSED":
-                            raise TakeoverError("SESSION_CLOSED", code="SESSION_CLOSED")
-                        # Attempt atomic cross-worker nonce consumption if table privileges allow
-                        try:
-                            c.execute("SAVEPOINT sp_takeover_nonce")
-                            n_row = c.execute(
-                                "INSERT INTO agent.human_takeover_nonces (nonce, tenant_id, session_id, expires_at)"
-                                " VALUES (%s, %s, %s, to_timestamp(%s))"
-                                " ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
-                                (f"tk:{matched.ticket_hash}", tenant_id, session_id, matched.expires_at),
-                            ).fetchone()
-                            c.execute("RELEASE SAVEPOINT sp_takeover_nonce")
-                            if n_row is None:
-                                raise TakeoverError("TICKET_REPLAYED", code="TICKET_REPLAYED")
-                        except TakeoverError:
-                            raise
-                        except Exception:
-                            c.execute("ROLLBACK TO SAVEPOINT sp_takeover_nonce")
-                        if row["mode"] == "AGENT":
-                            st_row = c.execute(
-                                "SELECT generation FROM agent.browser_session_takeover_start(%s,%s,%s,%s)",
-                                (tenant_id, session_id, owner_id, matched.reason),
-                            ).fetchone()
-                            if st_row is None:
-                                raise TakeoverError("TAKEOVER_NOT_ALLOWED", code="TAKEOVER_NOT_ALLOWED")
-                            pg_gen = int(st_row["generation"])
-                        else:
-                            pg_gen = int(row["generation"])
-
             matched.consumed = True
             matched.consumed_at = now
-            eff_lease_ttl = self._default_lease_ttl_s if lease_ttl_seconds is None else max(1, int(lease_ttl_seconds))
-            next_gen = pg_gen if pg_gen is not None else (self._session_generations.get(session_id, 0) + 1)
+            next_gen = self._session_generations.get(session_id, 0) + 1
             self._session_generations[session_id] = next_gen
             self._paused_sessions.pop(session_id, None)
             self._last_input_seq.pop(session_id, None)
@@ -668,8 +870,22 @@ class TakeoverHandoffManager:
             rec = self._tickets_by_id.get(ticket_id)
             if rec is None:
                 return False
+            now = self._clock()
+            db = self._use_pg_authority(rec.tenant_id, rec.session_id, rec.owner_id)
+            if db is not None:
+                try:
+                    with db.tx(tenant=rec.tenant_id) as c:
+                        c.execute(
+                            "UPDATE agent.browser_takeover_tickets SET revoked_at=to_timestamp(%s) "
+                            "WHERE tenant_id=%s AND ticket_hash=%s AND revoked_at IS NULL",
+                            (now, rec.tenant_id, rec.ticket_hash),
+                        )
+                except Exception as exc:
+                    raise TakeoverError(
+                        "TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE"
+                    ) from exc
             rec.revoked = True
-            rec.revoked_at = self._clock()
+            rec.revoked_at = now
             rec.revoked_reason = reason
             self._record_audit(
                 event_type="ticket_revoked",
@@ -681,17 +897,50 @@ class TakeoverHandoffManager:
             )
             return True
 
-    def revoke_session(self, session_id: str, *, reason: str = "SESSION_REVOKED") -> None:
+    def revoke_session(self, session_id: str, *, tenant_id: str | None = None, reason: str = "SESSION_REVOKED") -> None:
         with self._lock:
             now = self._clock()
+            eff_tenant = tenant_id
+            lease = self._active_leases.pop(session_id, None)
+            if eff_tenant is None and lease is not None:
+                eff_tenant = lease.tenant_id
             for rec in self._tickets_by_id.values():
-                if rec.session_id == session_id and not rec.revoked:
-                    rec.revoked = True
-                    rec.revoked_at = now
-                    rec.revoked_reason = reason
+                if rec.session_id == session_id:
+                    if eff_tenant is None:
+                        eff_tenant = rec.tenant_id
+                    if not rec.revoked:
+                        rec.revoked = True
+                        rec.revoked_at = now
+                        rec.revoked_reason = reason
+            if eff_tenant is not None:
+                db = self._use_pg_authority(eff_tenant, session_id)
+                if db is not None:
+                    try:
+                        with db.tx(tenant=eff_tenant) as c:
+                            c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
+                            c.execute(
+                                "UPDATE agent.browser_takeover_tickets SET revoked_at=to_timestamp(%s) "
+                                "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL",
+                                (now, eff_tenant, session_id),
+                            )
+                            c.execute(
+                                "UPDATE agent.browser_takeover_leases "
+                                "SET control_state='REVOKED', revoked_at=to_timestamp(%s) "
+                                "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL",
+                                (now, eff_tenant, session_id),
+                            )
+                            c.execute(
+                                "UPDATE agent.browser_sessions "
+                                "SET state='PAUSED', generation = generation + 1, updated_at=to_timestamp(%s) "
+                                "WHERE tenant_id=%s AND id=%s AND closed_at IS NULL",
+                                (now, eff_tenant, session_id),
+                            )
+                    except Exception as exc:
+                        raise TakeoverError(
+                            "TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE"
+                        ) from exc
             self._session_states[session_id] = TakeoverState.REVOKED
             self._paused_sessions.pop(session_id, None)
-            lease = self._active_leases.pop(session_id, None)
             if lease is not None:
                 lease.active = False
                 lease.agent_paused = True
@@ -714,6 +963,14 @@ class TakeoverHandoffManager:
 
     def is_agent_paused(self, session_id: str, *, tenant_id: str | None = None) -> bool:
         with self._lock:
+            if tenant_id is not None:
+                db = self._use_pg_authority(tenant_id, session_id)
+                if db is not None:
+                    pg = self._query_pg_session_state(session_id, tenant_id=tenant_id)
+                    if pg is not None:
+                        if pg.get("closed_at") is not None or pg.get("state") == "CLOSED":
+                            return True
+                        return bool(pg.get("mode") == "HUMAN" or pg.get("state") in ("PAUSED", "NEEDS_LOGIN"))
             lease = self._expire_stale_lease_locked(session_id)
             if lease is not None and lease.agent_paused:
                 return True
@@ -735,7 +992,7 @@ class TakeoverHandoffManager:
         if self.is_agent_paused(session_id, tenant_id=tenant_id):
             raise TakeoverError("AGENT_PAUSED_FOR_TAKEOVER", code="AGENT_PAUSED_FOR_TAKEOVER")
 
-    def forward_human_input(
+    def reserve_human_input(
         self,
         *,
         lease_id: str,
@@ -744,9 +1001,9 @@ class TakeoverHandoffManager:
         workspace_id: str,
         session_id: str,
         event: TakeoverInputEvent,
-        sink: Callable[[str, TakeoverInputEvent], Any] | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
-        """Forward a bounded human input event under an active exclusive control lease without leaking secrets."""
+        """Atomically authorize, sequence-check, and reserve an input receipt BEFORE any browser side effect (R17-02)."""
         if event.kind not in ALLOWED_TAKEOVER_INPUT_KINDS:
             raise TakeoverError("UNSUPPORTED_INPUT_KIND", code="UNSUPPORTED_INPUT_KIND")
         if event.kind == "navigate" and event.url is not None:
@@ -757,7 +1014,141 @@ class TakeoverHandoffManager:
             if scheme not in ("http", "https"):
                 raise TakeoverError("FORBIDDEN_NAVIGATION_SCHEME", code="FORBIDDEN_NAVIGATION_SCHEME")
 
+        req_digest = compute_input_request_digest(event)
         with self._lock:
+            now = self._clock()
+            db = self._use_pg_authority(tenant_id, session_id, owner_id)
+            if db is not None:
+                try:
+                    with db.tx(tenant=tenant_id) as c:
+                        c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
+                        srow = c.execute(
+                            "SELECT state, mode, generation, closed_at FROM agent.browser_sessions "
+                            "WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                            (tenant_id, session_id),
+                        ).fetchone()
+                        if srow is None:
+                            raise TakeoverError("SESSION_NOT_FOUND", code="SESSION_NOT_FOUND")
+                        if srow["closed_at"] is not None or srow["state"] == "CLOSED":
+                            raise TakeoverError("SESSION_CLOSED", code="SESSION_CLOSED")
+                        if srow["mode"] != "HUMAN":
+                            raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
+
+                        lrow = c.execute(
+                            "SELECT lease_id, session_id, owner_user_id, workspace_id, generation, control_state, "
+                            "EXTRACT(EPOCH FROM expires_at) AS expires_epoch, revoked_at, last_sequence, input_count, max_inputs "
+                            "FROM agent.browser_takeover_leases "
+                            "WHERE tenant_id=%s AND lease_id=%s FOR UPDATE",
+                            (tenant_id, lease_id),
+                        ).fetchone()
+                        if lrow is None:
+                            raise TakeoverError("TAKEOVER_LEASE_MISMATCH", code="TAKEOVER_LEASE_MISMATCH")
+                        if (
+                            str(lrow["session_id"]) != session_id
+                            or str(lrow["owner_user_id"]) != owner_id
+                            or str(lrow["workspace_id"]) != workspace_id
+                        ):
+                            raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
+                        if lrow["revoked_at"] is not None or str(lrow["control_state"]) != "HUMAN":
+                            raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
+                        lease_gen = int(lrow["generation"])
+                        if lease_gen != int(srow["generation"]):
+                            raise TakeoverError("TAKEOVER_GENERATION_STALE", code="TAKEOVER_GENERATION_STALE")
+                        if expected_generation is not None and int(expected_generation) != lease_gen:
+                            raise TakeoverError("TAKEOVER_GENERATION_STALE", code="TAKEOVER_GENERATION_STALE")
+                        if now >= float(lrow["expires_epoch"]):
+                            c.execute(
+                                "UPDATE agent.browser_takeover_leases "
+                                "SET control_state='PAUSED', revoked_at=to_timestamp(%s) "
+                                "WHERE tenant_id=%s AND lease_id=%s",
+                                (now, tenant_id, lease_id),
+                            )
+                            raise TakeoverError("TAKEOVER_LEASE_EXPIRED", code="TAKEOVER_LEASE_EXPIRED")
+
+                        last_seq = int(lrow["last_sequence"])
+                        cur_count = int(lrow["input_count"])
+                        max_inputs = int(lrow["max_inputs"])
+                        eff_seq = int(event.sequence) if event.sequence is not None else (last_seq + 1)
+                        idem_key = (
+                            event.idempotency_key.strip()[:128]
+                            if isinstance(event.idempotency_key, str) and event.idempotency_key.strip()
+                            else f"auto:{lease_id}:{eff_seq}:{secrets.token_hex(6)}"
+                        )
+
+                        rrow = c.execute(
+                            "SELECT sequence_no, request_digest, status, result_summary_json "
+                            "FROM agent.browser_takeover_input_receipts "
+                            "WHERE tenant_id=%s AND lease_id=%s AND idempotency_key=%s FOR UPDATE",
+                            (tenant_id, lease_id, idem_key),
+                        ).fetchone()
+                        if rrow is not None:
+                            if str(rrow["request_digest"]) != req_digest:
+                                raise TakeoverError("IDEMPOTENCY_PAYLOAD_MISMATCH", code="IDEMPOTENCY_PAYLOAD_MISMATCH")
+                            st = str(rrow["status"])
+                            if st == "APPLIED":
+                                summary = dict(rrow["result_summary_json"] or {})
+                                summary["deduplicated"] = True
+                                return {
+                                    "deduplicated": True,
+                                    "cachedResult": summary,
+                                    "leaseId": lease_id,
+                                    "generation": lease_gen,
+                                    "sequence": int(rrow["sequence_no"]),
+                                    "idempotencyKey": idem_key,
+                                    "requestDigest": req_digest,
+                                }
+                            if st in ("SENDING", "UNKNOWN"):
+                                raise TakeoverError(
+                                    "TAKEOVER_INPUT_UNKNOWN_EFFECT", code="TAKEOVER_INPUT_UNKNOWN_EFFECT"
+                                )
+                            raise TakeoverError("TAKEOVER_INPUT_REJECTED", code="TAKEOVER_INPUT_REJECTED")
+
+                        if cur_count >= max_inputs:
+                            raise TakeoverError("TAKEOVER_INPUT_LIMIT_EXCEEDED", code="TAKEOVER_INPUT_LIMIT_EXCEEDED")
+                        if eff_seq <= last_seq:
+                            raise TakeoverError("TAKEOVER_INPUT_OUT_OF_ORDER", code="TAKEOVER_INPUT_OUT_OF_ORDER")
+
+                        new_count = cur_count + 1
+                        c.execute(
+                            "INSERT INTO agent.browser_takeover_input_receipts "
+                            "(tenant_id, lease_id, idempotency_key, session_id, owner_user_id, sequence_no, "
+                            "input_kind, request_digest, status, result_summary_json, created_at, updated_at) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'SENDING', '{}'::jsonb, to_timestamp(%s), to_timestamp(%s))",
+                            (
+                                tenant_id,
+                                lease_id,
+                                idem_key,
+                                session_id,
+                                owner_id,
+                                eff_seq,
+                                event.kind,
+                                req_digest,
+                                now,
+                                now,
+                            ),
+                        )
+                        c.execute(
+                            "UPDATE agent.browser_takeover_leases "
+                            "SET last_sequence=%s, input_count=%s "
+                            "WHERE tenant_id=%s AND lease_id=%s",
+                            (eff_seq, new_count, tenant_id, lease_id),
+                        )
+                        return {
+                            "deduplicated": False,
+                            "leaseId": lease_id,
+                            "generation": lease_gen,
+                            "sequence": eff_seq,
+                            "idempotencyKey": idem_key,
+                            "requestDigest": req_digest,
+                            "inputCount": new_count,
+                        }
+                except TakeoverError:
+                    raise
+                except Exception as exc:
+                    raise TakeoverError(
+                        "TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE"
+                    ) from exc
+
             lease = self._expire_stale_lease_locked(session_id)
             if lease is None:
                 raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
@@ -765,52 +1156,249 @@ class TakeoverHandoffManager:
                 raise TakeoverError("TAKEOVER_LEASE_MISMATCH", code="TAKEOVER_LEASE_MISMATCH")
             if lease.tenant_id != tenant_id or lease.owner_id != owner_id or lease.workspace_id != workspace_id:
                 raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
+            if expected_generation is not None and int(expected_generation) != lease.generation:
+                raise TakeoverError("TAKEOVER_GENERATION_STALE", code="TAKEOVER_GENERATION_STALE")
+
+            prev_seq = self._last_input_seq.get(lease.lease_id, 0)
+            eff_seq = int(event.sequence) if event.sequence is not None else (prev_seq + 1)
+            idem_key = (
+                event.idempotency_key.strip()[:128]
+                if isinstance(event.idempotency_key, str) and event.idempotency_key.strip()
+                else f"auto:{lease.lease_id}:{eff_seq}:{secrets.token_hex(6)}"
+            )
+            idem_k = (lease.lease_id, idem_key)
+            cached = self._input_idem_cache.get(idem_k)
+            if cached is not None:
+                if cached.get("_requestDigest") and cached["_requestDigest"] != req_digest:
+                    raise TakeoverError("IDEMPOTENCY_PAYLOAD_MISMATCH", code="IDEMPOTENCY_PAYLOAD_MISMATCH")
+                if cached.get("_status") in ("SENDING", "UNKNOWN"):
+                    raise TakeoverError("TAKEOVER_INPUT_UNKNOWN_EFFECT", code="TAKEOVER_INPUT_UNKNOWN_EFFECT")
+                clean = {k: v for k, v in cached.items() if not k.startswith("_")}
+                return {
+                    "deduplicated": True,
+                    "cachedResult": {**clean, "deduplicated": True},
+                    "leaseId": lease.lease_id,
+                    "generation": lease.generation,
+                    "sequence": eff_seq,
+                    "idempotencyKey": idem_key,
+                    "requestDigest": req_digest,
+                }
             if lease.input_count >= self._max_inputs_per_lease:
                 raise TakeoverError("TAKEOVER_INPUT_LIMIT_EXCEEDED", code="TAKEOVER_INPUT_LIMIT_EXCEEDED")
-
-            if event.idempotency_key:
-                idem_k = (lease.lease_id, event.idempotency_key)
-                cached = self._input_idem_cache.get(idem_k)
-                if cached is not None:
-                    return {**cached, "deduplicated": True}
-            if event.sequence is not None:
-                prev_seq = self._last_input_seq.get(lease.lease_id, 0)
-                if event.sequence <= prev_seq:
-                    raise TakeoverError("TAKEOVER_INPUT_OUT_OF_ORDER", code="TAKEOVER_INPUT_OUT_OF_ORDER")
-            if sink is None:
-                raise TakeoverError("TAKEOVER_INPUT_SINK_UNAVAILABLE", code="TAKEOVER_INPUT_SINK_UNAVAILABLE")
-            sink_result = sink(session_id, event)
+            if event.sequence is not None and eff_seq <= prev_seq:
+                raise TakeoverError("TAKEOVER_INPUT_OUT_OF_ORDER", code="TAKEOVER_INPUT_OUT_OF_ORDER")
             lease.input_count += 1
-            if event.sequence is not None:
-                self._last_input_seq[lease.lease_id] = event.sequence
+            self._last_input_seq[lease.lease_id] = eff_seq
+            self._input_idem_cache[idem_k] = {"_status": "SENDING", "_requestDigest": req_digest}
+            return {
+                "deduplicated": False,
+                "leaseId": lease.lease_id,
+                "generation": lease.generation,
+                "sequence": eff_seq,
+                "idempotencyKey": idem_key,
+                "requestDigest": req_digest,
+                "inputCount": lease.input_count,
+            }
+
+    def finalize_human_input(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        session_id: str,
+        lease_id: str,
+        idempotency_key: str,
+        request_digest: str,
+        event: TakeoverInputEvent,
+        input_count: int,
+        status: str,
+        sink_result: Any = None,
+    ) -> dict[str, Any]:
+        """Record durable final status (APPLIED/REJECTED/UNKNOWN) for a reserved takeover input."""
+        if status not in ("APPLIED", "REJECTED", "UNKNOWN"):
+            status = "UNKNOWN"
+        out: dict[str, Any] = {
+            "accepted": status == "APPLIED",
+            "status": status,
+            "sessionId": session_id,
+            "leaseId": lease_id,
+            "kind": event.kind,
+            "inputCount": input_count,
+            "masked": bool(event.text is not None or event.sensitive),
+            "agentPaused": True,
+        }
+        if isinstance(sink_result, Mapping):
+            if isinstance(sink_result.get("safeUrl"), str):
+                out["safeUrl"] = _sanitize_url_for_audit(sink_result["safeUrl"])
+            if isinstance(sink_result.get("executed"), bool):
+                out["executed"] = sink_result["executed"]
+        safe_summary = scrub_takeover_audit_payload(out)
+        with self._lock:
+            now = self._clock()
+            db = self._use_pg_authority(tenant_id, session_id, owner_id)
+            if db is not None:
+                try:
+                    with db.tx(tenant=tenant_id) as c:
+                        c.execute(
+                            "UPDATE agent.browser_takeover_input_receipts "
+                            "SET status=%s, result_summary_json=%s::jsonb, updated_at=to_timestamp(%s) "
+                            "WHERE tenant_id=%s AND lease_id=%s AND idempotency_key=%s",
+                            (status, json.dumps(safe_summary), now, tenant_id, lease_id, idempotency_key),
+                        )
+                except Exception as exc:
+                    raise TakeoverError(
+                        "TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE"
+                    ) from exc
+            else:
+                self._input_idem_cache[(lease_id, idempotency_key)] = {
+                    **safe_summary,
+                    "_status": status,
+                    "_requestDigest": request_digest,
+                }
             safe_detail = event.to_safe_audit_dict()
-            safe_detail["leaseId"] = lease.lease_id
-            safe_detail["inputCount"] = lease.input_count
+            safe_detail["leaseId"] = lease_id
+            safe_detail["inputCount"] = input_count
+            safe_detail["status"] = status
             self._record_audit(
-                event_type="human_input_forwarded",
+                event_type="human_input_forwarded" if status == "APPLIED" else f"human_input_{status.lower()}",
                 session_id=session_id,
                 tenant_id=tenant_id,
                 owner_id=owner_id,
                 workspace_id=workspace_id,
                 detail=safe_detail,
             )
-            out: dict[str, Any] = {
-                "accepted": True,
-                "sessionId": session_id,
-                "leaseId": lease.lease_id,
-                "kind": event.kind,
-                "inputCount": lease.input_count,
-                "masked": bool(event.text is not None or event.sensitive),
-                "agentPaused": lease.agent_paused,
-            }
-            if isinstance(sink_result, Mapping):
-                if isinstance(sink_result.get("safeUrl"), str):
-                    out["safeUrl"] = _sanitize_url_for_audit(sink_result["safeUrl"])
-                if isinstance(sink_result.get("executed"), bool):
-                    out["executed"] = sink_result["executed"]
-            if event.idempotency_key:
-                self._input_idem_cache[(lease.lease_id, event.idempotency_key)] = dict(out)
-            return out
+            return safe_summary
+
+    def verify_gateway_input_authority(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        session_id: str,
+        lease_id: str,
+        generation: int,
+        sequence: int,
+        idempotency_key: str,
+        request_digest: str,
+    ) -> None:
+        """Gateway-side pre-execution verification against PostgreSQL durable authority (R17-02)."""
+        db = self._use_pg_authority(tenant_id, session_id, owner_id)
+        if db is None:
+            return
+        now = self._clock()
+        try:
+            with db.tx(tenant=tenant_id) as c:
+                srow = c.execute(
+                    "SELECT state, mode, generation, closed_at FROM agent.browser_sessions "
+                    "WHERE tenant_id=%s AND id=%s",
+                    (tenant_id, session_id),
+                ).fetchone()
+                if srow is None or srow["closed_at"] is not None or srow["state"] == "CLOSED":
+                    raise TakeoverError("SESSION_CLOSED", code="SESSION_CLOSED")
+                if srow["mode"] != "HUMAN" or int(srow["generation"]) != int(generation):
+                    raise TakeoverError("TAKEOVER_GENERATION_STALE", code="TAKEOVER_GENERATION_STALE")
+                lrow = c.execute(
+                    "SELECT session_id, owner_user_id, workspace_id, generation, control_state, "
+                    "EXTRACT(EPOCH FROM expires_at) AS expires_epoch, revoked_at "
+                    "FROM agent.browser_takeover_leases "
+                    "WHERE tenant_id=%s AND lease_id=%s",
+                    (tenant_id, lease_id),
+                ).fetchone()
+                if lrow is None or lrow["revoked_at"] is not None or str(lrow["control_state"]) != "HUMAN":
+                    raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
+                if (
+                    str(lrow["session_id"]) != session_id
+                    or str(lrow["owner_user_id"]) != owner_id
+                    or str(lrow["workspace_id"]) != workspace_id
+                ):
+                    raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
+                if int(lrow["generation"]) != int(generation):
+                    raise TakeoverError("TAKEOVER_GENERATION_STALE", code="TAKEOVER_GENERATION_STALE")
+                if now >= float(lrow["expires_epoch"]):
+                    raise TakeoverError("TAKEOVER_LEASE_EXPIRED", code="TAKEOVER_LEASE_EXPIRED")
+                rrow = c.execute(
+                    "SELECT sequence_no, request_digest, status FROM agent.browser_takeover_input_receipts "
+                    "WHERE tenant_id=%s AND lease_id=%s AND idempotency_key=%s",
+                    (tenant_id, lease_id, idempotency_key),
+                ).fetchone()
+                if rrow is None:
+                    raise TakeoverError("TAKEOVER_RESERVATION_REQUIRED", code="TAKEOVER_RESERVATION_REQUIRED")
+                if str(rrow["request_digest"]) != request_digest or int(rrow["sequence_no"]) != int(sequence):
+                    raise TakeoverError("IDEMPOTENCY_PAYLOAD_MISMATCH", code="IDEMPOTENCY_PAYLOAD_MISMATCH")
+                if str(rrow["status"]) != "SENDING":
+                    raise TakeoverError("TAKEOVER_INPUT_ALREADY_FINALIZED", code="TAKEOVER_INPUT_ALREADY_FINALIZED")
+        except TakeoverError:
+            raise
+        except Exception as exc:
+            raise TakeoverError("TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE") from exc
+
+    def forward_human_input(
+        self,
+        *,
+        lease_id: str,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        session_id: str,
+        event: TakeoverInputEvent,
+        sink: Callable[[str, TakeoverInputEvent], Any] | None = None,
+        expected_generation: int | None = None,
+    ) -> dict[str, Any]:
+        """Forward a bounded human input event with pre-side-effect authorization & receipt reservation (R17-02)."""
+        if event.kind not in ALLOWED_TAKEOVER_INPUT_KINDS:
+            raise TakeoverError("UNSUPPORTED_INPUT_KIND", code="UNSUPPORTED_INPUT_KIND")
+        if event.kind == "navigate" and event.url is not None:
+            try:
+                scheme = urlsplit(event.url.strip()).scheme.lower()
+            except ValueError:
+                scheme = ""
+            if scheme not in ("http", "https"):
+                raise TakeoverError("FORBIDDEN_NAVIGATION_SCHEME", code="FORBIDDEN_NAVIGATION_SCHEME")
+        if sink is None:
+            raise TakeoverError("TAKEOVER_INPUT_SINK_UNAVAILABLE", code="TAKEOVER_INPUT_SINK_UNAVAILABLE")
+        resv = self.reserve_human_input(
+            lease_id=lease_id,
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            session_id=session_id,
+            event=event,
+            expected_generation=expected_generation,
+        )
+        if resv.get("deduplicated"):
+            return dict(resv["cachedResult"])
+        try:
+            sink_result = sink(session_id, event)
+        except Exception:
+            self.finalize_human_input(
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                session_id=session_id,
+                lease_id=lease_id,
+                idempotency_key=str(resv["idempotencyKey"]),
+                request_digest=str(resv["requestDigest"]),
+                event=event,
+                input_count=int(resv["inputCount"]),
+                status="UNKNOWN",
+                sink_result=None,
+            )
+            raise
+        return self.finalize_human_input(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            session_id=session_id,
+            lease_id=lease_id,
+            idempotency_key=str(resv["idempotencyKey"]),
+            request_digest=str(resv["requestDigest"]),
+            event=event,
+            input_count=int(resv["inputCount"]),
+            status="APPLIED",
+            sink_result=sink_result,
+        )
 
     def handback(
         self,
@@ -824,22 +1412,106 @@ class TakeoverHandoffManager:
     ) -> dict[str, Any]:
         """Release exclusive human control lease (or paused takeover state) and durably resume AGENT."""
         with self._lock:
+            now = self._clock()
+            db = self._use_pg_authority(tenant_id, session_id, owner_id)
+            if db is not None:
+                try:
+                    with db.tx(tenant=tenant_id) as c:
+                        c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
+                        srow = c.execute(
+                            "SELECT state, mode, generation, closed_at, owner_user_id FROM agent.browser_sessions "
+                            "WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                            (tenant_id, session_id),
+                        ).fetchone()
+                        if srow is None:
+                            raise TakeoverError("SESSION_NOT_FOUND", code="SESSION_NOT_FOUND")
+                        if str(srow["owner_user_id"]) != owner_id:
+                            raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
+                        if srow["closed_at"] is not None or srow["state"] == "CLOSED":
+                            raise TakeoverError("SESSION_CLOSED", code="SESSION_CLOSED")
+
+                        lrow = c.execute(
+                            "SELECT lease_id, owner_user_id, workspace_id, input_count, control_state, revoked_at "
+                            "FROM agent.browser_takeover_leases "
+                            "WHERE tenant_id=%s AND session_id=%s "
+                            "ORDER BY generation DESC LIMIT 1 FOR UPDATE",
+                            (tenant_id, session_id),
+                        ).fetchone()
+                        if lease_id is not None:
+                            if lrow is None or str(lrow["lease_id"]) != lease_id:
+                                raise TakeoverError("TAKEOVER_LEASE_MISMATCH", code="TAKEOVER_LEASE_MISMATCH")
+                            if lrow["revoked_at"] is not None or str(lrow["control_state"]) != "HUMAN":
+                                raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
+                            if str(lrow["workspace_id"]) != workspace_id:
+                                raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
+                        elif srow["mode"] != "HUMAN" and srow["state"] not in ("PAUSED", "NEEDS_LOGIN"):
+                            raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
+
+                        eff_lease_id = str(lrow["lease_id"]) if lrow is not None else None
+                        eff_input_count = int(lrow["input_count"]) if lrow is not None else 0
+                        c.execute(
+                            "UPDATE agent.browser_takeover_leases "
+                            "SET control_state='AGENT', revoked_at=COALESCE(revoked_at, to_timestamp(%s)) "
+                            "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL",
+                            (now, tenant_id, session_id),
+                        )
+                        if srow["mode"] == "HUMAN":
+                            crow = c.execute(
+                                "SELECT generation FROM agent.browser_session_takeover_complete(%s,%s,%s)",
+                                (tenant_id, session_id, owner_id),
+                            ).fetchone()
+                            eff_gen = int(crow["generation"]) if crow is not None else (int(srow["generation"]) + 1)
+                        else:
+                            grow = c.execute(
+                                "UPDATE agent.browser_sessions SET mode='AGENT', state='ACTIVE', generation=generation+1, updated_at=to_timestamp(%s) "
+                                "WHERE tenant_id=%s AND id=%s RETURNING generation",
+                                (now, tenant_id, session_id),
+                            ).fetchone()
+                            eff_gen = int(grow["generation"])
+                except TakeoverError:
+                    raise
+                except Exception as exc:
+                    raise TakeoverError(
+                        "TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE"
+                    ) from exc
+
+                self._active_leases.pop(session_id, None)
+                self._paused_sessions.pop(session_id, None)
+                self._session_states[session_id] = TakeoverState.AGENT
+                self._session_generations[session_id] = eff_gen
+                self._record_audit(
+                    event_type="takeover_handback",
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                    detail={
+                        "leaseId": eff_lease_id,
+                        "inputCount": eff_input_count,
+                        "storageStateAttached": bool(storage_state_attached),
+                        "generation": eff_gen,
+                    },
+                )
+                return {
+                    "sessionId": session_id,
+                    "leaseId": eff_lease_id,
+                    "agentPaused": False,
+                    "mode": "AGENT",
+                    "state": TakeoverState.AGENT.value,
+                    "storageStateAttached": bool(storage_state_attached),
+                    "generation": eff_gen,
+                }
+
             lease = self._expire_stale_lease_locked(session_id)
             paused = self._paused_sessions.get(session_id)
-            pg = (
-                self._query_pg_session_state(session_id, tenant_id=tenant_id)
-                if lease is None and paused is None
-                else None
-            )
-
             if lease is not None:
                 if lease_id is not None and lease.lease_id != lease_id:
                     raise TakeoverError("TAKEOVER_LEASE_MISMATCH", code="TAKEOVER_LEASE_MISMATCH")
                 if lease.tenant_id != tenant_id or lease.owner_id != owner_id or lease.workspace_id != workspace_id:
                     raise TakeoverError("TICKET_OWNER_MISMATCH", code="TICKET_OWNER_MISMATCH")
-                eff_lease_id: str | None = lease.lease_id
+                eff_lease_id = lease.lease_id
                 eff_input_count = lease.input_count
-                eff_gen = lease.generation
+                eff_gen = lease.generation + 1
             elif paused is not None:
                 p_tenant, p_owner, p_ws, p_gen = paused
                 if p_tenant != tenant_id or p_owner != owner_id or p_ws != workspace_id:
@@ -848,30 +1520,9 @@ class TakeoverHandoffManager:
                     raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
                 eff_lease_id = None
                 eff_input_count = 0
-                eff_gen = p_gen
-            elif pg is not None and (pg.get("mode") == "HUMAN" or pg.get("state") in ("PAUSED", "NEEDS_LOGIN")):
-                eff_lease_id = None
-                eff_input_count = 0
-                eff_gen = int(pg.get("generation") or 1)
+                eff_gen = p_gen + 1
             else:
                 raise TakeoverError("TAKEOVER_LEASE_NOT_ACTIVE", code="TAKEOVER_LEASE_NOT_ACTIVE")
-
-            self._session_states[session_id] = TakeoverState.HANDBACK_PENDING
-            db = self._resolve_db()
-            if (
-                db is not None
-                and self._is_uuid_like(tenant_id)
-                and self._is_uuid_like(owner_id)
-                and self._is_uuid_like(session_id)
-            ):
-                with db.tx(tenant=tenant_id) as c:
-                    c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
-                    row = c.execute(
-                        "SELECT generation FROM agent.browser_session_takeover_complete(%s,%s,%s)",
-                        (tenant_id, session_id, owner_id),
-                    ).fetchone()
-                    if row is not None:
-                        eff_gen = int(row["generation"])
 
             if lease is not None:
                 lease.active = False
@@ -907,6 +1558,113 @@ class TakeoverHandoffManager:
     def status_snapshot(self, session_id: str, *, tenant_id: str | None = None) -> dict[str, Any]:
         """Return safe, secret-free takeover status for API/UI inspection (durable across restarts)."""
         with self._lock:
+            now = self._clock()
+            if tenant_id is not None:
+                db = self._use_pg_authority(tenant_id, session_id)
+                if db is not None:
+                    try:
+                        with db.tx(tenant=tenant_id) as c:
+                            srow = c.execute(
+                                "SELECT state, mode, generation, closed_at FROM agent.browser_sessions "
+                                "WHERE tenant_id=%s AND id=%s",
+                                (tenant_id, session_id),
+                            ).fetchone()
+                            if srow is not None:
+                                if srow["closed_at"] is not None or srow["state"] == "CLOSED":
+                                    return {
+                                        "sessionId": session_id,
+                                        "agentPaused": True,
+                                        "mode": str(srow["mode"]),
+                                        "state": TakeoverState.CLOSED.value,
+                                        "activeLeaseId": None,
+                                        "generation": int(srow["generation"]),
+                                        "inputCount": 0,
+                                        "capsolverEnabled": False,
+                                        "capsolverPolicy": CAPSOLVER_POLICY_REASON,
+                                    }
+                                lrow = c.execute(
+                                    "SELECT lease_id, generation, control_state, input_count, "
+                                    "EXTRACT(EPOCH FROM expires_at) AS expires_epoch, revoked_at "
+                                    "FROM agent.browser_takeover_leases "
+                                    "WHERE tenant_id=%s AND session_id=%s "
+                                    "ORDER BY generation DESC LIMIT 1",
+                                    (tenant_id, session_id),
+                                ).fetchone()
+                                if (
+                                    lrow is not None
+                                    and lrow["revoked_at"] is None
+                                    and str(lrow["control_state"]) == "HUMAN"
+                                ):
+                                    if now >= float(lrow["expires_epoch"]):
+                                        c.execute(
+                                            "UPDATE agent.browser_takeover_leases "
+                                            "SET control_state='PAUSED', revoked_at=to_timestamp(%s) "
+                                            "WHERE tenant_id=%s AND lease_id=%s",
+                                            (now, tenant_id, str(lrow["lease_id"])),
+                                        )
+                                        return {
+                                            "sessionId": session_id,
+                                            "agentPaused": True,
+                                            "mode": "HUMAN",
+                                            "state": TakeoverState.PAUSED.value,
+                                            "activeLeaseId": None,
+                                            "generation": int(lrow["generation"]),
+                                            "inputCount": int(lrow["input_count"]),
+                                            "capsolverEnabled": False,
+                                            "capsolverPolicy": CAPSOLVER_POLICY_REASON,
+                                        }
+                                    return {
+                                        "sessionId": session_id,
+                                        "agentPaused": True,
+                                        "mode": "HUMAN",
+                                        "state": TakeoverState.HUMAN.value,
+                                        "activeLeaseId": str(lrow["lease_id"]),
+                                        "generation": int(lrow["generation"]),
+                                        "inputCount": int(lrow["input_count"]),
+                                        "capsolverEnabled": False,
+                                        "capsolverPolicy": CAPSOLVER_POLICY_REASON,
+                                    }
+                                if str(srow["mode"]) == "HUMAN" or str(srow["state"]) in ("PAUSED", "NEEDS_LOGIN"):
+                                    st_val = (
+                                        TakeoverState.REVOKED.value
+                                        if lrow is not None and str(lrow["control_state"]) == "REVOKED"
+                                        else TakeoverState.PAUSED.value
+                                    )
+                                    return {
+                                        "sessionId": session_id,
+                                        "agentPaused": True,
+                                        "mode": str(srow["mode"]),
+                                        "state": st_val,
+                                        "activeLeaseId": None,
+                                        "generation": int(srow["generation"]),
+                                        "inputCount": int(lrow["input_count"]) if lrow is not None else 0,
+                                        "capsolverEnabled": False,
+                                        "capsolverPolicy": CAPSOLVER_POLICY_REASON,
+                                    }
+                                trow = c.execute(
+                                    "SELECT 1 FROM agent.browser_takeover_tickets "
+                                    "WHERE tenant_id=%s AND session_id=%s AND consumed_at IS NULL AND revoked_at IS NULL "
+                                    "AND expires_at > to_timestamp(%s) LIMIT 1",
+                                    (tenant_id, session_id, now),
+                                ).fetchone()
+                                return {
+                                    "sessionId": session_id,
+                                    "agentPaused": False,
+                                    "mode": "AGENT",
+                                    "state": TakeoverState.TAKEOVER_REQUESTED.value
+                                    if trow
+                                    else TakeoverState.AGENT.value,
+                                    "activeLeaseId": None,
+                                    "generation": int(srow["generation"]),
+                                    "inputCount": 0,
+                                    "capsolverEnabled": False,
+                                    "capsolverPolicy": CAPSOLVER_POLICY_REASON,
+                                }
+                    except Exception as exc:
+                        raise TakeoverError(
+                            "TAKEOVER_AUTHORITY_UNAVAILABLE", code="TAKEOVER_AUTHORITY_UNAVAILABLE"
+                        ) from exc
+
             lease = self._expire_stale_lease_locked(session_id)
             if lease is not None:
                 return {
@@ -934,32 +1692,6 @@ class TakeoverHandoffManager:
                     "capsolverPolicy": CAPSOLVER_POLICY_REASON,
                 }
             local_state = self._session_states.get(session_id)
-            pg = self._query_pg_session_state(session_id, tenant_id=tenant_id)
-            if pg is not None:
-                if pg.get("closed_at") is not None or pg.get("state") == "CLOSED":
-                    return {
-                        "sessionId": session_id,
-                        "agentPaused": True,
-                        "mode": str(pg.get("mode") or "AGENT"),
-                        "state": TakeoverState.CLOSED.value,
-                        "activeLeaseId": None,
-                        "generation": int(pg.get("generation") or 1),
-                        "inputCount": 0,
-                        "capsolverEnabled": False,
-                        "capsolverPolicy": CAPSOLVER_POLICY_REASON,
-                    }
-                if pg.get("mode") == "HUMAN" or pg.get("state") in ("PAUSED", "NEEDS_LOGIN"):
-                    return {
-                        "sessionId": session_id,
-                        "agentPaused": True,
-                        "mode": "HUMAN",
-                        "state": TakeoverState.PAUSED.value,
-                        "activeLeaseId": None,
-                        "generation": int(pg.get("generation") or 1),
-                        "inputCount": 0,
-                        "capsolverEnabled": False,
-                        "capsolverPolicy": CAPSOLVER_POLICY_REASON,
-                    }
             if local_state == TakeoverState.REVOKED:
                 return {
                     "sessionId": session_id,
@@ -967,7 +1699,7 @@ class TakeoverHandoffManager:
                     "mode": "AGENT",
                     "state": TakeoverState.REVOKED.value,
                     "activeLeaseId": None,
-                    "generation": self._session_generations.get(session_id, 1),
+                    "generation": self._session_generations.get(session_id, 0),
                     "inputCount": 0,
                     "capsolverEnabled": False,
                     "capsolverPolicy": CAPSOLVER_POLICY_REASON,
@@ -978,7 +1710,7 @@ class TakeoverHandoffManager:
                 "mode": "AGENT",
                 "state": (local_state or TakeoverState.AGENT).value,
                 "activeLeaseId": None,
-                "generation": self._session_generations.get(session_id, 1),
+                "generation": self._session_generations.get(session_id, 0),
                 "inputCount": 0,
                 "capsolverEnabled": False,
                 "capsolverPolicy": CAPSOLVER_POLICY_REASON,

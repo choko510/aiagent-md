@@ -250,9 +250,14 @@ class QuotaConfig:
 
     daily_limit: int | None = None
     per_minute_limit: int | None = None
+    quota_scope: Literal["tenant", "provider_account"] = "provider_account"
 
-    def to_dict(self) -> dict[str, int | None]:
-        return {"daily_limit": self.daily_limit, "per_minute_limit": self.per_minute_limit}
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "daily_limit": self.daily_limit,
+            "per_minute_limit": self.per_minute_limit,
+            "quota_scope": self.quota_scope,
+        }
 
 
 class QuotaTracker:
@@ -331,15 +336,25 @@ def is_explicit_searxng_service_url(url: str) -> bool:
 
 
 class PostgresQuotaTracker(QuotaTracker):
-    """Atomic multi-process quota enforcer backed by PostgreSQL advisory locks + agent.cost_usage_records (R16-02).
+    """Atomic multi-process quota enforcer backed by PostgreSQL advisory locks + agent.cost_usage_records (R16-02/R17-03).
 
     Reuses the existing agent.cost_usage_records table (0001_core.up.sql) without creating a duplicate billing table.
+    Supports both provider_account (cross-tenant shared API key) and tenant-scoped quotas, and fails closed when
+    require_durable=True (production) if DB or task authority is missing.
     """
 
-    def __init__(self, quota: QuotaConfig, *, db: Any, provider_id: str) -> None:
+    def __init__(
+        self,
+        quota: QuotaConfig,
+        *,
+        db: Any,
+        provider_id: str,
+        require_durable: bool = False,
+    ) -> None:
         super().__init__(quota)
         self._db = db
         self._provider_id = provider_id
+        self._require_durable = bool(require_durable)
 
     def try_reserve(
         self,
@@ -350,42 +365,78 @@ class PostgresQuotaTracker(QuotaTracker):
         task_id: str | None = None,
         run_id: str | None = None,
         cost_usd: float = 0.0,
+        logical_call_id: str | None = None,
     ) -> tuple[bool, str | None]:
+        has_hard_limit = self.quota.daily_limit is not None or self.quota.per_minute_limit is not None
         if self._db is None or not task_id:
+            if self._require_durable or (self._db is not None and has_hard_limit):
+                raise ConfigurationError(
+                    f"durable_quota_context_required: provider {self._provider_id} requires PostgreSQL DB and task_id",
+                    code="durable_quota_context_required",
+                )
             return super().try_reserve(now_mono=now_mono, now_utc=now_utc)
         now_dt = datetime.now(UTC) if now_utc is None else now_utc
         day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
         minute_start = now_dt.replace(second=0, microsecond=0)
-        lock_key = f"search_quota:{self._provider_id}:{day_start.strftime('%Y-%m-%d')}"
+        scope = self.quota.quota_scope
+        if scope == "tenant":
+            lock_key = f"search_quota:tenant:{tenant_id}:{self._provider_id}:{day_start.strftime('%Y-%m-%d')}"
+        else:
+            lock_key = f"search_quota:acct:{self._provider_id}:{day_start.strftime('%Y-%m-%d')}"
         usage_id = uuid7()
         usage_key = f"search_quota:{self._provider_id}:{usage_id}"
+        eff_run_id = run_id if run_id else None
         cost_micro_usd = max(0, round(cost_usd * 1_000_000))
         with self._db.tx(tenant=tenant_id) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
             if self.quota.daily_limit is not None:
-                row = conn.execute(
-                    "SELECT count(*) AS cnt FROM agent.cost_usage_records "
-                    "WHERE provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA' AND measured_at >= %s",
-                    (self._provider_id, day_start),
-                ).fetchone()
+                if scope == "tenant":
+                    row = conn.execute(
+                        "SELECT count(*) AS cnt FROM agent.cost_usage_records "
+                        "WHERE tenant_id = %s AND provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA' AND measured_at >= %s",
+                        (tenant_id, self._provider_id, day_start),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT count(*) AS cnt FROM agent.cost_usage_records "
+                        "WHERE provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA' AND measured_at >= %s",
+                        (self._provider_id, day_start),
+                    ).fetchone()
                 day_cnt = int(row["cnt"] if isinstance(row, dict) else row[0])
                 if day_cnt >= self.quota.daily_limit:
                     return False, "daily_quota_exceeded"
             if self.quota.per_minute_limit is not None:
-                row = conn.execute(
-                    "SELECT count(*) AS cnt FROM agent.cost_usage_records "
-                    "WHERE provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA' AND measured_at >= %s",
-                    (self._provider_id, minute_start),
-                ).fetchone()
+                if scope == "tenant":
+                    row = conn.execute(
+                        "SELECT count(*) AS cnt FROM agent.cost_usage_records "
+                        "WHERE tenant_id = %s AND provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA' AND measured_at >= %s",
+                        (tenant_id, self._provider_id, minute_start),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT count(*) AS cnt FROM agent.cost_usage_records "
+                        "WHERE provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA' AND measured_at >= %s",
+                        (self._provider_id, minute_start),
+                    ).fetchone()
                 min_cnt = int(row["cnt"] if isinstance(row, dict) else row[0])
                 if min_cnt >= self.quota.per_minute_limit:
                     return False, "minute_quota_exceeded"
             conn.execute(
                 "INSERT INTO agent.cost_usage_records "
                 "(tenant_id, id, task_id, run_id, usage_key, metering_kind_code, usage_kind, "
-                "provider_key, input_units, output_units, estimated_cost_micro_usd, measured_at) "
-                "VALUES (%s, %s, %s, %s, %s, 'SEARCH_QUOTA', 'MEASURED', %s, 1, 0, %s, %s)",
-                (tenant_id, usage_id, task_id, run_id, usage_key, self._provider_id, cost_micro_usd, now_dt),
+                "provider_key, logical_call_id, input_units, output_units, estimated_cost_micro_usd, measured_at) "
+                "VALUES (%s, %s, %s, %s, %s, 'SEARCH_QUOTA', 'MEASURED', %s, %s, 1, 0, %s, %s)",
+                (
+                    tenant_id,
+                    usage_id,
+                    task_id,
+                    eff_run_id,
+                    usage_key,
+                    self._provider_id,
+                    logical_call_id,
+                    cost_micro_usd,
+                    now_dt,
+                ),
             )
         return True, None
 
@@ -1075,8 +1126,12 @@ class UnifiedSearchRouter:
         require_proxy: bool = False,
         default_fanout: bool = False,
         max_retry_after_sleep_s: float = 5.0,
+        db: Any = None,
+        require_durable_quota: bool = False,
     ) -> None:
         self._providers: list[ProviderConfig] = sorted(providers, key=lambda p: (p.priority, p.provider_id))
+        self._db = db
+        self._require_durable_quota = bool(require_durable_quota)
         self._health: dict[str, ProviderHealth] = {
             p.provider_id: ProviderHealth(
                 failure_threshold=p.failure_threshold,
@@ -1084,7 +1139,19 @@ class UnifiedSearchRouter:
             )
             for p in self._providers
         }
-        self._quotas: dict[str, QuotaTracker] = {p.provider_id: QuotaTracker(p.quota) for p in self._providers}
+        self._quotas: dict[str, QuotaTracker] = {
+            p.provider_id: (
+                PostgresQuotaTracker(
+                    p.quota,
+                    db=db,
+                    provider_id=p.provider_id,
+                    require_durable=self._require_durable_quota,
+                )
+                if (db is not None or self._require_durable_quota)
+                else QuotaTracker(p.quota)
+            )
+            for p in self._providers
+        }
         self.proxy = proxy
         self.resolver = resolver
         self.allow_private_addrs = allow_private_addrs
@@ -1212,18 +1279,31 @@ class UnifiedSearchRouter:
                 valid_ok, valid_reason = exec_ctx.permit_validator(permit_to_use, dest)
                 if not valid_ok:
                     raise ProviderError(cfg.provider_id, "egress_denied", valid_reason or "invalid_or_expired_permit")
-        if exec_ctx is not None and exec_ctx.budget_reserver is not None:
-            b_ok, b_reason = exec_ctx.budget_reserver(cfg.provider_id, float(cfg.cost_per_request_usd), exec_ctx)
-            if not b_ok:
-                raise ProviderError(cfg.provider_id, "quota_exceeded", b_reason or "budget_reservation_denied")
-
         retries = 0
         total_cost = 0.0
         while True:
-            quota_ok, quota_reason = tracker.try_reserve()
+            if isinstance(tracker, PostgresQuotaTracker):
+                eff_tenant = exec_ctx.tenant_id if exec_ctx is not None else ""
+                eff_task = exec_ctx.task_id if exec_ctx is not None else ""
+                eff_run = (exec_ctx.run_id or None) if exec_ctx is not None else None
+                call_id = f"{eff_run or eff_task}:{cfg.provider_id}:r{retries}" if (eff_run or eff_task) else None
+                quota_ok, quota_reason = await asyncio.to_thread(
+                    tracker.try_reserve,
+                    tenant_id=eff_tenant,
+                    task_id=eff_task or None,
+                    run_id=eff_run,
+                    cost_usd=float(cfg.cost_per_request_usd),
+                    logical_call_id=call_id,
+                )
+            else:
+                quota_ok, quota_reason = tracker.try_reserve()
             if not quota_ok:
                 err = ProviderError(cfg.provider_id, "quota_exceeded", quota_reason or "quota_exceeded")
                 raise err
+            if exec_ctx is not None and exec_ctx.budget_reserver is not None:
+                b_ok, b_reason = exec_ctx.budget_reserver(cfg.provider_id, float(cfg.cost_per_request_usd), exec_ctx)
+                if not b_ok:
+                    raise ProviderError(cfg.provider_id, "quota_exceeded", b_reason or "budget_reservation_denied")
 
             remaining_s = deadline_mono - time.monotonic()
             if remaining_s <= 0:
@@ -1490,6 +1570,8 @@ def build_router_from_env(
     allow_private_addrs: frozenset[str] = frozenset(),
     verify: bool | ssl.SSLContext = True,
     require_proxy: bool = False,
+    db: Any = None,
+    require_durable_quota: bool = False,
 ) -> UnifiedSearchRouter:
     """Build UnifiedSearchRouter from environment variables.
 
@@ -1599,6 +1681,8 @@ def build_router_from_env(
         verify=verify,
         require_proxy=require_proxy,
         default_fanout=fanout,
+        db=db,
+        require_durable_quota=require_durable_quota,
     )
 
 
@@ -1607,6 +1691,7 @@ def search_executor_from_env(
     proxy: str | None = None,
     allow_private_addrs: frozenset[str] = frozenset(),
     allow_mock: bool = False,
+    db: Any = None,
 ) -> Any:
     """Resolve the search executor for ToolGateway (R1 fail-closed authority).
 
@@ -1621,10 +1706,13 @@ def search_executor_from_env(
     from .executors import MockSearchExecutor
     from .web_fetch import SearchRouterExecutor
 
+    is_prod = config.profile() == "production"
     router = build_router_from_env(
         proxy=proxy,
         allow_private_addrs=allow_private_addrs,
-        require_proxy=(config.profile() == "production"),
+        require_proxy=is_prod,
+        db=db,
+        require_durable_quota=is_prod,
     )
     if router.providers:
         return SearchRouterExecutor(router=router, proxy=proxy, allow_private_addrs=allow_private_addrs)
