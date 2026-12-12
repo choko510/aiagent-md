@@ -9,9 +9,11 @@ checks, and preserves UNKNOWN effect semantics on lost ACK / timeout.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -20,6 +22,7 @@ from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_domain import is_uuid7, sha256_hex, uuid7
 
+from . import device_gates as _GATES
 from .device_dispatch import (
     ActiveDeviceRegistry,
     DeviceAuthoritySigner,
@@ -31,6 +34,14 @@ from .device_dispatch import (
     verify_device_signed_receipt,
 )
 from .executors import Destination, ExecutorFailed, ExecutorUnknown, valid_receipt
+
+DeviceProductionGateStatus = _GATES.DeviceProductionGateStatus
+RpcKeyConfigError = _GATES.RpcKeyConfigError
+SigningKeyConfigError = _GATES.SigningKeyConfigError
+is_valid_gateway_endpoint = _GATES.is_valid_gateway_endpoint
+resolve_control_signing_key = _GATES.resolve_control_signing_key
+resolve_rpc_key_for_caller = _GATES.resolve_rpc_key_for_caller
+resolve_rpc_keys = _GATES.resolve_rpc_keys
 
 _CAPABILITY_BY_OP: dict[str, str] = {
     "desktop_enumerate_windows": "desktop_enumerate",
@@ -87,24 +98,53 @@ _WINDOW_BOUND_OPS = frozenset(
 )
 
 
-def device_real_drivers_enabled(*, profile: str | None = None) -> tuple[bool, str]:
-    """Return `(allowed, reason)`. Default-OFF everywhere and hard-off in production while foundation-only."""
-    raw = os.environ.get("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "0").strip().lower()
-    if raw not in {"1", "true", "yes", "on"}:
+def _valid_trusted_proxy_cidrs(raw: str | None) -> bool:
+    try:
+        return len(_GATES.parse_trusted_proxy_cidrs(raw)) > 0
+    except ValueError:
+        return False
+
+
+def evaluate_device_production_gates(
+    *,
+    profile: str | None = None,
+    env: Mapping[str, str] | None = None,
+    require_signed_receipt: bool | None = None,
+    service_role: str = "all",
+) -> Any:
+    """Evaluate all R6/R10/R11 production activation gates fail-closed via canonical `device_gateway.gates`."""
+    e = env if env is not None else os.environ
+    eff_profile = (profile if profile is not None else config.profile(e)).strip().lower()
+    return _GATES.evaluate_device_production_gates(
+        profile=eff_profile,
+        env=e,
+        require_signed_receipt=require_signed_receipt,
+        service_role=service_role,  # type: ignore[arg-type]
+    )
+
+
+def device_real_drivers_enabled(*, profile: str | None = None, service_role: str = "tool_gateway") -> tuple[bool, str]:
+    """Return `(allowed, reason)`. Default-OFF everywhere; production requires explicit opt-in and all R6/R11 gates."""
+    status = evaluate_device_production_gates(profile=profile, service_role=service_role)
+    if not status.real_drivers_enabled:
         return False, "DEVICE_REAL_DRIVERS_DISABLED"
-    eff_profile = profile if profile is not None else config.profile()
-    if eff_profile == "production":
+    if status.profile != "production":
+        return True, "ok"
+    if not status.device_enabled:
         return False, "DEVICE_PRODUCTION_DISABLED"
+    if not status.allowed:
+        return False, f"DEVICE_PRODUCTION_GATES_UNMET:{','.join(status.remaining_gates)}"
     return True, "ok"
 
 
-def device_gateway_wired() -> bool:
-    """True only when cross-process Device Gateway relay endpoint + RPC key are both configured."""
-    if not os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip():
+def device_gateway_wired(*, env: Mapping[str, str] | None = None, caller: str = "tool_gateway") -> bool:
+    """True only when cross-process Device Gateway relay endpoint + valid caller RPC key are configured."""
+    e = env if env is not None else os.environ
+    if not is_valid_gateway_endpoint(e.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT")):
         return False
     try:
-        return config.secret("AIAGENT_DEVICE_GATEWAY_RPC_KEY", required=False) is not None
-    except config.ConfigError:
+        return resolve_rpc_key_for_caller(caller, env=e, required=True) is not None
+    except RpcKeyConfigError:
         return False
 
 
@@ -136,7 +176,28 @@ class DeviceExecutor:
         self.db = db
         self.dispatcher_wired: bool = dispatcher is not None
         self.dispatcher: DeviceDispatcher = dispatcher or ActiveDeviceRegistry()
-        self.signer = signer or DeviceAuthoritySigner()
+        prof = config.profile()
+        if signer is not None:
+            if prof == "production":
+                try:
+                    resolved = resolve_control_signing_key(required=True)
+                except SigningKeyConfigError as exc:
+                    raise RuntimeError(str(exc)) from exc
+                assert resolved is not None
+                if not isinstance(signer, DeviceAuthoritySigner) or not hmac.compare_digest(
+                    signer.public_key_bytes(), resolved.public_key_bytes
+                ):
+                    raise RuntimeError("DEVICE_CONTROL_SIGNING_KEY_MISMATCH")
+            self.signer = signer
+        else:
+            try:
+                resolved = resolve_control_signing_key(required=(prof == "production"))
+            except SigningKeyConfigError as exc:
+                raise RuntimeError(str(exc)) from exc
+            if resolved is not None:
+                self.signer = DeviceAuthoritySigner(resolved.to_ed25519_private_key())
+            else:
+                self.signer = DeviceAuthoritySigner()
         self.context: dict[str, dict[str, Any]] = {}
 
     def destination(self) -> Destination | None:
@@ -452,7 +513,7 @@ class DeviceExecutor:
             self._admit_and_mint_tx, ctx, args
         )
         device_id = str(envelope["deviceId"])
-        require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher)
+        require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher) or config.profile() == "production"
         if require_sig and (device_pubkey is None or len(device_pubkey) != 32):
             await asyncio.to_thread(
                 self._mark_dispatch_status,
@@ -506,6 +567,24 @@ class DeviceExecutor:
                 result_json={"note": str(exc)[:100]},
             )
             raise ExecutorUnknown(str(exc)[:100]) from exc
+        except ConnectionRefusedError as exc:
+            await asyncio.to_thread(
+                self._mark_dispatch_status,
+                tenant_id,
+                dispatch_id,
+                "FAILED",
+                result_json={"error": "DEVICE_GATEWAY_UNAVAILABLE"},
+            )
+            raise ExecutorFailed("DEVICE_GATEWAY_UNAVAILABLE") from exc
+        except (OSError, TimeoutError) as exc:
+            await asyncio.to_thread(
+                self._mark_dispatch_status,
+                tenant_id,
+                dispatch_id,
+                "UNKNOWN",
+                result_json={"note": f"DEVICE_GATEWAY_UNREACHABLE:{type(exc).__name__}"[:100]},
+            )
+            raise ExecutorUnknown("DEVICE_GATEWAY_UNREACHABLE") from exc
 
         receipt = str(res["receipt"])[:120]
         output: dict[str, Any] = {
@@ -564,7 +643,7 @@ class DeviceExecutor:
         row = await asyncio.to_thread(_load)
         if row is None:
             return None
-        require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher)
+        require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher) or config.profile() == "production"
         expected_op = str(row.get("operation") or "")
         expected_digest = str(row.get("args_sha256") or "")
         raw_pubkey = row.get("public_key")

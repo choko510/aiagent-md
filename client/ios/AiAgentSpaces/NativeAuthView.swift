@@ -8,8 +8,8 @@ import SwiftUI
 /// - Credentials are entered natively via `SecureField`, persisted exclusively in origin-scoped
 ///   iOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), and NEVER exposed to WebView
 ///   DOM/JS, `UserDefaults`, or diagnostic logs.
-/// - Changing backend origin purges the previous origin's Keychain credentials and Rust session scope
-///   before connecting to the new origin.
+/// - Changing backend origin isolates Rust session scope while preserving each origin's
+///   Keychain credentials separately (only explicit logout or profile removal purges credentials).
 struct NativeAuthView: View {
     @ObservedObject var bridge: RustSessionBridge
     let keychainStore: KeychainSecretStore
@@ -59,7 +59,7 @@ struct NativeAuthView: View {
 
                         if isOriginModified {
                             Label(
-                                "Changing backend origin will purge credentials and local state from the previous origin.",
+                                "Switching backend origin isolates local view state while preserving per-origin Keychain credentials.",
                                 systemImage: "exclamationmark.shield"
                             )
                             .font(.caption)
@@ -165,8 +165,7 @@ struct NativeAuthView: View {
         }
 
         if normalized != bridge.currentOrigin {
-            // Purge old origin credentials and switch Rust session scope before dispatching auth.
-            try? keychainStore.purgeOrigin(bridge.currentOrigin)
+            // Preserve per-origin Keychain credentials when switching servers (only purge on explicit remove/logout).
             try? keychainStore.storeActiveBackendOrigin(normalized)
             bridge.switchBackendOrigin(to: normalized) { ready in
                 if ready {

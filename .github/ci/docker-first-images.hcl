@@ -11,11 +11,11 @@ variable "AIAGENT_IMAGE_PREFIX" {
 }
 
 group "all-images" {
-  targets = ["api", "runtime", "gateways", "sentinel", "migrate", "all", "cell"]
+  targets = ["api", "runtime", "gateways", "sentinel", "migrate", "all", "cell", "device-gateway"]
 }
 
 group "compose-stack" {
-  targets = ["api", "runtime", "gateways", "sentinel", "migrate", "cell"]
+  targets = ["api", "runtime", "gateways", "sentinel", "migrate", "cell", "device-gateway"]
 }
 
 target "api" {
@@ -110,4 +110,14 @@ target "cell" {
   output     = ["type=docker"]
   cache-from = ["type=gha,scope=df-cell,timeout=2m"]
   cache-to   = ["type=gha,scope=df-cell,mode=max,timeout=2m,ignore-error=true"]
+}
+
+target "device-gateway" {
+  context    = "."
+  dockerfile = "deploy/docker/Dockerfile.device-gateway"
+  target     = "runtime"
+  tags       = ["${AIAGENT_IMAGE_PREFIX}/device-gateway:${TAG}"]
+  output     = ["type=docker"]
+  cache-from = ["type=gha,scope=df-device-gateway,timeout=2m"]
+  cache-to   = ["type=gha,scope=df-device-gateway,mode=max,timeout=2m,ignore-error=true"]
 }

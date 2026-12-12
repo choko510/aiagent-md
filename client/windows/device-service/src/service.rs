@@ -5,8 +5,8 @@
 use crate::dto::{
     ensure_debug_only_feature_allowed, AuditQueryFilter, AuditQueryResult, DevicePermissions,
     DeviceSnapshot, JournalEntryDto, LocalPolicyInput, NativeExecConfigInput, PairingChallengeDto,
-    PairingStartRequest, ScopeBindingKey, ServiceError, SessionBootstrapDto, StartupPreferences,
-    TargetWindowDto,
+    PairingStartRequest, ProfileBoundEnrollmentPlan, QrPairingBundle, ScopeBindingKey,
+    ServiceError, SessionBootstrapDto, StartupPreferences, TargetWindowDto,
 };
 use crate::lifecycle::InteractiveSessionGuard;
 use crate::store::{
@@ -2482,6 +2482,80 @@ impl DeviceService {
             enr.real_drivers_enabled,
             provider,
         )
+    }
+
+    /// Validates a QR pairing bundle for profile-bound enrollment without starting network I/O.
+    ///
+    /// Enforces separation between UI login and PC control grant (`real_drivers_enabled = false`),
+    /// honors local E-stop and revocation, and enforces optional expected `profile_id` and CA pin consistency.
+    pub fn prepare_profile_bound_enrollment(
+        &self,
+        raw_bundle: &str,
+        expected_profile_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ProfileBoundEnrollmentPlan, ServiceError> {
+        let configured_pin = self.with_core(|c| {
+            if c.is_effectively_stopped() || c.revoked || c.init_error.is_some() {
+                return Err(ServiceError::recoverable(
+                    "LOCAL_STOP_OR_REVOKED",
+                    "cannot enroll device while locally emergency-stopped or revoked",
+                ));
+            }
+            Ok(c.ca_pin_sha256.clone())
+        })??;
+
+        let bundle = QrPairingBundle::parse_and_validate(raw_bundle, now_ms)?;
+        if let Some(expected) = expected_profile_id {
+            let trimmed = expected.trim();
+            if trimmed.is_empty() || bundle.profile_id != trimmed {
+                return Err(ServiceError::recoverable(
+                    "PAIRING_PROFILE_MISMATCH",
+                    "QR pairing bundle profile does not match active profile",
+                ));
+            }
+        }
+        if let (Some(local_pin), Some(bundle_pin)) =
+            (configured_pin.as_deref(), bundle.ca_pin_sha256.as_deref())
+        {
+            if !constant_time_eq(local_pin, bundle_pin) {
+                return Err(ServiceError::recoverable(
+                    "CA_PIN_MISMATCH",
+                    "QR pairing bundle CA pin conflicts with configured local CA pin",
+                ));
+            }
+        }
+        let effective_pin = configured_pin.or_else(|| bundle.ca_pin_sha256.clone());
+        let request = bundle.to_pairing_start_request();
+        Ok(ProfileBoundEnrollmentPlan {
+            profile_id: bundle.profile_id,
+            ca_pin_sha256: effective_pin,
+            request,
+        })
+    }
+
+    /// Starts profile-bound device pairing from a scanned/imported QR pairing bundle.
+    ///
+    /// Pairing binds the device identity to the specified profile while keeping UI login
+    /// strictly separate from PC control grant, local consent (`real_drivers_enabled = false`),
+    /// and local emergency stop.
+    pub async fn start_qr_device_pairing(
+        &self,
+        raw_bundle: &str,
+        expected_profile_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<PairingChallengeDto, ServiceError> {
+        let plan =
+            self.prepare_profile_bound_enrollment(raw_bundle, expected_profile_id, now_ms)?;
+        self.with_core(|c| {
+            if c.ca_pin_sha256.is_none() {
+                c.ca_pin_sha256 = plan.ca_pin_sha256.clone();
+            }
+            c.audit.push(format!(
+                "QR_PROFILE_ENROLLMENT_STARTED: profile={} (pc_control_grant=false)",
+                plan.profile_id
+            ));
+        })?;
+        self.start_device_pairing(plan.request).await
     }
 
     pub async fn start_device_pairing(

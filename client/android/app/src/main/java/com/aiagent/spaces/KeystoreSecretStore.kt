@@ -97,8 +97,9 @@ class KeystoreSecretStore(
     }
 
     /**
-     * Persists server-verified credentials bound to [normalizedOrigin].
-     * Always wipes any prior origin's secrets first so credentials can never leak across origins.
+     * Persists server-verified credentials strictly scoped to [normalizedOrigin].
+     * Preserves credentials stored for other origins/profiles so multi-server switching
+     * does not wipe saved sessions; only explicit remove/logout purges an origin.
      */
     @Synchronized
     fun saveVerifiedSession(
@@ -108,17 +109,63 @@ class KeystoreSecretStore(
         csrfToken: String? = null
     ) {
         val originHash = originDigest(normalizedOrigin)
-        purgeAll()
         putSecret(KEY_ACTIVE_ORIGIN, normalizedOrigin)
         putSecret(KEY_ACTIVE_ORIGIN_HASH, originHash)
         if (!bearerToken.isNullOrBlank()) {
             putSecret(scopedKey(originHash, "bearer"), bearerToken)
+        } else {
+            deleteSecret(scopedKey(originHash, "bearer"))
         }
         if (!sessionCookie.isNullOrBlank()) {
             putSecret(scopedKey(originHash, "cookie"), sessionCookie)
+        } else {
+            deleteSecret(scopedKey(originHash, "cookie"))
         }
         if (!csrfToken.isNullOrBlank()) {
             putSecret(scopedKey(originHash, "csrf"), csrfToken)
+        } else {
+            deleteSecret(scopedKey(originHash, "csrf"))
+        }
+    }
+
+    /**
+     * Loads credentials strictly bound to a specific [normalizedOrigin] without disturbing other origins.
+     */
+    @Synchronized
+    fun loadVerifiedSessionForOrigin(normalizedOrigin: String): StoredSessionCredentials? {
+        val origin = normalizedOrigin.trim()
+        if (origin.isEmpty()) {
+            return null
+        }
+        val originHash = originDigest(origin)
+        val bearer = runCatching { getSecret(scopedKey(originHash, "bearer")) }.getOrNull()
+        val cookie = runCatching { getSecret(scopedKey(originHash, "cookie")) }.getOrNull()
+        val csrf = runCatching { getSecret(scopedKey(originHash, "csrf")) }.getOrNull()
+        if (bearer.isNullOrBlank() && cookie.isNullOrBlank()) {
+            return null
+        }
+        return StoredSessionCredentials(
+            origin = origin,
+            bearerToken = bearer,
+            sessionCookie = cookie,
+            csrfToken = csrf
+        )
+    }
+
+    /**
+     * Removes credentials for a single [normalizedOrigin] (used on explicit profile removal or logout).
+     */
+    @Synchronized
+    fun clearOriginCredentials(normalizedOrigin: String) {
+        val origin = normalizedOrigin.trim()
+        if (origin.isEmpty()) return
+        val originHash = originDigest(origin)
+        deleteSecret(scopedKey(originHash, "bearer"))
+        deleteSecret(scopedKey(originHash, "cookie"))
+        deleteSecret(scopedKey(originHash, "csrf"))
+        if (getSavedOrigin() == origin) {
+            deleteSecret(KEY_ACTIVE_ORIGIN)
+            deleteSecret(KEY_ACTIVE_ORIGIN_HASH)
         }
     }
 

@@ -61,6 +61,9 @@ networks:
     driver_opts: {com.docker.network.bridge.name: br-aiagent-sbx}
   web:
     internal: true
+    ipam:
+      config:
+        - subnet: ${AIAGENT_WEB_SUBNET:-172.30.241.0/28}
   egress:
     driver_opts: {com.docker.network.bridge.name: br-aiagent-eg}
   edge: {}
@@ -187,6 +190,14 @@ services:
       AIAGENT_MEMORY_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
       AIAGENT_API_HOST: 0.0.0.0
       AIAGENT_API_PORT: "8080"
+      AIAGENT_PUBLIC_ORIGIN: ${AIAGENT_PUBLIC_ORIGIN:-}
+      AIAGENT_ALLOWED_HOSTS: ${AIAGENT_ALLOWED_HOSTS:-}
+      AIAGENT_INGRESS_MODE: ${AIAGENT_INGRESS_MODE:-local_only}
+      AIAGENT_TRUSTED_PROXY_CIDRS: ${AIAGENT_TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,172.30.241.10/32}
+      AIAGENT_MAX_REQUEST_BYTES: ${AIAGENT_MAX_REQUEST_BYTES:-67108864}
+      AIAGENT_RATE_LIMIT_RPM: ${AIAGENT_RATE_LIMIT_RPM:-600}
+      AIAGENT_SERVER_ID: ${AIAGENT_SERVER_ID:-}
+      AIAGENT_DEVICE_ENABLED: ${AIAGENT_DEVICE_ENABLED:-0}
     volumes:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones

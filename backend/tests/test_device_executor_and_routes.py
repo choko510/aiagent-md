@@ -27,6 +27,7 @@ from aiagent_gateways.device_dispatch import (
 from aiagent_gateways.device_executor import DeviceExecutor, device_real_drivers_enabled
 from aiagent_gateways.executors import ExecutorFailed, ExecutorUnknown
 from aiagent_gateways.executors import from_env as executors_from_env
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -86,19 +87,10 @@ class _FakeConn:
             return _FakeResult([])
 
         if "INSERT INTO agent.device_pairing_requests" in q:
-            (
-                tid,
-                pid,
-                uid,
-                wid,
-                ident_id,
-                dev_id,
-                dname,
-                origin,
-                tok_dig,
-                nonce,
-                expires_at,
-            ) = params
+            if len(params) == 12:
+                tid, pid, uid, wid, ident_id, dev_id, dname, origin, tok_dig, nonce, _issued_at, expires_at = params
+            else:
+                tid, pid, uid, wid, ident_id, dev_id, dname, origin, tok_dig, nonce, expires_at = params
             self._db.pairings[str(pid)] = {
                 "tenant_id": str(tid),
                 "id": str(pid),
@@ -703,7 +695,7 @@ def test_device_routes_lifecycle_and_cross_owner_denial(monkeypatch: pytest.Monk
         json={
             "pairingId": pid,
             "pairingTokenHex": pair_data["pairingTokenHex"],
-            "publicKeyHex": secrets.token_hex(32),
+            "publicKeyHex": Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex(),
             "bindingDigestHex": secrets.token_hex(32),
         },
     )

@@ -4007,6 +4007,17 @@ pub fn on_lifecycle_resume(handle: u64) -> String {
     .unwrap_or_else(|| "{\"error\":\"unknown_session_handle\"}".to_owned())
 }
 
+/// Handles Android `ConnectivityManager.NetworkCallback` recovery notifications by
+/// resetting SSE reconnect backoff and waking the background stream immediately.
+#[must_use]
+pub fn on_network_changed(handle: u64) -> String {
+    with_session(handle, |session| {
+        let _ = session.worker.send(WorkerCommand::NotifyNetworkChanged);
+        "{\"ok\":true}".to_owned()
+    })
+    .unwrap_or_else(|| "{\"ok\":false,\"error\":\"unknown_session_handle\"}".to_owned())
+}
+
 /// Destroys and purges the given session handle, cancelling SSE & uploads and zeroizing Observe frames.
 pub fn destroy_session(handle: u64) {
     let mut guard = session_map()

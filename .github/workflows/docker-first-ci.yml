@@ -14,6 +14,10 @@ on:
       - "backend/tools/**"
       - "backend/tests/test_docker_first_*.py"
       - "backend/tests/test_docker_prod_e2e_harness.py"
+      - "backend/tests/test_r11_production_deployment_wiring.py"
+      - "backend/device_gateway/**"
+      - "backend/packages/api/src/aiagent_api/**"
+      - "backend/packages/gateways/src/aiagent_gateways/**"
       - "docs/10-infrastructure/docker-first/**"
       - ".github/workflows/docker-first-ci.yml"
       - ".github/ci/docker-first-images.hcl"
@@ -104,12 +108,14 @@ jobs:
             tools/docker_compose_bench.py \
             tools/docker_prod_e2e.py \
             tools/docker_installer_e2e.py \
+            tools/docker_universal_connectivity_e2e.py \
             tools/docker_asr_product_e2e.py \
             tools/mock_llm_provider.py \
             tests/test_docker_first_security.py \
             tests/test_docker_first_optimization.py \
             tests/test_docker_first_platform_ops.py \
-            tests/test_docker_prod_e2e_harness.py
+            tests/test_docker_prod_e2e_harness.py \
+            tests/test_r11_production_deployment_wiring.py
       - name: Run Docker-first, Security, Ops, Migration & Regression Tests
         working-directory: backend
         env:
@@ -153,6 +159,9 @@ jobs:
           docker compose -f compose.yaml -f compose.kvm-legacy.yaml config --quiet
           docker compose -f compose.yaml -f compose.dev.yaml config --quiet
           docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.prod-e2e.test.yaml config --quiet
+          docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.edge-l7.yaml config --quiet
+          docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.edge-l7.yaml -f compose.device-gateway.yaml --profile device config --quiet
+          docker compose -f compose.yaml -f compose.core-2g.yaml -f compose.edge-l7.yaml -f ../ingress/cloudflare-tunnel/compose.cloudflared.yaml --profile cloudflare config --quiet
           docker compose -f compose.yaml -f compose.asr.yaml config --quiet
       - name: Validate seccomp-cell.json & install.sh dry-run
         run: |
@@ -163,13 +172,13 @@ jobs:
           sh deploy/scripts/install.sh --profile standard-4g --dry-run
 
   docker-first-build-images:
-    name: Build & Entrypoint-Verify All 7 Images (Concurrent + GHA Cache)
+    name: Build & Entrypoint-Verify All 8 Images (Concurrent + GHA Cache)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: Build All 7 Images Concurrently (api, runtime, gateways, sentinel, migrate, all, cell)
+      - name: Build All 8 Images Concurrently (api, runtime, gateways, sentinel, migrate, all, cell, device-gateway)
         uses: docker/bake-action@v6
         env:
           DOCKER_BUILD_SUMMARY: "false"
@@ -181,7 +190,7 @@ jobs:
           targets: all-images
           load: true
           push: false
-      - name: Verify All 7 Image Entrypoints & Sizes
+      - name: Verify All 8 Image Entrypoints & Sizes
         run: |
           set -eu
           docker images --format "table {{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}" | grep "^aiagent/"
@@ -197,6 +206,15 @@ jobs:
           verify_entrypoint migrate  "import aiagent_core.migrate, aiagent_core.relay_main, aiagent_core.tcpforward, importlib.util; assert importlib.util.find_spec('playwright') is None"
           verify_entrypoint all      "import os, aiagent_api.app, aiagent_runtime.worker, aiagent_gateways.servers, aiagent_sentinel.main, playwright.async_api; assert os.path.isdir('/opt/pw-browsers')"
           verify_entrypoint cell     "import os, aiagent_sandbox.supervisor, aiagent_sandbox.browser_debug_worker, playwright.async_api, importlib.util; assert importlib.util.find_spec('psycopg') is None and os.path.isdir('/opt/pw-browsers')"
+          verify_entrypoint device-gateway "import os, importlib.resources, importlib.util, json, device_gateway.server, device_gateway.wss, nacl, websockets, psycopg, jsonschema; assert os.getuid() == 10001; assert importlib.util.find_spec('playwright') is None; files = importlib.resources.files('device_gateway.schemas'); assert json.loads((files / 'device-connection-v1.schema.json').read_text(encoding='utf-8')) and json.loads((files / 'device-pairing-v3.schema.json').read_text(encoding='utf-8'))"
+          set +e
+          dg_out=$(docker run --rm --read-only --tmpfs /tmp --network none aiagent/device-gateway:ci 2>&1)
+          dg_rc=$?
+          set -e
+          if [ "$dg_rc" -ne 2 ] || ! echo "$dg_out" | grep -q "DEVICE_PRODUCTION_DISABLED"; then
+            echo "ERROR: device-gateway default-off check failed (rc=$dg_rc, out=$dg_out)" >&2
+            exit 1
+          fi
 
   docker-first-prod-e2e:
     name: Real Production Compose E2E (R1-04 / R3)
@@ -359,6 +377,65 @@ jobs:
           name: docker-first-r1-bench-evidence
           path: /tmp/r1-07-compose-bench.json
           if-no-files-found: warn
+
+  docker-universal-connectivity-e2e:
+    name: Real Distribution Universal Connectivity Product E2E & core-2g Benchmark (R11-Final)
+    needs: docker-first-build-images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Sync backend workspace (for Universal Connectivity E2E harness)
+        working-directory: backend
+        run: uv sync --frozen
+      - name: Install Rust toolchain & build real device_wss_client binary
+        working-directory: client
+        run: |
+          cargo build --target-dir /tmp/r11-cargo-target --package aiagent-device-drivers --features integration-fixture --example device_wss_client --locked
+          test -x /tmp/r11-cargo-target/debug/examples/device_wss_client
+      - name: Allow unprivileged user namespaces for cell netns (Ubuntu 24.04 AppArmor)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: docker/setup-buildx-action@v3
+      - name: Restore Compose Stack Images (incl. device-gateway) from GHA Cache
+        uses: docker/bake-action@v6
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          TAG: ci
+          AIAGENT_IMAGE_PREFIX: aiagent
+        with:
+          source: .
+          files: .github/ci/docker-first-images.hcl
+          targets: compose-stack
+          set: "*.cache-to="
+          load: true
+          push: false
+      - name: Run Mandatory 20-Step Real Product Universal Connectivity E2E (HF-01..HF-05)
+        env:
+          AIAGENT_RUST_WSS_CLIENT: /tmp/r11-cargo-target/debug/examples/device_wss_client
+          AIAGENT_REQUIRE_RUST_WSS_CLIENT: "1"
+        run: |
+          backend/.venv/bin/python backend/tools/docker_universal_connectivity_e2e.py \
+            --image-prefix aiagent \
+            --tag ci \
+            --port 18082 \
+            --out /tmp/r11-product-e2e-report.json \
+            --bench-out /tmp/r11-resource-benchmark.json
+          cat /tmp/r11-product-e2e-report.json
+          cat /tmp/r11-resource-benchmark.json
+      - name: Upload R11 Universal Connectivity Product E2E & core-2g Benchmark Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r11-universal-connectivity-evidence
+          path: |
+            /tmp/r11-product-e2e-report.json
+            /tmp/r11-resource-benchmark.json
+          if-no-files-found: error
 
   docker-asr-product-e2e:
     name: Docker ASR Product E2E (Worker RPC + Real API + 768 MiB / 1 vCPU Stress)
@@ -614,5 +691,11 @@ jobs:
             --build-arg PACKAGES="aiagent-core" --build-arg INSTALL_BROWSER=0 \
             --cache-from type=gha,scope=df-arm64-migrate,timeout=2m \
             --cache-to type=gha,scope=df-arm64-migrate,mode=max,timeout=2m,ignore-error=true \
+            --output type=cacheonly \
+            .
+      - name: Verify linux/arm64 build for aiagent/device-gateway (R11-01, push=false)
+        run: |
+          docker buildx build --platform linux/arm64 \
+            -f deploy/docker/Dockerfile.device-gateway \
             --output type=cacheonly \
             .

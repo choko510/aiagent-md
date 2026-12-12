@@ -16,6 +16,7 @@
 
 use crate::auth::{
     AuthCredentials, ProductClientConfig, ProductOrigin, RedirectPolicy, SecretString,
+    TlsTrustPolicy,
 };
 use crate::dto::{
     ActivityResponseDto, ApprovalDecisionRequest, ApprovalDecisionResponse, AttachmentChunkAckDto,
@@ -32,6 +33,9 @@ use crate::dto::{
     WatchDto,
 };
 use crate::error::{TransportError, redact_secret_text};
+use crate::profiles::{
+    ConnectivityDiagnostics, ServerDiscoveryDocument, validate_discovery_origin,
+};
 use crate::remote_devices::{
     DeviceCapabilitiesDto, DeviceConsentEnvelopeDto, DeviceConsentUpdateRequestDto,
     DeviceDetailResponseDto, DeviceDispatchesResponseDto, DeviceEnvelopeDto,
@@ -41,10 +45,11 @@ use crate::remote_devices::{
 };
 use crate::routes::{
     ROUTE_DEVICES, ROUTE_DEVICES_CAPABILITIES, ROUTE_DEVICES_PAIR_APPROVE,
-    ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, ROUTE_TASKS,
+    ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, ROUTE_TASKS, ROUTE_WELL_KNOWN_DISCOVERY,
 };
 use crate::secret_store::{
     SECRET_KEY_BEARER_TOKEN, SECRET_KEY_CSRF_TOKEN, SECRET_KEY_SESSION_COOKIE, SecretStore,
+    scoped_secret_key,
 };
 use crate::sha256::sha256_hex;
 use crate::sse_client::{DurableSseState, ProductSseStream};
@@ -54,8 +59,8 @@ use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, ORIGIN,
     SET_COOKIE,
 };
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error as StdError;
 use std::fmt;
@@ -80,10 +85,137 @@ impl fmt::Display for RedirectBlockedError {
 
 impl StdError for RedirectBlockedError {}
 
+/// Explicit TLS handshake verification state observed during a connectivity probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsProbeStatus {
+    /// A real HTTPS TLS handshake completed and peer certificate/hostname verified.
+    Verified,
+    /// A TLS handshake or certificate/hostname verification failed.
+    Failed,
+    /// TLS was not tested (pre-TLS DNS/TCP/timeout failure or plaintext loopback HTTP).
+    NotTested,
+}
+
+/// Fine-grained failure classification for connectivity probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectivityFailureKind {
+    Dns,
+    TcpConnect,
+    Timeout,
+    Tls,
+    HttpAuth,
+    HttpStatus,
+    RedirectBlocked,
+    Protocol,
+    Io,
+}
+
+impl ConnectivityFailureKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns_error",
+            Self::TcpConnect => "tcp_connect_error",
+            Self::Timeout => "timeout",
+            Self::Tls => "tls_error",
+            Self::HttpAuth => "http_auth_error",
+            Self::HttpStatus => "http_status_error",
+            Self::RedirectBlocked => "redirect_blocked",
+            Self::Protocol => "protocol_error",
+            Self::Io => "io_error",
+        }
+    }
+}
+
+/// Extended connectivity probe output combining [`ConnectivityDiagnostics`] with explicit
+/// [`TlsProbeStatus`] and structured [`ConnectivityFailureKind`] classification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectivityProbeReport {
+    pub diagnostics: ConnectivityDiagnostics,
+    pub tls_status: TlsProbeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<ConnectivityFailureKind>,
+}
+
+/// Classifies a discovery/connectivity [`TransportError`] into a structured
+/// [`ConnectivityFailureKind`] and explicit [`TlsProbeStatus`].
+///
+/// Guarantees that `TlsProbeStatus::Verified` is NEVER returned unless an HTTPS response
+/// (or HTTP-layer error after TLS completion) was actually observed; pre-TLS I/O errors
+/// (DNS, TCP connect refused, timeout) always return `TlsProbeStatus::NotTested`.
+#[must_use]
+pub fn classify_probe_error(
+    origin_is_https: bool,
+    err: &TransportError,
+) -> (ConnectivityFailureKind, TlsProbeStatus) {
+    let post_handshake_tls = if origin_is_https {
+        TlsProbeStatus::Verified
+    } else {
+        TlsProbeStatus::NotTested
+    };
+
+    match err {
+        TransportError::TlsError(_) => (ConnectivityFailureKind::Tls, TlsProbeStatus::Failed),
+        TransportError::HttpStatus {
+            status: 401 | 403, ..
+        } => (ConnectivityFailureKind::HttpAuth, post_handshake_tls),
+        TransportError::HttpStatus { .. } => {
+            (ConnectivityFailureKind::HttpStatus, post_handshake_tls)
+        }
+        TransportError::CrossOriginRedirect { .. } => {
+            (ConnectivityFailureKind::RedirectBlocked, post_handshake_tls)
+        }
+        TransportError::Parse(_)
+        | TransportError::Protocol(_)
+        | TransportError::ResponseTooLarge { .. } => {
+            (ConnectivityFailureKind::Protocol, post_handshake_tls)
+        }
+        TransportError::Io(msg) | TransportError::OutcomeUnknown { message: msg, .. } => {
+            let lower = msg.to_ascii_lowercase();
+            let kind = if lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("deadline has elapsed")
+            {
+                ConnectivityFailureKind::Timeout
+            } else if lower.contains("dns")
+                || lower.contains("failed to lookup address")
+                || lower.contains("name or service not known")
+                || lower.contains("no such host")
+                || lower.contains("nodename nor servname")
+                || lower.contains("temporary failure in name resolution")
+                || lower.contains("getaddrinfo")
+            {
+                ConnectivityFailureKind::Dns
+            } else if lower.contains("tcp connect")
+                || lower.contains("connection refused")
+                || lower.contains("connection reset")
+                || lower.contains("network is unreachable")
+                || lower.contains("host is unreachable")
+                || lower.contains("error trying to connect")
+                || lower.contains("os error 111")
+                || lower.contains("os error 10061")
+                || lower.contains("connect")
+            {
+                ConnectivityFailureKind::TcpConnect
+            } else {
+                ConnectivityFailureKind::Io
+            };
+            (kind, TlsProbeStatus::NotTested)
+        }
+        _ => (ConnectivityFailureKind::Protocol, TlsProbeStatus::NotTested),
+    }
+}
+
 /// Production Spaces V8 REST + Attachment + Studio + Durable SSE client over `reqwest` + `rustls`.
 pub struct ProductClient {
     config: ProductClientConfig,
     http: Client,
+    /// Dedicated long-lived SSE client with `connect_timeout` ONLY and NO overall `.timeout()`
+    /// so long-lived SSE streams never abort at 30s.
+    sse_http: Client,
     credentials: RwLock<AuthCredentials>,
     secret_store: Option<Arc<dyn SecretStore>>,
 }
@@ -106,56 +238,21 @@ impl ProductClient {
         config: ProductClientConfig,
         secret_store: Option<Arc<dyn SecretStore>>,
     ) -> Result<Self, TransportError> {
-        let origin_for_redirect = config.origin.clone();
-        let redirect_policy_cfg = config.redirect_policy;
-
-        let reqwest_redirect = reqwest::redirect::Policy::custom(move |attempt| {
-            let target = attempt.url();
-            let target_scheme = target.scheme();
-            let target_host = target.host_str().unwrap_or("");
-            let target_port = target.port_or_known_default().unwrap_or(0);
-            let target_origin = format!("{target_scheme}://{target_host}:{target_port}");
-
-            match redirect_policy_cfg {
-                RedirectPolicy::Forbid => attempt.error(RedirectBlockedError {
-                    from_origin: origin_for_redirect.origin().to_string(),
-                    to_origin: target_origin,
-                }),
-                RedirectPolicy::SameOriginOnly { max_redirects } => {
-                    if !origin_for_redirect.same_origin(target_scheme, target_host, target_port) {
-                        return attempt.error(RedirectBlockedError {
-                            from_origin: origin_for_redirect.origin().to_string(),
-                            to_origin: target_origin,
-                        });
-                    }
-                    if attempt.previous().len() >= max_redirects {
-                        return attempt.stop();
-                    }
-                    attempt.follow()
-                }
-            }
-        });
-
-        // TLS certificate & hostname verification are ALWAYS enabled (rustls-tls, fail-closed).
-        // Never calls danger_accept_invalid_certs or danger_accept_invalid_hostnames.
-        let http = Client::builder()
-            .use_rustls_tls()
-            .https_only(config.origin.is_https())
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.overall_timeout)
-            .redirect(reqwest_redirect)
-            .user_agent("aiagent-client-product/0.1.0")
-            .build()
-            .map_err(|e| TransportError::TlsError(redact_secret_text(&e.to_string())))?;
+        let http = build_reqwest_client(&config, true)?;
+        let sse_http = build_reqwest_client(&config, false)?;
 
         let initial_creds = config.auth.clone();
+        let has_initial_creds = !matches!(initial_creds, AuthCredentials::None);
         let client = Self {
             config,
             http,
+            sse_http,
             credentials: RwLock::new(initial_creds),
             secret_store,
         };
-        client.persist_current_credentials()?;
+        if has_initial_creds {
+            client.persist_current_credentials()?;
+        }
         Ok(client)
     }
 
@@ -192,14 +289,33 @@ impl ProductClient {
         self.persist_current_credentials()
     }
 
+    fn resolve_secret_key(&self, base_key: &str) -> Result<String, TransportError> {
+        match self.config.profile_id.as_deref() {
+            Some(pid) if !pid.trim().is_empty() => scoped_secret_key(pid, base_key),
+            _ => Ok(base_key.to_string()),
+        }
+    }
+
     /// Synchronously purges all in-memory credentials (zeroizing `SecretString`s) and
-    /// clears the attached OS `SecretStore` if present.
+    /// clears ONLY this client's credentials in the attached OS `SecretStore` if present.
+    ///
+    /// When `profile_id` is set, only this profile's scoped keys are deleted; when
+    /// `profile_id` is `None`, only the unprofiled/default keys are deleted (never
+    /// `store.purge_all()`), so other server profiles remain isolated and intact.
     pub fn purge_credentials(&self) {
         if let Ok(mut guard) = self.credentials.write() {
             *guard = AuthCredentials::None;
         }
         if let Some(ref store) = self.secret_store {
-            let _ = store.purge_all();
+            for base_key in [
+                SECRET_KEY_SESSION_COOKIE,
+                SECRET_KEY_CSRF_TOKEN,
+                SECRET_KEY_BEARER_TOKEN,
+            ] {
+                if let Ok(k) = self.resolve_secret_key(base_key) {
+                    let _ = store.delete(&k);
+                }
+            }
         }
     }
 
@@ -208,8 +324,11 @@ impl ProductClient {
         let Some(ref store) = self.secret_store else {
             return Ok(false);
         };
-        if let Some(cookie) = store.get(SECRET_KEY_SESSION_COOKIE)? {
-            let csrf_token = store.get(SECRET_KEY_CSRF_TOKEN)?;
+        let cookie_key = self.resolve_secret_key(SECRET_KEY_SESSION_COOKIE)?;
+        let csrf_key = self.resolve_secret_key(SECRET_KEY_CSRF_TOKEN)?;
+        let bearer_key = self.resolve_secret_key(SECRET_KEY_BEARER_TOKEN)?;
+        if let Some(cookie) = store.get(&cookie_key)? {
+            let csrf_token = store.get(&csrf_key)?;
             let mut guard = self
                 .credentials
                 .write()
@@ -217,7 +336,7 @@ impl ProductClient {
             *guard = AuthCredentials::SessionCookie { cookie, csrf_token };
             return Ok(true);
         }
-        if let Some(bearer) = store.get(SECRET_KEY_BEARER_TOKEN)? {
+        if let Some(bearer) = store.get(&bearer_key)? {
             let mut guard = self
                 .credentials
                 .write()
@@ -232,32 +351,173 @@ impl ProductClient {
         let Some(ref store) = self.secret_store else {
             return Ok(());
         };
+        let cookie_key = self.resolve_secret_key(SECRET_KEY_SESSION_COOKIE)?;
+        let csrf_key = self.resolve_secret_key(SECRET_KEY_CSRF_TOKEN)?;
+        let bearer_key = self.resolve_secret_key(SECRET_KEY_BEARER_TOKEN)?;
         let guard = self
             .credentials
             .read()
             .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
         match &*guard {
             AuthCredentials::None => {
-                let _ = store.delete(SECRET_KEY_SESSION_COOKIE);
-                let _ = store.delete(SECRET_KEY_CSRF_TOKEN);
-                let _ = store.delete(SECRET_KEY_BEARER_TOKEN);
+                let _ = store.delete(&cookie_key);
+                let _ = store.delete(&csrf_key);
+                let _ = store.delete(&bearer_key);
             }
             AuthCredentials::Bearer(tok) => {
-                store.set(SECRET_KEY_BEARER_TOKEN, tok)?;
-                let _ = store.delete(SECRET_KEY_SESSION_COOKIE);
-                let _ = store.delete(SECRET_KEY_CSRF_TOKEN);
+                store.set(&bearer_key, tok)?;
+                let _ = store.delete(&cookie_key);
+                let _ = store.delete(&csrf_key);
             }
             AuthCredentials::SessionCookie { cookie, csrf_token } => {
-                store.set(SECRET_KEY_SESSION_COOKIE, cookie)?;
+                store.set(&cookie_key, cookie)?;
                 if let Some(csrf) = csrf_token {
-                    store.set(SECRET_KEY_CSRF_TOKEN, csrf)?;
+                    store.set(&csrf_key, csrf)?;
                 } else {
-                    let _ = store.delete(SECRET_KEY_CSRF_TOKEN);
+                    let _ = store.delete(&csrf_key);
                 }
-                let _ = store.delete(SECRET_KEY_BEARER_TOKEN);
+                let _ = store.delete(&bearer_key);
             }
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Server Discovery & Connectivity Diagnostics (`/.well-known/aiagent-md`)
+    // -----------------------------------------------------------------------
+
+    /// Fetches `GET /.well-known/aiagent-md` and strictly validates that the returned
+    /// `canonicalOrigin` matches this client's configured origin (scheme + host + port).
+    pub fn fetch_discovery(&self) -> Result<ServerDiscoveryDocument, TransportError> {
+        let url = self.config.origin.url_for(ROUTE_WELL_KNOWN_DISCOVERY);
+        let resp = self
+            .http
+            .get(&url)
+            .header(ACCEPT, "application/json")
+            .send()
+            .map_err(|e| map_reqwest_error(e, "discovery.fetch", None, false))?;
+
+        let status = resp.status().as_u16();
+        let body = read_bounded_body(resp, self.config.max_response_bytes)?;
+        if !(200..300).contains(&status) {
+            let (code, message) = parse_error_body(&body);
+            return Err(TransportError::HttpStatus {
+                status,
+                code,
+                message: redact_secret_text(&message),
+            });
+        }
+
+        let doc: ServerDiscoveryDocument = serde_json::from_slice(&body)
+            .map_err(|e| TransportError::Parse(redact_secret_text(&e.to_string())))?;
+        validate_discovery_origin(&self.config.origin, &doc)?;
+        Ok(doc)
+    }
+
+    /// Probes server discovery, TLS validity, latency, auth status, and SSE capability.
+    ///
+    /// Never reports `tls_ok: true` unless an HTTPS TLS handshake was actually observed
+    /// and verified (pre-TLS DNS/TCP/timeout errors and plaintext loopback HTTP report
+    /// `tls_ok: false`).
+    pub fn probe_connectivity(&self) -> ConnectivityDiagnostics {
+        self.probe_connectivity_detailed().diagnostics
+    }
+
+    /// Detailed connectivity probe returning [`ConnectivityDiagnostics`] alongside an
+    /// explicit [`TlsProbeStatus`] (`Verified`, `Failed`, or `NotTested`) and
+    /// [`ConnectivityFailureKind`] classification.
+    pub fn probe_connectivity_detailed(&self) -> ConnectivityProbeReport {
+        let started = std::time::Instant::now();
+        let origin = self.config.origin.origin().to_string();
+        let origin_is_https = self.config.origin.is_https();
+
+        match self.fetch_discovery() {
+            Ok(doc) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let sse_capable = doc
+                    .sse_capabilities
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!doc.sse_capabilities.is_null());
+
+                let tls_status = if origin_is_https {
+                    TlsProbeStatus::Verified
+                } else {
+                    TlsProbeStatus::NotTested
+                };
+                let tls_ok = tls_status == TlsProbeStatus::Verified;
+
+                let (auth_status, failure_kind) = if !self.has_credentials() {
+                    ("unauthenticated".to_string(), None)
+                } else {
+                    match self.get_auth_session() {
+                        Ok(sess) if sess.authenticated => ("authenticated".to_string(), None),
+                        Ok(_) => ("unauthenticated".to_string(), None),
+                        Err(TransportError::HttpStatus {
+                            status: 401 | 403, ..
+                        }) => (
+                            "expired".to_string(),
+                            Some(ConnectivityFailureKind::HttpAuth),
+                        ),
+                        Err(err) => {
+                            let (kind, _) = classify_probe_error(origin_is_https, &err);
+                            ("error".to_string(), Some(kind))
+                        }
+                    }
+                };
+
+                ConnectivityProbeReport {
+                    diagnostics: ConnectivityDiagnostics {
+                        origin,
+                        discovery_ok: true,
+                        tls_ok,
+                        latency_ms,
+                        auth_status,
+                        sse_capable,
+                        protocol_version: Some(doc.protocol_version),
+                        server_identity: Some(doc.server_identity),
+                        error: None,
+                    },
+                    tls_status,
+                    failure_kind,
+                }
+            }
+            Err(err) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let (failure_kind, tls_status) = classify_probe_error(origin_is_https, &err);
+                let tls_ok = tls_status == TlsProbeStatus::Verified;
+                let auth_status = match failure_kind {
+                    ConnectivityFailureKind::HttpAuth => "auth_failed",
+                    ConnectivityFailureKind::HttpStatus => "http_error",
+                    ConnectivityFailureKind::Tls => "tls_error",
+                    ConnectivityFailureKind::Dns => "dns_error",
+                    ConnectivityFailureKind::TcpConnect => "tcp_connect_error",
+                    ConnectivityFailureKind::Timeout => "timeout",
+                    _ => "unreachable",
+                }
+                .to_string();
+
+                ConnectivityProbeReport {
+                    diagnostics: ConnectivityDiagnostics {
+                        origin,
+                        discovery_ok: false,
+                        tls_ok,
+                        latency_ms,
+                        auth_status,
+                        sse_capable: false,
+                        protocol_version: None,
+                        server_identity: None,
+                        error: Some(format!(
+                            "[{}] {}",
+                            failure_kind.as_str(),
+                            redact_secret_text(&err.to_string())
+                        )),
+                    },
+                    tls_status,
+                    failure_kind: Some(failure_kind),
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1231,7 +1491,7 @@ impl ProductClient {
         }
 
         let resp = self
-            .http
+            .sse_http
             .get(&url)
             .headers(headers)
             .send()
@@ -1474,6 +1734,68 @@ impl ProductClient {
     }
 }
 
+fn build_reqwest_client(
+    config: &ProductClientConfig,
+    include_overall_timeout: bool,
+) -> Result<Client, TransportError> {
+    let origin_for_redirect = config.origin.clone();
+    let redirect_policy_cfg = config.redirect_policy;
+
+    let reqwest_redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        let target = attempt.url();
+        let target_scheme = target.scheme();
+        let target_host = target.host_str().unwrap_or("");
+        let target_port = target.port_or_known_default().unwrap_or(0);
+        let target_origin = format!("{target_scheme}://{target_host}:{target_port}");
+
+        match redirect_policy_cfg {
+            RedirectPolicy::Forbid => attempt.error(RedirectBlockedError {
+                from_origin: origin_for_redirect.origin().to_string(),
+                to_origin: target_origin,
+            }),
+            RedirectPolicy::SameOriginOnly { max_redirects } => {
+                if !origin_for_redirect.same_origin(target_scheme, target_host, target_port) {
+                    return attempt.error(RedirectBlockedError {
+                        from_origin: origin_for_redirect.origin().to_string(),
+                        to_origin: target_origin,
+                    });
+                }
+                if attempt.previous().len() >= max_redirects {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            }
+        }
+    });
+
+    // TLS certificate & hostname verification are ALWAYS enabled (rustls-tls + native roots,
+    // fail-closed). Never calls danger_accept_invalid_certs or danger_accept_invalid_hostnames.
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .https_only(config.origin.is_https())
+        .connect_timeout(config.connect_timeout)
+        .redirect(reqwest_redirect)
+        .user_agent("aiagent-client-product/0.1.0");
+
+    if include_overall_timeout {
+        builder = builder.timeout(config.overall_timeout);
+    }
+
+    match &config.tls_trust_policy {
+        TlsTrustPolicy::SystemRoots => {}
+        TlsTrustPolicy::ExplicitCaPem { pem_bytes } => {
+            let certs = parse_explicit_ca_pem_bundle(pem_bytes)?;
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| TransportError::TlsError(redact_secret_text(&e.to_string())))
+}
+
 fn read_bounded_body(mut resp: Response, limit_bytes: usize) -> Result<Vec<u8>, TransportError> {
     if let Some(cl) = resp.content_length()
         && cl > limit_bytes as u64
@@ -1495,6 +1817,55 @@ fn read_bounded_body(mut resp: Response, limit_bytes: usize) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+fn parse_explicit_ca_pem_bundle(
+    pem_bytes: &[u8],
+) -> Result<Vec<reqwest::Certificate>, TransportError> {
+    if pem_bytes.is_empty() {
+        return Err(TransportError::TlsError(
+            "invalid explicit CA PEM bundle: empty payload".to_string(),
+        ));
+    }
+    let pem_str = std::str::from_utf8(pem_bytes).map_err(|_| {
+        TransportError::TlsError("invalid explicit CA PEM bundle: non-UTF-8 content".to_string())
+    })?;
+    if pem_str.trim().is_empty() {
+        return Err(TransportError::TlsError(
+            "invalid explicit CA PEM bundle: empty payload".to_string(),
+        ));
+    }
+    let begin_count = pem_str.matches("-----BEGIN CERTIFICATE-----").count();
+    let end_count = pem_str.matches("-----END CERTIFICATE-----").count();
+    if begin_count == 0 || begin_count != end_count {
+        return Err(TransportError::TlsError(
+            "invalid explicit CA PEM bundle: missing or unbalanced PEM certificate markers"
+                .to_string(),
+        ));
+    }
+    let certs = reqwest::Certificate::from_pem_bundle(pem_bytes).map_err(|e| {
+        TransportError::TlsError(format!(
+            "invalid explicit CA PEM bundle: {}",
+            redact_secret_text(&e.to_string())
+        ))
+    })?;
+    if certs.is_empty() || certs.len() != begin_count {
+        return Err(TransportError::TlsError(format!(
+            "invalid explicit CA PEM bundle: expected {begin_count} valid certificate(s), parsed {}",
+            certs.len()
+        )));
+    }
+    Ok(certs)
+}
+
+fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
+    let mut parts = Vec::new();
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = current {
+        parts.push(e.to_string());
+        current = e.source();
+    }
+    redact_secret_text(&parts.join(": "))
+}
+
 fn map_reqwest_error(
     err: reqwest::Error,
     operation: &str,
@@ -1508,26 +1879,38 @@ fn map_reqwest_error(
         };
     }
 
-    let msg = redact_secret_text(&err.to_string());
+    let msg = format_error_chain(&err);
     let lower = msg.to_ascii_lowercase();
     if lower.contains("certificate")
         || lower.contains("tls")
         || lower.contains("ssl")
         || lower.contains("handshake")
+        || lower.contains("unknownissuer")
+        || lower.contains("invalid peer")
+        || lower.contains("alert")
     {
         return TransportError::TlsError(msg);
     }
+
+    let annotated_msg =
+        if err.is_timeout() && !lower.contains("timeout") && !lower.contains("timed out") {
+            format!("timeout: {msg}")
+        } else if err.is_connect() && !lower.contains("connect") && !lower.contains("dns") {
+            format!("tcp connect error: {msg}")
+        } else {
+            msg
+        };
 
     if side_effectful && (err.is_timeout() || err.is_body() || err.is_request() || err.is_connect())
     {
         return TransportError::OutcomeUnknown {
             operation: operation.to_string(),
             idempotency_key: idempotency_key.map(ToString::to_string),
-            message: msg,
+            message: annotated_msg,
         };
     }
 
-    TransportError::Io(msg)
+    TransportError::Io(annotated_msg)
 }
 
 fn find_redirect_blocked_error<'a>(

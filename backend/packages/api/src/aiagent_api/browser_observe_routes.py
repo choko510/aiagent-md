@@ -21,7 +21,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
 
 from aiagent_browser import (
     CapturedFrame,
@@ -64,29 +63,9 @@ def _hash_ticket(raw_ticket: str) -> str:
 
 
 def _same_origin_ws(websocket: WebSocket, *, require_origin: bool) -> bool:
-    host_hdr = (websocket.headers.get("host") or "").strip().lower()
-    origin_raw = (websocket.headers.get("origin") or "").strip()
-    if not origin_raw:
-        return not require_origin
-    if not host_hdr:
-        return False
-    try:
-        ou = urlsplit(origin_raw)
-        o_scheme = ou.scheme.lower()
-        o_host = (ou.hostname or "").lower()
-        if o_scheme not in ("http", "https") or not o_host:
-            return False
-        o_port = ou.port or (443 if o_scheme == "https" else 80)
+    from .connectivity import validate_same_origin
 
-        ws_scheme = websocket.url.scheme.lower()
-        expected_http_scheme = "https" if ws_scheme in ("wss", "https") else "http"
-        hu = urlsplit(f"{expected_http_scheme}://{host_hdr}")
-        h_scheme = hu.scheme.lower()
-        h_host = (hu.hostname or "").lower()
-        h_port = hu.port or (443 if h_scheme == "https" else 80)
-    except ValueError:
-        return False
-    return o_host == h_host and o_port == h_port
+    return validate_same_origin(websocket, require_origin=require_origin, allow_referer=False)
 
 
 def _extract_ws_ticket(websocket: WebSocket) -> tuple[str | None, bool]:

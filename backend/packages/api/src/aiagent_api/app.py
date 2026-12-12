@@ -373,32 +373,10 @@ _SESSION_TTL_DEFAULT = 12 * 3600
 
 
 def _same_origin_request(request: Request) -> bool:
-    """Reject cross-origin cookie-authenticated mutations by verifying Origin or Referer against Host."""
-    host_hdr = (request.headers.get("host") or "").strip().lower()
-    origin_raw = (request.headers.get("origin") or "").strip()
-    referer_raw = (request.headers.get("referer") or "").strip()
-    candidate = origin_raw or referer_raw
-    if not candidate:
-        return True
-    try:
-        cu = urlsplit(candidate)
-        c_scheme = cu.scheme.lower()
-        c_host = (cu.hostname or "").lower()
-        if not c_host or c_scheme not in ("http", "https"):
-            return False
-        c_port = cu.port or (443 if c_scheme == "https" else 80)
-    except ValueError:
-        return False
-    if not host_hdr:
-        return False
-    try:
-        hu = urlsplit(f"{request.url.scheme}://{host_hdr}")
-        h_scheme = hu.scheme.lower()
-        h_host = (hu.hostname or "").lower()
-        h_port = hu.port or (443 if h_scheme == "https" else 80)
-    except ValueError:
-        return False
-    return c_host == h_host and c_port == h_port
+    """Reject cross-origin cookie-authenticated mutations by verifying Origin/Referer against trusted effective origin."""
+    from .connectivity import validate_same_origin
+
+    return validate_same_origin(request, require_origin=False, allow_referer=True)
 
 
 def _takeover_authenticated_page(status_code: int, resp_text: str) -> bool:
@@ -614,11 +592,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        if storage_key_ring is None and config.profile() == "production":
-            config.require_production_safety(
-                "api",
-                {"browser storage key ring configured": _load_api_storage_keyring() is not None},
-            )
+        if config.profile() == "production":
+            if storage_key_ring is None:
+                config.require_production_safety(
+                    "api",
+                    {"browser storage key ring configured": _load_api_storage_keyring() is not None},
+                )
+            if config.ingress_mode() != "local_only":
+                config.require_production_safety(
+                    "api",
+                    {"AIAGENT_PUBLIC_ORIGIN configured for non-local ingress": config.public_origin() is not None},
+                )
         state["db"] = db or Database(
             config.secret("AIAGENT_API_DSN").reveal(),  # type: ignore[union-attr]
             max_size=resources.db_pool_max_size("api", default=16),
@@ -734,8 +718,17 @@ def create_app(
                 state["db"].close()
 
     app = FastAPI(title="aiagent-md API", version="0.3.0", lifespan=lifespan)
+    from .connectivity import (
+        ConnectivityASGIMiddleware,
+        build_connectivity_router,
+        resolve_trusted_forwarded_context,
+    )
+
     if config.profile() == "production":
         app.middleware("http")(production_gate)
+    # Registered last so ConnectivityASGIMiddleware runs outermost (Starlette LIFO ordering)
+    app.add_middleware(ConnectivityASGIMiddleware)
+    app.include_router(build_connectivity_router())
 
     def get_db() -> Database:
         return state["db"]
@@ -1020,7 +1013,7 @@ def create_app(
         row = await asyncio.to_thread(create_row)
         if row is None:
             raise HTTPException(401, "unauthenticated")
-        is_secure = request.url.scheme == "https" or config.profile() == "production"
+        is_secure = resolve_trusted_forwarded_context(request).scheme == "https" or config.profile() == "production"
         resp = JSONResponse(
             {
                 "schemaVersion": "1.0",
@@ -1088,8 +1081,15 @@ def create_app(
         if raw_cookie and len(raw_cookie) <= 256:
             s_hash = sha256_bytes(raw_cookie.encode("utf-8"))
             await asyncio.to_thread(get_db().one, "SELECT agent.revoke_web_session(%s)", (s_hash,))
+        is_secure = resolve_trusted_forwarded_context(request).scheme == "https" or config.profile() == "production"
         resp = JSONResponse({"schemaVersion": "1.0", "authenticated": False})
-        resp.delete_cookie(key=_SESSION_COOKIE, path="/")
+        resp.delete_cookie(
+            key=_SESSION_COOKIE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=is_secure,
+        )
         return resp
 
     @app.get("/healthz")
@@ -1597,21 +1597,34 @@ def create_app(
         initial_state, initial_events = await asyncio.to_thread(load_events, start_cursor)
 
         async def sse() -> AsyncIterator[str]:
+            import time as _time
+
             cursor = start_cursor
             state_code = initial_state
             batch = initial_events
             polls = 0
+            last_emit = _time.monotonic()
+            heartbeat_s = 25.0
             while True:
-                for ev in batch:
-                    cursor = max(cursor, int(ev["offset"]))
-                    yield f"id: {ev['offset']}\nevent: {ev['kind']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                if batch:
+                    for ev in batch:
+                        cursor = max(cursor, int(ev["offset"]))
+                        yield f"id: {ev['offset']}\nevent: {ev['kind']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    last_emit = _time.monotonic()
+                elif follow and (_time.monotonic() - last_emit) >= heartbeat_s:
+                    yield ": keepalive\n\n"
+                    last_emit = _time.monotonic()
                 polls += 1
                 if not follow or polls >= poll_cap or state_code in ("SUCCEEDED", "FAILED", "CANCELLED", "EXPIRED"):
                     break
                 await asyncio.sleep(0.25)
                 state_code, batch = await asyncio.to_thread(load_events, cursor)
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        return StreamingResponse(
+            sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/v1/tasks")
     async def list_tasks(
@@ -2381,7 +2394,11 @@ def create_app(
             for ev in events:
                 yield f"id: {ev['seq']}\nevent: campaign.{str(ev.get('reason', 'event')).lower()}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        return StreamingResponse(
+            sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # ------------------------------------------------------------------ Automation Write APIs (Campaign / Watch)
     def _campaign_controller(

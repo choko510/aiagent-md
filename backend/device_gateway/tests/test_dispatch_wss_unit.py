@@ -267,3 +267,46 @@ def test_r8_audit_hardening_frames_stale_sender_and_rbac() -> None:
             await rpc.close()
 
     asyncio.run(_run())
+
+
+def test_r10_device_wss_wildcard_cidr_and_frame_invariants() -> None:
+    """Verify DeviceWss rejects /0 wildcard CIDRs, untrusted forwarded-proto headers, and invalid frames."""
+    import json
+    from types import SimpleNamespace
+
+    from backend.device_gateway.wss import DeviceWss, decode_frame
+
+    for bad_cidr in ("0.0.0.0/0", "::/0", "127.0.0.1/32,0.0.0.0/0", "10.0.0.0/0"):
+        with pytest.raises(ValueError, match="wildcard /0"):
+            DeviceWss(object(), trusted_edge_proxy=True, trusted_proxy_cidrs=bad_cidr)
+
+    handler_untrusted = DeviceWss(
+        SimpleNamespace(),
+        trusted_edge_proxy=False,
+        trusted_proxy_cidrs=(),
+    )
+    fake_sock = SimpleNamespace(
+        remote_address=("127.0.0.1", 55555),
+        request=SimpleNamespace(headers={"X-Forwarded-Proto": "https"}),
+        transport=SimpleNamespace(get_extra_info=lambda _k: None),
+    )
+    ok_tls, reason_tls = handler_untrusted._is_transport_authenticated(fake_sock)
+    assert ok_tls is False and reason_tls
+
+    with pytest.raises(InvalidFrame):
+        decode_frame("not-json", "HELLO")
+    with pytest.raises(InvalidFrame):
+        decode_frame(json.dumps({"kind": "WRONG", "version": "1.2"}), "HELLO")
+
+
+def test_r10_device_gates_canonical_mirror_identical() -> None:
+    """Verify canonical `backend/device_gateway/gates.py` and packaged `aiagent_gateways/device_gates.py` match byte-for-byte."""
+    import hashlib
+    from pathlib import Path
+
+    backend_dir = Path(__file__).resolve().parents[2]
+    canonical = backend_dir / "device_gateway" / "gates.py"
+    mirror = backend_dir / "packages" / "gateways" / "src" / "aiagent_gateways" / "device_gates.py"
+    assert canonical.is_file()
+    if mirror.is_file():
+        assert hashlib.sha256(canonical.read_bytes()).hexdigest() == hashlib.sha256(mirror.read_bytes()).hexdigest()

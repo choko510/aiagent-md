@@ -811,3 +811,174 @@ def configured_embedding_provider_and_model() -> tuple[str, str, int]:
     dims = int(dims_raw) if dims_raw.isdigit() and int(dims_raw) > 0 else (64 if provider == "fake" else 1536)
     version = f"{provider}:{model}:{dims}"
     return provider, version[:128], dims
+
+
+INGRESS_MODES = ("local_only", "cloudflare_tunnel", "tailscale", "reverse_proxy", "custom")
+DEFAULT_TRUSTED_PROXY_CIDRS = (
+    "127.0.0.1/32",
+    "::1/128",
+    "172.16.0.0/12",
+    "10.0.0.0/8",
+    "192.168.0.0/16",
+)
+LOOPBACK_PROXY_CIDRS = ("127.0.0.1/32", "::1/128")
+DEFAULT_MAX_REQUEST_BODY_BYTES = 67_108_864  # 64 MiB (safely under Cloudflare's 100 MB ceiling)
+DEFAULT_RATE_LIMIT_RPM = 600
+
+
+def public_origin(env: Mapping[str, str] | None = None) -> str | None:
+    """Read and normalize `AIAGENT_PUBLIC_ORIGIN` (`https://host[:port]` or `http://127.0.0.1[:port]`)."""
+    from urllib.parse import urlsplit
+
+    e = env if env is not None else os.environ
+    raw = e.get("AIAGENT_PUBLIC_ORIGIN", "").strip()
+    if not raw:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ConfigError("AIAGENT_PUBLIC_ORIGIN contains invalid whitespace or control characters")
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ConfigError(f"AIAGENT_PUBLIC_ORIGIN must use http or https scheme, got {scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError("AIAGENT_PUBLIC_ORIGIN must not contain credentials")
+    if parsed.query or parsed.fragment or (parsed.path not in ("", "/")):
+        raise ConfigError("AIAGENT_PUBLIC_ORIGIN must not contain a path, query, or fragment")
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ConfigError("AIAGENT_PUBLIC_ORIGIN is missing a hostname")
+    if hostname == "trycloudflare.com" or hostname.endswith(".trycloudflare.com"):
+        raise ConfigError("AIAGENT_PUBLIC_ORIGIN must not use ephemeral trycloudflare.com Quick Tunnel domains")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError("AIAGENT_PUBLIC_ORIGIN contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigError("AIAGENT_PUBLIC_ORIGIN port out of range")
+
+    formatted_host = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if scheme == "https" else 80
+    if port is None or port == default_port:
+        return f"{scheme}://{formatted_host}"
+    return f"{scheme}://{formatted_host}:{port}"
+
+
+def allowed_hosts(env: Mapping[str, str] | None = None) -> list[str]:
+    """Read optional `AIAGENT_ALLOWED_HOSTS` (comma-separated lowercase host or host:port entries)."""
+    e = env if env is not None else os.environ
+    raw = e.get("AIAGENT_ALLOWED_HOSTS", "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip().lower()
+        if not cleaned:
+            continue
+        if cleaned == "*" or any(ch.isspace() or "/" in cleaned or "@" in cleaned for ch in cleaned):
+            raise ConfigError(f"AIAGENT_ALLOWED_HOSTS contains invalid entry {cleaned!r}")
+        out.append(cleaned)
+    return out
+
+
+def trusted_proxy_cidrs(env: Mapping[str, str] | None = None) -> list[str]:
+    """Read `AIAGENT_TRUSTED_PROXY_CIDRS` (comma-separated CIDRs; never `*` or 0.0.0.0/0).
+
+    - Unset: defaults to loopback + Docker private ranges (`DEFAULT_TRUSTED_PROXY_CIDRS`).
+    - Explicitly empty (`""`): loopback-only (`127.0.0.1/32,::1/128`).
+    """
+    import ipaddress
+
+    e = env if env is not None else os.environ
+    if "AIAGENT_TRUSTED_PROXY_CIDRS" not in e:
+        return list(DEFAULT_TRUSTED_PROXY_CIDRS)
+    raw = e.get("AIAGENT_TRUSTED_PROXY_CIDRS", "").strip()
+    if not raw:
+        return list(LOOPBACK_PROXY_CIDRS)
+    cidrs: list[str] = []
+    for part in raw.split(","):
+        cidr_entry = part.strip()
+        if not cidr_entry:
+            continue
+        if cidr_entry == "*":
+            raise ConfigError("AIAGENT_TRUSTED_PROXY_CIDRS must never contain '*'")
+        try:
+            net = ipaddress.ip_network(cidr_entry, strict=False)
+        except ValueError as exc:
+            raise ConfigError(f"AIAGENT_TRUSTED_PROXY_CIDRS contains invalid CIDR {cidr_entry!r}") from exc
+        if net.prefixlen == 0:
+            raise ConfigError("AIAGENT_TRUSTED_PROXY_CIDRS must never contain a wildcard /0 network")
+        cidrs.append(str(net))
+    if not cidrs:
+        return list(LOOPBACK_PROXY_CIDRS)
+    return cidrs
+
+
+def ingress_mode(env: Mapping[str, str] | None = None) -> str:
+    """Read `AIAGENT_INGRESS_MODE` (default `local_only`)."""
+    e = env if env is not None else os.environ
+    mode = e.get("AIAGENT_INGRESS_MODE", "local_only").strip().lower() or "local_only"
+    if mode not in INGRESS_MODES:
+        raise ConfigError(f"unknown AIAGENT_INGRESS_MODE {mode!r}; expected one of {INGRESS_MODES}")
+    return mode
+
+
+def max_request_body_bytes(env: Mapping[str, str] | None = None) -> int:
+    """Read `AIAGENT_MAX_REQUEST_BYTES` (default 64 MiB = 67108864)."""
+    e = env if env is not None else os.environ
+    raw = e.get("AIAGENT_MAX_REQUEST_BYTES")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_REQUEST_BODY_BYTES
+    val_s = raw.strip()
+    if not val_s.isascii() or not val_s.isdigit():
+        raise ConfigError("AIAGENT_MAX_REQUEST_BYTES must be a positive integer")
+    val = int(val_s)
+    if val <= 0:
+        raise ConfigError("AIAGENT_MAX_REQUEST_BYTES must be > 0")
+    return val
+
+
+def rate_limit_rpm(env: Mapping[str, str] | None = None) -> int:
+    """Read `AIAGENT_RATE_LIMIT_RPM` (default 600; 0 disables in tests)."""
+    e = env if env is not None else os.environ
+    raw = e.get("AIAGENT_RATE_LIMIT_RPM")
+    if raw is None or not raw.strip():
+        return DEFAULT_RATE_LIMIT_RPM
+    val_s = raw.strip()
+    if not val_s.isascii() or not val_s.isdigit():
+        raise ConfigError("AIAGENT_RATE_LIMIT_RPM must be a non-negative integer")
+    return int(val_s)
+
+
+def rate_limit_store_path(env: Mapping[str, str] | None = None) -> str | None:
+    """Read optional `AIAGENT_RATE_LIMIT_STORE_PATH` for shared SQLite multi-worker rate limiting."""
+    e = env if env is not None else os.environ
+    raw = e.get("AIAGENT_RATE_LIMIT_STORE_PATH", "").strip()
+    return raw or None
+
+
+def server_identity_id(env: Mapping[str, str] | None = None) -> str:
+    """Return a stable non-secret server identifier (never leaks secrets or DB DSNs)."""
+    import hashlib
+    import socket
+
+    e = env if env is not None else os.environ
+    explicit = e.get("AIAGENT_SERVER_ID", "").strip()
+    if explicit:
+        if len(explicit) > 128 or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in explicit):
+            raise ConfigError("AIAGENT_SERVER_ID must be 1-128 printable non-whitespace ASCII characters")
+        return explicit
+
+    origin = ""
+    try:
+        origin = public_origin(e) or ""
+    except ConfigError:
+        origin = ""
+    deploy_id = e.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip()
+    compose_project = e.get("AIAGENT_COMPOSE_PROJECT", "").strip()
+    engine_id = e.get("AIAGENT_ENGINE_IDENTITY", "").strip()
+    if deploy_id or origin or compose_project or engine_id:
+        material = f"aiagent-md:v1|{deploy_id}|{origin}|{compose_project}|{engine_id}"
+    else:
+        material = f"aiagent-md:v1|host:{socket.gethostname()}"
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
+    return f"aiagent-{digest}"

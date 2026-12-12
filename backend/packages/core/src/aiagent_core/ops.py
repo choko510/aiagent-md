@@ -44,7 +44,7 @@ try:
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
-from . import config, docker_attestation, platform_doctor
+from . import config, connectivity_setup, docker_attestation, platform_doctor
 
 try:
     from aiagent_domain import uuid7
@@ -1623,6 +1623,23 @@ def _compose_files_for(
             files.append(p if p.is_absolute() else (compose_dir / p))
     elif profile != "production":
         files.append(paths.compose_dev_file)
+    try:
+        conn_cfg = connectivity_setup.load_connectivity_config(compose_dir)
+    except connectivity_setup.ConnectivityConfigError as exc:
+        raise OpsError(f"corrupted connectivity configuration: {exc}") from exc
+    if conn_cfg is not None:
+        try:
+            plan = connectivity_setup.resolve_connectivity_compose_plan(
+                conn_cfg,
+                repo_root=paths.repo_root,
+                require_existing_overlays=True,
+            )
+        except connectivity_setup.ConnectivityConfigError as exc:
+            raise OpsError(str(exc)) from exc
+        for ov_path_str in plan["resolvedOverlayPaths"]:
+            ov_path = Path(ov_path_str)
+            if ov_path not in files:
+                files.append(ov_path)
     return tuple(files)
 
 
@@ -1674,6 +1691,14 @@ def _compose_env_for(
                 if att_eng:
                     eff_env["AIAGENT_ENGINE_IDENTITY"] = att_eng
     eff_env["AIAGENT_PROFILE"] = profile
+    try:
+        conn_cfg = connectivity_setup.load_connectivity_config(paths.compose_file.parent)
+    except connectivity_setup.ConnectivityConfigError as exc:
+        raise OpsError(f"corrupted connectivity configuration: {exc}") from exc
+    if conn_cfg is not None:
+        conn_plan = connectivity_setup.resolve_connectivity_compose_plan(conn_cfg, repo_root=paths.repo_root)
+        for k_conn, v_conn in conn_plan["env"].items():
+            eff_env.setdefault(k_conn, v_conn)
     if extra_env:
         eff_env.update(extra_env)
     return eff_env
@@ -1695,6 +1720,155 @@ def _compose_cmd(
         docker_bin=docker_bin,
     )
     return builder.compose(*args)
+
+
+def apply_connectivity_lifecycle(
+    paths: DeployPaths,
+    cfg: connectivity_setup.ConnectivityConfig,
+    *,
+    profile: str = "production",
+    state: DeploymentState | None = None,
+    project: str | None = None,
+    docker_context: str | None = None,
+    runner: BootstrapRunner | None = None,
+    stop_managed_tunnels: bool = False,
+    docker_bin: str = "docker",
+    readiness_timeout_s: float = 45.0,
+    attestation_callback: Any | None = None,
+    is_rollback: bool = False,
+) -> dict[str, Any]:
+    """Transactionally apply ConnectivityConfig to live Docker Compose overlays, profiles, and containers (R11-03/HF-04)."""
+    compose_dir = paths.compose_file.parent
+    try:
+        plan = connectivity_setup.resolve_connectivity_compose_plan(
+            cfg,
+            repo_root=paths.repo_root,
+            require_existing_overlays=True,
+        )
+    except connectivity_setup.ConnectivityConfigError as exc:
+        raise OpsError(str(exc)) from exc
+
+    builder = DockerCommandBuilder.from_state(
+        paths,
+        profile,
+        project=project,
+        docker_context=docker_context,
+        state=state,
+        docker_bin=docker_bin,
+    )
+    eff_env = _compose_env_for(paths, profile, state=state, extra_env=plan["env"])
+    eff_env = builder.build_env(eff_env)
+
+    def _exec(cmd: list[str], timeout: int = 90) -> subprocess.CompletedProcess[str]:
+        return runner(cmd, eff_env, timeout) if runner is not None else _run_cmd(cmd, env=eff_env, timeout=timeout)
+
+    def _stop_and_remove_sidecar(
+        overlay_path: Path,
+        profile_name: str,
+        service_name: str,
+        *,
+        prerequisite_overlays: tuple[Path, ...] = (),
+    ) -> bool:
+        if not overlay_path.is_file():
+            return False
+        stop_files = list(builder.compose_files)
+        for pre in prerequisite_overlays:
+            if pre.is_file() and pre not in stop_files:
+                stop_files.append(pre)
+        if overlay_path not in stop_files:
+            stop_files.append(overlay_path)
+        stop_builder = DockerCommandBuilder(
+            docker_bin=builder.docker_bin,
+            docker_context=builder.docker_context,
+            project=builder.project,
+            compose_files=tuple(stop_files),
+        )
+        stop_res = _exec(stop_builder.compose("--profile", profile_name, "stop", service_name), timeout=30)
+        if stop_res.returncode != 0:
+            err_msg = (stop_res.stderr or stop_res.stdout or f"exit {stop_res.returncode}").strip()
+            if "no such service" not in err_msg.lower() and "not found" not in err_msg.lower():
+                raise OpsError(f"failed to stop managed sidecar {service_name}: {err_msg}")
+            return False
+        rm_res = _exec(stop_builder.compose("--profile", profile_name, "rm", "-f", service_name), timeout=30)
+        if rm_res.returncode != 0:
+            err_msg = (rm_res.stderr or rm_res.stdout or f"exit {rm_res.returncode}").strip()
+            raise OpsError(f"failed to remove managed sidecar {service_name}: {err_msg}")
+        return True
+
+    # 1. Fail-closed Compose config validation before mutating live containers
+    cfg_check = _exec(builder.compose("config", "--quiet"), timeout=30)
+    if cfg_check.returncode != 0:
+        raise OpsError(
+            f"rendered Compose configuration invalid: {cfg_check.stderr.strip() or cfg_check.stdout.strip() or f'exit {cfg_check.returncode}'}"
+        )
+
+    stopped_services: list[str] = []
+    # 2. Explicitly stop & remove managed tunnel sidecar using canonical `cloudflare` profile (HF-04)
+    if stop_managed_tunnels or cfg.ingressMode != "cloudflare_tunnel":
+        cf_overlay = paths.repo_root / "deploy" / "ingress" / "cloudflare-tunnel" / "compose.cloudflared.yaml"
+        edge_l7_overlay = paths.compose_file.parent / "compose.edge-l7.yaml"
+        if _stop_and_remove_sidecar(
+            cf_overlay,
+            "cloudflare",
+            "cloudflared",
+            prerequisite_overlays=(edge_l7_overlay,),
+        ):
+            stopped_services.append("cloudflared")
+
+    # 3. Explicitly stop & remove device-gateway when disabled
+    if not cfg.deviceGatewayEnabled:
+        dg_overlay = paths.compose_file.parent / "compose.device-gateway.yaml"
+        if _stop_and_remove_sidecar(dg_overlay, "device", "device-gateway"):
+            stopped_services.append("device-gateway")
+
+    # 4. Apply live Compose topology with explicit profiles
+    up_args: list[str] = []
+    for prof_name in plan["profiles"]:
+        up_args.extend(["--profile", prof_name])
+    up_args.extend(["up", "-d", "--remove-orphans"])
+    up_res = _exec(builder.compose(*up_args), timeout=120)
+    if up_res.returncode != 0:
+        raise OpsError(
+            f"docker compose up failed while applying connectivity config: "
+            f"{up_res.stderr.strip() or up_res.stdout.strip() or f'exit {up_res.returncode}'}"
+        )
+
+    # 5. Wait for live service readiness & inspect running services to enforce zero drift (HF-04)
+    deadline = time.monotonic() + max(0.0, float(readiness_timeout_s))
+    running_services: list[str] | None = None
+    drift: dict[str, Any] = {"inSync": False, "drifts": ["PS_NOT_RUN"]}
+    while True:
+        ps_res = _exec(builder.compose("ps", "--services", "--status", "running"), timeout=30)
+        if ps_res.returncode != 0:
+            raise OpsError(
+                f"docker compose ps failed while verifying connectivity state: "
+                f"{ps_res.stderr.strip() or ps_res.stdout.strip() or f'exit {ps_res.returncode}'}"
+            )
+        running_services = [line.strip() for line in ps_res.stdout.splitlines() if line.strip()]
+        drift = connectivity_setup.detect_connectivity_drift(compose_dir, running_services=running_services)
+        if drift["inSync"] or runner is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+
+    if not drift["inSync"]:
+        raise OpsError(f"connectivity drift detected after live apply: {', '.join(drift['drifts'])}")
+
+    # 6. Regenerate / re-verify canonical isolation attestation when topology changed
+    attestation_result: Any = None
+    if attestation_callback is not None:
+        attestation_result = attestation_callback(cfg, plan)
+
+    return {
+        "applied": True,
+        "isRollback": is_rollback,
+        "proxyManagement": plan["proxyManagement"],
+        "composeFiles": [str(f) for f in builder.compose_files],
+        "profiles": plan["profiles"],
+        "stoppedServices": stopped_services,
+        "runningServices": running_services,
+        "drift": drift,
+        "attestation": attestation_result,
+    }
 
 
 def _resolve_signing_and_verify_keys(
@@ -5666,6 +5840,24 @@ def main(argv: list[str] | None = None) -> int:
     p_boot.add_argument("--allow-switch", action="store_true")
     p_boot.add_argument("--no-auto-renew", action="store_true")
     p_boot.add_argument("--readiness-timeout", type=float, default=60.0)
+    p_boot.add_argument("--ingress", choices=list(connectivity_setup.VALID_INGRESS_MODES), default=None)
+    p_boot.add_argument("--public-origin", default=None)
+    p_boot.add_argument("--interactive", action="store_true")
+    p_boot.add_argument("--non-interactive", action="store_true")
+
+    p_conn = sub.add_parser("connectivity", parents=[common])
+    p_conn.add_argument("conn_action", choices=["setup", "status", "diagnose", "unpublish", "validate"])
+    p_conn.add_argument("--ingress", choices=list(connectivity_setup.VALID_INGRESS_MODES), default=None)
+    p_conn.add_argument("--public-origin", default=None)
+    p_conn.add_argument("--bind-host", default="127.0.0.1")
+    p_conn.add_argument("--trusted-proxy-cidrs", default=None)
+    p_conn.add_argument("--edge-trusted-proxy-cidr", default=None)
+    p_conn.add_argument("--enable-device-gateway", action="store_true")
+    p_conn.add_argument("--disable-device-gateway", action="store_true")
+    p_conn.add_argument("--apply", action="store_true")
+    p_conn.add_argument("--interactive", action="store_true")
+    p_conn.add_argument("--non-interactive", action="store_true")
+    p_conn.add_argument("--dry-run", action="store_true")
 
     p_start = sub.add_parser("start", parents=[common])
     p_start.add_argument("--project", default=None)
@@ -5807,6 +5999,32 @@ def main(argv: list[str] | None = None) -> int:
         exit_code = 0
 
         if args.cmd == "bootstrap":
+            compose_dir = paths.compose_file.parent
+            existing_conn = connectivity_setup.load_connectivity_config(compose_dir)
+            if not bool(args.dry_run):
+                if args.ingress is not None or args.public_origin is not None:
+                    mode_val = args.ingress or (existing_conn.ingressMode if existing_conn else "local_only")
+                    new_conn = connectivity_setup.ConnectivityConfig(
+                        ingressMode=mode_val,
+                        externalExposureEnabled=(mode_val != "local_only"),
+                        bindHost=existing_conn.bindHost if existing_conn else "127.0.0.1",
+                        publicOrigin=args.public_origin
+                        if args.public_origin is not None
+                        else (existing_conn.publicOrigin if existing_conn else None),
+                    )
+                    connectivity_setup.save_connectivity_config_with_rollback(compose_dir, new_conn)
+                elif (
+                    bool(args.interactive)
+                    and not bool(args.non_interactive)
+                    and sys.stdin.isatty()
+                    and existing_conn is None
+                ):
+                    chosen = connectivity_setup.interactive_connectivity_prompt(existing_conn)
+                    connectivity_setup.save_connectivity_config_with_rollback(compose_dir, chosen)
+                elif existing_conn is None:
+                    connectivity_setup.save_connectivity_config_with_rollback(
+                        compose_dir, connectivity_setup.ConnectivityConfig(ingressMode="local_only")
+                    )
             out = cold_bootstrap(
                 paths,
                 deployment_mode=eff_cfg["deploymentMode"],
@@ -5827,6 +6045,180 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not out.get("ok") or out.get("state") in BOOTSTRAP_FAILURE_STATES:
                 exit_code = 2
+        elif args.cmd == "connectivity":
+            compose_dir = paths.compose_file.parent
+            existing_conn = connectivity_setup.load_connectivity_config(compose_dir)
+            if args.conn_action == "status":
+                eff_conn = existing_conn or connectivity_setup.ConnectivityConfig()
+                drift = connectivity_setup.detect_connectivity_drift(compose_dir)
+                out = {
+                    "kind": "ops_connectivity_status",
+                    "configured": existing_conn is not None,
+                    "config": eff_conn.to_dict(),
+                    "composePlan": connectivity_setup.resolve_connectivity_compose_plan(
+                        eff_conn, repo_root=paths.repo_root
+                    ),
+                    "drift": drift,
+                }
+            elif args.conn_action == "validate":
+                cfg = existing_conn or connectivity_setup.ConnectivityConfig()
+                if args.ingress is not None:
+                    cfg.ingressMode = args.ingress
+                if args.public_origin is not None:
+                    cfg.publicOrigin = args.public_origin
+                if args.edge_trusted_proxy_cidr is not None:
+                    cfg.edgeTrustedProxyCidr = args.edge_trusted_proxy_cidr
+                validated = connectivity_setup.validate_connectivity_config(cfg)
+                out = {
+                    "kind": "ops_connectivity_validate",
+                    "ok": True,
+                    "config": validated.to_dict(),
+                    "composePlan": connectivity_setup.resolve_connectivity_compose_plan(
+                        validated, repo_root=paths.repo_root
+                    ),
+                }
+            elif args.conn_action == "diagnose":
+                target = args.public_origin or (existing_conn.publicOrigin if existing_conn else None)
+                port_val = saved_state.port if saved_state else 8080
+                out = {
+                    "kind": "ops_connectivity_diagnose",
+                    **connectivity_setup.run_connectivity_diagnostics(target, local_port=port_val),
+                }
+                if not out.get("overallOk"):
+                    exit_code = 2
+            elif args.conn_action == "unpublish":
+                if args.dry_run:
+                    out = {"kind": "ops_connectivity_unpublish", "dryRun": True, "ingressMode": "local_only"}
+                else:
+                    apply_cb = (
+                        (
+                            lambda c: apply_connectivity_lifecycle(
+                                paths,
+                                c,
+                                profile=prof,
+                                state=saved_state,
+                                project=eff_project,
+                                docker_context=eff_cfg["dockerContext"],
+                                stop_managed_tunnels=True,
+                            )
+                        )
+                        if bool(args.apply)
+                        else None
+                    )
+                    rollback_cb = (
+                        (
+                            lambda prev_c: apply_connectivity_lifecycle(
+                                paths,
+                                prev_c,
+                                profile=prof,
+                                state=saved_state,
+                                project=eff_project,
+                                docker_context=eff_cfg["dockerContext"],
+                                is_rollback=True,
+                            )
+                        )
+                        if bool(args.apply)
+                        else None
+                    )
+                    out = {
+                        "kind": "ops_connectivity_unpublish",
+                        **connectivity_setup.unpublish_connectivity(
+                            compose_dir,
+                            apply_fn=apply_cb,
+                            rollback_fn=rollback_cb,
+                        ),
+                    }
+            else:  # setup
+                if (
+                    bool(args.interactive)
+                    and not bool(args.non_interactive)
+                    and sys.stdin.isatty()
+                    and args.ingress is None
+                ):
+                    cfg = connectivity_setup.interactive_connectivity_prompt(existing_conn)
+                else:
+                    mode_val = args.ingress or (existing_conn.ingressMode if existing_conn else "local_only")
+                    cidrs_val = (
+                        [c.strip() for c in args.trusted_proxy_cidrs.split(",") if c.strip()]
+                        if args.trusted_proxy_cidrs is not None
+                        else (
+                            existing_conn.trustedProxyCidrs
+                            if existing_conn
+                            else connectivity_setup.ConnectivityConfig().trustedProxyCidrs
+                        )
+                    )
+                    if bool(args.enable_device_gateway):
+                        dg_enabled = True
+                    elif bool(args.disable_device_gateway):
+                        dg_enabled = False
+                    else:
+                        dg_enabled = existing_conn.deviceGatewayEnabled if existing_conn else False
+                    mode_changed = existing_conn is not None and mode_val != existing_conn.ingressMode
+                    eff_edge_cidr = (
+                        args.edge_trusted_proxy_cidr
+                        if args.edge_trusted_proxy_cidr is not None
+                        else (None if mode_changed else (existing_conn.edgeTrustedProxyCidr if existing_conn else None))
+                    )
+                    cfg = connectivity_setup.ConnectivityConfig(
+                        ingressMode=mode_val,
+                        externalExposureEnabled=(mode_val != "local_only"),
+                        bindHost=args.bind_host,
+                        publicOrigin=args.public_origin
+                        if args.public_origin is not None
+                        else (existing_conn.publicOrigin if existing_conn else None),
+                        trustedProxyCidrs=cidrs_val,
+                        edgeTrustedProxyCidr=eff_edge_cidr,
+                        deviceGatewayEnabled=dg_enabled,
+                    )
+                if args.dry_run:
+                    validated = connectivity_setup.validate_connectivity_config(cfg)
+                    out = {
+                        "kind": "ops_connectivity_setup",
+                        "dryRun": True,
+                        "config": validated.to_dict(),
+                        "composePlan": connectivity_setup.resolve_connectivity_compose_plan(
+                            validated, repo_root=paths.repo_root
+                        ),
+                    }
+                else:
+                    apply_cb = (
+                        (
+                            lambda c: apply_connectivity_lifecycle(
+                                paths,
+                                c,
+                                profile=prof,
+                                state=saved_state,
+                                project=eff_project,
+                                docker_context=eff_cfg["dockerContext"],
+                            )
+                        )
+                        if bool(args.apply)
+                        else None
+                    )
+                    rollback_cb = (
+                        (
+                            lambda prev_c: apply_connectivity_lifecycle(
+                                paths,
+                                prev_c,
+                                profile=prof,
+                                state=saved_state,
+                                project=eff_project,
+                                docker_context=eff_cfg["dockerContext"],
+                                is_rollback=True,
+                            )
+                        )
+                        if bool(args.apply)
+                        else None
+                    )
+                    out = {
+                        "kind": "ops_connectivity_setup",
+                        **connectivity_setup.save_connectivity_config_with_rollback(
+                            compose_dir,
+                            cfg,
+                            apply_fn=apply_cb,
+                            rollback_fn=rollback_cb,
+                        ),
+                    }
         elif args.cmd == "doctor":
             out = doctor(paths, profile=prof, owner_dsn=dsn, min_disk_bytes=int(args.min_disk_gb * (1024**3)))
             if saved_state is not None:

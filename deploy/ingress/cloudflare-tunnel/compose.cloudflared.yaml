@@ -1,0 +1,60 @@
+# Optional Cloudflare Named Tunnel Sidecar Overlay (R2-02, R11-04, HF-01).
+# Default OFF: requires explicit `--profile cloudflare` and `cloudflared_tunnel_token` secret file.
+# NEVER uses ephemeral Quick Tunnels (trycloudflare.com does not support SSE).
+#
+# Distroless & Secret Contract (HF-01):
+# - `cloudflare/cloudflared:2026.11.2` is a multi-arch (amd64/arm64) Distroless image running as
+#   `nonroot` (UID 65532:65532) with official `ENTRYPOINT ["cloudflared", "--no-autoupdate"]`.
+# - Preserves the official Distroless ENTRYPOINT (never assumes `/bin/sh`, `cat`, or `tr`).
+# - Reads the tunnel token exclusively via official `--token-file /run/secrets/cloudflared_tunnel_token`
+#   (never expands the token into CLI arguments or `TUNNEL_TOKEN` environment variables).
+# - Default secret path `./secrets/cloudflared_tunnel_token` resolves relative to the Compose
+#   project directory (`deploy/compose/`), and can be overridden via `AIAGENT_CLOUDFLARED_TOKEN_FILE`.
+# - Host secret file must be readable by UID/GID 65532 (e.g. `chown 0:65532 && chmod 0440` or POSIX ACL
+#   `setfacl -m u:65532:r,g:65532:r,o::---`, never world-readable 0644).
+#
+# Security topology:
+# - `cloudflared` attaches ONLY to the dedicated `ingress_proxy` network at pinned IP 172.30.242.10
+#   (matching `AIAGENT_EDGE_TRUSTED_PROXY_CIDR=172.30.242.10/32` on `edge`).
+# - No direct access to `db`, `rpc`, `sandbox-rpc`, or `web` networks.
+#
+# Usage:
+#   docker compose \
+#     -f deploy/compose/compose.yaml \
+#     -f deploy/compose/compose.edge-l7.yaml \
+#     -f deploy/ingress/cloudflare-tunnel/compose.cloudflared.yaml \
+#     --profile cloudflare up -d
+
+secrets:
+  cloudflared_tunnel_token:
+    file: ${AIAGENT_CLOUDFLARED_TOKEN_FILE:-./secrets/cloudflared_tunnel_token}
+
+services:
+  cloudflared:
+    image: ${AIAGENT_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2026.11.2}
+    profiles: ["cloudflare"]
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      ingress_proxy:
+        ipv4_address: ${AIAGENT_CLOUDFLARED_IP:-172.30.242.10}
+    depends_on:
+      edge:
+        condition: service_healthy
+    secrets: [cloudflared_tunnel_token]
+    command:
+      - tunnel
+      - --protocol
+      - http2
+      - run
+      - --token-file
+      - /run/secrets/cloudflared_tunnel_token
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 96m
+          pids: 64

@@ -1017,11 +1017,14 @@ impl DesktopAppState {
         if !self.is_live_mode {
             return;
         }
+        let prev = load_persisted_ui_state(&self.state_dir);
         let persisted = PersistedDesktopUiState {
             server_url: self.active_server_url.clone(),
             selected_space_id: self.selected_space_id.clone(),
             selected_channel_id: self.selected_channel_id.clone(),
             selected_model: self.core.chat.selected_model.clone(),
+            profiles: prev.profiles,
+            active_profile_id: prev.active_profile_id,
         };
         save_persisted_ui_state(&self.state_dir, &persisted);
     }

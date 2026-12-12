@@ -1,0 +1,54 @@
+# Traefik v3 Dynamic Configuration Preset for aiagent-md (R2 / R10-01 / ADR-046)
+# Configure a `letsencrypt` ACME certResolver and `websecure` (:443) entryPoint in traefik.yml
+# with `forwardedHeaders.insecure: false` (see README.md in this directory).
+# Set AIAGENT_PUBLIC_ORIGIN=https://ai.example.com and AIAGENT_INGRESS_MODE=reverse_proxy on `api`.
+
+http:
+  routers:
+    aiagent:
+      rule: "Host(`ai.example.com`)"
+      entryPoints:
+        - websecure
+      service: aiagent-edge
+      middlewares:
+        - aiagent-body-limit
+        - aiagent-headers
+      tls:
+        certResolver: letsencrypt
+
+  middlewares:
+    aiagent-body-limit:
+      buffering:
+        maxRequestBodyBytes: 67108864  # 64 MiB
+
+    aiagent-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        contentTypeNosniff: true
+        referrerPolicy: "strict-origin-when-cross-origin"
+        customRequestHeaders:
+          # Pin canonical scheme and host; strip RFC 7239 Forwarded to prevent spoofing/conflicts
+          X-Forwarded-Proto: "https"
+          X-Forwarded-Host: "ai.example.com"
+          Forwarded: ""
+        customResponseHeaders:
+          X-Accel-Buffering: "no"
+
+  services:
+    aiagent-edge:
+      loadBalancer:
+        passHostHeader: true
+        responseForwarding:
+          # Immediate flush for Server-Sent Events (SSE)
+          flushInterval: "-1"
+        serversTransport: aiagent-transport
+        servers:
+          - url: "http://127.0.0.1:8080"
+
+  serversTransports:
+    aiagent-transport:
+      forwardingTimeouts:
+        dialTimeout: "15s"
+        responseHeaderTimeout: "300s"
+        idleConnTimeout: "300s"

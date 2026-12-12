@@ -40,6 +40,10 @@ BUILD_LOCAL=0
 DRY_RUN=0
 NO_START=0
 NO_AUTO_RENEW=0
+INGRESS=""
+PUBLIC_ORIGIN=""
+INTERACTIVE=0
+NON_INTERACTIVE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,6 +58,10 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --no-start) NO_START=1 ;;
     --no-auto-renew) NO_AUTO_RENEW=1 ;;
+    --ingress) shift; INGRESS="$1" ;;
+    --public-origin) shift; PUBLIC_ORIGIN="$1" ;;
+    --interactive) INTERACTIVE=1 ;;
+    --non-interactive) NON_INTERACTIVE=1 ;;
     -h|--help)
       echo "Usage: sh deploy/scripts/install.sh [--profile core-2g|standard-4g|expanded-8g] [--port 8080] [--mode docker|kvm] [--project aiagent] [--docker-context ctx] [--image-prefix aiagent] [--tag dev] [--build-local] [--dry-run] [--no-start] [--no-auto-renew]"
       exit 0
@@ -163,6 +171,18 @@ if [ -x "$OPS_CLI" ] || [ -f "$SCRIPT_DIR/aiagent-ops.py" ]; then
   fi
   if [ "$NO_AUTO_RENEW" = "1" ]; then
     set -- "$@" --no-auto-renew
+  fi
+  if [ -n "$INGRESS" ]; then
+    set -- "$@" --ingress "$INGRESS"
+  fi
+  if [ -n "$PUBLIC_ORIGIN" ]; then
+    set -- "$@" --public-origin "$PUBLIC_ORIGIN"
+  fi
+  if [ "$INTERACTIVE" = "1" ]; then
+    set -- "$@" --interactive
+  fi
+  if [ "$NON_INTERACTIVE" = "1" ]; then
+    set -- "$@" --non-interactive
   fi
 
   echo "[aiagent-install] executing Cold Bootstrap state machine via aiagent-ops..."

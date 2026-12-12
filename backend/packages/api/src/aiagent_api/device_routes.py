@@ -8,6 +8,7 @@ always fail closed with 404. Real device driver execution remains default-OFF un
 """
 
 import asyncio
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -22,7 +23,16 @@ from aiagent_core import config
 from aiagent_core.audit import record_audit
 from aiagent_core.commands import Scope
 from aiagent_domain import uuid7
-from aiagent_gateways.device_executor import device_gateway_wired, device_real_drivers_enabled
+from aiagent_gateways.device_executor import (
+    RpcKeyConfigError,
+    device_gateway_wired,
+    device_real_drivers_enabled,
+    evaluate_device_production_gates,
+    is_valid_gateway_endpoint,
+    resolve_rpc_key_for_caller,
+)
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -41,6 +51,138 @@ ALLOWED_CAPABILITY_KINDS = frozenset(
         "workspace_read_native",
     }
 )
+
+MAX_PAIRING_FAILURES = 5
+PAIRING_TTL_MS = 115_000
+PAIRING_PROOF_V2_DOMAIN = b"aiagent-device-pairing-proof-candidate-v2"
+PAIRING_SERVER_BINDING_DOMAIN = b"aiagent-device-server-binding-v1"
+
+# Known small-order and mixed-order Ed25519 points rejected even without PyNaCl.
+_FORBIDDEN_ED25519_POINTS = frozenset(
+    {
+        bytes(32),
+        bytes([0x01]) + bytes(31),
+        bytes([0xEC]) + bytes([0xFF]) * 30 + bytes([0x7F]),
+        bytes([0x00]) + bytes(30) + bytes([0x80]),
+        bytes([0x01]) + bytes(30) + bytes([0x80]),
+        bytes([0x95]) + bytes([0x99]) * 31,
+    }
+)
+
+
+def validate_ed25519_public_key(public_key: bytes) -> bool:
+    """Validate a 32-byte Ed25519 public key curve point (rejecting identity and mixed/small-order points)."""
+    if not isinstance(public_key, bytes) or len(public_key) != 32 or public_key in _FORBIDDEN_ED25519_POINTS:
+        return False
+    try:
+        from nacl.bindings import crypto_core_ed25519_is_valid_point  # type: ignore[import-not-found]
+
+        mixed_order = bytes([0x95]) + bytes([0x99]) * 31
+        if crypto_core_ed25519_is_valid_point(bytes(32)) or crypto_core_ed25519_is_valid_point(mixed_order):
+            return False
+        if not crypto_core_ed25519_is_valid_point(public_key):
+            return False
+    except ImportError:
+        pass
+    try:
+        Ed25519PublicKey.from_public_bytes(public_key)
+    except ValueError:
+        return False
+    return True
+
+
+def pairing_server_binding_digest(
+    local_commitment: bytes,
+    tenant_id: str,
+    owner_user_id: str,
+    identity_id: str,
+    device_id: str,
+    origin: str,
+    revocation_generation: int = 0,
+) -> bytes:
+    """Compute canonical server-verifiable pairing binding digest matching `PairingService`."""
+    if not isinstance(local_commitment, bytes) or len(local_commitment) != 32 or local_commitment == bytes(32):
+        raise ValueError("invalid local commitment")
+    if type(revocation_generation) is not int or not 0 <= revocation_generation < 2**63:
+        raise ValueError("invalid revocation generation")
+    digest = hashlib.sha256(PAIRING_SERVER_BINDING_DOMAIN + local_commitment)
+    for part in (tenant_id, owner_user_id, identity_id, device_id, origin):
+        if not isinstance(part, str) or not part or len(part.encode("utf-8")) > 512:
+            raise ValueError("invalid binding field")
+        encoded = part.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    digest.update(revocation_generation.to_bytes(8, "big"))
+    return digest.digest()
+
+
+def pairing_attach_proof_bytes(
+    pairing_id: uuid.UUID,
+    binding_digest: bytes,
+    public_key: bytes,
+    nonce: bytes,
+    issued_ms: int,
+    expires_ms: int,
+    tenant_id: str,
+    owner_user_id: str,
+    identity_id: str,
+    device_id: str,
+    origin: str,
+    revocation_generation: int = 0,
+) -> bytes:
+    """Canonical Ed25519 PoP transcript over pairing binding/challenge matching `pairing_proof_v2`."""
+    if (
+        not isinstance(pairing_id, uuid.UUID)
+        or pairing_id.int == 0
+        or not all(isinstance(v, bytes) for v in (binding_digest, public_key, nonce))
+        or type(issued_ms) is not int
+        or type(expires_ms) is not int
+        or len(binding_digest) != 32
+        or len(public_key) != 32
+        or len(nonce) != 32
+        or nonce == bytes(32)
+        or not 0 <= issued_ms < expires_ms < 2**63
+        or expires_ms - issued_ms > PAIRING_TTL_MS
+        or type(revocation_generation) is not int
+        or not 0 <= revocation_generation < 2**63
+    ):
+        raise ValueError("invalid pairing proof inputs")
+    parts = (tenant_id, owner_user_id, identity_id, device_id, origin)
+    if any(not isinstance(part, str) or not part or len(part.encode("utf-8")) > 512 for part in parts):
+        raise ValueError("invalid pairing proof scope fields")
+    transcript = bytearray(PAIRING_PROOF_V2_DOMAIN)
+    transcript.extend(pairing_id.bytes)
+    transcript.extend(binding_digest)
+    transcript.extend(public_key)
+    transcript.extend(nonce)
+    transcript.extend(issued_ms.to_bytes(8, "big"))
+    transcript.extend(expires_ms.to_bytes(8, "big"))
+    for part in parts:
+        encoded = part.encode("utf-8")
+        transcript.extend(len(encoded).to_bytes(8, "big"))
+        transcript.extend(encoded)
+    transcript.extend(revocation_generation.to_bytes(8, "big"))
+    return bytes(transcript)
+
+
+def _verify_ed25519_pop(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    if len(signature) != 64 or not validate_ed25519_public_key(public_key):
+        return False
+    try:
+        from nacl.exceptions import BadSignatureError, CryptoError  # type: ignore[import-not-found]
+        from nacl.signing import VerifyKey  # type: ignore[import-not-found]
+
+        try:
+            VerifyKey(public_key).verify(message, signature)
+            return True
+        except (ValueError, BadSignatureError, CryptoError):
+            return False
+    except ImportError:
+        try:
+            Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
+            return True
+        except (ValueError, InvalidSignature):
+            return False
 
 
 def _check_clean_str(value: str, *, field_name: str, max_len: int) -> str:
@@ -90,6 +232,8 @@ class PairAttachRequest(BaseModel):
     pairingTokenHex: str = Field(min_length=64, max_length=64)
     publicKeyHex: str = Field(min_length=64, max_length=64)
     bindingDigestHex: str = Field(min_length=64, max_length=64)
+    signatureHex: str | None = Field(default=None, min_length=128, max_length=128)
+    localCommitmentHex: str | None = Field(default=None, min_length=64, max_length=64)
 
     @field_validator("pairingId")
     @classmethod
@@ -104,12 +248,34 @@ class PairAttachRequest(BaseModel):
             raise ValueError("expected 32-byte hex string")
         return v.lower()
 
+    @field_validator("localCommitmentHex")
+    @classmethod
+    def _val_opt_hex32(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        raw = bytes.fromhex(v)
+        if len(raw) != 32:
+            raise ValueError("expected 32-byte hex string")
+        return v.lower()
+
+    @field_validator("signatureHex")
+    @classmethod
+    def _val_opt_hex64(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        raw = bytes.fromhex(v)
+        if len(raw) != 64:
+            raise ValueError("expected 64-byte hex string")
+        return v.lower()
+
 
 class PairApproveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     pairingId: str
     verificationCode: str = Field(min_length=6, max_length=16)
+    expectedPublicKeySha256: str | None = Field(default=None, min_length=64, max_length=64)
+    expectedBindingDigestHex: str | None = Field(default=None, min_length=64, max_length=64)
 
     @field_validator("pairingId")
     @classmethod
@@ -120,6 +286,16 @@ class PairApproveRequest(BaseModel):
     @classmethod
     def _val_code(cls, v: str) -> str:
         return _check_clean_str(v, field_name="verificationCode", max_len=16)
+
+    @field_validator("expectedPublicKeySha256", "expectedBindingDigestHex")
+    @classmethod
+    def _val_opt_digest32(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        raw = bytes.fromhex(v)
+        if len(raw) != 32:
+            raise ValueError("expected 32-byte hex string")
+        return v.lower()
 
 
 class ConsentUpdateRequest(BaseModel):
@@ -193,27 +369,68 @@ def build_device_router(
 
     def _require_non_production_management() -> None:
         if config.profile() == "production":
-            raise HTTPException(503, detail={"error": "DEVICE_MANAGEMENT_DISABLED_IN_PRODUCTION"})
+            gate_status = evaluate_device_production_gates(profile="production", service_role="api")
+            if not gate_status.device_enabled:
+                raise HTTPException(
+                    503,
+                    detail={
+                        "error": "DEVICE_MANAGEMENT_DISABLED_IN_PRODUCTION",
+                        "remainingGates": list(gate_status.remaining_gates),
+                    },
+                )
+            if not gate_status.allowed:
+                raise HTTPException(
+                    503,
+                    detail={
+                        "error": "DEVICE_PRODUCTION_GATES_UNMET",
+                        "remainingGates": list(gate_status.remaining_gates),
+                    },
+                )
 
     @router.get("/capabilities")
     def device_capabilities(_: S) -> dict[str, Any]:
         prof = config.profile()
-        flag_ok, flag_reason = device_real_drivers_enabled(profile=prof)
-        wired = device_gateway_wired()
-        enabled = bool(flag_ok and wired)
-        reason = "ok" if enabled else (flag_reason if not flag_ok else "DEVICE_REAL_DRIVERS_UNWIRED")
-        state = "READY_DEV" if enabled else ("UNWIRED" if flag_ok and not wired else "DISABLED")
+        gate_status = evaluate_device_production_gates(profile=prof, service_role="api")
+        flag_ok, flag_reason = device_real_drivers_enabled(profile=prof, service_role="api")
+        wired = device_gateway_wired(caller="api")
+        if prof == "production":
+            enabled = bool(gate_status.allowed and wired)
+            management_available = bool(gate_status.allowed)
+            production_ready = enabled
+            if enabled:
+                reason = "ok"
+                state = "READY_PRODUCTION"
+            elif not gate_status.device_enabled:
+                reason = "DEVICE_PRODUCTION_DISABLED"
+                state = "DISABLED"
+            elif not gate_status.allowed:
+                reason = "DEVICE_PRODUCTION_GATES_UNMET"
+                state = "GATES_UNMET"
+            else:
+                reason = "DEVICE_REAL_DRIVERS_UNWIRED"
+                state = "UNWIRED"
+            real_drivers_wired = enabled
+        else:
+            enabled = bool(flag_ok and wired)
+            management_available = True
+            production_ready = False
+            reason = "ok" if enabled else (flag_reason if not flag_ok else "DEVICE_REAL_DRIVERS_UNWIRED")
+            state = "READY_DEV" if enabled else ("UNWIRED" if flag_ok and not wired else "DISABLED")
+            real_drivers_wired = bool(wired)
         return {
             "state": state,
             "enabled": enabled,
             "reason": reason,
+            "deviceEnabled": gate_status.device_enabled,
             "realDriversFlagEnabled": flag_ok,
-            "managementAvailable": prof != "production",
+            "managementAvailable": management_available,
             "profile": prof,
             "realDriversDefaultOff": True,
-            "realDriversWired": bool(wired and prof != "production"),
+            "realDriversWired": real_drivers_wired,
             "mode": "live_relay" if enabled else "foundation_disabled",
-            "productionReady": False,
+            "productionReady": production_ready,
+            "productionGates": gate_status.to_capabilities_dict(),
+            "remainingGates": list(gate_status.remaining_gates),
         }
 
     @router.get("")
@@ -239,13 +456,16 @@ def build_device_router(
         token_raw = secrets.token_bytes(32)
         nonce_raw = secrets.token_bytes(32)
         token_digest = hashlib.sha256(token_raw).digest()
-        expires_at = datetime.now(tz=UTC) + timedelta(minutes=5)
+        issued_at = datetime.now(tz=UTC).replace(microsecond=0)
+        expires_at = issued_at + timedelta(milliseconds=PAIRING_TTL_MS)
+        issued_ms = int(issued_at.timestamp() * 1000)
+        expires_ms = int(expires_at.timestamp() * 1000)
         with get_db().tx(tenant=s.tenant_id) as c:
             c.execute(
                 "INSERT INTO agent.device_pairing_requests"
                 " (tenant_id, id, owner_user_id, workspace_id, identity_id, device_id, display_name, origin,"
-                "  token_digest, nonce, state, expires_at)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'WAITING_DEVICE',%s)",
+                "  token_digest, nonce, state, issued_at, expires_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'WAITING_DEVICE',%s,%s)",
                 (
                     s.tenant_id,
                     pairing_id,
@@ -257,6 +477,7 @@ def build_device_router(
                     body.origin,
                     token_digest,
                     nonce_raw,
+                    issued_at,
                     expires_at,
                 ),
             )
@@ -265,6 +486,11 @@ def build_device_router(
             "identityId": identity_id,
             "deviceId": device_id,
             "pairingTokenHex": token_raw.hex(),
+            "nonceHex": nonce_raw.hex(),
+            "origin": body.origin,
+            "issuedAt": issued_at.isoformat(),
+            "issuedMs": issued_ms,
+            "expiresMs": expires_ms,
             "expiresAt": expires_at.isoformat(),
         }
 
@@ -276,31 +502,116 @@ def build_device_router(
         binding_bytes = bytes.fromhex(body.bindingDigestHex)
         code = f"{secrets.randbelow(900_000) + 100_000}"
         code_digest = hashlib.sha256(code.encode("utf-8")).digest()
+        require_pop = (
+            config.profile() == "production"
+            or body.signatureHex is not None
+            or body.localCommitmentHex is not None
+            or os.environ.get("AIAGENT_DEVICE_PAIRING_REQUIRE_POP", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+
+        error_resp: tuple[int, dict[str, Any]] | None = None
         with get_db().tx(tenant=s.tenant_id) as c:
             row = c.execute(
-                "SELECT id, token_digest, state, expires_at <= clock_timestamp() AS expired"
+                "SELECT id, identity_id, device_id, origin, token_digest, nonce, state, failures, expires_at,"
+                " expires_at <= clock_timestamp() AS expired"
                 " FROM agent.device_pairing_requests"
                 " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND id=%s FOR UPDATE",
                 (s.tenant_id, s.user_id, s.workspace_id, body.pairingId),
             ).fetchone()
             if row is None:
-                raise HTTPException(404, detail={"error": "PAIRING_NOT_FOUND"})
-            if row["expired"] or row["state"] != "WAITING_DEVICE":
-                raise HTTPException(409, detail={"error": "PAIRING_NOT_ATTACHABLE"})
-            if not hmac.compare_digest(bytes(row["token_digest"]), token_digest):
-                raise HTTPException(403, detail={"error": "PAIRING_TOKEN_INVALID"})
-            c.execute(
-                "UPDATE agent.device_pairing_requests"
-                " SET public_key=%s, binding_digest=%s, verification_code_digest=%s, state='WAITING_APPROVAL'"
-                " WHERE tenant_id=%s AND id=%s",
-                (pub_bytes, binding_bytes, code_digest, s.tenant_id, body.pairingId),
-            )
-        return {"pairingId": body.pairingId, "verificationCode": code, "state": "WAITING_APPROVAL"}
+                error_resp = (404, {"error": "PAIRING_NOT_FOUND"})
+            elif row["state"] == "LOCKED" or int(row["failures"]) >= MAX_PAIRING_FAILURES:
+                error_resp = (409, {"error": "PAIRING_LOCKED"})
+            elif row["expired"] or row["state"] != "WAITING_DEVICE":
+                error_resp = (409, {"error": "PAIRING_NOT_ATTACHABLE"})
+            else:
+
+                def _fail_attach(err_code: str) -> None:
+                    nonlocal error_resp
+                    next_failures = min(int(row["failures"]) + 1, MAX_PAIRING_FAILURES)
+                    next_state = "LOCKED" if next_failures >= MAX_PAIRING_FAILURES else str(row["state"])
+                    c.execute(
+                        "UPDATE agent.device_pairing_requests SET failures=%s, state=%s WHERE tenant_id=%s AND id=%s",
+                        (next_failures, next_state, s.tenant_id, body.pairingId),
+                    )
+                    error_resp = (
+                        403,
+                        {"error": err_code, "failures": next_failures, "locked": next_state == "LOCKED"},
+                    )
+
+                if not hmac.compare_digest(bytes(row["token_digest"]), token_digest):
+                    _fail_attach("PAIRING_TOKEN_INVALID")
+                elif not validate_ed25519_public_key(pub_bytes):
+                    _fail_attach("PAIRING_PUBLIC_KEY_INVALID")
+                elif require_pop:
+                    if body.signatureHex is None:
+                        _fail_attach("PAIRING_PROOF_REQUIRED")
+                    elif body.localCommitmentHex is None:
+                        _fail_attach("PAIRING_BINDING_REQUIRED")
+                    else:
+                        try:
+                            expected_binding = pairing_server_binding_digest(
+                                bytes.fromhex(body.localCommitmentHex),
+                                s.tenant_id,
+                                s.user_id,
+                                str(row["identity_id"]),
+                                str(row["device_id"]),
+                                str(row["origin"]),
+                                0,
+                            )
+                            binding_ok = hmac.compare_digest(binding_bytes, expected_binding)
+                        except ValueError:
+                            binding_ok = False
+                        if not binding_ok:
+                            _fail_attach("PAIRING_BINDING_MISMATCH")
+                        else:
+                            expires_ms = int(row["expires_at"].timestamp() * 1000)
+                            issued_ms = expires_ms - PAIRING_TTL_MS
+                            try:
+                                proof_msg = pairing_attach_proof_bytes(
+                                    uuid.UUID(body.pairingId),
+                                    binding_bytes,
+                                    pub_bytes,
+                                    bytes(row["nonce"]),
+                                    issued_ms,
+                                    expires_ms,
+                                    s.tenant_id,
+                                    s.user_id,
+                                    str(row["identity_id"]),
+                                    str(row["device_id"]),
+                                    str(row["origin"]),
+                                    0,
+                                )
+                                sig_ok = _verify_ed25519_pop(pub_bytes, proof_msg, bytes.fromhex(body.signatureHex))
+                            except ValueError:
+                                sig_ok = False
+                            if not sig_ok:
+                                _fail_attach("PAIRING_PROOF_INVALID")
+
+                if error_resp is None:
+                    c.execute(
+                        "UPDATE agent.device_pairing_requests"
+                        " SET public_key=%s, binding_digest=%s, verification_code_digest=%s, state='WAITING_APPROVAL'"
+                        " WHERE tenant_id=%s AND id=%s",
+                        (pub_bytes, binding_bytes, code_digest, s.tenant_id, body.pairingId),
+                    )
+
+        if error_resp is not None:
+            raise HTTPException(error_resp[0], detail=error_resp[1])
+        return {
+            "pairingId": body.pairingId,
+            "verificationCode": code,
+            "publicKeySha256": hashlib.sha256(pub_bytes).hexdigest(),
+            "bindingDigestHex": binding_bytes.hex(),
+            "state": "WAITING_APPROVAL",
+        }
 
     @router.post("/pair/approve")
     def approve_pairing(body: PairApproveRequest, s: S) -> dict[str, Any]:
         _require_non_production_management()
         candidate_digest = hashlib.sha256(body.verificationCode.encode("utf-8")).digest()
+        error_resp: tuple[int, dict[str, Any]] | None = None
+        dev: dict[str, Any] | None = None
         with get_db().tx(tenant=s.tenant_id) as c:
             row = c.execute(
                 "SELECT id, owner_user_id, workspace_id, identity_id, device_id, display_name, origin,"
@@ -311,54 +622,80 @@ def build_device_router(
                 (s.tenant_id, s.user_id, s.workspace_id, body.pairingId),
             ).fetchone()
             if row is None:
-                raise HTTPException(404, detail={"error": "PAIRING_NOT_FOUND"})
-            if row["expired"] or row["state"] not in ("WAITING_APPROVAL",):
-                raise HTTPException(409, detail={"error": "PAIRING_NOT_APPROVABLE"})
-            expected_digest = row["verification_code_digest"]
-            if expected_digest is None or not hmac.compare_digest(bytes(expected_digest), candidate_digest):
-                next_failures = int(row["failures"]) + 1
-                next_state = "LOCKED" if next_failures >= 5 else row["state"]
-                c.execute(
-                    "UPDATE agent.device_pairing_requests SET failures=%s, state=%s WHERE tenant_id=%s AND id=%s",
-                    (next_failures, next_state, s.tenant_id, body.pairingId),
-                )
-                raise HTTPException(403, detail={"error": "VERIFICATION_CODE_MISMATCH"})
-            c.execute(
-                "UPDATE agent.device_pairing_requests SET state='CONSUMED', consumed_at=now()"
-                " WHERE tenant_id=%s AND id=%s",
-                (s.tenant_id, body.pairingId),
-            )
-            c.execute(
-                "INSERT INTO agent.device_identities"
-                " (tenant_id, id, owner_user_id, workspace_id, device_id, display_name, origin,"
-                "  public_key, binding_digest, online, paused, emergency_stopped, revoked)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,false,false,false,false)"
-                " ON CONFLICT (tenant_id, owner_user_id, device_id) DO UPDATE"
-                " SET display_name=excluded.display_name, origin=excluded.origin,"
-                "     public_key=excluded.public_key, binding_digest=excluded.binding_digest,"
-                "     device_claim_epoch=agent.device_identities.device_claim_epoch + 1,"
-                "     revoked=false, emergency_stopped=false, paused=false, updated_at=now()",
-                (
-                    s.tenant_id,
-                    row["identity_id"],
-                    s.user_id,
-                    s.workspace_id,
-                    row["device_id"],
-                    row["display_name"],
-                    row["origin"],
-                    row["public_key"],
-                    row["binding_digest"],
-                ),
-            )
-            dev = c.execute(
-                "SELECT id, device_id, display_name, origin, device_claim_epoch, connection_generation,"
-                " revocation_generation, online, paused, emergency_stopped, revoked, last_seen_at, updated_at"
-                " FROM agent.device_identities"
-                " WHERE tenant_id=%s AND owner_user_id=%s AND device_id=%s",
-                (s.tenant_id, s.user_id, row["device_id"]),
-            ).fetchone()
+                error_resp = (404, {"error": "PAIRING_NOT_FOUND"})
+            elif row["state"] == "LOCKED" or int(row["failures"]) >= MAX_PAIRING_FAILURES:
+                error_resp = (409, {"error": "PAIRING_LOCKED"})
+            elif row["expired"] or row["state"] not in ("WAITING_APPROVAL",):
+                error_resp = (409, {"error": "PAIRING_NOT_APPROVABLE"})
+            else:
+                expected_digest = row["verification_code_digest"]
+                code_ok = expected_digest is not None and hmac.compare_digest(bytes(expected_digest), candidate_digest)
+                pubkey_ok = True
+                if body.expectedPublicKeySha256 is not None:
+                    actual_pub = row["public_key"]
+                    pubkey_ok = actual_pub is not None and hmac.compare_digest(
+                        hashlib.sha256(bytes(actual_pub)).hexdigest(),
+                        body.expectedPublicKeySha256,
+                    )
+                binding_ok = True
+                if body.expectedBindingDigestHex is not None:
+                    actual_bind = row["binding_digest"]
+                    binding_ok = actual_bind is not None and hmac.compare_digest(
+                        bytes(actual_bind).hex(),
+                        body.expectedBindingDigestHex,
+                    )
+                if not (code_ok and pubkey_ok and binding_ok):
+                    next_failures = min(int(row["failures"]) + 1, MAX_PAIRING_FAILURES)
+                    next_state = "LOCKED" if next_failures >= MAX_PAIRING_FAILURES else str(row["state"])
+                    c.execute(
+                        "UPDATE agent.device_pairing_requests SET failures=%s, state=%s WHERE tenant_id=%s AND id=%s",
+                        (next_failures, next_state, s.tenant_id, body.pairingId),
+                    )
+                    err_code = "VERIFICATION_CODE_MISMATCH" if not code_ok else "PAIRING_BINDING_MISMATCH"
+                    error_resp = (
+                        403,
+                        {"error": err_code, "failures": next_failures, "locked": next_state == "LOCKED"},
+                    )
+                else:
+                    c.execute(
+                        "UPDATE agent.device_pairing_requests SET state='CONSUMED', consumed_at=now()"
+                        " WHERE tenant_id=%s AND id=%s",
+                        (s.tenant_id, body.pairingId),
+                    )
+                    c.execute(
+                        "INSERT INTO agent.device_identities"
+                        " (tenant_id, id, owner_user_id, workspace_id, device_id, display_name, origin,"
+                        "  public_key, binding_digest, online, paused, emergency_stopped, revoked)"
+                        " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,false,false,false,false)"
+                        " ON CONFLICT (tenant_id, owner_user_id, device_id) DO UPDATE"
+                        " SET display_name=excluded.display_name, origin=excluded.origin,"
+                        "     public_key=excluded.public_key, binding_digest=excluded.binding_digest,"
+                        "     device_claim_epoch=agent.device_identities.device_claim_epoch + 1,"
+                        "     revoked=false, emergency_stopped=false, paused=false, updated_at=now()",
+                        (
+                            s.tenant_id,
+                            row["identity_id"],
+                            s.user_id,
+                            s.workspace_id,
+                            row["device_id"],
+                            row["display_name"],
+                            row["origin"],
+                            row["public_key"],
+                            row["binding_digest"],
+                        ),
+                    )
+                    dev_row = c.execute(
+                        "SELECT id, device_id, display_name, origin, device_claim_epoch, connection_generation,"
+                        " revocation_generation, online, paused, emergency_stopped, revoked, last_seen_at, updated_at"
+                        " FROM agent.device_identities"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND device_id=%s",
+                        (s.tenant_id, s.user_id, row["device_id"]),
+                    ).fetchone()
+                    dev = dict(dev_row) if dev_row is not None else None
+        if error_resp is not None:
+            raise HTTPException(error_resp[0], detail=error_resp[1])
         assert dev is not None
-        return {"pairingId": body.pairingId, "state": "CONSUMED", "device": _serialize_device(dict(dev))}
+        return {"pairingId": body.pairingId, "state": "CONSUMED", "device": _serialize_device(dev)}
 
     def _require_owned_device(c: Any, s: S, device_id: str, *, for_update: bool = False) -> dict[str, Any]:
         dev_uuid = _validate_uuid(device_id, field_name="device_id")
@@ -526,45 +863,41 @@ def build_device_router(
             " WHERE tenant_id=%s AND owner_user_id=%s AND device_id=%s AND status='DISPATCHED'",
             (s.tenant_id, s.user_id, dev["device_id"]),
         )
-        updated = _require_owned_device(c, s, device_id)
-        record_audit(
-            c,
-            tenant_id=s.tenant_id,
-            action_code="DEVICE_REVOKED" if revoke else "DEVICE_EMERGENCY_STOPPED",
-            target_type="device",
-            subject_ref=s.user_id,
-            target_ref=str(dev["device_id"]),
-            detail={
-                "workspaceId": s.workspace_id,
-                "revocationGeneration": int(updated["revocation_generation"]),
-                "deviceClaimEpoch": int(updated["device_claim_epoch"]),
-                "profile": config.profile(),
-            },
-        )
-        return updated
+        return _require_owned_device(c, s, device_id)
 
     def _best_effort_disconnect_gateway(
         tenant_id: str, owner_user_id: str, device_id: str, *, reason: str = "DEVICE_STOPPED_OR_REVOKED"
-    ) -> None:
+    ) -> dict[str, Any]:
         endpoint = os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip()
         if not endpoint:
-            return
-        rpc_sec = config.secret("AIAGENT_API_DEVICE_RPC_KEY", required=False) or config.secret(
-            "AIAGENT_DEVICE_GATEWAY_RPC_KEY", required=False
-        )
-        if rpc_sec is None:
-            return
+            return {
+                "attempted": False,
+                "disconnected": False,
+                "status": "NOT_CONFIGURED",
+                "error": None,
+            }
+        if not is_valid_gateway_endpoint(endpoint):
+            return {
+                "attempted": False,
+                "disconnected": False,
+                "status": "CONFIG_ERROR",
+                "error": "INVALID_GATEWAY_ENDPOINT",
+            }
         try:
-            rpc_key = bytes.fromhex(rpc_sec.reveal().strip())
-        except ValueError:
-            return
-        if len(rpc_key) < 32:
-            return
+            rpc_key = resolve_rpc_key_for_caller("api", required=True)
+        except RpcKeyConfigError as exc:
+            return {
+                "attempted": False,
+                "disconnected": False,
+                "status": "CONFIG_ERROR",
+                "error": str(exc)[:120],
+            }
+        assert rpc_key is not None
         from aiagent_core.rpc import RpcClient
 
-        async def _send() -> None:
+        async def _send() -> dict[str, Any]:
             client = RpcClient(endpoint, "api", rpc_key, timeout_s=2.0)
-            await client.call(
+            res = await client.call(
                 "device.disconnect",
                 {
                     "tenantId": tenant_id,
@@ -573,30 +906,78 @@ def build_device_router(
                     "reason": reason,
                 },
             )
+            return dict(res) if isinstance(res, dict) else {}
+
+        def _run_sync() -> dict[str, Any]:
+            return asyncio.run(_send())
 
         try:
-            asyncio.get_running_loop()
-            return
-        except RuntimeError:
-            pass
-        try:
-            asyncio.run(_send())
-        except Exception:
-            return
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                rpc_res = _run_sync()
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    rpc_res = pool.submit(_run_sync).result(timeout=3.0)
+        except Exception as exc:
+            return {
+                "attempted": True,
+                "disconnected": False,
+                "status": "FAILED",
+                "error": f"{type(exc).__name__}:{str(exc)[:100]}",
+            }
+
+        disconnected = bool(rpc_res.get("disconnected"))
+        return {
+            "attempted": True,
+            "disconnected": disconnected,
+            "status": "DISCONNECTED" if disconnected else "DEVICE_NOT_CONNECTED",
+            "error": None,
+        }
+
+    def _record_stop_revoke_audit(
+        s: S,
+        updated: dict[str, Any],
+        *,
+        revoke: bool,
+        gateway_disconnect: dict[str, Any],
+    ) -> None:
+        with get_db().tx(tenant=s.tenant_id) as c:
+            record_audit(
+                c,
+                tenant_id=s.tenant_id,
+                action_code="DEVICE_REVOKED" if revoke else "DEVICE_EMERGENCY_STOPPED",
+                target_type="device",
+                subject_ref=s.user_id,
+                target_ref=str(updated["device_id"]),
+                detail={
+                    "workspaceId": s.workspace_id,
+                    "revocationGeneration": int(updated["revocation_generation"]),
+                    "deviceClaimEpoch": int(updated["device_claim_epoch"]),
+                    "profile": config.profile(),
+                    "gatewayDisconnect": gateway_disconnect,
+                },
+            )
 
     @router.post("/{device_id}/emergency-stop")
     def emergency_stop_device(device_id: str, s: S) -> dict[str, Any]:
         with get_db().tx(tenant=s.tenant_id) as c:
             updated = _stop_or_revoke(c, s, device_id, revoke=False)
-        _best_effort_disconnect_gateway(s.tenant_id, s.user_id, str(updated["device_id"]), reason="EMERGENCY_STOP")
-        return {"device": _serialize_device(updated)}
+        disconnect_status = _best_effort_disconnect_gateway(
+            s.tenant_id, s.user_id, str(updated["device_id"]), reason="EMERGENCY_STOP"
+        )
+        _record_stop_revoke_audit(s, updated, revoke=False, gateway_disconnect=disconnect_status)
+        return {"device": _serialize_device(updated), "gatewayDisconnect": disconnect_status}
 
     @router.post("/{device_id}/revoke")
     def revoke_device(device_id: str, s: S) -> dict[str, Any]:
         with get_db().tx(tenant=s.tenant_id) as c:
             updated = _stop_or_revoke(c, s, device_id, revoke=True)
-        _best_effort_disconnect_gateway(s.tenant_id, s.user_id, str(updated["device_id"]), reason="REVOKED")
-        return {"device": _serialize_device(updated)}
+        disconnect_status = _best_effort_disconnect_gateway(
+            s.tenant_id, s.user_id, str(updated["device_id"]), reason="REVOKED"
+        )
+        _record_stop_revoke_audit(s, updated, revoke=True, gateway_disconnect=disconnect_status)
+        return {"device": _serialize_device(updated), "gatewayDisconnect": disconnect_status}
 
     @router.get("/{device_id}/dispatches")
     def list_dispatches(device_id: str, s: S) -> dict[str, Any]:

@@ -1,7 +1,10 @@
 """Standalone Device Gateway server bridging authenticated WSS devices and ToolGateway/API RPC.
 
-Production hard-off: refuses to run when `AIAGENT_PROFILE=production` until dedicated
-device-gateway isolation & activation gates are separately approved.
+Production default-OFF: refuses to run when `AIAGENT_PROFILE=production` unless
+explicitly opted in (`AIAGENT_DEVICE_ENABLED=1` + `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1`),
+ALL R6/R10/R11 production gates pass, and canonical Docker Isolation Attestation
+(12-invariant parity with `aiagent_core.docker_attestation`) is valid at startup and
+continuously re-verified during runtime.
 """
 
 from __future__ import annotations
@@ -14,285 +17,45 @@ import os
 import signal
 import ssl
 import sys
-from collections import OrderedDict
-from pathlib import Path
 from typing import Any
 
 from websockets.asyncio.server import serve as ws_serve
 from websockets.typing import Subprotocol
 
-from .agent_store import AgentPostgresDeviceStore
+from .agent_store import AgentPostgresDeviceStore, AgentPostgresPairingBridge
+from .attestation import (
+    DeviceGatewayAttestationGuard,
+    verify_production_isolation_attestation,
+)
+from .gates import (
+    ALLOWED_RPC_CALLERS,
+    RpcKeyConfigError,
+    emit_audit_log,
+    evaluate_device_production_gates,
+    is_truthy,
+    parse_trusted_proxy_cidrs,
+    read_secret_value,
+    resolve_rpc_keys,
+)
+from .registry import (
+    DeviceDispatchError,
+    DeviceOutcomeUnknown,
+    GatewayDeviceRegistry,
+)
 from .relay_rpc import build_device_relay_server
 from .wss import MAX_WSS_FRAME_BYTES, DeviceWss
 
 _LOGGER = logging.getLogger("aiagent.device-gateway")
 
-
-class DeviceDispatchError(Exception):
-    """Pre-dispatch rejection (no effect sent to device)."""
-
-
-class DeviceOutcomeUnknown(Exception):
-    """Post-send timeout, disconnect, or malformed receipt."""
-
-
-class GatewayDeviceRegistry:
-    """Bounded async registry mapping `(tenant_id, owner_user_id, device_id)` to active WSS channels."""
-
-    def __init__(self, *, max_receipts: int = 2048) -> None:
-        self._channels: dict[tuple[str, str, str], Any] = {}
-        self._capabilities: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self._last_control: OrderedDict[tuple[str, str, str], str] = OrderedDict()
-        self._receipts: OrderedDict[tuple[str, str, str, str], dict[str, Any]] = OrderedDict()
-        self._max_receipts = max(64, int(max_receipts))
-        self._lock = asyncio.Lock()
-
-    async def register(self, tenant_id: str, owner_user_id: str, device_id: str, sender: Any) -> None:
-        key = (tenant_id, owner_user_id, device_id)
-        async with self._lock:
-            previous = self._channels.get(key)
-            self._channels[key] = sender
-            self._capabilities.pop(key, None)
-        if previous is not None and previous is not sender:
-            close_fn = getattr(previous, "close", None)
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    await close_fn("SUPERSEDED_BY_NEW_CONNECTION")
-            else:
-                abort_fn = getattr(previous, "abort_pending", None)
-                if callable(abort_fn):
-                    abort_fn(ConnectionError("SUPERSEDED_BY_NEW_CONNECTION"))
-
-    async def unregister(self, tenant_id: str, owner_user_id: str, device_id: str, sender: Any | None = None) -> None:
-        async with self._lock:
-            key = (tenant_id, owner_user_id, device_id)
-            if sender is None or self._channels.get(key) is sender:
-                self._channels.pop(key, None)
-                self._capabilities.pop(key, None)
-
-    async def update_capabilities(
-        self,
-        tenant_id: str,
-        owner_user_id: str,
-        device_id: str,
-        *,
-        revision: int,
-        capabilities: list[str],
-        sender: Any | None = None,
-    ) -> bool:
-        key = (tenant_id, owner_user_id, device_id)
-        async with self._lock:
-            active = self._channels.get(key)
-            if active is None or (sender is not None and active is not sender):
-                return False
-            existing = self._capabilities.get(key)
-            if existing is not None and int(existing["revision"]) > revision:
-                return True
-            self._capabilities[key] = {
-                "revision": int(revision),
-                "capabilities": list(capabilities),
-            }
-            return True
-
-    async def get_capabilities(self, tenant_id: str, owner_user_id: str, device_id: str) -> dict[str, Any]:
-        key = (tenant_id, owner_user_id, device_id)
-        async with self._lock:
-            online = key in self._channels
-            caps = self._capabilities.get(key) if online else None
-            return {
-                "online": online,
-                "revision": int(caps["revision"]) if caps is not None else 0,
-                "capabilities": list(caps["capabilities"]) if caps is not None else [],
-                "lastControl": self._last_control.get(key),
-            }
-
-    async def handle_device_control(
-        self,
-        tenant_id: str,
-        owner_user_id: str,
-        device_id: str,
-        *,
-        action: str,
-        sender: Any | None = None,
-    ) -> bool:
-        key = (tenant_id, owner_user_id, device_id)
-        async with self._lock:
-            if sender is not None and self._channels.get(key) is not sender:
-                return False
-            self._last_control[key] = action
-            self._last_control.move_to_end(key)
-            while len(self._last_control) > self._max_receipts:
-                self._last_control.popitem(last=False)
-            if action in ("STOP", "REVOKE", "DISCONNECT", "PAUSE"):
-                self._capabilities.pop(key, None)
-            return True
-
-    async def send_control(self, tenant_id: str, owner_user_id: str, device_id: str, action: str) -> bool:
-        chan = await self.get(tenant_id, owner_user_id, device_id)
-        if chan is None:
-            return False
-        delivered = False
-        send_ctrl = getattr(chan, "send_control", None)
-        if callable(send_ctrl):
-            try:
-                res = await send_ctrl(action)
-                delivered = True if res is None else bool(res)
-            except Exception:
-                delivered = False
-        elif action in ("STOP", "REVOKE"):
-            close_fn = getattr(chan, "close", None)
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    await close_fn(f"DEVICE_{action}")
-                    delivered = True
-        if not delivered:
-            await self.unregister(tenant_id, owner_user_id, device_id, chan)
-            return False
-        await self.handle_device_control(tenant_id, owner_user_id, device_id, action=action, sender=chan)
-        if action in ("STOP", "REVOKE"):
-            await self.unregister(tenant_id, owner_user_id, device_id, chan)
-        return True
-
-    async def get(self, tenant_id: str, owner_user_id: str, device_id: str) -> Any | None:
-        async with self._lock:
-            return self._channels.get((tenant_id, owner_user_id, device_id))
-
-    async def record_receipt(
-        self,
-        tenant_id: str,
-        tool_intent_id: str,
-        receipt: dict[str, Any],
-        *,
-        owner_user_id: str | None = None,
-        device_id: str | None = None,
-    ) -> None:
-        eff_owner = str(owner_user_id or receipt.get("ownerUserId") or "")
-        eff_device = str(device_id or receipt.get("deviceId") or "")
-        if not eff_owner or not eff_device:
-            return
-        key = (tenant_id, eff_owner, eff_device, tool_intent_id)
-        async with self._lock:
-            self._receipts[key] = dict(receipt)
-            self._receipts.move_to_end(key)
-            while len(self._receipts) > self._max_receipts:
-                self._receipts.popitem(last=False)
-
-    async def lookup_receipt(
-        self, tenant_id: str, owner_user_id: str, device_id: str, tool_intent_id: str
-    ) -> dict[str, Any] | None:
-        async with self._lock:
-            key = (tenant_id, owner_user_id, device_id, tool_intent_id)
-            cached = self._receipts.get(key)
-            if cached is not None:
-                self._receipts.move_to_end(key)
-                return dict(cached)
-            chan = self._channels.get((tenant_id, owner_user_id, device_id))
-        if chan is None:
-            return None
-        try:
-            res: dict[str, Any] | None = await chan.query_receipt(tool_intent_id)
-            return res
-        except Exception:
-            return None
-
-    async def dispatch_to_device(
-        self,
-        *,
-        tenant_id: str,
-        owner_user_id: str,
-        device_id: str,
-        envelope: dict[str, Any],
-        timeout_s: float = 15.0,
-    ) -> dict[str, Any]:
-        chan = await self.get(tenant_id, owner_user_id, device_id)
-        if chan is None:
-            raise DeviceDispatchError("DEVICE_OFFLINE")
-        try:
-            res = await asyncio.wait_for(chan.send_dispatch(envelope), timeout=timeout_s)
-        except DeviceDispatchError:
-            raise
-        except TimeoutError as exc:
-            raise DeviceOutcomeUnknown("DEVICE_DISPATCH_TIMEOUT") from exc
-        except Exception as exc:
-            raise DeviceOutcomeUnknown(f"DEVICE_DISPATCH_LOST: {type(exc).__name__}") from exc
-        if not isinstance(res, dict):
-            raise DeviceOutcomeUnknown("INVALID_DEVICE_RECEIPT")
-        status = res.get("status")
-        if status == "REJECTED_PRE_SEND":
-            raise DeviceDispatchError(str(res.get("error") or "DEVICE_REJECTED_PRE_SEND"))
-        if status != "COMPLETED":
-            raise DeviceOutcomeUnknown(str(res.get("error") or "DEVICE_OUTCOME_UNKNOWN"))
-        receipt = res.get("receipt")
-        if not isinstance(receipt, str) or not receipt.strip() or len(receipt) > 120:
-            raise DeviceOutcomeUnknown("MISSING_VALID_DEVICE_RECEIPT")
-        intent_id = str(envelope.get("toolIntentId") or "")
-        expected_dispatch_id = str(envelope.get("dispatchId") or "")
-        if res.get("toolIntentId") is not None and str(res.get("toolIntentId")) != intent_id:
-            raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
-        if (
-            res.get("dispatchId") is not None
-            and expected_dispatch_id
-            and str(res.get("dispatchId")) != expected_dispatch_id
-        ):
-            raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
-        if intent_id:
-            entry: dict[str, Any] = {
-                "sent": True,
-                "status": "COMPLETED",
-                "receipt": receipt,
-                "ownerUserId": owner_user_id,
-                "deviceId": device_id,
-                "toolIntentId": intent_id,
-                "dispatchId": expected_dispatch_id or str(res.get("dispatchId") or ""),
-            }
-            for k_opt in ("receiptPayload", "receiptSignatureHex"):
-                if isinstance(res.get(k_opt), str):
-                    entry[k_opt] = res[k_opt]
-            await self.record_receipt(
-                tenant_id,
-                intent_id,
-                entry,
-                owner_user_id=owner_user_id,
-                device_id=device_id,
-            )
-        return res
-
-    async def close_all(self) -> None:
-        async with self._lock:
-            channels = list(self._channels.values())
-            self._channels.clear()
-            self._capabilities.clear()
-        for chan in channels:
-            close_fn = getattr(chan, "close", None)
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    await close_fn("DEVICE_GATEWAY_SHUTDOWN")
-
-
-def _read_secret(name: str) -> str | None:
-    file_path = os.environ.get(f"{name}_FILE", "").strip()
-    if file_path:
-        return Path(file_path).read_text(encoding="utf-8").strip()
-    raw = os.environ.get(name, "").strip()
-    return raw or None
-
-
-def _parse_keys(spec: str) -> dict[str, bytes]:
-    out: dict[str, bytes] = {}
-    for raw in spec.replace("\n", ",").split(","):
-        part = raw.strip()
-        if not part:
-            continue
-        name, sep, hexkey = part.partition("=")
-        if not sep:
-            raise ValueError("invalid RPC key entry")
-        key = bytes.fromhex(hexkey.strip())
-        if len(key) < 32:
-            raise ValueError("rpc keys must be at least 32 bytes")
-        out[name.strip()] = key
-    if not out:
-        raise ValueError("no RPC keys configured")
-    return out
+__all__ = [
+    "DeviceDispatchError",
+    "DeviceGatewayAttestationGuard",
+    "DeviceGatewayServer",
+    "DeviceOutcomeUnknown",
+    "GatewayDeviceRegistry",
+    "build_tls_server_context",
+    "verify_production_isolation_attestation",
+]
 
 
 def build_tls_server_context(cert_path: str, key_path: str) -> ssl.SSLContext:
@@ -313,33 +76,105 @@ class DeviceGatewayServer:
         rpc_endpoint: str,
         wss_host: str,
         wss_port: int,
-        tls_context: ssl.SSLContext,
+        tls_context: ssl.SSLContext | None = None,
+        trusted_edge_proxy: bool = False,
+        trusted_proxy_cidrs: str | list[str] | tuple[str, ...] = (),
+        max_connections: int = 32,
+        max_queue: int = 4,
         health_host: str = "127.0.0.1",
         health_port: int | None = None,
         require_signed_receipt: bool = True,
         restore_incarnation: int = 0,
         recv_timeout_s: float = 15.0,
         pairing: Any = None,
+        enable_pairing: bool = True,
+        attestation_guard: DeviceGatewayAttestationGuard | None = None,
+        attestation_poll_interval_s: float = 1.5,
     ) -> None:
-        if os.environ.get("AIAGENT_PROFILE", "development").strip().lower() == "production":
-            raise RuntimeError("DEVICE_PRODUCTION_DISABLED")
-        if wss_host not in ("127.0.0.1", "::1") and os.environ.get("AIAGENT_DEVICE_ALLOW_NON_LOOPBACK", "0") != "1":
+        if type(max_connections) is not int or not 1 <= max_connections <= 256:
+            raise ValueError("max_connections must be between 1 and 256")
+        if type(max_queue) is not int or not 1 <= max_queue <= 32:
+            raise ValueError("max_queue must be between 1 and 32")
+        if not rpc_keys:
+            raise RpcKeyConfigError("RPC_KEY_MISSING")
+        for caller_name, caller_key in rpc_keys.items():
+            if caller_name not in ALLOWED_RPC_CALLERS:
+                raise RpcKeyConfigError(f"UNKNOWN_RPC_CALLER:{caller_name}")
+            if not isinstance(caller_key, bytes) or len(caller_key) < 32:
+                raise RpcKeyConfigError(f"RPC_KEY_TOO_SHORT:{caller_name}")
+
+        has_direct_tls = tls_context is not None
+        if tls_context is not None:
+            if tls_context.protocol != ssl.PROTOCOL_TLS_SERVER or tls_context.minimum_version < ssl.TLSVersion.TLSv1_2:
+                raise ValueError("TLS 1.2+ server context required")
+        else:
+            networks = parse_trusted_proxy_cidrs(trusted_proxy_cidrs)
+            if not (trusted_edge_proxy and networks):
+                raise ValueError("TLS 1.2+ server context or trusted_edge_proxy with valid CIDRs required")
+
+        profile = os.environ.get("AIAGENT_PROFILE", "development").strip().lower()
+        if profile == "production":
+            gate_status = evaluate_device_production_gates(
+                profile="production",
+                require_signed_receipt=require_signed_receipt,
+                has_direct_tls_context=has_direct_tls,
+                rpc_endpoint_override=rpc_endpoint,
+                rpc_keys_override=rpc_keys,
+                trusted_edge_proxy_override=trusted_edge_proxy,
+                trusted_proxy_cidrs_override=trusted_proxy_cidrs,
+                service_role="device_gateway",
+            )
+            if not gate_status.device_enabled:
+                raise RuntimeError("DEVICE_PRODUCTION_DISABLED")
+            if not gate_status.allowed:
+                raise RuntimeError(f"DEVICE_PRODUCTION_GATES_UNMET:{','.join(gate_status.remaining_gates)}")
+        elif wss_host not in ("127.0.0.1", "::1") and os.environ.get("AIAGENT_DEVICE_ALLOW_NON_LOOPBACK", "0") != "1":
             raise ValueError("development-only loopback required unless explicitly allowed")
-        if tls_context.protocol != ssl.PROTOCOL_TLS_SERVER or tls_context.minimum_version < ssl.TLSVersion.TLSv1_2:
-            raise ValueError("TLS 1.2+ server context required")
+
+        eff_guard = attestation_guard
+        if (
+            eff_guard is None
+            and profile == "production"
+            and is_truthy(os.environ.get("AIAGENT_DOCKER_ISOLATION_REQUIRED", "0"))
+        ):
+            eff_guard = DeviceGatewayAttestationGuard(expected_restore_incarnation=restore_incarnation)
+        if eff_guard is not None:
+            init_att = eff_guard.check()
+            if not init_att.ok:
+                raise RuntimeError(f"ATTESTATION_INVALID:{init_att.reason}")
+
+        self.attestation_guard = eff_guard
+        self._attestation_poll_interval_s = max(0.25, float(attestation_poll_interval_s))
+        self._attestation_watch_task: asyncio.Task[None] | None = None
+
         self.registry = GatewayDeviceRegistry()
         self.store = AgentPostgresDeviceStore(dsn, restore_incarnation=restore_incarnation)
+        effective_pairing = (
+            pairing if pairing is not None else (AgentPostgresPairingBridge(dsn) if enable_pairing else None)
+        )
+        self.pairing = effective_pairing
         self.wss = DeviceWss(
             self.store,
-            pairing=pairing,
+            pairing=effective_pairing,
+            max_connections=max_connections,
             dispatcher=self.registry,
             require_signed_receipt=require_signed_receipt,
             recv_timeout_s=recv_timeout_s,
+            trusted_edge_proxy=trusted_edge_proxy,
+            trusted_proxy_cidrs=trusted_proxy_cidrs,
+            attestation_guard=self.attestation_guard,
         )
-        self.rpc_server = build_device_relay_server(rpc_keys, rpc_endpoint, self.registry)
+        self.rpc_server = build_device_relay_server(
+            rpc_keys,
+            rpc_endpoint,
+            self.registry,
+            attestation_guard=self.attestation_guard,
+        )
         self._wss_host = wss_host
         self._wss_port = wss_port
         self._tls_context = tls_context
+        self._transport_mode = "direct_tls" if has_direct_tls else "trusted_edge_proxy"
+        self._max_queue = max_queue
         self._health_host = health_host
         self._health_port = health_port
         self._wss_server: Any = None
@@ -355,6 +190,43 @@ class DeviceGatewayServer:
     def rpc_port(self) -> int:
         return int(self.rpc_server.port)
 
+    @property
+    def health_port(self) -> int:
+        assert self._health_server is not None
+        return int(self._health_server.sockets[0].getsockname()[1])
+
+    async def _watch_attestation(self) -> None:
+        """Continuously re-verify Docker attestation; drain/close active WSS sessions immediately on invalidation."""
+        assert self.attestation_guard is not None
+        was_valid = True
+        while not self.stopping.is_set():
+            try:
+                await asyncio.wait_for(self.stopping.wait(), timeout=self._attestation_poll_interval_s)
+                break
+            except TimeoutError:
+                pass
+            res = self.attestation_guard.check()
+            if not res.ok:
+                active = await self.registry.active_count()
+                if was_valid or active > 0:
+                    emit_audit_log(
+                        _LOGGER,
+                        "device_gateway_attestation_invalidated",
+                        level=logging.WARNING,
+                        reason=res.reason,
+                        active_connections=active,
+                    )
+                    if active > 0:
+                        await self.registry.close_all()
+                was_valid = False
+            elif not was_valid:
+                emit_audit_log(
+                    _LOGGER,
+                    "device_gateway_attestation_restored",
+                    generation=res.generation,
+                )
+                was_valid = True
+
     async def start(self) -> None:
         await self.rpc_server.start()
         self._wss_server = await ws_serve(
@@ -366,13 +238,22 @@ class DeviceGatewayServer:
             subprotocols=[Subprotocol("aiagent-device.v1")],
             compression=None,
             max_size=MAX_WSS_FRAME_BYTES,
-            max_queue=4,
+            max_queue=self._max_queue,
             open_timeout=10,
             server_header=None,
             logger=_LOGGER,
         )
         if self._health_port is not None:
             self._health_server = await asyncio.start_server(self._handle_health, self._health_host, self._health_port)
+        if self.attestation_guard is not None:
+            self._attestation_watch_task = asyncio.create_task(self._watch_attestation())
+        emit_audit_log(
+            _LOGGER,
+            "device_gateway_started",
+            wss_host=self._wss_host,
+            wss_port=self.wss_port,
+            transport_mode=self._transport_mode,
+        )
 
     async def _handle_health(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -382,9 +263,30 @@ class DeviceGatewayServer:
             if path == "/healthz":
                 status, body = 200, json.dumps({"status": "alive", "service": "device_gateway"})
             elif path == "/readyz":
-                ready = not self.stopping.is_set() and self._wss_server is not None
+                att_ok = True
+                att_reason = "not_required"
+                att_gen: int | None = None
+                if self.attestation_guard is not None:
+                    att_res = self.attestation_guard.check()
+                    att_ok = att_res.ok
+                    att_reason = att_res.reason
+                    att_gen = att_res.generation
+                ready = (not self.stopping.is_set()) and (self._wss_server is not None) and att_ok
+                active = await self.registry.active_count()
                 status = 200 if ready else 503
-                body = json.dumps({"ready": ready, "service": "device_gateway"})
+                body = json.dumps(
+                    {
+                        "ready": ready,
+                        "service": "device_gateway",
+                        "activeConnections": active,
+                        "transportMode": self._transport_mode,
+                        "pairingEnabled": self.pairing is not None,
+                        "restoreIncarnation": self.store._restore,
+                        "attestationOk": att_ok,
+                        "attestationReason": att_reason,
+                        "attestationGeneration": att_gen,
+                    }
+                )
             else:
                 status, body = 404, "{}"
             payload = body.encode("utf-8")
@@ -402,9 +304,17 @@ class DeviceGatewayServer:
 
     async def close(self, grace_s: float = 10.0) -> None:
         self.stopping.set()
-        await self.registry.close_all()
+        if self._attestation_watch_task is not None:
+            self._attestation_watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._attestation_watch_task
+            self._attestation_watch_task = None
+        active_before = await self.registry.active_count()
+        emit_audit_log(_LOGGER, "device_gateway_shutdown_start", active_connections=active_before)
         if self._wss_server is not None:
             self._wss_server.close()
+        await self.registry.close_all()
+        if self._wss_server is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._wss_server.wait_closed(), timeout=grace_s)
         await self.rpc_server.close(grace_s=grace_s)
@@ -412,30 +322,56 @@ class DeviceGatewayServer:
             self._health_server.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._health_server.wait_closed(), timeout=2.0)
+        emit_audit_log(_LOGGER, "device_gateway_shutdown_complete", drained_connections=active_before)
 
 
 async def _run_from_env() -> int:
     profile = os.environ.get("AIAGENT_PROFILE", "development").strip().lower()
-    if profile == "production":
-        print("device_gateway: production hard-off active (DEVICE_PRODUCTION_DISABLED)", file=sys.stderr)
+    gate_status = evaluate_device_production_gates(profile=profile, service_role="device_gateway")
+    try:
+        restore_incarnation = int(os.environ.get("AIAGENT_DEVICE_RESTORE_INCARNATION", "0").strip() or "0")
+    except ValueError:
+        print("device_gateway: invalid AIAGENT_DEVICE_RESTORE_INCARNATION", file=sys.stderr)
         return 2
-    if os.environ.get("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+
+    att_guard: DeviceGatewayAttestationGuard | None = None
+    if profile == "production":
+        if not gate_status.device_enabled:
+            print("device_gateway: production default-off active (DEVICE_PRODUCTION_DISABLED)", file=sys.stderr)
+            return 2
+        if not gate_status.allowed:
+            missing = ",".join(gate_status.remaining_gates)
+            print(f"device_gateway: production gates unmet ({missing})", file=sys.stderr)
+            return 2
+        att_guard = DeviceGatewayAttestationGuard(os.environ, expected_restore_incarnation=restore_incarnation)
+        att_res = att_guard.check()
+        if not att_res.ok:
+            print(f"device_gateway: isolation attestation failed ({att_res.reason})", file=sys.stderr)
+            return 2
+    elif not gate_status.real_drivers_enabled:
         print("device_gateway: AIAGENT_DEVICE_REAL_DRIVERS_ENABLED is off; exiting safely", file=sys.stderr)
         return 2
-    dsn = _read_secret("AIAGENT_DEVICE_GATEWAY_DSN") or _read_secret("AIAGENT_TOOL_GATEWAY_DSN")
-    rpc_keys_raw = _read_secret("AIAGENT_DEVICE_GATEWAY_RPC_KEYS") or _read_secret("AIAGENT_DEVICE_GATEWAY_RPC_KEY")
+
+    dsn = read_secret_value("AIAGENT_DEVICE_GATEWAY_DSN") or read_secret_value("AIAGENT_TOOL_GATEWAY_DSN")
+    try:
+        rpc_keys = resolve_rpc_keys(required=True)
+    except RpcKeyConfigError as exc:
+        print(f"device_gateway: invalid RPC key configuration ({exc})", file=sys.stderr)
+        return 2
     rpc_endpoint = os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip()
     cert_path = os.environ.get("AIAGENT_DEVICE_TLS_CERT_FILE", "").strip()
     key_path = os.environ.get("AIAGENT_DEVICE_TLS_KEY_FILE", "").strip()
-    if not (dsn and rpc_keys_raw and rpc_endpoint and cert_path and key_path):
-        print("device_gateway: missing required DSN/RPC/TLS configuration", file=sys.stderr)
-        return 2
-    if "=" not in rpc_keys_raw:
-        rpc_keys = {"tool_gateway": bytes.fromhex(rpc_keys_raw), "api": bytes.fromhex(rpc_keys_raw)}
-    else:
-        rpc_keys = _parse_keys(rpc_keys_raw)
+    trusted_edge = is_truthy(os.environ.get("AIAGENT_DEVICE_TRUSTED_EDGE_PROXY", "0"))
+    trusted_cidrs = os.environ.get("AIAGENT_TRUSTED_PROXY_CIDRS", "").strip()
 
-    tls = build_tls_server_context(cert_path, key_path)
+    has_direct_tls = bool(cert_path and key_path)
+    if not (dsn and rpc_endpoint and (has_direct_tls or (trusted_edge and trusted_cidrs))):
+        print("device_gateway: missing required DSN/RPC/transport configuration", file=sys.stderr)
+        return 2
+
+    tls = build_tls_server_context(cert_path, key_path) if has_direct_tls else None
+    max_connections = int(os.environ.get("AIAGENT_DEVICE_MAX_CONNECTIONS", "32"))
+    max_queue = int(os.environ.get("AIAGENT_DEVICE_MAX_QUEUE", "4"))
     srv = DeviceGatewayServer(
         dsn=dsn,
         rpc_keys=rpc_keys,
@@ -443,8 +379,16 @@ async def _run_from_env() -> int:
         wss_host=os.environ.get("AIAGENT_DEVICE_WSS_HOST", "127.0.0.1"),
         wss_port=int(os.environ.get("AIAGENT_DEVICE_WSS_PORT", "8443")),
         tls_context=tls,
+        trusted_edge_proxy=trusted_edge,
+        trusted_proxy_cidrs=trusted_cidrs,
+        max_connections=max_connections,
+        max_queue=max_queue,
         health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"),
         health_port=(int(os.environ["AIAGENT_HEALTH_PORT"]) if os.environ.get("AIAGENT_HEALTH_PORT") else None),
+        require_signed_receipt=gate_status.require_signed_receipt,
+        restore_incarnation=restore_incarnation,
+        pairing=AgentPostgresPairingBridge(dsn),
+        attestation_guard=att_guard,
     )
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):

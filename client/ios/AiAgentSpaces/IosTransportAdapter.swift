@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Thin OS/ATS/TLS `URLSession` transport adapter for `client-app-ios`.
 ///
@@ -132,6 +133,10 @@ final class IosTransportAdapter: NSObject {
     )
     private let delegateOperationQueue: OperationQueue
     private var urlSession: URLSession?
+    /// Dedicated long-lived SSE URLSession without the 300s `timeoutIntervalForResource` cap.
+    private var sseUrlSession: URLSession?
+    private var pathMonitor: NWPathMonitor?
+    private var lastNetworkSatisfied: Bool = true
     private var isInvalidated: Bool = false
 
     private var activeTasks: [Int: ActiveTaskState] = [:]
@@ -143,15 +148,18 @@ final class IosTransportAdapter: NSObject {
 
     private let onSubmitResponse: ResponseSubmitHandler
     private let onSubmitSseEvent: SseSubmitHandler
+    private let onNetworkPathChanged: ((Bool) -> Void)?
 
     init(
         stagingDirectoryPath: String? = nil,
         onSubmitResponse: @escaping ResponseSubmitHandler,
-        onSubmitSseEvent: @escaping SseSubmitHandler
+        onSubmitSseEvent: @escaping SseSubmitHandler,
+        onNetworkPathChanged: ((Bool) -> Void)? = nil
     ) {
         self.stagingDirectoryPath = stagingDirectoryPath
         self.onSubmitResponse = onSubmitResponse
         self.onSubmitSseEvent = onSubmitSseEvent
+        self.onNetworkPathChanged = onNetworkPathChanged
         self.delegateOperationQueue = OperationQueue()
         self.delegateOperationQueue.name = "com.aiagent.spaces.urlsession-delegate"
         self.delegateOperationQueue.maxConcurrentOperationCount = 1
@@ -166,17 +174,49 @@ final class IosTransportAdapter: NSObject {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
 
+        // Dedicated long-lived SSE session: no 300s resource timeout cap so long-lived streams stay open.
+        let sseConfig = URLSessionConfiguration.ephemeral
+        sseConfig.httpCookieStorage = nil
+        sseConfig.httpShouldSetCookies = false
+        sseConfig.urlCache = nil
+        sseConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        sseConfig.waitsForConnectivity = false
+        sseConfig.timeoutIntervalForRequest = 60
+        sseConfig.timeoutIntervalForResource = 0
+
         let proxy = WeakURLSessionDelegateProxy(owner: self)
         self.urlSession = URLSession(
             configuration: config,
             delegate: proxy,
             delegateQueue: delegateOperationQueue
         )
+        self.sseUrlSession = URLSession(
+            configuration: sseConfig,
+            delegate: proxy,
+            delegateQueue: delegateOperationQueue
+        )
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self, !self.isInvalidated else { return }
+            let satisfied = (path.status == .satisfied)
+            let changed = (satisfied != self.lastNetworkSatisfied)
+            self.lastNetworkSatisfied = satisfied
+            if changed || satisfied {
+                self.onNetworkPathChanged?(satisfied)
+            }
+        }
+        monitor.start(queue: stateQueue)
+        self.pathMonitor = monitor
     }
 
     deinit {
+        pathMonitor?.cancel()
+        pathMonitor = nil
         urlSession?.invalidateAndCancel()
         urlSession = nil
+        sseUrlSession?.invalidateAndCancel()
+        sseUrlSession = nil
         delegateOperationQueue.cancelAllOperations()
     }
 
@@ -193,8 +233,12 @@ final class IosTransportAdapter: NSObject {
             }
             self.taskByIdentifier.removeAll()
             self.activeTasks.removeAll()
+            self.pathMonitor?.cancel()
+            self.pathMonitor = nil
             self.urlSession?.invalidateAndCancel()
             self.urlSession = nil
+            self.sseUrlSession?.invalidateAndCancel()
+            self.sseUrlSession = nil
             self.delegateOperationQueue.cancelAllOperations()
         }
     }
@@ -294,7 +338,7 @@ final class IosTransportAdapter: NSObject {
     }
 
     private func startRequestOnStateQueue(_ req: QueuedRequest) {
-        guard !isInvalidated, let session = urlSession else { return }
+        guard !isInvalidated, let session = (req.is_sse ? sseUrlSession : urlSession) else { return }
         if req.generation < minActiveGeneration {
             return
         }

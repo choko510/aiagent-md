@@ -17,7 +17,10 @@ pub use client_runtime::{
     ModelCatalogDto, SessionInstanceId, TransportIdentityEnvelope, TransportIdentityMismatch,
     TransportInstanceId,
 };
-use client_runtime::{SyncFailure, build_runtime_client, fetch_model_catalog, perform_full_sync};
+use client_runtime::{
+    ServerProfile, SyncFailure, build_runtime_client_with_store, fetch_model_catalog,
+    perform_full_sync,
+};
 use client_transport::ProductClientConfig;
 use client_transport::customization_v2::CustomizationV2HttpClient;
 use client_transport::{
@@ -48,6 +51,21 @@ pub struct PersistedDesktopUiState {
     pub selected_space_id: Option<String>,
     pub selected_channel_id: Option<String>,
     pub selected_model: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<ServerProfile>,
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+}
+
+fn desktop_platform_secret_store() -> Option<Arc<dyn client_transport::SecretStore>> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_secret_store::create_windows_secret_store().ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 pub fn load_persisted_ui_state(dir: &Path) -> PersistedDesktopUiState {
@@ -766,7 +784,13 @@ fn run_worker_loop(
                 } else {
                     AuthCredentials::None
                 };
-                match build_runtime_client(&server_url, bearer_token, cookie, csrf_token) {
+                match build_runtime_client_with_store(
+                    &server_url,
+                    bearer_token,
+                    cookie,
+                    csrf_token,
+                    desktop_platform_secret_store(),
+                ) {
                     Ok(c) => {
                         v2_client = CustomizationV2HttpClient::new(
                             ProductClientConfig::new(c.origin().clone(), v2_creds.clone()),
@@ -820,7 +844,13 @@ fn run_worker_loop(
                 token,
                 ttl_seconds,
             } => {
-                match build_runtime_client(&server_url, None, None, None) {
+                match build_runtime_client_with_store(
+                    &server_url,
+                    None,
+                    None,
+                    None,
+                    desktop_platform_secret_store(),
+                ) {
                     Ok(c) => {
                         if let Some(cancel) = active_sse_cancel.take() {
                             cancel.store(true, Ordering::SeqCst);
@@ -2327,6 +2357,7 @@ fn send_err(tx: &IdentityEventSender, session_epoch: u64, context: &str, err: Tr
 mod tests {
     use super::*;
     use crate::cli::CliConfig;
+    use client_runtime::build_runtime_client;
     #[cfg(feature = "allow-loopback-http")]
     use serde_json::json;
     #[cfg(feature = "allow-loopback-http")]

@@ -13,7 +13,8 @@ use crate::observe::{
     ObserveConnectRequest, ObservePolicy, ObserveStreamControl, prepare_observe_handshake,
 };
 use crate::scope::{
-    RuntimeCredentials, RuntimeScope, RuntimeScopeEnvelope, build_runtime_client, is_stale_epoch,
+    RuntimeCredentials, RuntimeScope, RuntimeScopeEnvelope, build_runtime_client,
+    build_runtime_client_with_options, is_stale_epoch,
 };
 use crate::studio::{StudioRuntimeCommand, StudioRuntimeOutcome, execute_studio_runtime_command};
 use crate::sync::{
@@ -29,14 +30,17 @@ use client_transport::{
     CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest, DeviceConsentUpdateRequestDto,
     DevicePairApproveRequestDto, DevicePairStartRequestDto, DownloadedArtifact, DurableSseState,
     LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto, ProductClient,
-    RemoteDeviceTaskSubmitRequestDto, SendMessageRequest, SendMessageResponse, SpaceDto,
-    SseDisconnectReason, SseReconnectPolicy, TaskControlRequest, ThreadDto, TransportError,
-    UpdateChannelRequest, UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest,
-    WatchDto, redact_secret_text,
+    RemoteDeviceTaskSubmitRequestDto, SECRET_KEY_BEARER_TOKEN, SECRET_KEY_CSRF_TOKEN,
+    SECRET_KEY_SESSION_COOKIE, SecretStore, SendMessageRequest, SendMessageResponse,
+    ServerConnectionState, ServerProfile, SpaceDto, SseDisconnectReason, SseReconnectPolicy,
+    TaskControlRequest, ThreadDto, TlsTrustPolicy, TransportError, UpdateChannelRequest,
+    UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto, redact_secret_text,
+    scoped_secret_key,
 };
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
 };
@@ -308,6 +312,28 @@ pub enum RuntimeCommand {
         request: RemoteDeviceActionRequest,
         idempotency_key: String,
     },
+    SwitchServerProfile {
+        envelope: RuntimeScopeEnvelope,
+        profile_id: String,
+        credentials: RuntimeCredentials,
+    },
+    ListServerProfiles {
+        envelope: RuntimeScopeEnvelope,
+    },
+    SaveServerProfile {
+        envelope: RuntimeScopeEnvelope,
+        profile: ServerProfile,
+    },
+    DeleteServerProfile {
+        envelope: RuntimeScopeEnvelope,
+        profile_id: String,
+    },
+    NotifyNetworkChanged {
+        envelope: RuntimeScopeEnvelope,
+    },
+    NotifyForegroundResume {
+        envelope: RuntimeScopeEnvelope,
+    },
     ExecuteEffect {
         effect: Effect,
     },
@@ -372,6 +398,41 @@ impl fmt::Debug for RuntimeCommand {
             Self::SetObserveVisible { visible } => f
                 .debug_struct("SetObserveVisible")
                 .field("visible", visible)
+                .finish(),
+            Self::SwitchServerProfile {
+                envelope,
+                profile_id,
+                credentials,
+            } => f
+                .debug_struct("SwitchServerProfile")
+                .field("envelope", envelope)
+                .field("profile_id", profile_id)
+                .field("credentials", credentials)
+                .finish(),
+            Self::ListServerProfiles { envelope } => f
+                .debug_struct("ListServerProfiles")
+                .field("envelope", envelope)
+                .finish(),
+            Self::SaveServerProfile { envelope, profile } => f
+                .debug_struct("SaveServerProfile")
+                .field("envelope", envelope)
+                .field("profile_id", &profile.profile_id)
+                .finish(),
+            Self::DeleteServerProfile {
+                envelope,
+                profile_id,
+            } => f
+                .debug_struct("DeleteServerProfile")
+                .field("envelope", envelope)
+                .field("profile_id", profile_id)
+                .finish(),
+            Self::NotifyNetworkChanged { envelope } => f
+                .debug_struct("NotifyNetworkChanged")
+                .field("envelope", envelope)
+                .finish(),
+            Self::NotifyForegroundResume { envelope } => f
+                .debug_struct("NotifyForegroundResume")
+                .field("envelope", envelope)
                 .finish(),
             Self::Shutdown => f.write_str("Shutdown"),
             _ => f.write_str("RuntimeCommand(<redacted>)"),
@@ -548,6 +609,29 @@ pub enum RuntimeEvent {
         envelope: RuntimeScopeEnvelope,
         reason: String,
     },
+    ServerProfilesListed {
+        envelope: RuntimeScopeEnvelope,
+        profiles: Vec<ServerProfile>,
+        active_profile_id: Option<String>,
+    },
+    ServerProfileSaved {
+        envelope: RuntimeScopeEnvelope,
+        profile: ServerProfile,
+    },
+    ServerProfileDeleted {
+        envelope: RuntimeScopeEnvelope,
+        profile_id: String,
+    },
+    ServerProfileSwitched {
+        envelope: RuntimeScopeEnvelope,
+        profile: ServerProfile,
+    },
+    SseReconnectExhausted {
+        envelope: RuntimeScopeEnvelope,
+        channel_id: String,
+        attempts: u32,
+        last_error: Option<String>,
+    },
     StaleDiscarded {
         envelope: RuntimeScopeEnvelope,
         context: String,
@@ -599,6 +683,11 @@ impl RuntimeEvent {
             | Self::StudioOutcome { envelope, .. }
             | Self::ObserveAction { envelope, .. }
             | Self::ObserveRejected { envelope, .. }
+            | Self::ServerProfilesListed { envelope, .. }
+            | Self::ServerProfileSaved { envelope, .. }
+            | Self::ServerProfileDeleted { envelope, .. }
+            | Self::ServerProfileSwitched { envelope, .. }
+            | Self::SseReconnectExhausted { envelope, .. }
             | Self::StaleDiscarded { envelope, .. }
             | Self::Error { envelope, .. } => envelope,
         }
@@ -636,13 +725,101 @@ pub enum EffectExecutionReport {
     },
 }
 
+#[derive(Debug, Default)]
+struct SseSignalState {
+    cancelled: bool,
+    reset_backoff_seq: u64,
+}
+
+/// Condvar-backed cancellation and immediate-reconnect signal for long-lived SSE loops
+/// (eliminating 25ms busy-polling sleeps).
+#[derive(Debug, Default)]
+struct SseControlSignal {
+    state: Mutex<SseSignalState>,
+    condvar: Condvar,
+}
+
+impl SseControlSignal {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cancel(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cancelled = true;
+            self.condvar.notify_all();
+        }
+    }
+
+    fn trigger_immediate_reconnect(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.reset_backoff_seq = guard.reset_backoff_seq.wrapping_add(1);
+            self.condvar.notify_all();
+        }
+    }
+
+    fn current_reset_seq(&self) -> u64 {
+        self.state.lock().map(|g| g.reset_backoff_seq).unwrap_or(0)
+    }
+
+    /// Waits up to `total_ms` without polling.
+    /// Returns `Ok(true)` if woken early by a network/foreground reset signal,
+    /// `Ok(false)` if the full backoff elapsed, or `Err(())` if cancelled.
+    fn wait_backoff(
+        &self,
+        total_ms: u64,
+        cancel_flag: &AtomicBool,
+        seen_reset_seq: &mut u64,
+    ) -> Result<bool, ()> {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        let Ok(guard) = self.state.lock() else {
+            return Err(());
+        };
+        if guard.cancelled || cancel_flag.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        if guard.reset_backoff_seq != *seen_reset_seq {
+            *seen_reset_seq = guard.reset_backoff_seq;
+            return Ok(true);
+        }
+        if total_ms == 0 {
+            return Ok(false);
+        }
+        let target_seq = *seen_reset_seq;
+        let (guard, _timeout_res) = self
+            .condvar
+            .wait_timeout_while(guard, std::time::Duration::from_millis(total_ms), |st| {
+                !st.cancelled
+                    && !cancel_flag.load(Ordering::SeqCst)
+                    && st.reset_backoff_seq == target_seq
+            })
+            .unwrap_or_else(|e| e.into_inner());
+
+        if guard.cancelled || cancel_flag.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        if guard.reset_backoff_seq != *seen_reset_seq {
+            *seen_reset_seq = guard.reset_backoff_seq;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 /// Shared, OS-independent synchronous Effect & Command Executor backed by [`ProductClient`].
 pub struct RuntimeExecutor {
     client: Option<Arc<ProductClient>>,
+    secret_store: Option<Arc<dyn SecretStore>>,
+    profiles: BTreeMap<String, ServerProfile>,
+    active_profile_id: Option<String>,
     active_envelope: RuntimeScopeEnvelope,
     artifact_policy: ArtifactPolicy,
     observe_policy: ObservePolicy,
+    sse_reconnect_policy: SseReconnectPolicy,
     active_sse_cancel: Option<Arc<AtomicBool>>,
+    active_sse_signal: Option<Arc<SseControlSignal>>,
     active_observe_control: Option<ObserveStreamControl>,
     cancellation_generation: u64,
 }
@@ -672,13 +849,47 @@ impl RuntimeExecutor {
     pub fn new() -> Self {
         Self {
             client: None,
+            secret_store: None,
+            profiles: BTreeMap::new(),
+            active_profile_id: None,
             active_envelope: RuntimeScopeEnvelope::default(),
             artifact_policy: ArtifactPolicy::default(),
             observe_policy: ObservePolicy::default(),
+            sse_reconnect_policy: SseReconnectPolicy::default(),
             active_sse_cancel: None,
+            active_sse_signal: None,
             active_observe_control: None,
             cancellation_generation: 0,
         }
+    }
+
+    #[must_use]
+    pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
+        self.secret_store = Some(store);
+        self
+    }
+
+    pub fn set_secret_store(&mut self, store: Option<Arc<dyn SecretStore>>) {
+        self.secret_store = store;
+    }
+
+    pub fn set_sse_reconnect_policy(&mut self, policy: SseReconnectPolicy) {
+        self.sse_reconnect_policy = policy;
+    }
+
+    #[must_use]
+    pub fn sse_reconnect_policy(&self) -> &SseReconnectPolicy {
+        &self.sse_reconnect_policy
+    }
+
+    #[must_use]
+    pub fn active_profile_id(&self) -> Option<&str> {
+        self.active_profile_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn profiles(&self) -> Vec<ServerProfile> {
+        self.profiles.values().cloned().collect()
     }
 
     #[must_use]
@@ -731,6 +942,15 @@ impl RuntimeExecutor {
     pub fn cancel_sse_stream(&mut self) {
         if let Some(cancel) = self.active_sse_cancel.take() {
             cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(sig) = self.active_sse_signal.take() {
+            sig.cancel();
+        }
+    }
+
+    pub fn notify_sse_immediate_reconnect(&self) {
+        if let Some(ref sig) = self.active_sse_signal {
+            sig.trigger_immediate_reconnect();
         }
     }
 
@@ -2201,6 +2421,156 @@ impl RuntimeExecutor {
             RuntimeCommand::Shutdown => {
                 self.cancel_all_streams();
             }
+            RuntimeCommand::NotifyNetworkChanged { envelope }
+            | RuntimeCommand::NotifyForegroundResume { envelope } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "notify_reconnect".to_string(),
+                    });
+                    return;
+                }
+                self.notify_sse_immediate_reconnect();
+            }
+            RuntimeCommand::ListServerProfiles { envelope } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "list_server_profiles".to_string(),
+                    });
+                    return;
+                }
+                emit(RuntimeEvent::ServerProfilesListed {
+                    envelope,
+                    profiles: self.profiles.values().cloned().collect(),
+                    active_profile_id: self.active_profile_id.clone(),
+                });
+            }
+            RuntimeCommand::SaveServerProfile { envelope, profile } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "save_server_profile".to_string(),
+                    });
+                    return;
+                }
+                if let Err(err) = profile.validate() {
+                    emit(RuntimeEvent::Error {
+                        envelope,
+                        context: "save_server_profile".to_string(),
+                        message: redact_secret_text(&err.to_string()),
+                    });
+                    return;
+                }
+                self.profiles
+                    .insert(profile.profile_id.clone(), profile.clone());
+                emit(RuntimeEvent::ServerProfileSaved { envelope, profile });
+            }
+            RuntimeCommand::DeleteServerProfile {
+                envelope,
+                profile_id,
+            } => {
+                if self.is_envelope_stale(&envelope) {
+                    emit(RuntimeEvent::StaleDiscarded {
+                        envelope,
+                        context: "delete_server_profile".to_string(),
+                    });
+                    return;
+                }
+                self.profiles.remove(&profile_id);
+                if let Some(ref store) = self.secret_store {
+                    for base in [
+                        SECRET_KEY_SESSION_COOKIE,
+                        SECRET_KEY_CSRF_TOKEN,
+                        SECRET_KEY_BEARER_TOKEN,
+                    ] {
+                        if let Ok(scoped) = scoped_secret_key(&profile_id, base) {
+                            let _ = store.delete(&scoped);
+                        }
+                    }
+                }
+                if self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
+                    self.cancel_all_streams();
+                    self.client = None;
+                    self.active_profile_id = None;
+                }
+                emit(RuntimeEvent::ServerProfileDeleted {
+                    envelope,
+                    profile_id,
+                });
+            }
+            RuntimeCommand::SwitchServerProfile {
+                envelope,
+                profile_id,
+                credentials,
+            } => {
+                let Some(mut profile) = self.profiles.get(&profile_id).cloned() else {
+                    emit(RuntimeEvent::Error {
+                        envelope,
+                        context: "switch_server_profile".to_string(),
+                        message: format!("unknown server profile '{profile_id}'"),
+                    });
+                    return;
+                };
+                // Clean teardown of previous SSE/WSS streams and active client without purging
+                // other profiles' isolated credentials in the shared SecretStore.
+                self.cancel_all_streams();
+                self.client = None;
+                self.active_envelope = envelope.clone();
+
+                let tls_policy = match profile.explicit_ca_pem_path.as_deref() {
+                    Some(ca_path) if !ca_path.trim().is_empty() => match std::fs::read(ca_path) {
+                        Ok(pem_bytes) => TlsTrustPolicy::ExplicitCaPem { pem_bytes },
+                        Err(err) => {
+                            emit(RuntimeEvent::Error {
+                                envelope,
+                                context: "switch_server_profile".to_string(),
+                                message: format!(
+                                    "failed to read explicit CA PEM: {}",
+                                    redact_secret_text(&err.to_string())
+                                ),
+                            });
+                            return;
+                        }
+                    },
+                    _ => TlsTrustPolicy::SystemRoots,
+                };
+
+                let has_explicit_creds =
+                    credentials.bearer_token.is_some() || credentials.cookie.is_some();
+
+                match build_runtime_client_with_options(
+                    &profile.canonical_origin,
+                    credentials.bearer_token,
+                    credentials.cookie,
+                    credentials.csrf_token,
+                    self.secret_store.clone(),
+                    tls_policy,
+                    Some(profile.profile_id.clone()),
+                ) {
+                    Ok(client) => {
+                        if !has_explicit_creds {
+                            let _ = client.restore_credentials_from_store();
+                        }
+                        self.client = Some(Arc::new(client));
+                        self.active_profile_id = Some(profile.profile_id.clone());
+                        profile.connection_state = ServerConnectionState::Connecting;
+                        if let Some(acct) = envelope.scope.account_id.clone() {
+                            profile.account_id = Some(acct);
+                        }
+                        self.profiles
+                            .insert(profile.profile_id.clone(), profile.clone());
+                        emit(RuntimeEvent::ServerProfileSwitched { envelope, profile });
+                    }
+                    Err(err) => {
+                        emit(RuntimeEvent::Error {
+                            envelope,
+                            context: "switch_server_profile".to_string(),
+                            message: redact_secret_text(&err.to_string()),
+                        });
+                    }
+                }
+            }
             RuntimeCommand::UpdateActiveEnvelope { envelope } => {
                 self.set_active_envelope(envelope);
             }
@@ -3648,10 +4018,35 @@ impl RuntimeWorker {
         observe_policy: ObservePolicy,
         wakeup: Option<WakeupCallback>,
     ) -> Self {
+        Self::spawn_with_options(
+            artifact_policy,
+            observe_policy,
+            SseReconnectPolicy::default(),
+            None,
+            wakeup,
+        )
+    }
+
+    #[must_use]
+    pub fn spawn_with_options(
+        artifact_policy: ArtifactPolicy,
+        observe_policy: ObservePolicy,
+        sse_reconnect_policy: SseReconnectPolicy,
+        secret_store: Option<Arc<dyn SecretStore>>,
+        wakeup: Option<WakeupCallback>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<RuntimeCommand>();
         let (event_tx, event_rx) = mpsc::channel::<RuntimeEvent>();
         let worker_handle = thread::spawn(move || {
-            run_worker_loop(cmd_rx, event_tx, artifact_policy, observe_policy, wakeup);
+            run_worker_loop(
+                cmd_rx,
+                event_tx,
+                artifact_policy,
+                observe_policy,
+                sse_reconnect_policy,
+                secret_store,
+                wakeup,
+            );
         });
         Self {
             cmd_tx,
@@ -3694,11 +4089,15 @@ fn run_worker_loop(
     event_tx: Sender<RuntimeEvent>,
     artifact_policy: ArtifactPolicy,
     observe_policy: ObservePolicy,
+    sse_reconnect_policy: SseReconnectPolicy,
+    secret_store: Option<Arc<dyn SecretStore>>,
     wakeup: Option<WakeupCallback>,
 ) {
     let mut executor = RuntimeExecutor::new();
     executor.set_artifact_policy(artifact_policy);
     executor.set_observe_policy(observe_policy);
+    executor.set_sse_reconnect_policy(sse_reconnect_policy);
+    executor.set_secret_store(secret_store);
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -3730,13 +4129,16 @@ fn run_worker_loop(
                     notify(&wakeup);
                     continue;
                 };
-                let mut durable =
-                    DurableSseState::new(envelope.revocation_epoch, SseReconnectPolicy::default());
+                let policy = executor.sse_reconnect_policy().clone();
+                let max_attempts = policy.max_attempts;
+                let mut durable = DurableSseState::new(envelope.revocation_epoch, policy);
                 if let Some(id) = last_event_id {
                     durable = durable.with_cursor(id);
                 }
                 let cancel = durable.cancel_handle();
+                let signal = Arc::new(SseControlSignal::new());
                 executor.active_sse_cancel = Some(Arc::clone(&cancel));
+                executor.active_sse_signal = Some(Arc::clone(&signal));
                 let tx = event_tx.clone();
                 let wk = wakeup.clone();
 
@@ -3744,21 +4146,17 @@ fn run_worker_loop(
                     const IDLE_EOF_BASE_MS: u64 = 150;
                     const IDLE_EOF_MAX_MS: u64 = 3_000;
                     let mut consecutive_idle_eofs: u32 = 0;
+                    let mut seen_reset_seq = signal.current_reset_seq();
                     let mut jitter_seed =
                         envelope.session_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                    let sleep_cancellable = |total_ms: u64| -> bool {
-                        let mut rem = total_ms;
-                        while rem > 0 {
-                            if cancel.load(Ordering::SeqCst) {
-                                return false;
-                            }
-                            let step = rem.min(25);
-                            thread::sleep(std::time::Duration::from_millis(step));
-                            rem = rem.saturating_sub(step);
-                        }
-                        !cancel.load(Ordering::SeqCst)
-                    };
+
                     while !cancel.load(Ordering::SeqCst) {
+                        let cur_seq = signal.current_reset_seq();
+                        if cur_seq != seen_reset_seq {
+                            seen_reset_seq = cur_seq;
+                            durable.reset_attempts();
+                            consecutive_idle_eofs = 0;
+                        }
                         let state_snap = durable.clone();
                         match client.open_channel_sse(
                             &channel_id,
@@ -3812,8 +4210,17 @@ fn run_worker_loop(
                                             (IDLE_EOF_BASE_MS.saturating_mul(1u64 << shift))
                                                 .min(IDLE_EOF_MAX_MS)
                                         };
-                                        if !sleep_cancellable(delay_ms) {
-                                            break;
+                                        match signal.wait_backoff(
+                                            delay_ms,
+                                            &cancel,
+                                            &mut seen_reset_seq,
+                                        ) {
+                                            Ok(true) => {
+                                                durable.reset_attempts();
+                                                consecutive_idle_eofs = 0;
+                                            }
+                                            Ok(false) => {}
+                                            Err(()) => break,
                                         }
                                     }
                                     Some(SseDisconnectReason::CursorExpired410) => {
@@ -3840,10 +4247,26 @@ fn run_worker_loop(
                                         jitter_seed = jitter_seed.wrapping_add(1);
                                         let Some(delay_ms) = durable.next_backoff_ms(jitter_seed)
                                         else {
+                                            let _ = tx.send(RuntimeEvent::SseReconnectExhausted {
+                                                envelope: envelope.clone(),
+                                                channel_id: channel_id.clone(),
+                                                attempts: max_attempts,
+                                                last_error: Some(format!("{reason:?}")),
+                                            });
+                                            notify(&wk);
                                             break;
                                         };
-                                        if !sleep_cancellable(delay_ms) {
-                                            break;
+                                        match signal.wait_backoff(
+                                            delay_ms,
+                                            &cancel,
+                                            &mut seen_reset_seq,
+                                        ) {
+                                            Ok(true) => {
+                                                durable.reset_attempts();
+                                                consecutive_idle_eofs = 0;
+                                            }
+                                            Ok(false) => {}
+                                            Err(()) => break,
                                         }
                                     }
                                     Some(_) => break,
@@ -3857,7 +4280,9 @@ fn run_worker_loop(
                                 notify(&wk);
                                 break;
                             }
-                            Err(TransportError::HttpStatus { status, .. }) => {
+                            Err(TransportError::HttpStatus {
+                                status, message, ..
+                            }) => {
                                 let _ = tx.send(RuntimeEvent::SseStatus {
                                     envelope: envelope.clone(),
                                     status_code: status,
@@ -3869,19 +4294,46 @@ fn run_worker_loop(
                                 }
                                 jitter_seed = jitter_seed.wrapping_add(1);
                                 let Some(delay_ms) = durable.next_backoff_ms(jitter_seed) else {
+                                    let _ = tx.send(RuntimeEvent::SseReconnectExhausted {
+                                        envelope: envelope.clone(),
+                                        channel_id: channel_id.clone(),
+                                        attempts: max_attempts,
+                                        last_error: Some(format!(
+                                            "HTTP {status}: {}",
+                                            redact_secret_text(&message)
+                                        )),
+                                    });
+                                    notify(&wk);
                                     break;
                                 };
-                                if !sleep_cancellable(delay_ms) {
-                                    break;
+                                match signal.wait_backoff(delay_ms, &cancel, &mut seen_reset_seq) {
+                                    Ok(true) => {
+                                        durable.reset_attempts();
+                                        consecutive_idle_eofs = 0;
+                                    }
+                                    Ok(false) => {}
+                                    Err(()) => break,
                                 }
                             }
-                            Err(_) => {
+                            Err(err) => {
                                 jitter_seed = jitter_seed.wrapping_add(1);
                                 let Some(delay_ms) = durable.next_backoff_ms(jitter_seed) else {
+                                    let _ = tx.send(RuntimeEvent::SseReconnectExhausted {
+                                        envelope: envelope.clone(),
+                                        channel_id: channel_id.clone(),
+                                        attempts: max_attempts,
+                                        last_error: Some(redact_secret_text(&err.to_string())),
+                                    });
+                                    notify(&wk);
                                     break;
                                 };
-                                if !sleep_cancellable(delay_ms) {
-                                    break;
+                                match signal.wait_backoff(delay_ms, &cancel, &mut seen_reset_seq) {
+                                    Ok(true) => {
+                                        durable.reset_attempts();
+                                        consecutive_idle_eofs = 0;
+                                    }
+                                    Ok(false) => {}
+                                    Err(()) => break,
                                 }
                             }
                         }

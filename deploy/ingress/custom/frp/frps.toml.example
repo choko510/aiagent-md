@@ -1,0 +1,23 @@
+# frp Server (frps) Example for aiagent-md (R2 / ADR-046)
+# Run on a public VPS behind Caddy/Nginx TLS termination (recommended) or direct vhost HTTPS.
+# Transport between frpc and frps uses mutual TLS (`transport.tls.force = true`).
+
+bindAddr = "0.0.0.0"
+bindPort = 7000
+
+# Bind vhost HTTP on loopback so Caddy/Nginx on the VPS terminates public ACME TLS
+vhostHTTPPort = 18080
+
+auth.method = "token"
+# Replace with a high-entropy random token (e.g., `openssl rand -hex 32`)
+auth.token = "<REPLACE_WITH_FRP_AUTH_TOKEN>"
+
+transport.tls.force = true
+transport.tls.certFile = "/etc/frp/certs/frps.crt"
+transport.tls.keyFile = "/etc/frp/certs/frps.key"
+transport.tls.trustedCaFile = "/etc/frp/certs/ca.crt"
+
+# Restrict allowed ports / domains
+allowPorts = [
+  { single = 18080 }
+]

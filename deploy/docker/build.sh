@@ -10,7 +10,7 @@
 #
 # Image naming contract (unified across local builds, GHCR, and deploy/compose/compose.yaml):
 #   ${AIAGENT_IMAGE_PREFIX:-aiagent}/<service>:${TAG:-dev}
-#   Services (7 default): api, runtime, gateways, sentinel, migrate, cell, all
+#   Services (8 default): api, runtime, gateways, sentinel, migrate, cell, device-gateway, all
 #   Optional (--with-asr): asr (Kanaria Native ASR CPU-only worker)
 #
 # Respects DOCKER_CONTEXT / AIAGENT_DOCKER_CONTEXT / --docker-context consistently.
@@ -116,6 +116,7 @@ else
   fi
 fi
 run_build deploy/docker/Dockerfile.cell cell-runtime cell "" 1
+run_build deploy/docker/Dockerfile.device-gateway runtime device-gateway "" 0
 if [ "$BUILD_ASR" = "1" ]; then
   run_build deploy/docker/Dockerfile.asr asr-runtime asr "" 0
 fi
@@ -132,6 +133,16 @@ if [ "$VERIFY_ENTRYPOINTS" = "1" ]; then
     verify_entrypoint all      "import os, aiagent_api.app, aiagent_runtime.worker, aiagent_gateways.servers, aiagent_sentinel.main, playwright.async_api; assert os.path.isdir('/opt/pw-browsers')"
   fi
   verify_entrypoint cell       "import os, aiagent_sandbox.supervisor, aiagent_sandbox.browser_debug_worker, playwright.async_api, importlib.util; assert importlib.util.find_spec('psycopg') is None and os.path.isdir('/opt/pw-browsers')"
+  verify_entrypoint device-gateway "import os, importlib.resources, importlib.util, json, device_gateway.server, device_gateway.wss, nacl, websockets, psycopg, jsonschema; assert os.getuid() == 10001; assert importlib.util.find_spec('playwright') is None; files = importlib.resources.files('device_gateway.schemas'); assert json.loads((files / 'device-connection-v1.schema.json').read_text(encoding='utf-8')) and json.loads((files / 'device-pairing-v3.schema.json').read_text(encoding='utf-8'))"
+  echo "[verify-entrypoint] $(img_name device-gateway) (read-only + production default-off)"
+  set +e
+  dg_out=$(run_docker run --rm --read-only --tmpfs /tmp --network none "$(img_name device-gateway)" 2>&1)
+  dg_rc=$?
+  set -e
+  if [ "$dg_rc" -ne 2 ] || ! echo "$dg_out" | grep -q "DEVICE_PRODUCTION_DISABLED"; then
+    echo "ERROR: device-gateway default-off verification failed (rc=$dg_rc, out=$dg_out)" >&2
+    exit 1
+  fi
   if [ "$BUILD_ASR" = "1" ]; then
     verify_entrypoint asr      "import importlib.util, shutil, aiagent_multimodal.asr.worker; assert shutil.which('ffmpeg') is not None and importlib.util.find_spec('torch') is None and importlib.util.find_spec('playwright') is None"
   fi

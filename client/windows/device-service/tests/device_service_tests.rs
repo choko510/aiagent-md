@@ -878,3 +878,100 @@ fn daemon_binary_refuses_non_windows_execution() {
         "expected clear Windows-only error message, got: {stderr}"
     );
 }
+
+#[test]
+fn r7_qr_pairing_bundle_profile_bound_and_separate_from_pc_control_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = DeviceService::open_in(&dir.path().join("journal.db")).unwrap();
+
+    let key_hex = "11".repeat(32);
+    let pairing_id = "22".repeat(16);
+    let nonce_hex = "33".repeat(32);
+    let token_hex = "44".repeat(32);
+    let pin_hex = "ab".repeat(32);
+
+    let json_bundle = serde_json::json!({
+        "version": "3.0",
+        "profileId": "profile-work-1",
+        "pairUrl": "wss://gw.example.com/v1/device/pair",
+        "connectUrl": "wss://gw.example.com/v1/device/connect",
+        "tenantId": "tenant-1",
+        "ownerUserId": "owner-1",
+        "deviceIdentityId": "ident-1",
+        "deviceId": "dev-1",
+        "workspaceId": "ws-1",
+        "taskId": "task-1",
+        "serverVerifyingKeyHex": key_hex,
+        "pairingIdHex": pairing_id,
+        "nonceHex": nonce_hex,
+        "issuedMs": 1000,
+        "expiresMs": 60_000,
+        "tokenHex": token_hex,
+        "caPinSha256": pin_hex,
+    })
+    .to_string();
+
+    // Valid profile-bound enrollment plan forces real_drivers_enabled = false (no implicit PC control grant)
+    let plan = svc
+        .prepare_profile_bound_enrollment(&json_bundle, Some("profile-work-1"), 2000)
+        .expect("valid QR bundle must succeed");
+    assert_eq!(plan.profile_id, "profile-work-1");
+    assert_eq!(plan.ca_pin_sha256.as_deref(), Some(pin_hex.as_str()));
+    assert!(!plan.request.real_drivers_enabled);
+
+    // URI format also supported
+    let uri_bundle = format!(
+        "aiagent-pair://v1?profileId=profile-work-1&pairUrl=wss%3A%2F%2Fgw.example.com%2Fv1%2Fdevice%2Fpair&connectUrl=wss%3A%2F%2Fgw.example.com%2Fv1%2Fdevice%2Fconnect&tenantId=tenant-1&ownerUserId=owner-1&deviceIdentityId=ident-1&deviceId=dev-1&workspaceId=ws-1&taskId=task-1&serverVerifyingKeyHex={key_hex}&pairingIdHex={pairing_id}&nonceHex={nonce_hex}&issuedMs=1000&expiresMs=60000&tokenHex={token_hex}"
+    );
+    let uri_plan = svc
+        .prepare_profile_bound_enrollment(&uri_bundle, Some("profile-work-1"), 2000)
+        .expect("valid URI QR bundle must succeed");
+    assert!(!uri_plan.request.real_drivers_enabled);
+
+    // Mismatched profile fails closed
+    let mismatch = svc
+        .prepare_profile_bound_enrollment(&json_bundle, Some("profile-other"), 2000)
+        .unwrap_err();
+    assert_eq!(mismatch.code(), "PAIRING_PROFILE_MISMATCH");
+
+    // Expired bundle fails closed
+    let expired = svc
+        .prepare_profile_bound_enrollment(&json_bundle, Some("profile-work-1"), 60_000)
+        .unwrap_err();
+    assert_eq!(expired.code(), "QR_PAIRING_BUNDLE_EXPIRED");
+
+    // Bundle smuggling UI session tokens or realDriversEnabled fails closed
+    let smuggled = serde_json::json!({
+        "version": "3.0",
+        "profileId": "profile-work-1",
+        "pairUrl": "wss://gw.example.com/v1/device/pair",
+        "connectUrl": "wss://gw.example.com/v1/device/connect",
+        "tenantId": "tenant-1",
+        "ownerUserId": "owner-1",
+        "deviceIdentityId": "ident-1",
+        "deviceId": "dev-1",
+        "workspaceId": "ws-1",
+        "taskId": "task-1",
+        "serverVerifyingKeyHex": key_hex,
+        "pairingIdHex": pairing_id,
+        "nonceHex": nonce_hex,
+        "issuedMs": 1000,
+        "expiresMs": 60_000,
+        "tokenHex": token_hex,
+        "realDriversEnabled": true,
+    })
+    .to_string();
+    assert_eq!(
+        svc.prepare_profile_bound_enrollment(&smuggled, Some("profile-work-1"), 2000)
+            .unwrap_err()
+            .code(),
+        "INVALID_QR_PAIRING_BUNDLE"
+    );
+
+    // Local E-stop blocks QR enrollment
+    let _ = svc.stop_local().unwrap();
+    let estop_err = svc
+        .prepare_profile_bound_enrollment(&json_bundle, Some("profile-work-1"), 2000)
+        .unwrap_err();
+    assert_eq!(estop_err.code(), "LOCAL_STOP_OR_REVOKED");
+}

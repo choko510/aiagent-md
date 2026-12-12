@@ -52,6 +52,8 @@ jobs:
       - run: uv sync --locked
       - name: Generated contracts are up to date (canonical JSON Schema -> Pydantic / TS)
         run: uv run python tools/gen_contracts.py --check
+      - name: Device Gateway gates mirror matches canonical implementation byte-for-byte
+        run: uv run python tools/verify_device_gates_sync.py
       - run: uv run ruff check . ../deploy/kvm
       - run: uv run ruff format --check . ../deploy/kvm
       - run: uv run mypy packages/domain/src packages/core/src packages/gateways/src packages/sentinel/src packages/api/src packages/sandbox/src packages/runtime/src packages/browser/src packages/context/src packages/memory/src packages/development/src packages/automation/src packages/mcp_adapter/src packages/skills/src packages/multimodal/src packages/web_extraction/src packages/artifact_generation/src packages/connectors/src packages/intelligence/src packages/event_ingestion/src ../deploy/kvm

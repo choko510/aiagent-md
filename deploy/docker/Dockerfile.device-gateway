@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1.7
+# Standalone minimal production image for aiagent-md Device Gateway (R11-01).
+# - Dedicated lightweight image (no Playwright/Chromium or unrelated backend packages)
+# - Reproducible hash-locked runtime dependencies (requirements-runtime.lock)
+# - Formal installed `device_gateway` package with bundled JSON Schemas (no bind mounts or PYTHONPATH)
+# - Non-root UID/GID 10001, read-only rootfs safe, amd64/arm64 compatible
+
+FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /build
+COPY backend/device_gateway/requirements-runtime.lock /build/requirements-runtime.lock
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --no-cache-dir --require-hashes --no-deps -r /build/requirements-runtime.lock
+
+# Install device_gateway as a genuine package with bundled schemas (excluding tests)
+COPY backend/device_gateway/__init__.py \
+     backend/device_gateway/agent_store.py \
+     backend/device_gateway/attestation.py \
+     backend/device_gateway/connections.py \
+     backend/device_gateway/gates.py \
+     backend/device_gateway/maintenance.py \
+     backend/device_gateway/pairing.py \
+     backend/device_gateway/pyproject.toml \
+     backend/device_gateway/registry.py \
+     backend/device_gateway/relay_rpc.py \
+     backend/device_gateway/server.py \
+     backend/device_gateway/wss.py \
+     /build/device_gateway/
+COPY backend/device_gateway/schemas /build/device_gateway/schemas
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --no-cache-dir --no-deps --no-build-isolation /build/device_gateway || \
+    (pip install --no-cache-dir setuptools wheel && pip install --no-cache-dir --no-deps --no-build-isolation /build/device_gateway && pip uninstall -y setuptools wheel)
+
+FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    HOME=/tmp \
+    AIAGENT_PROFILE=production \
+    AIAGENT_DEVICE_ENABLED=0 \
+    AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=0
+
+RUN groupadd --gid 10001 aiagent && \
+    useradd --uid 10001 --gid 10001 --home-dir /tmp --no-create-home --shell /usr/sbin/nologin aiagent
+
+COPY --from=builder /opt/venv /opt/venv
+
+WORKDIR /app
+RUN chown 10001:10001 /app
+
+USER 10001:10001
+
+EXPOSE 8443 7104 9100
+
+ENTRYPOINT ["python", "-m", "device_gateway.server"]
