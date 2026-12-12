@@ -308,6 +308,40 @@ class SubagentCoordinator:
 class PersistentSubagentDelegationStore:
     """PostgreSQL-backed subagent delegation store with tenant RLS isolation and atomic parent budget reservation."""
 
+    @staticmethod
+    def _resolve_root_run_id(conn: Any, tenant_id: str, run_id: str) -> str:
+        """Walk parent links (without FOR UPDATE) to find the root run ID for unified run_budget locking."""
+        has_parent_col = bool(
+            conn.execute(
+                "SELECT 1 AS ok FROM information_schema.columns"
+                " WHERE table_schema = 'agent' AND table_name = 'runs' AND column_name = 'parent_run_id' LIMIT 1"
+            ).fetchone()
+        )
+        cur = str(run_id)
+        seen: set[str] = {cur}
+        for _ in range(16):
+            parent_id: str | None = None
+            prow = conn.execute(
+                "SELECT parent_run_id::text AS parent_run_id FROM agent.subagent_delegations"
+                " WHERE tenant_id = %s AND child_run_id = %s LIMIT 1",
+                (tenant_id, cur),
+            ).fetchone()
+            if prow is not None and prow.get("parent_run_id"):
+                parent_id = str(prow["parent_run_id"])
+            elif has_parent_col:
+                rrow = conn.execute(
+                    "SELECT parent_run_id::text AS parent_run_id FROM agent.runs"
+                    " WHERE tenant_id = %s AND id = %s AND parent_run_id IS NOT NULL LIMIT 1",
+                    (tenant_id, cur),
+                ).fetchone()
+                if rrow is not None and rrow.get("parent_run_id"):
+                    parent_id = str(rrow["parent_run_id"])
+            if not parent_id or parent_id in seen:
+                break
+            seen.add(parent_id)
+            cur = parent_id
+        return cur
+
     def spawn_child_task_and_run(
         self,
         db: Database,
@@ -340,6 +374,14 @@ class PersistentSubagentDelegationStore:
         cp_id = uuid7()
 
         with db.tx(tenant=tenant_id) as conn:
+            # Acquire unified run_budget advisory lock BEFORE FOR UPDATE on agent.runs
+            # so child fanout serializes cleanly with ModelGateway/SearchRouter/VisionAuthority
+            # and preserves strict lock order (advisory lock -> agent.runs row lock).
+            root_run_id = self._resolve_root_run_id(conn, tenant_id, parent_run_id)
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"run_budget:{tenant_id}:{root_run_id}",),
+            )
             # Lock the parent run row so concurrent child spawns cannot double-spend parent budget.
             parent_run = conn.execute(
                 "SELECT r.id, r.task_id, r.status_code, r.allowed_models, r.restore_incarnation,"

@@ -1,4 +1,4 @@
--- 0072 down: Roll back CAMP-G R7/R16/R17 canonical evidence, durable vision consent & cost reservation extensions (dev/test only).
+-- 0073 down: Roll back CAMP-G R7/R16/R17 canonical evidence, durable vision consent & cost reservation extensions (dev/test only).
 
 DROP INDEX IF EXISTS agent.idx_background_cost_reservations_vision_scope;
 DROP INDEX IF EXISTS agent.idx_background_cost_reservations_effect_id;

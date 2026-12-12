@@ -756,9 +756,9 @@ class CanonicalEvidenceStore:
         return f"ev:{ev.tenant_id}:{ev.owner_id}:{ev.workspace_id}:{ev.evidence_id}:{ev.source_artifact_id}".encode()
 
     def _protect_observation(self, obs: CanonicalObservationV1) -> CanonicalObservationV1:
+        if "_enc" in obs.payload_json:
+            obs = replace(obs, payload_json={k: v for k, v in obs.payload_json.items() if k != "_enc"})
         if not self._should_encrypt_record(obs):
-            return obs
-        if obs.payload_json.get("_enc") == "aes-256-gcm-v1":
             return obs
         return replace(obs, payload_json=self._seal_envelope(obs.payload_json, aad=self._obs_aad(obs)))
 
@@ -768,9 +768,9 @@ class CanonicalEvidenceStore:
         return replace(obs, payload_json=self._open_envelope(obs.payload_json, aad=self._obs_aad(obs)))
 
     def _protect_evidence(self, ev: CanonicalEvidenceV1) -> CanonicalEvidenceV1:
+        if "_enc" in ev.normalized_value_json:
+            ev = replace(ev, normalized_value_json={k: v for k, v in ev.normalized_value_json.items() if k != "_enc"})
         if not self._should_encrypt_record(ev):
-            return ev
-        if ev.normalized_value_json.get("_enc") == "aes-256-gcm-v1":
             return ev
         sealed = self._seal_envelope(
             {"claim_summary": ev.claim_summary, "normalized_value": dict(ev.normalized_value_json)},
@@ -822,7 +822,7 @@ class CanonicalEvidenceStore:
                 if existing is not None:
                     _validate_observation_upsert(existing, obs)
                 self._observations[(obs.tenant_id, obs.observation_id)] = stored_obs
-                return obs
+                return self._unprotect_observation(stored_obs)
         with self._pg(obs.tenant_id, conn=conn) as c:
             existing_row = c.execute(
                 "SELECT * FROM agent.canonical_observations WHERE tenant_id=%s AND observation_id=%s FOR UPDATE",
@@ -1066,7 +1066,7 @@ class CanonicalEvidenceStore:
                 if existing is not None:
                     _validate_evidence_upsert(existing, ev, verifier_authority=eff_verifier)
                 self._evidence[(ev.tenant_id, ev.evidence_id)] = stored_ev
-                return ev
+                return self._unprotect_evidence(stored_ev)
         with self._pg(ev.tenant_id, conn=conn) as c:
             obs_row = c.execute(
                 "SELECT owner_id, workspace_id, source_artifact_id FROM agent.canonical_observations"
@@ -1576,6 +1576,9 @@ class CanonicalEvidenceStore:
         workspace_id: str | None = None,
         task_id: str | None = None,
         run_id: str | None = None,
+        can_decrypt: bool = False,
+        include_expired: bool = False,
+        now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Detect explicit refutations and normalized value conflicts among active evidence records."""
         if claim_key is not None:
@@ -1611,11 +1614,48 @@ class CanonicalEvidenceStore:
                 include_revoked=False,
             )
 
-        active = [e for e in items if e.verification_status not in {"revoked", "superseded"}]
+        cur_now = now or datetime.now(UTC)
+        active: list[CanonicalEvidenceV1] = []
+        obs_cache: dict[str, CanonicalObservationV1 | None] = {}
+        for raw_ev in items:
+            if raw_ev.verification_status in {"revoked", "superseded"} or raw_ev.revoked_at is not None:
+                continue
+            if not include_expired:
+                valid_dt = _parse_iso_utc(raw_ev.valid_until)
+                if valid_dt is not None and valid_dt < cur_now:
+                    continue
+                ret_dt = _parse_iso_utc(raw_ev.retention_until)
+                if ret_dt is not None and ret_dt < cur_now:
+                    continue
+            if raw_ev.observation_id not in obs_cache:
+                obs_cache[raw_ev.observation_id] = self.get_observation(
+                    tenant_id,
+                    raw_ev.observation_id,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                )
+            obs = obs_cache[raw_ev.observation_id]
+            if obs is not None:
+                if obs.revoked_at is not None:
+                    continue
+                if not include_expired:
+                    obs_ret_dt = _parse_iso_utc(obs.retention_until)
+                    if obs_ret_dt is not None and obs_ret_dt < cur_now:
+                        continue
+            active.append(raw_ev)
+
         active_by_id = {e.evidence_id: e for e in active}
         by_claim: dict[str, list[CanonicalEvidenceV1]] = {}
         for raw_ev in active:
-            ev = self._unprotect_evidence(raw_ev) if self.encryption_enabled else raw_ev
+            is_encrypted = raw_ev.normalized_value_json.get("_enc") == "aes-256-gcm-v1"
+            if is_encrypted:
+                if self.encryption_enabled and can_decrypt:
+                    ev = self._unprotect_evidence(raw_ev)
+                else:
+                    # Redact confidential encrypted payloads when caller lacks decrypt authority
+                    ev = replace(raw_ev, claim_summary="[ENCRYPTED]", normalized_value_json={})
+            else:
+                ev = raw_ev
             by_claim.setdefault(ev.claim_key, []).append(ev)
 
         edges = self.list_claim_edges(
@@ -2061,7 +2101,7 @@ class CanonicalEvidenceStore:
         task_id: str | None = None,
         run_id: str | None = None,
         authority: EvidenceAuthorityScope | None = None,
-        include_expired: bool = True,
+        include_expired: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Export active canonical evidence + observation provenance for CAMP-A ResultVerifier."""
@@ -2151,6 +2191,10 @@ class CanonicalEvidenceStore:
             )
             if obs is not None and obs.revoked_at is not None:
                 continue
+            if not include_expired and obs is not None:
+                obs_ret_dt = _parse_iso_utc(obs.retention_until)
+                if obs_ret_dt is not None and obs_ret_dt < cur_now:
+                    continue
             ev = self._unprotect_evidence(raw_ev) if (self.encryption_enabled and can_decrypt) else raw_ev
             if ev.verification_status in counts:
                 counts[ev.verification_status] += 1
@@ -2193,6 +2237,9 @@ class CanonicalEvidenceStore:
             workspace_id=workspace_id,
             task_id=task_id,
             run_id=run_id,
+            can_decrypt=can_decrypt,
+            include_expired=include_expired,
+            now=cur_now,
         )
         return {
             "schema": "canonical.evidence.verifier_export/1",

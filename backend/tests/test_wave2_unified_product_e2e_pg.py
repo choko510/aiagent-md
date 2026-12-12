@@ -706,3 +706,378 @@ def test_w2_09_scenario_d_and_f_fault_recovery_and_conversational_fast_path_pg()
             restarted_db.close()
     finally:
         _drop_temp_db(admin_url, db_name)
+
+
+
+def test_w2_11_evidence_security_and_partial_erasure_regressions_pg() -> None:
+    """W2-11 P1-1/P1-2/P1-3/P1-7/P1-8: expiry, encryption fail-closed, goal_revision, contradiction redaction, partial erasure."""
+    from datetime import datetime, timedelta
+
+    from aiagent_core.evidence import (
+        CanonicalEvidenceStore,
+        CanonicalEvidenceV1,
+        CanonicalObservationV1,
+        EvidenceAuthorityScope,
+    )
+    from aiagent_core.privacy import PrivacyService
+    from aiagent_runtime.outcome_check import CanonicalEvidenceRef, validate_canonical_evidence
+
+    admin_url, db_name, dsn = _create_temp_db("wave2_w211_a")
+    try:
+        migrate.up(dsn)
+        database = db.Database(dsn, max_size=4)
+        try:
+            ctx = _seed_tenant_user_workspace_run(database, goal_text="W2-11 security regression")
+            enc_key = bytes.fromhex("77" * 32)
+            store = CanonicalEvidenceStore(
+                db=database,
+                encryption_keys={"k1": enc_key},
+                active_key_id="k1",
+            )
+            now = datetime.now(UTC)
+            art_id = new_id()
+            auth = EvidenceAuthorityScope(
+                tenant_id=ctx["tenant_id"],
+                owner_id=ctx["owner_id"],
+                workspace_id=ctx["workspace_id"],
+                source_artifact_id=art_id,
+                task_id=ctx["task_id"],
+                run_id=ctx["run_id"],
+                verifier_authority="camp_a:result_verifier",
+            )
+
+            # 1. Two conflicting confidential (owner_private) evidence records (P1-2 & P1-7)
+            obs1_id, obs2_id = f"obs-{new_id()}", f"obs-{new_id()}"
+            ev1_id, ev2_id = f"ev-{new_id()}", f"ev-{new_id()}"
+            store.record_observation(
+                CanonicalObservationV1(
+                    observation_id=obs1_id,
+                    tenant_id=ctx["tenant_id"],
+                    owner_id=ctx["owner_id"],
+                    workspace_id=ctx["workspace_id"],
+                    source_artifact_id=art_id,
+                    source_artifact_kind="mmi_artifact",
+                    content_hash=hashlib.sha256(b"secret-alpha").hexdigest(),
+                    parser_version="test/1.0",
+                    observation_type="text_span",
+                    locator_json={"page": 1},
+                    payload_json={"text": "SECRET-ALPHA-999"},
+                    access_authority="owner_private",
+                    task_id=ctx["task_id"],
+                    run_id=ctx["run_id"],
+                ),
+                authority=auth,
+            )
+            store.record_evidence(
+                CanonicalEvidenceV1(
+                    evidence_id=ev1_id,
+                    tenant_id=ctx["tenant_id"],
+                    owner_id=ctx["owner_id"],
+                    workspace_id=ctx["workspace_id"],
+                    observation_id=obs1_id,
+                    source_artifact_id=art_id,
+                    claim_key="confidential_metric",
+                    claim_summary="SECRET-ALPHA-999 revenue is 100",
+                    normalized_value_json={"value": "SECRET-ALPHA-999", "amount": 100},
+                    verification_status="verified",
+                    confidence=0.95,
+                    provenance_json={"source_kind": "user_upload", "goal_revision": 2},
+                    access_authority="owner_private",
+                    task_id=ctx["task_id"],
+                    run_id=ctx["run_id"],
+                ),
+                authority=auth,
+            )
+            store.record_observation(
+                CanonicalObservationV1(
+                    observation_id=obs2_id,
+                    tenant_id=ctx["tenant_id"],
+                    owner_id=ctx["owner_id"],
+                    workspace_id=ctx["workspace_id"],
+                    source_artifact_id=art_id,
+                    source_artifact_kind="mmi_artifact",
+                    content_hash=hashlib.sha256(b"secret-beta").hexdigest(),
+                    parser_version="test/1.0",
+                    observation_type="text_span",
+                    locator_json={"page": 2},
+                    payload_json={"text": "SECRET-BETA-888"},
+                    access_authority="owner_private",
+                    task_id=ctx["task_id"],
+                    run_id=ctx["run_id"],
+                ),
+                authority=auth,
+            )
+            store.record_evidence(
+                CanonicalEvidenceV1(
+                    evidence_id=ev2_id,
+                    tenant_id=ctx["tenant_id"],
+                    owner_id=ctx["owner_id"],
+                    workspace_id=ctx["workspace_id"],
+                    observation_id=obs2_id,
+                    source_artifact_id=art_id,
+                    claim_key="confidential_metric",
+                    claim_summary="SECRET-BETA-888 revenue is 200",
+                    normalized_value_json={"value": "SECRET-BETA-888", "amount": 200},
+                    verification_status="verified",
+                    confidence=0.95,
+                    provenance_json={"source_kind": "user_upload", "goal_revision": 2},
+                    access_authority="owner_private",
+                    task_id=ctx["task_id"],
+                    run_id=ctx["run_id"],
+                ),
+                authority=auth,
+            )
+
+            # P1-7: unauthorized export must NOT leak confidential plaintext in contradictions
+            exported_no_dec = store.export_for_verifier(
+                ctx["tenant_id"],
+                owner_id=ctx["owner_id"],
+                task_id=ctx["task_id"],
+                authority=None,
+            )
+            serialized_no_dec = json.dumps(exported_no_dec)
+            assert "SECRET-ALPHA-999" not in serialized_no_dec
+            assert "SECRET-BETA-888" not in serialized_no_dec
+
+            # P1-2: PostgresEvidenceAdmissionPort WITH keyring decrypts; WITHOUT keyring fails closed
+            port_with_key = PostgresEvidenceAdmissionPort(evidence_store=store)
+            bundle_dec = port_with_key.collect(
+                database,
+                tenant_id=ctx["tenant_id"],
+                owner_user_id=ctx["owner_id"],
+                task_id=ctx["task_id"],
+                run_id=ctx["run_id"],
+                goal_revision=2,
+            )
+            assert len(bundle_dec.canonical_evidence) == 2
+            assert any("SECRET-ALPHA-999" in ev.summary_text for ev in bundle_dec.canonical_evidence)
+
+            port_no_key = PostgresEvidenceAdmissionPort(evidence_store=CanonicalEvidenceStore(db=database))
+            bundle_no_key = port_no_key.collect(
+                database,
+                tenant_id=ctx["tenant_id"],
+                owner_user_id=ctx["owner_id"],
+                task_id=ctx["task_id"],
+                run_id=ctx["run_id"],
+                goal_revision=2,
+            )
+            assert len(bundle_no_key.canonical_evidence) == 0
+
+            # P1-1: Expired retention_until record must be excluded by export_for_verifier & rejected by validator
+            obs_exp_id, ev_exp_id = f"obs-{new_id()}", f"ev-{new_id()}"
+            past_iso = (now - timedelta(hours=1)).isoformat()
+            store.record_observation(
+                CanonicalObservationV1(
+                    observation_id=obs_exp_id,
+                    tenant_id=ctx["tenant_id"],
+                    owner_id=ctx["owner_id"],
+                    workspace_id=ctx["workspace_id"],
+                    source_artifact_id=art_id,
+                    source_artifact_kind="mmi_artifact",
+                    content_hash=hashlib.sha256(b"expired-fact").hexdigest(),
+                    parser_version="test/1.0",
+                    observation_type="text_span",
+                    locator_json={"page": 3},
+                    payload_json={"text": "Expired fact"},
+                    retention_until=past_iso,
+                    access_authority="workspace_shared",
+                    task_id=ctx["task_id"],
+                    run_id=ctx["run_id"],
+                ),
+                authority=auth,
+            )
+            store.record_evidence(
+                CanonicalEvidenceV1(
+                    evidence_id=ev_exp_id,
+                    tenant_id=ctx["tenant_id"],
+                    owner_id=ctx["owner_id"],
+                    workspace_id=ctx["workspace_id"],
+                    observation_id=obs_exp_id,
+                    source_artifact_id=art_id,
+                    claim_key="expired_metric",
+                    claim_summary="Expired fact",
+                    verification_status="verified",
+                    confidence=0.9,
+                    provenance_json={"source_kind": "user_upload", "goal_revision": 2},
+                    retention_until=past_iso,
+                    access_authority="workspace_shared",
+                    task_id=ctx["task_id"],
+                    run_id=ctx["run_id"],
+                ),
+                authority=auth,
+            )
+            exported_cur = store.export_for_verifier(
+                ctx["tenant_id"], owner_id=ctx["owner_id"], task_id=ctx["task_id"], authority=auth
+            )
+            assert all(r["claimKey"] != "expired_metric" for r in exported_cur["evidence"])
+
+            # Direct validator check for P1-1 & P1-3 (expired retention_until & missing goal_revision for rev > 1)
+            bad_ev_expired = CanonicalEvidenceRef(
+                evidence_id="ev-exp",
+                tenant_id=ctx["tenant_id"],
+                owner_user_id=ctx["owner_id"],
+                workspace_id=ctx["workspace_id"],
+                source_artifact_id=art_id,
+                content_digest="abc",
+                source_locator="page:1",
+                revoked=False,
+                authority_current=True,
+                goal_revision=2,
+                retention_until=(now - timedelta(minutes=5)).isoformat(),
+                summary_text="Expired",
+            )
+            ok_exp, reasons_exp = validate_canonical_evidence(
+                bad_ev_expired, expected_owner_user_id=ctx["owner_id"], expected_goal_revision=2
+            )
+            assert ok_exp is False and "retention_expired" in reasons_exp
+
+            bad_ev_missing_gr = CanonicalEvidenceRef(
+                evidence_id="ev-nogr",
+                tenant_id=ctx["tenant_id"],
+                owner_user_id=ctx["owner_id"],
+                workspace_id=ctx["workspace_id"],
+                source_artifact_id=art_id,
+                content_digest="abc",
+                source_locator="page:1",
+                revoked=False,
+                authority_current=True,
+                goal_revision=None,
+                summary_text="No goal revision",
+            )
+            ok_gr, reasons_gr = validate_canonical_evidence(
+                bad_ev_missing_gr, expected_owner_user_id=ctx["owner_id"], expected_goal_revision=2
+            )
+            assert ok_gr is False and "missing_goal_revision" in reasons_gr
+
+            # P1-8: Partial/retry erasure targeting ONLY pg_camp_a_runtime_state erases CAMP-A tables
+            plan = ExecutionPlan(
+                goal=GoalSpec(goal_id="goal-w211-erase", objective="Partial erase test"),
+                steps={"s1": PlanStep(step_id="s1", description="Step 1", status=StepStatus.COMPLETED)},
+            )
+            save_execution_plan(
+                database, ctx["tenant_id"], ctx["task_id"], ctx["run_id"], 1, plan, replan_reason="init"
+            )
+            priv = PrivacyService(database)
+            with database.tx(tenant=ctx["tenant_id"]) as c:
+                deleted_by_store, remaining_by_store, _keys = priv._execute_db_erasure_stores(
+                    c,
+                    ctx["tenant_id"],
+                    "user",
+                    ctx["owner_id"],
+                    new_id(),
+                    only_stores={"pg_camp_a_runtime_state"},
+                    record_steps=False,
+                )
+                assert deleted_by_store.get("pg_camp_a_runtime_state", 0) >= 1
+                assert remaining_by_store.get("pg_camp_a_runtime_state", 0) == 0
+                cnt = c.execute(
+                    "SELECT count(*) AS n FROM agent.run_execution_plans WHERE task_id = %s",
+                    (ctx["task_id"],),
+                ).fetchone()["n"]
+                assert cnt == 0
+        finally:
+            database.close()
+    finally:
+        _drop_temp_db(admin_url, db_name)
+
+
+def test_w2_11_takeover_db_and_unknown_cost_fail_closed_pg() -> None:
+    """W2-11 P1-5 & P1-6: DB browser_takeover_leases check fails closed; UNKNOWN cost blocks Search & Vision."""
+    from aiagent_gateways.executors import CampDBrowserToolExecutor
+    from aiagent_gateways.search_router import PostgresSearchBudgetReserver
+    from aiagent_multimodal.vision_authority import PostgresVisionBudgetLedger
+
+    admin_url, db_name, dsn = _create_temp_db("wave2_w211_b")
+    try:
+        migrate.up(dsn)
+        database = db.Database(dsn, max_size=4)
+        try:
+            ctx = _seed_tenant_user_workspace_run(database, goal_text="W2-11 budget & takeover")
+            session_id = new_id()
+
+            # P1-5: Seed a real browser_session + migration-0074 HUMAN lease in PG (no in-memory handoff)
+            with database.tx(tenant=ctx["tenant_id"]) as c:
+                c.execute(
+                    """
+                    INSERT INTO agent.browser_sessions
+                        (tenant_id, id, owner_user_id, task_id, run_id, goal_revision, lease_epoch, mode, state)
+                    VALUES (%s, %s, %s, %s, %s, 1, 1, 'AGENT', 'ACTIVE')
+                    """,
+                    (ctx["tenant_id"], session_id, ctx["owner_id"], ctx["task_id"], ctx["run_id"]),
+                )
+                c.execute(
+                    """
+                    INSERT INTO agent.browser_takeover_leases
+                        (tenant_id, lease_id, session_id, owner_user_id, workspace_id, ticket_hash,
+                         generation, control_state, granted_at, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, 1, 'HUMAN', now(), now() + interval '5 minutes')
+                    """,
+                    (
+                        ctx["tenant_id"],
+                        f"lease-{new_id()[:16]}",
+                        session_id,
+                        ctx["owner_id"],
+                        ctx["workspace_id"],
+                        "a" * 64,
+                    ),
+                )
+
+            browser_exec = CampDBrowserToolExecutor(db=database)
+            browser_exec.context["eff-db-takeover"] = {
+                "tenant_id": ctx["tenant_id"],
+                "owner_user_id": ctx["owner_id"],
+                "workspace_id": ctx["workspace_id"],
+                "task_id": ctx["task_id"],
+                "run_id": ctx["run_id"],
+                "tool": "browser.click",
+            }
+            with pytest.raises(Exception, match="AGENT_PAUSED_FOR_TAKEOVER"):
+                asyncio.run(
+                    browser_exec.execute(
+                        "eff-db-takeover",
+                        {"sessionId": session_id, "selector": "#submit"},
+                        None,
+                    )
+                )
+
+            # P1-6: Insert an unresolved UNKNOWN cost row -> both Search and Vision budget reservers must fail closed
+            with database.tx(tenant=ctx["tenant_id"]) as c:
+                c.execute(
+                    """
+                    INSERT INTO agent.cost_usage_records
+                        (id, tenant_id, task_id, run_id, usage_key, metering_kind_code, usage_kind,
+                         provider_key, estimated_cost_micro_usd, measured_at)
+                    VALUES (%s, %s, %s, %s, 'w211-unknown-key', 'model', 'UNKNOWN', 'test-provider', NULL, now())
+                    """,
+                    (new_id(), ctx["tenant_id"], ctx["task_id"], ctx["run_id"]),
+                )
+
+            search_reserver = PostgresSearchBudgetReserver(db=database)
+            s_ctx = SearchExecutionContext(
+                tenant_id=ctx["tenant_id"],
+                owner_user_id=ctx["owner_id"],
+                workspace_id=ctx["workspace_id"],
+                task_id=ctx["task_id"],
+                run_id=ctx["run_id"],
+            )
+            ok_s, reason_s = search_reserver("brave", 100, s_ctx)
+            assert ok_s is False and "unknown" in (reason_s or "").lower()
+
+            vision_ledger = PostgresVisionBudgetLedger(database)
+            ok_v, reason_v, _res_id = vision_ledger.reserve(
+                tenant_id=ctx["tenant_id"],
+                owner_user_id=ctx["owner_id"],
+                workspace_id=ctx["workspace_id"],
+                artifact_id=new_id(),
+                effect_id=f"eff-vision-unk-{new_id()}",
+                provider_id="vision-local",
+                model_id="vision-v1",
+                reserved_micro_usd=100,
+                task_id=ctx["task_id"],
+                run_id=ctx["run_id"],
+            )
+            assert ok_v is False and "unknown" in (reason_v or "").lower()
+        finally:
+            database.close()
+    finally:
+        _drop_temp_db(admin_url, db_name)

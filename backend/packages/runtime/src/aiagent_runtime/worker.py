@@ -1430,6 +1430,16 @@ class RuntimeWorker:
                 if state != "SCOPE_RESTORED":
                     self._settle_child_delegation_if_any(claim, "FAILED", error_message="SCOPE_REVOKED")
                 return "RETRY" if state == "SCOPE_RESTORED" else state
+            if o.status == "PARTIAL":
+                err_code = (o.detail or "PARTIAL")[:60]
+                res = control.finish_segment(
+                    self.db, claim, "PARTIAL", result_text=o.text, error_code=err_code
+                )
+                self._settle_child_delegation_if_any(
+                    claim, "PARTIAL", result_summary=o.text, error_message=o.detail or "PARTIAL"
+                )
+                self._settle_bound_persistent_goal(claim, "PARTIAL")
+                return res
             if o.status == "BUDGET":
                 res = control.finish_segment(self.db, claim, "BUDGET_EXHAUSTED", error_code="BUDGET_EXHAUSTED")
                 self._settle_child_delegation_if_any(claim, "BUDGET_EXHAUSTED", error_message="BUDGET_EXHAUSTED")

@@ -587,6 +587,9 @@ class PostgresSearchBudgetReserver:
             frontier = next_frontier
         return tree_ids, delegations, children_map
 
+    # Conservative upper-bound micro-USD per 1M reserved tokens for in-flight model_attempts ($15 / 1M tokens)
+    _CONSERVATIVE_INFLIGHT_MICRO_USD_PER_1M_TOKENS: int = 15_000_000
+
     @classmethod
     def _compute_tree_spend(
         cls,
@@ -598,19 +601,51 @@ class PostgresSearchBudgetReserver:
         tree_ids: list[str],
         delegations: list[dict[str, Any]],
         children_map: dict[str, list[str]],
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, bool]:
         actual_by_run: dict[str, int] = {r: 0 for r in tree_ids}
-        urows = conn.execute(
-            "SELECT run_id::text AS run_id, COALESCE(SUM(COALESCE(estimated_cost_micro_usd, 0)), 0)::bigint AS spent "
-            "FROM agent.cost_usage_records "
-            "WHERE tenant_id = %s AND run_id = ANY(%s::uuid[]) "
-            "GROUP BY run_id",
-            (tenant_id, tree_ids),
-        ).fetchall()
-        for ur in urows:
-            rid = str(cls._row_val(ur, "run_id", 0) or "")
-            if rid:
-                actual_by_run[rid] = actual_by_run.get(rid, 0) + max(0, int(cls._row_val(ur, "spent", 1) or 0))
+        has_unresolved_cost = False
+        if cls._table_readable(conn, "agent.cost_usage_records"):
+            urows = conn.execute(
+                "SELECT run_id::text AS run_id, "
+                "COALESCE(SUM(CASE WHEN usage_kind <> 'UNKNOWN' AND estimated_cost_micro_usd IS NOT NULL "
+                "THEN estimated_cost_micro_usd ELSE 0 END), 0)::bigint AS spent, "
+                "BOOL_OR(usage_kind = 'UNKNOWN' OR estimated_cost_micro_usd IS NULL) AS has_unknown "
+                "FROM agent.cost_usage_records "
+                "WHERE tenant_id = %s AND run_id = ANY(%s::uuid[]) "
+                "GROUP BY run_id",
+                (tenant_id, tree_ids),
+            ).fetchall()
+            for ur in urows:
+                rid = str(cls._row_val(ur, "run_id", 0) or "")
+                if rid:
+                    actual_by_run[rid] = actual_by_run.get(rid, 0) + max(0, int(cls._row_val(ur, "spent", 1) or 0))
+                if bool(cls._row_val(ur, "has_unknown", 2)):
+                    has_unresolved_cost = True
+        if cls._table_readable(conn, "agent.model_attempts"):
+            mrows = conn.execute(
+                "SELECT run_id::text AS run_id, "
+                "COALESCE(SUM(CASE WHEN status_code IN ('RESERVED', 'STREAMING') "
+                "THEN GREATEST(0, COALESCE(tokens_reserved, 0)) ELSE 0 END), 0)::bigint AS inflight_tokens, "
+                "BOOL_OR(status_code = 'FAILED' AND usage_quality = 'UNKNOWN') AS has_unknown_attempt "
+                "FROM agent.model_attempts "
+                "WHERE tenant_id = %s AND run_id = ANY(%s::uuid[]) "
+                "AND admitted = true AND cached = false "
+                "AND (status_code IN ('RESERVED', 'STREAMING') "
+                "OR (status_code = 'FAILED' AND usage_quality = 'UNKNOWN')) "
+                "GROUP BY run_id",
+                (tenant_id, tree_ids),
+            ).fetchall()
+            for mr in mrows:
+                rid = str(cls._row_val(mr, "run_id", 0) or "")
+                inflight_tokens = max(0, int(cls._row_val(mr, "inflight_tokens", 1) or 0))
+                if rid and inflight_tokens > 0:
+                    inflight_micro = max(
+                        1,
+                        (inflight_tokens * cls._CONSERVATIVE_INFLIGHT_MICRO_USD_PER_1M_TOKENS + 999_999) // 1_000_000,
+                    )
+                    actual_by_run[rid] = actual_by_run.get(rid, 0) + inflight_micro
+                if bool(cls._row_val(mr, "has_unknown_attempt", 2)):
+                    has_unresolved_cost = True
         if cls._table_readable(conn, "agent.background_cost_reservations"):
             brows = conn.execute(
                 "SELECT run_id::text AS run_id, COALESCE(SUM("
@@ -664,10 +699,10 @@ class PostgresSearchBudgetReserver:
         root_nodes = set(tree_ids)
         root_total = sum(actual_by_run.values()) + _unspent_for_scope(root_nodes)
         if current_run_id == root_run_id:
-            return root_total, root_total
+            return root_total, root_total, has_unresolved_cost
         cur_nodes = _subtree_nodes(current_run_id)
         cur_total = sum(actual_by_run.get(n, 0) for n in cur_nodes) + _unspent_for_scope(cur_nodes)
-        return root_total, cur_total
+        return root_total, cur_total, has_unresolved_cost
 
     def can_afford(
         self, provider_id: str, cost_usd: float, exec_ctx: SearchExecutionContext
@@ -717,7 +752,7 @@ class PostgresSearchBudgetReserver:
                     tree_ids, delegations, children_map = self._collect_run_tree(
                         c, tenant_id, root_run_id, has_subagent_tbl, has_parent_col
                     )
-                    root_total, cur_total = self._compute_tree_spend(
+                    root_total, cur_total, has_unresolved_cost = self._compute_tree_spend(
                         c,
                         tenant_id,
                         root_run_id,
@@ -727,6 +762,8 @@ class PostgresSearchBudgetReserver:
                         delegations,
                         children_map,
                     )
+                    if has_unresolved_cost:
+                        return False, "unresolved_unknown_cost"
                     if root_cap is not None and root_total + micro_usd > root_cap:
                         return False, "run_budget_exceeded"
                     if run_id != root_run_id and current_cap is not None and cur_total + micro_usd > current_cap:
@@ -782,7 +819,7 @@ class PostgresSearchBudgetReserver:
                     tree_ids, delegations, children_map = self._collect_run_tree(
                         conn, exec_ctx.tenant_id, root_run_id, has_subagent_tbl, has_parent_col
                     )
-                    root_total, cur_total = self._compute_tree_spend(
+                    root_total, cur_total, has_unresolved_cost = self._compute_tree_spend(
                         conn,
                         exec_ctx.tenant_id,
                         root_run_id,
@@ -792,6 +829,8 @@ class PostgresSearchBudgetReserver:
                         delegations,
                         children_map,
                     )
+                    if has_unresolved_cost:
+                        return False, "unresolved_unknown_cost"
                     if root_cap is not None and root_total + cost_micro_usd > root_cap:
                         return False, "run_budget_exceeded"
                     if (
@@ -812,12 +851,36 @@ class PostgresSearchBudgetReserver:
                 if cap_raw is not None:
                     cap_micro_usd = int(cap_raw)
                     srow = conn.execute(
-                        "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0) AS spent "
+                        "SELECT COALESCE(SUM(CASE WHEN usage_kind <> 'UNKNOWN' AND estimated_cost_micro_usd IS NOT NULL "
+                        "THEN estimated_cost_micro_usd ELSE 0 END), 0)::bigint AS spent, "
+                        "BOOL_OR(usage_kind = 'UNKNOWN' OR estimated_cost_micro_usd IS NULL) AS has_unknown "
                         "FROM agent.cost_usage_records "
                         "WHERE tenant_id=%s AND task_id=%s",
                         (exec_ctx.tenant_id, exec_ctx.task_id),
                     ).fetchone()
+                    if bool(self._row_val(srow, "has_unknown", 1)):
+                        return False, "unresolved_unknown_cost"
                     spent = int(self._row_val(srow, "spent") or 0)
+                    if self._table_readable(conn, "agent.model_attempts"):
+                        mrow = conn.execute(
+                            "SELECT COALESCE(SUM(CASE WHEN status_code IN ('RESERVED', 'STREAMING') "
+                            "THEN GREATEST(0, COALESCE(tokens_reserved, 0)) ELSE 0 END), 0)::bigint AS inflight_tokens, "
+                            "BOOL_OR(status_code = 'FAILED' AND usage_quality = 'UNKNOWN') AS has_unknown_attempt "
+                            "FROM agent.model_attempts "
+                            "WHERE tenant_id=%s AND task_id=%s AND admitted = true AND cached = false "
+                            "AND (status_code IN ('RESERVED', 'STREAMING') "
+                            "OR (status_code = 'FAILED' AND usage_quality = 'UNKNOWN'))",
+                            (exec_ctx.tenant_id, exec_ctx.task_id),
+                        ).fetchone()
+                        if bool(self._row_val(mrow, "has_unknown_attempt", 1)):
+                            return False, "unresolved_unknown_cost"
+                        inflight_tokens = max(0, int(self._row_val(mrow, "inflight_tokens", 0) or 0))
+                        if inflight_tokens > 0:
+                            spent += max(
+                                1,
+                                (inflight_tokens * self._CONSERVATIVE_INFLIGHT_MICRO_USD_PER_1M_TOKENS + 999_999)
+                                // 1_000_000,
+                            )
                     if spent + cost_micro_usd > cap_micro_usd:
                         return False, "run_budget_exceeded"
             conn.execute(

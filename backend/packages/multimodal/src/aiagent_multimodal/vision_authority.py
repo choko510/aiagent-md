@@ -1,8 +1,8 @@
 """Durable PostgreSQL-backed Vision Consent Authority & Cost Ledger (R17-02, R17-03).
 
 Reuses the existing CAMP-K PostgreSQL tables:
-- ``agent.vision_consents`` & ``agent.mmi_job_vision_bindings`` (Migration 0072, FORCE RLS)
-- ``agent.background_cost_reservations`` (extended in Migration 0072 with purpose='vision_fallback')
+- ``agent.vision_consents`` & ``agent.mmi_job_vision_bindings`` (Migration 0073, FORCE RLS)
+- ``agent.background_cost_reservations`` (extended in Migration 0073 with purpose='vision_fallback')
   and ``agent.cost_usage_records`` for parent-run budget accounting (NO second billing ledger).
 """
 
@@ -356,7 +356,7 @@ class PostgresVisionConsentStore:
         token_sha256: str | None = None,
     ) -> bool:
         if not tenant_id:
-            return False
+            return True
         with self._db.tx() as c:
             c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (tenant_id,))
             if consent_id:
@@ -581,6 +581,9 @@ class PostgresVisionBudgetLedger:
             frontier = next_frontier
         return tree_ids, delegations, children_map
 
+    # Conservative upper-bound micro-USD per 1M reserved tokens for in-flight model_attempts ($15 / 1M tokens)
+    _CONSERVATIVE_INFLIGHT_MICRO_USD_PER_1M_TOKENS: Final[int] = 15_000_000
+
     @classmethod
     def _compute_tree_spend(
         cls,
@@ -592,11 +595,15 @@ class PostgresVisionBudgetLedger:
         tree_ids: list[str],
         delegations: list[dict[str, Any]],
         children_map: dict[str, list[str]],
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, bool]:
         actual_by_run: dict[str, int] = {r: 0 for r in tree_ids}
+        has_unresolved_cost = False
         if cls._table_readable(c, "agent.cost_usage_records"):
             urows = c.execute(
-                "SELECT run_id::text AS run_id, COALESCE(SUM(COALESCE(estimated_cost_micro_usd, 0)), 0)::bigint AS spent "
+                "SELECT run_id::text AS run_id, "
+                "COALESCE(SUM(CASE WHEN usage_kind <> 'UNKNOWN' AND estimated_cost_micro_usd IS NOT NULL "
+                "THEN estimated_cost_micro_usd ELSE 0 END), 0)::bigint AS spent, "
+                "BOOL_OR(usage_kind = 'UNKNOWN' OR estimated_cost_micro_usd IS NULL) AS has_unknown "
                 "FROM agent.cost_usage_records "
                 "WHERE tenant_id = %s AND run_id = ANY(%s::uuid[]) "
                 "GROUP BY run_id",
@@ -606,6 +613,33 @@ class PostgresVisionBudgetLedger:
                 rid = str(cls._row_val(ur, "run_id", 0) or "")
                 if rid:
                     actual_by_run[rid] = actual_by_run.get(rid, 0) + max(0, int(cls._row_val(ur, "spent", 1) or 0))
+                if bool(cls._row_val(ur, "has_unknown", 2)):
+                    has_unresolved_cost = True
+        if cls._table_readable(c, "agent.model_attempts"):
+            mrows = c.execute(
+                "SELECT run_id::text AS run_id, "
+                "COALESCE(SUM(CASE WHEN status_code IN ('RESERVED', 'STREAMING') "
+                "THEN GREATEST(0, COALESCE(tokens_reserved, 0)) ELSE 0 END), 0)::bigint AS inflight_tokens, "
+                "BOOL_OR(status_code = 'FAILED' AND usage_quality = 'UNKNOWN') AS has_unknown_attempt "
+                "FROM agent.model_attempts "
+                "WHERE tenant_id = %s AND run_id = ANY(%s::uuid[]) "
+                "AND admitted = true AND cached = false "
+                "AND (status_code IN ('RESERVED', 'STREAMING') "
+                "OR (status_code = 'FAILED' AND usage_quality = 'UNKNOWN')) "
+                "GROUP BY run_id",
+                (tenant_id, tree_ids),
+            ).fetchall()
+            for mr in mrows:
+                rid = str(cls._row_val(mr, "run_id", 0) or "")
+                inflight_tokens = max(0, int(cls._row_val(mr, "inflight_tokens", 1) or 0))
+                if rid and inflight_tokens > 0:
+                    inflight_micro = max(
+                        1,
+                        (inflight_tokens * cls._CONSERVATIVE_INFLIGHT_MICRO_USD_PER_1M_TOKENS + 999_999) // 1_000_000,
+                    )
+                    actual_by_run[rid] = actual_by_run.get(rid, 0) + inflight_micro
+                if bool(cls._row_val(mr, "has_unknown_attempt", 2)):
+                    has_unresolved_cost = True
         brows = c.execute(
             """
             SELECT run_id::text AS run_id, COALESCE(SUM(
@@ -664,10 +698,10 @@ class PostgresVisionBudgetLedger:
         root_nodes = set(tree_ids)
         root_total = sum(actual_by_run.values()) + _unspent_for_scope(root_nodes)
         if current_run_id == root_run_id:
-            return root_total, root_total
+            return root_total, root_total, has_unresolved_cost
         cur_nodes = _subtree_nodes(current_run_id)
         cur_total = sum(actual_by_run.get(n, 0) for n in cur_nodes) + _unspent_for_scope(cur_nodes)
-        return root_total, cur_total
+        return root_total, cur_total, has_unresolved_cost
 
     def reserve(
         self,
@@ -791,7 +825,7 @@ class PostgresVisionBudgetLedger:
                     tree_ids, delegations, children_map = self._collect_run_tree(
                         c, tenant_id, root_run_id, has_subagent_tbl, has_parent_col
                     )
-                    root_total, cur_total = self._compute_tree_spend(
+                    root_total, cur_total, has_unresolved_cost = self._compute_tree_spend(
                         c,
                         tenant_id,
                         root_run_id,
@@ -801,6 +835,8 @@ class PostgresVisionBudgetLedger:
                         delegations,
                         children_map,
                     )
+                    if has_unresolved_cost:
+                        return False, "unresolved unknown cost in run tree (fail closed)", None
                     if effective_root_cap is not None and root_total + reserved_micro_usd > effective_root_cap:
                         return (
                             False,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import uuid
 from collections.abc import Mapping, Sequence
@@ -117,6 +119,7 @@ class EvidenceRecord:
     verification_status: str = "verified"
     revoked: bool = False
     valid_until: str | None = None
+    retention_until: str | None = None
     authority_current: bool = True
     goal_revision: int | None = None
     summary_text: str = ""
@@ -135,6 +138,7 @@ class CanonicalEvidenceRef:
     verification_status: str = "verified"
     revoked: bool = False
     valid_until: str | None = None
+    retention_until: str | None = None
     source_locator: str = ""
     authority_current: bool = True
     goal_revision: int | None = None
@@ -180,23 +184,30 @@ def validate_canonical_evidence(
             return False, "evidence_authority_superseded"
         if ev.verification_status.strip().lower() != "verified":
             return False, f"evidence_unverified:{ev.verification_status}"
+        if ev.summary_text.strip() == "[ENCRYPTED]":
+            return False, "evidence_encrypted_unreadable"
         if expected_tenant_id and ev.tenant_id != expected_tenant_id:
             return False, "evidence_tenant_mismatch"
         if expected_owner_user_id and ev.owner_user_id != expected_owner_user_id:
             return False, "evidence_owner_mismatch"
         if expected_workspace_id and ev.workspace_id != expected_workspace_id:
             return False, "evidence_workspace_mismatch"
-        if (
-            expected_goal_revision is not None
-            and ev.goal_revision is not None
-            and ev.goal_revision != expected_goal_revision
-        ):
-            return False, "evidence_goal_revision_mismatch"
+        if expected_goal_revision is not None:
+            if ev.goal_revision is None:
+                if expected_goal_revision > 1:
+                    return False, "evidence_missing_goal_revision"
+            elif ev.goal_revision != expected_goal_revision:
+                return False, "evidence_goal_revision_mismatch"
         if ev.valid_until is not None:
             exp_dt = _parse_iso_dt(ev.valid_until)
             cur_dt = now or datetime.now(UTC)
             if exp_dt is None or exp_dt < cur_dt:
                 return False, "evidence_expired"
+        if ev.retention_until is not None:
+            ret_dt = _parse_iso_dt(ev.retention_until)
+            cur_dt = now or datetime.now(UTC)
+            if ret_dt is None or ret_dt < cur_dt:
+                return False, "evidence_retention_expired"
         return True, "ok"
 
     # Legacy EvidenceRecord with optional extended authority attributes
@@ -204,6 +215,8 @@ def validate_canonical_evidence(
         return False, "evidence_unverified_or_missing_digest"
     if ev.revoked or ev.verification_status.strip().lower() != "verified":
         return False, f"evidence_invalid_status:{ev.verification_status}"
+    if ev.summary_text.strip() == "[ENCRYPTED]":
+        return False, "evidence_encrypted_unreadable"
     if not ev.authority_current:
         return False, "evidence_authority_superseded"
     if expected_tenant_id and ev.tenant_id is not None and ev.tenant_id != expected_tenant_id:
@@ -212,17 +225,22 @@ def validate_canonical_evidence(
         return False, "evidence_owner_mismatch"
     if expected_workspace_id and ev.workspace_id is not None and ev.workspace_id != expected_workspace_id:
         return False, "evidence_workspace_mismatch"
-    if (
-        expected_goal_revision is not None
-        and ev.goal_revision is not None
-        and ev.goal_revision != expected_goal_revision
-    ):
-        return False, "evidence_goal_revision_mismatch"
+    if expected_goal_revision is not None:
+        if ev.goal_revision is None:
+            if expected_goal_revision > 1:
+                return False, "evidence_missing_goal_revision"
+        elif ev.goal_revision != expected_goal_revision:
+            return False, "evidence_goal_revision_mismatch"
     if ev.valid_until is not None:
         exp_dt = _parse_iso_dt(ev.valid_until)
         cur_dt = now or datetime.now(UTC)
         if exp_dt is None or exp_dt < cur_dt:
             return False, "evidence_expired"
+    if ev.retention_until is not None:
+        ret_dt = _parse_iso_dt(ev.retention_until)
+        cur_dt = now or datetime.now(UTC)
+        if ret_dt is None or ret_dt < cur_dt:
+            return False, "evidence_retention_expired"
     return True, "ok"
 
 
@@ -1041,8 +1059,70 @@ def _format_source_locator(raw_locator: Any) -> str:
     return str(raw_locator).strip()
 
 
+_logger = logging.getLogger(__name__)
+
+
+def _load_evidence_keyring_from_env(*, profile: str | None = None) -> tuple[dict[str, bytes], str] | None:
+    """Load CanonicalEvidenceStore AES-256-GCM keyring using the shared MMI keyring helper or env fallback."""
+    try:
+        from aiagent_multimodal.blobstore import load_key_ring_from_env
+
+        return load_key_ring_from_env(profile=profile)
+    except ImportError:
+        pass
+    except Exception as exc:
+        _logger.warning("Failed to load evidence encryption keyring from environment: %s", exc)
+        return None
+
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip()
+
+    def _read_secret(name: str) -> str:
+        file_path = os.environ.get(f"{name}_FILE", "").strip()
+        if file_path:
+            with open(file_path, encoding="utf-8") as fh:
+                return fh.read().strip()
+        inline = os.environ.get(name, "").strip()
+        if inline and eff_profile == "production":
+            raise ValueError(f"{name} must be provided via {name}_FILE in production")
+        return inline
+
+    try:
+        raw_json = _read_secret("AIAGENT_MMI_ARTIFACT_KEYS")
+        if raw_json:
+            doc = json.loads(raw_json)
+            active = str(doc["active"])
+            keys = {str(k): bytes.fromhex(str(v)) for k, v in dict(doc["keys"]).items()}
+            if active in keys and all(len(v) == 32 and k for k, v in keys.items()):
+                return keys, active
+            return None
+        single = _read_secret("AIAGENT_MMI_ARTIFACT_KEY")
+        if single:
+            key = bytes.fromhex(single)
+            if len(key) == 32:
+                version = os.environ.get("AIAGENT_MMI_ARTIFACT_KEY_VERSION", "v1").strip() or "v1"
+                return {version: key}, version
+    except Exception as exc:
+        _logger.warning("Failed to parse evidence encryption keyring from environment: %s", exc)
+    return None
+
+
 class PostgresEvidenceAdmissionPort:
     """Default PostgreSQL EvidenceAdmissionPort reading authoritative tool intents, artifacts, tests, child verifications, and CAMP-G canonical_evidence when present (R17-04)."""
+
+    def __init__(
+        self,
+        *,
+        evidence_store: Any | None = None,
+        keyring: tuple[Mapping[str, bytes], str] | None = None,
+        encryption_keys: Mapping[str, bytes] | None = None,
+        active_key_id: str | None = None,
+        profile: str | None = None,
+    ) -> None:
+        self._evidence_store = evidence_store
+        self._keyring = keyring
+        self._encryption_keys = dict(encryption_keys) if encryption_keys is not None else None
+        self._active_key_id = active_key_id
+        self._profile = profile
 
     def collect(
         self,
@@ -1278,27 +1358,66 @@ class PostgresEvidenceAdmissionPort:
                 run_id=run_id,
                 caller_role="result_verifier",
             )
-            exported = CanonicalEvidenceStore(db=db).export_for_verifier(
-                tenant_id,
-                owner_id=owner_user_id,
-                workspace_id=workspace_id,
-                task_id=task_id,
-                run_id=run_id,
-                authority=verifier_authority,
-            )
+            if self._evidence_store is not None:
+                ev_store = self._evidence_store
+            else:
+                if self._encryption_keys is not None:
+                    enc_keys: Mapping[str, bytes] | None = self._encryption_keys
+                    act_kid: str | None = self._active_key_id
+                elif self._keyring is not None:
+                    enc_keys, act_kid = self._keyring[0], self._keyring[1]
+                else:
+                    loaded_kr = _load_evidence_keyring_from_env(profile=self._profile)
+                    enc_keys = loaded_kr[0] if loaded_kr is not None else None
+                    act_kid = loaded_kr[1] if loaded_kr is not None else None
+                ev_store = CanonicalEvidenceStore(
+                    db=db,
+                    profile=self._profile,
+                    encryption_keys=enc_keys,
+                    active_key_id=act_kid,
+                )
+            try:
+                exported = ev_store.export_for_verifier(
+                    tenant_id,
+                    owner_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    authority=verifier_authority,
+                    include_expired=False,
+                )
+            except Exception as exc:
+                _logger.warning("CanonicalEvidenceStore export/decryption failed (failing closed): %s", exc)
+                exported = {}
+
             for rec in exported.get("evidence") or ():
+                claim_summary = str(rec.get("claimSummary") or "")
+                norm_val = rec.get("normalizedValue")
+                # Fail closed if an encrypted record could not be decrypted
+                if claim_summary.strip() == "[ENCRYPTED]" or (
+                    isinstance(norm_val, Mapping) and norm_val.get("_enc") == "aes-256-gcm-v1"
+                ):
+                    continue
+
                 obs_meta = rec.get("observation") if isinstance(rec.get("observation"), Mapping) else {}
                 prov = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else {}
-                raw_gr = prov.get("goal_revision", prov.get("goalRevision"))
+                has_gr_key = "goal_revision" in prov or "goalRevision" in prov
+                raw_gr = prov["goal_revision"] if "goal_revision" in prov else prov.get("goalRevision")
                 ev_goal_rev: int | None
-                if raw_gr is not None:
+                if has_gr_key and raw_gr is not None:
+                    if isinstance(raw_gr, bool):
+                        continue
                     try:
                         ev_goal_rev = int(raw_gr)
                     except (TypeError, ValueError):
-                        ev_goal_rev = None
+                        continue
+                elif goal_revision == 1:
+                    ev_goal_rev = 1
                 else:
-                    ev_goal_rev = goal_revision
+                    # Do not synthesize goal_revision for goal_revision > 1 when provenance omits it
+                    ev_goal_rev = None
                 valid_until_raw = rec.get("validUntil")
+                retention_until_raw = rec.get("retentionUntil")
                 canonical_evidence.append(
                     CanonicalEvidenceRef(
                         evidence_id=str(rec.get("evidenceId") or ""),
@@ -1310,11 +1429,12 @@ class PostgresEvidenceAdmissionPort:
                         verification_status=str(rec.get("verificationStatus") or "unverified"),
                         revoked=bool(rec.get("revokedAt")),
                         valid_until=str(valid_until_raw) if valid_until_raw is not None else None,
+                        retention_until=str(retention_until_raw) if retention_until_raw is not None else None,
                         source_locator=_format_source_locator(obs_meta.get("locator")),
                         authority_current=run_authority_current,
                         goal_revision=ev_goal_rev,
                         source_artifact_kind=str(obs_meta.get("sourceArtifactKind") or "tool_output"),
-                        summary_text=str(rec.get("claimSummary") or ""),
+                        summary_text=claim_summary,
                     )
                 )
 

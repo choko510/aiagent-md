@@ -4731,7 +4731,11 @@ class PrivacyService:
 
         revoked_memories: list[tuple[str, str, str, int]] = []
         task_rows: list[Row] = []
-        if "pg_memory_records" in targets or "pg_memory_semantic_vectors" in targets:
+        if (
+            "pg_memory_records" in targets
+            or "pg_memory_semantic_vectors" in targets
+            or "pg_camp_a_runtime_state" in targets
+        ):
             task_rows = self._list_subject_tasks(conn, tenant_id, subject_type, subject_id)
 
         if "pg_memory_records" in targets:

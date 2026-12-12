@@ -439,22 +439,25 @@ class CampDBrowserToolExecutor:
             try:
                 with self.db.tx(tenant=tenant_id) as c:
                     lease = c.execute(
-                        "SELECT control_state, agent_paused FROM agent.browser_takeover_leases "
+                        "SELECT control_state FROM agent.browser_takeover_leases "
                         "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL AND expires_at > now() "
-                        "ORDER BY created_at DESC LIMIT 1",
+                        "ORDER BY granted_at DESC, generation DESC LIMIT 1",
                         (tenant_id, session_id),
                     ).fetchone()
-                    if lease is not None and (
-                        str(lease.get("control_state") or "").upper() in ("HUMAN", "PAUSED", "HANDBACK_PENDING")
-                        or bool(lease.get("agent_paused"))
-                    ):
-                        raise ExecutorFailed(
-                            "AGENT_PAUSED_FOR_TAKEOVER: human takeover lease is active; agent browser actions are blocked until handback"
-                        )
+                    if lease is not None:
+                        control_state = str(lease.get("control_state") or "").upper()
+                        if control_state not in ("AGENT", "REVOKED", "CLOSED"):
+                            raise ExecutorFailed(
+                                "AGENT_PAUSED_FOR_TAKEOVER: human takeover lease is active; "
+                                "agent browser actions are blocked until handback"
+                            )
             except ExecutorFailed:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                raise ExecutorFailed(
+                    f"TAKEOVER_AUTHORITY_UNAVAILABLE: failed to verify durable browser takeover lease state "
+                    f"({type(exc).__name__})"
+                ) from exc
 
     def destination(self) -> Destination | None:
         if self._browser is not None:

@@ -1217,6 +1217,13 @@ class ModelGateway:
         chosen_route: Route | None = None
         with self.db.tx() as c:
             try:
+                # Unified lock order (W2-11 P0-1): acquire run_budget advisory lock BEFORE
+                # FOR UPDATE on agent.runs to prevent AB-BA deadlocks with SearchRouter/Vision/Subagent.
+                root_run_id, _, _, _ = self._resolve_run_tree_root(c, req.claim.tenant_id, req.claim.run_id)
+                c.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"run_budget:{req.claim.tenant_id}:{root_run_id}",),
+                )
                 run = control.check_current(c, req.claim, for_update=True)
                 task = c.execute(
                     "SELECT profile_code, workspace_id, (deadline_at IS NOT NULL AND deadline_at <= clock_timestamp()) AS expired"
@@ -1226,7 +1233,18 @@ class ModelGateway:
                 assert task is not None
                 if bool(task.get("expired")):
                     reason = "DEADLINE_EXCEEDED"
-                surface = set(PROFILE_TOOLS.get(task["profile_code"], ())) | INTERNAL_TOOLS
+                from aiagent_domain.tools import get_tool_registry
+
+                tool_registry = get_tool_registry()
+                surface = (
+                    set(PROFILE_TOOLS.get(task["profile_code"], ()))
+                    | {
+                        m.tool_key
+                        for m in tool_registry.discover(profile=task["profile_code"], include_revoked=False)
+                    }
+                    | INTERNAL_TOOLS
+                )
+                surface -= {k for k in surface if tool_registry.is_revoked(k)}
                 if extra_specs and req.stream == "main":
                     surface |= set(extra_specs)
                 if req.stream == "main" and "skill_read" in req.tools:
@@ -1279,15 +1297,32 @@ class ModelGateway:
                         "device_inspect_readonly",
                         "device_action",
                     ):
-                        if cap_tool in req.tools and self._next_wave_tool_allowed(
-                            c, req.claim, str(task["workspace_id"]), cap_tool
+                        if (
+                            cap_tool in req.tools
+                            and not tool_registry.is_revoked(cap_tool)
+                            and self._next_wave_tool_allowed(c, req.claim, str(task["workspace_id"]), cap_tool)
                         ):
                             surface.add(cap_tool)
-                    if "run_sandbox_pipeline" in req.tools:
-                        from aiagent_domain.tools import get_tool_registry
-
-                        if get_tool_registry().resolve("run_sandbox_pipeline", include_revoked=False) is not None:
-                            surface.add("run_sandbox_pipeline")
+                    for req_tool in req.tools:
+                        if req_tool in surface:
+                            continue
+                        spec = TOOLS.get(req_tool)
+                        if spec is None:
+                            continue
+                        reg_manifest = tool_registry.resolve(req_tool, include_revoked=False)
+                        if reg_manifest is None:
+                            continue
+                        if (
+                            spec.executor == "camp_d_browser"
+                            or req_tool in ("canonical_evidence_query", "run_sandbox_pipeline")
+                            or (
+                                req_tool == "artifact_revision"
+                                and self._next_wave_tool_allowed(
+                                    c, req.claim, str(task["workspace_id"]), "generate_artifact"
+                                )
+                            )
+                        ):
+                            surface.add(req_tool)
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"
@@ -2344,7 +2379,7 @@ class ModelGateway:
         rej = self._route_rejection(req, route, msg_chars)
         if rej is not None:
             return rej
-        with self.db.conn() as c:
+        with self.db.tx(tenant=req.claim.tenant_id) as c:
             try:
                 run = control.check_current(c, req.claim)
             except control.ControlError as e:
