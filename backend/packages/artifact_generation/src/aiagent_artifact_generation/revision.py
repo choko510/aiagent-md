@@ -845,21 +845,21 @@ def _apply_pptx_clause(
             slide = merged["slides"][idx]
             changed_here = True
 
-        new_title = _extract_title_change(clause)
-        if new_title and new_title != slide.get("title"):
+        extracted_title = _extract_title_change(clause)
+        if extracted_title and extracted_title != slide.get("title"):
             before = slide.get("title")
-            slide["title"] = new_title
+            slide["title"] = extracted_title
             if scope_id not in target_scope:
                 target_scope.append(scope_id)
-            edit = {
+            title_edit: dict[str, Any] = {
                 "target": scope_id,
                 "operation": "update_slide_title",
                 "classification": "content_edit",
                 "before": before,
-                "after": new_title,
+                "after": extracted_title,
             }
-            change_set.append(edit)
-            applied_edits.append(edit)
+            change_set.append(title_edit)
+            applied_edits.append(title_edit)
             changed_here = True
 
         new_sub = _extract_subtitle_change(clause)
@@ -956,7 +956,7 @@ def _apply_pptx_clause(
             changed_here = True
 
         add_txt = _extract_addition_text(clause)
-        if add_txt and not new_title:
+        if add_txt and not extracted_title:
             bullets = list(slide.get("bullets") or [])
             bullets.append(add_txt)
             slide["bullets"] = bullets
@@ -1139,15 +1139,15 @@ def _apply_docx_or_pdf_patches(
             blocks[start:end] = [*keep_head, *new_paras, *non_para]
             if scope_id not in target_scope:
                 target_scope.append(scope_id)
-            edit = {
+            rep_edit: dict[str, Any] = {
                 "target": scope_id,
                 "operation": "replace_paragraphs",
                 "classification": "content_edit",
                 "before": before_count,
                 "after": len(new_paras),
             }
-            change_set.append(edit)
-            applied_edits.append(edit)
+            change_set.append(rep_edit)
+            applied_edits.append(rep_edit)
         elif patch.get("appendParagraphs") is not None:
             add_paras = [
                 {"kind": "paragraph", "text": str(t)} for t in list(patch["appendParagraphs"]) if str(t).strip()
@@ -1155,15 +1155,15 @@ def _apply_docx_or_pdf_patches(
             blocks[end:end] = add_paras
             if scope_id not in target_scope:
                 target_scope.append(scope_id)
-            edit = {
+            app_edit: dict[str, Any] = {
                 "target": scope_id,
                 "operation": "append_paragraphs",
                 "classification": "content_edit",
                 "before": None,
                 "after": [p["text"] for p in add_paras],
             }
-            change_set.append(edit)
-            applied_edits.append(edit)
+            change_set.append(app_edit)
+            applied_edits.append(app_edit)
         elif patch.get("text") is not None:
             replaced = False
             for j in range(start, end):
@@ -1770,31 +1770,32 @@ def _apply_xlsx_patches_and_instruction(
             before_len = len(sheets[idx].get("rows", []))
             sheets[idx]["rows"] = list(patch["rows"])
             target_scope.append(f"sheet:{sheets[idx]['name']}")
-            edit = {
+            rows_edit: dict[str, Any] = {
                 "target": f"sheet:{sheets[idx]['name']}",
                 "operation": "replace_rows",
                 "classification": "content_edit",
                 "before": before_len,
                 "after": len(sheets[idx]["rows"]),
             }
-            change_set.append(edit)
-            applied_edits.append(edit)
+            change_set.append(rows_edit)
+            applied_edits.append(rows_edit)
         elif patch.get("appendRows") is not None:
             added = list(patch["appendRows"])
             sheets[idx]["rows"] = [*list(sheets[idx].get("rows", [])), *added]
             target_scope.append(f"sheet:{sheets[idx]['name']}")
-            edit = {
+            add_rows_edit: dict[str, Any] = {
                 "target": f"sheet:{sheets[idx]['name']}",
                 "operation": "append_rows",
                 "classification": "content_edit",
                 "before": None,
                 "after": len(added),
             }
-            change_set.append(edit)
-            applied_edits.append(edit)
+            change_set.append(add_rows_edit)
+            applied_edits.append(add_rows_edit)
 
     for cell_patch in revision.cellUpdates:
-        val = cell_patch.value.model_dump(mode="json") if hasattr(cell_patch.value, "model_dump") else cell_patch.value
+        dump_fn = getattr(cell_patch.value, "model_dump", None)
+        val = dump_fn(mode="json") if callable(dump_fn) else cell_patch.value
         _apply_xlsx_cell_update(sheets, cell_patch.sheet, cell_patch.cell, val, target_scope, change_set, applied_edits)
 
     instruction = (revision.instruction or "").strip()

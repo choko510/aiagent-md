@@ -214,7 +214,9 @@ def assess_image_quality(data: bytes, info: ImageInfo) -> dict[str, Any]:
             stat = ImageStat.Stat(gray)
             contrast_stddev = round(float(stat.stddev[0]), 4)
             lo, hi = gray.getextrema()
-            dynamic_range = int(hi) - int(lo)
+            lo_val = lo[0] if isinstance(lo, tuple) else lo
+            hi_val = hi[0] if isinstance(hi, tuple) else hi
+            dynamic_range = int(hi_val) - int(lo_val)
 
             if contrast_stddev < BLANK_CONTRAST_STDDEV_THRESHOLD or dynamic_range <= 2:
                 is_blank = True

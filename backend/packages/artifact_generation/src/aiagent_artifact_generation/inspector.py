@@ -524,7 +524,7 @@ def _detect_cjk_garbling(
 def _analyze_pil_image_metrics(img: Image.Image, *, page_label: str) -> tuple[dict[str, Any], list[InspectionDefectV1]]:
     gray = img.convert("L")
     width, height = gray.size
-    raw_pixels = list(gray.get_flattened_data()) if hasattr(gray, "get_flattened_data") else list(gray.getdata())
+    raw_pixels: list[int] = list(gray.tobytes())
     total = max(1, len(raw_pixels))
     white_count = sum(1 for px in raw_pixels if px >= 245)
     whitespace_ratio = white_count / total
@@ -987,8 +987,8 @@ def _inspect_xlsx(raw: bytes, plan: XlsxPlanV1, *, font_status: str, warnings: l
                     ("categoriesRange", c_spec.categoriesRange),
                     ("valuesRange", c_spec.valuesRange),
                 ):
-                    rm = _SIMPLE_RANGE_RE.fullmatch(rng_str.strip())
-                    if rm is None:
+                    rng_match = _SIMPLE_RANGE_RE.fullmatch(rng_str.strip())
+                    if rng_match is None:
                         defects.append(
                             InspectionDefectV1(
                                 code="INVALID_CHART_REF",
@@ -1307,7 +1307,7 @@ def _inspect_pdf(raw: bytes, plan: PdfPlanV1, *, font_status: str, warnings: lis
     verifier = "pdf-raw-stream-check"
 
     try:
-        from pypdf import PdfReader
+        from pypdf import PdfReader  # type: ignore[import-not-found]
 
         reader = PdfReader(io.BytesIO(raw))
         page_count = len(reader.pages)

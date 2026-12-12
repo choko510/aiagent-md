@@ -183,7 +183,7 @@ def _collect_plan_fidelity_tokens(
     elif fmt == "xlsx":
         for sheet in plan.get("sheets", []):
             for row in sheet.get("rows") or []:
-                row_strs: list[str] = []
+                row_strs = []
                 for cell in row:
                     if isinstance(cell, dict):
                         if cell.get("kind") == "formula":

@@ -496,7 +496,7 @@ class MultimodalService:
             and getattr(self.evidence_store, "_db", None) is store_db
         )
 
-        if shared_pg:
+        if shared_pg and store_db is not None:
             from psycopg.types.json import Jsonb
 
             with store_db.tx(principal.tenant_id) as c:
@@ -1333,10 +1333,10 @@ def _build_canonical_projection_items(
     """Deterministically build CanonicalObservationV1 and CanonicalEvidenceV1 records with confidentiality parity."""
     source_kind = "audio_video" if artifact.detected_format in AUDIO_VIDEO_FORMATS else "mmi_artifact"
     parser_version = document.parser_revision or "aiagent-multimodal/1.0.0"
-    ocr_meta = document.metadata.get("ocr") if isinstance(document.metadata.get("ocr"), dict) else {}
-    quality_report = (
-        document.metadata.get("qualityReport") if isinstance(document.metadata.get("qualityReport"), dict) else {}
-    )
+    raw_ocr = document.metadata.get("ocr")
+    ocr_meta: dict[str, Any] = raw_ocr if isinstance(raw_ocr, dict) else {}
+    raw_qr = document.metadata.get("qualityReport")
+    quality_report: dict[str, Any] = raw_qr if isinstance(raw_qr, dict) else {}
     quality_warnings = tuple(str(w) for w in (quality_report.get("warnings") or ()))
     now_iso = _now()
     confidential = bool(artifact.metadata_encrypted or (blobs is not None and blobs.encrypted_at_rest))

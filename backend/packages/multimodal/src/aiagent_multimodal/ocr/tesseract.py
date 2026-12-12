@@ -16,6 +16,7 @@ import subprocess
 import time
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from .base import OcrRegion, OcrResult
 
@@ -88,6 +89,7 @@ def _transpose_and_strip_exif(image: bytes, orientation: int) -> tuple[bytes, in
             if orientation != 1:
                 # Apply EXIF transpose based on the detected orientation even if container EXIF differs.
                 exif = raw_img.getexif()
+                upright: Any
                 if exif.get(0x0112) == orientation:
                     upright = ImageOps.exif_transpose(raw_img)
                 else:

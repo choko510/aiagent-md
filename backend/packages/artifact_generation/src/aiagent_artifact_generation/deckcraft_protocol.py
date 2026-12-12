@@ -787,13 +787,13 @@ def _decode_render_slide_png(result: dict[str, Any], fallback_path: Path) -> byt
     if isinstance(content_items, list):
         for item in content_items:
             if isinstance(item, dict) and item.get("type") == "image" and isinstance(item.get("data"), str):
-                raw: bytes | None = None
+                decoded_raw: bytes | None = None
                 try:
-                    raw = base64.b64decode(item["data"], validate=True)
+                    decoded_raw = base64.b64decode(item["data"], validate=True)
                 except (ValueError, TypeError):
-                    raw = None
-                if raw is not None and raw.startswith(_PNG_MAGIC):
-                    return raw
+                    decoded_raw = None
+                if decoded_raw is not None and decoded_raw.startswith(_PNG_MAGIC):
+                    return decoded_raw
     if isinstance(result.get("pngBase64"), str):
         try:
             raw = base64.b64decode(result["pngBase64"], validate=True)
