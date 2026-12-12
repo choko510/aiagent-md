@@ -17,6 +17,7 @@ from aiagent_core.evidence import (
     CanonicalEvidenceStore,
     CanonicalEvidenceV1,
     CanonicalObservationV1,
+    EvidenceAuthorityScope,
 )
 from aiagent_gateways.executors import ExecutorFailed
 from aiagent_gateways.multimodal_executor import MultimodalToolExecutor
@@ -145,8 +146,22 @@ def test_r7_canonical_evidence_store_lifecycle_contradictions_and_revocation() -
         locator_json={"selector": "#price"},
         confidence=0.85,
     )
-    store.record_observation(obs1)
-    store.record_observation(obs2)
+    auth1 = EvidenceAuthorityScope(
+        tenant_id=tenant,
+        owner_id=owner,
+        workspace_id=workspace,
+        source_artifact_id="art_1",
+        caller_role="multimodal_service",
+    )
+    auth2 = EvidenceAuthorityScope(
+        tenant_id=tenant,
+        owner_id=owner,
+        workspace_id=workspace,
+        source_artifact_id="art_2",
+        caller_role="web_extraction",
+    )
+    store.record_observation(obs1, authority=auth1)
+    store.record_observation(obs2, authority=auth2)
 
     ev1 = CanonicalEvidenceV1(
         evidence_id="evd_1",
@@ -174,8 +189,8 @@ def test_r7_canonical_evidence_store_lifecycle_contradictions_and_revocation() -
         verification_status="unverified",
         confidence=0.85,
     )
-    store.record_evidence(ev1, verifier_authority="test_verifier")
-    store.record_evidence(ev2)
+    store.record_evidence(ev1, authority=auth1, verifier_authority="camp_a:result_verifier")
+    store.record_evidence(ev2, authority=auth2)
 
     # Tenant isolation check
     assert store.query_evidence_by_claim(other_tenant, "product.alpha.price") == []
@@ -225,7 +240,7 @@ def test_r7_canonical_evidence_store_lifecycle_contradictions_and_revocation() -
         claim_summary="Corroborates 12,800 JPY",
         normalized_value={"amount": "12800", "currency": "JPY"},
         verification_status="verified",
-        verifier_authority="test_verifier",
+        verifier_authority="camp_a:result_verifier",
     )
     assert ext_ev is not None
     store.link_claim_relation(

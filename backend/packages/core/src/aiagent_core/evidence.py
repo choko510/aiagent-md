@@ -12,6 +12,7 @@ Provides:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -22,6 +23,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Final
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 SOURCE_ARTIFACT_KINDS: Final[frozenset[str]] = frozenset(
     {
@@ -150,13 +153,48 @@ def _ensure_json_list(value: Any) -> tuple[str, ...]:
     return ()
 
 
+EVIDENCE_CALLER_ROLES: Final[frozenset[str]] = frozenset(
+    {
+        "multimodal_service",
+        "artifact_generation_service",
+        "web_extraction",
+        "camp_a_result_verifier",
+        "privacy_lifecycle",
+        "admin_retention_worker",
+    }
+)
+
+EVIDENCE_WRITE_ROLES: Final[frozenset[str]] = frozenset(
+    {
+        "multimodal_service",
+        "artifact_generation_service",
+        "web_extraction",
+        "camp_a_result_verifier",
+    }
+)
+
+TRUSTED_VERIFIER_AUTHORITIES: Final[frozenset[str]] = frozenset(
+    {
+        "camp_a:result_verifier",
+        "multimodal:deterministic_anchor",
+        "artifact_gen:inspector",
+        "web_extraction:deterministic_anchor",
+        "system:reanchor_verifier",
+        "mmi_local_anchored",
+        "mmi_local_verifier",
+    }
+)
+
+
 def _is_trusted_verifier_authority(verifier_authority: str | None) -> bool:
-    return isinstance(verifier_authority, str) and bool(verifier_authority.strip())
+    if not isinstance(verifier_authority, str):
+        return False
+    return verifier_authority.strip() in TRUSTED_VERIFIER_AUTHORITIES
 
 
 @dataclass(frozen=True, slots=True)
 class EvidenceAuthorityScope:
-    """Explicit authority context enforced across CanonicalEvidenceStore operations."""
+    """Explicit authority context enforced across CanonicalEvidenceStore operations (R17-05)."""
 
     tenant_id: str
     owner_id: str | None = None
@@ -165,6 +203,14 @@ class EvidenceAuthorityScope:
     task_id: str | None = None
     run_id: str | None = None
     verifier_authority: str | None = None
+    caller_role: str = "multimodal_service"
+    revoked: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tenant_id, str) or not self.tenant_id.strip():
+            raise EvidenceAuthorityError("EvidenceAuthorityScope requires non-empty tenant_id")
+        if self.caller_role not in EVIDENCE_CALLER_ROLES:
+            raise EvidenceAuthorityError(f"unsupported evidence caller_role: {self.caller_role!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,12 +551,18 @@ def _check_write_authority(
     authority: EvidenceAuthorityScope | None,
 ) -> None:
     if authority is None:
-        return
+        raise EvidenceAuthorityError("explicit EvidenceAuthorityScope is required for canonical evidence writes")
+    if authority.revoked:
+        raise EvidenceAuthorityError("revoked authority cannot write canonical evidence")
+    if authority.caller_role not in EVIDENCE_WRITE_ROLES:
+        raise EvidenceAuthorityError(
+            f"caller_role {authority.caller_role!r} is not permitted to write canonical evidence"
+        )
     if record.tenant_id != authority.tenant_id:
         raise EvidenceAuthorityError("tenant_id does not match caller authority")
-    if authority.owner_id is not None and record.owner_id != authority.owner_id:
+    if not authority.owner_id or record.owner_id != authority.owner_id:
         raise EvidenceAuthorityError("owner_id does not match caller authority")
-    if authority.workspace_id is not None and record.workspace_id != authority.workspace_id:
+    if not authority.workspace_id or record.workspace_id != authority.workspace_id:
         raise EvidenceAuthorityError("workspace_id does not match caller authority")
     if authority.source_artifact_id is not None and record.source_artifact_id != authority.source_artifact_id:
         raise EvidenceAuthorityError("source_artifact_id does not match caller authority")
@@ -597,6 +649,8 @@ class CanonicalEvidenceStore:
         db: Any = None,
         conn: Any = None,
         profile: str | None = None,
+        encryption_keys: Mapping[str, bytes] | None = None,
+        active_key_id: str | None = None,
     ) -> None:
         if db is not None and conn is not None:
             raise ValueError("specify at most one of db or conn")
@@ -616,6 +670,107 @@ class CanonicalEvidenceStore:
         self._evidence: dict[tuple[str, str], CanonicalEvidenceV1] = {}
         self._edges: dict[tuple[str, str], EvidenceClaimEdgeV1] = {}
         self._projections: dict[tuple[str, str], CanonicalProjectionStateV1] = {}
+        self._encryption_keys: dict[str, bytes] = {}
+        self._active_key_id: str | None = None
+        if encryption_keys:
+            for kid, key in encryption_keys.items():
+                if not isinstance(kid, str) or not kid.strip():
+                    raise EvidenceConfigurationError("encryption key id must be non-empty")
+                if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
+                    raise EvidenceConfigurationError(f"encryption key {kid!r} must be 32 bytes for AES-256-GCM")
+                self._encryption_keys[kid.strip()] = bytes(key)
+            eff_kid = (
+                active_key_id.strip()
+                if isinstance(active_key_id, str) and active_key_id.strip()
+                else next(iter(self._encryption_keys))
+            )
+            if eff_kid not in self._encryption_keys:
+                raise EvidenceConfigurationError(f"active_key_id {eff_kid!r} not found in encryption_keys")
+            self._active_key_id = eff_kid
+
+    @property
+    def encryption_enabled(self) -> bool:
+        return bool(self._encryption_keys and self._active_key_id)
+
+    def rotate_encryption_key(self, new_key_id: str, new_key: bytes) -> None:
+        """Register a new active AES-256-GCM key while retaining prior keys for authorized decryption."""
+        if not isinstance(new_key_id, str) or not new_key_id.strip():
+            raise EvidenceConfigurationError("new_key_id must be non-empty")
+        if not isinstance(new_key, (bytes, bytearray)) or len(new_key) != 32:
+            raise EvidenceConfigurationError("new_key must be 32 bytes for AES-256-GCM")
+        with self._lock:
+            self._encryption_keys[new_key_id.strip()] = bytes(new_key)
+            self._active_key_id = new_key_id.strip()
+
+    def _should_encrypt_record(self, record: CanonicalObservationV1 | CanonicalEvidenceV1) -> bool:
+        if not self.encryption_enabled:
+            return False
+        return not (record.access_authority == "public" and not record.provenance_json.get("encryptedSource"))
+
+    def _seal_envelope(self, plaintext_obj: Mapping[str, Any], *, aad: bytes) -> dict[str, Any]:
+        assert self._active_key_id is not None
+        key = self._encryption_keys[self._active_key_id]
+        nonce = os.urandom(12)
+        raw = json.dumps(dict(plaintext_obj), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ct = AESGCM(key).encrypt(nonce, raw, aad)
+        return {
+            "_enc": "aes-256-gcm-v1",
+            "kid": self._active_key_id,
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ct": base64.b64encode(ct).decode("ascii"),
+        }
+
+    def _open_envelope(self, stored: Mapping[str, Any], *, aad: bytes) -> dict[str, Any]:
+        if stored.get("_enc") != "aes-256-gcm-v1":
+            return dict(stored)
+        kid = str(stored.get("kid") or "")
+        key = self._encryption_keys.get(kid)
+        if key is None:
+            raise EvidenceAuthorityError(f"encryption key {kid!r} unavailable for authorized decryption")
+        nonce = base64.b64decode(str(stored["nonce"]).encode("ascii"))
+        ct = base64.b64decode(str(stored["ct"]).encode("ascii"))
+        raw = AESGCM(key).decrypt(nonce, ct, aad)
+        parsed = json.loads(raw.decode("utf-8"))
+        return dict(parsed) if isinstance(parsed, dict) else {}
+
+    def _obs_aad(self, obs: CanonicalObservationV1) -> bytes:
+        return f"obs:{obs.tenant_id}:{obs.owner_id}:{obs.workspace_id}:{obs.observation_id}:{obs.source_artifact_id}".encode()
+
+    def _ev_aad(self, ev: CanonicalEvidenceV1) -> bytes:
+        return f"ev:{ev.tenant_id}:{ev.owner_id}:{ev.workspace_id}:{ev.evidence_id}:{ev.source_artifact_id}".encode()
+
+    def _protect_observation(self, obs: CanonicalObservationV1) -> CanonicalObservationV1:
+        if not self._should_encrypt_record(obs):
+            return obs
+        if obs.payload_json.get("_enc") == "aes-256-gcm-v1":
+            return obs
+        return replace(obs, payload_json=self._seal_envelope(obs.payload_json, aad=self._obs_aad(obs)))
+
+    def _unprotect_observation(self, obs: CanonicalObservationV1) -> CanonicalObservationV1:
+        if obs.payload_json.get("_enc") != "aes-256-gcm-v1":
+            return obs
+        return replace(obs, payload_json=self._open_envelope(obs.payload_json, aad=self._obs_aad(obs)))
+
+    def _protect_evidence(self, ev: CanonicalEvidenceV1) -> CanonicalEvidenceV1:
+        if not self._should_encrypt_record(ev):
+            return ev
+        if ev.normalized_value_json.get("_enc") == "aes-256-gcm-v1":
+            return ev
+        sealed = self._seal_envelope(
+            {"claim_summary": ev.claim_summary, "normalized_value": dict(ev.normalized_value_json)},
+            aad=self._ev_aad(ev),
+        )
+        return replace(ev, claim_summary="[ENCRYPTED]", normalized_value_json=sealed)
+
+    def _unprotect_evidence(self, ev: CanonicalEvidenceV1) -> CanonicalEvidenceV1:
+        if ev.normalized_value_json.get("_enc") != "aes-256-gcm-v1":
+            return ev
+        plain = self._open_envelope(ev.normalized_value_json, aad=self._ev_aad(ev))
+        return replace(
+            ev,
+            claim_summary=str(plain.get("claim_summary", "")),
+            normalized_value_json=dict(plain.get("normalized_value") or {}),
+        )
 
     @property
     def is_postgres(self) -> bool:
@@ -644,12 +799,13 @@ class CanonicalEvidenceStore:
         conn: Any = None,
     ) -> CanonicalObservationV1:
         _check_write_authority(obs, authority)
+        stored_obs = self._protect_observation(obs)
         if not self.is_postgres and conn is None:
             with self._lock:
                 existing = self._observations.get((obs.tenant_id, obs.observation_id))
                 if existing is not None:
                     _validate_observation_upsert(existing, obs)
-                self._observations[(obs.tenant_id, obs.observation_id)] = obs
+                self._observations[(obs.tenant_id, obs.observation_id)] = stored_obs
                 return obs
         with self._pg(obs.tenant_id, conn=conn) as c:
             existing_row = c.execute(
@@ -713,7 +869,7 @@ class CanonicalEvidenceStore:
                     obs.content_hash,
                     obs.parser_version,
                     obs.observation_type,
-                    json.dumps(dict(obs.payload_json), ensure_ascii=False),
+                    json.dumps(dict(stored_obs.payload_json), ensure_ascii=False),
                     json.dumps(dict(obs.locator_json), ensure_ascii=False),
                     float(obs.confidence),
                     json.dumps(list(obs.quality_flags_json), ensure_ascii=False),
@@ -735,7 +891,23 @@ class CanonicalEvidenceStore:
             ).fetchone()
             if row is None:
                 raise EvidenceImmutabilityError("observation upsert rejected by immutability/authority guard")
-            return CanonicalObservationV1.from_row(row)
+            return self._unprotect_observation(CanonicalObservationV1.from_row(row))
+
+    def _validate_decrypt_authority(
+        self,
+        tenant_id: str,
+        authority: EvidenceAuthorityScope | None,
+    ) -> None:
+        if authority is None:
+            raise EvidenceAuthorityError("decrypting confidential evidence requires an explicit EvidenceAuthorityScope")
+        if authority.revoked:
+            raise EvidenceAuthorityError("revoked authority cannot decrypt confidential evidence")
+        if authority.tenant_id != tenant_id:
+            raise EvidenceAuthorityError("tenant_id mismatch for evidence decryption")
+        if authority.caller_role not in {"privacy_lifecycle", "admin_retention_worker", "result_verifier"}:
+            raise EvidenceAuthorityError(
+                f"caller_role {authority.caller_role!r} is not authorized to decrypt confidential evidence"
+            )
 
     def get_observation(
         self,
@@ -747,8 +919,12 @@ class CanonicalEvidenceStore:
         source_artifact_id: str | None = None,
         task_id: str | None = None,
         run_id: str | None = None,
+        authority: EvidenceAuthorityScope | None = None,
+        decrypt: bool = False,
         conn: Any = None,
     ) -> CanonicalObservationV1 | None:
+        if decrypt:
+            self._validate_decrypt_authority(tenant_id, authority)
         if not self.is_postgres and conn is None:
             with self._lock:
                 obs = self._observations.get((tenant_id, observation_id))
@@ -761,7 +937,7 @@ class CanonicalEvidenceStore:
                     run_id=run_id,
                 ):
                     return None
-                return obs
+                return self._unprotect_observation(obs) if (decrypt and self.encryption_enabled) else obs
         clauses = ["tenant_id=%s", "observation_id=%s"]
         params: list[Any] = [tenant_id, observation_id]
         if owner_id is not None:
@@ -782,7 +958,10 @@ class CanonicalEvidenceStore:
         sql = f"SELECT * FROM agent.canonical_observations WHERE {' AND '.join(clauses)}"
         with self._pg(tenant_id, conn=conn) as c:
             row = c.execute(sql, params).fetchone()
-            return CanonicalObservationV1.from_row(row) if row is not None else None
+            if row is None:
+                return None
+            rec = CanonicalObservationV1.from_row(row)
+            return self._unprotect_observation(rec) if (decrypt and self.encryption_enabled) else rec
 
     def list_observations_by_artifact(
         self,
@@ -848,6 +1027,7 @@ class CanonicalEvidenceStore:
         if ev.verification_status == "verified" and not _is_trusted_verifier_authority(eff_verifier):
             raise EvidenceAuthorityError("writing verified evidence requires explicit non-empty verifier_authority")
 
+        stored_ev = self._protect_evidence(ev)
         if not self.is_postgres and conn is None:
             with self._lock:
                 obs = self._observations.get((ev.tenant_id, ev.observation_id))
@@ -864,7 +1044,7 @@ class CanonicalEvidenceStore:
                 existing = self._evidence.get((ev.tenant_id, ev.evidence_id))
                 if existing is not None:
                     _validate_evidence_upsert(existing, ev, verifier_authority=eff_verifier)
-                self._evidence[(ev.tenant_id, ev.evidence_id)] = ev
+                self._evidence[(ev.tenant_id, ev.evidence_id)] = stored_ev
                 return ev
         with self._pg(ev.tenant_id, conn=conn) as c:
             obs_row = c.execute(
@@ -943,8 +1123,8 @@ class CanonicalEvidenceStore:
                     ev.observation_id,
                     ev.source_artifact_id,
                     ev.claim_key,
-                    ev.claim_summary,
-                    json.dumps(dict(ev.normalized_value_json), ensure_ascii=False),
+                    stored_ev.claim_summary,
+                    json.dumps(dict(stored_ev.normalized_value_json), ensure_ascii=False),
                     ev.verification_status,
                     float(ev.confidence),
                     json.dumps(dict(ev.provenance_json), ensure_ascii=False),
@@ -963,7 +1143,7 @@ class CanonicalEvidenceStore:
             ).fetchone()
             if row is None:
                 raise EvidenceImmutabilityError("evidence upsert rejected by immutability/authority guard")
-            return CanonicalEvidenceV1.from_row(row)
+            return self._unprotect_evidence(CanonicalEvidenceV1.from_row(row))
 
     def get_evidence(
         self,
@@ -975,8 +1155,12 @@ class CanonicalEvidenceStore:
         source_artifact_id: str | None = None,
         task_id: str | None = None,
         run_id: str | None = None,
+        authority: EvidenceAuthorityScope | None = None,
+        decrypt: bool = False,
         conn: Any = None,
     ) -> CanonicalEvidenceV1 | None:
+        if decrypt:
+            self._validate_decrypt_authority(tenant_id, authority)
         if not self.is_postgres and conn is None:
             with self._lock:
                 ev = self._evidence.get((tenant_id, evidence_id))
@@ -989,7 +1173,7 @@ class CanonicalEvidenceStore:
                     run_id=run_id,
                 ):
                     return None
-                return ev
+                return self._unprotect_evidence(ev) if (decrypt and self.encryption_enabled) else ev
         clauses = ["tenant_id=%s", "evidence_id=%s"]
         params: list[Any] = [tenant_id, evidence_id]
         if owner_id is not None:
@@ -1010,7 +1194,10 @@ class CanonicalEvidenceStore:
         sql = f"SELECT * FROM agent.canonical_evidence WHERE {' AND '.join(clauses)}"
         with self._pg(tenant_id, conn=conn) as c:
             row = c.execute(sql, params).fetchone()
-            return CanonicalEvidenceV1.from_row(row) if row is not None else None
+            if row is None:
+                return None
+            rec = CanonicalEvidenceV1.from_row(row)
+            return self._unprotect_evidence(rec) if (decrypt and self.encryption_enabled) else rec
 
     def query_evidence_by_artifact(
         self,
@@ -1365,7 +1552,8 @@ class CanonicalEvidenceStore:
         active = [e for e in items if e.verification_status not in {"revoked", "superseded"}]
         active_by_id = {e.evidence_id: e for e in active}
         by_claim: dict[str, list[CanonicalEvidenceV1]] = {}
-        for ev in active:
+        for raw_ev in active:
+            ev = self._unprotect_evidence(raw_ev) if self.encryption_enabled else raw_ev
             by_claim.setdefault(ev.claim_key, []).append(ev)
 
         edges = self.list_claim_edges(
@@ -1810,8 +1998,33 @@ class CanonicalEvidenceStore:
         workspace_id: str | None = None,
         task_id: str | None = None,
         run_id: str | None = None,
+        authority: EvidenceAuthorityScope | None = None,
     ) -> dict[str, Any]:
         """Export active canonical evidence + observation provenance for CAMP-A ResultVerifier."""
+        if authority is None and self._profile == "production":
+            raise EvidenceAuthorityError(
+                "export_for_verifier requires an explicit EvidenceAuthorityScope in production"
+            )
+        if authority is not None:
+            if authority.revoked:
+                raise EvidenceAuthorityError("revoked authority cannot export canonical evidence")
+            if authority.caller_role not in EVIDENCE_CALLER_ROLES:
+                raise EvidenceAuthorityError(f"unauthorized caller_role {authority.caller_role!r} for verifier export")
+            if authority.tenant_id != tenant_id:
+                raise EvidenceAuthorityError("tenant_id mismatch for verifier export")
+            if authority.owner_id is not None and owner_id is not None and authority.owner_id != owner_id:
+                raise EvidenceAuthorityError("owner_id mismatch for verifier export")
+            if (
+                authority.workspace_id is not None
+                and workspace_id is not None
+                and authority.workspace_id != workspace_id
+            ):
+                raise EvidenceAuthorityError("workspace_id mismatch for verifier export")
+            owner_id = owner_id or authority.owner_id
+            workspace_id = workspace_id or authority.workspace_id
+            source_artifact_id = source_artifact_id or authority.source_artifact_id
+            task_id = task_id or authority.task_id
+            run_id = run_id or authority.run_id
         if claim_key is not None:
             evidence_list = self.query_evidence_by_claim(
                 tenant_id,
@@ -1907,6 +2120,59 @@ class CanonicalEvidenceStore:
             "contradictions": contradictions,
         }
 
+    def export_for_dsar(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        *,
+        authority: EvidenceAuthorityScope,
+    ) -> dict[str, Any]:
+        """Authorized DSAR export that decrypts owner-scoped observations and evidence."""
+        if authority.caller_role not in {"privacy_lifecycle", "admin_retention_worker"}:
+            raise EvidenceAuthorityError("DSAR export requires privacy_lifecycle or admin_retention_worker role")
+        if authority.revoked or authority.tenant_id != tenant_id or authority.owner_id != owner_id:
+            raise EvidenceAuthorityError("DSAR export requires non-revoked matching tenant/owner authority")
+        if authority.workspace_id is not None and authority.workspace_id != workspace_id:
+            raise EvidenceAuthorityError("DSAR export workspace_id mismatch")
+        if not self.is_postgres:
+            with self._lock:
+                obs_list = [
+                    self._unprotect_observation(o).to_dict()
+                    for o in self._observations.values()
+                    if o.tenant_id == tenant_id and o.owner_id == owner_id and o.workspace_id == workspace_id
+                ]
+                ev_list = [
+                    self._unprotect_evidence(e).to_dict()
+                    for e in self._evidence.values()
+                    if e.tenant_id == tenant_id and e.owner_id == owner_id and e.workspace_id == workspace_id
+                ]
+                return {
+                    "tenantId": tenant_id,
+                    "ownerId": owner_id,
+                    "workspaceId": workspace_id,
+                    "observations": obs_list,
+                    "evidence": ev_list,
+                }
+        with self._pg(tenant_id) as c:
+            obs_rows = c.execute(
+                "SELECT * FROM agent.canonical_observations WHERE tenant_id=%s AND owner_id=%s AND workspace_id=%s ORDER BY created_at ASC",
+                (tenant_id, owner_id, workspace_id),
+            ).fetchall()
+            ev_rows = c.execute(
+                "SELECT * FROM agent.canonical_evidence WHERE tenant_id=%s AND owner_id=%s AND workspace_id=%s ORDER BY created_at ASC",
+                (tenant_id, owner_id, workspace_id),
+            ).fetchall()
+            obs_list = [self._unprotect_observation(CanonicalObservationV1.from_row(r)).to_dict() for r in obs_rows]
+            ev_list = [self._unprotect_evidence(CanonicalEvidenceV1.from_row(r)).to_dict() for r in ev_rows]
+            return {
+                "tenantId": tenant_id,
+                "ownerId": owner_id,
+                "workspaceId": workspace_id,
+                "observations": obs_list,
+                "evidence": ev_list,
+            }
+
     def ingest_external_observation(
         self,
         tenant_id: str,
@@ -1965,7 +2231,17 @@ class CanonicalEvidenceStore:
             task_id=task_id,
             run_id=run_id,
         )
-        saved_obs = self.record_observation(obs)
+        ext_authority = EvidenceAuthorityScope(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            source_artifact_id=source_artifact_id,
+            task_id=task_id,
+            run_id=run_id,
+            verifier_authority=verifier_authority,
+            caller_role="web_extraction" if source_artifact_kind == "web_extraction" else "multimodal_service",
+        )
+        saved_obs = self.record_observation(obs, authority=ext_authority)
         if not claim_key:
             return saved_obs, None
         ev = CanonicalEvidenceV1(
@@ -1989,15 +2265,18 @@ class CanonicalEvidenceStore:
             task_id=task_id,
             run_id=run_id,
         )
-        saved_ev = self.record_evidence(ev, verifier_authority=verifier_authority)
+        saved_ev = self.record_evidence(ev, authority=ext_authority, verifier_authority=verifier_authority)
         return saved_obs, saved_ev
 
 
 __all__ = [
     "CLAIM_RELATIONS",
+    "EVIDENCE_CALLER_ROLES",
+    "EVIDENCE_WRITE_ROLES",
     "OBSERVATION_TYPES",
     "PROJECTION_STATES",
     "SOURCE_ARTIFACT_KINDS",
+    "TRUSTED_VERIFIER_AUTHORITIES",
     "VERIFICATION_STATUSES",
     "CanonicalEvidenceStore",
     "CanonicalEvidenceV1",

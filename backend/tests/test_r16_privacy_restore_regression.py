@@ -42,6 +42,7 @@ from aiagent_core.evidence import (
     CanonicalEvidenceV1,
     CanonicalObservationV1,
     CanonicalProjectionStateV1,
+    EvidenceAuthorityScope,
 )
 from aiagent_core.privacy import (
     PRIVACY_DATA_INVENTORY,
@@ -128,6 +129,13 @@ def _seed_canonical_bundle(
     ts_iso = (created_at or datetime.now(UTC)).isoformat()
     claim_key = f"r16.claim.{label}.{uuid.uuid4().hex[:6]}"
     secret_str = "sk-liveSecretR16Token9876543210abcd" if embed_secret else f"clean-{label}"
+    seed_auth = EvidenceAuthorityScope(
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        workspace_id=workspace_id,
+        source_artifact_id=art_id,
+        caller_role="multimodal_service",
+    )
 
     obs1 = store.record_observation(
         CanonicalObservationV1(
@@ -145,7 +153,8 @@ def _seed_canonical_bundle(
             confidence=0.96,
             observed_at=ts_iso,
             created_at=ts_iso,
-        )
+        ),
+        authority=seed_auth,
     )
     obs2 = store.record_observation(
         CanonicalObservationV1(
@@ -163,7 +172,8 @@ def _seed_canonical_bundle(
             confidence=0.92,
             observed_at=ts_iso,
             created_at=ts_iso,
-        )
+        ),
+        authority=seed_auth,
     )
     ev1 = store.record_evidence(
         CanonicalEvidenceV1(
@@ -181,7 +191,8 @@ def _seed_canonical_bundle(
             observed_at=ts_iso,
             created_at=ts_iso,
         ),
-        verifier_authority="test_verifier",
+        authority=seed_auth,
+        verifier_authority="camp_a:result_verifier",
     )
     ev2 = store.record_evidence(
         CanonicalEvidenceV1(
@@ -199,7 +210,8 @@ def _seed_canonical_bundle(
             observed_at=ts_iso,
             created_at=ts_iso,
         ),
-        verifier_authority="test_verifier",
+        authority=seed_auth,
+        verifier_authority="camp_a:result_verifier",
     )
     edge = store.link_claim_relation(
         tenant_id,

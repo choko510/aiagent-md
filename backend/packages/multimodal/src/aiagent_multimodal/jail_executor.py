@@ -102,6 +102,66 @@ def _probe_landlock_enforced() -> bool:
     return False
 
 
+def _probe_no_new_privileges() -> bool:
+    """Probe actual Linux NoNewPrivs flag from /proc/self/status."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("NoNewPrivs:"):
+                return int(line.split(":", 1)[1].strip()) == 1
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _probe_os_network_isolated() -> bool:
+    """Probe real Linux network namespace isolation (only loopback routes/interfaces exist).
+
+    Python socket monkeypatching is NOT OS-level network isolation for native binaries
+    (such as Tesseract, pdftoppm, or LibreOffice). This probe checks kernel interfaces,
+    IPv4 routes, and IPv6 routes.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        devs = Path("/proc/self/net/dev").read_text(encoding="utf-8").splitlines()
+        for line in devs[2:]:
+            if ":" not in line:
+                continue
+            iface = line.split(":", 1)[0].strip()
+            if iface and iface != "lo":
+                return False
+        routes = Path("/proc/self/net/route").read_text(encoding="utf-8").splitlines()
+        non_lo_v4 = [line.split()[0] for line in routes[1:] if line.strip() and line.split()[0] != "lo"]
+        if non_lo_v4:
+            return False
+        v6_path = Path("/proc/self/net/ipv6_route")
+        if v6_path.exists():
+            for line in v6_path.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 10 and parts[9] != "lo":
+                    return False
+        return True
+    except OSError:
+        return False
+
+
+def _apply_pr_set_no_new_privs() -> bool:
+    """Set PR_SET_NO_NEW_PRIVS on Linux so child & execve'd native binaries cannot gain privileges."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        # PR_SET_NO_NEW_PRIVS = 38
+        rc = libc.prctl(38, 1, 0, 0, 0)
+        return bool(rc == 0)
+    except Exception:
+        return False
+
+
 class SubprocessJailParserExecutor:
     """Runs parsing in a short-lived, scrubbed child process with network blocking, RLIMITs, and hard kill."""
 
@@ -134,13 +194,29 @@ class SubprocessJailParserExecutor:
                         raw_att = p.read_text(encoding="utf-8").strip()
                 except OSError:
                     raw_att = ""
+        if not self.block_network or self._cmd_override is not None:
+            return False
+        other_id = os.environ.get("AIAGENT_ARTIFACT_GEN_WORKER_IDENTITY", "").strip()
+        if other_id and other_id == self.worker_identity:
+            return False
+        live_digest = self.runtime_config_digest()
+        env_digest = os.environ.get("AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST", "").strip()
+        if env_digest and env_digest != live_digest:
+            return False
+        env_worker_id = os.environ.get("AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY", "").strip()
+        if env_worker_id and env_worker_id != self.worker_identity:
+            return False
+        env_dep = os.environ.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip()
+        if env_dep and env_dep != self.deployment_identity:
+            return False
+        expected_dep = self.deployment_identity
         ok, _unmet = verify_isolated_worker_attestation(
             raw_att,
             env=os.environ,
-            expected_worker_identity=os.environ.get("AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY", "").strip() or None,
-            expected_deployment_identity=os.environ.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None,
-            expected_runtime_config_digest=os.environ.get("AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST", "").strip()
-            or None,
+            expected_worker_identity=self.worker_identity,
+            expected_deployment_identity=expected_dep,
+            expected_runtime_config_digest=live_digest,
+            expected_worker_endpoint=self.worker_endpoint,
             require_bindings=True,
         )
         return ok
@@ -204,7 +280,10 @@ class SubprocessJailParserExecutor:
             "worker_endpoint": self.worker_endpoint,
             "runtime_config_digest": self.runtime_config_digest(),
             "non_root_uid": uid,
-            "network_isolated": self.block_network,
+            "network_isolated": _probe_os_network_isolated(),
+            "os_network_isolated": _probe_os_network_isolated(),
+            "python_socket_guard": self.block_network,
+            "no_new_privileges": _probe_no_new_privileges(),
             "read_only_rootfs": _probe_read_only_rootfs(),
             "seccomp_enforced": _probe_seccomp_enforced(),
             "landlock_enforced": _probe_landlock_enforced(),
@@ -286,6 +365,9 @@ class SubprocessJailParserExecutor:
                 "workdir": str(Path(workdir)),
                 "strictLinux": self.strict_linux,
                 "blockNetwork": self.block_network,
+                "cpuLimitSeconds": self.cpu_limit,
+                "memoryLimitMb": self.memory_limit_mb,
+                "pidLimit": self.pid_limit,
             }
             raw_in = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             cmd = self._cmd_override or [sys.executable, "-I", "-m", "aiagent_multimodal.jail_executor", "--child"]
@@ -424,6 +506,9 @@ def _run_child() -> int:
 
 
 def main() -> None:
+    if sys.platform.startswith("linux") and not _apply_pr_set_no_new_privs():
+        sys.stderr.write("failed to apply PR_SET_NO_NEW_PRIVS\n")
+        raise SystemExit(71)
     if "--child" in sys.argv:
         raise SystemExit(_run_child())
     raise SystemExit(2)

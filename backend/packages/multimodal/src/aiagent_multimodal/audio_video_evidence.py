@@ -27,6 +27,7 @@ from aiagent_core.evidence import (
     CanonicalEvidenceStore,
     CanonicalEvidenceV1,
     CanonicalObservationV1,
+    EvidenceAuthorityScope,
 )
 
 from .asr.contracts import (
@@ -260,7 +261,16 @@ class AudioVideoEvidenceBridge:
                 retention_until=context.retention_until,
                 access_authority=context.access_authority,
             )
-            saved_obs = self._store.record_observation(obs)
+            saved_obs = self._store.record_observation(
+                obs,
+                authority=EvidenceAuthorityScope(
+                    tenant_id=obs.tenant_id,
+                    owner_id=obs.owner_id,
+                    workspace_id=obs.workspace_id,
+                    source_artifact_id=obs.source_artifact_id,
+                    caller_role="multimodal_service",
+                ),
+            )
             observations.append(saved_obs)
 
             ev = CanonicalEvidenceV1(
@@ -287,7 +297,18 @@ class AudioVideoEvidenceBridge:
                 retention_until=context.retention_until,
                 access_authority=context.access_authority,
             )
-            evidences.append(self._store.record_evidence(ev))
+            evidences.append(
+                self._store.record_evidence(
+                    ev,
+                    authority=EvidenceAuthorityScope(
+                        tenant_id=ev.tenant_id,
+                        owner_id=ev.owner_id,
+                        workspace_id=ev.workspace_id,
+                        source_artifact_id=ev.source_artifact_id,
+                        caller_role="multimodal_service",
+                    ),
+                )
+            )
 
             if progress_callback is not None:
                 progress_callback(
@@ -385,7 +406,16 @@ class AudioVideoEvidenceBridge:
                 retention_until=context.retention_until,
                 access_authority=context.access_authority,
             )
-            saved_obs = self._store.record_observation(obs)
+            saved_obs = self._store.record_observation(
+                obs,
+                authority=EvidenceAuthorityScope(
+                    tenant_id=obs.tenant_id,
+                    owner_id=obs.owner_id,
+                    workspace_id=obs.workspace_id,
+                    source_artifact_id=obs.source_artifact_id,
+                    caller_role="multimodal_service",
+                ),
+            )
             observations.append(saved_obs)
 
             ev = CanonicalEvidenceV1(
@@ -409,7 +439,18 @@ class AudioVideoEvidenceBridge:
                 retention_until=context.retention_until,
                 access_authority=context.access_authority,
             )
-            evidences.append(self._store.record_evidence(ev))
+            evidences.append(
+                self._store.record_evidence(
+                    ev,
+                    authority=EvidenceAuthorityScope(
+                        tenant_id=ev.tenant_id,
+                        owner_id=ev.owner_id,
+                        workspace_id=ev.workspace_id,
+                        source_artifact_id=ev.source_artifact_id,
+                        caller_role="multimodal_service",
+                    ),
+                )
+            )
 
             if progress_callback is not None:
                 progress_callback(

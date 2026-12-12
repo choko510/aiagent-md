@@ -18,6 +18,7 @@ from aiagent_core.evidence import (
     CanonicalEvidenceV1,
     CanonicalObservationV1,
     CanonicalProjectionStateV1,
+    EvidenceAuthorityScope,
 )
 
 from .blobstore import QuarantineBlobStore
@@ -127,6 +128,7 @@ class MultimodalService:
         vision_consent_verifier: VisionConsentVerifier | None = None,
         profile: str | None = None,
     ) -> None:
+        self._profile = (profile or os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
         self.store = store
         self.blobs = blobs
         self.limits = limits or MmiLimits()
@@ -145,6 +147,7 @@ class MultimodalService:
                     auth_token=vision_gateway_auth_token or os.environ.get("AIAGENT_MODEL_GATEWAY_TOKEN"),
                     policy=self.vision_policy,
                     consent_verifier=vision_consent_verifier,
+                    profile=self._profile,
                 )
             else:
                 self.vision_gateway = None
@@ -550,11 +553,21 @@ class MultimodalService:
                     ),
                     conn=c,
                 )
+                proj_auth = EvidenceAuthorityScope(
+                    tenant_id=principal.tenant_id,
+                    owner_id=principal.owner_user_id,
+                    workspace_id=principal.workspace_id,
+                    source_artifact_id=artifact.id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    caller_role="multimodal_service",
+                )
                 for obs in observations:
-                    self.evidence_store.record_observation(obs, conn=c)
+                    self.evidence_store.record_observation(obs, authority=proj_auth, conn=c)
                 for ev in evidence_items:
                     self.evidence_store.record_evidence(
                         ev,
+                        authority=proj_auth,
                         verifier_authority=_local_projection_verifier_authority(ev),
                         conn=c,
                     )
@@ -584,7 +597,15 @@ class MultimodalService:
                 )
             return
 
-        # Strategy B: Durable resumable state machine (project BEFORE finalizing job)
+        # R17-06: In production profile, non-atomic Strategy B fallback is strictly forbidden.
+        if self._profile == "production":
+            raise MmiError(
+                "POLICY_DENIED",
+                "EVIDENCE_PROJECTION_FAILED: production profile requires single-transaction PostgreSQL evidence projection",
+                retryable=False,
+            )
+
+        # Strategy B: Durable resumable state machine (non-production / in-memory tests only)
         created_at = existing_proj.created_at if existing_proj is not None else now_iso
         self.evidence_store.upsert_projection_state(
             CanonicalProjectionStateV1(
@@ -641,13 +662,21 @@ class MultimodalService:
 
         written_obs = 0
         written_ev = 0
+        proj_auth_b = EvidenceAuthorityScope(
+            tenant_id=principal.tenant_id,
+            owner_id=principal.owner_user_id,
+            workspace_id=principal.workspace_id,
+            source_artifact_id=artifact.id,
+            caller_role="multimodal_service",
+        )
         try:
             for obs in observations:
-                self.evidence_store.record_observation(obs)
+                self.evidence_store.record_observation(obs, authority=proj_auth_b)
                 written_obs += 1
             for ev in evidence_items:
                 self.evidence_store.record_evidence(
                     ev,
+                    authority=proj_auth_b,
                     verifier_authority=_local_projection_verifier_authority(ev),
                 )
                 written_ev += 1
@@ -734,7 +763,8 @@ class MultimodalService:
                                 obs,
                                 revoked_at=revoke_iso,
                                 revocation_reason="stale_lease_uncommitted",
-                            )
+                            ),
+                            authority=proj_auth_b,
                         )
                 self.evidence_store.upsert_projection_state(
                     CanonicalProjectionStateV1(
@@ -873,12 +903,20 @@ class MultimodalService:
         )
         written_obs = 0
         written_ev = 0
+        resume_auth = EvidenceAuthorityScope(
+            tenant_id=principal.tenant_id,
+            owner_id=principal.owner_user_id,
+            workspace_id=principal.workspace_id,
+            source_artifact_id=artifact.id,
+            caller_role="multimodal_service",
+        )
         for obs in observations:
-            self.evidence_store.record_observation(obs)
+            self.evidence_store.record_observation(obs, authority=resume_auth)
             written_obs += 1
         for ev in evidence_items:
             self.evidence_store.record_evidence(
                 ev,
+                authority=resume_auth,
                 verifier_authority=_local_projection_verifier_authority(ev),
             )
             written_ev += 1
@@ -933,6 +971,32 @@ class MultimodalService:
                 created_at=created_at,
             )
         )
+
+    def recover_tenant_incomplete_projections(self, tenant_id: str) -> dict[str, int]:
+        """R17-06: Scan incomplete projections and idempotently recover or revoke based on current artifact authority/retention."""
+        if self.evidence_store is None:
+            return {"scanned": 0, "recovered": 0, "revoked": 0, "skipped": 0}
+        pending = self.evidence_store.list_incomplete_projections(tenant_id)
+        recovered = 0
+        revoked = 0
+        skipped = 0
+        for proj in pending:
+            principal = Principal(
+                tenant_id=proj.tenant_id,
+                owner_user_id=proj.owner_id,
+                workspace_id=proj.workspace_id,
+            )
+            try:
+                res = self.resume_projection(principal, proj.job_id)
+                if res.state == "completed":
+                    recovered += 1
+                elif res.state == "revoked":
+                    revoked += 1
+                else:
+                    skipped += 1
+            except Exception:
+                skipped += 1
+        return {"scanned": len(pending), "recovered": recovered, "revoked": revoked, "skipped": skipped}
 
     def recover_incomplete_projections(self, principal: Principal) -> list[CanonicalProjectionStateV1]:
         """Restart recovery sweep: resume all pending/projecting/partial/failed projections for principal."""
@@ -1603,6 +1667,9 @@ def _build_canonical_projection_items(
             ev_prov["contradicted"] = True
         raw_summary = str(cand.get("rawText") or field_key)[:500]
         summary = _protect_ev_summary(ev_id, raw_summary, ev_prov)
+        norm_val = {"redacted": True} if confidential else dict(cand.get("normalized") or {})
+        if confidential:
+            ev_prov["normalizedRedacted"] = True
         ev = CanonicalEvidenceV1(
             evidence_id=ev_id,
             tenant_id=principal.tenant_id,
@@ -1612,7 +1679,7 @@ def _build_canonical_projection_items(
             source_artifact_id=artifact.id,
             claim_key=field_key,
             claim_summary=summary,
-            normalized_value_json=dict(cand.get("normalized") or {}),
+            normalized_value_json=norm_val,
             verification_status=ev_status,
             confidence=conf,
             provenance_json=ev_prov,
@@ -1655,13 +1722,34 @@ def project_parse_to_canonical_evidence(
     observation_ids: list[str] = []
     evidence_ids: list[str] = []
     for obs in observations:
-        evidence_store.record_observation(obs, conn=conn)
+        evidence_store.record_observation(
+            obs,
+            authority=EvidenceAuthorityScope(
+                tenant_id=obs.tenant_id,
+                owner_id=obs.owner_id,
+                workspace_id=obs.workspace_id,
+                source_artifact_id=obs.source_artifact_id,
+                task_id=obs.task_id,
+                run_id=obs.run_id,
+                caller_role="multimodal_service",
+            ),
+            conn=conn,
+        )
         observation_ids.append(obs.observation_id)
         if progress_callback is not None:
             progress_callback(len(observation_ids), len(evidence_ids))
     for ev in evidence_items:
         evidence_store.record_evidence(
             ev,
+            authority=EvidenceAuthorityScope(
+                tenant_id=ev.tenant_id,
+                owner_id=ev.owner_id,
+                workspace_id=ev.workspace_id,
+                source_artifact_id=ev.source_artifact_id,
+                task_id=ev.task_id,
+                run_id=ev.run_id,
+                caller_role="multimodal_service",
+            ),
             verifier_authority=_local_projection_verifier_authority(ev),
             conn=conn,
         )

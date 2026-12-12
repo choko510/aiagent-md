@@ -11,6 +11,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,12 +35,20 @@ from aiagent_multimodal.parsers.audio_video import AUDIO_VIDEO_FORMATS
 from aiagent_multimodal.pipeline import AsrWorkerOnlyParserExecutor, InProcessParserExecutor, ParserExecutor
 from aiagent_multimodal.service import MultimodalService, ServiceConfig
 from aiagent_multimodal.store import PostgresStore, Principal
+from aiagent_multimodal.vision_authority import (
+    DurableJobVisionBinding,
+    DurableVisionConsentStore,
+    InMemoryVisionConsentStore,
+    PostgresVisionConsentStore,
+    compute_crop_scope_hash,
+)
 from aiagent_multimodal.vision_fallback import (
     DECISION_PROVIDER_UNAVAILABLE,
     DEFAULT_VISION_CONSENT_SCOPE,
     CropSpec,
     ModelGatewayVisionAdapter,
     VisionConsent,
+    VisionConsentVerifier,
     VisionFallbackPolicy,
 )
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -228,7 +237,52 @@ def build_router(
     router = APIRouter(prefix="/v1/multimodal", tags=["multimodal"])
     lock = threading.Lock()
     holder: dict[str, MultimodalService] = {}
-    job_vision_opts: dict[tuple[str, str, str], dict[str, Any]] = {}
+    # Transient in-process cache ONLY for raw consent tokens submitted during create_job
+    # so plaintext tokens are never written to PostgreSQL; durable consent state, crop
+    # bindings, and revocations ALWAYS live in PostgreSQL (agent.vision_consents &
+    # agent.mmi_job_vision_bindings).
+    transient_job_tokens: dict[tuple[str, str, str], tuple[str, float]] = {}
+    _TRANSIENT_TOKEN_MAX = 1024
+    _TRANSIENT_TOKEN_TTL_S = 1800.0
+
+    def _put_transient_token(key: tuple[str, str, str], tok: str) -> None:
+        now_m = time.monotonic()
+        with lock:
+            expired = [k for k, (_t, exp) in transient_job_tokens.items() if exp <= now_m]
+            for k in expired:
+                transient_job_tokens.pop(k, None)
+            while len(transient_job_tokens) >= _TRANSIENT_TOKEN_MAX:
+                oldest = next(iter(transient_job_tokens))
+                transient_job_tokens.pop(oldest, None)
+            transient_job_tokens[key] = (tok, now_m + _TRANSIENT_TOKEN_TTL_S)
+
+    def _pop_transient_token(key: tuple[str, str, str]) -> str:
+        now_m = time.monotonic()
+        with lock:
+            item = transient_job_tokens.pop(key, None)
+        if item is None:
+            return ""
+        tok, exp = item
+        return tok if exp > now_m else ""
+
+    fallback_consent_store = InMemoryVisionConsentStore()
+
+    def _consent_store() -> DurableVisionConsentStore:
+        db = get_db()
+        if db is None:
+            if profile == "production":
+                raise HTTPException(503, detail={"error": "VISION_CONSENT_STORE_UNAVAILABLE"})
+            return fallback_consent_store
+        return PostgresVisionConsentStore(db)
+
+    def _consent_verifier() -> VisionConsentVerifier:
+        try:
+            return VisionConsentVerifier(consent_store=_consent_store(), profile=profile)
+        except ValueError as exc:
+            raise HTTPException(
+                503,
+                detail={"error": "VISION_CONSENT_SECRET_UNCONFIGURED", "message": str(exc)},
+            ) from None
 
     def _external_vision_capability(*, allow_ready: bool) -> tuple[bool, dict[str, Any]]:
         eff_policy = vision_policy or (vision_gateway.policy if vision_gateway is not None else VisionFallbackPolicy())
@@ -301,6 +355,11 @@ def build_router(
                 elif isinstance(chosen, SubprocessJailParserExecutor):
                     note = f"isolated child worker ({chosen.isolation_label})"
                 db = get_db()
+                if (
+                    vision_gateway is not None
+                    and getattr(vision_gateway.consent_verifier, "consent_store", None) is None
+                ):
+                    vision_gateway.consent_verifier.consent_store = _consent_store()
                 holder["service"] = MultimodalService(
                     store=PostgresStore(db),
                     blobs=blobs,
@@ -308,7 +367,12 @@ def build_router(
                     limits=limits,
                     config=ServiceConfig(),
                     isolation_note=note,
-                    evidence_store=CanonicalEvidenceStore(db=db, profile=profile),
+                    evidence_store=CanonicalEvidenceStore(
+                        db=db,
+                        profile=profile,
+                        encryption_keys=keyring[0] if keyring is not None else None,
+                        active_key_id=keyring[1] if keyring is not None else None,
+                    ),
                     vision_gateway=vision_gateway,
                     vision_policy=vision_policy,
                     profile=profile,
@@ -574,12 +638,32 @@ def build_router(
                 idempotency_key=request_v1.idempotency_key,
             )
             if vision_consent is not None or vision_crops is not None or vision_redaction_boxes:
-                with lock:
-                    job_vision_opts[(p.tenant_id, p.owner_user_id, job.id)] = {
-                        "vision_consent": vision_consent,
-                        "vision_crops": vision_crops,
-                        "vision_redaction_boxes": vision_redaction_boxes,
+                store = _consent_store()
+                crops_payload = tuple(
+                    {
+                        "cropId": c.crop_id,
+                        "normalizedBbox": list(c.normalized_bbox),
+                        "redactedRegions": [list(r) for r in c.redacted_regions],
+                        "page1": c.page1,
                     }
+                    for c in (vision_crops or ())
+                )
+                binding = DurableJobVisionBinding(
+                    tenant_id=p.tenant_id,
+                    job_id=job.id,
+                    owner_user_id=p.owner_user_id,
+                    workspace_id=p.workspace_id,
+                    artifact_id=artifact_id,
+                    content_hash=str(artifact.get("sha256") or artifact.get("contentSha256") or ("0" * 64)),
+                    consent_id=vision_consent.consent_id if vision_consent is not None else None,
+                    provider_id=vision_consent.provider_id if vision_consent is not None else None,
+                    crop_specs=crops_payload,
+                    redaction_boxes=tuple(vision_redaction_boxes),
+                    crop_scope_hash=compute_crop_scope_hash(crops_payload, vision_redaction_boxes),
+                )
+                await asyncio.to_thread(store.save_job_binding, binding)
+                if vision_consent is not None and vision_consent.consent_token:
+                    _put_transient_token((p.tenant_id, p.owner_user_id, job.id), vision_consent.consent_token)
         except MmiError as exc:
             raise _http(exc) from None
         except ValueError:
@@ -592,21 +676,79 @@ def build_router(
         if service.pipeline is None:
             raise HTTPException(503, detail={"error": "PARSER_ISOLATION_UNAVAILABLE"})
         body = await _json(request)
-        with lock:
-            stashed = job_vision_opts.pop((p.tenant_id, p.owner_user_id, job_id), {})
-        vision_consent = (
-            _parse_vision_consent(body.get("visionConsent"), p)
-            if "visionConsent" in body
-            else stashed.get("vision_consent")
-        )
-        vision_crops = (
-            _parse_vision_crops(body.get("visionCrops")) if "visionCrops" in body else stashed.get("vision_crops")
-        )
-        vision_redaction_boxes = (
-            _parse_redaction_boxes(body.get("visionRedactionBoxes"))
-            if "visionRedactionBoxes" in body
-            else stashed.get("vision_redaction_boxes", ())
-        )
+        durable_binding = await asyncio.to_thread(_consent_store().get_job_binding, p.tenant_id, job_id)
+        if durable_binding is not None and durable_binding.owner_user_id != p.owner_user_id:
+            durable_binding = None
+        cached_tok = _pop_transient_token((p.tenant_id, p.owner_user_id, job_id))
+        if "visionConsent" in body:
+            vision_consent = _parse_vision_consent(
+                body.get("visionConsent"),
+                p,
+                artifact_id=durable_binding.artifact_id if durable_binding is not None else None,
+            )
+        elif durable_binding is not None and durable_binding.consent_id:
+            stored_consent = await asyncio.to_thread(
+                _consent_store().get_consent, p.tenant_id, durable_binding.consent_id
+            )
+            if stored_consent is not None:
+                vision_consent = VisionConsent(
+                    granted=stored_consent.revoked_at is None,
+                    consent_token=cached_tok,
+                    consented_retention_policies=stored_consent.retention_policies,
+                    granted_by_user_id=p.owner_user_id,
+                    tenant_id=p.tenant_id,
+                    workspace_id=p.workspace_id,
+                    artifact_id=durable_binding.artifact_id,
+                    provider_id=stored_consent.provider_id,
+                    scope=stored_consent.scope,
+                    expires_at=stored_consent.expires_at,
+                    consent_id=stored_consent.consent_id,
+                    content_hash=stored_consent.content_hash,
+                    crop_scope_hash=stored_consent.crop_scope_hash,
+                )
+            elif cached_tok:
+                vision_consent = VisionConsent(
+                    granted=True,
+                    consent_token=cached_tok,
+                    granted_by_user_id=p.owner_user_id,
+                    tenant_id=p.tenant_id,
+                    workspace_id=p.workspace_id,
+                    artifact_id=durable_binding.artifact_id,
+                    provider_id=durable_binding.provider_id,
+                    consent_id=durable_binding.consent_id,
+                    content_hash=durable_binding.content_hash or None,
+                    crop_scope_hash=durable_binding.crop_scope_hash or None,
+                )
+            else:
+                vision_consent = None
+        elif durable_binding is not None and cached_tok:
+            vision_consent = VisionConsent(
+                granted=True,
+                consent_token=cached_tok,
+                granted_by_user_id=p.owner_user_id,
+                tenant_id=p.tenant_id,
+                workspace_id=p.workspace_id,
+                artifact_id=durable_binding.artifact_id,
+                provider_id=durable_binding.provider_id,
+                content_hash=durable_binding.content_hash or None,
+                crop_scope_hash=durable_binding.crop_scope_hash or None,
+            )
+        else:
+            vision_consent = None
+
+        if "visionCrops" in body:
+            vision_crops = _parse_vision_crops(body.get("visionCrops"))
+        elif durable_binding is not None and durable_binding.crop_specs:
+            vision_crops = _parse_vision_crops(list(durable_binding.crop_specs))
+        else:
+            vision_crops = None
+
+        if "visionRedactionBoxes" in body:
+            vision_redaction_boxes = _parse_redaction_boxes(body.get("visionRedactionBoxes"))
+        elif durable_binding is not None and durable_binding.redaction_boxes:
+            vision_redaction_boxes = tuple(durable_binding.redaction_boxes)
+        else:
+            vision_redaction_boxes = ()
         lease = None
         if resource_governor is not None:
             try:
@@ -693,5 +835,90 @@ def build_router(
             return JSONResponse({"purged": purged})
         except MmiError as exc:
             raise _http(exc) from None
+
+    @router.post("/vision/consents", status_code=201)
+    async def issue_vision_consent(request: Request, p: P) -> JSONResponse:
+        body = await _json(request)
+        artifact_id = _string(body, "artifactId", max_len=128)
+        provider_id = _string(body, "providerId", max_len=128)
+        scope_val = _string(body, "scope", max_len=64, required=False) or DEFAULT_VISION_CONSENT_SCOPE
+        policy_rev = _string(body, "policyRevision", max_len=128, required=False) or "policy:default"
+        raw_policies = body.get("consentedRetentionPolicies", [])
+        if not isinstance(raw_policies, list) or any(not isinstance(x, str) or len(x) > 64 for x in raw_policies):
+            raise HTTPException(422, detail={"error": "INVALID_RETENTION_POLICIES"})
+        ttl_raw = body.get("ttlSeconds", 300)
+        if type(ttl_raw) is not int or ttl_raw < 1 or ttl_raw > 86400:
+            raise HTTPException(422, detail={"error": "INVALID_TTL_SECONDS"})
+        vision_crops = _parse_vision_crops(body.get("visionCrops"))
+        service = get_service()
+        try:
+            artifact = await asyncio.to_thread(service.get_artifact, p, artifact_id)
+        except MmiError as exc:
+            raise _http(exc) from None
+        verifier = _consent_verifier()
+        crop_hash = compute_crop_scope_hash(vision_crops or ()) if vision_crops else None
+        raw_crev = body.get("consentRevision", 1)
+        try:
+            if isinstance(raw_crev, bool):
+                raise ValueError("consentRevision cannot be bool")
+            consent_rev = int(raw_crev)
+            if consent_rev < 1:
+                raise ValueError("consentRevision must be >= 1")
+        except (TypeError, ValueError):
+            raise HTTPException(422, detail={"error": "INVALID_CONSENT_REVISION"}) from None
+        try:
+            consent = await asyncio.to_thread(
+                verifier.issue_consent,
+                user_id=p.owner_user_id,
+                tenant_id=p.tenant_id,
+                workspace_id=p.workspace_id,
+                artifact_id=artifact_id,
+                provider_id=provider_id,
+                scope=scope_val,
+                ttl_seconds=ttl_raw,
+                consented_retention_policies=raw_policies,
+                content_hash=str(artifact.get("sha256") or ""),
+                crop_scope_hash=crop_hash,
+                policy_revision=policy_rev,
+                issuer_id=p.owner_user_id,
+                approver_id=p.owner_user_id,
+                consent_revision=consent_rev,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, detail={"error": "INVALID_VISION_CONSENT", "message": str(exc)}) from None
+        return JSONResponse(
+            {
+                "consentId": consent.consent_id,
+                "consentToken": consent.consent_token,
+                "artifactId": consent.artifact_id,
+                "providerId": consent.provider_id,
+                "scope": consent.scope,
+                "contentHash": consent.content_hash,
+                "cropScopeHash": consent.crop_scope_hash,
+                "consentedRetentionPolicies": list(consent.consented_retention_policies),
+                "expiresAt": consent.expires_at,
+                "policyRevision": policy_rev,
+                "consentRevision": consent_rev,
+            },
+            status_code=201,
+        )
+
+    @router.delete("/vision/consents/{consent_id}")
+    async def revoke_vision_consent(consent_id: str, p: P) -> JSONResponse:
+        if not consent_id or len(consent_id) > 128:
+            raise HTTPException(422, detail={"error": "INVALID_CONSENT_ID"})
+        store = _consent_store()
+        existing = await asyncio.to_thread(store.get_consent, p.tenant_id, consent_id)
+        if existing is None or existing.owner_user_id != p.owner_user_id:
+            raise HTTPException(404, detail={"error": "CONSENT_NOT_FOUND"})
+        revoked = await asyncio.to_thread(
+            store.revoke_consent,
+            tenant_id=p.tenant_id,
+            consent_id=consent_id,
+            reason="user_revoked",
+        )
+        if not revoked:
+            raise HTTPException(404, detail={"error": "CONSENT_NOT_FOUND"})
+        return JSONResponse({"consentId": consent_id, "revoked": True})
 
     return router

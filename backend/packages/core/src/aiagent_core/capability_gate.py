@@ -367,6 +367,9 @@ def issue_worker_isolation_attestation(
     phase: str = AttestationPhase.FULL_RUNTIME_VERIFIED.value,
     revoked: bool = False,
     isolation_mode: str = "isolated_worker",
+    no_new_privileges: bool = True,
+    issuer_id: str = "docker-first-attestor",
+    attestation_id: str | None = None,
     ttl_seconds: int = 3600,
     now: datetime | None = None,
     issued_at: str | None = None,
@@ -399,6 +402,9 @@ def issue_worker_isolation_attestation(
         "phase": phase,
         "revoked": revoked,
         "isolation_mode": isolation_mode,
+        "no_new_privileges": bool(no_new_privileges),
+        "issuer_id": issuer_id,
+        "attestation_id": attestation_id or f"att:{worker_identity}:{container_id}:{issued_str}",
     }
     return sign_docker_attestation(payload, signing_key)
 
@@ -412,6 +418,9 @@ def verify_isolated_worker_attestation(
     expected_worker_identity: str | None = None,
     expected_deployment_identity: str | None = None,
     expected_runtime_config_digest: str | None = None,
+    expected_worker_endpoint: str | None = None,
+    trusted_issuers: frozenset[str] | tuple[str, ...] | None = None,
+    revocation_checker: Callable[[str], bool] | None = None,
     require_bindings: bool = True,
 ) -> tuple[bool, tuple[str, ...]]:
     """Cryptographically verify a signed Worker Isolation Attestation (R16-01 / SPEC-GAP-0066).
@@ -574,6 +583,40 @@ def verify_isolated_worker_attestation(
         unmet.append("deployment_identity_mismatch")
     if eff_expected_digest and runtime_config_digest and runtime_config_digest != eff_expected_digest:
         unmet.append("runtime_config_digest_drift")
+
+    eff_expected_ep = (expected_worker_endpoint or "").strip()
+    if eff_expected_ep and worker_endpoint and worker_endpoint != eff_expected_ep:
+        unmet.append("worker_endpoint_mismatch")
+
+    nnp_val = _get("no_new_privileges", "noNewPrivileges")
+    if nnp_val is not True:
+        unmet.append("no_new_privileges_disabled")
+
+    issuer_val = _get("issuer_id", "issuerId")
+    env_issuers_raw = eff_env.get("AIAGENT_ATTESTATION_TRUSTED_ISSUERS", "").strip()
+    if trusted_issuers is not None:
+        eff_trusted_issuers = frozenset(s.strip() for s in trusted_issuers if s.strip())
+    elif env_issuers_raw:
+        eff_trusted_issuers = frozenset(s.strip() for s in env_issuers_raw.split(",") if s.strip())
+    else:
+        eff_trusted_issuers = frozenset({"docker-first-attestor"})
+    if not isinstance(issuer_val, str) or not issuer_val.strip() or issuer_val.strip() not in eff_trusted_issuers:
+        unmet.append("untrusted_issuer")
+
+    if has_cross_subsystem_worker_identity_collision(eff_env):
+        unmet.append("cross_subsystem_worker_identity_collision")
+
+    att_id = _valid_id(_get("attestation_id", "attestationId"))
+    revoked_env = {s.strip() for s in eff_env.get("AIAGENT_REVOKED_ATTESTATION_IDS", "").split(",") if s.strip()}
+    candidates = [x for x in (att_id, container_id, worker_identity) if x]
+    if any(c in revoked_env for c in candidates) and "attestation_revoked" not in unmet:
+        unmet.append("attestation_revoked")
+    if (
+        revocation_checker is not None
+        and any(revocation_checker(c) for c in candidates)
+        and "attestation_revoked" not in unmet
+    ):
+        unmet.append("attestation_revoked")
 
     if unmet:
         return False, tuple(unmet)

@@ -23,6 +23,7 @@ from aiagent_core.evidence import (
     CanonicalEvidenceStore,
     CanonicalEvidenceV1,
     CanonicalObservationV1,
+    EvidenceAuthorityScope,
 )
 from aiagent_core.privacy import (
     PRIVACY_DATA_INVENTORY,
@@ -75,6 +76,12 @@ def test_r14_canonical_evidence_pg_persistence_contradiction_revocation_and_rest
 
     db1 = _new_db()
     store1 = CanonicalEvidenceStore(db=db1)
+    auth_t1 = EvidenceAuthorityScope(
+        tenant_id=tenant_id, owner_id=owner_id, workspace_id=ws_id, caller_role="multimodal_service"
+    )
+    auth_t2 = EvidenceAuthorityScope(
+        tenant_id=tenant_id, owner_id=owner_id, workspace_id=ws_id, caller_role="web_extraction"
+    )
     obs1 = store1.record_observation(
         CanonicalObservationV1(
             observation_id=f"obs-{uuid.uuid4().hex[:12]}",
@@ -89,7 +96,8 @@ def test_r14_canonical_evidence_pg_persistence_contradiction_revocation_and_rest
             payload_json={"amount": "12000", "currency": "JPY"},
             locator_json={"page": 1, "bbox": [10, 20, 100, 40]},
             confidence=0.98,
-        )
+        ),
+        authority=auth_t1,
     )
     obs2 = store1.record_observation(
         CanonicalObservationV1(
@@ -105,7 +113,8 @@ def test_r14_canonical_evidence_pg_persistence_contradiction_revocation_and_rest
             payload_json={"amount": "15000", "currency": "JPY"},
             locator_json={"url": "https://example.test/invoice"},
             confidence=0.91,
-        )
+        ),
+        authority=auth_t2,
     )
     ev1 = store1.record_evidence(
         CanonicalEvidenceV1(
@@ -121,7 +130,8 @@ def test_r14_canonical_evidence_pg_persistence_contradiction_revocation_and_rest
             verification_status="verified",
             confidence=0.98,
         ),
-        verifier_authority="test_verifier",
+        authority=auth_t1,
+        verifier_authority="camp_a:result_verifier",
     )
     ev2 = store1.record_evidence(
         CanonicalEvidenceV1(
@@ -137,7 +147,8 @@ def test_r14_canonical_evidence_pg_persistence_contradiction_revocation_and_rest
             verification_status="verified",
             confidence=0.91,
         ),
-        verifier_authority="test_verifier",
+        authority=auth_t2,
+        verifier_authority="camp_a:result_verifier",
     )
     store1.link_claim_relation(
         tenant_id,
@@ -186,6 +197,9 @@ def test_r14_pg_rls_tenant_isolation_under_least_privilege_role() -> None:
     db = _new_db()
     try:
         store = CanonicalEvidenceStore(db=db)
+        auth_scope = EvidenceAuthorityScope(
+            tenant_id=tenant_a, owner_id=owner_a, workspace_id=ws_a, caller_role="multimodal_service"
+        )
         obs = store.record_observation(
             CanonicalObservationV1(
                 observation_id=f"obs-{uuid.uuid4().hex[:12]}",
@@ -200,7 +214,8 @@ def test_r14_pg_rls_tenant_isolation_under_least_privilege_role() -> None:
                 payload_json={"text": "CONFIDENTIAL_TENANT_A"},
                 locator_json={"page": 1},
                 confidence=0.95,
-            )
+            ),
+            authority=auth_scope,
         )
         ev = store.record_evidence(
             CanonicalEvidenceV1(
@@ -215,7 +230,8 @@ def test_r14_pg_rls_tenant_isolation_under_least_privilege_role() -> None:
                 verification_status="verified",
                 confidence=0.95,
             ),
-            verifier_authority="test_verifier",
+            authority=auth_scope,
+            verifier_authority="camp_a:result_verifier",
         )
 
         # Query as least-privilege role aiagent_api with tenant_b GUC -> must see 0 rows!
@@ -273,6 +289,9 @@ def test_r14_privacy_erasure_and_retention_gc_on_live_pg() -> None:
                 (tenant_id, owner_id),
             )
         store = CanonicalEvidenceStore(db=db)
+        auth_scope = EvidenceAuthorityScope(
+            tenant_id=tenant_id, owner_id=owner_id, workspace_id=ws_id, caller_role="multimodal_service"
+        )
         obs = store.record_observation(
             CanonicalObservationV1(
                 observation_id=f"obs-{uuid.uuid4().hex[:12]}",
@@ -287,7 +306,8 @@ def test_r14_privacy_erasure_and_retention_gc_on_live_pg() -> None:
                 payload_json={"text": "PII user address"},
                 locator_json={"page": 1},
                 confidence=0.95,
-            )
+            ),
+            authority=auth_scope,
         )
         ev1 = store.record_evidence(
             CanonicalEvidenceV1(
@@ -302,7 +322,8 @@ def test_r14_privacy_erasure_and_retention_gc_on_live_pg() -> None:
                 verification_status="verified",
                 confidence=0.95,
             ),
-            verifier_authority="test_verifier",
+            authority=auth_scope,
+            verifier_authority="camp_a:result_verifier",
         )
         ev2 = store.record_evidence(
             CanonicalEvidenceV1(
@@ -317,7 +338,8 @@ def test_r14_privacy_erasure_and_retention_gc_on_live_pg() -> None:
                 verification_status="verified",
                 confidence=0.90,
             ),
-            verifier_authority="test_verifier",
+            authority=auth_scope,
+            verifier_authority="camp_a:result_verifier",
         )
         store.link_claim_relation(
             tenant_id,

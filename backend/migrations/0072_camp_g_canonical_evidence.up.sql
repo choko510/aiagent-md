@@ -195,3 +195,100 @@ GRANT SELECT ON agent.canonical_observations TO aiagent_model_gateway;
 GRANT SELECT ON agent.canonical_evidence TO aiagent_model_gateway;
 GRANT SELECT ON agent.canonical_evidence_claim_edges TO aiagent_model_gateway;
 GRANT SELECT ON agent.canonical_evidence_projections TO aiagent_model_gateway;
+
+-- ---------------------------------------------------------------------------
+-- R17-02: Durable Vision Consent Authority & Job Vision Bindings (FORCE RLS)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS agent.vision_consents (
+    consent_id text NOT NULL CHECK (length(consent_id) BETWEEN 1 AND 128),
+    tenant_id uuid NOT NULL,
+    owner_user_id uuid NOT NULL,
+    workspace_id uuid NOT NULL,
+    artifact_id text NOT NULL CHECK (length(artifact_id) BETWEEN 1 AND 256),
+    content_hash char(64) NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'),
+    provider_id text NOT NULL CHECK (length(provider_id) BETWEEN 1 AND 128),
+    scope text NOT NULL CHECK (length(scope) BETWEEN 1 AND 128),
+    crop_scope_hash char(64) NOT NULL CHECK (crop_scope_hash ~ '^[0-9a-f]{64}$'),
+    retention_policies_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+    policy_revision text NOT NULL DEFAULT 'policy:default' CHECK (length(policy_revision) BETWEEN 1 AND 128),
+    issuer_id text NOT NULL CHECK (length(issuer_id) BETWEEN 1 AND 128),
+    approver_id text NOT NULL CHECK (length(approver_id) BETWEEN 1 AND 128),
+    consent_revision integer NOT NULL DEFAULT 1 CHECK (consent_revision >= 1),
+    token_sha256 char(64) NOT NULL CHECK (token_sha256 ~ '^[0-9a-f]{64}$'),
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz,
+    revocation_reason text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, consent_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vision_consents_scope
+    ON agent.vision_consents (tenant_id, owner_user_id, workspace_id, artifact_id, provider_id);
+
+CREATE INDEX IF NOT EXISTS idx_vision_consents_token_sha
+    ON agent.vision_consents (tenant_id, token_sha256);
+
+CREATE TABLE IF NOT EXISTS agent.mmi_job_vision_bindings (
+    tenant_id uuid NOT NULL,
+    job_id text NOT NULL CHECK (length(job_id) BETWEEN 1 AND 128),
+    owner_user_id uuid NOT NULL,
+    workspace_id uuid NOT NULL,
+    artifact_id text NOT NULL CHECK (length(artifact_id) BETWEEN 1 AND 256),
+    content_hash char(64) NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'),
+    consent_id text,
+    provider_id text,
+    crop_specs_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+    redaction_boxes_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+    crop_scope_hash char(64) NOT NULL CHECK (crop_scope_hash ~ '^[0-9a-f]{64}$'),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, job_id)
+);
+
+ALTER TABLE agent.vision_consents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent.vision_consents FORCE ROW LEVEL SECURITY;
+ALTER TABLE agent.mmi_job_vision_bindings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent.mmi_job_vision_bindings FORCE ROW LEVEL SECURITY;
+
+REVOKE ALL ON agent.vision_consents, agent.mmi_job_vision_bindings FROM PUBLIC;
+
+DROP POLICY IF EXISTS vision_consents_tenant_iso ON agent.vision_consents;
+CREATE POLICY vision_consents_tenant_iso ON agent.vision_consents
+    TO aiagent_api, aiagent_runtime, aiagent_ops, aiagent_tool_gateway, aiagent_model_gateway
+    USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
+
+DROP POLICY IF EXISTS mmi_job_vision_bindings_tenant_iso ON agent.mmi_job_vision_bindings;
+CREATE POLICY mmi_job_vision_bindings_tenant_iso ON agent.mmi_job_vision_bindings
+    TO aiagent_api, aiagent_runtime, aiagent_ops, aiagent_tool_gateway, aiagent_model_gateway
+    USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON agent.vision_consents TO aiagent_api, aiagent_ops;
+GRANT SELECT ON agent.vision_consents TO aiagent_model_gateway, aiagent_runtime, aiagent_tool_gateway;
+GRANT SELECT, INSERT, UPDATE, DELETE ON agent.mmi_job_vision_bindings TO aiagent_api, aiagent_ops;
+GRANT SELECT ON agent.mmi_job_vision_bindings TO aiagent_model_gateway, aiagent_runtime, aiagent_tool_gateway;
+
+-- ---------------------------------------------------------------------------
+-- R17-03: Extend existing CAMP-K background_cost_reservations for vision_fallback
+-- (Reuses the canonical PG cost ledger; NO second billing ledger.)
+-- ---------------------------------------------------------------------------
+ALTER TABLE agent.background_cost_reservations
+    DROP CONSTRAINT IF EXISTS background_cost_reservations_purpose_check;
+ALTER TABLE agent.background_cost_reservations
+    ADD CONSTRAINT background_cost_reservations_purpose_check
+    CHECK (purpose IN ('memory_extract', 'memory_search', 'vision_fallback'));
+
+ALTER TABLE agent.background_cost_reservations
+    ADD COLUMN IF NOT EXISTS artifact_id text,
+    ADD COLUMN IF NOT EXISTS job_id text,
+    ADD COLUMN IF NOT EXISTS effect_id text,
+    ADD COLUMN IF NOT EXISTS provider_id text,
+    ADD COLUMN IF NOT EXISTS model_id text;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_background_cost_reservations_effect_id
+    ON agent.background_cost_reservations (tenant_id, effect_id)
+    WHERE effect_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_background_cost_reservations_vision_scope
+    ON agent.background_cost_reservations (tenant_id, purpose, artifact_id, job_id)
+    WHERE purpose = 'vision_fallback';

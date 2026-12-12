@@ -46,6 +46,11 @@ from .contracts import MmiCandidate, MmiRequestV1, MmiSourceLocator
 from .errors import MmiError
 from .limits import MmiLimits
 from .parsers.base import Document
+from .vision_authority import (
+    DurableVisionConsentRecord,
+    DurableVisionConsentStore,
+    compute_crop_scope_hash,
+)
 
 HARD_MAX_VISION_COST_USD: Final[Decimal] = Decimal("0.20")
 HARD_MAX_VISION_CROPS: Final[int] = 3
@@ -215,6 +220,8 @@ class VisionConsent:
     scope: str = DEFAULT_VISION_CONSENT_SCOPE
     expires_at: str | None = None
     consent_id: str | None = None
+    content_hash: str | None = None
+    crop_scope_hash: str | None = None
 
     @property
     def is_valid(self) -> bool:
@@ -258,17 +265,33 @@ class VisionConsent:
 
 
 class VisionConsentVerifier:
-    """Issues and cryptographically verifies HMAC-SHA256 bound VisionConsent tokens with revocation checks."""
+    """Issues and cryptographically verifies HMAC-SHA256 bound VisionConsent tokens with durable revocation checks (R17-02)."""
 
     def __init__(
         self,
         *,
         secret: bytes | str | None = None,
         revocation_registry: VisionConsentRevocationRegistry | None = None,
+        consent_store: DurableVisionConsentStore | None = None,
+        profile: str | None = None,
+        require_configured_secret: bool | None = None,
     ) -> None:
+        eff_profile = (
+            (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+        )
+        must_secret = (
+            (eff_profile == "production") if require_configured_secret is None else bool(require_configured_secret)
+        )
         if secret is None:
-            env_secret = os.environ.get("AIAGENT_VISION_CONSENT_SECRET")
-            self._secret = env_secret.encode("utf-8") if env_secret else _PROCESS_EPHEMERAL_CONSENT_SECRET
+            env_secret = os.environ.get("AIAGENT_VISION_CONSENT_SECRET", "").strip()
+            if env_secret:
+                self._secret = env_secret.encode("utf-8")
+            elif must_secret:
+                raise ValueError(
+                    "AIAGENT_VISION_CONSENT_SECRET is required in production (ephemeral fallback forbidden)"
+                )
+            else:
+                self._secret = _PROCESS_EPHEMERAL_CONSENT_SECRET
         elif isinstance(secret, str):
             if not secret.strip():
                 raise ValueError("consent signing secret must be non-empty")
@@ -277,6 +300,8 @@ class VisionConsentVerifier:
             if not secret:
                 raise ValueError("consent signing secret must be non-empty")
             self._secret = bytes(secret)
+        self._profile = eff_profile
+        self.consent_store = consent_store
         self.revocation_registry = (
             revocation_registry if revocation_registry is not None else DEFAULT_CONSENT_REVOCATION_REGISTRY
         )
@@ -297,6 +322,12 @@ class VisionConsentVerifier:
         ttl_seconds: int = 300,
         consented_retention_policies: Sequence[str] = (),
         consent_id: str | None = None,
+        content_hash: str | None = None,
+        crop_scope_hash: str | None = None,
+        policy_revision: str = "policy:default",
+        issuer_id: str | None = None,
+        approver_id: str | None = None,
+        consent_revision: int = 1,
     ) -> VisionConsent:
         for name, val in (
             ("user_id", user_id),
@@ -328,11 +359,42 @@ class VisionConsentVerifier:
             "retention_policies": list(norm_policies),
             "issued_at": _iso_utc(now),
             "expires_at": exp_iso,
+            "policy_revision": policy_revision.strip() or "policy:default",
+            "issuer_id": (issuer_id or user_id).strip(),
+            "approver_id": (approver_id or user_id).strip(),
+            "consent_revision": max(1, int(consent_revision)),
         }
+        if content_hash:
+            payload["content_hash"] = content_hash.strip().lower()
+        if crop_scope_hash:
+            payload["crop_scope_hash"] = crop_scope_hash.strip().lower()
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         payload_b64 = _b64u_encode(canonical)
         sig_b64 = _b64u_encode(self._sign(payload_b64))
         token = f"v1.{payload_b64}.{sig_b64}"
+        eff_content_hash = content_hash.strip().lower() if content_hash else None
+        eff_crop_hash = crop_scope_hash.strip().lower() if crop_scope_hash else None
+        if self.consent_store is not None:
+            self.consent_store.save_consent(
+                DurableVisionConsentRecord(
+                    consent_id=cid,
+                    tenant_id=tenant_id.strip(),
+                    owner_user_id=user_id.strip(),
+                    workspace_id=workspace_id.strip(),
+                    artifact_id=artifact_id.strip(),
+                    content_hash=eff_content_hash or ("0" * 64),
+                    provider_id=provider_id.strip(),
+                    scope=scope.strip(),
+                    crop_scope_hash=eff_crop_hash or ("0" * 64),
+                    retention_policies=norm_policies,
+                    policy_revision=str(payload["policy_revision"]),
+                    issuer_id=str(payload["issuer_id"]),
+                    approver_id=str(payload["approver_id"]),
+                    consent_revision=max(1, int(consent_revision)),
+                    token_sha256=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                    expires_at=exp_iso,
+                )
+            )
         return VisionConsent(
             granted=True,
             consent_token=token,
@@ -345,6 +407,8 @@ class VisionConsentVerifier:
             scope=scope.strip(),
             expires_at=exp_iso,
             consent_id=cid,
+            content_hash=eff_content_hash,
+            crop_scope_hash=eff_crop_hash,
         )
 
     def revoke(
@@ -352,9 +416,26 @@ class VisionConsentVerifier:
         *,
         consent_id: str | None = None,
         consent_token: str | None = None,
+        tenant_id: str | None = None,
         reason: str = "user_revoked",
     ) -> None:
         self.revocation_registry.revoke(consent_id=consent_id, consent_token=consent_token, reason=reason)
+        if self.consent_store is not None:
+            tok_sha = hashlib.sha256(consent_token.encode("utf-8")).hexdigest() if consent_token else None
+            eff_cid = consent_id
+            eff_tid = tenant_id
+            if consent_token:
+                parsed = _parse_consent_token_envelope(consent_token)
+                if parsed is not None:
+                    eff_cid = eff_cid or str(parsed[0]["cid"])
+                    eff_tid = eff_tid or str(parsed[0]["tenant_id"])
+            if eff_tid or eff_cid or tok_sha:
+                self.consent_store.revoke_consent(
+                    tenant_id=eff_tid,
+                    consent_id=eff_cid,
+                    token_sha256=tok_sha,
+                    reason=reason,
+                )
 
     def verify(
         self,
@@ -366,6 +447,8 @@ class VisionConsentVerifier:
         expected_artifact_id: str,
         expected_provider_id: str,
         expected_scope: str = DEFAULT_VISION_CONSENT_SCOPE,
+        expected_content_hash: str | None = None,
+        expected_crop_scope_hash: str | None = None,
         now: datetime | None = None,
     ) -> tuple[bool, str]:
         if consent is None or not consent.granted:
@@ -385,8 +468,15 @@ class VisionConsentVerifier:
             return False, "vision consent token has expired"
 
         cid = str(payload["cid"])
+        tok_sha = hashlib.sha256(consent.consent_token.encode("utf-8")).hexdigest()
         if self.revocation_registry.is_revoked(consent_id=cid, consent_token=consent.consent_token):
             return False, "vision consent token has been revoked"
+        if self.consent_store is not None and self.consent_store.is_revoked(
+            tenant_id=str(payload["tenant_id"]),
+            consent_id=cid,
+            token_sha256=tok_sha,
+        ):
+            return False, "vision consent token has been revoked (durable store)"
 
         # Require caller principal context for full binding verification (fail closed).
         if not expected_user_id or not expected_tenant_id or not expected_workspace_id:
@@ -407,6 +497,39 @@ class VisionConsentVerifier:
             if declared_val and declared_val != token_val:
                 return False, f"vision consent envelope {field_name} disagrees with signed token"
 
+        tok_content_hash = payload.get("content_hash")
+        if (
+            expected_content_hash
+            and tok_content_hash
+            and str(tok_content_hash).lower() != expected_content_hash.strip().lower()
+        ):
+            return False, "vision consent content_hash mismatch (artifact modified)"
+        tok_crop_hash = payload.get("crop_scope_hash")
+        if (
+            expected_crop_scope_hash
+            and tok_crop_hash
+            and str(tok_crop_hash).lower() != expected_crop_scope_hash.strip().lower()
+        ):
+            return False, "vision consent crop_scope_hash mismatch (crop scope changed)"
+        if self.consent_store is not None:
+            stored = self.consent_store.get_consent(str(payload["tenant_id"]), cid)
+            if stored is not None:
+                if stored.revoked_at is not None:
+                    return False, "vision consent has been revoked"
+                if (
+                    expected_content_hash
+                    and stored.content_hash != "0" * 64
+                    and stored.content_hash != expected_content_hash.strip().lower()
+                ):
+                    return False, "vision consent content_hash mismatch against durable record"
+                if (
+                    expected_crop_scope_hash
+                    and stored.crop_scope_hash != "0" * 64
+                    and stored.crop_scope_hash != expected_crop_scope_hash.strip().lower()
+                ):
+                    return False, "vision consent crop_scope_hash mismatch against durable record"
+                if stored.provider_id != expected_provider_id:
+                    return False, "vision consent provider_id mismatch against durable record"
         return True, "consent verified"
 
 
@@ -808,6 +931,15 @@ class AtomicVisionCostGuard:
             return sum(bucket.values(), Decimal("0.00"))
 
 
+class _GatewayVisionDeniedError(RuntimeError):
+    """Raised internally when ModelGateway rejects a vision_invoke RPC call."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        self.code = code
+        self.reason = reason
+        super().__init__(f"{code}: {reason}")
+
+
 class ModelGatewayVisionAdapter:
     """Adapter routing vision fallback exclusively through ModelGateway callbacks or gateway HTTP client.
 
@@ -829,7 +961,15 @@ class ModelGatewayVisionAdapter:
         atomic_cost_guard: AtomicVisionCostGuard | None = None,
         policy: VisionFallbackPolicy | None = None,
         consent_verifier: VisionConsentVerifier | None = None,
+        profile: str | None = None,
     ) -> None:
+        eff_profile = (
+            (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+        )
+        if gateway_url and eff_profile == "production":
+            raise ValueError(
+                "untrusted HTTP gateway_url is forbidden in production; use ModelGatewayVisionAdapter.from_rpc_client()"
+            )
         if gateway_client is not None and (attest_fn is None or invoke_fn is None):
             if attest_fn is None and hasattr(gateway_client, "attest_vision"):
                 attest_fn = gateway_client.attest_vision
@@ -856,6 +996,155 @@ class ModelGatewayVisionAdapter:
         self.consent_verifier = consent_verifier or VisionConsentVerifier()
 
     @classmethod
+    def from_rpc_client(
+        cls,
+        rpc_client: Any,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+        workspace_id: str | None = None,
+        artifact_id: str | None = None,
+        job_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        consent_verifier: VisionConsentVerifier | None = None,
+        policy: VisionFallbackPolicy | None = None,
+        atomic_cost_guard: AtomicVisionCostGuard | None = None,
+    ) -> ModelGatewayVisionAdapter:
+        """Create an adapter wired to the real ModelGateway over authenticated internal RPC (R17-01)."""
+        import asyncio as _asyncio
+
+        def _call_sync(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+            coro = rpc_client.call(method, payload)
+            try:
+                _asyncio.get_running_loop()
+            except RuntimeError:
+                return dict(_asyncio.run(coro))
+            import concurrent.futures as _cf
+
+            with _cf.ThreadPoolExecutor(max_workers=1) as pool:
+                return dict(pool.submit(_asyncio.run, coro).result())
+
+        def _rpc_attest() -> VisionProviderAttestation:
+            try:
+                data = _call_sync(
+                    "model.vision_attest",
+                    {
+                        "tenantId": tenant_id or "*",
+                        "ownerUserId": owner_user_id or "",
+                        "workspaceId": workspace_id or "",
+                    },
+                )
+            except Exception as exc:
+                return VisionProviderAttestation(
+                    available=False,
+                    via_model_gateway=True,
+                    supports_vision=False,
+                    authorized=False,
+                    reason=f"ModelGateway RPC vision_attest failed: {type(exc).__name__}",
+                )
+            return VisionProviderAttestation(
+                available=bool(data.get("available", False)),
+                provider=str(data.get("provider") or ""),
+                model=str(data.get("model") or ""),
+                via_model_gateway=bool(data.get("viaModelGateway", True)),
+                supports_vision=bool(data.get("supportsVision", False)),
+                authorized=bool(data.get("authorized", False)),
+                retention_policy=str(data.get("retentionPolicy") or ""),
+                estimated_cost_usd=data.get("estimatedCostUsd"),
+                estimated_tokens=int(data.get("estimatedTokens", 0) or 0),
+                reason=str(data.get("reason") or ""),
+            )
+
+        def _rpc_invoke(
+            crops: Sequence[RedactedCrop],
+            requested_fields: Sequence[str],
+            attestation: VisionProviderAttestation,
+            context: Mapping[str, Any] | None = None,
+        ) -> VisionGatewayResponse:
+            ctx = context or {}
+            body = {
+                "tenantId": ctx.get("tenantId") or tenant_id or "",
+                "ownerUserId": ctx.get("ownerUserId") or owner_user_id or "",
+                "workspaceId": ctx.get("workspaceId") or workspace_id or "",
+                "artifactId": ctx.get("artifactId") or artifact_id or "",
+                "contentHash": ctx.get("contentHash") or "",
+                "jobId": ctx.get("jobId") or job_id or "",
+                "taskId": ctx.get("taskId") or task_id,
+                "runId": ctx.get("runId") or run_id,
+                "consentToken": ctx.get("consentToken") or "",
+                "consentId": ctx.get("consentId"),
+                "consentedRetentionPolicies": list(ctx.get("consentedRetentionPolicies") or ()),
+                "effectId": ctx.get("effectId"),
+                "maxCostUsd": ctx.get("maxCostUsd"),
+                "maxTokens": ctx.get("maxTokens"),
+                "provider": attestation.provider,
+                "model": attestation.model,
+                "requestedFields": list(requested_fields),
+                "crops": [
+                    {
+                        "cropId": c.crop_id,
+                        "page1": c.page1,
+                        "mimeType": c.mime_type,
+                        "imageBase64": base64.b64encode(c.image_bytes).decode("ascii"),
+                        "widthPx": c.width_px,
+                        "heightPx": c.height_px,
+                        "cropSha256": c.crop_sha256,
+                        "normalizedBbox": list(c.normalized_bbox),
+                        "redactedRegions": [list(r) for r in c.redacted_regions],
+                        "redacted": c.redacted,
+                        "redactionScope": c.redaction_scope,
+                        "residualPiiRiskDisclosed": c.residual_pii_risk_disclosed,
+                        "piiFullyRemoved": c.pii_fully_removed,
+                        "exifStripped": c.exif_stripped,
+                    }
+                    for c in crops
+                ],
+            }
+            try:
+                data = _call_sync("model.vision_invoke", body)
+            except Exception as exc:
+                err_code = getattr(exc, "code", None)
+                if isinstance(err_code, str) and err_code:
+                    raise _GatewayVisionDeniedError(err_code, str(exc)) from None
+                raise
+            if data.get("allowed") is False:
+                raise _GatewayVisionDeniedError(
+                    str(data.get("code") or DECISION_PROVIDER_UNAVAILABLE),
+                    str(data.get("reason") or "ModelGateway denied vision_invoke"),
+                )
+            proposals: list[VisionProposal] = []
+            for item in data.get("proposals") or ():
+                if not isinstance(item, dict):
+                    continue
+                proposals.append(
+                    VisionProposal(
+                        field_key=str(item.get("fieldKey") or item.get("field_key") or "unknown"),
+                        raw_text=item.get("rawText", item.get("raw_text")),
+                        normalized=item.get("normalized"),
+                        confidence=item.get("confidence"),
+                        crop_id=item.get("cropId", item.get("crop_id")),
+                        conditions=tuple(str(x) for x in (item.get("conditions") or ())),
+                    )
+                )
+            return VisionGatewayResponse(
+                proposals=tuple(proposals),
+                actual_cost_usd=data.get("actualCostUsd", data.get("actual_cost_usd")),
+                actual_tokens=int(data.get("actualTokens", data.get("actual_tokens", 0)) or 0),
+                attempt_id=data.get("attemptId", data.get("attempt_id")),
+            )
+
+        _rpc_invoke._accepts_context = True  # type: ignore[attr-defined]
+
+        return cls(
+            attest_fn=_rpc_attest,
+            invoke_fn=_rpc_invoke,
+            policy=policy,
+            consent_verifier=consent_verifier,
+            atomic_cost_guard=atomic_cost_guard,
+        )
+
+    @classmethod
     def from_gateway_url(
         cls,
         gateway_url: str,
@@ -866,8 +1155,16 @@ class ModelGatewayVisionAdapter:
         atomic_cost_guard: AtomicVisionCostGuard | None = None,
         policy: VisionFallbackPolicy | None = None,
         consent_verifier: VisionConsentVerifier | None = None,
+        profile: str | None = None,
     ) -> ModelGatewayVisionAdapter:
-        """Create an adapter wired to a live Model Gateway HTTP endpoint."""
+        """Create an adapter wired to a test/dev HTTP fixture (forbidden in production; use from_rpc_client)."""
+        eff_profile = (
+            (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+        )
+        if eff_profile == "production":
+            raise ValueError(
+                "untrusted HTTP gateway_url is forbidden in production; use ModelGatewayVisionAdapter.from_rpc_client()"
+            )
         return cls(
             gateway_url=gateway_url,
             gateway_auth_token=auth_token,
@@ -876,6 +1173,7 @@ class ModelGatewayVisionAdapter:
             atomic_cost_guard=atomic_cost_guard,
             policy=policy,
             consent_verifier=consent_verifier,
+            profile=eff_profile,
         )
 
     def attest_capability(self) -> VisionProviderAttestation:
@@ -1023,6 +1321,7 @@ class ModelGatewayVisionAdapter:
             )
 
         # Gate 1b: Full cryptographic, revocation, expiry & structural binding verification
+        crop_scope_hash = compute_crop_scope_hash(crops)
         consent_ok, consent_reason = self.consent_verifier.verify(
             consent,
             expected_user_id=user_id,
@@ -1031,6 +1330,8 @@ class ModelGatewayVisionAdapter:
             expected_artifact_id=source_artifact_id,
             expected_provider_id=attestation.provider,
             expected_scope=DEFAULT_VISION_CONSENT_SCOPE,
+            expected_content_hash=source_sha256,
+            expected_crop_scope_hash=crop_scope_hash,
         )
         if not consent_ok:
             return VisionFallbackResult(
@@ -1176,7 +1477,40 @@ class ModelGatewayVisionAdapter:
         # Invoke via ModelGateway callback (reservation stays charged even if downstream fails on retry)
         crop_tuple = tuple(crops)
         crop_by_id = {c.crop_id: c for c in crop_tuple}
-        response = self._invoke_fn(crop_tuple, tuple(request.requested_fields), attestation)
+        try:
+            if getattr(self._invoke_fn, "_accepts_context", False):
+                rpc_ctx = {
+                    "tenantId": tenant_id or "",
+                    "ownerUserId": user_id or "",
+                    "workspaceId": workspace_id or "",
+                    "artifactId": source_artifact_id,
+                    "contentHash": source_sha256,
+                    "jobId": attempt_key or source_artifact_id,
+                    "consentToken": consent.consent_token,
+                    "consentId": consent.consent_id,
+                    "consentedRetentionPolicies": list(consent.consented_retention_policies),
+                    "effectId": attempt_key or reservation_id,
+                    "maxCostUsd": f"{max_cost:.6f}",
+                    "maxTokens": max_tokens,
+                }
+                response = self._invoke_fn(crop_tuple, tuple(request.requested_fields), attestation, rpc_ctx)  # type: ignore[call-arg]
+            else:
+                response = self._invoke_fn(crop_tuple, tuple(request.requested_fields), attestation)
+        except _GatewayVisionDeniedError as denied:
+            return VisionFallbackResult(
+                decision=VisionFallbackDecision(
+                    allowed=False,
+                    code=denied.code,
+                    reason=denied.reason,
+                    invoked=False,
+                    provider=attestation.provider,
+                    model=attestation.model,
+                    estimated_cost_usd=f"{est_cost:.4f}",
+                    estimated_tokens=est_tokens,
+                    crop_count=len(crop_tuple),
+                    gate_failed="model_gateway",
+                )
+            )
 
         actual_cost_dec = _to_decimal(response.actual_cost_usd) if response.actual_cost_usd is not None else est_cost
         self._atomic_guard.commit(

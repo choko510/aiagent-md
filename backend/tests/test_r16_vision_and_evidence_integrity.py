@@ -1274,7 +1274,18 @@ def test_r16_04_authority_checks_across_all_store_methods() -> None:
     # Cross-owner evidence referencing o1's observation rejected
     with pytest.raises(EvidenceAuthorityError):
         store.record_evidence(replace(ev, evidence_id="ev_bad_owner", owner_id=o2))
-    store.record_evidence(ev)
+    store.record_evidence(
+        ev,
+        authority=EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=o1,
+            workspace_id=w1,
+            source_artifact_id=ev.source_artifact_id,
+            task_id=ev.task_id,
+            run_id=ev.run_id,
+            caller_role="multimodal_service",
+        ),
+    )
 
     # Read / list / query / export enforce owner_id, workspace_id, task_id, run_id
     assert store.get_observation(t1, "obs_auth_1", owner_id=o2) is None
@@ -1315,20 +1326,51 @@ def test_r16_04_upsert_immutability_non_resurrection_and_verified_promotion_guar
         observation_type="text_span",
         revision_number=2,
     )
-    store.record_observation(obs)
+    store.record_observation(
+        obs,
+        authority=EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=o1,
+            workspace_id=w1,
+            source_artifact_id=obs.source_artifact_id,
+            task_id=obs.task_id,
+            run_id=obs.run_id,
+            caller_role="multimodal_service",
+        ),
+    )
 
     # Cross-owner overwrite rejected
     with pytest.raises(EvidenceAuthorityError):
-        store.record_observation(replace(obs, owner_id=o2))
+        store.record_observation(
+            replace(obs, owner_id=o2),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o2, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
     # source_artifact_id mismatch rejected
     with pytest.raises(EvidenceImmutabilityError):
-        store.record_observation(replace(obs, source_artifact_id="art_other"))
+        store.record_observation(
+            replace(obs, source_artifact_id="art_other"),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
     # content_hash mutation rejected
     with pytest.raises(EvidenceImmutabilityError):
-        store.record_observation(replace(obs, content_hash=h2))
+        store.record_observation(
+            replace(obs, content_hash=h2),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
     # Older revision overwrite rejected
     with pytest.raises(EvidenceImmutabilityError):
-        store.record_observation(replace(obs, revision_number=1))
+        store.record_observation(
+            replace(obs, revision_number=1),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
 
     ev = CanonicalEvidenceV1(
         evidence_id="ev_imm_1",
@@ -1341,22 +1383,52 @@ def test_r16_04_upsert_immutability_non_resurrection_and_verified_promotion_guar
         verification_status="unverified",
         revision_number=2,
     )
-    store.record_evidence(ev)
+    store.record_evidence(
+        ev,
+        authority=EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=o1,
+            workspace_id=w1,
+            source_artifact_id=ev.source_artifact_id,
+            task_id=ev.task_id,
+            run_id=ev.run_id,
+            caller_role="multimodal_service",
+        ),
+    )
 
     # Cross-owner / artifact mismatch / older revision rejected on evidence
     with pytest.raises(EvidenceAuthorityError):
-        store.record_evidence(replace(ev, owner_id=o2))
+        store.record_evidence(
+            replace(ev, owner_id=o2),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o2, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
     with pytest.raises(EvidenceImmutabilityError):
-        store.record_evidence(replace(ev, revision_number=1))
+        store.record_evidence(
+            replace(ev, revision_number=1),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
 
     # Unauthorized promotion unverified -> verified rejected!
     with pytest.raises(EvidenceAuthorityError):
-        store.record_evidence(replace(ev, verification_status="verified", revision_number=3))
+        store.record_evidence(
+            replace(ev, verification_status="verified", revision_number=3),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
 
     # Promotion WITH explicit verifier_authority succeeds!
+    _imm_auth = EvidenceAuthorityScope(
+        tenant_id=t1, owner_id=o1, workspace_id=w1, source_artifact_id="art_1", caller_role="multimodal_service"
+    )
     promoted = store.record_evidence(
         replace(ev, verification_status="verified", revision_number=3),
-        verifier_authority="result_verifier_v1",
+        authority=_imm_auth,
+        verifier_authority="camp_a:result_verifier",
     )
     assert promoted.verification_status == "verified"
 
@@ -1381,11 +1453,13 @@ def test_r16_04_upsert_immutability_non_resurrection_and_verified_promotion_guar
     with pytest.raises(EvidenceImmutabilityError):
         store.record_evidence(
             replace(ev, verification_status="unverified", revision_number=4, revoked_at=None),
+            authority=_imm_auth,
         )
     with pytest.raises(EvidenceImmutabilityError):
         store.record_evidence(
             replace(ev, verification_status="verified", revision_number=4, revoked_at=None),
-            verifier_authority="result_verifier_v1",
+            authority=_imm_auth,
+            verifier_authority="camp_a:result_verifier",
         )
 
 
@@ -1397,6 +1471,13 @@ def test_r16_04_contradiction_edge_scope_validation_and_revoked_vs_superseded() 
     h = hashlib.sha256(b"edge").hexdigest()
 
     def _add(obs_id: str, ev_id: str, owner: str, ws: str, val: str) -> None:
+        _a = EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=owner,
+            workspace_id=ws,
+            source_artifact_id=f"art_{ev_id}",
+            caller_role="multimodal_service",
+        )
         store.record_observation(
             CanonicalObservationV1(
                 observation_id=obs_id,
@@ -1408,7 +1489,8 @@ def test_r16_04_contradiction_edge_scope_validation_and_revoked_vs_superseded() 
                 content_hash=h,
                 parser_version="1.0",
                 observation_type="structured_metric",
-            )
+            ),
+            authority=_a,
         )
         store.record_evidence(
             CanonicalEvidenceV1(
@@ -1421,7 +1503,8 @@ def test_r16_04_contradiction_edge_scope_validation_and_revoked_vs_superseded() 
                 claim_key="price",
                 normalized_value_json={"amount": val},
                 verification_status="unverified",
-            )
+            ),
+            authority=_a,
         )
 
     _add("o_a", "e_a", o1, w1, "100")
@@ -1660,7 +1743,18 @@ def test_r16_b_03_unconditional_verifier_authority_required_for_verified() -> No
         parser_version="wex/1.0",
         observation_type="text_span",
     )
-    store.record_observation(obs)
+    store.record_observation(
+        obs,
+        authority=EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=o1,
+            workspace_id=w1,
+            source_artifact_id=obs.source_artifact_id,
+            task_id=obs.task_id,
+            run_id=obs.run_id,
+            caller_role="multimodal_service",
+        ),
+    )
 
     # 1. Untagged / web_extraction create with authority=None and verifier_authority=None MUST fail closed!
     ev_untagged = CanonicalEvidenceV1(
@@ -1673,18 +1767,31 @@ def test_r16_b_03_unconditional_verifier_authority_required_for_verified() -> No
         claim_key="price",
         verification_status="verified",
     )
+    _b03_basic_auth = EvidenceAuthorityScope(
+        tenant_id=t1, owner_id=o1, workspace_id=w1, source_artifact_id="art_b03", caller_role="web_extraction"
+    )
     with pytest.raises(EvidenceAuthorityError, match="verifier_authority"):
-        store.record_evidence(ev_untagged, verifier_authority=None)
+        store.record_evidence(ev_untagged, authority=_b03_basic_auth, verifier_authority=None)
     with pytest.raises(EvidenceAuthorityError, match="verifier_authority"):
-        store.record_evidence(ev_untagged, verifier_authority="   ")
+        store.record_evidence(ev_untagged, authority=_b03_basic_auth, verifier_authority="   ")
 
     # 2. Succeeds when explicit verifier_authority is provided
-    saved = store.record_evidence(ev_untagged, verifier_authority="result_verifier_v1")
+    _b03_auth = EvidenceAuthorityScope(
+        tenant_id=t1,
+        owner_id=o1,
+        workspace_id=w1,
+        source_artifact_id="art_b03",
+        caller_role="camp_a_result_verifier",
+        verifier_authority="camp_a:result_verifier",
+    )
+    saved = store.record_evidence(ev_untagged, authority=_b03_auth, verifier_authority="camp_a:result_verifier")
     assert saved.verification_status == "verified"
 
     # 3. Update path on already-verified record WITHOUT verifier_authority MUST also fail closed!
     with pytest.raises(EvidenceAuthorityError, match="verifier_authority"):
-        store.record_evidence(replace(ev_untagged, revision_number=2), verifier_authority=None)
+        store.record_evidence(
+            replace(ev_untagged, revision_number=2), authority=_b03_basic_auth, verifier_authority=None
+        )
 
     # 4. ingest_external_observation(..., verification_status="verified") without verifier_authority MUST fail closed!
     with pytest.raises(EvidenceAuthorityError, match="verifier_authority"):
@@ -1739,15 +1846,47 @@ def test_r16_b_04_upsert_cannot_strip_task_id_or_run_id_bindings() -> None:
         task_id="task_bound",
         run_id="run_bound",
     )
-    store.record_observation(obs)
+    store.record_observation(
+        obs,
+        authority=EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=o1,
+            workspace_id=w1,
+            source_artifact_id=obs.source_artifact_id,
+            task_id=obs.task_id,
+            run_id=obs.run_id,
+            caller_role="multimodal_service",
+        ),
+    )
 
     # Stripping task_id or run_id via None on observation upsert MUST fail closed
     with pytest.raises(EvidenceAuthorityError, match="task_id"):
-        store.record_observation(replace(obs, task_id=None, revision_number=2))
+        store.record_observation(
+            replace(obs, task_id=None, revision_number=2),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
     with pytest.raises(EvidenceAuthorityError, match="run_id"):
-        store.record_observation(replace(obs, run_id=None, revision_number=2))
+        store.record_observation(
+            replace(obs, run_id=None, revision_number=2),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
     # Preserving bindings succeeds
-    updated_obs = store.record_observation(replace(obs, revision_number=2))
+    updated_obs = store.record_observation(
+        replace(obs, revision_number=2),
+        authority=EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=o1,
+            workspace_id=w1,
+            source_artifact_id=obs.source_artifact_id,
+            task_id=obs.task_id,
+            run_id=obs.run_id,
+            caller_role="multimodal_service",
+        ),
+    )
     assert updated_obs.task_id == "task_bound" and updated_obs.run_id == "run_bound"
 
     ev = CanonicalEvidenceV1(
@@ -1762,15 +1901,47 @@ def test_r16_b_04_upsert_cannot_strip_task_id_or_run_id_bindings() -> None:
         task_id="task_bound",
         run_id="run_bound",
     )
-    store.record_evidence(ev)
+    store.record_evidence(
+        ev,
+        authority=EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=o1,
+            workspace_id=w1,
+            source_artifact_id=ev.source_artifact_id,
+            task_id=ev.task_id,
+            run_id=ev.run_id,
+            caller_role="multimodal_service",
+        ),
+    )
 
     # Stripping task_id or run_id via None on evidence upsert MUST fail closed
     with pytest.raises(EvidenceAuthorityError, match="task_id"):
-        store.record_evidence(replace(ev, task_id=None, revision_number=2))
+        store.record_evidence(
+            replace(ev, task_id=None, revision_number=2),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
     with pytest.raises(EvidenceAuthorityError, match="run_id"):
-        store.record_evidence(replace(ev, run_id=None, revision_number=2))
+        store.record_evidence(
+            replace(ev, run_id=None, revision_number=2),
+            authority=EvidenceAuthorityScope(
+                tenant_id=t1, owner_id=o1, workspace_id=w1, caller_role="multimodal_service"
+            ),
+        )
     # Preserving bindings succeeds
-    updated_ev = store.record_evidence(replace(ev, revision_number=2))
+    updated_ev = store.record_evidence(
+        replace(ev, revision_number=2),
+        authority=EvidenceAuthorityScope(
+            tenant_id=t1,
+            owner_id=o1,
+            workspace_id=w1,
+            source_artifact_id=ev.source_artifact_id,
+            task_id=ev.task_id,
+            run_id=ev.run_id,
+            caller_role="multimodal_service",
+        ),
+    )
     assert updated_ev.task_id == "task_bound" and updated_ev.run_id == "run_bound"
 
     # Verify PostgreSQL ON CONFLICT DO UPDATE ... WHERE SQL guards use IS NOT DISTINCT FROM for task_id & run_id
