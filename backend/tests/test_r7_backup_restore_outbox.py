@@ -496,3 +496,437 @@ def test_prepare_cgroup_v2_delegation_recovers_from_supervisor_leaf_and_fails_fa
         is None
     )
     assert calls == 1
+
+
+def test_r17_preflight_key_validation_writes_zero_files_before_dump(
+    pg, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R17-01: Pre-flight key validation fails closed before creating backup_dir, connecting to DB, or dumping."""
+    import aiagent_core.ops as ops_mod
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    for var in (
+        "AIAGENT_BACKUP_KEY",
+        "AIAGENT_BACKUP_KEY_FILE",
+        "AIAGENT_BACKUP_ENCRYPTION_KEY",
+        "AIAGENT_BACKUP_ENCRYPTION_KEY_FILE",
+        "AIAGENT_BACKUP_KEYS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    temp_root = tmp_path / "preflight_tmp"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+
+    called = {"connect": False, "dump": False}
+
+    def _forbid_connect(*args, **kwargs):
+        called["connect"] = True
+        raise AssertionError("connect() must not be called when pre-flight key check fails")
+
+    def _forbid_dump(*args, **kwargs):
+        called["dump"] = True
+        raise AssertionError("_logical_dump_db() must not be called when pre-flight key check fails")
+
+    monkeypatch.setattr(ops_mod, "connect", _forbid_connect)
+    monkeypatch.setattr(ops_mod, "_logical_dump_db", _forbid_dump)
+
+    paths = _make_paths(tmp_path)
+    src_art = tmp_path / "art_src"
+    src_art.mkdir()
+    (src_art / "secret.txt").write_text("TOP_SECRET_ARTIFACT", encoding="utf-8")
+
+    # 1. Missing key in production
+    bdir_missing = tmp_path / "b_preflight_missing"
+    with pytest.raises(OpsError, match="production profile requires"):
+        backup(paths, pg.owner, bdir_missing, artifact_dirs={"blobs": src_art}, db_format="logical")
+    assert not bdir_missing.exists(), "backup_dir must not be created when pre-flight key validation fails"
+    assert list(temp_root.iterdir()) == [], "zero staging files/dirs may be created on pre-flight failure"
+    assert called == {"connect": False, "dump": False}
+
+    # 2. Invalid key length fails pre-flight in any profile
+    bdir_bad_key = tmp_path / "b_preflight_bad_key"
+    with pytest.raises(OpsError, match="must be exactly 32 bytes"):
+        backup(paths, pg.owner, bdir_bad_key, db_format="logical", encryption_key=b"too-short")
+    assert not bdir_bad_key.exists()
+    assert list(temp_root.iterdir()) == []
+
+    # 3. Missing AIAGENT_BACKUP_ENCRYPTION_KEY_FILE fails pre-flight
+    monkeypatch.setenv("AIAGENT_BACKUP_ENCRYPTION_KEY_FILE", str(tmp_path / "does_not_exist.key"))
+    bdir_missing_file = tmp_path / "b_preflight_missing_file"
+    with pytest.raises(OpsError, match="backup encryption key file not found"):
+        backup(paths, pg.owner, bdir_missing_file, db_format="logical")
+    assert not bdir_missing_file.exists()
+    assert list(temp_root.iterdir()) == []
+
+
+def test_r17_artifact_encryption_at_rest_tamper_and_reuse_verification(
+    pg, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R17-01: All artifacts are encrypted with streaming AES-256-GCM, verified on restore, and verified on reuse."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    paths = _make_paths(tmp_path)
+    k1 = os.urandom(32)
+    monkeypatch.setenv("AIAGENT_BACKUP_ENCRYPTION_KEY", k1.hex())
+
+    blobs_dir = tmp_path / "src_blobs"
+    ws_dir = tmp_path / "src_workspace"
+    (blobs_dir / "nested").mkdir(parents=True)
+    ws_dir.mkdir(parents=True)
+    sentinel_a = b"SENSITIVE_BLOB_PAYLOAD_ALPHA_12345"
+    sentinel_b = b"SENSITIVE_WORKSPACE_FILE_BETA_67890"
+    (blobs_dir / "nested" / "a.bin").write_bytes(sentinel_a)
+    (ws_dir / "notes.txt").write_bytes(sentinel_b)
+
+    bdir = tmp_path / "b_enc_artifacts"
+    summary = backup(
+        paths,
+        pg.owner,
+        bdir,
+        artifact_dirs={"blobs": blobs_dir, "workspace": ws_dir},
+        db_format="logical",
+    )
+    assert summary["backupSucceeded"] is True
+    assert summary["artifactCount"] == 2
+
+    manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["encryption"]["cipher"] == "AES-256-GCM"
+    assert manifest["encryption"]["artifactsEncrypted"] is True
+    assert len(manifest["encryption"]["nonce"]) == 24
+
+    # Verify zero plaintext artifact files or sentinel bytes exist anywhere in backup_dir
+    for p in bdir.rglob("*"):
+        if p.is_file():
+            raw = p.read_bytes()
+            assert sentinel_a not in raw, f"plaintext sentinel_a leaked in {p}"
+            assert sentinel_b not in raw, f"plaintext sentinel_b leaked in {p}"
+
+    nonces: set[str] = set()
+    for item in manifest["artifacts"]:
+        assert item["cipher"] == "AES-256-GCM"
+        assert item["keyId"] == "env-k1"
+        assert len(item["nonce"]) == 24
+        assert len(item["encryptedSha256"]) == 64
+        assert item["bundlePath"].endswith(".enc")
+        assert summary["backupId"] in item["aad"]
+        assert item["relativePath"] in item["aad"]
+        nonces.add(item["nonce"])
+        # Byte-for-byte compatibility with standard AESGCM
+        enc_blob = (bdir / item["bundlePath"]).read_bytes()
+        assert enc_blob[:12] == bytes.fromhex(item["nonce"])
+        pt = AESGCM(k1).decrypt(enc_blob[:12], enc_blob[12:], item["aad"].encode("utf-8"))
+        assert hashlib.sha256(pt).hexdigest() == item["sha256"]
+    assert len(nonces) == 2, "each artifact must use a unique random 96-bit nonce"
+
+    # Full restore into isolated DB + artifact_restore_dir verifies decrypted artifacts match originals
+    base_url = pg.owner.rsplit("/", 1)[0]
+    target_db_name = f"aiagent_r17_art_{os.urandom(4).hex()}"
+    with psycopg.connect(f"{base_url}/postgres", autocommit=True) as admin_c:
+        admin_c.execute(f'CREATE DATABASE "{target_db_name}"')
+    target_dsn = f"{base_url}/{target_db_name}"
+    art_restore_dir = tmp_path / "restored_art"
+    try:
+        report = restore(
+            paths,
+            bdir,
+            target_dsn=target_dsn,
+            artifact_restore_dir=art_restore_dir,
+            ack_isolated_target=True,
+        )
+        assert report["restoreSucceeded"] is True
+        assert (art_restore_dir / "blobs" / "nested" / "a.bin").read_bytes() == sentinel_a
+        assert (art_restore_dir / "workspace" / "notes.txt").read_bytes() == sentinel_b
+    finally:
+        with psycopg.connect(f"{base_url}/postgres", autocommit=True) as admin_c:
+            admin_c.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                (target_db_name,),
+            )
+            admin_c.execute(f'DROP DATABASE IF EXISTS "{target_db_name}"')
+
+    # Artifact ciphertext flip (even after recomputing encryptedSha256 + manifest.hmac) fails AEAD tag check
+    temp_root = tmp_path / "art_tamper_tmp"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+
+    tampered_dir = tmp_path / "b_art_tampered"
+    import shutil
+
+    shutil.copytree(bdir, tampered_dir)
+    t_manifest = json.loads((tampered_dir / "manifest.json").read_text(encoding="utf-8"))
+    art0_path = tampered_dir / t_manifest["artifacts"][0]["bundlePath"]
+    ct_bytes = bytearray(art0_path.read_bytes())
+    ct_bytes[-1] ^= 0x80
+    art0_path.write_bytes(bytes(ct_bytes))
+    t_manifest["artifacts"][0]["encryptedSha256"] = hashlib.sha256(bytes(ct_bytes)).hexdigest()
+    new_m_bytes = json.dumps(t_manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+    (tampered_dir / "manifest.json").write_bytes(new_m_bytes)
+    (tampered_dir / "manifest.sha256").write_text(
+        f"{hashlib.sha256(new_m_bytes).hexdigest()}  manifest.json\n", encoding="utf-8"
+    )
+    (tampered_dir / "manifest.hmac").write_text(
+        f"env-k1:{hmac.new(k1, new_m_bytes, hashlib.sha256).hexdigest()}\n", encoding="utf-8"
+    )
+    with pytest.raises(OpsError, match="AEAD decryption/authentication failed"):
+        restore(
+            paths,
+            tampered_dir,
+            target_dsn=pg.owner,
+            artifact_restore_dir=tmp_path / "should_not_populate",
+            ack_isolated_target=True,
+        )
+    assert list(temp_root.glob("aiagent-restore-*")) == []
+
+    # Pre-encrypted artifact reuse: valid reuse succeeds, tampered/plaintext reuse fails closed
+    bdir_reuse = tmp_path / "b_reuse_ok"
+    summary_reuse = backup(
+        paths,
+        pg.owner,
+        bdir_reuse,
+        artifact_dirs={"blobs": blobs_dir, "workspace": ws_dir},
+        db_format="logical",
+        reuse_backup_dir=bdir,
+    )
+    assert summary_reuse["backupSucceeded"] is True
+    reuse_manifest = json.loads((bdir_reuse / "manifest.json").read_text(encoding="utf-8"))
+    assert all(item.get("reusedFromBackupId") == summary["backupId"] for item in reuse_manifest["artifacts"])
+
+    # Reuse from tampered bundle (bad AEAD tag) fails closed
+    bdir_reuse_fail = tmp_path / "b_reuse_fail"
+    with pytest.raises(OpsError, match="reusable artifact verification failed"):
+        backup(
+            paths,
+            pg.owner,
+            bdir_reuse_fail,
+            artifact_dirs={"blobs": blobs_dir, "workspace": ws_dir},
+            db_format="logical",
+            reuse_backup_dir=tampered_dir,
+        )
+
+    # Reuse where prior artifact was replaced with raw plaintext fails closed (envelope size / AEAD check)
+    plaintext_reuse_dir = tmp_path / "b_reuse_plaintext"
+    shutil.copytree(bdir, plaintext_reuse_dir)
+    pt_manifest = json.loads((plaintext_reuse_dir / "manifest.json").read_text(encoding="utf-8"))
+    pt_art_path = plaintext_reuse_dir / pt_manifest["artifacts"][0]["bundlePath"]
+    pt_art_path.write_bytes(sentinel_a)
+    pt_manifest["artifacts"][0]["encryptedSha256"] = hashlib.sha256(sentinel_a).hexdigest()
+    pt_m_bytes = json.dumps(pt_manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+    (plaintext_reuse_dir / "manifest.json").write_bytes(pt_m_bytes)
+    (plaintext_reuse_dir / "manifest.sha256").write_text(
+        f"{hashlib.sha256(pt_m_bytes).hexdigest()}  manifest.json\n", encoding="utf-8"
+    )
+    (plaintext_reuse_dir / "manifest.hmac").write_text(
+        f"env-k1:{hmac.new(k1, pt_m_bytes, hashlib.sha256).hexdigest()}\n", encoding="utf-8"
+    )
+    with pytest.raises(OpsError, match="envelope size mismatch|reusable artifact"):
+        backup(
+            paths,
+            pg.owner,
+            tmp_path / "b_reuse_pt_fail",
+            artifact_dirs={"blobs": blobs_dir, "workspace": ws_dir},
+            db_format="logical",
+            reuse_backup_dir=plaintext_reuse_dir,
+        )
+
+
+def test_r17_mid_backup_and_mid_restore_oserror_leaves_zero_plaintext_temp_files(
+    pg, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R17-01: Simulated mid-backup and mid-restore OSError leaves zero plaintext temp files on disk."""
+    import aiagent_core.ops as ops_mod
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    paths = _make_paths(tmp_path)
+    k1 = os.urandom(32)
+
+    temp_root = tmp_path / "io_fail_tmp"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+
+    art_dir = tmp_path / "art_io"
+    art_dir.mkdir()
+    (art_dir / "f1.bin").write_bytes(b"artifact-one-data")
+
+    # 1. Mid-backup OSError while encrypting artifact (after DB dump is staged)
+    orig_encrypt = ops_mod._backup_aead_encrypt_file
+    encrypt_calls = 0
+
+    def _failing_encrypt(*args, **kwargs):
+        nonlocal encrypt_calls
+        encrypt_calls += 1
+        if encrypt_calls == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_encrypt(*args, **kwargs)
+
+    monkeypatch.setattr(ops_mod, "_backup_aead_encrypt_file", _failing_encrypt)
+    bdir_fail = tmp_path / "b_mid_fail"
+    with pytest.raises(OSError, match="No space left on device"):
+        backup(
+            paths,
+            pg.owner,
+            bdir_fail,
+            artifact_dirs={"blobs": art_dir},
+            db_format="logical",
+            keyring={"k1": k1},
+            active_key_id="k1",
+        )
+    assert not (bdir_fail / "db.logical.json").exists(), "plaintext DB dump must never be left in backup_dir"
+    assert list(temp_root.glob("aiagent-backup-stage-*")) == [], "backup staging temp dir must be cleaned up"
+
+    # Restore real encryptor and create a valid encrypted backup
+    monkeypatch.setattr(ops_mod, "_backup_aead_encrypt_file", orig_encrypt)
+    bdir_ok = tmp_path / "b_ok_for_restore_fail"
+    backup(
+        paths,
+        pg.owner,
+        bdir_ok,
+        artifact_dirs={"blobs": art_dir},
+        db_format="logical",
+        keyring={"k1": k1},
+        active_key_id="k1",
+    )
+
+    # 2. Mid-restore OSError while decrypting artifact (after DB dump was decrypted into temp dir)
+    orig_decrypt = ops_mod._backup_aead_decrypt_file
+    decrypt_calls = 0
+
+    def _failing_decrypt(*args, **kwargs):
+        nonlocal decrypt_calls
+        decrypt_calls += 1
+        if decrypt_calls == 2:
+            raise OSError(errno.EIO, "Simulated disk read error")
+        return orig_decrypt(*args, **kwargs)
+
+    monkeypatch.setattr(ops_mod, "_backup_aead_decrypt_file", _failing_decrypt)
+    with pytest.raises(OSError, match="Simulated disk read error"):
+        restore(
+            paths,
+            bdir_ok,
+            target_dsn=pg.owner,
+            artifact_restore_dir=tmp_path / "art_restore_fail",
+            ack_isolated_target=True,
+            keyring={"k1": k1},
+        )
+    assert list(temp_root.glob("aiagent-restore-*")) == [], "restore temp decrypt dir must be cleaned up on OSError"
+
+
+def test_r17_large_dump_and_artifact_bounded_streaming_memory(
+    pg, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R17-01: 16 MiB synthetic dump & artifact backup/restore keeps tracemalloc peak well below file size."""
+    import tracemalloc
+
+    from aiagent_core.ops import _backup_aead_decrypt_file, _backup_aead_encrypt_file
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    paths = _make_paths(tmp_path)
+    k1 = os.urandom(32)
+    payload_size = 16 * 1024 * 1024  # 16 MiB
+
+    # 1. Direct streaming AES-256-GCM encrypt/decrypt of a 16 MiB synthetic DB dump
+    dump_plain = tmp_path / "synthetic_16m.dump"
+    dump_enc = tmp_path / "synthetic_16m.dump.enc"
+    dump_dec = tmp_path / "synthetic_16m.dump.dec"
+    chunk_64k = os.urandom(65536)
+    with dump_plain.open("wb") as fh:
+        for _ in range(payload_size // len(chunk_64k)):
+            fh.write(chunk_64k)
+
+    aad = b"aiagent-backup-v1:test-16m:synthetic_16m.dump:k1"
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    enc_meta = _backup_aead_encrypt_file(k1, dump_plain, dump_enc, aad)
+    _, enc_peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.reset_peak()
+    dec_meta = _backup_aead_decrypt_file(
+        k1,
+        dump_enc,
+        dump_dec,
+        aad,
+        expected_nonce_hex=enc_meta["nonce"],
+        expected_encrypted_sha256=enc_meta["encryptedSha256"],
+        expected_plaintext_sha256=enc_meta["sha256"],
+        label="synthetic 16MiB dump",
+    )
+    _, dec_peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert enc_meta["bytes"] == payload_size
+    assert dec_meta["sha256"] == enc_meta["sha256"]
+    assert enc_peak_bytes < 2 * 1024 * 1024, f"streaming encrypt peak {enc_peak_bytes} bytes exceeded 2 MiB bound"
+    assert dec_peak_bytes < 2 * 1024 * 1024, f"streaming decrypt peak {dec_peak_bytes} bytes exceeded 2 MiB bound"
+    dump_plain.unlink()
+    dump_enc.unlink()
+    dump_dec.unlink()
+
+    # 2. Full backup() + restore() with a 16 MiB synthetic artifact on live PostgreSQL
+    art_dir = tmp_path / "large_art_src"
+    art_dir.mkdir()
+    large_art = art_dir / "model_blob_16m.bin"
+    with large_art.open("wb") as fh:
+        for _ in range(payload_size // len(chunk_64k)):
+            fh.write(chunk_64k)
+    expected_art_sha = hashlib.sha256()
+    with large_art.open("rb") as fh:
+        for blk in iter(lambda: fh.read(65536), b""):
+            expected_art_sha.update(blk)
+    expected_art_hex = expected_art_sha.hexdigest()
+
+    bdir = tmp_path / "b_large_16m"
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    summary = backup(
+        paths,
+        pg.owner,
+        bdir,
+        artifact_dirs={"blobs": art_dir},
+        db_format="logical",
+        keyring={"k1": k1},
+        active_key_id="k1",
+    )
+    _, backup_peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert summary["backupSucceeded"] is True
+    assert backup_peak_bytes < 8 * 1024 * 1024, (
+        f"full backup() peak {backup_peak_bytes} bytes exceeded 8 MiB bound for 16 MiB artifact"
+    )
+
+    base_url = pg.owner.rsplit("/", 1)[0]
+    target_db_name = f"aiagent_r17_16m_{os.urandom(4).hex()}"
+    with psycopg.connect(f"{base_url}/postgres", autocommit=True) as admin_c:
+        admin_c.execute(f'CREATE DATABASE "{target_db_name}"')
+    target_dsn = f"{base_url}/{target_db_name}"
+    art_out = tmp_path / "large_art_restored"
+    try:
+        tracemalloc.start()
+        tracemalloc.reset_peak()
+        report = restore(
+            paths,
+            bdir,
+            target_dsn=target_dsn,
+            artifact_restore_dir=art_out,
+            ack_isolated_target=True,
+            keyring={"k1": k1},
+        )
+        _, restore_peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        assert report["restoreSucceeded"] is True
+        assert restore_peak_bytes < 8 * 1024 * 1024, (
+            f"full restore() peak {restore_peak_bytes} bytes exceeded 8 MiB bound for 16 MiB artifact"
+        )
+        restored_sha = hashlib.sha256()
+        with (art_out / "blobs" / "model_blob_16m.bin").open("rb") as fh:
+            for blk in iter(lambda: fh.read(65536), b""):
+                restored_sha.update(blk)
+        assert restored_sha.hexdigest() == expected_art_hex
+    finally:
+        with psycopg.connect(f"{base_url}/postgres", autocommit=True) as admin_c:
+            admin_c.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                (target_db_name,),
+            )
+            admin_c.execute(f'DROP DATABASE IF EXISTS "{target_db_name}"')
