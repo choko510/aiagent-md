@@ -72,6 +72,7 @@ _CODE_TO_STATUS = {
     "SCOPE_REVOKED": "REVOKED",
     "TERMINAL": "CANCELLED",
     "BUDGET_EXHAUSTED": "BUDGET",
+    "EXPLORATION_LOOP_SAFE_STOP": "PARTIAL",
     "MODEL_OUTCOME_UNKNOWN": "UNKNOWN_EFFECT",
     "CONTEXT_OUTCOME_UNKNOWN": "UNKNOWN_EFFECT",
     "PROVIDER_OUTCOME_UNKNOWN": "UNKNOWN_EFFECT",
@@ -383,7 +384,65 @@ class DeepAgentsRuntime:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    async def run_segment(self, claim: Claim, profile: str, *, on_delta: Any = None) -> SegmentOutcome:
+    def _format_goal_and_plan_prompt(self, goal_spec: Any, execution_plan: Any) -> str:
+        """Format authoritative GoalSpec constraints and active ExecutionPlan for DeepAgents system prompt (CAMP-A R1/R2)."""
+        if goal_spec is None and execution_plan is None:
+            return ""
+        lines: list[str] = []
+        if goal_spec is not None:
+            hcs = tuple(getattr(goal_spec, "hard_constraints", ()) or ()) or tuple(getattr(goal_spec, "constraints", ()) or ())
+            acs = tuple(getattr(goal_spec, "acceptance_criteria", ()) or ())
+            fas = tuple(getattr(goal_spec, "forbidden_actions", ()) or ())
+            ftools = sorted(getattr(goal_spec, "forbidden_tools", frozenset()) or ())
+            atools = sorted(getattr(goal_spec, "allowed_tools", frozenset()) or ())
+            approvals = tuple(getattr(goal_spec, "required_approvals", ()) or ())
+            reqs = tuple(getattr(goal_spec, "evidence_requirements", ()) or ())
+            deadline = getattr(goal_spec, "deadline_at", None)
+            budget = getattr(goal_spec, "max_micro_usd", None)
+            if hcs or acs or fas or ftools or atools or approvals or reqs or deadline or budget is not None:
+                lines.append("<authoritative_goal_constraints>")
+                if hcs:
+                    lines.append("Hard Constraints (MUST NOT be weakened or dropped): " + "; ".join(str(x) for x in hcs))
+                if fas:
+                    lines.append("Forbidden Actions (MUST NOT perform): " + "; ".join(str(x) for x in fas))
+                if ftools:
+                    lines.append("Forbidden Tools (MUST NOT call): " + ", ".join(str(t) for t in ftools))
+                if atools:
+                    lines.append("Allowed Tools: " + ", ".join(str(t) for t in atools))
+                if approvals:
+                    lines.append("Required Approvals: " + "; ".join(str(a) for a in approvals))
+                if acs:
+                    lines.append("Acceptance Criteria (verified independently): " + "; ".join(str(x) for x in acs))
+                if reqs:
+                    lines.append("Evidence Requirements: " + "; ".join(str(x) for x in reqs))
+                if deadline:
+                    lines.append(f"Deadline: {deadline}")
+                if budget is not None:
+                    lines.append(f"Budget Cap (micro-USD): {int(budget)}")
+                lines.append("</authoritative_goal_constraints>")
+        if execution_plan is not None:
+            steps = getattr(execution_plan, "steps", {}) or {}
+            if steps:
+                lines.append("<active_execution_plan>")
+                for sid, st in list(steps.items())[:16]:
+                    lines.append(f"- [{st.status.value}] {sid}: {st.description}")
+                lines.append("</active_execution_plan>")
+        return "\n".join(lines)
+
+    async def run_segment(
+        self,
+        claim: Claim,
+        profile: str,
+        *,
+        on_delta: Any = None,
+        goal_spec: Any = None,
+        execution_plan: Any = None,
+        middleware_chain: Any = None,
+        loop_guard: Any = None,
+        subagent_coordinator: Any = None,
+        budget_micro_usd: int | None = None,
+        spent_micro_usd: int = 0,
+    ) -> SegmentOutcome:
         if profile == "development":
             dev_cycle = await asyncio.to_thread(self._load_queued_dev_cycle, claim)
             if dev_cycle is not None:
@@ -394,7 +453,34 @@ class DeepAgentsRuntime:
                 seg: SegmentOutcome = await self.dev_runner.run_cycle_segment(claim, dev_cycle)
                 return seg
         selected_model = self._run_model(claim)
-        rc = RunCtx(claim, self.gw, selected_model, on_delta)
+        from aiagent_domain.tools import PROFILE_TOOLS
+
+        allowed_tools = frozenset(PROFILE_TOOLS.get(profile, ()))
+        if goal_spec is None:
+            try:
+                from .planner_store import load_goal_spec
+
+                goal_spec = await asyncio.to_thread(
+                    load_goal_spec, self.db, claim.tenant_id, claim.task_id, claim.goal_revision
+                )
+            except Exception:
+                goal_spec = None
+        if goal_spec is not None and getattr(goal_spec, "allowed_tools", None):
+            allowed_tools = allowed_tools & frozenset(goal_spec.allowed_tools)
+        rc = RunCtx(
+            claim,
+            self.gw,
+            selected_model,
+            on_delta,
+            goal_spec=goal_spec,
+            execution_plan=execution_plan,
+            middleware_chain=middleware_chain,
+            loop_guard=loop_guard,
+            subagent_coordinator=subagent_coordinator,
+            budget_micro_usd=budget_micro_usd,
+            spent_micro_usd=spent_micro_usd,
+            allowed_tools=allowed_tools,
+        )
         mcp_specs = await self._load_mcp_tools(rc)
         artifacts = await list_run_multimodal_artifacts(rc)
         connectors_enabled = os.environ.get("AIAGENT_CONNECTORS_ENABLED", "").strip().lower() in {
@@ -430,7 +516,21 @@ class DeepAgentsRuntime:
         except GatewayRejected as e:
             return SegmentOutcome(_CODE_TO_STATUS.get(e.code, "ERROR"), detail=e.code)
         if context_head is not None:
-            rc = RunCtx(claim, self.gw, selected_model, on_delta, ContextUse(context_head))
+            rc = RunCtx(
+                claim,
+                self.gw,
+                selected_model,
+                on_delta,
+                ContextUse(context_head),
+                goal_spec=goal_spec,
+                execution_plan=execution_plan,
+                middleware_chain=middleware_chain,
+                loop_guard=loop_guard,
+                subagent_coordinator=subagent_coordinator,
+                budget_micro_usd=budget_micro_usd,
+                spent_micro_usd=spent_micro_usd,
+                allowed_tools=allowed_tools,
+            )
         extra_tools = [
             *make_mcp_tools(mcp_specs),
             *([STUBS["skill_read"]] if skills else []),
@@ -440,9 +540,11 @@ class DeepAgentsRuntime:
         ]
         feedback_prompt = self._load_feedback_prompt(claim)
         canonical_memory_prompt = await self._load_canonical_memory_prompt(rc)
+        goal_plan_prompt = self._format_goal_and_plan_prompt(goal_spec, execution_plan)
         prompt_parts = [
             p
             for p in (
+                goal_plan_prompt,
                 feedback_prompt,
                 canonical_memory_prompt,
                 format_skill_catalog(skills) if skills else "",

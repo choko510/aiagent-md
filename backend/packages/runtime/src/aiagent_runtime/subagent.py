@@ -1,4 +1,4 @@
-"""Bounded subagent delegation with depth, count, budget, privilege-subset, and cancellation guarantees (BE-02)."""
+"""Bounded subagent delegation with depth, count, atomic budget reservation, privilege-subset, pause/resume/cancel, and PostgreSQL persistence (BE-02 / CAMP-A R5)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from aiagent_core.db import Database
+from aiagent_core.resources import DEFAULT_RESOURCE_PROFILE, RESOURCE_PROFILE_ALIASES, RESOURCE_PROFILES
+from aiagent_domain import sha256_hex, uuid7
+from psycopg.types.json import Jsonb
+
 
 class SubagentStatus(StrEnum):
     COMPLETED = "completed"
@@ -16,8 +21,21 @@ class SubagentStatus(StrEnum):
     BUDGET_EXCEEDED = "budget_exceeded"
 
 
+class ExecutionMode(StrEnum):
+    IN_PROCESS = "in_process"
+    CHILD_RUN = "child_run"
+
+
 class DelegationError(RuntimeError):
     """Raised when a delegation violates depth, concurrency, budget, or privilege invariants."""
+
+
+_TERMINAL_RUN_STATUSES = frozenset({"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "EXPIRED", "BUDGET_EXHAUSTED"})
+_HOST_PROFILE_FALLBACK_CAPS: dict[str, int] = {
+    "small": 1,
+    "medium": 2,
+    "large": 4,
+}
 
 
 @dataclass(frozen=True)
@@ -26,6 +44,49 @@ class SubagentLimits:
     max_concurrent: int = 3
     max_total_subagents: int = 8
     max_micro_usd: int = 500_000
+
+    @classmethod
+    def from_host_profile(
+        cls,
+        profile_name: str | None = None,
+        *,
+        max_concurrent_override: int | None = None,
+        governor: Any | None = None,
+        max_depth: int = 2,
+        max_total_subagents: int = 8,
+        max_micro_usd: int = 500_000,
+    ) -> SubagentLimits:
+        """Build SubagentLimits with dynamic concurrency cap derived from a host resource profile or ResourceGovernor."""
+        if max_concurrent_override is not None and max_concurrent_override < 1:
+            raise ValueError("max_concurrent_override must be >= 1")
+
+        profile_cap: int | None = None
+        if governor is not None:
+            gov_profile = getattr(governor, "profile", None)
+            class_limits = getattr(gov_profile, "class_limits", None)
+            if isinstance(class_limits, dict) and "run" in class_limits:
+                profile_cap = max(1, int(class_limits["run"].max_concurrency))
+            elif gov_profile is not None and hasattr(gov_profile, "worker_concurrency"):
+                profile_cap = max(1, int(gov_profile.worker_concurrency))
+
+        if profile_cap is None:
+            raw_name = (profile_name or DEFAULT_RESOURCE_PROFILE).strip().lower()
+            canonical = RESOURCE_PROFILE_ALIASES.get(raw_name, raw_name)
+            if canonical in RESOURCE_PROFILES:
+                res_profile = RESOURCE_PROFILES[canonical]  # type: ignore[index]
+                profile_cap = max(1, int(res_profile.class_limits["run"].max_concurrency))
+            elif raw_name in _HOST_PROFILE_FALLBACK_CAPS:
+                profile_cap = _HOST_PROFILE_FALLBACK_CAPS[raw_name]
+            else:
+                raise ValueError(f"unknown host resource profile: {profile_name!r}")
+
+        effective_concurrent = max_concurrent_override if max_concurrent_override is not None else profile_cap
+        return cls(
+            max_depth=max_depth,
+            max_concurrent=max(1, int(effective_concurrent)),
+            max_total_subagents=max_total_subagents,
+            max_micro_usd=max_micro_usd,
+        )
 
 
 @dataclass(frozen=True)
@@ -37,6 +98,7 @@ class SubagentSpec:
     depth: int
     budget_micro_usd: int
     context_keys: tuple[str, ...] = ()
+    execution_mode: ExecutionMode = ExecutionMode.IN_PROCESS
 
 
 @dataclass(frozen=True)
@@ -63,21 +125,36 @@ class AggregatedSubagentOutcome:
 
 
 class SubagentCoordinator:
-    """Enforces safe bounded delegation and deterministic result aggregation."""
+    """Enforces safe bounded delegation, atomic budget reservation, pause/resume/cancel, and deterministic aggregation."""
 
     def __init__(
         self,
         *,
         parent_allowed_tools: frozenset[str],
         limits: SubagentLimits | None = None,
+        governor: Any | None = None,
     ) -> None:
         self._parent_allowed_tools = parent_allowed_tools
-        self._limits = limits or SubagentLimits()
+        if limits is not None:
+            self._limits = limits
+        elif governor is not None:
+            self._limits = SubagentLimits.from_host_profile(governor=governor)
+        else:
+            self._limits = SubagentLimits()
         self._total_spawned = 0
         self._spent_micro_usd = 0
+        self._reserved_micro_usd = 0
         self._cancelled = False
+        self._paused = False
+        self._resume_event = asyncio.Event()
+        self._resume_event.set()
+        self._lock = asyncio.Lock()
         self._active_tasks: set[asyncio.Task[SubagentResult]] = set()
         self._sem = asyncio.Semaphore(self._limits.max_concurrent)
+
+    @property
+    def limits(self) -> SubagentLimits:
+        return self._limits
 
     @property
     def total_spawned(self) -> int:
@@ -87,8 +164,32 @@ class SubagentCoordinator:
     def spent_micro_usd(self) -> int:
         return self._spent_micro_usd
 
+    @property
+    def reserved_micro_usd(self) -> int:
+        return self._reserved_micro_usd
+
+    @property
+    def remaining_budget_micro_usd(self) -> int:
+        return max(0, self._limits.max_micro_usd - self._spent_micro_usd - self._reserved_micro_usd)
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def pause_all(self) -> None:
+        if not self._cancelled:
+            self._paused = True
+            self._resume_event.clear()
+
+    def resume_all(self) -> None:
+        if not self._cancelled:
+            self._paused = False
+            self._resume_event.set()
+
     def cancel_all(self) -> None:
         self._cancelled = True
+        self._paused = False
+        self._resume_event.set()
         for task in list(self._active_tasks):
             if not task.done():
                 task.cancel()
@@ -105,52 +206,79 @@ class SubagentCoordinator:
             raise DelegationError(f"max_total_subagents={self._limits.max_total_subagents} reached")
         if spec.budget_micro_usd < 0:
             raise DelegationError("subagent budget_micro_usd must be >= 0")
-        if self._spent_micro_usd + spec.budget_micro_usd > self._limits.max_micro_usd:
+        projected = self._spent_micro_usd + self._reserved_micro_usd + spec.budget_micro_usd
+        if projected > self._limits.max_micro_usd:
             raise DelegationError(
-                f"delegation budget {self._spent_micro_usd + spec.budget_micro_usd} exceeds cap {self._limits.max_micro_usd}"
+                f"delegation budget {projected} exceeds cap {self._limits.max_micro_usd}"
             )
 
     async def delegate_one(self, spec: SubagentSpec, runner: SubagentRunner) -> SubagentResult:
-        self._validate_spec(spec)
-        self._total_spawned += 1
+        # Atomically validate and reserve budget + spawn slot before launching the subagent task.
+        async with self._lock:
+            self._validate_spec(spec)
+            self._total_spawned += 1
+            self._reserved_micro_usd += spec.budget_micro_usd
+
+        settled_cost = 0
 
         async def _run() -> SubagentResult:
-            async with self._sem:
-                if self._cancelled:
-                    return SubagentResult(
-                        subagent_id=spec.subagent_id,
-                        role=spec.role,
-                        status=SubagentStatus.CANCELLED,
-                        error="cancelled before execution",
-                    )
-                try:
-                    res = await runner(spec)
-                except asyncio.CancelledError:
-                    return SubagentResult(
-                        subagent_id=spec.subagent_id,
-                        role=spec.role,
-                        status=SubagentStatus.CANCELLED,
-                        error="cancelled during execution",
-                    )
-                except Exception as exc:
-                    return SubagentResult(
-                        subagent_id=spec.subagent_id,
-                        role=spec.role,
-                        status=SubagentStatus.FAILED,
-                        error=str(exc),
-                    )
-                self._spent_micro_usd += max(0, res.cost_micro_usd)
-                if self._spent_micro_usd > self._limits.max_micro_usd:
-                    return SubagentResult(
-                        subagent_id=spec.subagent_id,
-                        role=spec.role,
-                        status=SubagentStatus.BUDGET_EXCEEDED,
-                        output=res.output,
-                        evidence_ids=res.evidence_ids,
-                        cost_micro_usd=res.cost_micro_usd,
-                        error="delegation budget exceeded",
-                    )
-                return res
+            nonlocal settled_cost
+            try:
+                async with self._sem:
+                    while self._paused and not self._cancelled:
+                        await self._resume_event.wait()
+                    if self._cancelled:
+                        return SubagentResult(
+                            subagent_id=spec.subagent_id,
+                            role=spec.role,
+                            status=SubagentStatus.CANCELLED,
+                            error="cancelled before execution",
+                        )
+                    try:
+                        res = await runner(spec)
+                    except asyncio.CancelledError:
+                        return SubagentResult(
+                            subagent_id=spec.subagent_id,
+                            role=spec.role,
+                            status=SubagentStatus.CANCELLED,
+                            error="cancelled during execution",
+                        )
+                    except Exception as exc:
+                        return SubagentResult(
+                            subagent_id=spec.subagent_id,
+                            role=spec.role,
+                            status=SubagentStatus.FAILED,
+                            error=str(exc),
+                        )
+                    settled_cost = max(0, res.cost_micro_usd)
+                    async with self._lock:
+                        other_reserved = max(0, self._reserved_micro_usd - spec.budget_micro_usd)
+                        if (
+                            settled_cost > spec.budget_micro_usd
+                            or self._spent_micro_usd + other_reserved + settled_cost > self._limits.max_micro_usd
+                        ):
+                            return SubagentResult(
+                                subagent_id=spec.subagent_id,
+                                role=spec.role,
+                                status=SubagentStatus.BUDGET_EXCEEDED,
+                                output=res.output,
+                                evidence_ids=res.evidence_ids,
+                                cost_micro_usd=res.cost_micro_usd,
+                                error="delegation budget exceeded",
+                            )
+                    return res
+            except asyncio.CancelledError:
+                return SubagentResult(
+                    subagent_id=spec.subagent_id,
+                    role=spec.role,
+                    status=SubagentStatus.CANCELLED,
+                    error="cancelled while waiting for execution slot",
+                )
+            finally:
+                # Atomically release the reservation and commit actual spent cost (capped to limit on overrun).
+                async with self._lock:
+                    self._reserved_micro_usd = max(0, self._reserved_micro_usd - spec.budget_micro_usd)
+                    self._spent_micro_usd += min(settled_cost, spec.budget_micro_usd)
 
         task: asyncio.Task[SubagentResult] = asyncio.create_task(_run())
         self._active_tasks.add(task)
@@ -177,3 +305,312 @@ class SubagentCoordinator:
             partial_success=0 < len(succeeded) < len(results),
             evidence_ids=tuple(ev),
         )
+
+
+class PersistentSubagentDelegationStore:
+    """PostgreSQL-backed subagent delegation store with tenant RLS isolation and atomic parent budget reservation."""
+
+    def spawn_child_task_and_run(
+        self,
+        db: Database,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        parent_task_id: str,
+        parent_run_id: str,
+        spec: SubagentSpec,
+        profile_code: str = "default",
+    ) -> tuple[str, str, str]:
+        """Atomically reserve parent budget and create child Task, GoalRevision, Run, seed checkpoint, and Delegation.
+
+        Returns `(child_task_id, child_run_id, delegation_id)`.
+        """
+        if spec.depth < 1 or spec.depth > 8:
+            raise DelegationError(f"subagent depth {spec.depth} out of allowed bounds [1, 8]")
+        if spec.budget_micro_usd < 0:
+            raise DelegationError("subagent budget_micro_usd must be >= 0")
+
+        child_task_id = uuid7()
+        child_run_id = uuid7()
+        delegation_id = uuid7()
+        cp_id = uuid7()
+
+        with db.tx(tenant=tenant_id) as conn:
+            # Lock the parent run row so concurrent child spawns cannot double-spend parent budget.
+            parent_run = conn.execute(
+                "SELECT id, task_id, status_code, allowed_models, restore_incarnation, max_cost_micro_usd"
+                " FROM agent.runs"
+                " WHERE tenant_id = %s AND id = %s"
+                " FOR UPDATE",
+                (tenant_id, parent_run_id),
+            ).fetchone()
+            if parent_run is None or parent_run["task_id"] != parent_task_id:
+                raise DelegationError("parent run not found for parent task")
+            if parent_run["status_code"] in _TERMINAL_RUN_STATUSES or parent_run["status_code"] == "CANCELLING":
+                raise DelegationError(f"parent run status {parent_run['status_code']} cannot spawn subagents")
+
+            # Privilege narrowing against parent GoalSpec (if persisted)
+            parent_spec = conn.execute(
+                "SELECT allowed_tools_json, forbidden_actions_json, hard_constraints_json"
+                " FROM agent.task_goal_specs"
+                " WHERE tenant_id = %s AND task_id = %s"
+                " ORDER BY goal_revision DESC LIMIT 1",
+                (tenant_id, parent_task_id),
+            ).fetchone()
+            parent_forbidden: set[str] = set()
+            parent_hard_constraints: list[str] = []
+            if parent_spec is not None:
+                parent_allowed = {str(x) for x in (parent_spec["allowed_tools_json"] or ())}
+                parent_forbidden = {str(x) for x in (parent_spec["forbidden_actions_json"] or ())}
+                parent_hard_constraints = [str(x) for x in (parent_spec["hard_constraints_json"] or ())]
+                if parent_allowed and not (set(spec.allowed_tools) <= parent_allowed):
+                    extra = sorted(set(spec.allowed_tools) - parent_allowed)
+                    raise DelegationError(f"child allowed_tools exceed parent scope: {extra}")
+                overlap = sorted(set(spec.allowed_tools) & parent_forbidden)
+                if overlap:
+                    raise DelegationError(f"child allowed_tools include parent forbidden actions: {overlap}")
+
+            parent_cap = parent_run["max_cost_micro_usd"]
+            if parent_cap is not None:
+                budget_row = conn.execute(
+                    "SELECT"
+                    " COALESCE(SUM(CASE WHEN status IN ('queued', 'running', 'paused') THEN reserved_micro_usd ELSE 0 END), 0) AS active_reserved,"
+                    " COALESCE(SUM(spent_micro_usd), 0) AS total_spent"
+                    " FROM agent.subagent_delegations"
+                    " WHERE tenant_id = %s AND parent_run_id = %s",
+                    (tenant_id, parent_run_id),
+                ).fetchone()
+                assert budget_row is not None
+                parent_spend_row = conn.execute(
+                    "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
+                    (tenant_id, parent_run_id),
+                ).fetchone()
+                parent_own_spent = int(parent_spend_row["spend_micro_usd"]) if parent_spend_row and parent_spend_row.get("spend_micro_usd") is not None else 0
+                committed = parent_own_spent + int(budget_row["active_reserved"]) + int(budget_row["total_spent"])
+                if committed + spec.budget_micro_usd > int(parent_cap):
+                    raise DelegationError(
+                        f"parent budget exceeded: committed={committed} + requested={spec.budget_micro_usd} > cap={int(parent_cap)}"
+                    )
+
+            conn.execute(
+                "INSERT INTO agent.tasks(tenant_id, id, owner_user_id, workspace_id, parent_task_id, profile_code, status_code)"
+                " VALUES (%s, %s, %s, %s, %s, %s, 'QUEUED')",
+                (tenant_id, child_task_id, owner_user_id, workspace_id, parent_task_id, profile_code),
+            )
+            conn.execute(
+                "INSERT INTO agent.task_goal_revisions(tenant_id, task_id, revision, goal_text, goal_sha256, created_by_user_id)"
+                " VALUES (%s, %s, 1, %s, %s, %s)",
+                (tenant_id, child_task_id, spec.objective, sha256_hex(spec.objective), owner_user_id),
+            )
+            allowed_models = list(parent_run["allowed_models"] or []) or ["fake-gateway"]
+            conn.execute(
+                "INSERT INTO agent.runs(tenant_id, id, task_id, attempt_no, input_goal_revision, status_code,"
+                " allowed_models, restore_incarnation, head_revision, current_checkpoint_id, max_cost_micro_usd)"
+                " VALUES (%s, %s, %s, 1, 1, 'CREATED', %s, %s, 1, %s, %s)",
+                (
+                    tenant_id,
+                    child_run_id,
+                    child_task_id,
+                    allowed_models,
+                    int(parent_run["restore_incarnation"]),
+                    cp_id,
+                    spec.budget_micro_usd,
+                ),
+            )
+            seed_entry = {"kind": "user", "content": spec.objective, "tool_calls": []}
+            snap = sha256_hex({"prev": None, "rev": 1, "kind": "user", "stream": "main", "payload": seed_entry})
+            conn.execute(
+                "INSERT INTO agent.run_checkpoints(tenant_id, id, task_id, run_id, checkpoint_revision, stream, entry_kind,"
+                " request_key, writer_ref, writer_lease_epoch, applied_goal_revision, checkpoint_json, snapshot_sha256)"
+                " VALUES (%s, %s, %s, %s, 1, 'main', 'user', 'seed-1', 'subagent', 0, 1, %s, %s)",
+                (tenant_id, cp_id, child_task_id, child_run_id, Jsonb(seed_entry), snap),
+            )
+            conn.execute(
+                "UPDATE agent.tasks SET active_run_id = %s, updated_at = now() WHERE tenant_id = %s AND id = %s",
+                (child_run_id, tenant_id, child_task_id),
+            )
+            # Persist narrowed child task_goal_specs inheriting parent hard constraints & forbidden actions
+            child_goal_id = f"subgoal:{spec.subagent_id}:{child_task_id[:8]}"
+            child_spec_canonical = {
+                "goal_id": child_goal_id,
+                "objective": spec.objective,
+                "hard_constraints": parent_hard_constraints,
+                "allowed_tools": sorted(spec.allowed_tools),
+                "forbidden_actions": sorted(parent_forbidden),
+                "budget_micro_usd": spec.budget_micro_usd,
+                "source": "user",
+            }
+            conn.execute(
+                "INSERT INTO agent.task_goal_specs("
+                " id, tenant_id, task_id, goal_revision, owner_user_id, goal_id, objective,"
+                " acceptance_criteria_json, hard_constraints_json, soft_preferences_json,"
+                " allowed_tools_json, forbidden_actions_json, budget_micro_usd,"
+                " required_approvals_json, evidence_requirements_json, source, immutable_sha256"
+                ") VALUES (%s,%s,%s,1,%s,%s,%s,'[]'::jsonb,%s,'[]'::jsonb,%s,%s,%s,'[]'::jsonb,'[]'::jsonb,'user',%s)"
+                " ON CONFLICT (tenant_id, task_id, goal_revision) DO NOTHING",
+                (
+                    uuid7(),
+                    tenant_id,
+                    child_task_id,
+                    owner_user_id,
+                    child_goal_id,
+                    spec.objective,
+                    Jsonb(parent_hard_constraints),
+                    Jsonb(sorted(spec.allowed_tools)),
+                    Jsonb(sorted(parent_forbidden)),
+                    spec.budget_micro_usd,
+                    sha256_hex(child_spec_canonical),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO agent.subagent_delegations("
+                " id, tenant_id, parent_task_id, parent_run_id, child_task_id, child_run_id,"
+                " subagent_id, role, execution_mode, depth, allowed_tools_json,"
+                " reserved_micro_usd, spent_micro_usd, status"
+                ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'queued')",
+                (
+                    delegation_id,
+                    tenant_id,
+                    parent_task_id,
+                    parent_run_id,
+                    child_task_id,
+                    child_run_id,
+                    spec.subagent_id,
+                    spec.role,
+                    ExecutionMode.CHILD_RUN.value,
+                    spec.depth,
+                    Jsonb(sorted(spec.allowed_tools)),
+                    spec.budget_micro_usd,
+                ),
+            )
+            from aiagent_core.events import append_event, enqueue_run_job
+
+            ev = append_event(
+                conn,
+                tenant_id=tenant_id,
+                aggregate_type="run",
+                aggregate_id=child_run_id,
+                kind="run.created",
+                payload={"parentTaskId": parent_task_id, "parentRunId": parent_run_id, "subagentId": spec.subagent_id},
+                actor={"type": "service", "id": "subagent_delegation"},
+                owner_user_id=owner_user_id,
+                task_id=child_task_id,
+                run_id=child_run_id,
+            )
+            enqueue_run_job(
+                conn,
+                tenant_id=tenant_id,
+                task_id=child_task_id,
+                run_id=child_run_id,
+                kind="run.start",
+                goal_revision=1,
+                dedupe_key=f"run:{child_run_id}:start",
+                event_id=ev,
+            )
+
+        return child_task_id, child_run_id, delegation_id
+
+    def settle_delegation(
+        self,
+        db: Database,
+        *,
+        tenant_id: str,
+        delegation_id: str,
+        status: str | SubagentStatus,
+        spent_micro_usd: int,
+        result_summary: str | None = None,
+        evidence_ids: tuple[str, ...] | list[str] = (),
+        verification_verdict: str | None = None,
+        error_message: str | None = None,
+    ) -> dict[str, Any]:
+        """Settle a delegation, commit spent_micro_usd, and release unused reserved_micro_usd."""
+        status_str = status.value if isinstance(status, SubagentStatus) else str(status)
+        if spent_micro_usd < 0:
+            raise DelegationError("spent_micro_usd must be >= 0")
+
+        with db.tx(tenant=tenant_id) as conn:
+            prev = conn.execute(
+                "SELECT reserved_micro_usd, settled_at FROM agent.subagent_delegations"
+                " WHERE tenant_id = %s AND id = %s FOR UPDATE",
+                (tenant_id, delegation_id),
+            ).fetchone()
+            if prev is None:
+                raise DelegationError(f"delegation not found: {delegation_id}")
+            if prev.get("settled_at") is not None:
+                raise DelegationError(f"delegation already settled: {delegation_id}")
+            prev_reserved = int(prev["reserved_micro_usd"])
+            row = conn.execute(
+                "UPDATE agent.subagent_delegations"
+                " SET status = %s,"
+                "     spent_micro_usd = %s,"
+                "     reserved_micro_usd = 0,"
+                "     result_summary = %s,"
+                "     evidence_ids_json = %s,"
+                "     verification_verdict = %s,"
+                "     error_message = %s,"
+                "     updated_at = now(),"
+                "     settled_at = now()"
+                " WHERE tenant_id = %s AND id = %s AND settled_at IS NULL"
+                " RETURNING *",
+                (
+                    status_str,
+                    int(spent_micro_usd),
+                    result_summary,
+                    Jsonb(list(evidence_ids)),
+                    verification_verdict,
+                    error_message,
+                    tenant_id,
+                    delegation_id,
+                ),
+            ).fetchone()
+            assert row is not None
+            out = dict(row)
+            out["released_micro_usd"] = max(0, prev_reserved - int(spent_micro_usd))
+            return out
+
+    def propagate_control_to_children(
+        self,
+        db: Database,
+        *,
+        tenant_id: str,
+        parent_task_id: str,
+        action: str,
+    ) -> list[dict[str, Any]]:
+        """Recursively propagate cancel/pause/resume from parent task to descendant child tasks safely."""
+        if action not in ("cancel", "pause", "resume"):
+            raise DelegationError(f"unsupported control propagation action: {action!r}")
+        from aiagent_core.commands import _propagate_children_control
+
+        with db.tx(tenant=tenant_id) as conn:
+            _propagate_children_control(
+                conn,
+                tenant_id=tenant_id,
+                parent_task_id=parent_task_id,
+                action=action,
+            )
+            target_st = {"cancel": "cancelled", "pause": "paused", "resume": "running"}[action]
+            rows = conn.execute(
+                "SELECT * FROM agent.subagent_delegations"
+                " WHERE tenant_id = %s AND parent_task_id = %s AND status = %s"
+                " ORDER BY created_at ASC",
+                (tenant_id, parent_task_id, target_st),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_delegations(
+        self,
+        db: Database,
+        *,
+        tenant_id: str,
+        parent_run_id: str,
+    ) -> list[dict[str, Any]]:
+        """List all subagent delegations for a parent run under tenant RLS."""
+        with db.tx(tenant=tenant_id) as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent.subagent_delegations"
+                " WHERE tenant_id = %s AND parent_run_id = %s"
+                " ORDER BY created_at ASC, id ASC",
+                (tenant_id, parent_run_id),
+            ).fetchall()
+            return [dict(r) for r in rows]

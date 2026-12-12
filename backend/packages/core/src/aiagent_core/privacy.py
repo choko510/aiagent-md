@@ -317,7 +317,7 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
         retention_supported=False,
         legal_hold_supported=True,
         restore_reappearance_prevention=False,
-        implemented_tables=("agent.task_goal_revisions",),
+        implemented_tables=("agent.task_goal_revisions", "agent.task_goal_specs"),
         secret_redaction_rule="scrub_keys_and_tokens",  # noqa: S106
         description="Append-only task goal prompt revisions (immutable execution ledger).",
     ),
@@ -334,7 +334,16 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
         retention_supported=False,
         legal_hold_supported=True,
         restore_reappearance_prevention=False,
-        implemented_tables=("agent.runs", "agent.run_checkpoints", "agent.run_stream_chunks"),
+        implemented_tables=(
+            "agent.runs",
+            "agent.run_checkpoints",
+            "agent.run_stream_chunks",
+            "agent.run_execution_plans",
+            "agent.run_verifications",
+            "agent.subagent_delegations",
+            "agent.sandbox_pipeline_runs",
+            "agent.control_command_receipts",
+        ),
         secret_redaction_rule="scrub_keys_and_tokens",  # noqa: S106
         description="Execution run state, checkpoints, usage counters, and stream chunks (append-only audit trace).",
     ),
@@ -2278,6 +2287,112 @@ class PrivacyService:
                 batch_size=batch_size,
             ):
                 yield "runs", [_scrub_secrets(dict(r)) for r in page]
+
+            # CAMP-A R12: export structured goal specs & runtime closure tables under their parent stores
+            for page in _iter_paged(
+                conn,
+                """
+                SELECT tenant_id, id, task_id, goal_revision, owner_user_id, goal_id, objective,
+                       acceptance_criteria_json, hard_constraints_json, soft_preferences_json,
+                       allowed_tools_json, forbidden_actions_json, budget_micro_usd,
+                       deadline_at, required_approvals_json, evidence_requirements_json,
+                       source, immutable_sha256, created_at
+                FROM agent.task_goal_specs
+                WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])
+                ORDER BY created_at ASC, goal_revision ASC
+                """,
+                (tenant_id, tid_chunk),
+                batch_size=batch_size,
+            ):
+                yield "task_goal_revisions", [
+                    {"record_kind": "task_goal_spec", **_scrub_secrets(dict(r))} for r in page
+                ]
+
+            for tbl_sql, kind in (
+                (
+                    """
+                    SELECT tenant_id, id, task_id, run_id, goal_revision, plan_revision,
+                           replan_count, replan_reason, steps_json, control_status,
+                           steer_notes_json, loop_guard_state_json, planner_llm_calls,
+                           planner_latency_ms, created_at, updated_at
+                    FROM agent.run_execution_plans
+                    WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])
+                    ORDER BY created_at ASC, plan_revision ASC
+                    """,
+                    "run_execution_plan",
+                ),
+                (
+                    """
+                    SELECT tenant_id, id, task_id, run_id, goal_revision, verification_seq,
+                           verdict, verifier_kind, report_json, created_at
+                    FROM agent.run_verifications
+                    WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])
+                    ORDER BY created_at ASC, verification_seq ASC
+                    """,
+                    "run_verification",
+                ),
+                (
+                    """
+                    SELECT tenant_id, id, parent_task_id, parent_run_id, child_task_id, child_run_id,
+                           subagent_id, role, execution_mode, depth, allowed_tools_json,
+                           reserved_micro_usd, spent_micro_usd, status, verification_verdict,
+                           result_summary, evidence_ids_json, error_message,
+                           created_at, updated_at, settled_at
+                    FROM agent.subagent_delegations
+                    WHERE tenant_id = %s
+                      AND id IN (
+                          WITH tids(id) AS (SELECT unnest(%s::uuid[]))
+                          SELECT d.id FROM agent.subagent_delegations d
+                          WHERE d.tenant_id = agent.subagent_delegations.tenant_id
+                            AND (d.parent_task_id IN (SELECT id FROM tids) OR d.child_task_id IN (SELECT id FROM tids))
+                      )
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    "subagent_delegation",
+                ),
+                (
+                    """
+                    SELECT tenant_id, id, task_id, run_id, pipeline_id, steps_json,
+                           completed_outputs_json, artifact_refs_json, attempts_json,
+                           effect_receipts_json, status, failed_step_id, error_message,
+                           created_at, updated_at
+                    FROM agent.sandbox_pipeline_runs
+                    WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    "sandbox_pipeline_run",
+                ),
+                (
+                    """
+                    SELECT tenant_id, id, actor_user_id, command_kind, target_id, idempotency_key,
+                           request_sha256, expected_revision, resulting_revision, http_status,
+                           response_json, created_at
+                    FROM agent.control_command_receipts
+                    WHERE tenant_id = %s
+                      AND id IN (
+                          WITH tids(id) AS (SELECT unnest(%s::uuid[]))
+                          SELECT r.id FROM agent.control_command_receipts r
+                          WHERE r.tenant_id = agent.control_command_receipts.tenant_id
+                            AND (
+                                r.target_id IN (SELECT id FROM tids)
+                                OR r.target_id IN (
+                                    SELECT a.id FROM agent.approval_records a
+                                    WHERE a.tenant_id = r.tenant_id AND a.task_id IN (SELECT id FROM tids)
+                                )
+                            )
+                      )
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    "control_command_receipt",
+                ),
+            ):
+                for page in _iter_paged(
+                    conn,
+                    tbl_sql,
+                    (tenant_id, tid_chunk),
+                    batch_size=batch_size,
+                ):
+                    yield "runs", [{"record_kind": kind, **_scrub_secrets(dict(r))} for r in page]
 
         # 4. UI Messages & UI Notes (RLS requires aiagent.owner_user_id)
         owner_ids = self._resolve_owner_user_ids(conn, tenant_id, subject_type, subject_id)

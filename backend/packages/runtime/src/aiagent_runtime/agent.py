@@ -131,6 +131,14 @@ class RunCtx:
     model: str
     on_delta: Callable[[str], None] | None = None
     context: ContextUse | None = None
+    goal_spec: Any = None
+    execution_plan: Any = None
+    middleware_chain: Any = None
+    loop_guard: Any = None
+    subagent_coordinator: Any = None
+    budget_micro_usd: int | None = None
+    spent_micro_usd: int = 0
+    allowed_tools: frozenset[str] = frozenset()
 
 
 def run_ctx(config: RunnableConfig | None = None) -> RunCtx:
@@ -898,13 +906,179 @@ class InternalResultAdmission(AgentMiddleware):
         return result
 
 
+def _format_immutable_runtime_state(rc: RunCtx) -> str:
+    """Build immutable structured state block preserved verbatim across default-path compaction (CAMP-A R7)."""
+    parts: list[str] = []
+    gs = rc.goal_spec
+    if gs is not None:
+        obj = str(getattr(gs, "objective", "") or "").strip()
+        if obj:
+            parts.append(f"Objective: {obj}")
+        hcs = tuple(getattr(gs, "hard_constraints", ()) or ()) or tuple(getattr(gs, "constraints", ()) or ())
+        if hcs:
+            parts.append("Hard Constraints (IMMUTABLE): " + "; ".join(str(c) for c in hcs))
+        acs = tuple(getattr(gs, "acceptance_criteria", ()) or ())
+        if acs:
+            parts.append("Acceptance Criteria (IMMUTABLE): " + "; ".join(str(a) for a in acs))
+        fas = tuple(getattr(gs, "forbidden_actions", ()) or ())
+        if fas:
+            parts.append("Forbidden Actions (IMMUTABLE): " + "; ".join(str(a) for a in fas))
+        ftools = sorted(getattr(gs, "forbidden_tools", frozenset()) or ())
+        if ftools:
+            parts.append("Forbidden Tools (IMMUTABLE): " + ", ".join(str(t) for t in ftools))
+        atools = sorted(getattr(gs, "allowed_tools", frozenset()) or ())
+        if atools:
+            parts.append("Allowed Tools (IMMUTABLE): " + ", ".join(str(t) for t in atools))
+        approvals = tuple(getattr(gs, "required_approvals", ()) or ())
+        if approvals:
+            parts.append("Required Approvals (IMMUTABLE): " + "; ".join(str(a) for a in approvals))
+        reqs = tuple(getattr(gs, "evidence_requirements", ()) or ())
+        if reqs:
+            parts.append("Evidence Requirements: " + "; ".join(str(e) for e in reqs))
+        if getattr(gs, "deadline_at", None):
+            parts.append(f"Deadline: {gs.deadline_at}")
+    if rc.budget_micro_usd is not None:
+        rem = max(0, int(rc.budget_micro_usd) - int(rc.spent_micro_usd))
+        parts.append(f"Remaining Cost Budget (micro-USD): {rem} / {int(rc.budget_micro_usd)}")
+    plan = rc.execution_plan
+    if plan is not None:
+        steps = getattr(plan, "steps", {}) or {}
+        pending = [f"{sid}({st.status.value})" for sid, st in steps.items() if st.status.value in ("pending", "running", "failed")]
+        if pending:
+            parts.append("Active/Pending Plan Steps: " + ", ".join(pending[:16]))
+        notes = getattr(plan, "steer_notes", []) or []
+        if notes:
+            parts.append("User Steer Notes: " + " | ".join(str(n) for n in notes[-5:]))
+    if not parts:
+        return ""
+    return "<immutable_runtime_state>\n" + "\n".join(parts) + "\n</immutable_runtime_state>"
+
+
+class RuntimeGovernanceMiddleware(AgentMiddleware):
+    """DeepAgents AgentMiddleware bridging MiddlewareChain (BEFORE_MODEL/BEFORE_TOOL/AFTER_TOOL) and ExplorationLoopGuard (CAMP-A R4/R8)."""
+
+    def __init__(self, stream: str) -> None:
+        super().__init__()
+        self.stream = stream
+
+    @property
+    def name(self) -> str:
+        return f"RuntimeGovernanceMiddleware[{self.stream}]"
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        rc = run_ctx(getattr(getattr(request, "runtime", None), "config", None))
+        if rc.middleware_chain is not None:
+            from .middleware import MiddlewareContext, MiddlewarePhase
+
+            mw_ctx = MiddlewareContext(
+                run_id=rc.claim.run_id,
+                tenant_id=rc.claim.tenant_id,
+                phase=MiddlewarePhase.BEFORE_MODEL,
+                goal_revision=rc.claim.goal_revision,
+                lease_epoch=rc.claim.lease_epoch,
+                spent_micro_usd=rc.spent_micro_usd,
+                budget_micro_usd=rc.budget_micro_usd,
+                allowed_tools=rc.allowed_tools,
+                forbidden_tools=(frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ()) | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())) if rc.goal_spec is not None else frozenset(),
+                model_name=rc.model,
+            )
+            dec = await rc.middleware_chain.run(mw_ctx)
+            if not dec.allow:
+                raise GatewayRejected(dec.reason[:60] or "MIDDLEWARE_BLOCKED")
+        return await handler(request)
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        rc = run_ctx(getattr(getattr(request, "runtime", None), "config", None))
+        tool_name = str(request.tool_call.get("name") or "")
+        tool_args = dict(request.tool_call.get("args") or {})
+        if rc.middleware_chain is not None:
+            from .middleware import MiddlewareContext, MiddlewarePhase
+
+            mw_ctx = MiddlewareContext(
+                run_id=rc.claim.run_id,
+                tenant_id=rc.claim.tenant_id,
+                phase=MiddlewarePhase.BEFORE_TOOL,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                goal_revision=rc.claim.goal_revision,
+                lease_epoch=rc.claim.lease_epoch,
+                spent_micro_usd=rc.spent_micro_usd,
+                budget_micro_usd=rc.budget_micro_usd,
+                allowed_tools=rc.allowed_tools,
+                forbidden_tools=(frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ()) | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())) if rc.goal_spec is not None else frozenset(),
+                model_name=rc.model,
+            )
+            dec = await rc.middleware_chain.run(mw_ctx)
+            if not dec.allow:
+                raise GatewayRejected(dec.reason[:60] or "TOOL_POLICY_BLOCKED")
+        is_external_wait = tool_name in ("wait", "poll", "sleep", "watch") or bool(tool_args.get("wait"))
+        if rc.loop_guard is not None and tool_name:
+            from .planner import LoopGuardAction
+
+            verdict = rc.loop_guard.evaluate_tool_call(
+                tool_name, tool_args, is_external_wait=is_external_wait
+            )
+            if verdict.action == LoopGuardAction.SAFE_STOP:
+                raise GatewayRejected("EXPLORATION_LOOP_SAFE_STOP")
+        result = await handler(request)
+        if rc.loop_guard is not None:
+            from .planner import LoopGuardAction
+
+            txt = getattr(result, "text", None) or getattr(result, "content", None) or ""
+            digest = ""
+            if isinstance(txt, str) and txt.strip():
+                from aiagent_domain import sha256_hex
+
+                digest = sha256_hex(txt)[:16]
+            prog_verdict = rc.loop_guard.observe_evidence_digest(
+                digest, 0, is_external_wait=is_external_wait
+            )
+            if prog_verdict.action == LoopGuardAction.SAFE_STOP:
+                raise GatewayRejected("EXPLORATION_LOOP_SAFE_STOP")
+        if rc.middleware_chain is not None:
+            from .middleware import MiddlewareContext, MiddlewarePhase
+
+            after_ctx = MiddlewareContext(
+                run_id=rc.claim.run_id,
+                tenant_id=rc.claim.tenant_id,
+                phase=MiddlewarePhase.AFTER_TOOL,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                tool_result={"type": type(result).__name__},
+                goal_revision=rc.claim.goal_revision,
+                lease_epoch=rc.claim.lease_epoch,
+                spent_micro_usd=rc.spent_micro_usd,
+                budget_micro_usd=rc.budget_micro_usd,
+                allowed_tools=rc.allowed_tools,
+                forbidden_tools=(
+                    frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
+                    | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
+                )
+                if rc.goal_spec is not None
+                else frozenset(),
+                model_name=rc.model,
+            )
+            after_dec = await rc.middleware_chain.run(after_ctx)
+            if not after_dec.allow:
+                raise GatewayRejected(after_dec.reason[:60] or "AFTER_TOOL_BLOCKED")
+        return result
+
+
 def _summarizer(stream: str) -> Callable[[list[BaseMessage]], Any]:
     async def summarize(messages: list[BaseMessage]) -> str:
         rc = run_ctx()
-        resp = await call_model(
-            rc, "summarize" if stream == "main" else stream, "Summarize the conversation.", to_neutral(messages), []
+        state_block = _format_immutable_runtime_state(rc)
+        sys_msg = (
+            "Summarize the conversation concisely. Do NOT drop or alter any objective, "
+            "hard constraint, forbidden action, approval, budget, or steer instruction."
         )
-        return str(resp.get("content", ""))
+        resp = await call_model(
+            rc, "summarize" if stream == "main" else stream, sys_msg, to_neutral(messages), []
+        )
+        summary = str(resp.get("content", ""))
+        if state_block and "<immutable_runtime_state>" not in summary:
+            return f"{state_block}\n\n{summary}".strip()
+        return summary
 
     return summarize
 
@@ -931,6 +1105,7 @@ def build_graph(
     middleware: list[Any] = [
         FilesystemMiddleware(backend=backend, tools=["read_file"]),  # replaces built-in FS/execute tools
         create_summarization_middleware(model, backend, summarizer=_summarizer("main")),
+        RuntimeGovernanceMiddleware("main"),
         InternalResultAdmission("main"),
     ]
     specs = []
@@ -946,6 +1121,7 @@ def build_graph(
                 "middleware": [
                     FilesystemMiddleware(backend=_fs_backend(), tools=["read_file"]),
                     create_summarization_middleware(sub_model, backend, summarizer=_summarizer("subagent:researcher")),
+                    RuntimeGovernanceMiddleware("subagent:researcher"),
                     InternalResultAdmission("subagent:researcher"),
                 ],
             }

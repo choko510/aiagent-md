@@ -1,4 +1,4 @@
-"""DAG-based Sandbox Tool Pipelines with per-step Gateway authorization, checkpoint/resume, bounded retry, and cleanup (BE-07)."""
+"""DAG-based Sandbox Tool Pipelines with per-step Gateway authorization, durable checkpoint/resume, effect receipts, bounded retry, timeout, validation, and cleanup (BE-07 / CAMP-A R6)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+
+from aiagent_core.db import Database
+from aiagent_domain import uuid7
+from psycopg.types.json import Jsonb
 
 
 class PipelineStepState(StrEnum):
@@ -29,6 +33,7 @@ class PipelineStep:
     depends_on: tuple[str, ...] = ()
     max_retries: int = 1
     idempotency_key: str | None = None
+    timeout_s: float | None = None
 
 
 @dataclass
@@ -37,6 +42,7 @@ class PipelineCheckpoint:
     completed_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     artifact_refs: dict[str, str] = field(default_factory=dict)
     attempts: dict[str, int] = field(default_factory=dict)
+    effect_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -48,12 +54,15 @@ class PipelineResult:
     artifact_refs: dict[str, str]
     failed_step_id: str | None = None
     error: str | None = None
+    effect_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-GatewayAuthorizeFn = Callable[[str, str, dict[str, Any]], Awaitable[bool]]
+GatewayAuthorizeFn = Callable[[str, str, dict[str, Any]], Awaitable[bool | str]]
 StepExecuteFn = Callable[[PipelineStep, dict[str, dict[str, Any]], str], Awaitable[dict[str, Any]]]
 ResourceAdmitFn = Callable[[str], bool]
 CleanupFn = Callable[[str], Awaitable[None]]
+StepValidateFn = Callable[[PipelineStep, dict[str, Any]], bool]
+StepCheckpointFn = Callable[[PipelineCheckpoint], Awaitable[None]]
 
 
 class SandboxToolPipeline:
@@ -68,6 +77,8 @@ class SandboxToolPipeline:
         execute: StepExecuteFn,
         admit_resource: ResourceAdmitFn | None = None,
         cleanup: CleanupFn | None = None,
+        validate_result: StepValidateFn | None = None,
+        on_step_checkpoint: StepCheckpointFn | None = None,
     ) -> None:
         self.pipeline_id = pipeline_id
         self._steps = {s.step_id: s for s in steps}
@@ -75,6 +86,8 @@ class SandboxToolPipeline:
         self._execute = execute
         self._admit_resource = admit_resource
         self._cleanup = cleanup
+        self._validate_result = validate_result
+        self._on_step_checkpoint = on_step_checkpoint
         self._cancelled = False
         self._order = self._topological_order()
 
@@ -109,6 +122,22 @@ class SandboxToolPipeline:
             for sid in self._order:
                 if sid in cp.completed_outputs:
                     continue
+                step = self._steps[sid]
+                idem_key = step.idempotency_key or f"{self.pipeline_id}:{sid}"
+
+                # Prevent double execution of external side effects when an effect receipt already exists.
+                if idem_key in cp.effect_receipts:
+                    receipt = cp.effect_receipts[idem_key]
+                    cached_out = receipt.get("output")
+                    restored = dict(cached_out) if isinstance(cached_out, dict) else dict(receipt)
+                    cp.completed_outputs[sid] = restored
+                    art_id = restored.get("artifact_id")
+                    if isinstance(art_id, str) and art_id:
+                        cp.artifact_refs[sid] = art_id
+                    if self._on_step_checkpoint is not None:
+                        await self._on_step_checkpoint(cp)
+                    continue
+
                 if self._cancelled:
                     return PipelineResult(
                         pipeline_id=self.pipeline_id,
@@ -118,8 +147,8 @@ class SandboxToolPipeline:
                         artifact_refs=dict(cp.artifact_refs),
                         failed_step_id=sid,
                         error="pipeline cancelled",
+                        effect_receipts=dict(cp.effect_receipts),
                     )
-                step = self._steps[sid]
                 if self._admit_resource is not None and not self._admit_resource(sid):
                     return PipelineResult(
                         pipeline_id=self.pipeline_id,
@@ -129,23 +158,13 @@ class SandboxToolPipeline:
                         artifact_refs=dict(cp.artifact_refs),
                         failed_step_id=sid,
                         error="resource governor denied admission",
+                        effect_receipts=dict(cp.effect_receipts),
                     )
-                allowed = await self._authorize(sid, step.tool_name, step.args)
-                if not allowed:
-                    return PipelineResult(
-                        pipeline_id=self.pipeline_id,
-                        succeeded=False,
-                        cancelled=False,
-                        outputs=dict(cp.completed_outputs),
-                        artifact_refs=dict(cp.artifact_refs),
-                        failed_step_id=sid,
-                        error=f"gateway denied step {sid!r} ({step.tool_name})",
-                    )
-
-                idem_key = step.idempotency_key or f"{self.pipeline_id}:{sid}"
                 last_err: str | None = None
                 for attempt in range(1, max(1, step.max_retries + 1) + 1):
                     if self._cancelled:
+                        if self._on_step_checkpoint is not None:
+                            await self._on_step_checkpoint(cp)
                         return PipelineResult(
                             pipeline_id=self.pipeline_id,
                             succeeded=False,
@@ -154,18 +173,68 @@ class SandboxToolPipeline:
                             artifact_refs=dict(cp.artifact_refs),
                             failed_step_id=sid,
                             error="pipeline cancelled during retry",
+                            effect_receipts=dict(cp.effect_receipts),
+                        )
+                    auth_res = await self._authorize(sid, step.tool_name, step.args)
+                    if auth_res == "awaiting_approval":
+                        if self._on_step_checkpoint is not None:
+                            await self._on_step_checkpoint(cp)
+                        return PipelineResult(
+                            pipeline_id=self.pipeline_id,
+                            succeeded=False,
+                            cancelled=False,
+                            outputs=dict(cp.completed_outputs),
+                            artifact_refs=dict(cp.artifact_refs),
+                            failed_step_id=sid,
+                            error=f"awaiting_approval: step {sid!r} ({step.tool_name})",
+                            effect_receipts=dict(cp.effect_receipts),
+                        )
+                    if not auth_res:
+                        if self._on_step_checkpoint is not None:
+                            await self._on_step_checkpoint(cp)
+                        return PipelineResult(
+                            pipeline_id=self.pipeline_id,
+                            succeeded=False,
+                            cancelled=False,
+                            outputs=dict(cp.completed_outputs),
+                            artifact_refs=dict(cp.artifact_refs),
+                            failed_step_id=sid,
+                            error=f"gateway denied step {sid!r} ({step.tool_name})",
+                            effect_receipts=dict(cp.effect_receipts),
                         )
                     cp.attempts[sid] = attempt
                     try:
-                        out = await self._execute(step, dict(cp.completed_outputs), idem_key)
+                        coro = self._execute(step, dict(cp.completed_outputs), idem_key)
+                        if step.timeout_s is not None:
+                            out = await asyncio.wait_for(coro, timeout=step.timeout_s)
+                        else:
+                            out = await coro
+                        if self._validate_result is not None and not self._validate_result(step, out):
+                            raise RuntimeError(f"step {sid!r} output failed validation")
                         cp.completed_outputs[sid] = out
+                        receipt_payload: dict[str, Any] = {
+                            "step_id": sid,
+                            "tool_name": step.tool_name,
+                            "idempotency_key": idem_key,
+                            "output": out,
+                        }
+                        if isinstance(out.get("effect_receipt"), dict):
+                            receipt_payload["receipt"] = dict(out["effect_receipt"])
+                        cp.effect_receipts[idem_key] = receipt_payload
                         art_id = out.get("artifact_id")
                         if isinstance(art_id, str) and art_id:
                             cp.artifact_refs[sid] = art_id
+                        if self._on_step_checkpoint is not None:
+                            await self._on_step_checkpoint(cp)
                         last_err = None
+                        break
+                    except TimeoutError:
+                        last_err = f"step {sid!r} timed out after {step.timeout_s}s (unknown effect outcome)"
                         break
                     except asyncio.CancelledError:
                         self._cancelled = True
+                        if self._on_step_checkpoint is not None:
+                            await self._on_step_checkpoint(cp)
                         return PipelineResult(
                             pipeline_id=self.pipeline_id,
                             succeeded=False,
@@ -174,10 +243,13 @@ class SandboxToolPipeline:
                             artifact_refs=dict(cp.artifact_refs),
                             failed_step_id=sid,
                             error="cancelled",
+                            effect_receipts=dict(cp.effect_receipts),
                         )
                     except Exception as exc:
                         last_err = str(exc)
                 if last_err is not None:
+                    if self._on_step_checkpoint is not None:
+                        await self._on_step_checkpoint(cp)
                     return PipelineResult(
                         pipeline_id=self.pipeline_id,
                         succeeded=False,
@@ -186,6 +258,7 @@ class SandboxToolPipeline:
                         artifact_refs=dict(cp.artifact_refs),
                         failed_step_id=sid,
                         error=last_err,
+                        effect_receipts=dict(cp.effect_receipts),
                     )
 
             return PipelineResult(
@@ -194,7 +267,105 @@ class SandboxToolPipeline:
                 cancelled=False,
                 outputs=dict(cp.completed_outputs),
                 artifact_refs=dict(cp.artifact_refs),
+                effect_receipts=dict(cp.effect_receipts),
             )
         finally:
             if self._cleanup is not None:
                 await self._cleanup(self.pipeline_id)
+
+
+def _serialize_steps(steps: list[PipelineStep]) -> list[dict[str, Any]]:
+    return [
+        {
+            "step_id": s.step_id,
+            "tool_name": s.tool_name,
+            "args": dict(s.args),
+            "depends_on": list(s.depends_on),
+            "max_retries": s.max_retries,
+            "idempotency_key": s.idempotency_key,
+            "timeout_s": s.timeout_s,
+        }
+        for s in steps
+    ]
+
+
+class DurablePipelineStore:
+    """PostgreSQL-backed durable checkpoint and effect-receipt store for SandboxToolPipeline."""
+
+    def load_checkpoint(
+        self,
+        db: Database,
+        tenant_id: str,
+        run_id: str,
+        pipeline_id: str,
+    ) -> PipelineCheckpoint | None:
+        """Load the persisted PipelineCheckpoint from agent.sandbox_pipeline_runs under tenant RLS."""
+        with db.tx(tenant=tenant_id) as conn:
+            row = conn.execute(
+                "SELECT pipeline_id, completed_outputs_json, artifact_refs_json, attempts_json, effect_receipts_json"
+                " FROM agent.sandbox_pipeline_runs"
+                " WHERE tenant_id = %s AND run_id = %s AND pipeline_id = %s",
+                (tenant_id, run_id, pipeline_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return PipelineCheckpoint(
+                pipeline_id=str(row["pipeline_id"]),
+                completed_outputs=dict(row["completed_outputs_json"] or {}),
+                artifact_refs={str(k): str(v) for k, v in dict(row["artifact_refs_json"] or {}).items()},
+                attempts={str(k): int(v) for k, v in dict(row["attempts_json"] or {}).items()},
+                effect_receipts=dict(row["effect_receipts_json"] or {}),
+            )
+
+    def save_checkpoint(
+        self,
+        db: Database,
+        tenant_id: str,
+        task_id: str,
+        run_id: str,
+        pipeline_id: str,
+        steps: list[PipelineStep],
+        checkpoint: PipelineCheckpoint,
+        *,
+        status: str = "running",
+        failed_step_id: str | None = None,
+        error_message: str | None = None,
+    ) -> str:
+        """Upsert a pipeline checkpoint and its effect receipts into agent.sandbox_pipeline_runs under tenant RLS."""
+        row_id = uuid7()
+        with db.tx(tenant=tenant_id) as conn:
+            row = conn.execute(
+                "INSERT INTO agent.sandbox_pipeline_runs("
+                " id, tenant_id, task_id, run_id, pipeline_id, steps_json,"
+                " completed_outputs_json, artifact_refs_json, attempts_json, effect_receipts_json,"
+                " status, failed_step_id, error_message"
+                ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (tenant_id, run_id, pipeline_id) DO UPDATE SET"
+                "   steps_json = EXCLUDED.steps_json,"
+                "   completed_outputs_json = EXCLUDED.completed_outputs_json,"
+                "   artifact_refs_json = EXCLUDED.artifact_refs_json,"
+                "   attempts_json = EXCLUDED.attempts_json,"
+                "   effect_receipts_json = agent.sandbox_pipeline_runs.effect_receipts_json || EXCLUDED.effect_receipts_json,"
+                "   status = EXCLUDED.status,"
+                "   failed_step_id = EXCLUDED.failed_step_id,"
+                "   error_message = EXCLUDED.error_message,"
+                "   updated_at = now()"
+                " RETURNING id",
+                (
+                    row_id,
+                    tenant_id,
+                    task_id,
+                    run_id,
+                    pipeline_id,
+                    Jsonb(_serialize_steps(steps)),
+                    Jsonb(dict(checkpoint.completed_outputs)),
+                    Jsonb(dict(checkpoint.artifact_refs)),
+                    Jsonb(dict(checkpoint.attempts)),
+                    Jsonb(dict(checkpoint.effect_receipts)),
+                    status,
+                    failed_step_id,
+                    error_message,
+                ),
+            ).fetchone()
+            assert row is not None
+            return str(row["id"])

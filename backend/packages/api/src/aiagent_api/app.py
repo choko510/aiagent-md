@@ -1314,19 +1314,49 @@ def create_app(
     @app.post("/v1/tasks/{task_id}/steer")
     async def steer(task_id: str, request: Request, s: S) -> dict[str, str]:
         cmd: TaskSteerCommandV1 = await body_of(request, TaskSteerCommandV1)
-        return await asyncio.to_thread(commands.steer, get_db(), s, task_id, cmd.goal, cmd.expected_goal_revision)
+        return await asyncio.to_thread(
+            commands.steer,
+            get_db(),
+            s,
+            task_id,
+            cmd.goal,
+            cmd.expected_goal_revision,
+            idempotency_key=request.headers.get("Idempotency-Key"),
+            if_match=request.headers.get("If-Match"),
+        )
 
     @app.post("/v1/tasks/{task_id}/cancel")
-    async def cancel(task_id: str, s: S) -> dict[str, str]:
-        return await asyncio.to_thread(commands.cancel, get_db(), s, task_id)
+    async def cancel(task_id: str, request: Request, s: S) -> dict[str, str]:
+        return await asyncio.to_thread(
+            commands.cancel,
+            get_db(),
+            s,
+            task_id,
+            idempotency_key=request.headers.get("Idempotency-Key"),
+            if_match=request.headers.get("If-Match"),
+        )
 
     @app.post("/v1/tasks/{task_id}/pause")
-    async def pause(task_id: str, s: S) -> dict[str, str]:
-        return await asyncio.to_thread(commands.pause, get_db(), s, task_id)
+    async def pause(task_id: str, request: Request, s: S) -> dict[str, str]:
+        return await asyncio.to_thread(
+            commands.pause,
+            get_db(),
+            s,
+            task_id,
+            idempotency_key=request.headers.get("Idempotency-Key"),
+            if_match=request.headers.get("If-Match"),
+        )
 
     @app.post("/v1/tasks/{task_id}/resume")
-    async def resume(task_id: str, s: S) -> dict[str, str]:
-        return await asyncio.to_thread(commands.resume, get_db(), s, task_id)
+    async def resume(task_id: str, request: Request, s: S) -> dict[str, str]:
+        return await asyncio.to_thread(
+            commands.resume,
+            get_db(),
+            s,
+            task_id,
+            idempotency_key=request.headers.get("Idempotency-Key"),
+            if_match=request.headers.get("If-Match"),
+        )
 
     @app.post("/v1/approvals/{approval_id}/decision")
     async def decide(approval_id: str, request: Request, s: S) -> dict[str, str]:
@@ -1339,6 +1369,8 @@ def create_app(
             cmd.decision,
             cmd.request_sha256,
             cmd.expected_record_version,
+            idempotency_key=request.headers.get("Idempotency-Key"),
+            if_match=request.headers.get("If-Match"),
         )
 
     # ------------------------------------------------------------------ Memory (owner-authenticated)

@@ -755,3 +755,22 @@ def packaged_nihongo_full() -> str:
         return path.read_text(encoding="utf-8").strip()
     except OSError as exc:
         raise RuntimeError(f"packaged nihongo Full is missing: {path}") from exc
+
+
+_DEFAULT_TOOL_REGISTRY: Any = None
+
+
+def get_tool_registry() -> Any:
+    """Return the cached process-scoped ToolRegistry seeded from TOOLS/PROFILE_TOOLS (CAMP-A R10)."""
+    global _DEFAULT_TOOL_REGISTRY
+    if _DEFAULT_TOOL_REGISTRY is None:
+        from .tool_registry import build_default_tool_registry
+
+        _DEFAULT_TOOL_REGISTRY = build_default_tool_registry()
+    return _DEFAULT_TOOL_REGISTRY
+
+
+def reset_tool_registry() -> None:
+    """Reset the cached ToolRegistry (for test isolation)."""
+    global _DEFAULT_TOOL_REGISTRY
+    _DEFAULT_TOOL_REGISTRY = None
