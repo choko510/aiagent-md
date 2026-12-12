@@ -23,11 +23,12 @@ from aiagent_core import telemetry as core_telemetry
 from aiagent_core.db import Database
 from aiagent_core.logging import log, setup
 from aiagent_core.migrate import check_compatible
-from aiagent_core.queue import Job, QueuePort, RunJobPointerV1
+from aiagent_core.queue import Job, QueuePort
 from aiagent_core.recovery_observability import ObservabilityCostTracer, RestoreIncarnationFence
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.rpc import RpcClient
 from aiagent_core.service import Lifecycle
+from aiagent_domain.generated import RunJobPointerV1
 from pydantic import ValidationError
 
 from .adapter import DeepAgentsRuntime, SegmentOutcome
