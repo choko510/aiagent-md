@@ -112,6 +112,7 @@ def test_combined_upgrade_from_v28_to_v52_and_role_grants(pg: PgEnv) -> None:
                 (69, "mmi_artifacts_audio_video_formats"),
                 (70, "device_gateway_pairing_rls"),
                 (71, "camp_k2_privacy_lifecycle"),
+                (72, "camp_d_durable_takeover_authority"),
             ]
         # Verify least-privilege role connections succeed against the migrated schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
