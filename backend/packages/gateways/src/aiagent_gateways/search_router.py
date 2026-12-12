@@ -441,6 +441,118 @@ class PostgresQuotaTracker(QuotaTracker):
         return True, None
 
 
+class PostgresSearchBudgetReserver:
+    """Atomic monetary budget reserver for paid search providers backed by CAMP-K agent.cost_usage_records (R18-03).
+
+    Separates monetary budget enforcement (SEARCH_BUDGET) from call-count quotas (SEARCH_QUOTA) and enforces
+    run/task max_cost_micro_usd before any paid HTTP request is dispatched.
+    """
+
+    def __init__(self, db: Any) -> None:
+        self._db = db
+
+    def can_afford(
+        self, provider_id: str, cost_usd: float, exec_ctx: SearchExecutionContext
+    ) -> tuple[bool, str | None]:
+        """Read-only pre-flight check against run max_cost_micro_usd so over-budget calls do not burn provider quota."""
+        del provider_id
+        micro_usd = max(0, round(float(cost_usd) * 1_000_000))
+        if micro_usd <= 0:
+            return True, None
+        tenant_id = (exec_ctx.tenant_id or "").strip()
+        task_id = (exec_ctx.task_id or "").strip()
+        run_id = (exec_ctx.run_id or "").strip() or None
+        if not tenant_id or not task_id:
+            return False, "budget_context_required"
+        if run_id is None:
+            return True, None
+        try:
+            with self._db.tx(tenant=tenant_id) as c:
+                rrow = c.execute(
+                    "SELECT max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                    (tenant_id, run_id),
+                ).fetchone()
+                if rrow is None:
+                    return False, "run_not_found"
+                max_cost = rrow.get("max_cost_micro_usd")
+                if max_cost is not None:
+                    spent_row = c.execute(
+                        "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0) AS total_micro_usd "
+                        "FROM agent.cost_usage_records "
+                        "WHERE tenant_id=%s AND run_id=%s",
+                        (tenant_id, run_id),
+                    ).fetchone()
+                    spent = int((spent_row or {}).get("total_micro_usd") or 0)
+                    if spent + micro_usd > int(max_cost):
+                        return False, "run_budget_exceeded"
+                return True, None
+        except Exception as exc:
+            return False, f"budget_store_unavailable:{type(exc).__name__}"
+
+    def __call__(
+        self,
+        provider_id: str,
+        cost_usd: float,
+        exec_ctx: SearchExecutionContext,
+    ) -> tuple[bool, str | None]:
+        cost_micro_usd = max(0, round(float(cost_usd) * 1_000_000))
+        if cost_micro_usd <= 0:
+            return True, None
+        if self._db is None or not exec_ctx.task_id or not exec_ctx.tenant_id:
+            return False, "budget_authority_missing"
+        now_dt = datetime.now(UTC)
+        lock_key = f"search_budget:{exec_ctx.tenant_id}:{exec_ctx.task_id}"
+        usage_id = uuid7()
+        usage_key = f"search_budget:{provider_id}:{usage_id}"
+        eff_run_id = exec_ctx.run_id if exec_ctx.run_id else None
+        with self._db.tx(tenant=exec_ctx.tenant_id) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+            cap_micro_usd: int | None = None
+            if eff_run_id is not None:
+                rrow = conn.execute(
+                    "SELECT max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                    (exec_ctx.tenant_id, eff_run_id),
+                ).fetchone()
+                if rrow is not None and rrow["max_cost_micro_usd"] is not None:
+                    cap_micro_usd = int(rrow["max_cost_micro_usd"])
+            else:
+                rrow = conn.execute(
+                    "SELECT max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND task_id=%s "
+                    "ORDER BY attempt_no DESC LIMIT 1",
+                    (exec_ctx.tenant_id, exec_ctx.task_id),
+                ).fetchone()
+                if rrow is not None and rrow["max_cost_micro_usd"] is not None:
+                    cap_micro_usd = int(rrow["max_cost_micro_usd"])
+            if cap_micro_usd is not None:
+                srow = conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0) AS spent "
+                    "FROM agent.cost_usage_records "
+                    "WHERE tenant_id=%s AND task_id=%s",
+                    (exec_ctx.tenant_id, exec_ctx.task_id),
+                ).fetchone()
+                spent = int(srow["spent"] if isinstance(srow, dict) else srow[0])
+                if spent + cost_micro_usd > cap_micro_usd:
+                    return False, "run_budget_exceeded"
+            conn.execute(
+                "INSERT INTO agent.cost_usage_records "
+                "(tenant_id, id, task_id, run_id, usage_key, metering_kind_code, usage_kind, "
+                "provider_key, logical_call_id, input_units, output_units, estimated_cost_micro_usd, measured_at) "
+                "VALUES (%s, %s, %s, %s, %s, 'SEARCH_BUDGET', 'MEASURED', %s, %s, 1, 0, %s, %s)",
+                (
+                    exec_ctx.tenant_id,
+                    usage_id,
+                    exec_ctx.task_id,
+                    eff_run_id,
+                    usage_key,
+                    provider_id,
+                    f"{eff_run_id or exec_ctx.task_id}:{provider_id}:budget:{usage_id[:8]}",
+                    cost_micro_usd,
+                    now_dt,
+                ),
+            )
+        return True, None
+
+
 @dataclass
 class ProviderHealth:
     """Per-provider health and circuit breaker state (SRCH-025)."""
@@ -1282,17 +1394,42 @@ class UnifiedSearchRouter:
         retries = 0
         total_cost = 0.0
         while True:
+            req_cost_usd = float(cfg.cost_per_request_usd)
+            has_budget_reserver = exec_ctx is not None and exec_ctx.budget_reserver is not None
+            if isinstance(tracker, PostgresQuotaTracker) and self._require_durable_quota:
+                _chk_tenant = exec_ctx.tenant_id if exec_ctx is not None else ""
+                _chk_task = exec_ctx.task_id if exec_ctx is not None else ""
+                if not _chk_tenant or not _chk_task:
+                    raise ConfigurationError(
+                        "durable_quota_context_required: tenant_id and task_id are required for durable search quota",
+                        code="durable_quota_context_required",
+                    )
+            # R18-03: Fail closed when a paid provider is invoked in durable/production mode without a budget_reserver.
+            if req_cost_usd > 0.0 and not has_budget_reserver and self._require_durable_quota:
+                raise ConfigurationError(
+                    f"paid_search_budget_reserver_required: provider {cfg.provider_id} requires budget_reserver",
+                    code="paid_search_budget_reserver_required",
+                )
+            # Step 1 (R18-03): Read-only pre-flight budget check so over-budget calls do not burn provider quota.
+            if req_cost_usd > 0.0 and has_budget_reserver and exec_ctx is not None:
+                can_afford = getattr(exec_ctx.budget_reserver, "can_afford", None)
+                if callable(can_afford):
+                    aff_ok, aff_reason = await asyncio.to_thread(can_afford, cfg.provider_id, req_cost_usd, exec_ctx)
+                    if not aff_ok:
+                        raise ProviderError(cfg.provider_id, "quota_exceeded", aff_reason or "run_budget_exceeded")
+            # Step 2: Durable call-count quota check (cost_usd=0 when budget_reserver owns monetary billing).
             if isinstance(tracker, PostgresQuotaTracker):
                 eff_tenant = exec_ctx.tenant_id if exec_ctx is not None else ""
                 eff_task = exec_ctx.task_id if exec_ctx is not None else ""
                 eff_run = (exec_ctx.run_id or None) if exec_ctx is not None else None
                 call_id = f"{eff_run or eff_task}:{cfg.provider_id}:r{retries}" if (eff_run or eff_task) else None
+                quota_cost_usd = 0.0 if has_budget_reserver else req_cost_usd
                 quota_ok, quota_reason = await asyncio.to_thread(
                     tracker.try_reserve,
                     tenant_id=eff_tenant,
                     task_id=eff_task or None,
                     run_id=eff_run,
-                    cost_usd=float(cfg.cost_per_request_usd),
+                    cost_usd=quota_cost_usd,
                     logical_call_id=call_id,
                 )
             else:
@@ -1300,8 +1437,11 @@ class UnifiedSearchRouter:
             if not quota_ok:
                 err = ProviderError(cfg.provider_id, "quota_exceeded", quota_reason or "quota_exceeded")
                 raise err
-            if exec_ctx is not None and exec_ctx.budget_reserver is not None:
-                b_ok, b_reason = exec_ctx.budget_reserver(cfg.provider_id, float(cfg.cost_per_request_usd), exec_ctx)
+            # Step 3 (R18-03): Atomic monetary budget reservation ONLY for requests admitted by provider quota.
+            if req_cost_usd > 0.0 and has_budget_reserver and exec_ctx is not None:
+                b_ok, b_reason = await asyncio.to_thread(
+                    exec_ctx.budget_reserver, cfg.provider_id, req_cost_usd, exec_ctx
+                )
                 if not b_ok:
                     raise ProviderError(cfg.provider_id, "quota_exceeded", b_reason or "budget_reservation_denied")
 

@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -51,6 +52,7 @@ from psycopg.types.json import Jsonb
 from .executors import Destination, Executor, ExecutorFailed, ExecutorUnknown, valid_receipt
 from .mcp_authority import RunAdmission
 from .mcp_executor import McpCallContext
+from .search_router import PostgresSearchBudgetReserver
 
 log = logging.getLogger("aiagent.tool_gateway")
 SERVICE = {"type": "service", "id": "tool_gateway"}
@@ -2248,6 +2250,7 @@ class ToolGateway:
                 "restore_incarnation": claim.restore_incarnation,
                 "permit_issuer": _issue_hop_permit,
                 "reconcile_permit_issuer": _issue_reconcile_permit,
+                "budget_reserver": PostgresSearchBudgetReserver(self.db) if isinstance(self.db, Database) else None,
                 "bound_form": bound_form,
             }
         if tool == "git.commit":
@@ -3076,6 +3079,9 @@ class ToolGateway:
         if ex is None or not hasattr(ex, "forward_takeover_input"):
             raise RpcError("UNAVAILABLE", "TAKEOVER_INPUT_SINK_UNAVAILABLE")
 
+        del compute_input_request_digest
+        exec_owner = f"gw:{secrets.token_hex(8)}"
+        claim_info: dict[str, Any] | None = None
         if isinstance(self.db, Database):
             if (
                 not lease_id
@@ -3086,13 +3092,10 @@ class ToolGateway:
                 or not request_digest
             ):
                 raise RpcError("TAKEOVER_LEASE_MISMATCH")
-            computed_digest = compute_input_request_digest(evt)
-            if computed_digest != request_digest:
-                raise RpcError("IDEMPOTENCY_PAYLOAD_MISMATCH")
 
-            def _verify_gateway_authority() -> None:
+            def _claim_gateway_execution() -> dict[str, Any]:
                 mgr = TakeoverHandoffManager(db=self.db)
-                mgr.verify_gateway_input_authority(
+                return mgr.claim_gateway_input_execution(
                     tenant_id=tenant_id,
                     owner_id=owner_user_id,
                     workspace_id=workspace_id,
@@ -3102,26 +3105,119 @@ class ToolGateway:
                     sequence=sequence,
                     idempotency_key=idempotency_key,
                     request_digest=request_digest,
+                    execution_owner=exec_owner,
+                    event=evt,
                 )
 
             try:
-                await asyncio.to_thread(_verify_gateway_authority)
+                claim_info = await asyncio.to_thread(_claim_gateway_execution)
             except TakeoverError as exc:
                 raise RpcError(exc.code) from None
+
+            if claim_info.get("alreadyApplied"):
+                cached = dict(claim_info.get("cachedResult") or {})
+                return {
+                    "accepted": bool(cached.get("accepted", True)),
+                    "executed": bool(cached.get("executed", True)),
+                    "deduplicated": True,
+                    "kind": kind,
+                    "safeUrl": cached.get("safeUrl"),
+                    "executionOwner": claim_info.get("executionOwner"),
+                }
+
+        def _invoke_browser() -> Any:
+            try:
+                return ex.forward_takeover_input(
+                    session_id,
+                    evt,
+                    tenant_id=tenant_id,
+                    expected_generation=generation,
+                )
+            except TypeError:
+                return ex.forward_takeover_input(session_id, evt)
+
         try:
-            result = await asyncio.to_thread(ex.forward_takeover_input, session_id, evt)
+            result = await asyncio.to_thread(_invoke_browser)
         except BrowserError as exc:
+            if isinstance(self.db, Database) and lease_id and workspace_id and idempotency_key and request_digest:
+                try:
+                    mgr = TakeoverHandoffManager(db=self.db)
+                    await asyncio.to_thread(
+                        mgr.finalize_human_input,
+                        tenant_id=tenant_id,
+                        owner_id=owner_user_id,
+                        workspace_id=workspace_id,
+                        session_id=session_id,
+                        lease_id=lease_id,
+                        idempotency_key=idempotency_key,
+                        request_digest=request_digest,
+                        event=evt,
+                        input_count=int((claim_info or {}).get("inputCount", sequence or 1)),
+                        status="REJECTED" if exc.code in ("TAKEOVER_GENERATION_STALE", "SESSION_CLOSED") else "UNKNOWN",
+                        sink_result=None,
+                        expected_generation=generation,
+                        execution_owner=exec_owner,
+                    )
+                except Exception:
+                    pass
             raise RpcError(exc.code) from None
         except Exception as exc:
+            if isinstance(self.db, Database) and lease_id and workspace_id and idempotency_key and request_digest:
+                try:
+                    mgr = TakeoverHandoffManager(db=self.db)
+                    await asyncio.to_thread(
+                        mgr.finalize_human_input,
+                        tenant_id=tenant_id,
+                        owner_id=owner_user_id,
+                        workspace_id=workspace_id,
+                        session_id=session_id,
+                        lease_id=lease_id,
+                        idempotency_key=idempotency_key,
+                        request_digest=request_digest,
+                        event=evt,
+                        input_count=int((claim_info or {}).get("inputCount", sequence or 1)),
+                        status="UNKNOWN",
+                        sink_result=None,
+                        expected_generation=generation,
+                        execution_owner=exec_owner,
+                    )
+                except Exception:
+                    pass
             raise RpcError("TAKEOVER_INPUT_EXECUTION_FAILED", str(exc)[:200]) from None
-        if isinstance(result, dict):
-            return {
+
+        out_res = (
+            {
                 "accepted": bool(result.get("accepted", True)),
                 "executed": bool(result.get("executed", True)),
                 "kind": kind,
                 "safeUrl": result.get("safeUrl"),
+                "executionOwner": exec_owner,
             }
-        return {"accepted": True, "executed": True, "kind": kind}
+            if isinstance(result, dict)
+            else {"accepted": True, "executed": True, "kind": kind, "executionOwner": exec_owner}
+        )
+        if isinstance(self.db, Database) and lease_id and workspace_id and idempotency_key and request_digest:
+            try:
+                mgr = TakeoverHandoffManager(db=self.db)
+                await asyncio.to_thread(
+                    mgr.finalize_human_input,
+                    tenant_id=tenant_id,
+                    owner_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    session_id=session_id,
+                    lease_id=lease_id,
+                    idempotency_key=idempotency_key,
+                    request_digest=request_digest,
+                    event=evt,
+                    input_count=int((claim_info or {}).get("inputCount", sequence or 1)),
+                    status="APPLIED",
+                    sink_result=out_res,
+                    expected_generation=generation,
+                    execution_owner=exec_owner,
+                )
+            except TakeoverError as exc:
+                raise RpcError(exc.code) from None
+        return out_res
 
     # ------------------------------------------------------------------ reconciliation (operator / api)
     async def reconcile(self, tenant_id: str, intent_id: str, *, owner_user_id: str | None = None) -> dict[str, Any]:

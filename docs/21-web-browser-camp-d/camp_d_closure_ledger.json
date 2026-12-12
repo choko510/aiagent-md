@@ -1,10 +1,10 @@
 {
-  "campaign": "CAMP-D / R17",
+  "campaign": "CAMP-D / R18",
   "branch": "integration/web-browser-engine-product-closure",
   "baseline_main_commit": "83bcb64",
   "spec_audit_ref": "PR #174 @ 8dacdc11a69049af098524333dccd3bba6a4b715",
-  "generated_at": "2026-12-12T12:26:12.566580+00:00",
-  "final_verdict": "CAMP_D_R17_CODE_ACCEPTED_PENDING_WAVE2_INTERNAL_INTEGRATION",
+  "generated_at": "2026-12-12T14:14:24.215714+00:00",
+  "final_verdict": "CAMP_D_CODE_ACCEPTED_PENDING_WAVE2_INTEGRATION_AND_EXTERNAL_GATES",
   "findings_summary": {
     "total": 14,
     "by_status": {
@@ -26,7 +26,8 @@
         "docs/21-web-browser-camp-d/R7_lightpanda_jev_experimental.md"
       ],
       "note": "Bounded HTTP/IPC JSON-RPC 2.0 adapter behind explicit EXPERIMENTAL gate; upstream external runtime opt-in.",
-      "r17_status": "EXPERIMENTAL"
+      "r17_status": "EXPERIMENTAL",
+      "r18_status": "EXPERIMENTAL"
     },
     {
       "finding_id": "SPEC-GAP-0002",
@@ -38,7 +39,8 @@
         "docs/21-web-browser-camp-d/R7_lightpanda_jev_experimental.md"
       ],
       "note": "CDP health/probe/fetch adapter behind explicit EXPERIMENTAL gate; upstream binary not bundled in default core-2g image.",
-      "r17_status": "EXPERIMENTAL"
+      "r17_status": "EXPERIMENTAL",
+      "r18_status": "EXPERIMENTAL"
     },
     {
       "finding_id": "SPEC-GAP-0003",
@@ -51,7 +53,8 @@
         "docs/21-web-browser-camp-d/R6_scrapling_evaluation.md"
       ],
       "note": "Replaced by pure-Python lxml/bs4/cssselect AdaptiveDomMatcher (verified on 300-card DOM reorder with safe abstention).",
-      "r17_status": "VERIFIED_LOCAL_E2E"
+      "r17_status": "VERIFIED_LOCAL_E2E",
+      "r18_status": "VERIFIED_LOCAL_E2E"
     },
     {
       "finding_id": "SPEC-GAP-0011",
@@ -66,7 +69,8 @@
         "backend/tests/test_camp_d_r17_acceptance.py::test_r17_05_searxng_compose_and_settings_hardening"
       ],
       "note": "SearXNG compose hardened in R17-05 (pinned image 2025.3.1-b3619c34c, mandatory secret, read-only rootfs, non-root UID, explicit internal allowlist); live Docker container startup requires Docker-enabled host/CI.",
-      "r17_status": "IMPLEMENTED_WITH_EXTERNAL_GATE"
+      "r17_status": "IMPLEMENTED_WITH_EXTERNAL_GATE",
+      "r18_status": "IMPLEMENTED_WITH_EXTERNAL_GATE"
     },
     {
       "finding_id": "SPEC-GAP-0034",
@@ -81,7 +85,8 @@
         "backend/tests/test_camp_d_r17_acceptance.py::test_r17_03_production_search_quota_on_real_product_path"
       ],
       "note": "Production Search fails closed without credentials/proxy; SearchRouterExecutor -> UnifiedSearchRouter(db=db) -> PostgresQuotaTracker -> real HTTP provider fixture verified in R17-03.",
-      "r17_status": "VERIFIED_PRODUCT_PATH"
+      "r17_status": "VERIFIED_PRODUCT_PATH",
+      "r18_status": "VERIFIED_PRODUCT_PATH"
     },
     {
       "finding_id": "SPEC-GAP-0035",
@@ -97,7 +102,8 @@
         "backend/tests/test_camp_d_r17_acceptance.py::test_r17_03_production_search_quota_on_real_product_path"
       ],
       "note": "Single canonical UnifiedSearchRouter + durable PG PostgresQuotaTracker with provider_account multi-tenant accounting, restart persistence, and fail-closed prod mode verified in R17-03.",
-      "r17_status": "VERIFIED_PRODUCT_PATH"
+      "r17_status": "VERIFIED_PRODUCT_PATH",
+      "r18_status": "VERIFIED_PRODUCT_PATH"
     },
     {
       "finding_id": "SPEC-GAP-0036",
@@ -112,7 +118,8 @@
         "docs/21-web-browser-camp-d/r16-browser-tool-manifest.json"
       ],
       "note": "Learned Browser Actions implemented & PG-verified; waiting on CAMP-A (PR #184) domain/tools.py schema registration.",
-      "r17_status": "INTERNAL_DEPENDENCY_PENDING"
+      "r17_status": "INTERNAL_DEPENDENCY_PENDING",
+      "r18_status": "INTERNAL_DEPENDENCY_PENDING"
     },
     {
       "finding_id": "SPEC-GAP-0037",
@@ -129,7 +136,8 @@
         "backend/tests/test_camp_d_r17_acceptance.py::test_r17_04_real_cross_process_rpc_hmac_pg_playwright_takeover_e2e"
       ],
       "note": "Browser Live Observation verified over real TCP RpcServer + RpcClient + HMAC auth + worker-identity attestation binding in R17-04/R17-06.",
-      "r17_status": "VERIFIED_PRODUCT_PATH"
+      "r17_status": "VERIFIED_PRODUCT_PATH",
+      "r18_status": "VERIFIED_PRODUCT_PATH"
     },
     {
       "finding_id": "SPEC-GAP-0038",
@@ -151,7 +159,8 @@
         "backend/tests/test_camp_d_r17_acceptance.py::test_r17_04_real_cross_process_rpc_hmac_pg_playwright_takeover_e2e"
       ],
       "note": "Complete durable PG Takeover Authority (Migration 0072), pre-side-effect authorization (API reserve -> Gateway PG re-verify -> browser apply -> finalize), and real TCP RpcServer+RpcClient+HMAC+PG+Playwright Chromium E2E verified in R17-01/R17-02/R17-04.",
-      "r17_status": "VERIFIED_PRODUCT_PATH"
+      "r17_status": "VERIFIED_PRODUCT_PATH",
+      "r18_status": "VERIFIED_PRODUCT_PATH"
     },
     {
       "finding_id": "SPEC-GAP-0039",
@@ -167,7 +176,8 @@
         "docs/21-web-browser-camp-d/r16-evidence-handoff.md"
       ],
       "note": "Web Extraction Engine & sinks implemented & verified locally; waiting on CAMP-G (PR #182) CanonicalObservationV1 canonical artifact sink wiring.",
-      "r17_status": "INTERNAL_DEPENDENCY_PENDING"
+      "r17_status": "INTERNAL_DEPENDENCY_PENDING",
+      "r18_status": "INTERNAL_DEPENDENCY_PENDING"
     },
     {
       "finding_id": "SPEC-GAP-0040",
@@ -183,7 +193,8 @@
         "docs/21-web-browser-camp-d/r16-browser-tool-manifest.json"
       ],
       "note": "Browser Action Engine allow_js & all 13 actions implemented & verified on real Chromium/PG; waiting on CAMP-A (PR #184) domain/tools.py schema registration.",
-      "r17_status": "INTERNAL_DEPENDENCY_PENDING"
+      "r17_status": "INTERNAL_DEPENDENCY_PENDING",
+      "r18_status": "INTERNAL_DEPENDENCY_PENDING"
     },
     {
       "finding_id": "SPEC-GAP-0041",
@@ -195,7 +206,8 @@
         "docs/21-web-browser-camp-d/R7_lightpanda_jev_experimental.md"
       ],
       "note": "Lightpanda CDP adapter behind explicit EXPERIMENTAL gate.",
-      "r17_status": "EXPERIMENTAL"
+      "r17_status": "EXPERIMENTAL",
+      "r18_status": "EXPERIMENTAL"
     },
     {
       "finding_id": "SPEC-GAP-0042",
@@ -207,7 +219,8 @@
         "docs/21-web-browser-camp-d/R7_lightpanda_jev_experimental.md"
       ],
       "note": "Jev advisory adapter behind explicit EXPERIMENTAL gate.",
-      "r17_status": "EXPERIMENTAL"
+      "r17_status": "EXPERIMENTAL",
+      "r18_status": "EXPERIMENTAL"
     },
     {
       "finding_id": "SPEC-GAP-0043",
@@ -219,7 +232,8 @@
         "backend/tests/test_camp_d_r16_closure.py::test_r16_11_adaptive_dom_matcher_large_dom_reorder_and_abstention"
       ],
       "note": "Pure-Python AdaptiveDomMatcher replacement verified locally on 300-card DOM reorder.",
-      "r17_status": "VERIFIED_LOCAL_E2E"
+      "r17_status": "VERIFIED_LOCAL_E2E",
+      "r18_status": "VERIFIED_LOCAL_E2E"
     }
   ],
   "unconfirmed_summary": {
@@ -1427,5 +1441,17 @@
     ],
     "wave2_conflict_notice": "PR #184 (CAMP-A), PR #182 (CAMP-G), and PR #183 (CAMP-D) all use migration 0072 on their respective branches; Wave 2 integration will assign sequential numbers (0072/0073/0074) upon merge.",
     "privacy_lifecycle_registered": true
+  },
+  "wave2_coordination": {
+    "migration_0072_collision": [
+      "PR #183 (CAMP-D): backend/migrations/0072_camp_d_durable_takeover_authority.{up,down}.sql",
+      "PR #184 (CAMP-A): migration 0072",
+      "PR #182 (CAMP-G): migration 0072"
+    ],
+    "resolution": "Renumbering coordinated with Wave 2 integrator upon merge; CAMP-D schema is additive and isolated to browser_takeover_* tables plus least-privilege GRANT/POLICY additions on browser_sessions, human_takeover_nonces, and cost_usage_records.",
+    "internal_dependencies_pending": [
+      "CAMP-A (PR #184): domain/tools.py canonical registration of browser_observe_* / browser_takeover_* / learned_action tools",
+      "CAMP-G (PR #182): canonical multimodal/evidence artifact pipeline integration"
+    ]
   }
 }

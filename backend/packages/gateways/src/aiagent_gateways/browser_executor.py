@@ -1313,9 +1313,22 @@ class BrowserSessionExecutor:
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         self.touch_activity()
+        ctx = self.context.get(effect_key) or {}
+        sid_raw = args.get("sessionId")
+        if not isinstance(sid_raw, str) or not sid_raw.strip():
+            tk = ctx.get("task_id")
+            if isinstance(tk, str) and tk:
+                sid_raw = self._task_sessions.get((str(ctx.get("tenant_id") or ""), tk))
+        lk = self._session_control_lock(sid_raw) if isinstance(sid_raw, str) and sid_raw.strip() else None
+        if lk is not None:
+            acquired = await asyncio.to_thread(lk.acquire, True, 15.0)
+            if not acquired:
+                raise ExecutorFailed("BROWSER_SESSION_BUSY")
         try:
             return await self._on_persistent_loop(self._execute_on_loop(effect_key, args, permit))
         finally:
+            if lk is not None:
+                lk.release()
             self.touch_activity()
 
     async def _close_active_sessions_on_revocation(self) -> None:
@@ -1867,15 +1880,57 @@ class BrowserSessionExecutor:
             return {"status": status}
         raise BrowserError("UNSUPPORTED_ACTION")
 
-    def forward_takeover_input(self, session_id: str, event: Any) -> dict[str, Any]:
-        """Forward a human takeover input event to the real PlaywrightBrowserWorker and await completion (R16-05)."""
+    def _session_control_lock(self, session_id: str) -> threading.Lock:
+        locks = getattr(self, "_session_control_locks", None)
+        if locks is None:
+            locks = {}
+            self._session_control_locks = locks
+            self._session_control_locks_guard = threading.Lock()
+        with self._session_control_locks_guard:
+            lk = locks.get(session_id)
+            if lk is None:
+                if len(locks) >= 256:
+                    for k in list(locks.keys())[:64]:
+                        if not locks[k].locked():
+                            locks.pop(k, None)
+                lk = threading.Lock()
+                locks[session_id] = lk
+            return lk
+
+    def forward_takeover_input(
+        self,
+        session_id: str,
+        event: Any,
+        *,
+        tenant_id: str | None = None,
+        expected_generation: int | None = None,
+    ) -> dict[str, Any]:
+        """Forward a human takeover input event to PlaywrightBrowserWorker under bounded per-session lock + generation fence (R16-05/R18-02)."""
         if not hasattr(self._worker, "apply_takeover_input"):
             raise BrowserError("TAKEOVER_INPUT_SINK_UNAVAILABLE")
 
-        async def _op() -> dict[str, Any]:
-            return await self._worker.apply_takeover_input(session_id, event)  # type: ignore[attr-defined,no-any-return]
+        lk = self._session_control_lock(session_id)
+        if not lk.acquire(timeout=15.0):
+            raise BrowserError("TAKEOVER_SESSION_BUSY")
+        try:
+            if tenant_id is not None and expected_generation is not None and isinstance(self._db, Database):
+                with self._db.tx(tenant=tenant_id) as c:
+                    srow = c.execute(
+                        "SELECT mode, state, generation, closed_at FROM agent.browser_sessions "
+                        "WHERE tenant_id=%s AND id=%s",
+                        (tenant_id, session_id),
+                    ).fetchone()
+                    if srow is None or srow["closed_at"] is not None or srow["state"] == "CLOSED":
+                        raise BrowserError("SESSION_CLOSED")
+                    if srow["mode"] != "HUMAN" or int(srow["generation"]) != int(expected_generation):
+                        raise BrowserError("TAKEOVER_GENERATION_STALE")
 
-        return dict(self._run_on_persistent_loop_sync(_op()))
+            async def _op() -> dict[str, Any]:
+                return await self._worker.apply_takeover_input(session_id, event)  # type: ignore[attr-defined,no-any-return]
+
+            return dict(self._run_on_persistent_loop_sync(_op()))
+        finally:
+            lk.release()
 
     def _run_on_persistent_loop_sync(self, coro: Any) -> Any:
         loop = self._ensure_loop()
@@ -1930,8 +1985,11 @@ def browser_from_env(db: Database | None, *, search_executor: Any = None) -> Bro
                     permit: str | None = None,
                     effect_key: str | None = None,
                 ) -> list[dict[str, Any]]:
+                    eff_key = effect_key or f"browser-search:{uuid7()}"
+                    if executor is not None and effect_key and effect_key in executor.context:
+                        shared_search_exec.context[eff_key] = dict(executor.context[effect_key])
                     resp = await shared_search_exec.execute(
-                        effect_key or f"browser-search:{uuid7()}",
+                        eff_key,
                         {"query": query},
                         permit,
                     )

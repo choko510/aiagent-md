@@ -981,10 +981,19 @@ class RpcLiveObservationRelay:
                 "TAKEOVER_INPUT_ALREADY_FINALIZED",
                 "TAKEOVER_INPUT_LIMIT_EXCEEDED",
                 "TAKEOVER_AUTHORITY_UNAVAILABLE",
+                "TAKEOVER_HANDBACK_PENDING",
+                "TAKEOVER_INPUT_ALREADY_CLAIMED",
+                "TAKEOVER_INPUT_UNKNOWN_EFFECT",
+                "TAKEOVER_INPUT_REJECTED",
+                "TAKEOVER_RESERVATION_REQUIRED",
+                "TAKEOVER_SESSION_BUSY",
+                "TAKEOVER_INPUT_IN_FLIGHT",
                 "SESSION_CLOSED",
                 "SESSION_NOT_FOUND",
             ):
                 raise TakeoverError(exc.code, code=exc.code) from None
+            raise TakeoverError("TAKEOVER_INPUT_SINK_UNAVAILABLE", code="TAKEOVER_INPUT_SINK_UNAVAILABLE") from None
+        except (OSError, TimeoutError, ConnectionError):
             raise TakeoverError("TAKEOVER_INPUT_SINK_UNAVAILABLE", code="TAKEOVER_INPUT_SINK_UNAVAILABLE") from None
 
 
@@ -1860,6 +1869,13 @@ def build_browser_observe_router(
             "TAKEOVER_INPUT_ALREADY_FINALIZED",
             "TAKEOVER_INPUT_IN_FLIGHT",
             "TAKEOVER_INPUT_OUTCOME_UNKNOWN",
+            "TAKEOVER_INPUT_UNKNOWN_EFFECT",
+            "TAKEOVER_INPUT_REJECTED",
+            "TAKEOVER_RESERVATION_REQUIRED",
+            "TAKEOVER_INPUT_ALREADY_CLAIMED",
+            "TAKEOVER_HANDBACK_PENDING",
+            "TAKEOVER_EXECUTION_OWNER_MISMATCH",
+            "TAKEOVER_INPUT_STATE_CONFLICT",
         ):
             raise HTTPException(409, detail={"error": code}) from None
         if code == "TAKEOVER_INPUT_LIMIT_EXCEEDED":

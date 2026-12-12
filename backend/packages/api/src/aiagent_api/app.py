@@ -2206,12 +2206,34 @@ def create_app(
 
         def tx() -> tuple[str, dict[str, Any] | None]:
             with get_db().tx(tenant=s.tenant_id) as c:
+                c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
                 exists = c.execute(
-                    "SELECT state, task_id FROM agent.browser_sessions WHERE tenant_id=%s AND owner_user_id=%s AND id=%s",
+                    "SELECT state, task_id FROM agent.browser_sessions WHERE tenant_id=%s AND owner_user_id=%s AND id=%s FOR UPDATE",
                     (s.tenant_id, s.user_id, session_id),
                 ).fetchone()
                 if exists is None:
                     return "NOT_FOUND", None
+                # R18-02: Serialize legacy takeover/complete with in-flight human inputs on the same PG authority
+                inflight = c.execute(
+                    "SELECT count(*) AS cnt FROM agent.browser_takeover_input_receipts r "
+                    "JOIN agent.browser_takeover_leases l ON l.tenant_id=r.tenant_id AND l.lease_id=r.lease_id "
+                    "WHERE r.tenant_id=%s AND r.session_id=%s AND l.revoked_at IS NULL "
+                    "AND r.status IN ('SENDING', 'EXECUTING')",
+                    (s.tenant_id, session_id),
+                ).fetchone()
+                if inflight is not None and int(inflight["cnt"]) > 0:
+                    c.execute(
+                        "UPDATE agent.browser_takeover_leases SET control_state='HANDBACK_PENDING' "
+                        "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL",
+                        (s.tenant_id, session_id),
+                    )
+                    return "IN_FLIGHT", None
+                c.execute(
+                    "UPDATE agent.browser_takeover_leases "
+                    "SET control_state='AGENT', revoked_at=COALESCE(revoked_at, now()) "
+                    "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL",
+                    (s.tenant_id, session_id),
+                )
                 if supplied_storage is not None:
                     s_nonce, s_cipher, s_key_id, s_sha = _encrypt_browser_storage_state(
                         storage_key_ring,
@@ -2247,6 +2269,8 @@ def create_app(
         status_flag, data = await asyncio.to_thread(tx)
         if status_flag == "NOT_FOUND":
             raise HTTPException(404)
+        if status_flag == "IN_FLIGHT":
+            raise HTTPException(409, detail={"error": "TAKEOVER_INPUT_IN_FLIGHT"})
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_COMPLETE_CONFLICT"})
         if observe_hub.takeover_manager.get_active_lease(session_id) is not None:
@@ -2273,12 +2297,25 @@ def create_app(
 
         def tx() -> tuple[str, bool]:
             with get_db().tx(tenant=s.tenant_id) as c:
+                c.execute("SELECT pg_advisory_xact_lock(hashtext('takeover:' || %s))", (session_id,))
                 exists = c.execute(
-                    "SELECT id FROM agent.browser_sessions WHERE tenant_id=%s AND owner_user_id=%s AND id=%s",
+                    "SELECT id FROM agent.browser_sessions WHERE tenant_id=%s AND owner_user_id=%s AND id=%s FOR UPDATE",
                     (s.tenant_id, s.user_id, session_id),
                 ).fetchone()
                 if exists is None:
                     return "NOT_FOUND", False
+                c.execute(
+                    "UPDATE agent.browser_takeover_leases "
+                    "SET control_state='REVOKED', revoked_at=COALESCE(revoked_at, now()) "
+                    "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL",
+                    (s.tenant_id, session_id),
+                )
+                c.execute(
+                    "UPDATE agent.browser_takeover_tickets "
+                    "SET revoked_at=COALESCE(revoked_at, now()) "
+                    "WHERE tenant_id=%s AND session_id=%s AND revoked_at IS NULL",
+                    (s.tenant_id, session_id),
+                )
                 res = c.execute(
                     "SELECT agent.browser_session_takeover_abort(%s,%s,%s) AS ok",
                     (s.tenant_id, session_id, s.user_id),

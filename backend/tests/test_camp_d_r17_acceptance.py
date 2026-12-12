@@ -42,6 +42,7 @@ from aiagent_domain import uuid7
 from aiagent_gateways.browser_executor import BrowserSessionExecutor
 from aiagent_gateways.search_router import (
     ConfigurationError,
+    PostgresSearchBudgetReserver,
     ProviderConfig,
     QuotaConfig,
     UnifiedSearchRouter,
@@ -697,6 +698,7 @@ def test_r17_03_production_search_quota_on_real_product_path(pg: Any, dbs: dict[
                     "workspace_id": s["workspace_id"],
                     "task_id": s["task_id"],
                     "run_id": s["run_id"],
+                    "budget_reserver": PostgresSearchBudgetReserver(db),
                 }
                 try:
                     res = await exec1.execute(ek, {"query": f"q-{i}"}, None)
@@ -712,15 +714,22 @@ def test_r17_03_production_search_quota_on_real_product_path(pg: Any, dbs: dict[
         assert deny_cnt == 5
         assert _CountingSearchHandler.hits == 3
 
-        # Verify exact 3 durable rows in agent.cost_usage_records with measured cost
+        # Verify exact 3 durable SEARCH_QUOTA rows (0 cost) + 3 SEARCH_BUDGET rows (6000 micro-USD, zero double-charging)
         with db.conn() as c:
-            row = c.execute(
+            qrow = c.execute(
                 "SELECT count(*) AS cnt, COALESCE(SUM(estimated_cost_micro_usd), 0) AS total_cost "
                 "FROM agent.cost_usage_records WHERE provider_key = %s AND metering_kind_code = 'SEARCH_QUOTA'",
                 (prov_id,),
             ).fetchone()
-        assert int(row["cnt"]) == 3
-        assert int(row["total_cost"]) == 6000  # 3 * $0.002 = 6000 micro-USD
+            brow = c.execute(
+                "SELECT count(*) AS cnt, COALESCE(SUM(estimated_cost_micro_usd), 0) AS total_cost "
+                "FROM agent.cost_usage_records WHERE provider_key = %s AND metering_kind_code = 'SEARCH_BUDGET'",
+                (prov_id,),
+            ).fetchone()
+        assert int(qrow["cnt"]) == 3
+        assert int(qrow["total_cost"]) == 0
+        assert int(brow["cnt"]) == 3
+        assert int(brow["total_cost"]) == 6000  # 3 * $0.002 = 6000 micro-USD
 
         # 3. Gateway restart with brand-new SearchRouterExecutor/UnifiedSearchRouter -> STILL exhausted, 0 extra HTTP hits!
         router2 = UnifiedSearchRouter(
