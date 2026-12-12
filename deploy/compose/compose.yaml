@@ -190,6 +190,8 @@ services:
       AIAGENT_BROWSER_ALLOWED_WEB_HOSTS: ${AIAGENT_BROWSER_ALLOWED_WEB_HOSTS:-}
       AIAGENT_MEMORY_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/memory.jsonl
       AIAGENT_MEMORY_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
+      AIAGENT_ERASURE_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/erasure.jsonl
+      AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
       AIAGENT_PRIVACY_STORAGE_DIR: /var/lib/aiagent/privacy-storage
       AIAGENT_BLOB_DIR: /var/lib/aiagent/privacy-storage
       AIAGENT_API_HOST: 0.0.0.0
