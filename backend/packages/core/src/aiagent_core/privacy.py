@@ -1637,23 +1637,38 @@ class ErasureTombstoneLog:
                         "TOMBSTONE_LOG_ALREADY_EXISTS",
                         f"Refusing to re-initialize non-empty erasure tombstone log ({len(existing_entries)} entries)",
                     )
-                if self.head_path.exists():
-                    self._verify_head_unlocked(
-                        candidate_keys,
-                        actual_generation=cur_gen,
-                        actual_chain_head=cur_head,
-                        actual_entry_count=0,
-                        require_head=True,
+                if not self.head_path.exists():
+                    raise ErasureTombstoneError(
+                        "TOMBSTONE_HEAD_MISSING",
+                        (
+                            f"Refusing to re-initialize erasure tombstone log {self.path}: "
+                            f"log file exists without sealed head sidecar {self.head_path}"
+                        ),
                     )
-                    return {
-                        "path": str(self.path),
-                        "headPath": str(self.head_path),
-                        "generation": 0,
-                        "chainHead": ERASURE_TOMBSTONE_GENESIS,
-                        "entryCount": 0,
-                        "alreadyInitialized": True,
-                    }
+                self._verify_head_unlocked(
+                    candidate_keys,
+                    actual_generation=cur_gen,
+                    actual_chain_head=cur_head,
+                    actual_entry_count=0,
+                    require_head=True,
+                )
+                return {
+                    "path": str(self.path),
+                    "headPath": str(self.head_path),
+                    "generation": 0,
+                    "chainHead": ERASURE_TOMBSTONE_GENESIS,
+                    "entryCount": 0,
+                    "alreadyInitialized": True,
+                }
             else:
+                if self.head_path.exists():
+                    raise ErasureTombstoneError(
+                        "TOMBSTONE_LOG_MISSING",
+                        (
+                            f"Refusing to re-initialize erasure tombstone log {self.path}: "
+                            f"sealed head sidecar {self.head_path} exists without log file"
+                        ),
+                    )
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 with self.path.open("ab") as fh:
                     fh.flush()
@@ -6190,21 +6205,29 @@ def reapply_erasure_tombstones(
     tombstone_log_path: str | Path | None = None,
     hmac_key: bytes | str | Mapping[str, bytes] | None = None,
     blob_root: Path | str | Iterable[Path | str] | None = None,
-    require_log: bool = False,
+    require_log: bool | None = None,
     now: datetime | None = None,
     reconciled_by: str = "ops-restore",
 ) -> dict[str, Any]:
     """Verify the external HMAC-SHA256 hash-chained erasure tombstone ledger and re-apply all tombstones.
 
-    Fail-closed on missing log/head (when `require_log=True`), tampered HMAC/head, broken hash chain,
-    truncation/rewind (including DB-vs-external anti-rewind cross-check), or incomplete reconciliation.
-    Enforces approvedScope / cutoff_at so post-erasure data is NEVER deleted, and records Legal Hold
-    conflicts in `privacy_jobs`, `audit_records`, and `privacy_restore_state` while keeping quarantine active.
+    Fail-closed on missing log/head (when `require_log=True` or in production), tampered HMAC/head,
+    broken hash chain, truncation/rewind (including DB-vs-external anti-rewind cross-check), or
+    incomplete reconciliation. Enforces approvedScope / cutoff_at so post-erasure data is NEVER deleted,
+    and records Legal Hold conflicts in `privacy_jobs`, `audit_records`, and `privacy_restore_state`
+    while keeping quarantine active.
     """
+    is_prod = _is_production_profile()
+    if is_prod and require_log is False:
+        raise ErasureTombstoneError(
+            "TOMBSTONE_LOG_REQUIRED_IN_PRODUCTION",
+            "require_log=False is forbidden in production profile",
+        )
+    eff_require_log = True if is_prod else bool(require_log)
     effective_now = _ensure_utc(now)
     eff_log_path = _resolve_tombstone_log_path(tombstone_log_path)
     if eff_log_path is None:
-        if require_log:
+        if eff_require_log:
             raise ErasureTombstoneError(
                 "TOMBSTONE_LOG_NOT_CONFIGURED",
                 "External erasure tombstone log path is required but not configured",
@@ -6227,7 +6250,7 @@ def reapply_erasure_tombstones(
         }
 
     ext_log = ErasureTombstoneLog(eff_log_path, hmac_key=hmac_key)
-    snapshot = ext_log.read_verified_snapshot(require_exists=require_log, require_head=require_log)
+    snapshot = ext_log.read_verified_snapshot(require_exists=eff_require_log, require_head=eff_require_log)
     external_entries: list[dict[str, Any]] = list(snapshot["entries"])
     ext_generation = int(snapshot["generation"])
     ext_chain_head = str(snapshot["chainHead"])
@@ -6328,7 +6351,7 @@ def reapply_erasure_tombstones(
                         rec_json_raw.get("externalTombstoneId")
                     )
                     if (
-                        require_log
+                        eff_require_log
                         and key not in external_keys
                         and (_is_production_profile() or had_external_tombstone)
                     ):
@@ -6391,8 +6414,11 @@ def reapply_erasure_tombstones(
             )
             try:
                 erased_at_dt = _ensure_utc(datetime.fromisoformat(erased_at_raw.replace("Z", "+00:00")))
-            except ValueError:
-                erased_at_dt = effective_now
+            except ValueError as exc:
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_LOG_SCHEMA_INVALID",
+                    f"Invalid erasedAt timestamp {erased_at_raw!r} in erasure tombstone (job={jid})",
+                ) from exc
             target_stores = item["stores"] or sorted(ERASABLE_STORE_IDS)
             storage_keys: list[str] = []
 

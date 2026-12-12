@@ -3404,3 +3404,154 @@ def test_k2_hotfix_3_legal_hold_conflict_quarantine_gate_and_recovery(
             src_db.close()
     finally:
         _drop_isolated_pg_db(src_admin_url, src_db_name)
+
+
+def test_k2_final_p2_closure_invalid_erased_at_partial_init_prod_bypass_and_restart_gate(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """K2 Final P2 closure regression:
+    1. Malformed erasedAt in external tombstone log fails closed (TOMBSTONE_LOG_SCHEMA_INVALID),
+       never falling back to current time or deleting post-erasure Data B.
+    2. ErasureTombstoneLog.initialize() refuses unconditional re-initialization when only one of
+       .jsonl or .head exists (TOMBSTONE_HEAD_MISSING / TOMBSTONE_LOG_MISSING).
+    3. Production restore() and reapply_erasure_tombstones() forbid explicit require_*=False bypass.
+    4. ops.restart_services(..., owner_dsn=...) enforces the same Erasure Reconciliation Gate as
+       start_services() and adopt_runs_after_restore().
+    """
+    from aiagent_core import migrate, ops
+    from aiagent_core.privacy import ErasureTombstoneLog
+
+    key = os.urandom(32)
+
+    # 1. Partial-loss initialize() guards
+    log_only = tmp_path / "partial_log_only.jsonl"
+    ErasureTombstoneLog(log_only, hmac_key=key).initialize()
+    log_only.with_name(log_only.name + ".head").unlink()
+    with pytest.raises(ErasureTombstoneError, match="TOMBSTONE_HEAD_MISSING|sealed head"):
+        ErasureTombstoneLog(log_only, hmac_key=key).initialize()
+
+    head_only = tmp_path / "partial_head_only.jsonl"
+    ErasureTombstoneLog(head_only, hmac_key=key).initialize()
+    head_only.unlink()
+    with pytest.raises(ErasureTombstoneError, match="TOMBSTONE_LOG_MISSING|without log file"):
+        ErasureTombstoneLog(head_only, hmac_key=key).initialize()
+
+    # 2. Malformed erasedAt fails closed (never falls back to now)
+    bad_admin, bad_name, iso_bad_dsn = _create_isolated_pg_db(pg.owner, prefix="k2_p2_bad_ts")
+    try:
+        migrate.up(iso_bad_dsn)
+        tenant = admin.provision_tenant(iso_bad_dsn)
+        tid = tenant["tenantId"]
+        uid = tenant["userId"]
+        bad_ts_log = tmp_path / "bad_erased_at.jsonl"
+        tl_bad = ErasureTombstoneLog(bad_ts_log, hmac_key=key)
+        tl_bad.initialize()
+        tl_bad.append(
+            tenant_id=tid,
+            subject_type="user",
+            subject_id=uid,
+            job_id=uuid7(),
+            receipt_sha256="a" * 64,
+            erased_at="not-a-valid-iso-timestamp",
+            stores=["ui_messages"],
+            approved_scope={"erasedAt": "not-a-valid-iso-timestamp", "deletedRecordIds": {}},
+        )
+        with pytest.raises(ErasureTombstoneError, match="Invalid erasedAt timestamp"):
+            reapply_erasure_tombstones(
+                iso_bad_dsn,
+                tombstone_log_path=bad_ts_log,
+                hmac_key=key,
+                require_log=True,
+            )
+    finally:
+        _drop_isolated_pg_db(bad_admin, bad_name)
+
+    # 3. Production bypass prevention for require_tombstone_log=False / require_log=False
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY", key.hex())
+    with pytest.raises(ErasureTombstoneError, match="forbidden in production"):
+        reapply_erasure_tombstones(
+            pg.owner,
+            tombstone_log_path=bad_ts_log,
+            hmac_key=key,
+            require_log=False,
+        )
+
+    deploy_root = tmp_path / "deploy"
+    deploy_root.mkdir(parents=True, exist_ok=True)
+    paths = ops.DeployPaths(
+        repo_root=deploy_root,
+        compose_file=deploy_root / "compose.yaml",
+        compose_dev_file=deploy_root / "compose.dev.yaml",
+        secrets_dir=deploy_root / "secrets",
+        egress_file=deploy_root / "egress.json",
+        egress_dev_file=deploy_root / "egress.dev.json",
+        isolation_file=deploy_root / "isolation.json",
+        web_dist_dir=deploy_root / "web",
+        audit_log_file=deploy_root / "ops-audit.jsonl",
+    )
+    good_log = tmp_path / "good_prod.jsonl"
+    ErasureTombstoneLog(good_log, hmac_key=key).initialize()
+    bdir = tmp_path / "backup_prod_bypass"
+    ops.backup(
+        paths,
+        pg.owner,
+        bdir,
+        db_format="logical",
+        keyring={"k1": key},
+        active_key_id="k1",
+    )
+    with pytest.raises(ops.OpsError, match="require_tombstone_log=False is forbidden in production"):
+        ops.restore(
+            paths,
+            bdir,
+            target_dsn=pg.owner,
+            ack_isolated_target=True,
+            keyring={"k1": key},
+            tombstone_log_path=good_log,
+            tombstone_hmac_key=key,
+            require_tombstone_log=False,
+        )
+
+    # 4. restart_services() enforces Erasure Reconciliation Gate on pending/conflict state
+    iso_admin, iso_name, iso_dsn = _create_isolated_pg_db(pg.owner, prefix="k2_p2_restart_gate")
+    try:
+        migrate.up(iso_dsn)
+        with psycopg.connect(iso_dsn) as conn:
+            inc = conn.execute("SELECT restore_incarnation FROM agent.schema_control LIMIT 1").fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO agent.privacy_restore_state (
+                    restore_incarnation, status, external_generation, tombstone_chain_head,
+                    tombstones_processed, conflict_count, conflicts_json,
+                    reconciled_at, reconciled_by, updated_at
+                )
+                VALUES (%s, 'conflict_legal_hold', 1, %s, 1, 1, '[]'::jsonb, NULL, 'ops-restore', now())
+                ON CONFLICT (restore_incarnation) DO UPDATE
+                SET status = 'conflict_legal_hold', conflict_count = 1, reconciled_at = NULL
+                """,
+                (inc, "0" * 64),
+            )
+            conn.commit()
+
+        with pytest.raises(ops.OpsError, match="restart refused:.*erasure reconciliation"):
+            ops.restart_services(
+                paths,
+                profile="production",
+                owner_dsn=iso_dsn,
+                dry_run=False,
+            )
+        with pytest.raises(ops.OpsError, match="start refused:.*erasure reconciliation"):
+            ops.start_services(
+                paths,
+                profile="production",
+                owner_dsn=iso_dsn,
+                wait=False,
+            )
+        with pytest.raises(RuntimeError, match="erasure reconciliation"):
+            admin.adopt_runs_after_restore(iso_dsn)
+    finally:
+        _drop_isolated_pg_db(iso_admin, iso_name)

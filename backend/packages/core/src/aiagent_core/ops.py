@@ -4369,7 +4369,9 @@ def restore(
             raise OpsError("restore refused: manifest.hmac mismatch (tampered manifest or wrong key)")
 
     # R17-03: Pre-flight verification of external erasure tombstone ledger (fail-closed before mutating target DB)
-    eff_require_tombstone_log = is_prod if require_tombstone_log is None else bool(require_tombstone_log)
+    if is_prod and require_tombstone_log is False:
+        raise OpsError("restore refused: require_tombstone_log=False is forbidden in production profile")
+    eff_require_tombstone_log = True if is_prod else bool(require_tombstone_log)
     env_tomb_log = os.environ.get("AIAGENT_ERASURE_TOMBSTONE_LOG", "").strip()
     eff_tombstone_log: Path | None = (
         Path(tombstone_log_path) if tombstone_log_path is not None else (Path(env_tomb_log) if env_tomb_log else None)
@@ -6182,6 +6184,11 @@ def restart_services(
         }
 
     with _attestation_lifecycle_lock(paths, blocking=True):
+        if owner_dsn is not None:
+            try:
+                admin.assert_erasure_reconciliation_complete(owner_dsn)
+            except RuntimeError as exc:
+                raise OpsError(f"restart refused: {exc}") from exc
 
         def exec_cmd(
             cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
