@@ -467,18 +467,39 @@ async def ingest_file_readonly(
     artifactId: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
     config: RunnableConfig,
+    action: str | None = None,
     question: str | None = None,
     query: str | None = None,
     limit: int | None = None,
+    pageRange: str | None = None,
+    pageStart: int | None = None,
+    pageEnd: int | None = None,
+    sectionIndex: int | None = None,
+    sectionLabel: str | None = None,
+    chunkOffset: int | None = None,
+    chunkLimit: int | None = None,
+    maxChars: int | None = None,
+    allowLocalOcr: bool | None = None,
 ) -> str:
     """Query or answer questions against an owner-uploaded, quarantine-admitted, verified document artifact (untrusted data only)."""
     args: dict[str, Any] = {"artifactId": artifactId}
-    if question is not None:
-        args["question"] = question
-    if query is not None:
-        args["query"] = query
-    if limit is not None:
-        args["limit"] = limit
+    for key, val in (
+        ("action", action),
+        ("question", question),
+        ("query", query),
+        ("limit", limit),
+        ("pageRange", pageRange),
+        ("pageStart", pageStart),
+        ("pageEnd", pageEnd),
+        ("sectionIndex", sectionIndex),
+        ("sectionLabel", sectionLabel),
+        ("chunkOffset", chunkOffset),
+        ("chunkLimit", chunkLimit),
+        ("maxChars", maxChars),
+        ("allowLocalOcr", allowLocalOcr),
+    ):
+        if val is not None:
+            args[key] = val
     return await gateway_tool(run_ctx(config), tool_call_id, "ingest_file_readonly", args)
 
 
