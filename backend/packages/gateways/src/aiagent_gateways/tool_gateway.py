@@ -1205,6 +1205,36 @@ class ToolGateway:
         with self.db.conn() as c:
             prop = control.find_proposal(c, claim.tenant_id, claim.run_id, tool_call_id)
             hit = control.find_tool(c, claim.tenant_id, claim.run_id, tool_call_id)
+            if prop is None and "__pipe__" in tool_call_id:
+                parent_tc_id, pipe_idem = tool_call_id.split("__pipe__", 1)
+                parent_prop = control.find_proposal(c, claim.tenant_id, claim.run_id, parent_tc_id)
+                if parent_prop is not None and parent_prop[0].get("name") == "run_sandbox_pipeline":
+                    p_args = parent_prop[0].get("args") or {}
+                    p_id = str(p_args.get("pipeline_id") or "")
+                    for s in p_args.get("steps") or ():
+                        if not isinstance(s, dict):
+                            continue
+                        sid = str(s.get("step_id") or "")
+                        raw_idem = str(s.get("idempotency_key") or f"{p_id}:{sid}")
+                        expected_tag = sha256_hex(f"{p_id}:{raw_idem}")[:24]
+                        legacy_idem = re.sub(r"[^A-Za-z0-9_-]", "_", raw_idem)
+                        s_args = s.get("args") if isinstance(s.get("args"), dict) else {}
+                        deps = {str(d) for d in (s.get("depends_on") or ()) if str(d).strip()}
+                        if "_depends_outputs" in args:
+                            dep_out = args.get("_depends_outputs")
+                            if not deps or not isinstance(dep_out, dict) or not set(dep_out.keys()).issubset(deps):
+                                continue
+                        req_args_clean = {k: v for k, v in args.items() if k != "_depends_outputs"}
+                        if (
+                            pipe_idem in (expected_tag, legacy_idem)
+                            and s.get("tool_name") == tool
+                            and s_args == req_args_clean
+                        ):
+                            prop = (
+                                {"id": tool_call_id, "name": tool, "args": args},
+                                f"subagent:pipe_{re.sub(r'[^a-z0-9_-]', '_', parent_tc_id.lower())[:40]}",
+                            )
+                            break
         if prop is None or prop[0].get("name") != tool or prop[0].get("args") != args:
             raise RpcError("NOT_IN_HEAD", "tool call is not a committed proposal or differs from it")
         stream = prop[1]
@@ -2464,9 +2494,9 @@ class ToolGateway:
     def record_internal(self, claim: Claim, tool_call_id: str, tool: str, content: str) -> dict[str, Any]:
         """Framework-internal tool results (subagent `task`) enter HEAD only if grounded: the content must be exactly
         the final answer of a sub-agent stream committed in HEAD (by the Model Gateway) after the proposal."""
-        if tool not in INTERNAL_TOOLS or len(content) > MAX_CONTENT:
+        if (tool not in INTERNAL_TOOLS and tool != "run_sandbox_pipeline") or len(content) > MAX_CONTENT:
             raise RpcError("DENIED", "not an internal tool")
-        with self.db.tx() as c:
+        with self.db.tx(tenant=claim.tenant_id) as c:
             control.check_current(c, claim)
             prop = control.find_proposal(c, claim.tenant_id, claim.run_id, tool_call_id)
             if prop is None or prop[0].get("name") != tool:
@@ -2479,15 +2509,87 @@ class ToolGateway:
                 and any(t.get("id") == tool_call_id for t in e["checkpoint_json"].get("tool_calls", []))
             )
             if tool == "task":
-                finals = {
-                    e["checkpoint_json"].get("content")
-                    for e in entries
-                    if e["checkpoint_revision"] > prop_rev
-                    and e["stream"].startswith("subagent:")
-                    and e["entry_kind"] == "assistant"
-                    and not e["checkpoint_json"].get("tool_calls")
-                }
-                admitted = content in finals
+                prop_args = prop[0].get("args") or {}
+                sub_type = str(prop_args.get("subagent_type") or "").strip().lower()
+                if sub_type == "durable" or sub_type.startswith("durable:"):
+                    drow = c.execute(
+                        "SELECT id::text, child_task_id::text, child_run_id::text, status,"
+                        " verification_verdict, result_summary, evidence_ids_json, spent_micro_usd, error_message"
+                        " FROM agent.subagent_delegations"
+                        " WHERE tenant_id = %s AND parent_run_id = %s AND subagent_id = %s",
+                        (claim.tenant_id, claim.run_id, tool_call_id),
+                    ).fetchone()
+                    if drow is not None and str(drow["status"]) not in ("queued", "running", "paused"):
+                        verdict = str(drow.get("verification_verdict") or "INCONCLUSIVE").upper()
+                        st = str(drow["status"])
+                        admitted_ok = st == "completed" and verdict == "VERIFIED"
+                        expected = canonical_json(
+                            {
+                                "status": "DONE" if admitted_ok else "FAILED",
+                                "delegation_id": str(drow["id"]),
+                                "child_task_id": drow.get("child_task_id"),
+                                "child_run_id": drow.get("child_run_id"),
+                                "delegation_status": st,
+                                "verification_verdict": verdict,
+                                "result_summary": drow.get("result_summary") or "",
+                                "evidence_ids": list(drow.get("evidence_ids_json") or []),
+                                "spent_micro_usd": int(drow.get("spent_micro_usd") or 0),
+                                "error": drow.get("error_message"),
+                            }
+                        )
+                        admitted = content == expected
+                    else:
+                        admitted = False
+                else:
+                    finals = {
+                        e["checkpoint_json"].get("content")
+                        for e in entries
+                        if e["checkpoint_revision"] > prop_rev
+                        and e["stream"].startswith("subagent:")
+                        and e["entry_kind"] == "assistant"
+                        and not e["checkpoint_json"].get("tool_calls")
+                    }
+                    admitted = content in finals
+            elif tool == "run_sandbox_pipeline":
+                import json
+
+                prop_args = prop[0].get("args") or {}
+                p_id = str(prop_args.get("pipeline_id") or "")
+                prow = c.execute(
+                    "SELECT status, completed_outputs_json, artifact_refs_json, effect_receipts_json,"
+                    " failed_step_id, error_message"
+                    " FROM agent.sandbox_pipeline_runs"
+                    " WHERE tenant_id = %s AND run_id = %s AND pipeline_id = %s",
+                    (claim.tenant_id, claim.run_id, p_id),
+                ).fetchone()
+                if prow is not None and str(prow["status"]) in ("succeeded", "failed"):
+                    expected_payload = {
+                        "status": "DONE" if str(prow["status"]) == "succeeded" else "FAILED",
+                        "pipeline_id": p_id,
+                        "succeeded": str(prow["status"]) == "succeeded",
+                        "outputs": dict(prow["completed_outputs_json"] or {}),
+                        "artifact_refs": dict(prow["artifact_refs_json"] or {}),
+                        "effect_receipts": dict(prow["effect_receipts_json"] or {}),
+                        "failed_step_id": prow["failed_step_id"],
+                        "error": prow["error_message"],
+                    }
+                    admitted = content == canonical_json(expected_payload)
+                elif prow is None:
+                    try:
+                        parsed = json.loads(content)
+                    except ValueError:
+                        parsed = None
+                    admitted = (
+                        isinstance(parsed, dict)
+                        and str(parsed.get("pipeline_id") or "") == p_id
+                        and parsed.get("status") == "FAILED"
+                        and not parsed.get("succeeded")
+                        and not parsed.get("outputs")
+                        and not parsed.get("effect_receipts")
+                        and not parsed.get("artifact_refs")
+                    )
+                else:
+                    admitted = False
             else:
                 admitted = _grounded_read(content, entries, prop[0])
             o = outcome(

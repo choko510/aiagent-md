@@ -6,16 +6,16 @@
   "hardeningScope": "R16-01..R16-05",
   "sourceSymbol": "aiagent_core.privacy.PRIVACY_DATA_INVENTORY",
   "generatedAtUtc": "2026-12-12T05:24:43Z",
-  "totalStores": 24,
+  "totalStores": 25,
   "countsByStorageKind": {
     "audit_log": 1,
     "blob_store": 1,
-    "postgres": 20,
+    "postgres": 21,
     "tombstone_log": 2
   },
   "countsByErasureMode": {
     "anonymize": 3,
-    "delete": 5,
+    "delete": 6,
     "retain_with_justification": 16
   },
   "countsByExportMode": {
@@ -23,12 +23,12 @@
     "excluded_compliance_log": 1,
     "excluded_derived_index": 1,
     "metadata_redacted": 4,
-    "stream_jsonl": 17
+    "stream_jsonl": 18
   },
-  "exportableStoreCount": 21,
-  "erasableStoreCount": 8,
+  "exportableStoreCount": 22,
+  "erasableStoreCount": 9,
   "retentionSupportedCount": 6,
-  "restoreReappearancePreventionCount": 14,
+  "restoreReappearancePreventionCount": 15,
   "stores": [
     {
       "store_id": "pg_workspaces",
@@ -725,6 +725,43 @@
       "restoreReappearancePrevention": false,
       "implementedTables": [
         "agent.audit_records"
+      ]
+    },
+    {
+      "store_id": "pg_camp_a_runtime_state",
+      "storage_kind": "postgres",
+      "location": "agent.task_goal_specs",
+      "category": "runtime_state",
+      "retention_class": "operational_runtime",
+      "exportable": true,
+      "erasable": true,
+      "export_mode": "stream_jsonl",
+      "erasure_mode": "delete",
+      "retention_supported": false,
+      "legal_hold_supported": true,
+      "restore_reappearance_prevention": true,
+      "implemented_tables": [
+        "agent.task_goal_specs",
+        "agent.run_execution_plans",
+        "agent.run_verifications",
+        "agent.subagent_delegations",
+        "agent.sandbox_pipeline_runs",
+        "agent.control_command_receipts"
+      ],
+      "secret_redaction_rule": "scrub_keys_and_tokens",
+      "description": "CAMP-A Migration 0072 runtime state tables (goal specs, plans, verifications, delegations, pipelines, control receipts).",
+      "exportMode": "stream_jsonl",
+      "erasureMode": "delete",
+      "retentionSupported": false,
+      "legalHoldSupported": true,
+      "restoreReappearancePrevention": true,
+      "implementedTables": [
+        "agent.task_goal_specs",
+        "agent.run_execution_plans",
+        "agent.run_verifications",
+        "agent.subagent_delegations",
+        "agent.sandbox_pipeline_runs",
+        "agent.control_command_receipts"
       ]
     },
     {
