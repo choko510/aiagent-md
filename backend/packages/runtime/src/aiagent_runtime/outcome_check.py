@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -1022,6 +1022,25 @@ class EvidenceAdmissionPort(Protocol):
     ) -> AdmittedEvidenceBundle: ...
 
 
+def _format_source_locator(raw_locator: Any) -> str:
+    """Derive a deterministic non-empty source_locator string from CAMP-G observation['locator']."""
+    if raw_locator is None:
+        return ""
+    if isinstance(raw_locator, str):
+        return raw_locator.strip()
+    if isinstance(raw_locator, Mapping):
+        if not raw_locator:
+            return ""
+        if len(raw_locator) == 1 and isinstance(raw_locator.get("locator"), str):
+            return raw_locator["locator"].strip()
+        url_val = str(raw_locator.get("url") or "").strip()
+        if url_val:
+            frag = str(raw_locator.get("selector") or raw_locator.get("fragment") or "").strip()
+            return f"{url_val}#{frag}" if frag else url_val
+        return json.dumps(dict(raw_locator), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return str(raw_locator).strip()
+
+
 class PostgresEvidenceAdmissionPort:
     """Default PostgreSQL EvidenceAdmissionPort reading authoritative tool intents, artifacts, tests, child verifications, and CAMP-G canonical_evidence when present (R17-04)."""
 
@@ -1050,18 +1069,35 @@ class PostgresEvidenceAdmissionPort:
         budget_exceeded = False
         total_spent = 0
 
+        run_authority_current = False
         with db.tx(tenant=tenant_id) as c:
             task_row = c.execute(
-                "SELECT workspace_id::text FROM agent.tasks WHERE tenant_id=%s AND id=%s",
+                "SELECT workspace_id::text, goal_revision, status_code FROM agent.tasks WHERE tenant_id=%s AND id=%s",
                 (tenant_id, task_id),
             ).fetchone()
             if task_row is not None and task_row.get("workspace_id"):
                 workspace_id = str(task_row["workspace_id"])
 
             run_row = c.execute(
-                "SELECT token_budget, tokens_used, max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                "SELECT status_code, cancel_requested, input_goal_revision, token_budget, tokens_used, max_cost_micro_usd"
+                " FROM agent.runs WHERE tenant_id=%s AND id=%s",
                 (tenant_id, run_id),
             ).fetchone()
+            if run_row is not None:
+                run_status = str(run_row.get("status_code") or "").upper()
+                task_status = str(task_row.get("status_code") or "").upper() if task_row is not None else ""
+                task_goal_rev = (
+                    int(task_row["goal_revision"])
+                    if task_row is not None and task_row.get("goal_revision") is not None
+                    else int(goal_revision)
+                )
+                inactive_statuses = {"CANCELLED", "CANCELLING", "FAILED", "EXPIRED", "BUDGET_EXHAUSTED"}
+                run_authority_current = (
+                    not bool(run_row.get("cancel_requested", False))
+                    and run_status not in inactive_statuses
+                    and task_status not in inactive_statuses
+                    and task_goal_rev == int(goal_revision)
+                )
             cost_row = c.execute(
                 "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
                 (tenant_id, run_id),
@@ -1178,39 +1214,10 @@ class PostgresEvidenceAdmissionPort:
                         }
                     )
 
-            # Query CAMP-G CanonicalEvidenceStore when table is present (Wave 2 integration)
+            # Detect CAMP-G CanonicalEvidenceStore availability (exported via authoritative store below)
             ce_tbl = c.execute("SELECT to_regclass('agent.canonical_evidence') AS tbl").fetchone()
             if ce_tbl is not None and ce_tbl.get("tbl") is not None:
                 canonical_store_available = True
-                ce_rows = c.execute(
-                    "SELECT id::text AS evidence_id, tenant_id::text, owner_user_id::text, workspace_id::text,"
-                    " source_artifact_id::text, content_digest, verification_status, revoked, valid_until,"
-                    " source_locator, authority_current, goal_revision, summary_text"
-                    " FROM agent.canonical_evidence"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND run_id=%s",
-                    (tenant_id, owner_user_id, run_id),
-                ).fetchall()
-                for cr in ce_rows:
-                    valid_until = cr.get("valid_until")
-                    canonical_evidence.append(
-                        CanonicalEvidenceRef(
-                            evidence_id=str(cr["evidence_id"]),
-                            tenant_id=str(cr["tenant_id"]),
-                            owner_user_id=str(cr["owner_user_id"]),
-                            workspace_id=str(cr["workspace_id"]),
-                            source_artifact_id=str(cr["source_artifact_id"]),
-                            content_digest=str(cr["content_digest"]),
-                            verification_status=str(cr.get("verification_status") or "unverified"),
-                            revoked=bool(cr.get("revoked", False)),
-                            valid_until=valid_until.isoformat()
-                            if valid_until is not None and hasattr(valid_until, "isoformat")
-                            else (str(valid_until) if valid_until is not None else None),
-                            source_locator=str(cr.get("source_locator") or ""),
-                            authority_current=bool(cr.get("authority_current", True)),
-                            goal_revision=int(cr["goal_revision"]) if cr.get("goal_revision") is not None else None,
-                            summary_text=str(cr.get("summary_text") or ""),
-                        )
-                    )
 
             # Query subagent delegations & child verification results
             sub_rows = c.execute(
@@ -1259,6 +1266,57 @@ class PostgresEvidenceAdmissionPort:
                 budget_exceeded = True
             if goal_max_micro_usd is not None and total_spent > goal_max_micro_usd:
                 budget_exceeded = True
+
+        if canonical_store_available:
+            from aiagent_core.evidence import CanonicalEvidenceStore, EvidenceAuthorityScope
+
+            verifier_authority = EvidenceAuthorityScope(
+                tenant_id=tenant_id,
+                owner_id=owner_user_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+                caller_role="result_verifier",
+            )
+            exported = CanonicalEvidenceStore(db=db).export_for_verifier(
+                tenant_id,
+                owner_id=owner_user_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+                authority=verifier_authority,
+            )
+            for rec in exported.get("evidence") or ():
+                obs_meta = rec.get("observation") if isinstance(rec.get("observation"), Mapping) else {}
+                prov = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else {}
+                raw_gr = prov.get("goal_revision", prov.get("goalRevision"))
+                ev_goal_rev: int | None
+                if raw_gr is not None:
+                    try:
+                        ev_goal_rev = int(raw_gr)
+                    except (TypeError, ValueError):
+                        ev_goal_rev = None
+                else:
+                    ev_goal_rev = goal_revision
+                valid_until_raw = rec.get("validUntil")
+                canonical_evidence.append(
+                    CanonicalEvidenceRef(
+                        evidence_id=str(rec.get("evidenceId") or ""),
+                        tenant_id=str(rec.get("tenantId") or tenant_id),
+                        owner_user_id=str(rec.get("ownerId") or owner_user_id),
+                        workspace_id=str(rec.get("workspaceId") or workspace_id or ""),
+                        source_artifact_id=str(rec.get("sourceArtifactId") or ""),
+                        content_digest=str(obs_meta.get("contentHash") or ""),
+                        verification_status=str(rec.get("verificationStatus") or "unverified"),
+                        revoked=bool(rec.get("revokedAt")),
+                        valid_until=str(valid_until_raw) if valid_until_raw is not None else None,
+                        source_locator=_format_source_locator(obs_meta.get("locator")),
+                        authority_current=run_authority_current,
+                        goal_revision=ev_goal_rev,
+                        source_artifact_kind=str(obs_meta.get("sourceArtifactKind") or "tool_output"),
+                        summary_text=str(rec.get("claimSummary") or ""),
+                    )
+                )
 
         return AdmittedEvidenceBundle(
             tool_receipts=tuple(tool_receipts),

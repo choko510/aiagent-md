@@ -874,6 +874,620 @@ async def run_sandbox_pipeline(
         )
 
 
+def _pack_optional_args(pairs: tuple[tuple[str, Any], ...]) -> dict[str, Any]:
+    return {k: v for k, v in pairs if v is not None}
+
+
+@tool("browser.navigate")
+async def browser_dot_navigate(
+    url: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    renderJs: bool | None = None,
+    waitUntil: str | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Navigate managed browser session to an egress-checked URL."""
+    args = _pack_optional_args(
+        (
+            ("url", url),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("renderJs", renderJs),
+            ("waitUntil", waitUntil),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.navigate", args)
+
+
+@tool("browser.click")
+async def browser_dot_click(
+    kind: str,
+    selector: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    roleName: str | None = None,
+    intentHint: str | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Click a target element in a managed browser session (DOM may upgrade to EXTERNAL_COMMIT)."""
+    args = _pack_optional_args(
+        (
+            ("kind", kind),
+            ("selector", selector),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("roleName", roleName),
+            ("intentHint", intentHint),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.click", args)
+
+
+@tool("browser.fill")
+async def browser_dot_fill(
+    kind: str,
+    selector: str,
+    value: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    roleName: str | None = None,
+    tabId: str | None = None,
+    intentHint: str | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Fill text into a non-sensitive form input inside a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("kind", kind),
+            ("selector", selector),
+            ("value", value),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("roleName", roleName),
+            ("tabId", tabId),
+            ("intentHint", intentHint),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.fill", args)
+
+
+@tool("browser.select")
+async def browser_dot_select(
+    kind: str,
+    selector: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    roleName: str | None = None,
+    value: str | None = None,
+    label: str | None = None,
+    index: int | None = None,
+    tabId: str | None = None,
+    intentHint: str | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Select an option in a form control inside a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("kind", kind),
+            ("selector", selector),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("roleName", roleName),
+            ("value", value),
+            ("label", label),
+            ("index", index),
+            ("tabId", tabId),
+            ("intentHint", intentHint),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.select", args)
+
+
+@tool("browser.press")
+async def browser_dot_press(
+    key: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    kind: str | None = None,
+    selector: str | None = None,
+    roleName: str | None = None,
+    tabId: str | None = None,
+    intentHint: str | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Press a keyboard key in a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("key", key),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("kind", kind),
+            ("selector", selector),
+            ("roleName", roleName),
+            ("tabId", tabId),
+            ("intentHint", intentHint),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.press", args)
+
+
+@tool("browser.scroll")
+async def browser_dot_scroll(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    deltaY: int | None = None,
+    deltaX: int | None = None,
+    kind: str | None = None,
+    selector: str | None = None,
+    roleName: str | None = None,
+    tabId: str | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Scroll viewport in a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("deltaY", deltaY),
+            ("deltaX", deltaX),
+            ("kind", kind),
+            ("selector", selector),
+            ("roleName", roleName),
+            ("tabId", tabId),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.scroll", args)
+
+
+@tool("browser.wait")
+async def browser_dot_wait(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    condition: str | None = None,
+    kind: str | None = None,
+    selector: str | None = None,
+    roleName: str | None = None,
+    tabId: str | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Wait for a selector or navigation condition in a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("condition", condition),
+            ("kind", kind),
+            ("selector", selector),
+            ("roleName", roleName),
+            ("tabId", tabId),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.wait", args)
+
+
+@tool("browser.submit")
+async def browser_dot_submit(
+    kind: str,
+    selector: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    roleName: str | None = None,
+    inputs: list[dict[str, Any]] | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Submit a form or finalize an external web action (approval required)."""
+    args = _pack_optional_args(
+        (
+            ("kind", kind),
+            ("selector", selector),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("roleName", roleName),
+            ("inputs", inputs),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.submit", args)
+
+
+@tool("browser.screenshot")
+async def browser_dot_screenshot(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    tabId: str | None = None,
+    imageFormat: str | None = None,
+    quality: int | None = None,
+    maxBytes: int | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Capture a viewport screenshot inside a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("tabId", tabId),
+            ("imageFormat", imageFormat),
+            ("quality", quality),
+            ("maxBytes", maxBytes),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.screenshot", args)
+
+
+@tool("browser.dom_inspect")
+async def browser_dot_dom_inspect(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    tabId: str | None = None,
+    maxElements: int | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Inspect accessible DOM nodes and attributes in a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("tabId", tabId),
+            ("maxElements", maxElements),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.dom_inspect", args)
+
+
+@tool("browser.page_content")
+async def browser_dot_page_content(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    tabId: str | None = None,
+    maxChars: int | None = None,
+    includeHtml: bool | None = None,
+    maxHtmlChars: int | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Extract redacted page content from a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("tabId", tabId),
+            ("maxChars", maxChars),
+            ("includeHtml", includeHtml),
+            ("maxHtmlChars", maxHtmlChars),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.page_content", args)
+
+
+@tool("browser.tab_manage")
+async def browser_dot_tab_manage(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    operation: str | None = None,
+    tabId: str | None = None,
+    url: str | None = None,
+    html: str | None = None,
+    maxTabs: int | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Open, switch, or close tabs in a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("operation", operation),
+            ("tabId", tabId),
+            ("url", url),
+            ("html", html),
+            ("maxTabs", maxTabs),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.tab_manage", args)
+
+
+@tool("browser.download")
+async def browser_dot_download(
+    kind: str,
+    selector: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    roleName: str | None = None,
+    tabId: str | None = None,
+    maxBytes: int | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Download an egress-checked file into the sandbox workspace (approval required)."""
+    args = _pack_optional_args(
+        (
+            ("kind", kind),
+            ("selector", selector),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("roleName", roleName),
+            ("tabId", tabId),
+            ("maxBytes", maxBytes),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.download", args)
+
+
+@tool("browser.learned_action.record")
+async def browser_dot_learned_action_record(
+    intent: str,
+    steps: list[dict[str, Any]],
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    workspaceId: str | None = None,
+    preconditions: dict[str, Any] | None = None,
+    postconditions: dict[str, Any] | None = None,
+    expiresAt: str | None = None,
+    allowApprovalGated: bool | None = None,
+    persistPg: bool | None = None,
+) -> str:
+    """Record a non-sensitive learned browser action macro."""
+    args = _pack_optional_args(
+        (
+            ("intent", intent),
+            ("steps", list(steps)),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("workspaceId", workspaceId),
+            ("preconditions", dict(preconditions) if isinstance(preconditions, dict) else None),
+            ("postconditions", dict(postconditions) if isinstance(postconditions, dict) else None),
+            ("expiresAt", expiresAt),
+            ("allowApprovalGated", allowApprovalGated),
+            ("persistPg", persistPg),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.learned_action.record", args)
+
+
+@tool("browser.learned_action.replay")
+async def browser_dot_learned_action_replay(
+    intent: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    workspaceId: str | None = None,
+    origin: str | None = None,
+    timeoutMs: int | None = None,
+    loadFromPg: bool | None = None,
+) -> str:
+    """Replay a learned browser action macro (reauthorization required)."""
+    args = _pack_optional_args(
+        (
+            ("intent", intent),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("workspaceId", workspaceId),
+            ("origin", origin),
+            ("timeoutMs", timeoutMs),
+            ("loadFromPg", loadFromPg),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser.learned_action.replay", args)
+
+
+@tool
+async def browser_snapshot(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    tabId: str | None = None,
+    maxChars: int | None = None,
+    includeHtml: bool | None = None,
+    maxHtmlChars: int | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Capture accessible DOM snapshot and viewport metadata."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("tabId", tabId),
+            ("maxChars", maxChars),
+            ("includeHtml", includeHtml),
+            ("maxHtmlChars", maxHtmlChars),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser_snapshot", args)
+
+
+@tool
+async def browser_type(
+    kind: str,
+    selector: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    roleName: str | None = None,
+    value: str | None = None,
+    text: str | None = None,
+    tabId: str | None = None,
+    intentHint: str | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Type text into a form input inside a managed browser session."""
+    args = _pack_optional_args(
+        (
+            ("kind", kind),
+            ("selector", selector),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("roleName", roleName),
+            ("value", value),
+            ("text", text),
+            ("tabId", tabId),
+            ("intentHint", intentHint),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser_type", args)
+
+
+@tool
+async def browser_download(
+    kind: str,
+    selector: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    roleName: str | None = None,
+    tabId: str | None = None,
+    maxBytes: int | None = None,
+    timeoutMs: int | None = None,
+) -> str:
+    """Download an egress-checked file into the sandbox workspace."""
+    args = _pack_optional_args(
+        (
+            ("kind", kind),
+            ("selector", selector),
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("roleName", roleName),
+            ("tabId", tabId),
+            ("maxBytes", maxBytes),
+            ("timeoutMs", timeoutMs),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser_download", args)
+
+
+@tool
+async def browser_takeover_request(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    reason: str | None = None,
+    challengeKind: str | None = None,
+    url: str | None = None,
+) -> str:
+    """Pause run into WAITING_INPUT for Human Takeover (CAPTCHA/MFA/login)."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("reason", reason),
+            ("challengeKind", challengeKind),
+            ("url", url),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser_takeover_request", args)
+
+
+@tool
+async def browser_takeover_resume(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    sessionId: str | None = None,
+    session_id: str | None = None,
+    leaseId: str | None = None,
+    reason: str | None = None,
+) -> str:
+    """Resume managed browser session after verified Human Takeover completion."""
+    args = _pack_optional_args(
+        (
+            ("sessionId", sessionId),
+            ("session_id", session_id),
+            ("leaseId", leaseId),
+            ("reason", reason),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "browser_takeover_resume", args)
+
+
+@tool
+async def artifact_revision(
+    parentArtifactId: str,
+    instructions: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    idempotencyKey: str | None = None,
+    fileName: str | None = None,
+    plan: dict[str, Any] | None = None,
+    title: str | None = None,
+) -> str:
+    """Create a revised version of an owner-scoped artifact with lineage and digest verification."""
+    args = _pack_optional_args(
+        (
+            ("parentArtifactId", parentArtifactId),
+            ("instructions", instructions),
+            ("idempotencyKey", idempotencyKey),
+            ("fileName", fileName),
+            ("plan", dict(plan) if isinstance(plan, dict) else None),
+            ("title", title),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "artifact_revision", args)
+
+
+@tool
+async def canonical_evidence_query(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    artifactId: str | None = None,
+    evidenceIds: list[str] | None = None,
+    claimKey: str | None = None,
+    goalRevision: int | None = None,
+) -> str:
+    """Query authoritative CAMP-G Canonical Evidence records scoped to tenant/owner/workspace."""
+    args = _pack_optional_args(
+        (
+            ("artifactId", artifactId),
+            ("evidenceIds", list(evidenceIds) if isinstance(evidenceIds, list) else None),
+            ("claimKey", claimKey),
+            ("goalRevision", goalRevision),
+        )
+    )
+    return await gateway_tool(run_ctx(config), tool_call_id, "canonical_evidence_query", args)
+
+
 STUBS = {
     "search": search,
     "run_sandbox_pipeline": run_sandbox_pipeline,
@@ -883,6 +1497,28 @@ STUBS = {
     "browser_navigate": browser_navigate,
     "browser_click": browser_click,
     "browser_submit": browser_submit,
+    "browser.navigate": browser_dot_navigate,
+    "browser.click": browser_dot_click,
+    "browser.fill": browser_dot_fill,
+    "browser.select": browser_dot_select,
+    "browser.press": browser_dot_press,
+    "browser.scroll": browser_dot_scroll,
+    "browser.wait": browser_dot_wait,
+    "browser.submit": browser_dot_submit,
+    "browser.screenshot": browser_dot_screenshot,
+    "browser.dom_inspect": browser_dot_dom_inspect,
+    "browser.page_content": browser_dot_page_content,
+    "browser.tab_manage": browser_dot_tab_manage,
+    "browser.download": browser_dot_download,
+    "browser.learned_action.record": browser_dot_learned_action_record,
+    "browser.learned_action.replay": browser_dot_learned_action_replay,
+    "browser_snapshot": browser_snapshot,
+    "browser_type": browser_type,
+    "browser_download": browser_download,
+    "browser_takeover_request": browser_takeover_request,
+    "browser_takeover_resume": browser_takeover_resume,
+    "artifact_revision": artifact_revision,
+    "canonical_evidence_query": canonical_evidence_query,
     "dev_github_pr": dev_github_pr,
     "skill_read": skill_read,
     "ingest_file_readonly": ingest_file_readonly,

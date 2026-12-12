@@ -42,6 +42,13 @@ def _browser_target_props() -> dict[str, Any]:
     }
 
 
+def _browser_session_props() -> dict[str, Any]:
+    return {
+        "sessionId": {"type": "string", "minLength": 1, "maxLength": 64},
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 64},
+    }
+
+
 TOOLS: dict[str, ToolSpec] = {
     # Reserved for a future authenticated Development entry point. It is not
     # in any model profile and has no egress destination until the broker and
@@ -597,6 +604,425 @@ TOOLS: dict[str, ToolSpec] = {
         "write_reversible",
         False,
         "camp_a_pipeline",
+    ),
+    # ------------------------------------------------------------------
+    # W2-05: CAMP-D Browser Engine Actions, Takeover & Learned Actions
+    # ------------------------------------------------------------------
+    "browser.navigate": ToolSpec(
+        "browser.navigate",
+        "Navigate managed browser session to an egress-checked URL.",
+        _obj(
+            {
+                "url": {"type": "string", "minLength": 1, "maxLength": 2048},
+                **_browser_session_props(),
+                "renderJs": {"type": "boolean"},
+                "waitUntil": {"type": "string", "enum": ["domcontentloaded", "load", "networkidle"]},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["url"],
+        ),
+        "read",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.click": ToolSpec(
+        "browser.click",
+        "Click a target element in a managed browser session (DOM may upgrade to EXTERNAL_COMMIT).",
+        _obj(
+            {
+                **_browser_session_props(),
+                **_browser_target_props(),
+                "intentHint": {"type": "string", "maxLength": 256},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["kind", "selector"],
+        ),
+        "write_reversible",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.fill": ToolSpec(
+        "browser.fill",
+        "Fill text into a non-sensitive form input inside a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                **_browser_target_props(),
+                "value": {"type": "string", "maxLength": 4096},
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "intentHint": {"type": "string", "maxLength": 256},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["kind", "selector", "value"],
+        ),
+        "write_reversible",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.select": ToolSpec(
+        "browser.select",
+        "Select an option in a form control inside a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                **_browser_target_props(),
+                "value": {"type": "string", "maxLength": 1024},
+                "label": {"type": "string", "maxLength": 1024},
+                "index": {"type": "integer", "minimum": 0, "maximum": 10000},
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "intentHint": {"type": "string", "maxLength": 256},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["kind", "selector"],
+        ),
+        "write_reversible",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.press": ToolSpec(
+        "browser.press",
+        "Press a keyboard key in a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "key": {"type": "string", "minLength": 1, "maxLength": 64},
+                **_browser_target_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "intentHint": {"type": "string", "maxLength": 256},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["key"],
+        ),
+        "write_reversible",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.scroll": ToolSpec(
+        "browser.scroll",
+        "Scroll viewport in a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "deltaY": {"type": "integer", "minimum": -50000, "maximum": 50000},
+                "deltaX": {"type": "integer", "minimum": -50000, "maximum": 50000},
+                **_browser_target_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            [],
+        ),
+        "read",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.wait": ToolSpec(
+        "browser.wait",
+        "Wait for a selector or navigation condition in a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "condition": {"type": "string", "minLength": 1, "maxLength": 64},
+                **_browser_target_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            [],
+        ),
+        "read",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.submit": ToolSpec(
+        "browser.submit",
+        "Submit a form or finalize an external web action (approval required).",
+        _obj(
+            {
+                **_browser_session_props(),
+                **_browser_target_props(),
+                "inputs": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": _obj(
+                        {**_browser_target_props(), "value": {"type": "string", "maxLength": 4096}},
+                        ["kind", "selector", "value"],
+                    ),
+                },
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["kind", "selector"],
+        ),
+        "external_irreversible",
+        True,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.screenshot": ToolSpec(
+        "browser.screenshot",
+        "Capture a viewport screenshot inside a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "imageFormat": {"type": "string", "enum": ["png", "jpeg", "webp"]},
+                "quality": {"type": "integer", "minimum": 1, "maximum": 100},
+                "maxBytes": {"type": "integer", "minimum": 1024, "maximum": 10485760},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            [],
+        ),
+        "read",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.dom_inspect": ToolSpec(
+        "browser.dom_inspect",
+        "Inspect accessible DOM nodes and attributes in a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "maxElements": {"type": "integer", "minimum": 1, "maximum": 500},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            [],
+        ),
+        "read",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.page_content": ToolSpec(
+        "browser.page_content",
+        "Extract redacted page content from a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "maxChars": {"type": "integer", "minimum": 128, "maximum": 131072},
+                "includeHtml": {"type": "boolean"},
+                "maxHtmlChars": {"type": "integer", "minimum": 128, "maximum": 262144},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            [],
+        ),
+        "read",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.tab_manage": ToolSpec(
+        "browser.tab_manage",
+        "Open, switch, or close tabs in a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "operation": {"type": "string", "enum": ["list", "open", "new", "switch", "close"]},
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "url": {"type": "string", "minLength": 1, "maxLength": 2048},
+                "html": {"type": "string", "maxLength": 65536},
+                "maxTabs": {"type": "integer", "minimum": 1, "maximum": 16},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            [],
+        ),
+        "write_reversible",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.download": ToolSpec(
+        "browser.download",
+        "Download an egress-checked file into the sandbox workspace (approval required).",
+        _obj(
+            {
+                **_browser_session_props(),
+                **_browser_target_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "maxBytes": {"type": "integer", "minimum": 1024, "maximum": 52428800},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["kind", "selector"],
+        ),
+        "external_irreversible",
+        True,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.learned_action.record": ToolSpec(
+        "browser.learned_action.record",
+        "Record a non-sensitive learned browser action macro.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "intent": {"type": "string", "minLength": 1, "maxLength": 256},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "object"}},
+                "workspaceId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "preconditions": {"type": "object"},
+                "postconditions": {"type": "object"},
+                "expiresAt": {"type": "string", "minLength": 1, "maxLength": 64},
+                "allowApprovalGated": {"type": "boolean"},
+                "persistPg": {"type": "boolean"},
+            },
+            ["intent", "steps"],
+        ),
+        "write_reversible",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser.learned_action.replay": ToolSpec(
+        "browser.learned_action.replay",
+        "Replay a learned browser action macro (reauthorization required).",
+        _obj(
+            {
+                **_browser_session_props(),
+                "intent": {"type": "string", "minLength": 1, "maxLength": 256},
+                "workspaceId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "origin": {"type": "string", "minLength": 1, "maxLength": 512},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+                "loadFromPg": {"type": "boolean"},
+            },
+            ["intent"],
+        ),
+        "external_irreversible",
+        True,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser_snapshot": ToolSpec(
+        "browser_snapshot",
+        "Capture accessible DOM snapshot and viewport metadata.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "maxChars": {"type": "integer", "minimum": 128, "maximum": 131072},
+                "includeHtml": {"type": "boolean"},
+                "maxHtmlChars": {"type": "integer", "minimum": 128, "maximum": 262144},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            [],
+        ),
+        "read",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser_type": ToolSpec(
+        "browser_type",
+        "Type text into a form input inside a managed browser session.",
+        _obj(
+            {
+                **_browser_session_props(),
+                **_browser_target_props(),
+                "value": {"type": "string", "maxLength": 4096},
+                "text": {"type": "string", "maxLength": 4096},
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "intentHint": {"type": "string", "maxLength": 256},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["kind", "selector"],
+        ),
+        "write_reversible",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser_download": ToolSpec(
+        "browser_download",
+        "Download an egress-checked file into the sandbox workspace.",
+        _obj(
+            {
+                **_browser_session_props(),
+                **_browser_target_props(),
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "maxBytes": {"type": "integer", "minimum": 1024, "maximum": 52428800},
+                "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+            },
+            ["kind", "selector"],
+        ),
+        "external_irreversible",
+        True,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser_takeover_request": ToolSpec(
+        "browser_takeover_request",
+        "Pause run into WAITING_INPUT for Human Takeover (CAPTCHA/MFA/login).",
+        _obj(
+            {
+                **_browser_session_props(),
+                "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+                "challengeKind": {"type": "string", "enum": ["captcha", "mfa", "login", "payment", "other"]},
+                "url": {"type": "string", "minLength": 1, "maxLength": 2048},
+            },
+            [],
+        ),
+        "write_reversible",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    "browser_takeover_resume": ToolSpec(
+        "browser_takeover_resume",
+        "Resume managed browser session after verified Human Takeover completion.",
+        _obj(
+            {
+                **_browser_session_props(),
+                "leaseId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            },
+            [],
+        ),
+        "read",
+        False,
+        "camp_d_browser",
+        ("web-fetch",),
+    ),
+    # ------------------------------------------------------------------
+    # W2-05: CAMP-G Artifact Revision & Canonical Evidence Query
+    # ------------------------------------------------------------------
+    "artifact_revision": ToolSpec(
+        "artifact_revision",
+        "Create a revised version of an owner-scoped artifact with lineage and digest verification.",
+        _obj(
+            {
+                "parentArtifactId": {"type": "string", "format": "uuid"},
+                "instructions": {"type": "string", "minLength": 1, "maxLength": 4000},
+                "idempotencyKey": {"type": "string", "minLength": 1, "maxLength": 200},
+                "fileName": {"type": "string", "minLength": 1, "maxLength": 160},
+                "plan": {"type": "object"},
+                "title": {"type": "string", "minLength": 1, "maxLength": 300},
+            },
+            ["parentArtifactId", "instructions"],
+        ),
+        "write_reversible",
+        False,
+        "camp_g_artifact",
+    ),
+    "canonical_evidence_query": ToolSpec(
+        "canonical_evidence_query",
+        "Query authoritative CAMP-G Canonical Evidence records scoped to tenant/owner/workspace.",
+        _obj(
+            {
+                "artifactId": {"type": "string", "format": "uuid"},
+                "evidenceIds": {"type": "array", "items": {"type": "string"}},
+                "claimKey": {"type": "string", "minLength": 1, "maxLength": 256},
+                "goalRevision": {"type": "integer", "minimum": 1},
+            },
+            [],
+        ),
+        "read",
+        False,
+        "camp_g_evidence",
     ),
 }
 

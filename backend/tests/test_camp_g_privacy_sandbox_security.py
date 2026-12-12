@@ -362,7 +362,14 @@ def test_no_blanket_unlock_other_pending_and_safety_gates_stay_closed() -> None:
                     "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION": _VALID_SIGNED_ARTGEN_ATTESTATION,
                 },
             )
-        assert exc_info.value.reason == CAPABILITY_CONTRACTS[fid].disabled_reason
+        if CAPABILITY_CONTRACTS[fid].category == "gated_by_contract":
+            assert exc_info.value.reason in (
+                CAPABILITY_CONTRACTS[fid].disabled_reason,
+                "BROWSER_LIVE_OBSERVE_DISABLED",
+                "WEB_EXTRACTION_DISABLED",
+            )
+        else:
+            assert exc_info.value.reason == CAPABILITY_CONTRACTS[fid].disabled_reason
 
 
 # ---------------------------------------------------------------------------

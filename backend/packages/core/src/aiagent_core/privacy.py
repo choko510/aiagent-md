@@ -93,6 +93,8 @@ SUPPORTED_RETENTION_CATEGORY_TARGETS: dict[str, tuple[str, ...]] = {
         "agent.web_extraction_artifacts",
         "agent.generated_artifacts",
         "agent.mmi_artifacts",
+        "agent.vision_consents",
+        "agent.mmi_job_vision_bindings",
         "agent.canonical_observations",
         "agent.canonical_evidence",
         "agent.canonical_evidence_claim_edges",
@@ -457,13 +459,15 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
             "agent.mmi_parse_jobs",
             "agent.mmi_upload_sessions",
             "agent.mmi_upload_chunks",
+            "agent.vision_consents",
+            "agent.mmi_job_vision_bindings",
             "agent.canonical_observations",
             "agent.canonical_evidence",
             "agent.canonical_evidence_claim_edges",
             "agent.canonical_evidence_projections",
         ),
         secret_redaction_rule="scrub_keys_and_tokens",  # noqa: S106
-        description="Multimodal user upload, ASR ingestion, and CAMP-G canonical observation/evidence/claim-edge/projection records (DSAR exportable, cascade-erased with zero orphans, legal-hold & retention-GC aware).",
+        description="Multimodal user upload, ASR ingestion, vision consents/job bindings, and CAMP-G canonical observation/evidence/claim-edge/projection records (DSAR exportable, cascade-erased with zero orphans, legal-hold & retention-GC aware).",
     ),
     PrivacyStoreDescriptor(
         store_id="pg_memory_records",
@@ -2660,6 +2664,47 @@ class PrivacyService:
                     [_scrub_secrets({"record_kind": "canonical_evidence_projection", **dict(r)}) for r in page],
                 )
 
+        if _can_query_table(conn, "agent.vision_consents", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, consent_id, owner_user_id, workspace_id,
+                       artifact_id, content_hash, provider_id, scope,
+                       crop_scope_hash, retention_policies_json, policy_revision,
+                       issuer_id, approver_id, consent_revision,
+                       expires_at, revoked_at, revocation_reason, created_at
+                FROM agent.vision_consents
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, consent_id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "mmi_artifacts",
+                    [_scrub_secrets({"record_kind": "vision_consent", **dict(r)}) for r in page],
+                )
+
+        if _can_query_table(conn, "agent.mmi_job_vision_bindings", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, job_id, owner_user_id, workspace_id,
+                       artifact_id, content_hash, consent_id, provider_id,
+                       crop_specs_json, redaction_boxes_json, crop_scope_hash,
+                       created_at
+                FROM agent.mmi_job_vision_bindings
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, job_id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "mmi_artifacts",
+                    [_scrub_secrets({"record_kind": "mmi_job_vision_binding", **dict(r)}) for r in page],
+                )
+
         # 7. Memory records (RLS requires memory_tenant, memory_owner, memory_task)
         for t_id, o_id in task_refs:
             conn.execute("SELECT set_config('aiagent.memory_tenant', %s, true)", (tenant_id,))
@@ -2934,6 +2979,24 @@ class PrivacyService:
                 yield (
                     "browser_sessions",
                     [_scrub_secrets({"record_kind": "learned_browser_action", **dict(r)}) for r in page],
+                )
+
+        if _can_query_table(conn, "agent.browser_takeover_tickets", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, ticket_id, owner_user_id, workspace_id, session_id,
+                       reason, issued_at, expires_at, consumed_at, revoked_at
+                FROM agent.browser_takeover_tickets
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY issued_at ASC, ticket_id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "browser_sessions",
+                    [_scrub_secrets({"record_kind": "browser_takeover_ticket", **dict(r)}) for r in page],
                 )
 
         if _can_query_table(conn, "agent.browser_takeover_leases", "SELECT"):
@@ -3731,6 +3794,18 @@ class PrivacyService:
                     (tid, *canon_extra),
                 ).fetchone()
                 counts["canonical_evidence_projections"] = int(proj_row["cnt"]) if proj_row else 0
+            if _can_query_table(conn, "agent.vision_consents", "SELECT"):
+                vc_row = conn.execute(
+                    f"SELECT count(*) AS cnt FROM agent.vision_consents WHERE tenant_id = %s{art_pred}",
+                    (tid, *art_extra),
+                ).fetchone()
+                counts["vision_consents"] = int(vc_row["cnt"]) if vc_row else 0
+            if _can_query_table(conn, "agent.mmi_job_vision_bindings", "SELECT"):
+                vb_row = conn.execute(
+                    f"SELECT count(*) AS cnt FROM agent.mmi_job_vision_bindings WHERE tenant_id = %s{art_pred}",
+                    (tid, *art_extra),
+                ).fetchone()
+                counts["mmi_job_vision_bindings"] = int(vb_row["cnt"]) if vb_row else 0
 
             task_rows = self._list_subject_tasks(conn, tid, stype, sid)
             for trow in task_rows:
@@ -4095,6 +4170,18 @@ class PrivacyService:
                 (tenant_id, *canon_extra, *canon_cutoff_args),
             ).fetchone()
             residual["pg_mmi_artifacts"] += int(vr_proj["cnt"]) if vr_proj else 0
+        if _can_query_table(conn, "agent.vision_consents", "SELECT"):
+            vr_vc = conn.execute(
+                f"SELECT count(*) AS cnt FROM agent.vision_consents WHERE tenant_id = %s{art_pred}{canon_cutoff_sql}",
+                (tenant_id, *art_extra, *canon_cutoff_args),
+            ).fetchone()
+            residual["pg_mmi_artifacts"] += int(vr_vc["cnt"]) if vr_vc else 0
+        if _can_query_table(conn, "agent.mmi_job_vision_bindings", "SELECT"):
+            vr_vb = conn.execute(
+                f"SELECT count(*) AS cnt FROM agent.mmi_job_vision_bindings WHERE tenant_id = %s{art_pred}{canon_cutoff_sql}",
+                (tenant_id, *art_extra, *canon_cutoff_args),
+            ).fetchone()
+            residual["pg_mmi_artifacts"] += int(vr_vb["cnt"]) if vr_vb else 0
 
         mem_scope_sql, mem_scope_args = self._row_scope_filter("pg_memory_records", cutoff_at, approved_scope)
         vec_scoped_ids = self._vector_scoped_memory_ids(approved_scope)
@@ -4542,6 +4629,42 @@ class PrivacyService:
                     (tenant_id, *canon_extra, *canon_cutoff_args),
                 ).fetchone()
                 canon_rem += int(vr_proj["cnt"]) if vr_proj else 0
+            if _can_query_table(conn, "agent.mmi_job_vision_bindings", "DELETE"):
+                cur_vb = conn.execute(
+                    f"""
+                    DELETE FROM agent.mmi_job_vision_bindings
+                    WHERE tenant_id = %s
+                      AND (
+                          (TRUE{art_pred}{canon_cutoff_sql})
+                          OR artifact_id = ANY(%s::text[])
+                      )
+                    """,
+                    (tenant_id, *art_extra, *canon_cutoff_args, erased_artifact_ids),
+                )
+                canon_deleted += max(0, cur_vb.rowcount)
+                vr_vb = conn.execute(
+                    f"SELECT count(*) AS cnt FROM agent.mmi_job_vision_bindings WHERE tenant_id = %s{art_pred}{canon_cutoff_sql}",
+                    (tenant_id, *art_extra, *canon_cutoff_args),
+                ).fetchone()
+                canon_rem += int(vr_vb["cnt"]) if vr_vb else 0
+            if _can_query_table(conn, "agent.vision_consents", "DELETE"):
+                cur_vc = conn.execute(
+                    f"""
+                    DELETE FROM agent.vision_consents
+                    WHERE tenant_id = %s
+                      AND (
+                          (TRUE{art_pred}{canon_cutoff_sql})
+                          OR artifact_id = ANY(%s::text[])
+                      )
+                    """,
+                    (tenant_id, *art_extra, *canon_cutoff_args, erased_artifact_ids),
+                )
+                canon_deleted += max(0, cur_vc.rowcount)
+                vr_vc = conn.execute(
+                    f"SELECT count(*) AS cnt FROM agent.vision_consents WHERE tenant_id = %s{art_pred}{canon_cutoff_sql}",
+                    (tenant_id, *art_extra, *canon_cutoff_args),
+                ).fetchone()
+                canon_rem += int(vr_vc["cnt"]) if vr_vc else 0
             vr_mmi = conn.execute(
                 f"SELECT count(*) AS cnt FROM agent.mmi_artifacts WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}{mmi_scope_sql}",
                 (tenant_id, *art_extra, *mmi_scope_args),
@@ -4593,6 +4716,16 @@ class PrivacyService:
             if _can_query_table(conn, "agent.canonical_evidence_projections", "DELETE"):
                 conn.execute(
                     "DELETE FROM agent.canonical_evidence_projections WHERE tenant_id = %s AND source_artifact_id = ANY(%s::text[])",
+                    (tenant_id, erased_artifact_ids),
+                )
+            if _can_query_table(conn, "agent.mmi_job_vision_bindings", "DELETE"):
+                conn.execute(
+                    "DELETE FROM agent.mmi_job_vision_bindings WHERE tenant_id = %s AND artifact_id = ANY(%s::text[])",
+                    (tenant_id, erased_artifact_ids),
+                )
+            if _can_query_table(conn, "agent.vision_consents", "DELETE"):
+                conn.execute(
+                    "DELETE FROM agent.vision_consents WHERE tenant_id = %s AND artifact_id = ANY(%s::text[])",
                     (tenant_id, erased_artifact_ids),
                 )
 
@@ -6782,6 +6915,46 @@ class PrivacyService:
                             n_proj = max(0, cur_proj.rowcount)
                             cat_deleted += n_proj
                             remaining -= n_proj
+
+                        if remaining > 0 and _can_query_table(conn, "agent.mmi_job_vision_bindings", "DELETE"):
+                            cur_vb = conn.execute(
+                                """
+                                DELETE FROM agent.mmi_job_vision_bindings
+                                WHERE ctid IN (
+                                    SELECT ctid FROM agent.mmi_job_vision_bindings
+                                    WHERE tenant_id = %s
+                                      AND created_at < %s
+                                      AND NOT (owner_user_id = ANY(%s::uuid[]))
+                                      AND NOT (workspace_id = ANY(%s::uuid[]))
+                                    ORDER BY created_at ASC
+                                    LIMIT %s
+                                )
+                                """,
+                                (tid, cutoff, held_user_ids, held_workspace_ids, remaining),
+                            )
+                            n_vb = max(0, cur_vb.rowcount)
+                            cat_deleted += n_vb
+                            remaining -= n_vb
+
+                        if remaining > 0 and _can_query_table(conn, "agent.vision_consents", "DELETE"):
+                            cur_vc = conn.execute(
+                                """
+                                DELETE FROM agent.vision_consents
+                                WHERE ctid IN (
+                                    SELECT ctid FROM agent.vision_consents
+                                    WHERE tenant_id = %s
+                                      AND created_at < %s
+                                      AND NOT (owner_user_id = ANY(%s::uuid[]))
+                                      AND NOT (workspace_id = ANY(%s::uuid[]))
+                                    ORDER BY created_at ASC
+                                    LIMIT %s
+                                )
+                                """,
+                                (tid, cutoff, held_user_ids, held_workspace_ids, remaining),
+                            )
+                            n_vc = max(0, cur_vc.rowcount)
+                            cat_deleted += n_vc
+                            remaining -= n_vc
 
                     elif category == "memories":
                         task_rows = self._list_subject_tasks(conn, tid, "tenant", tid)

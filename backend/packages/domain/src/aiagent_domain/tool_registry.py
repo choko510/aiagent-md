@@ -246,6 +246,8 @@ class ToolRegistry:
 def build_default_tool_registry() -> ToolRegistry:
     """Build the default ToolRegistry pre-populated from aiagent_domain.tools.TOOLS and PROFILE_TOOLS."""
     registry = ToolRegistry()
+    register_camp_d_browser_contracts(registry)
+    register_camp_g_artifact_contracts(registry)
     builtin_provider = ToolProviderIdentity(
         provider_id="aiagent.builtin",
         kind="builtin",
@@ -255,6 +257,12 @@ def build_default_tool_registry() -> ToolRegistry:
     default_version = ToolContractVersion(1, 0, 0)
     for key, spec in TOOLS.items():
         profiles = tuple(sorted(p for p, keys in PROFILE_TOOLS.items() if key in keys))
+        if registry.resolve(key, include_revoked=True) is not None:
+            if profiles:
+                existing = registry.resolve(key, include_revoked=True)
+                assert existing is not None
+                registry.register(existing, profiles=profiles, builtin=True)
+            continue
         caps = frozenset({spec.risk_class, spec.executor, *spec.egress})
         manifest = ToolManifest(
             tool_key=spec.key,
@@ -276,8 +284,6 @@ def build_default_tool_registry() -> ToolRegistry:
             profiles=profiles,
         )
         registry.register(manifest, profiles=profiles, builtin=True)
-    register_camp_d_browser_contracts(registry)
-    register_camp_g_artifact_contracts(registry)
     return registry
 
 
@@ -446,6 +452,17 @@ def register_camp_d_browser_contracts(registry: ToolRegistry) -> list[ToolManife
     ]
     out: list[ToolManifest] = []
     for key, risk, approval, desc, caps in specs:
+        tool_spec = TOOLS.get(key)
+        schema = (
+            tool_spec.parameters
+            if tool_spec is not None
+            else {
+                "type": "object",
+                "properties": {"session_id": {"type": "string"}},
+                "additionalProperties": True,
+            }
+        )
+        egress = tool_spec.egress if tool_spec is not None else ("web-fetch",)
         m = ToolManifest(
             tool_key=key,
             contract_version=ToolContractVersion(1, 0, 0),
@@ -453,13 +470,10 @@ def register_camp_d_browser_contracts(registry: ToolRegistry) -> list[ToolManife
             risk_class=risk,
             approval_required=approval,
             executor="camp_d_browser",
-            parameters_schema={
-                "type": "object",
-                "properties": {"session_id": {"type": "string"}},
-                "additionalProperties": True,
-            },
+            parameters_schema=schema,
             capabilities=frozenset(caps),
             description=desc,
+            egress=egress,
             feature_flag="AIAGENT_BROWSER_ENGINE_ENABLED",
         )
         if registry.resolve(key, include_revoked=True) is not None:
@@ -487,7 +501,7 @@ def register_camp_g_artifact_contracts(registry: ToolRegistry) -> list[ToolManif
                 provider=CAMP_G_ARTIFACT_PROVIDER,
                 risk_class="read",
                 approval_required=False,
-                executor="camp_g_multimodal",
+                executor="multimodal",
                 parameters_schema=ingest_schema,
                 capabilities=frozenset({"multimodal", "canonical_evidence", "read"}),
                 description="Read-only grounded extraction over an owned parsed multimodal artifact.",
@@ -501,7 +515,7 @@ def register_camp_g_artifact_contracts(registry: ToolRegistry) -> list[ToolManif
                 provider=CAMP_G_ARTIFACT_PROVIDER,
                 risk_class="write_reversible",
                 approval_required=False,
-                executor="camp_g_artifact",
+                executor="artifact_gen",
                 parameters_schema=TOOLS["generate_artifact"].parameters
                 if "generate_artifact" in TOOLS
                 else {
@@ -527,7 +541,9 @@ def register_camp_g_artifact_contracts(registry: ToolRegistry) -> list[ToolManif
                 risk_class="write_reversible",
                 approval_required=False,
                 executor="camp_g_artifact",
-                parameters_schema={
+                parameters_schema=TOOLS["artifact_revision"].parameters
+                if "artifact_revision" in TOOLS
+                else {
                     "type": "object",
                     "properties": {
                         "parentArtifactId": {"type": "string", "format": "uuid"},
@@ -551,7 +567,9 @@ def register_camp_g_artifact_contracts(registry: ToolRegistry) -> list[ToolManif
                 risk_class="read",
                 approval_required=False,
                 executor="camp_g_evidence",
-                parameters_schema={
+                parameters_schema=TOOLS["canonical_evidence_query"].parameters
+                if "canonical_evidence_query" in TOOLS
+                else {
                     "type": "object",
                     "properties": {
                         "artifactId": {"type": "string", "format": "uuid"},

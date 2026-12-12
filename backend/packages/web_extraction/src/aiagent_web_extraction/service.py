@@ -1673,3 +1673,45 @@ class WebExtractionService:
             "evidence_reference": f"evidence:wex:{stored.artifact_id}:{art.source_digest[:16]}",
             "durable_store": type(self.store).__name__,
         }
+
+
+def persist_web_extraction_to_canonical_evidence(
+    db: Any,
+    *,
+    tenant_id: str,
+    owner_id: str,
+    workspace_id: str,
+    artifact_id: str,
+    result: ExtractResult | Mapping[str, Any],
+    source_url: str | None = None,
+    task_id: str | None = None,
+    run_id: str | None = None,
+    goal_revision: int | None = None,
+    claim_key: str | None = None,
+    extraction_method: str | None = None,
+    observation_type: str = "text_span",
+    valid_until: str | None = None,
+    retention_until: str | None = None,
+    conn: Any = None,
+) -> tuple[Any, Any]:
+    """Delegate to adapters.persist_web_extraction_to_canonical_evidence (single-TX CAMP-G persistence)."""
+    from .adapters import persist_web_extraction_to_canonical_evidence as _persist
+
+    return _persist(
+        db,
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        workspace_id=workspace_id,
+        artifact_id=artifact_id,
+        result=result,
+        source_url=source_url,
+        task_id=task_id,
+        run_id=run_id,
+        goal_revision=goal_revision,
+        claim_key=claim_key,
+        extraction_method=extraction_method,
+        observation_type=observation_type,
+        valid_until=valid_until,
+        retention_until=retention_until,
+        conn=conn,
+    )

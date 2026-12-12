@@ -1210,3 +1210,227 @@ def to_canonical_observation_snapshot(
         error_code=None if snap_status == "ok" else f"WEX_{snap_status.upper()}",
         provenance=provenance,
     )
+
+
+def persist_web_extraction_to_canonical_evidence(
+    db: Any,
+    *,
+    tenant_id: str,
+    owner_id: str,
+    workspace_id: str,
+    artifact_id: str,
+    result: ExtractResult | Mapping[str, Any],
+    source_url: str | None = None,
+    task_id: str | None = None,
+    run_id: str | None = None,
+    goal_revision: int | None = None,
+    claim_key: str | None = None,
+    extraction_method: str | None = None,
+    observation_type: str = "text_span",
+    valid_until: str | None = None,
+    retention_until: str | None = None,
+    conn: Any = None,
+) -> tuple[Any, Any]:
+    """Atomically persist a web extraction result into CAMP-G CanonicalEvidenceStore (single TX).
+
+    Enforces untrusted-web guardrails:
+    - verification_status is ALWAYS 'unverified' (untrusted web content is never unconditionally promoted).
+    - provenance_json records trust_level='untrusted_web', unverified_web_content=True,
+      prompt_injection_guarded=True, source_url, goal_revision, evidence_reference, and extraction_method.
+    - source_artifact_kind='web_extraction' and observation_type validated against CanonicalObservationV1.
+    """
+    from aiagent_core.evidence import (
+        OBSERVATION_TYPES,
+        CanonicalEvidenceStore,
+        CanonicalEvidenceV1,
+        CanonicalObservationV1,
+        EvidenceAuthorityScope,
+    )
+
+    if observation_type not in OBSERVATION_TYPES:
+        raise ValueError(
+            f"unsupported observation_type: {observation_type!r}; expected one of {sorted(OBSERVATION_TYPES)}"
+        )
+
+    store = db if isinstance(db, CanonicalEvidenceStore) else CanonicalEvidenceStore(db=db)
+
+    if isinstance(result, ExtractResult):
+        raw_url = source_url or result.base_url
+        content_hash = result.source_digest
+        parser_version = (
+            f"{result.parser_name}/{result.parser_version}" if result.parser_name else result.parser_version
+        )
+        eff_method = extraction_method or result.extraction_method or "html_extract"
+        title = result.title or ""
+        main_text = result.main_text or ""
+        fetched_at = result.fetched_at
+        extracted_at = result.extracted_at
+        injection_signals = tuple(result.prompt_injection_signals)
+        quality_flags = tuple(
+            dict.fromkeys(
+                [
+                    str(result.effective_quality_state),
+                    *(str(w) for w in result.warnings),
+                    *(f"prompt_injection:{s}" for s in injection_signals),
+                ]
+            )
+        )
+        fields_payload = [f.to_dict() for f in result.fields]
+        primary_locator = next(
+            (f.locator.to_dict() for f in result.fields if f.locator is not None),
+            None,
+        )
+        provenance_kind = result.provenance_kind
+    elif isinstance(result, Mapping):
+        raw_url = source_url or str(result.get("sourceUrl") or result.get("baseUrl") or result.get("url") or "")
+        raw_hash = (
+            str(result.get("sourceDigest") or result.get("contentHash") or result.get("sha256") or "").strip().lower()
+        )
+        title = str(result.get("title") or "")
+        main_text = str(result.get("mainText") or result.get("main_text") or result.get("text") or "")
+        if len(raw_hash) == 64 and all(ch in "0123456789abcdef" for ch in raw_hash):
+            content_hash = raw_hash
+        else:
+            canonical_blob = json.dumps(dict(result), sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")
+            content_hash = sha256(canonical_blob).hexdigest()
+        parser_version = str(result.get("parserVersion") or result.get("parser_version") or "web_extraction/1.0")
+        eff_method = str(
+            extraction_method or result.get("extractionMethod") or result.get("extraction_method") or "html_extract"
+        )
+        fetched_at = str(result.get("fetchedAt") or result.get("fetched_at") or utc_now_iso())
+        extracted_at = str(result.get("extractedAt") or result.get("extracted_at") or utc_now_iso())
+        raw_signals = result.get("promptInjectionSignals") or result.get("prompt_injection_signals") or ()
+        injection_signals = tuple(str(s) for s in raw_signals) if isinstance(raw_signals, (list, tuple)) else ()
+        raw_warnings = result.get("warnings") or ()
+        quality_flags = tuple(
+            dict.fromkeys(
+                [
+                    str(result.get("qualityState") or result.get("quality_state") or "complete"),
+                    *(str(w) for w in raw_warnings if isinstance(raw_warnings, (list, tuple))),
+                    *(f"prompt_injection:{s}" for s in injection_signals),
+                ]
+            )
+        )
+        raw_fields = result.get("fields")
+        fields_payload = [dict(f) for f in raw_fields if isinstance(f, Mapping)] if isinstance(raw_fields, list) else []
+        primary_locator = next(
+            (dict(f["locator"]) for f in fields_payload if isinstance(f.get("locator"), Mapping)),
+            None,
+        )
+        provenance_kind = str(result.get("provenanceKind") or result.get("provenance_kind") or "USER_PROVIDED")
+    else:
+        raise WebExtractionError("INVALID_REQUEST", f"unsupported web extraction result type: {type(result).__name__}")
+
+    safe_url = sanitize_url(raw_url, allow_fixture=True) if raw_url else ""
+    if not safe_url:
+        safe_url = "fixture://web_extraction/unknown"
+
+    content_hash = validate_sha256(content_hash, "content_hash")
+    ev_ref = canonical_evidence_reference(artifact_id, content_hash)
+    now_iso = utc_now_iso()
+
+    locator_json: dict[str, Any] = {
+        "type": "web",
+        "url": safe_url,
+        "sourceDigest": content_hash,
+    }
+    if primary_locator is not None:
+        if primary_locator.get("selector"):
+            locator_json["selector"] = str(primary_locator["selector"])
+        if primary_locator.get("kind"):
+            locator_json["kind"] = str(primary_locator["kind"])
+        if primary_locator.get("charSpan") is not None:
+            locator_json["charSpan"] = primary_locator["charSpan"]
+        if primary_locator.get("byteSpan") is not None:
+            locator_json["byteSpan"] = primary_locator["byteSpan"]
+
+    provenance_json: dict[str, Any] = {
+        "trust_level": "untrusted_web",
+        "unverified_web_content": True,
+        "prompt_injection_guarded": True,
+        "source_url": safe_url,
+        "goal_revision": goal_revision,
+        "evidence_reference": ev_ref,
+        "extraction_method": eff_method,
+        "provenance_kind": provenance_kind,
+        "prompt_injection_signals": list(injection_signals),
+    }
+
+    summary_parts = [part.strip() for part in (title, main_text[:500]) if part and part.strip()]
+    claim_summary = " — ".join(summary_parts)[:1000] if summary_parts else f"Web extraction from {safe_url}"
+    eff_claim_key = (claim_key or f"web_extraction:{artifact_id}")[:256]
+
+    obs_id = f"obs_{uuid7()}"
+    ev_id = f"evd_{uuid7()}"
+    obs = CanonicalObservationV1(
+        observation_id=obs_id,
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        workspace_id=workspace_id,
+        source_artifact_id=artifact_id,
+        source_artifact_kind="web_extraction",
+        content_hash=content_hash,
+        parser_version=parser_version[:128] or "web_extraction/1.0",
+        observation_type=observation_type,
+        payload_json={
+            "title": title,
+            "mainText": main_text,
+            "fields": fields_payload,
+            "sourceUrl": safe_url,
+            "evidenceReference": ev_ref,
+        },
+        locator_json=locator_json,
+        confidence=0.5,
+        quality_flags_json=quality_flags,
+        provenance_json=provenance_json,
+        observed_at=extracted_at or now_iso,
+        fetched_at=fetched_at,
+        valid_until=valid_until,
+        retention_until=retention_until,
+        access_authority="owner_private",
+        created_at=now_iso,
+        task_id=task_id,
+        run_id=run_id,
+    )
+    ev = CanonicalEvidenceV1(
+        evidence_id=ev_id,
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        workspace_id=workspace_id,
+        observation_id=obs_id,
+        source_artifact_id=artifact_id,
+        claim_key=eff_claim_key,
+        claim_summary=claim_summary,
+        normalized_value_json={
+            "sourceUrl": safe_url,
+            "title": title,
+            "fields": fields_payload,
+            "evidenceReference": ev_ref,
+        },
+        verification_status="unverified",
+        confidence=0.5,
+        provenance_json=provenance_json,
+        observed_at=extracted_at or now_iso,
+        valid_until=valid_until,
+        retention_until=retention_until,
+        access_authority="owner_private",
+        created_at=now_iso,
+        task_id=task_id,
+        run_id=run_id,
+    )
+    authority = EvidenceAuthorityScope(
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        workspace_id=workspace_id,
+        source_artifact_id=artifact_id,
+        task_id=task_id,
+        run_id=run_id,
+        caller_role="web_extraction",
+    )
+    saved_obs, saved_evs = store.project_observation_and_evidence(
+        obs,
+        (ev,),
+        authority=authority,
+        conn=conn,
+    )
+    return saved_obs, saved_evs[0]

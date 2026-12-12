@@ -441,49 +441,295 @@ class PostgresQuotaTracker(QuotaTracker):
         return True, None
 
 
+def _parse_cost_micro_usd(cost_usd: Any) -> int | None:
+    """Convert USD cost to non-negative micro-USD, failing closed (None) on unknown/negative/non-finite values."""
+    if cost_usd is None or isinstance(cost_usd, bool):
+        return None
+    try:
+        val = float(cost_usd)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return round(val * 1_000_000)
+
+
 class PostgresSearchBudgetReserver:
-    """Atomic monetary budget reserver for paid search providers backed by CAMP-K agent.cost_usage_records (R18-03).
+    """Atomic monetary budget reserver for paid search providers backed by CAMP-K PostgreSQL Cost Ledger (R18-03/W2-06).
 
     Separates monetary budget enforcement (SEARCH_BUDGET) from call-count quotas (SEARCH_QUOTA) and enforces
-    run/task max_cost_micro_usd before any paid HTTP request is dispatched.
+    the unified root/parent run max_cost_micro_usd across Model + Search + Vision + Child runs under the
+    shared ``run_budget:{tenant_id}:{root_run_id}`` advisory lock before any paid HTTP request is dispatched.
     """
 
     def __init__(self, db: Any) -> None:
         self._db = db
 
+    @staticmethod
+    def _row_val(row: Any, key: str, idx: int = 0) -> Any:
+        if row is None:
+            return None
+        return row.get(key) if isinstance(row, dict) else row[idx]
+
+    @classmethod
+    def _table_readable(cls, conn: Any, qualified_name: str) -> bool:
+        rows = conn.execute(
+            "SELECT (to_regclass(%s) IS NOT NULL AND has_table_privilege(current_user, %s, 'SELECT')) AS ok",
+            (qualified_name, qualified_name),
+        ).fetchall()
+        return bool(cls._row_val(rows[0] if rows else None, "ok"))
+
+    @classmethod
+    def _runs_has_parent_run_id(cls, conn: Any) -> bool:
+        rows = conn.execute(
+            "SELECT 1 AS ok FROM information_schema.columns "
+            "WHERE table_schema = 'agent' AND table_name = 'runs' AND column_name = 'parent_run_id' LIMIT 1"
+        ).fetchall()
+        return bool(rows)
+
+    @classmethod
+    def _resolve_root_run(cls, conn: Any, tenant_id: str, run_id: str) -> tuple[str, list[str], bool, bool]:
+        has_subagent_tbl = cls._table_readable(conn, "agent.subagent_delegations")
+        has_runs_tbl = cls._table_readable(conn, "agent.runs")
+        has_parent_col = has_runs_tbl and cls._runs_has_parent_run_id(conn)
+        ancestors: list[str] = [str(run_id)]
+        seen: set[str] = {str(run_id)}
+        cur = str(run_id)
+        for _ in range(16):
+            parent_id: str | None = None
+            if has_subagent_tbl:
+                prows = conn.execute(
+                    "SELECT parent_run_id::text AS parent_run_id FROM agent.subagent_delegations "
+                    "WHERE tenant_id = %s AND child_run_id = %s LIMIT 1",
+                    (tenant_id, cur),
+                ).fetchall()
+                raw_p = cls._row_val(prows[0] if prows else None, "parent_run_id")
+                if raw_p:
+                    parent_id = str(raw_p)
+            if parent_id is None and has_parent_col:
+                prows = conn.execute(
+                    "SELECT parent_run_id::text AS parent_run_id FROM agent.runs "
+                    "WHERE tenant_id = %s AND id = %s AND parent_run_id IS NOT NULL LIMIT 1",
+                    (tenant_id, cur),
+                ).fetchall()
+                raw_p = cls._row_val(prows[0] if prows else None, "parent_run_id")
+                if raw_p:
+                    parent_id = str(raw_p)
+            if not parent_id or parent_id in seen:
+                break
+            seen.add(parent_id)
+            ancestors.append(parent_id)
+            cur = parent_id
+        return cur, ancestors, has_subagent_tbl, has_parent_col
+
+    @classmethod
+    def _collect_run_tree(
+        cls,
+        conn: Any,
+        tenant_id: str,
+        root_run_id: str,
+        has_subagent_tbl: bool,
+        has_parent_col: bool,
+    ) -> tuple[list[str], list[dict[str, Any]], dict[str, list[str]]]:
+        tree_ids: list[str] = [root_run_id]
+        visited: set[str] = {root_run_id}
+        children_map: dict[str, list[str]] = {}
+        delegations: list[dict[str, Any]] = []
+        frontier: list[str] = [root_run_id]
+        for _ in range(16):
+            if not frontier:
+                break
+            next_frontier: list[str] = []
+            if has_subagent_tbl:
+                drows = conn.execute(
+                    "SELECT parent_run_id::text AS parent_run_id, child_run_id::text AS child_run_id, "
+                    "COALESCE(reserved_micro_usd, 0)::bigint AS reserved_micro_usd, "
+                    "COALESCE(spent_micro_usd, 0)::bigint AS spent_micro_usd, "
+                    "status, settled_at "
+                    "FROM agent.subagent_delegations "
+                    "WHERE tenant_id = %s AND parent_run_id = ANY(%s::uuid[])",
+                    (tenant_id, frontier),
+                ).fetchall()
+                for dr in drows:
+                    p_id = str(cls._row_val(dr, "parent_run_id", 0) or "")
+                    c_id_raw = cls._row_val(dr, "child_run_id", 1)
+                    c_id = str(c_id_raw) if c_id_raw is not None else None
+                    delegations.append(
+                        {
+                            "parent_run_id": p_id,
+                            "child_run_id": c_id,
+                            "reserved_micro_usd": max(0, int(cls._row_val(dr, "reserved_micro_usd", 2) or 0)),
+                            "spent_micro_usd": max(0, int(cls._row_val(dr, "spent_micro_usd", 3) or 0)),
+                            "status": str(cls._row_val(dr, "status", 4) or ""),
+                            "settled_at": cls._row_val(dr, "settled_at", 5),
+                        }
+                    )
+                    if c_id and c_id not in visited:
+                        visited.add(c_id)
+                        tree_ids.append(c_id)
+                        next_frontier.append(c_id)
+                        children_map.setdefault(p_id, []).append(c_id)
+            if has_parent_col:
+                crows = conn.execute(
+                    "SELECT parent_run_id::text AS parent_run_id, id::text AS child_run_id "
+                    "FROM agent.runs "
+                    "WHERE tenant_id = %s AND parent_run_id = ANY(%s::uuid[])",
+                    (tenant_id, frontier),
+                ).fetchall()
+                for cr in crows:
+                    p_id = str(cls._row_val(cr, "parent_run_id", 0) or "")
+                    c_id = str(cls._row_val(cr, "child_run_id", 1) or "")
+                    if c_id and c_id not in visited:
+                        visited.add(c_id)
+                        tree_ids.append(c_id)
+                        next_frontier.append(c_id)
+                        children_map.setdefault(p_id, []).append(c_id)
+            frontier = next_frontier
+        return tree_ids, delegations, children_map
+
+    @classmethod
+    def _compute_tree_spend(
+        cls,
+        conn: Any,
+        tenant_id: str,
+        root_run_id: str,
+        current_run_id: str,
+        ancestor_run_ids: list[str],
+        tree_ids: list[str],
+        delegations: list[dict[str, Any]],
+        children_map: dict[str, list[str]],
+    ) -> tuple[int, int]:
+        actual_by_run: dict[str, int] = {r: 0 for r in tree_ids}
+        urows = conn.execute(
+            "SELECT run_id::text AS run_id, COALESCE(SUM(COALESCE(estimated_cost_micro_usd, 0)), 0)::bigint AS spent "
+            "FROM agent.cost_usage_records "
+            "WHERE tenant_id = %s AND run_id = ANY(%s::uuid[]) "
+            "GROUP BY run_id",
+            (tenant_id, tree_ids),
+        ).fetchall()
+        for ur in urows:
+            rid = str(cls._row_val(ur, "run_id", 0) or "")
+            if rid:
+                actual_by_run[rid] = actual_by_run.get(rid, 0) + max(0, int(cls._row_val(ur, "spent", 1) or 0))
+        if cls._table_readable(conn, "agent.background_cost_reservations"):
+            brows = conn.execute(
+                "SELECT run_id::text AS run_id, COALESCE(SUM("
+                "CASE "
+                "WHEN status = 'SETTLED' THEN COALESCE(settled_micro_usd, reserved_micro_usd) "
+                "WHEN status IN ('RESERVED', 'UNKNOWN') THEN reserved_micro_usd "
+                "ELSE 0 END"
+                "), 0)::bigint AS bg_spent "
+                "FROM agent.background_cost_reservations "
+                "WHERE tenant_id = %s AND run_id = ANY(%s::uuid[]) "
+                "AND (status = 'RESERVED' OR (status IN ('SETTLED', 'UNKNOWN') AND task_id IS NULL)) "
+                "GROUP BY run_id",
+                (tenant_id, tree_ids),
+            ).fetchall()
+            for br in brows:
+                rid = str(cls._row_val(br, "run_id", 0) or "")
+                if rid:
+                    actual_by_run[rid] = actual_by_run.get(rid, 0) + max(0, int(cls._row_val(br, "bg_spent", 1) or 0))
+
+        def _subtree_nodes(start: str) -> set[str]:
+            nodes: set[str] = {start}
+            stack = [start]
+            while stack:
+                n = stack.pop()
+                for ch in children_map.get(n, ()):
+                    if ch not in nodes:
+                        nodes.add(ch)
+                        stack.append(ch)
+            return nodes
+
+        def _subtree_actual(start: str) -> int:
+            return sum(actual_by_run.get(n, 0) for n in _subtree_nodes(start))
+
+        anc_set = set(ancestor_run_ids)
+
+        def _unspent_for_scope(scope_nodes: set[str]) -> int:
+            extra = 0
+            for d in delegations:
+                if d["parent_run_id"] not in scope_nodes:
+                    continue
+                c_id = d["child_run_id"]
+                if c_id is not None and c_id in anc_set:
+                    continue
+                is_active = d["status"] in ("queued", "running", "paused") and d["settled_at"] is None
+                committed_d = max(d["reserved_micro_usd"], d["spent_micro_usd"]) if is_active else d["spent_micro_usd"]
+                child_actual = _subtree_actual(c_id) if c_id is not None else 0
+                if committed_d > child_actual:
+                    extra += committed_d - child_actual
+            return extra
+
+        root_nodes = set(tree_ids)
+        root_total = sum(actual_by_run.values()) + _unspent_for_scope(root_nodes)
+        if current_run_id == root_run_id:
+            return root_total, root_total
+        cur_nodes = _subtree_nodes(current_run_id)
+        cur_total = sum(actual_by_run.get(n, 0) for n in cur_nodes) + _unspent_for_scope(cur_nodes)
+        return root_total, cur_total
+
     def can_afford(
         self, provider_id: str, cost_usd: float, exec_ctx: SearchExecutionContext
     ) -> tuple[bool, str | None]:
-        """Read-only pre-flight check against run max_cost_micro_usd so over-budget calls do not burn provider quota."""
+        """Read-only pre-flight check against unified root/parent run max_cost_micro_usd."""
         del provider_id
-        micro_usd = max(0, round(float(cost_usd) * 1_000_000))
-        if micro_usd <= 0:
+        micro_usd = _parse_cost_micro_usd(cost_usd)
+        if micro_usd is None:
+            return False, "unknown_search_cost"
+        if micro_usd == 0:
             return True, None
         tenant_id = (exec_ctx.tenant_id or "").strip()
         task_id = (exec_ctx.task_id or "").strip()
         run_id = (exec_ctx.run_id or "").strip() or None
-        if not tenant_id or not task_id:
+        if self._db is None or not tenant_id or not task_id:
             return False, "budget_context_required"
         if run_id is None:
             return True, None
         try:
             with self._db.tx(tenant=tenant_id) as c:
+                c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (tenant_id,))
                 rrow = c.execute(
                     "SELECT max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
                     (tenant_id, run_id),
                 ).fetchone()
                 if rrow is None:
                     return False, "run_not_found"
-                max_cost = rrow.get("max_cost_micro_usd")
-                if max_cost is not None:
-                    spent_row = c.execute(
-                        "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0) AS total_micro_usd "
-                        "FROM agent.cost_usage_records "
-                        "WHERE tenant_id=%s AND run_id=%s",
-                        (tenant_id, run_id),
+                current_cap_raw = self._row_val(rrow, "max_cost_micro_usd")
+                current_cap = int(current_cap_raw) if current_cap_raw is not None else None
+                root_run_id, ancestor_run_ids, has_subagent_tbl, has_parent_col = self._resolve_root_run(
+                    c, tenant_id, run_id
+                )
+                c.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"run_budget:{tenant_id}:{root_run_id}",),
+                )
+                if root_run_id != run_id:
+                    root_row = c.execute(
+                        "SELECT max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                        (tenant_id, root_run_id),
                     ).fetchone()
-                    spent = int((spent_row or {}).get("total_micro_usd") or 0)
-                    if spent + micro_usd > int(max_cost):
+                    root_cap_raw = self._row_val(root_row, "max_cost_micro_usd")
+                    root_cap = int(root_cap_raw) if root_cap_raw is not None else None
+                else:
+                    root_cap = current_cap
+                if root_cap is not None or (run_id != root_run_id and current_cap is not None):
+                    tree_ids, delegations, children_map = self._collect_run_tree(
+                        c, tenant_id, root_run_id, has_subagent_tbl, has_parent_col
+                    )
+                    root_total, cur_total = self._compute_tree_spend(
+                        c,
+                        tenant_id,
+                        root_run_id,
+                        run_id,
+                        ancestor_run_ids,
+                        tree_ids,
+                        delegations,
+                        children_map,
+                    )
+                    if root_cap is not None and root_total + micro_usd > root_cap:
+                        return False, "run_budget_exceeded"
+                    if run_id != root_run_id and current_cap is not None and cur_total + micro_usd > current_cap:
                         return False, "run_budget_exceeded"
                 return True, None
         except Exception as exc:
@@ -495,44 +741,85 @@ class PostgresSearchBudgetReserver:
         cost_usd: float,
         exec_ctx: SearchExecutionContext,
     ) -> tuple[bool, str | None]:
-        cost_micro_usd = max(0, round(float(cost_usd) * 1_000_000))
-        if cost_micro_usd <= 0:
+        cost_micro_usd = _parse_cost_micro_usd(cost_usd)
+        if cost_micro_usd is None:
+            return False, "unknown_search_cost"
+        if cost_micro_usd == 0:
             return True, None
         if self._db is None or not exec_ctx.task_id or not exec_ctx.tenant_id:
             return False, "budget_authority_missing"
         now_dt = datetime.now(UTC)
-        lock_key = f"search_budget:{exec_ctx.tenant_id}:{exec_ctx.task_id}"
         usage_id = uuid7()
         usage_key = f"search_budget:{provider_id}:{usage_id}"
-        eff_run_id = exec_ctx.run_id if exec_ctx.run_id else None
+        eff_run_id = (exec_ctx.run_id or "").strip() or None
         with self._db.tx(tenant=exec_ctx.tenant_id) as conn:
-            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
-            cap_micro_usd: int | None = None
+            conn.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (exec_ctx.tenant_id,))
             if eff_run_id is not None:
+                root_run_id, ancestor_run_ids, has_subagent_tbl, has_parent_col = self._resolve_root_run(
+                    conn, exec_ctx.tenant_id, eff_run_id
+                )
+                # Unified run-level advisory lock shared with ModelGateway & VisionCostGuard (W2-06)
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"run_budget:{exec_ctx.tenant_id}:{root_run_id}",),
+                )
                 rrow = conn.execute(
                     "SELECT max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
                     (exec_ctx.tenant_id, eff_run_id),
                 ).fetchone()
-                if rrow is not None and rrow["max_cost_micro_usd"] is not None:
-                    cap_micro_usd = int(rrow["max_cost_micro_usd"])
+                cur_cap_raw = self._row_val(rrow, "max_cost_micro_usd")
+                current_cap = int(cur_cap_raw) if cur_cap_raw is not None else None
+                if root_run_id != eff_run_id:
+                    root_row = conn.execute(
+                        "SELECT max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                        (exec_ctx.tenant_id, root_run_id),
+                    ).fetchone()
+                    root_cap_raw = self._row_val(root_row, "max_cost_micro_usd")
+                    root_cap = int(root_cap_raw) if root_cap_raw is not None else None
+                else:
+                    root_cap = current_cap
+                if root_cap is not None or (eff_run_id != root_run_id and current_cap is not None):
+                    tree_ids, delegations, children_map = self._collect_run_tree(
+                        conn, exec_ctx.tenant_id, root_run_id, has_subagent_tbl, has_parent_col
+                    )
+                    root_total, cur_total = self._compute_tree_spend(
+                        conn,
+                        exec_ctx.tenant_id,
+                        root_run_id,
+                        eff_run_id,
+                        ancestor_run_ids,
+                        tree_ids,
+                        delegations,
+                        children_map,
+                    )
+                    if root_cap is not None and root_total + cost_micro_usd > root_cap:
+                        return False, "run_budget_exceeded"
+                    if (
+                        eff_run_id != root_run_id
+                        and current_cap is not None
+                        and cur_total + cost_micro_usd > current_cap
+                    ):
+                        return False, "run_budget_exceeded"
             else:
+                lock_key = f"search_budget:{exec_ctx.tenant_id}:{exec_ctx.task_id}"
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
                 rrow = conn.execute(
                     "SELECT max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND task_id=%s "
                     "ORDER BY attempt_no DESC LIMIT 1",
                     (exec_ctx.tenant_id, exec_ctx.task_id),
                 ).fetchone()
-                if rrow is not None and rrow["max_cost_micro_usd"] is not None:
-                    cap_micro_usd = int(rrow["max_cost_micro_usd"])
-            if cap_micro_usd is not None:
-                srow = conn.execute(
-                    "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0) AS spent "
-                    "FROM agent.cost_usage_records "
-                    "WHERE tenant_id=%s AND task_id=%s",
-                    (exec_ctx.tenant_id, exec_ctx.task_id),
-                ).fetchone()
-                spent = int(srow["spent"] if isinstance(srow, dict) else srow[0])
-                if spent + cost_micro_usd > cap_micro_usd:
-                    return False, "run_budget_exceeded"
+                cap_raw = self._row_val(rrow, "max_cost_micro_usd")
+                if cap_raw is not None:
+                    cap_micro_usd = int(cap_raw)
+                    srow = conn.execute(
+                        "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0) AS spent "
+                        "FROM agent.cost_usage_records "
+                        "WHERE tenant_id=%s AND task_id=%s",
+                        (exec_ctx.tenant_id, exec_ctx.task_id),
+                    ).fetchone()
+                    spent = int(self._row_val(srow, "spent") or 0)
+                    if spent + cost_micro_usd > cap_micro_usd:
+                        return False, "run_budget_exceeded"
             conn.execute(
                 "INSERT INTO agent.cost_usage_records "
                 "(tenant_id, id, task_id, run_id, usage_key, metering_kind_code, usage_kind, "
@@ -1394,6 +1681,14 @@ class UnifiedSearchRouter:
         retries = 0
         total_cost = 0.0
         while True:
+            remaining_s = deadline_mono - time.monotonic()
+            if remaining_s <= 0:
+                err = ProviderError(cfg.provider_id, "timeout", "deadline_exceeded")
+                health.record_failure(err.error_class)
+                raise err
+            parsed_cost_micro = _parse_cost_micro_usd(cfg.cost_per_request_usd)
+            if parsed_cost_micro is None:
+                raise ProviderError(cfg.provider_id, "quota_exceeded", "unknown_search_cost")
             req_cost_usd = float(cfg.cost_per_request_usd)
             has_budget_reserver = exec_ctx is not None and exec_ctx.budget_reserver is not None
             if isinstance(tracker, PostgresQuotaTracker) and self._require_durable_quota:

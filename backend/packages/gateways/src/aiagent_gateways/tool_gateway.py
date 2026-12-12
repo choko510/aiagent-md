@@ -107,9 +107,13 @@ def content_of(o: dict[str, Any]) -> str:
 class ToolGateway:
     _EXECUTOR_RESOURCE_CLASS: ClassVar[dict[str, ResourceClass]] = {
         "browser_fixture": "browser",
+        "camp_d_browser": "browser",
         "sandbox_cell": "build",
         "web_extraction": "parser",
         "artifact_gen": "build",
+        "camp_g_artifact": "build",
+        "camp_g_evidence": "parser",
+        "camp_a_pipeline": "tool",
         "multimodal": "parser",
     }
 
@@ -1024,7 +1028,34 @@ class ToolGateway:
             override = self._sandbox_executor_override.get()
             if override is not None:
                 return override
-        return self.executors.get(spec.executor)
+        existing = self.executors.get(spec.executor)
+        if existing is not None:
+            return existing
+        if spec.executor == "camp_d_browser" and "browser_fixture" in self.executors:
+            from .executors import CampDBrowserToolExecutor
+
+            adapter = CampDBrowserToolExecutor(self.db, browser_executor=self.executors["browser_fixture"])
+            self.executors["camp_d_browser"] = adapter
+            return adapter
+        if spec.executor == "camp_g_artifact" and "artifact_gen" in self.executors:
+            from .executors import CampGArtifactRevisionExecutor
+
+            adapter = CampGArtifactRevisionExecutor(self.db, artifact_gen_executor=self.executors["artifact_gen"])
+            self.executors["camp_g_artifact"] = adapter
+            return adapter
+        if spec.executor == "camp_g_evidence" and self.db is not None:
+            from .executors import CampGCanonicalEvidenceExecutor
+
+            adapter = CampGCanonicalEvidenceExecutor(self.db)
+            self.executors["camp_g_evidence"] = adapter
+            return adapter
+        if spec.executor == "camp_a_pipeline" and self.db is not None:
+            from .executors import CampASandboxPipelineExecutor
+
+            adapter = CampASandboxPipelineExecutor(self.db, tool_gateway=self)
+            self.executors["camp_a_pipeline"] = adapter
+            return adapter
+        return None
 
     # ------------------------------------------------------------------ mcp persistence helpers
     def _mcp_authority_obj(self) -> Any:
@@ -1250,7 +1281,7 @@ class ToolGateway:
             return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "DEVELOPMENT_ONLY", stream)
         # STEP 4 names must remain fail-closed even if a registry/profile changes
         # before the PostgreSQL, Run/Goal/fence, effect-ledger and Sentinel adapters exist.
-        if is_reserved_tool(tool):
+        if is_reserved_tool(tool) and not (tool in TOOLS and TOOLS[tool].executor == "camp_d_browser"):
             return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "STEP4_NOT_INTEGRATED", stream)
         pending = await asyncio.to_thread(self._load_durable_mcp_pending, claim, tool_call_id)
         if pending is not None:
@@ -1309,6 +1340,10 @@ class ToolGateway:
                         snapshot=snapshot,
                         entry=entry,
                     )
+        from aiagent_domain.tools import get_tool_registry
+
+        if get_tool_registry().is_revoked(tool):
+            return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "TOOL_REVOKED", stream)
         spec = TOOLS.get(tool)
         if spec is None:
             return self._deny(claim, tool_call_id, tool, "unknown tool", stream)
@@ -1576,6 +1611,7 @@ class ToolGateway:
                         and tool in ("device_inspect_readonly", "device_action")
                         and "device" in self.executors
                     )
+                    or (stream == "main" and spec.executor == "camp_d_browser" and executor is not None)
                 )
             ):
                 needs_bind = True
@@ -1693,8 +1729,34 @@ class ToolGateway:
                     and "intelligence" in self.executors
                     and intelligence_availability_decision(profile=config.profile())[0]
                 )
+                from aiagent_domain.tools import get_tool_registry
+
+                reg_manifest = get_tool_registry().resolve(tool, include_revoked=False)
+                registry_profile_allowed = reg_manifest is not None and task["profile_code"] in reg_manifest.profiles
+                camp_d_browser_main = (
+                    stream == "main"
+                    and spec.executor == "camp_d_browser"
+                    and ("camp_d_browser" in self.executors or "browser_fixture" in self.executors)
+                )
+                camp_g_artifact_main = (
+                    stream == "main"
+                    and tool == "artifact_revision"
+                    and ("camp_g_artifact" in self.executors or "artifact_gen" in self.executors)
+                    and artgen_availability_decision(profile=config.profile())[0]
+                )
+                camp_g_evidence_main = (
+                    stream == "main"
+                    and tool == "canonical_evidence_query"
+                    and ("camp_g_evidence" in self.executors or self.db is not None)
+                )
+                camp_a_pipeline_main = (
+                    stream == "main"
+                    and tool == "run_sandbox_pipeline"
+                    and ("camp_a_pipeline" in self.executors or self.db is not None)
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
+                    and not registry_profile_allowed
                     and not (development_git and tool == "git.commit")
                     and mcp_context is None
                     and not (tool == "skill_read" and stream == "main" and "skill" in self.executors)
@@ -1704,6 +1766,10 @@ class ToolGateway:
                     and not artgen_main
                     and not connector_main
                     and not intelligence_main
+                    and not camp_d_browser_main
+                    and not camp_g_artifact_main
+                    and not camp_g_evidence_main
+                    and not camp_a_pipeline_main
                 ):
                     return self._finish_denied(
                         c,
@@ -2268,6 +2334,8 @@ class ToolGateway:
 
             executor.context[effect_key] = {
                 "tool": tool,
+                "tool_call_id": tool_call_id,
+                "tool_gateway": self,
                 "tenant_id": claim.tenant_id,
                 "owner_user_id": claim.owner_user_id,
                 "workspace_id": str(intent.get("workspace_id") or args.get("workspaceId") or ""),

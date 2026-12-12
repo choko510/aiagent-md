@@ -109,6 +109,21 @@ def _iso(value: Any) -> str | None:
     return str(value)
 
 
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
@@ -159,6 +174,7 @@ EVIDENCE_CALLER_ROLES: Final[frozenset[str]] = frozenset(
         "artifact_generation_service",
         "web_extraction",
         "camp_a_result_verifier",
+        "result_verifier",
         "privacy_lifecycle",
         "admin_retention_worker",
     }
@@ -904,7 +920,12 @@ class CanonicalEvidenceStore:
             raise EvidenceAuthorityError("revoked authority cannot decrypt confidential evidence")
         if authority.tenant_id != tenant_id:
             raise EvidenceAuthorityError("tenant_id mismatch for evidence decryption")
-        if authority.caller_role not in {"privacy_lifecycle", "admin_retention_worker", "result_verifier"}:
+        if authority.caller_role not in {
+            "privacy_lifecycle",
+            "admin_retention_worker",
+            "result_verifier",
+            "camp_a_result_verifier",
+        }:
             raise EvidenceAuthorityError(
                 f"caller_role {authority.caller_role!r} is not authorized to decrypt confidential evidence"
             )
@@ -1144,6 +1165,47 @@ class CanonicalEvidenceStore:
             if row is None:
                 raise EvidenceImmutabilityError("evidence upsert rejected by immutability/authority guard")
             return self._unprotect_evidence(CanonicalEvidenceV1.from_row(row))
+
+    def project_observation_and_evidence(
+        self,
+        obs: CanonicalObservationV1,
+        evidence_items: CanonicalEvidenceV1 | Sequence[CanonicalEvidenceV1],
+        *,
+        authority: EvidenceAuthorityScope | None = None,
+        verifier_authority: str | None = None,
+        conn: Any = None,
+    ) -> tuple[CanonicalObservationV1, tuple[CanonicalEvidenceV1, ...]]:
+        """Atomically persist one CanonicalObservationV1 and its CanonicalEvidenceV1 records in a single TX."""
+        items: tuple[CanonicalEvidenceV1, ...] = (
+            (evidence_items,) if isinstance(evidence_items, CanonicalEvidenceV1) else tuple(evidence_items)
+        )
+        for ev in items:
+            if ev.observation_id != obs.observation_id:
+                raise EvidenceImmutabilityError(
+                    f"evidence {ev.evidence_id!r} observation_id {ev.observation_id!r} does not match {obs.observation_id!r}"
+                )
+        if not self.is_postgres and conn is None:
+            with self._lock:
+                obs_snap = dict(self._observations)
+                ev_snap = dict(self._evidence)
+                try:
+                    saved_obs = self.record_observation(obs, authority=authority)
+                    saved_evs = tuple(
+                        self.record_evidence(ev, authority=authority, verifier_authority=verifier_authority)
+                        for ev in items
+                    )
+                except Exception:
+                    self._observations = obs_snap
+                    self._evidence = ev_snap
+                    raise
+                return saved_obs, saved_evs
+        with self._pg(obs.tenant_id, conn=conn) as c:
+            saved_obs = self.record_observation(obs, authority=authority, conn=c)
+            saved_evs = tuple(
+                self.record_evidence(ev, authority=authority, verifier_authority=verifier_authority, conn=c)
+                for ev in items
+            )
+            return saved_obs, saved_evs
 
     def get_evidence(
         self,
@@ -1999,12 +2061,15 @@ class CanonicalEvidenceStore:
         task_id: str | None = None,
         run_id: str | None = None,
         authority: EvidenceAuthorityScope | None = None,
+        include_expired: bool = True,
+        now: datetime | None = None,
     ) -> dict[str, Any]:
         """Export active canonical evidence + observation provenance for CAMP-A ResultVerifier."""
         if authority is None and self._profile == "production":
             raise EvidenceAuthorityError(
                 "export_for_verifier requires an explicit EvidenceAuthorityScope in production"
             )
+        can_decrypt = False
         if authority is not None:
             if authority.revoked:
                 raise EvidenceAuthorityError("revoked authority cannot export canonical evidence")
@@ -2025,6 +2090,12 @@ class CanonicalEvidenceStore:
             source_artifact_id = source_artifact_id or authority.source_artifact_id
             task_id = task_id or authority.task_id
             run_id = run_id or authority.run_id
+            can_decrypt = authority.caller_role in {
+                "privacy_lifecycle",
+                "admin_retention_worker",
+                "result_verifier",
+                "camp_a_result_verifier",
+            }
         if claim_key is not None:
             evidence_list = self.query_evidence_by_claim(
                 tenant_id,
@@ -2058,21 +2129,37 @@ class CanonicalEvidenceStore:
                 include_revoked=False,
             )
 
-        active = [e for e in evidence_list if e.verification_status not in {"revoked", "superseded"}]
+        cur_now = now or datetime.now(UTC)
+        active = [
+            e for e in evidence_list if e.verification_status not in {"revoked", "superseded"} and e.revoked_at is None
+        ]
         records: list[dict[str, Any]] = []
         counts = {"verified": 0, "unverified": 0, "low_confidence": 0}
-        for ev in active:
-            if ev.verification_status in counts:
-                counts[ev.verification_status] += 1
+        for raw_ev in active:
+            if not include_expired:
+                valid_dt = _parse_iso_utc(raw_ev.valid_until)
+                if valid_dt is not None and valid_dt < cur_now:
+                    continue
+                ret_dt = _parse_iso_utc(raw_ev.retention_until)
+                if ret_dt is not None and ret_dt < cur_now:
+                    continue
             obs = self.get_observation(
                 tenant_id,
-                ev.observation_id,
+                raw_ev.observation_id,
                 owner_id=owner_id,
                 workspace_id=workspace_id,
             )
+            if obs is not None and obs.revoked_at is not None:
+                continue
+            ev = self._unprotect_evidence(raw_ev) if (self.encryption_enabled and can_decrypt) else raw_ev
+            if ev.verification_status in counts:
+                counts[ev.verification_status] += 1
             records.append(
                 {
                     "evidenceId": ev.evidence_id,
+                    "tenantId": ev.tenant_id,
+                    "ownerId": ev.owner_id,
+                    "workspaceId": ev.workspace_id,
                     "observationId": ev.observation_id,
                     "sourceArtifactId": ev.source_artifact_id,
                     "claimKey": ev.claim_key,
@@ -2081,6 +2168,9 @@ class CanonicalEvidenceStore:
                     "verificationStatus": ev.verification_status,
                     "confidence": float(ev.confidence),
                     "observedAt": ev.observed_at,
+                    "validUntil": ev.valid_until,
+                    "retentionUntil": ev.retention_until,
+                    "revokedAt": ev.revoked_at,
                     "provenance": dict(ev.provenance_json),
                     "observation": {
                         "observationType": obs.observation_type,

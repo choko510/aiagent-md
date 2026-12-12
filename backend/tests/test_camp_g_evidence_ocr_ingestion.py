@@ -96,11 +96,11 @@ def test_r7_migration_0072_and_schema_version() -> None:
     assert migrate.APP_SCHEMA_VERSION == 74
     migrations = migrate.discover()
     assert migrations[-1].version == 74
-    assert migrations[-1].name == "camp_g_canonical_evidence"
-    assert migrations[-1].down is not None and migrations[-1].down.exists()
+    mig_g = next(m for m in migrations if m.version == 73 and m.name == "camp_g_canonical_evidence")
+    assert mig_g.down is not None and mig_g.down.exists()
 
-    up_sql = migrations[-1].up.read_text(encoding="utf-8")
-    down_sql = migrations[-1].down.read_text(encoding="utf-8")
+    up_sql = mig_g.up.read_text(encoding="utf-8")
+    down_sql = mig_g.down.read_text(encoding="utf-8")
     for table in ("canonical_observations", "canonical_evidence", "canonical_evidence_claim_edges"):
         assert f"agent.{table}" in up_sql
         assert f"ALTER TABLE agent.{table} ENABLE ROW LEVEL SECURITY" in up_sql
