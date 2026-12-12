@@ -93,9 +93,9 @@ def _upload_admit(
 
 
 def test_r7_migration_0072_and_schema_version() -> None:
-    assert migrate.APP_SCHEMA_VERSION == 72
+    assert migrate.APP_SCHEMA_VERSION == 74
     migrations = migrate.discover()
-    assert migrations[-1].version == 72
+    assert migrations[-1].version == 74
     assert migrations[-1].name == "camp_g_canonical_evidence"
     assert migrations[-1].down is not None and migrations[-1].down.exists()
 

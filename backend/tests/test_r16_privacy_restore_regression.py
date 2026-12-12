@@ -359,16 +359,16 @@ def test_r16_09_migration_0072_up_down_up_idempotency(
 ) -> None:
     """Migration 0001..0072 up -> 0072 down -> 0072 up -> idempotent re-run; APP_SCHEMA_VERSION == 72."""
     assert PG_URL is not None
-    assert migrate.APP_SCHEMA_VERSION == 72
+    assert migrate.APP_SCHEMA_VERSION == 74
 
     admin_url, db_name, dsn = _create_isolated_pg_db(PG_URL, "aiagent_r16_mig")
     try:
         applied_initial = migrate.up(dsn)
-        assert 72 in applied_initial
+        assert 73 in applied_initial and 74 in applied_initial
 
         with psycopg.connect(dsn) as conn:
             ver = conn.execute("SELECT schema_version FROM agent.schema_control").fetchone()[0]
-            assert ver == 72
+            assert ver == 74
             rows = conn.execute(
                 """
                 SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
@@ -391,12 +391,12 @@ def test_r16_09_migration_0072_up_down_up_idempotency(
 
         # Down 0072 -> version 71
         monkeypatch.setenv("AIAGENT_ALLOW_DOWN", "1")
-        reverted = migrate.down(dsn, to=71)
-        assert reverted == [72]
+        reverted = migrate.down(dsn, to=72)
+        assert reverted == [74, 73]
 
         with psycopg.connect(dsn) as conn:
             ver_down = conn.execute("SELECT schema_version FROM agent.schema_control").fetchone()[0]
-            assert ver_down == 71
+            assert ver_down == 72
             remaining = conn.execute(
                 """
                 SELECT table_name
@@ -414,7 +414,7 @@ def test_r16_09_migration_0072_up_down_up_idempotency(
 
         # Re-apply 0072 up -> version 72
         reapplied = migrate.up(dsn)
-        assert reapplied == [72]
+        assert reapplied == [73, 74]
 
         # Idempotent re-run -> nothing applied
         idempotent = migrate.up(dsn)
@@ -422,7 +422,7 @@ def test_r16_09_migration_0072_up_down_up_idempotency(
 
         with psycopg.connect(dsn) as conn:
             ver_final = conn.execute("SELECT schema_version FROM agent.schema_control").fetchone()[0]
-            assert ver_final == 72
+            assert ver_final == 74
             recreated = conn.execute(
                 """
                 SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity

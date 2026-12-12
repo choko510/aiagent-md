@@ -1,4 +1,4 @@
--- 0072_camp_d_durable_takeover_authority: CAMP-D R17/R18 Durable Browser Takeover Authority (R17-01, R17-02, R18-01, R18-02, R18-06).
+-- 0074_camp_d_durable_takeover_authority: CAMP-D R17/R18 Durable Browser Takeover Authority (R17-01, R17-02, R18-01, R18-02, R18-06).
 -- Establishes PostgreSQL as the sole authoritative store for takeover tickets, exclusive human control leases,
 -- atomic gateway execution claims, and keyed-HMAC pre-side-effect input idempotency receipts (zero plaintext credentials stored).
 -- Note for Wave 2 integration: renumber sequentially alongside PR #182 (CAMP-G) and PR #184 (CAMP-A).

@@ -1,4 +1,4 @@
--- 0072_camp_g_canonical_evidence: CAMP-G R7/R16 Canonical Artifact / Observation / Evidence (SPEC-GAP-0068, EVD-001..EVD-017).
+-- 0073_camp_g_canonical_evidence: CAMP-G R7/R16 Canonical Artifact / Observation / Evidence (SPEC-GAP-0068, EVD-001..EVD-017).
 -- Defines tenant-isolated, FORCE-RLS-enforced canonical tables for observations, evidence, claim relation edges,
 -- and resumable evidence projection state without duplicating raw artifact bytes.
 
