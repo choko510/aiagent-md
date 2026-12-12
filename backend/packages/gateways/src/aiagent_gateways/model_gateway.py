@@ -1536,7 +1536,6 @@ class ModelGateway:
                 self.verify_claim_with_llm(claim, model, quote, full_text, source_hash=source_hash, nli=nli),
             ).result()
 
-
     def _build_structured_compaction_anchors(
         self,
         *,
@@ -1586,7 +1585,9 @@ class ModelGateway:
                     Anchor(AnchorKind.MONEY, f"goal_budget:{claim.goal_revision}", usd_val, unit="usd", currency="USD")
                 )
             if spec_row["deadline_at"] is not None:
-                anchors.append(Anchor(AnchorKind.DATE_TIME, f"goal_deadline:{claim.goal_revision}", str(spec_row["deadline_at"])))
+                anchors.append(
+                    Anchor(AnchorKind.DATE_TIME, f"goal_deadline:{claim.goal_revision}", str(spec_row["deadline_at"]))
+                )
             for idx, er in enumerate(spec_row["evidence_requirements_json"] or ()):
                 val = str(er).strip()
                 if val:
@@ -1596,7 +1597,14 @@ class ModelGateway:
                 0,
                 int(run["token_budget"]) - int(run.get("tokens_used") or 0) - int(run.get("tokens_reserved") or 0),
             )
-            anchors.append(Anchor(AnchorKind.CONSTRAINT, f"run_budget:{claim.run_id}", f"remaining_budget_units {rem_tok}", unit="units"))
+            anchors.append(
+                Anchor(
+                    AnchorKind.CONSTRAINT,
+                    f"run_budget:{claim.run_id}",
+                    f"remaining_budget_units {rem_tok}",
+                    unit="units",
+                )
+            )
         if run.get("max_cost_micro_usd") is not None:
             spend_row = c.execute(
                 "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0)::bigint AS spent"
@@ -1607,7 +1615,9 @@ class ModelGateway:
             spent_cost = int(spend_row["spent"]) if spend_row is not None else 0
             rem_cost = max(0, int(run["max_cost_micro_usd"]) - spent_cost)
             usd_rem = f"{rem_cost / 1_000_000:.6f}"
-            anchors.append(Anchor(AnchorKind.MONEY, f"run_cost_budget:{claim.run_id}", usd_rem, unit="usd", currency="USD"))
+            anchors.append(
+                Anchor(AnchorKind.MONEY, f"run_cost_budget:{claim.run_id}", usd_rem, unit="usd", currency="USD")
+            )
         approvals = c.execute(
             "SELECT id, tool_key, decision_code FROM agent.approval_records"
             " WHERE tenant_id=%s AND run_id=%s AND decision_code IN ('PENDING','APPROVED')"

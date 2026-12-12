@@ -159,9 +159,9 @@ class ToolRegistry:
                         or manifest.authority_scope != existing.authority_scope
                     )
                 ):
-                        raise ToolRegistryError(
-                            f"cannot override provider/executor/egress/authority_scope on builtin tool {manifest.tool_key!r}"
-                        )
+                    raise ToolRegistryError(
+                        f"cannot override provider/executor/egress/authority_scope on builtin tool {manifest.tool_key!r}"
+                    )
 
         merged_profiles = tuple(sorted(set(manifest.profiles) | set(profiles)))
         stored = replace(manifest, profiles=merged_profiles) if merged_profiles != manifest.profiles else manifest

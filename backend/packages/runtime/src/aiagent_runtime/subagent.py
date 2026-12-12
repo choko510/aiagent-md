@@ -208,9 +208,7 @@ class SubagentCoordinator:
             raise DelegationError("subagent budget_micro_usd must be >= 0")
         projected = self._spent_micro_usd + self._reserved_micro_usd + spec.budget_micro_usd
         if projected > self._limits.max_micro_usd:
-            raise DelegationError(
-                f"delegation budget {projected} exceeds cap {self._limits.max_micro_usd}"
-            )
+            raise DelegationError(f"delegation budget {projected} exceeds cap {self._limits.max_micro_usd}")
 
     async def delegate_one(self, spec: SubagentSpec, runner: SubagentRunner) -> SubagentResult:
         # Atomically validate and reserve budget + spawn slot before launching the subagent task.
@@ -386,7 +384,11 @@ class PersistentSubagentDelegationStore:
                     "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
                     (tenant_id, parent_run_id),
                 ).fetchone()
-                parent_own_spent = int(parent_spend_row["spend_micro_usd"]) if parent_spend_row and parent_spend_row.get("spend_micro_usd") is not None else 0
+                parent_own_spent = (
+                    int(parent_spend_row["spend_micro_usd"])
+                    if parent_spend_row and parent_spend_row.get("spend_micro_usd") is not None
+                    else 0
+                )
                 committed = parent_own_spent + int(budget_row["active_reserved"]) + int(budget_row["total_spent"])
                 if committed + spec.budget_micro_usd > int(parent_cap):
                     raise DelegationError(

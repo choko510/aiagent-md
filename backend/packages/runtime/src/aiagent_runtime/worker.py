@@ -395,9 +395,7 @@ class RuntimeWorker:
                 if goal_spec is not None and goal_spec.allowed_tools:
                     allowed_tools = allowed_tools & goal_spec.allowed_tools
                 forbidden_tools = (
-                    (goal_spec.forbidden_tools | goal_spec.forbidden_actions)
-                    if goal_spec is not None
-                    else frozenset()
+                    (goal_spec.forbidden_tools | goal_spec.forbidden_actions) if goal_spec is not None else frozenset()
                 )
 
                 def _mk_mw_ctx(phase: MiddlewarePhase, *, error: str | None = None) -> MiddlewareContext:
@@ -1009,9 +1007,7 @@ class RuntimeWorker:
                 reconciled += 1
         return reconciled
 
-    def _load_run_budget_and_goal(
-        self, claim: control.Claim
-    ) -> tuple[int | None, int, GoalSpec | None]:
+    def _load_run_budget_and_goal(self, claim: control.Claim) -> tuple[int | None, int, GoalSpec | None]:
         """Load real run cost budget/spend and authoritative GoalSpec from PostgreSQL under tenant RLS (CAMP-A R1/R4)."""
         budget_micro: int | None = None
         spent_micro = 0
@@ -1031,15 +1027,11 @@ class RuntimeWorker:
         goal_spec = load_goal_spec(self.db, claim.tenant_id, claim.task_id, claim.goal_revision)
         if goal_spec is not None and goal_spec.max_micro_usd is not None:
             budget_micro = (
-                min(budget_micro, goal_spec.max_micro_usd)
-                if budget_micro is not None
-                else goal_spec.max_micro_usd
+                min(budget_micro, goal_spec.max_micro_usd) if budget_micro is not None else goal_spec.max_micro_usd
             )
         return budget_micro, spent_micro, goal_spec
 
-    def _build_or_load_execution_plan(
-        self, claim: control.Claim, goal_spec: GoalSpec | None
-    ) -> ExecutionPlan | None:
+    def _build_or_load_execution_plan(self, claim: control.Claim, goal_spec: GoalSpec | None) -> ExecutionPlan | None:
         """Conditionally build or reload ExecutionPlan for non-trivial goals (0 extra LLM calls on trivial chat)."""
         if goal_spec is None or not should_use_planner(goal_spec):
             return None
@@ -1066,15 +1058,16 @@ class RuntimeWorker:
         budget_exceeded = False
         with self.db.tx(tenant=claim.tenant_id) as c:
             run_row = c.execute(
-                "SELECT token_budget, tokens_used, max_cost_micro_usd"
-                " FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                "SELECT token_budget, tokens_used, max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
                 (claim.tenant_id, claim.run_id),
             ).fetchone()
             cost_row = c.execute(
                 "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
                 (claim.tenant_id, claim.run_id),
             ).fetchone()
-            spent_micro = int(cost_row["spend_micro_usd"]) if cost_row and cost_row.get("spend_micro_usd") is not None else 0
+            spent_micro = (
+                int(cost_row["spend_micro_usd"]) if cost_row and cost_row.get("spend_micro_usd") is not None else 0
+            )
             if (
                 run_row is not None
                 and run_row.get("max_cost_micro_usd") is not None

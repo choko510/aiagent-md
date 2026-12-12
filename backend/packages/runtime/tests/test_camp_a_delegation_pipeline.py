@@ -224,7 +224,9 @@ def test_r5_persistent_delegation_store_pg(pg_owner_db: tuple[str, Database]) ->
 
     # Verify real child task & run rows exist with parent_task_id linked.
     with db.tx(tenant=scope.tenant_id) as conn:
-        t_row = conn.execute("SELECT parent_task_id, active_run_id FROM agent.tasks WHERE id=%s", (child_task_id,)).fetchone()
+        t_row = conn.execute(
+            "SELECT parent_task_id, active_run_id FROM agent.tasks WHERE id=%s", (child_task_id,)
+        ).fetchone()
         assert t_row is not None
         assert t_row["parent_task_id"] == parent["taskId"]
         assert t_row["active_run_id"] == child_run_id
@@ -249,11 +251,17 @@ def test_r5_persistent_delegation_store_pg(pg_owner_db: tuple[str, Database]) ->
         workspace_id=scope.workspace_id,
         parent_task_id=parent["taskId"],
         parent_run_id=parent["runId"],
-        spec=SubagentSpec("child-ctrl", "analyst", "check control", frozenset({"search"}), depth=1, budget_micro_usd=200),
+        spec=SubagentSpec(
+            "child-ctrl", "analyst", "check control", frozenset({"search"}), depth=1, budget_micro_usd=200
+        ),
     )
-    paused = store.propagate_control_to_children(db, tenant_id=scope.tenant_id, parent_task_id=parent["taskId"], action="pause")
+    paused = store.propagate_control_to_children(
+        db, tenant_id=scope.tenant_id, parent_task_id=parent["taskId"], action="pause"
+    )
     assert len(paused) == 2 and all(r["status"] == "paused" for r in paused)
-    resumed = store.propagate_control_to_children(db, tenant_id=scope.tenant_id, parent_task_id=parent["taskId"], action="resume")
+    resumed = store.propagate_control_to_children(
+        db, tenant_id=scope.tenant_id, parent_task_id=parent["taskId"], action="resume"
+    )
     assert len(resumed) == 2 and all(r["status"] == "running" for r in resumed)
 
     # Settle child-1 with actual spend 200 (releases 400 unused reservation).
@@ -272,7 +280,9 @@ def test_r5_persistent_delegation_store_pg(pg_owner_db: tuple[str, Database]) ->
     assert settled["released_micro_usd"] == 400
 
     # Cancel remaining active child (child-ctrl).
-    cancelled = store.propagate_control_to_children(db, tenant_id=scope.tenant_id, parent_task_id=parent["taskId"], action="cancel")
+    cancelled = store.propagate_control_to_children(
+        db, tenant_id=scope.tenant_id, parent_task_id=parent["taskId"], action="cancel"
+    )
     assert [r["id"] for r in cancelled] == [c2_deleg]
     with db.tx(tenant=scope.tenant_id) as conn:
         r_row = conn.execute("SELECT status_code, cancel_requested FROM agent.runs WHERE id=%s", (c2_run,)).fetchone()
@@ -302,7 +312,9 @@ async def test_r6_effect_receipts_timeout_validation_and_durable_store(pg_owner_
     fail_s2_once = {"flag": True}
     steps = [
         PipelineStep("s1", "sandbox_exec", {"cmd": "step1"}, max_retries=0, idempotency_key="idem-s1"),
-        PipelineStep("s2", "sandbox_exec", {"cmd": "step2"}, depends_on=("s1",), max_retries=0, idempotency_key="idem-s2"),
+        PipelineStep(
+            "s2", "sandbox_exec", {"cmd": "step2"}, depends_on=("s1",), max_retries=0, idempotency_key="idem-s2"
+        ),
     ]
 
     async def _auth(sid: str, tool: str, args: dict[str, Any]) -> bool:
@@ -474,7 +486,9 @@ def test_r11_capability_provenance_and_strict_verification() -> None:
     assert is_capability_verified(oa_cap) is False
 
     ant_cap = AnthropicProvider(Secret("sk-ant"), None, url="http://127.0.0.1:9999/v1/messages").capability("claude")
-    gem_cap = GeminiProvider(Secret("sk-gem"), None, url_template="http://127.0.0.1:9999/v1beta/models/{model}:streamGenerateContent").capability("gemini-2.5-pro")
+    gem_cap = GeminiProvider(
+        Secret("sk-gem"), None, url_template="http://127.0.0.1:9999/v1beta/models/{model}:streamGenerateContent"
+    ).capability("gemini-2.5-pro")
     assert ant_cap.source == "static_default" and gem_cap.source == "static_default"
 
     summary = capability_provenance_summary(

@@ -345,7 +345,6 @@ def _lock_owned(c: psycopg.Connection[Row], s: Scope, task_id: str) -> tuple[Row
     return task, run
 
 
-
 def parse_if_match_revision(if_match: str | None) -> int | None:
     """Parse HTTP If-Match header ('3', '"3"', 'W/"3"') into an integer revision."""
     if not if_match:
@@ -442,11 +441,15 @@ def _persist_task_goal_spec(
         return
     spec = goal_spec or {}
     objective = str(spec.get("objective") or goal_text).strip() or goal_text
-    hard_constraints = [str(x).strip() for x in (spec.get("hard_constraints") or spec.get("constraints") or []) if str(x).strip()]
+    hard_constraints = [
+        str(x).strip() for x in (spec.get("hard_constraints") or spec.get("constraints") or []) if str(x).strip()
+    ]
     soft_preferences = [str(x).strip() for x in (spec.get("soft_preferences") or []) if str(x).strip()]
     acceptance_criteria = [str(x).strip() for x in (spec.get("acceptance_criteria") or []) if str(x).strip()]
     allowed_tools = sorted({str(x).strip() for x in (spec.get("allowed_tools") or []) if str(x).strip()})
-    forbidden_actions = sorted({str(x).strip() for x in (spec.get("forbidden_actions") or spec.get("forbidden_tools") or []) if str(x).strip()})
+    forbidden_actions = sorted(
+        {str(x).strip() for x in (spec.get("forbidden_actions") or spec.get("forbidden_tools") or []) if str(x).strip()}
+    )
     required_approvals = [str(x).strip() for x in (spec.get("required_approvals") or []) if str(x).strip()]
     evidence_requirements = [str(x).strip() for x in (spec.get("evidence_requirements") or []) if str(x).strip()]
     budget_micro_usd = spec.get("budget_micro_usd")
@@ -581,7 +584,9 @@ def _propagate_children_control(
             )
             count += 1
         elif action == "pause":
-            target = "PAUSED" if ch["run_status"] in ("CREATED", "WAITING_APPROVAL", "WAITING_INPUT") else ch["run_status"]
+            target = (
+                "PAUSED" if ch["run_status"] in ("CREATED", "WAITING_APPROVAL", "WAITING_INPUT") else ch["run_status"]
+            )
             c.execute(
                 "UPDATE agent.runs SET pause_requested=true, status_code=%s, record_version=record_version+1, updated_at=now()"
                 " WHERE tenant_id=%s AND id=%s",
@@ -658,19 +663,26 @@ def steer(
     admission (StaleGoal), never silently continued."""
     _require_commands_admission()
     expected_rec_ver = parse_if_match_revision(if_match)
-    req_hash = sha256_hex({
-        "op": "steer",
-        "taskId": task_id,
-        "goal": goal,
-        "expectedGoalRevision": expected_goal_revision,
-        "ifMatch": expected_rec_ver,
-        "goalSpec": goal_spec,
-    })
+    req_hash = sha256_hex(
+        {
+            "op": "steer",
+            "taskId": task_id,
+            "goal": goal,
+            "expectedGoalRevision": expected_goal_revision,
+            "ifMatch": expected_rec_ver,
+            "goalSpec": goal_spec,
+        }
+    )
     with db.tx(tenant=s.tenant_id) as c:
         task, run = _lock_owned(c, s, task_id)
         cached = _lookup_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="steer",
-            target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind="steer",
+            target_id=task_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
         )
         if cached is not None:
             return cached
@@ -759,20 +771,34 @@ def steer(
             event_id=ev,
         )
         _persist_task_goal_spec(
-            c, tenant_id=s.tenant_id, task_id=task_id, goal_revision=rev,
-            owner_user_id=s.user_id, goal_text=goal, source="steer", goal_spec=goal_spec,
+            c,
+            tenant_id=s.tenant_id,
+            task_id=task_id,
+            goal_revision=rev,
+            owner_user_id=s.user_id,
+            goal_text=goal,
+            source="steer",
+            goal_spec=goal_spec,
         )
         resp = {"taskId": task_id, "goalRevision": str(rev), "recordVersion": str(int(task["record_version"]) + 1)}
         _save_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="steer",
-            target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
-            expected_revision=expected_rec_ver, resulting_revision=int(task["record_version"]) + 1,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind="steer",
+            target_id=task_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
+            expected_revision=expected_rec_ver,
+            resulting_revision=int(task["record_version"]) + 1,
             response=resp,
         )
         return resp
 
 
-def cancel(db: Database, s: Scope, task_id: str, *, idempotency_key: str | None = None, if_match: str | None = None) -> dict[str, str]:
+def cancel(
+    db: Database, s: Scope, task_id: str, *, idempotency_key: str | None = None, if_match: str | None = None
+) -> dict[str, str]:
     """Cancel is terminal for admission immediately (gateways refuse new model/tool work); effects that already
     passed final admission keep their ledger state. With SENDING/UNKNOWN effects the run goes to
     WAITING_RECONCILIATION instead of CANCELLED (01-03)."""
@@ -781,8 +807,13 @@ def cancel(db: Database, s: Scope, task_id: str, *, idempotency_key: str | None 
     with db.tx(tenant=s.tenant_id) as c:
         _task, run = _lock_owned(c, s, task_id)
         cached = _lookup_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="cancel",
-            target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind="cancel",
+            target_id=task_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
         )
         if cached is not None:
             return cached
@@ -791,9 +822,15 @@ def cancel(db: Database, s: Scope, task_id: str, *, idempotency_key: str | None 
         if run["status_code"] in TERMINAL:
             resp = {"taskId": task_id, "state": run["status_code"], "recordVersion": str(_task["record_version"])}
             _save_control_receipt(
-                c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="cancel",
-                target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
-                expected_revision=expected_rec_ver, resulting_revision=int(_task["record_version"]),
+                c,
+                tenant_id=s.tenant_id,
+                actor_user_id=s.user_id,
+                command_kind="cancel",
+                target_id=task_id,
+                idempotency_key=idempotency_key,
+                request_sha256=req_hash,
+                expected_revision=expected_rec_ver,
+                resulting_revision=int(_task["record_version"]),
                 response=resp,
             )
             return resp
@@ -847,22 +884,35 @@ def cancel(db: Database, s: Scope, task_id: str, *, idempotency_key: str | None 
         _propagate_children_control(c, tenant_id=s.tenant_id, parent_task_id=task_id, action="cancel")
         resp = {"taskId": task_id, "state": target, "recordVersion": str(int(_task["record_version"]) + 1)}
         _save_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="cancel",
-            target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
-            expected_revision=expected_rec_ver, resulting_revision=int(_task["record_version"]) + 1,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind="cancel",
+            target_id=task_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
+            expected_revision=expected_rec_ver,
+            resulting_revision=int(_task["record_version"]) + 1,
             response=resp,
         )
         return resp
 
 
-def pause(db: Database, s: Scope, task_id: str, *, idempotency_key: str | None = None, if_match: str | None = None) -> dict[str, str]:
+def pause(
+    db: Database, s: Scope, task_id: str, *, idempotency_key: str | None = None, if_match: str | None = None
+) -> dict[str, str]:
     expected_rec_ver = parse_if_match_revision(if_match)
     req_hash = sha256_hex({"op": "pause", "taskId": task_id, "ifMatch": expected_rec_ver})
     with db.tx(tenant=s.tenant_id) as c:
         _task, run = _lock_owned(c, s, task_id)
         cached = _lookup_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="pause",
-            target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind="pause",
+            target_id=task_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
         )
         if cached is not None:
             return cached
@@ -900,23 +950,36 @@ def pause(db: Database, s: Scope, task_id: str, *, idempotency_key: str | None =
         new_ver = int(_task["record_version"]) + (1 if target == "PAUSED" else 0)
         resp = {"taskId": task_id, "state": target, "recordVersion": str(new_ver)}
         _save_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="pause",
-            target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
-            expected_revision=expected_rec_ver, resulting_revision=new_ver,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind="pause",
+            target_id=task_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
+            expected_revision=expected_rec_ver,
+            resulting_revision=new_ver,
             response=resp,
         )
         return resp
 
 
-def resume(db: Database, s: Scope, task_id: str, *, idempotency_key: str | None = None, if_match: str | None = None) -> dict[str, str]:
+def resume(
+    db: Database, s: Scope, task_id: str, *, idempotency_key: str | None = None, if_match: str | None = None
+) -> dict[str, str]:
     _require_commands_admission()
     expected_rec_ver = parse_if_match_revision(if_match)
     req_hash = sha256_hex({"op": "resume", "taskId": task_id, "ifMatch": expected_rec_ver})
     with db.tx(tenant=s.tenant_id) as c:
         task, run = _lock_owned(c, s, task_id)
         cached = _lookup_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="resume",
-            target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind="resume",
+            target_id=task_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
         )
         if cached is not None:
             return cached
@@ -951,12 +1014,20 @@ def resume(db: Database, s: Scope, task_id: str, *, idempotency_key: str | None 
             dedupe_key=f"run:{run['id']}:resume:{run['record_version']}",
             event_id=ev,
         )
-        _propagate_children_control(c, tenant_id=s.tenant_id, parent_task_id=task_id, action="resume", actor=s.actor, owner_user_id=s.user_id)
+        _propagate_children_control(
+            c, tenant_id=s.tenant_id, parent_task_id=task_id, action="resume", actor=s.actor, owner_user_id=s.user_id
+        )
         resp = {"taskId": task_id, "state": run["status_code"], "recordVersion": str(task["record_version"])}
         _save_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind="resume",
-            target_id=task_id, idempotency_key=idempotency_key, request_sha256=req_hash,
-            expected_revision=expected_rec_ver, resulting_revision=int(task["record_version"]),
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind="resume",
+            target_id=task_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
+            expected_revision=expected_rec_ver,
+            resulting_revision=int(task["record_version"]),
             response=resp,
         )
         return resp
@@ -983,7 +1054,15 @@ def decide_approval(
     if if_match_ver is not None and if_match_ver != expected_record_version:
         raise CommandError("PRECONDITION_FAILED", 412)
     cmd_kind = "approve" if decision == "APPROVED" else "reject"
-    req_hash = sha256_hex({"op": cmd_kind, "approvalId": approval_id, "decision": decision, "requestSha256": request_sha256, "expectedRecordVersion": expected_record_version})
+    req_hash = sha256_hex(
+        {
+            "op": cmd_kind,
+            "approvalId": approval_id,
+            "decision": decision,
+            "requestSha256": request_sha256,
+            "expectedRecordVersion": expected_record_version,
+        }
+    )
     with db.tx(tenant=s.tenant_id) as c:
         a = c.execute(
             "SELECT a.*, a.expires_at < now() AS expired, t.goal_revision AS task_goal FROM agent.approval_records a"
@@ -994,8 +1073,13 @@ def decide_approval(
         if a is None:
             raise CommandError("NOT_FOUND", 404)
         cached = _lookup_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind=cmd_kind,
-            target_id=approval_id, idempotency_key=idempotency_key, request_sha256=req_hash,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind=cmd_kind,
+            target_id=approval_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
         )
         if cached is not None:
             return cached
@@ -1050,9 +1134,15 @@ def decide_approval(
         )
         resp = {"approvalId": approval_id, "decision": decision, "recordVersion": str(expected_record_version + 1)}
         _save_control_receipt(
-            c, tenant_id=s.tenant_id, actor_user_id=s.user_id, command_kind=cmd_kind,
-            target_id=approval_id, idempotency_key=idempotency_key, request_sha256=req_hash,
-            expected_revision=expected_record_version, resulting_revision=expected_record_version + 1,
+            c,
+            tenant_id=s.tenant_id,
+            actor_user_id=s.user_id,
+            command_kind=cmd_kind,
+            target_id=approval_id,
+            idempotency_key=idempotency_key,
+            request_sha256=req_hash,
+            expected_revision=expected_record_version,
+            resulting_revision=expected_record_version + 1,
             response=resp,
         )
         return resp

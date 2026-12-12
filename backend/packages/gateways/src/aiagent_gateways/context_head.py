@@ -282,7 +282,9 @@ class PostgresHeadPort:
                 ).fetchone()
                 valid_hc = {str(x).strip() for x in (spec_row["hard_constraints_json"] or ())} if spec_row else set()
                 valid_fa = {str(x).strip() for x in (spec_row["forbidden_actions_json"] or ())} if spec_row else set()
-                valid_er = {str(x).strip() for x in (spec_row["evidence_requirements_json"] or ())} if spec_row else set()
+                valid_er = (
+                    {str(x).strip() for x in (spec_row["evidence_requirements_json"] or ())} if spec_row else set()
+                )
                 app_rows = c.execute(
                     "SELECT id FROM agent.approval_records WHERE tenant_id=%s AND run_id=%s",
                     (scope.tenant_id, self.claim.run_id),

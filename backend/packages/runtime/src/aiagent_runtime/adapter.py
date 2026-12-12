@@ -390,7 +390,9 @@ class DeepAgentsRuntime:
             return ""
         lines: list[str] = []
         if goal_spec is not None:
-            hcs = tuple(getattr(goal_spec, "hard_constraints", ()) or ()) or tuple(getattr(goal_spec, "constraints", ()) or ())
+            hcs = tuple(getattr(goal_spec, "hard_constraints", ()) or ()) or tuple(
+                getattr(goal_spec, "constraints", ()) or ()
+            )
             acs = tuple(getattr(goal_spec, "acceptance_criteria", ()) or ())
             fas = tuple(getattr(goal_spec, "forbidden_actions", ()) or ())
             ftools = sorted(getattr(goal_spec, "forbidden_tools", frozenset()) or ())
@@ -402,7 +404,9 @@ class DeepAgentsRuntime:
             if hcs or acs or fas or ftools or atools or approvals or reqs or deadline or budget is not None:
                 lines.append("<authoritative_goal_constraints>")
                 if hcs:
-                    lines.append("Hard Constraints (MUST NOT be weakened or dropped): " + "; ".join(str(x) for x in hcs))
+                    lines.append(
+                        "Hard Constraints (MUST NOT be weakened or dropped): " + "; ".join(str(x) for x in hcs)
+                    )
                 if fas:
                     lines.append("Forbidden Actions (MUST NOT perform): " + "; ".join(str(x) for x in fas))
                 if ftools:

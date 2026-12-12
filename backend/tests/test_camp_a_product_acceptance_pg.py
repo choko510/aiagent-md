@@ -124,9 +124,7 @@ def _create_task_and_claim(
     return task_id, run_id, claim
 
 
-def test_r13_01_and_02_goal_plan_persistence_and_hard_constraint_authority(
-    pg: PgEnv, dbs: dict[str, Database]
-) -> None:
+def test_r13_01_and_02_goal_plan_persistence_and_hard_constraint_authority(pg: PgEnv, dbs: dict[str, Database]) -> None:
     """R13-01 & R13-02: Structured GoalSpec & ExecutionPlan persist in PG; trivial chat skips planner;
     hard constraints are append-only in PG and cannot be weakened on replan."""
     t = admin.provision_tenant(pg.owner)
@@ -308,7 +306,9 @@ def test_r13_06_and_13_sandbox_pipeline_mid_failure_resume_no_duplicate_side_eff
 
     steps = [
         PipelineStep(step_id="step1", tool_name="sandbox_exec", args={"cmd": "build"}, max_retries=0),
-        PipelineStep(step_id="step2", tool_name="sandbox_exec", args={"cmd": "test"}, depends_on=("step1",), max_retries=0),
+        PipelineStep(
+            step_id="step2", tool_name="sandbox_exec", args={"cmd": "test"}, depends_on=("step1",), max_retries=0
+        ),
     ]
     store = DurablePipelineStore()
 
@@ -347,9 +347,7 @@ def test_r13_06_and_13_sandbox_pipeline_mid_failure_resume_no_duplicate_side_eff
     assert executions == ["step1", "step2", "step2"]
 
 
-def test_r13_07_verifier_rejects_false_llm_success_in_worker_finish(
-    pg: PgEnv, dbs: dict[str, Database]
-) -> None:
+def test_r13_07_verifier_rejects_false_llm_success_in_worker_finish(pg: PgEnv, dbs: dict[str, Database]) -> None:
     """R13-07: RuntimeWorker._finish runs independent ResultVerifier and rejects false LLM success."""
     t = admin.provision_tenant(pg.owner)
     task_id, run_id, claim = _create_task_and_claim(
@@ -567,7 +565,10 @@ def test_r13_14_resource_admission_loop_guard_registry_and_router_capability() -
     assert guard.evaluate_tool_call("search", {"query": "same"}).action != LoopGuardAction.ALLOW
     # Legitimate monitoring tool is not tripped on identical polling calls
     for _ in range(4):
-        assert guard.evaluate_tool_call("monitor_status", {"id": "job-1"}, is_external_wait=True).action == LoopGuardAction.ALLOW
+        assert (
+            guard.evaluate_tool_call("monitor_status", {"id": "job-1"}, is_external_wait=True).action
+            == LoopGuardAction.ALLOW
+        )
 
     # R10 ToolRegistry integrates TOOLS/PROFILE_TOOLS and supports dynamic CAMP-D/G manifest registration + revocation
     from aiagent_domain.tools import reset_tool_registry
@@ -584,7 +585,9 @@ def test_r13_14_resource_admission_loop_guard_registry_and_router_capability() -
             risk_class="read",
             approval_required=False,
             executor="search_gateway",
-            provider=ToolProviderIdentity(provider_id="camp-d", kind="first_party", version="1.0.0", owner_campaign="CAMP-D"),
+            provider=ToolProviderIdentity(
+                provider_id="camp-d", kind="first_party", version="1.0.0", owner_campaign="CAMP-D"
+            ),
         )
         reg.register(manifest)
         assert reg.resolve("camp_d.live_search") is not None
@@ -681,7 +684,9 @@ def test_r13_15_privacy_lifecycle_and_rls_on_new_runtime_tables(
     # Populate all 5 remaining 0072 tables for Tenant A
     gs_a = load_goal_spec(dbs["runtime"], ta["tenantId"], task_a, 1)
     assert gs_a is not None
-    save_execution_plan(dbs["runtime"], ta["tenantId"], task_a, run_a, 1, ExecutionPlan.build_initial_plan(gs_a), replan_reason="r15")
+    save_execution_plan(
+        dbs["runtime"], ta["tenantId"], task_a, run_a, 1, ExecutionPlan.build_initial_plan(gs_a), replan_reason="r15"
+    )
     persist_verification_report(
         dbs["runtime"],
         ta["tenantId"],
@@ -697,7 +702,14 @@ def test_r13_15_privacy_lifecycle_and_rls_on_new_runtime_tables(
         workspace_id=ta["workspaceId"],
         parent_task_id=task_a,
         parent_run_id=run_a,
-        spec=SubagentSpec(subagent_id="r15-sub", role="researcher", objective="sub", allowed_tools=frozenset({"search"}), depth=1, budget_micro_usd=10),
+        spec=SubagentSpec(
+            subagent_id="r15-sub",
+            role="researcher",
+            objective="sub",
+            allowed_tools=frozenset({"search"}),
+            depth=1,
+            budget_micro_usd=10,
+        ),
     )
     DurablePipelineStore().save_checkpoint(
         dbs["runtime"],
@@ -709,7 +721,9 @@ def test_r13_15_privacy_lifecycle_and_rls_on_new_runtime_tables(
         checkpoint=PipelineCheckpoint(pipeline_id="r15-pipe", completed_outputs={"s1": {"ok": True}}),
         status="succeeded",
     )
-    commands.pause(dbs["api"], Scope(ta["tenantId"], ta["userId"], ta["workspaceId"]), task_a, idempotency_key="r15-pause")
+    commands.pause(
+        dbs["api"], Scope(ta["tenantId"], ta["userId"], ta["workspaceId"]), task_a, idempotency_key="r15-pause"
+    )
 
     # Cross-tenant isolation check via least-privilege runtime/api roles on ALL 6 tables
     for tbl in (
@@ -740,6 +754,7 @@ def test_r13_15_privacy_lifecycle_and_rls_on_new_runtime_tables(
     assert export_files, "Expected DSAR export artifact file"
     found_kinds: set[str] = set()
     raw_texts: list[str] = []
+
     def _collect_kinds(obj: Any) -> None:
         if isinstance(obj, dict):
             if "record_kind" in obj:
@@ -786,9 +801,7 @@ def test_r13_15_privacy_lifecycle_and_rls_on_new_runtime_tables(
     assert all(secret_tok not in txt for txt in raw_texts), "Raw secret leaked into DSAR export!"
 
 
-def test_r13_product_worker_handle_job_budget_guard_and_compaction_anchors(
-    pg: PgEnv, dbs: dict[str, Database]
-) -> None:
+def test_r13_product_worker_handle_job_budget_guard_and_compaction_anchors(pg: PgEnv, dbs: dict[str, Database]) -> None:
     """End-to-end RuntimeWorker._handle_job (trivial chat 0 plans, real DB BudgetGuardMiddleware, and PG compaction anchors)."""
     from aiagent_core import queue as qmod
     from aiagent_core.relay import OutboxRelay
@@ -869,7 +882,15 @@ def test_r13_product_worker_handle_job_budget_guard_and_compaction_anchors(
         run_row = c.execute("SELECT * FROM agent.runs WHERE id=%s", (budgeted["runId"],)).fetchone()
         assert run_row is not None
         from aiagent_context.models import Anchor, AnchorKind
-        anchors = gw._build_structured_compaction_anchors_tx(c, claim=claim_stub, run=dict(run_row), goal_text="Run budgeted research", Anchor=Anchor, AnchorKind=AnchorKind)
+
+        anchors = gw._build_structured_compaction_anchors_tx(
+            c,
+            claim=claim_stub,
+            run=dict(run_row),
+            goal_text="Run budgeted research",
+            Anchor=Anchor,
+            AnchorKind=AnchorKind,
+        )
     refs = [a.source_ref for a in anchors]
     assert refs[0] == "goal:1"
     assert any(r.startswith("hard_constraint:") for r in refs)

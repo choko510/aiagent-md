@@ -943,7 +943,11 @@ def _format_immutable_runtime_state(rc: RunCtx) -> str:
     plan = rc.execution_plan
     if plan is not None:
         steps = getattr(plan, "steps", {}) or {}
-        pending = [f"{sid}({st.status.value})" for sid, st in steps.items() if st.status.value in ("pending", "running", "failed")]
+        pending = [
+            f"{sid}({st.status.value})"
+            for sid, st in steps.items()
+            if st.status.value in ("pending", "running", "failed")
+        ]
         if pending:
             parts.append("Active/Pending Plan Steps: " + ", ".join(pending[:16]))
         notes = getattr(plan, "steer_notes", []) or []
@@ -979,7 +983,12 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
                 spent_micro_usd=rc.spent_micro_usd,
                 budget_micro_usd=rc.budget_micro_usd,
                 allowed_tools=rc.allowed_tools,
-                forbidden_tools=(frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ()) | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())) if rc.goal_spec is not None else frozenset(),
+                forbidden_tools=(
+                    frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
+                    | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
+                )
+                if rc.goal_spec is not None
+                else frozenset(),
                 model_name=rc.model,
             )
             dec = await rc.middleware_chain.run(mw_ctx)
@@ -1005,7 +1014,12 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
                 spent_micro_usd=rc.spent_micro_usd,
                 budget_micro_usd=rc.budget_micro_usd,
                 allowed_tools=rc.allowed_tools,
-                forbidden_tools=(frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ()) | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())) if rc.goal_spec is not None else frozenset(),
+                forbidden_tools=(
+                    frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
+                    | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
+                )
+                if rc.goal_spec is not None
+                else frozenset(),
                 model_name=rc.model,
             )
             dec = await rc.middleware_chain.run(mw_ctx)
@@ -1015,9 +1029,7 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
         if rc.loop_guard is not None and tool_name:
             from .planner import LoopGuardAction
 
-            verdict = rc.loop_guard.evaluate_tool_call(
-                tool_name, tool_args, is_external_wait=is_external_wait
-            )
+            verdict = rc.loop_guard.evaluate_tool_call(tool_name, tool_args, is_external_wait=is_external_wait)
             if verdict.action == LoopGuardAction.SAFE_STOP:
                 raise GatewayRejected("EXPLORATION_LOOP_SAFE_STOP")
         result = await handler(request)
@@ -1030,9 +1042,7 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
                 from aiagent_domain import sha256_hex
 
                 digest = sha256_hex(txt)[:16]
-            prog_verdict = rc.loop_guard.observe_evidence_digest(
-                digest, 0, is_external_wait=is_external_wait
-            )
+            prog_verdict = rc.loop_guard.observe_evidence_digest(digest, 0, is_external_wait=is_external_wait)
             if prog_verdict.action == LoopGuardAction.SAFE_STOP:
                 raise GatewayRejected("EXPLORATION_LOOP_SAFE_STOP")
         if rc.middleware_chain is not None:
@@ -1072,9 +1082,7 @@ def _summarizer(stream: str) -> Callable[[list[BaseMessage]], Any]:
             "Summarize the conversation concisely. Do NOT drop or alter any objective, "
             "hard constraint, forbidden action, approval, budget, or steer instruction."
         )
-        resp = await call_model(
-            rc, "summarize" if stream == "main" else stream, sys_msg, to_neutral(messages), []
-        )
+        resp = await call_model(rc, "summarize" if stream == "main" else stream, sys_msg, to_neutral(messages), [])
         summary = str(resp.get("content", ""))
         if state_block and "<immutable_runtime_state>" not in summary:
             return f"{state_block}\n\n{summary}".strip()

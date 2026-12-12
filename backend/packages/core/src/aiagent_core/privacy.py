@@ -2304,9 +2304,10 @@ class PrivacyService:
                 (tenant_id, tid_chunk),
                 batch_size=batch_size,
             ):
-                yield "task_goal_revisions", [
-                    {"record_kind": "task_goal_spec", **_scrub_secrets(dict(r))} for r in page
-                ]
+                yield (
+                    "task_goal_revisions",
+                    [{"record_kind": "task_goal_spec", **_scrub_secrets(dict(r))} for r in page],
+                )
 
             for tbl_sql, kind in (
                 (
