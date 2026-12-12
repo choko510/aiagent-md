@@ -807,6 +807,12 @@ def test_r16_05_e2e_agent_task_to_tool_gateway_to_isolated_parser_to_canonical_e
     monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST", meta["runtime_config_digest"])
     monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_ATTESTATION", json.dumps(signed_att))
 
+    # Verify production profile accepts live-bound attested SubprocessJailParserExecutor
+    assert jail.is_trusted_isolated_executor is True
+    # R17-06 forbids non-atomic Strategy B (InMemoryStore) in production; use test profile for InMemoryStore execution
+    # while keeping full attested isolation bindings active.
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+
     store = InMemoryStore()
     blobs = QuarantineBlobStore(tmp_path / "blobs", max_file_bytes=MmiLimits().max_file_bytes)
     evidence_store = CanonicalEvidenceStore(profile="test")
@@ -947,22 +953,30 @@ def test_r16_c001_plain_subprocess_workers_report_honest_posture_and_not_self_tr
     assert ok_bad is False
     assert "non_isolated_executor_rejected" in reasons_bad
 
-    # With verified signed attestation + bindings in env, is_trusted_isolated_executor becomes True
+    # With verified signed attestation + matching live worker bindings, is_trusted_isolated_executor becomes True
+    # (while mismatched default jail_exec stays False per R17-04 live binding enforcement).
     key_file = tmp_path / "att.key"
     key_file.write_bytes(_HMAC_KEY)
-    att_parser = _make_signed_att(
+    attested_jail = SubprocessJailParserExecutor(
+        strict_linux=True,
         worker_identity="parser-worker-attested",
         deployment_identity="deploy-prod-01",
-        runtime_config_digest=jail_exec.runtime_config_digest(),
+    )
+    att_parser = _make_signed_att(
+        worker_identity=attested_jail.worker_identity,
+        deployment_identity=attested_jail.deployment_identity,
+        runtime_config_digest=attested_jail.runtime_config_digest(),
+        worker_endpoint=attested_jail.worker_endpoint,
     )
     monkeypatch.setenv("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", str(key_file))
     monkeypatch.setenv("AIAGENT_DEPLOYMENT_IDENTITY", "deploy-prod-01")
     monkeypatch.setenv("AIAGENT_MULTIMODAL_ISOLATED_PARSER", "1")
-    monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY", "parser-worker-attested")
-    monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST", jail_exec.runtime_config_digest())
+    monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_WORKER_IDENTITY", attested_jail.worker_identity)
+    monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_RUNTIME_CONFIG_DIGEST", attested_jail.runtime_config_digest())
     monkeypatch.setenv("AIAGENT_MULTIMODAL_PARSER_ATTESTATION", json.dumps(att_parser))
-    assert jail_exec.is_trusted_isolated_executor is True
-    assert jail_exec.attestation_binding_metadata()["isolation_mode"] == jail_exec.isolation_label
+    assert jail_exec.is_trusted_isolated_executor is False
+    assert attested_jail.is_trusted_isolated_executor is True
+    assert attested_jail.attestation_binding_metadata()["isolation_mode"] == attested_jail.isolation_label
 
 
 def test_r16_c002_missing_bindings_and_cross_subsystem_identity_reuse_fail_closed(
