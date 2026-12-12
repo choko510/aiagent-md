@@ -925,11 +925,7 @@ class ModelGateway:
             if has_subagent_tbl is not None and has_subagent_tbl.get("tbl") is not None:
                 c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (req.claim.tenant_id,))
                 child_rows = c.execute(
-                    "SELECT COALESCE(SUM("
-                    " CASE WHEN status IN ('queued', 'running', 'paused')"
-                    " THEN GREATEST(reserved_micro_usd, spent_micro_usd)"
-                    " ELSE spent_micro_usd END"
-                    "), 0)::bigint AS child_cost"
+                    "SELECT COALESCE(SUM(GREATEST(reserved_micro_usd, spent_micro_usd)), 0)::bigint AS child_cost"
                     " FROM agent.subagent_delegations"
                     " WHERE tenant_id=%s AND parent_run_id=%s",
                     (req.claim.tenant_id, req.claim.run_id),
@@ -1056,6 +1052,11 @@ class ModelGateway:
                             c, req.claim, str(task["workspace_id"]), cap_tool
                         ):
                             surface.add(cap_tool)
+                    if "run_sandbox_pipeline" in req.tools:
+                        from aiagent_domain.tools import get_tool_registry
+
+                        if get_tool_registry().resolve("run_sandbox_pipeline", include_revoked=False) is not None:
+                            surface.add("run_sandbox_pipeline")
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"

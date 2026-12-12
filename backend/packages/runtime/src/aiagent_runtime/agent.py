@@ -91,6 +91,14 @@ class AwaitingApproval(Exception):
         self.approval_id, self.tool_call_id = approval_id, tool_call_id
 
 
+class AwaitingSubagent(Exception):
+    """Raised when the parent run has spawned durable child run(s) and must release its worker slot until settlement (R17-01)."""
+
+    def __init__(self, delegation_ids: list[str]) -> None:
+        super().__init__(",".join(delegation_ids))
+        self.delegation_ids = list(delegation_ids)
+
+
 class UnknownEffect(Exception):
     pass
 
@@ -140,6 +148,7 @@ class RunCtx:
     spent_micro_usd: int = 0
     allowed_tools: frozenset[str] | None = None
     refresh_live_state: Callable[[], dict[str, Any]] | None = None
+    db: Any = None
 
 
 def run_ctx(config: RunnableConfig | None = None) -> RunCtx:
@@ -301,8 +310,18 @@ class GatewayChatModel(BaseChatModel):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
+        from aiagent_domain.tools import get_tool_registry
+
         rc = run_ctx()
+        reg = get_tool_registry()
         names = sorted(t["function"]["name"] for t in kwargs.get("tools", []))
+        if rc.allowed_tools is not None:
+            names = [n for n in names if n in rc.allowed_tools]
+        names = [
+            n
+            for n in names
+            if reg.resolve(n, include_revoked=True) is None or reg.resolve(n, include_revoked=False) is not None
+        ]
         system = "\n".join(m.text for m in messages if isinstance(m, SystemMessage))
         use = rc.context
         if self.gw_stream == "main" and use is not None and not use.consumed:
@@ -476,18 +495,39 @@ async def ingest_file_readonly(
     artifactId: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
     config: RunnableConfig,
+    action: str | None = None,
     question: str | None = None,
     query: str | None = None,
     limit: int | None = None,
+    pageRange: str | None = None,
+    pageStart: int | None = None,
+    pageEnd: int | None = None,
+    sectionIndex: int | None = None,
+    sectionLabel: str | None = None,
+    chunkOffset: int | None = None,
+    chunkLimit: int | None = None,
+    maxChars: int | None = None,
+    allowLocalOcr: bool | None = None,
 ) -> str:
     """Query or answer questions against an owner-uploaded, quarantine-admitted, verified document artifact (untrusted data only)."""
     args: dict[str, Any] = {"artifactId": artifactId}
-    if question is not None:
-        args["question"] = question
-    if query is not None:
-        args["query"] = query
-    if limit is not None:
-        args["limit"] = limit
+    for k, v in (
+        ("action", action),
+        ("question", question),
+        ("query", query),
+        ("limit", limit),
+        ("pageRange", pageRange),
+        ("pageStart", pageStart),
+        ("pageEnd", pageEnd),
+        ("sectionIndex", sectionIndex),
+        ("sectionLabel", sectionLabel),
+        ("chunkOffset", chunkOffset),
+        ("chunkLimit", chunkLimit),
+        ("maxChars", maxChars),
+        ("allowLocalOcr", allowLocalOcr),
+    ):
+        if v is not None:
+            args[k] = v
     return await gateway_tool(run_ctx(config), tool_call_id, "ingest_file_readonly", args)
 
 
@@ -713,8 +753,130 @@ async def dev_github_pr(
     )
 
 
+@tool
+async def run_sandbox_pipeline(
+    pipeline_id: str,
+    steps: list[dict[str, Any]],
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+) -> str:
+    """Execute a typed multi-step DAG sandbox tool pipeline through Tool Gateway with durable checkpoints and effect receipts (R17-02)."""
+    from aiagent_domain import canonical_json, sha256_hex
+
+    from .pipelines import (
+        PipelineControlAbort,
+        PipelineDefinitionMismatchError,
+        PipelineError,
+        PipelineFenceError,
+        PipelineStep,
+        execute_tool_gateway_pipeline,
+    )
+
+    rc = run_ctx(config)
+    if rc.db is None:
+        raise GatewayRejected("PIPELINE_DB_UNAVAILABLE")
+
+    parsed_steps: list[PipelineStep] = []
+    for raw in steps:
+        if not isinstance(raw, dict):
+            raise GatewayRejected("PIPELINE_INVALID_STEP")
+        sid = str(raw.get("step_id") or "").strip()
+        tname = str(raw.get("tool_name") or "").strip()
+        sargs = raw.get("args")
+        if not sid or not tname or not isinstance(sargs, dict):
+            raise GatewayRejected("PIPELINE_INVALID_STEP")
+        deps = tuple(str(d) for d in (raw.get("depends_on") or ()) if str(d).strip())
+        parsed_steps.append(
+            PipelineStep(
+                step_id=sid,
+                tool_name=tname,
+                args=dict(sargs),
+                depends_on=deps,
+                max_retries=int(raw.get("max_retries", 0)),
+                idempotency_key=str(raw["idempotency_key"]) if raw.get("idempotency_key") else None,
+                timeout_s=float(raw["timeout_s"]) if raw.get("timeout_s") is not None else None,
+            )
+        )
+
+    forbidden_tools: frozenset[str] = (
+        (
+            frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
+            | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
+        )
+        if rc.goal_spec is not None
+        else frozenset()
+    )
+
+    async def _gw_submit(step_tool: str, step_args: dict[str, Any], idem_key: str) -> dict[str, Any]:
+        tag = sha256_hex(f"{pipeline_id}:{idem_key}")[:24]
+        try:
+            return await submit_tool(rc, f"{tool_call_id}__pipe__{tag}", step_tool, step_args)
+        except GatewayRejected as exc:
+            raise PipelineControlAbort(exc.code) from exc
+
+    while True:
+        try:
+            res = await execute_tool_gateway_pipeline(
+                db=rc.db,
+                tenant_id=rc.claim.tenant_id,
+                task_id=rc.claim.task_id,
+                run_id=rc.claim.run_id,
+                pipeline_id=pipeline_id,
+                steps=parsed_steps,
+                tool_gateway_submit=_gw_submit,
+                allowed_tools=rc.allowed_tools,
+                forbidden_tools=forbidden_tools,
+                expected_lease_epoch=rc.claim.lease_epoch,
+                expected_goal_revision=rc.claim.goal_revision,
+                expected_restore_incarnation=rc.claim.restore_incarnation,
+                require_registered_tools=True,
+            )
+        except PipelineControlAbort as exc:
+            raise GatewayRejected(exc.code) from None
+        except PipelineFenceError:
+            raise GatewayRejected("FENCED") from None
+        except PipelineDefinitionMismatchError as exc:
+            return canonical_json(
+                {
+                    "status": "FAILED",
+                    "pipeline_id": pipeline_id,
+                    "error": f"PIPELINE_DEFINITION_MISMATCH: {exc}",
+                }
+            )
+        except PipelineError as exc:
+            return canonical_json({"status": "FAILED", "pipeline_id": pipeline_id, "error": str(exc)})
+
+        if res.awaiting_approval:
+            interrupt(
+                {
+                    "approval_id": res.approval_id,
+                    "tool_call_id": tool_call_id,
+                    "pipeline_id": pipeline_id,
+                    "step_id": res.failed_step_id,
+                }
+            )
+            continue
+        if res.unknown_effect:
+            raise UnknownEffect(f"{tool_call_id}:{res.failed_step_id or pipeline_id}")
+        if res.cancelled:
+            raise GatewayRejected("CANCELLED")
+        return canonical_json(
+            {
+                "status": "DONE" if res.succeeded else "FAILED",
+                "pipeline_id": res.pipeline_id,
+                "succeeded": res.succeeded,
+                "outputs": res.outputs,
+                "artifact_refs": res.artifact_refs,
+                "effect_receipts": res.effect_receipts,
+                "failed_step_id": res.failed_step_id,
+                "error": res.error,
+            }
+        )
+
+
 STUBS = {
     "search": search,
+    "run_sandbox_pipeline": run_sandbox_pipeline,
     "http_fetch": http_fetch,
     "send_message": send_message,
     "sandbox_exec": sandbox_exec,
@@ -824,9 +986,45 @@ def format_connector_catalog(connectors: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def make_tools(profile: str) -> list[Any]:
-    """Only the registry allowlist of the profile; a registry tool without a stub is a build error."""
-    return [STUBS[k] for k in PROFILE_TOOLS.get(profile, ())]
+def make_tools(profile: str, *, registry: Any = None) -> list[Any]:
+    """Build LangChain tools from the canonical ToolRegistry for `profile`, respecting revocations and dynamic manifests (R17-05)."""
+    from aiagent_domain.tools import get_tool_registry
+
+    reg = registry if registry is not None else get_tool_registry()
+    manifests = reg.discover(profile=profile, include_revoked=False)
+    out: list[Any] = []
+    seen: set[str] = set()
+    # Preserve deterministic ordering for built-in profile tools first
+    for key in PROFILE_TOOLS.get(profile, ()):
+        m = reg.resolve(key, include_revoked=False)
+        if m is None:
+            continue  # revoked in ToolRegistry -> excluded from Agent Tool Surface
+        if key in STUBS:
+            out.append(STUBS[key])
+        else:
+            out.append(
+                _DynamicMcpTool(
+                    name=m.tool_key,
+                    description=(m.description or m.tool_key)[:1024],
+                    args_schema=dict(m.parameters_schema),
+                )
+            )
+        seen.add(key)
+    for m in manifests:
+        if m.tool_key in seen:
+            continue
+        if m.tool_key in STUBS:
+            out.append(STUBS[m.tool_key])
+        else:
+            out.append(
+                _DynamicMcpTool(
+                    name=m.tool_key,
+                    description=(m.description or m.tool_key)[:1024],
+                    args_schema=dict(m.parameters_schema),
+                )
+            )
+        seen.add(m.tool_key)
+    return out
 
 
 _MCP_TOOL_CALL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_mcp_tool_call_id", default="")
@@ -866,6 +1064,186 @@ def make_mcp_tools(mcp_specs: list[dict[str, Any]]) -> list[Any]:
     return out
 
 
+class DurableSubagentMiddleware(AgentMiddleware):
+    """Routes DeepAgents `task(subagent_type='durable' | 'durable:<role>')` calls to PostgreSQL PersistentSubagentDelegationStore (R17-01).
+
+    In-process `researcher` subagent calls pass through untouched so both paths never duplicate execution.
+    """
+
+    def __init__(self, stream: str) -> None:
+        super().__init__()
+        self.stream = stream
+
+    @property
+    def name(self) -> str:
+        return f"DurableSubagentMiddleware[{self.stream}]"
+
+    @staticmethod
+    def _is_durable_task_call(tc: dict[str, Any]) -> bool:
+        if str(tc.get("name") or "") != "task":
+            return False
+        args = tc.get("args") or {}
+        st = str(args.get("subagent_type") or "").strip().lower()
+        return st == "durable" or st.startswith("durable:")
+
+    @staticmethod
+    def _lookup_delegation(db: Any, tenant_id: str, parent_run_id: str, subagent_id: str) -> dict[str, Any] | None:
+        with db.tx(tenant=tenant_id) as conn:
+            row = conn.execute(
+                "SELECT id::text, child_task_id::text, child_run_id::text, status,"
+                " verification_verdict, result_summary, evidence_ids_json, spent_micro_usd, error_message"
+                " FROM agent.subagent_delegations"
+                " WHERE tenant_id = %s AND parent_run_id = %s AND subagent_id = %s",
+                (tenant_id, parent_run_id, subagent_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    @staticmethod
+    def _spawn_one_durable_child(rc: RunCtx, tc: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        """Idempotently spawn (or inspect existing) durable child run for one `task` tool call."""
+        from .subagent import DelegationError, ExecutionMode, PersistentSubagentDelegationStore, SubagentSpec
+
+        tc_id = str(tc.get("id") or "").strip()
+        args = dict(tc.get("args") or {})
+        raw_type = str(args.get("subagent_type") or "durable").strip()
+        role = raw_type.split(":", 1)[1].strip() if ":" in raw_type else "worker"
+        objective = str(args.get("description") or "").strip()
+        if not tc_id or not objective:
+            raise GatewayRejected("DELEGATION_INVALID_ARGS")
+
+        existing = DurableSubagentMiddleware._lookup_delegation(rc.db, rc.claim.tenant_id, rc.claim.run_id, tc_id)
+        if existing is not None:
+            return str(existing["id"]), existing
+
+        # Derive parent workspace & profile from DB
+        with rc.db.tx(tenant=rc.claim.tenant_id) as conn:
+            trow = conn.execute(
+                "SELECT workspace_id::text, profile_code FROM agent.tasks WHERE tenant_id=%s AND id=%s",
+                (rc.claim.tenant_id, rc.claim.task_id),
+            ).fetchone()
+            if trow is None:
+                raise GatewayRejected("DELEGATION_PARENT_NOT_FOUND")
+            workspace_id = str(trow["workspace_id"])
+            profile_code = str(trow["profile_code"] or "default")
+
+        # Strict tool allowlist narrowing: child gets read-only subset of parent's current allowed_tools (never 'task' by default)
+        parent_surface = (
+            rc.allowed_tools if rc.allowed_tools is not None else frozenset(PROFILE_TOOLS.get(profile_code, ()))
+        )
+        forbidden = (
+            (
+                frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
+                | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
+            )
+            if rc.goal_spec is not None
+            else frozenset()
+        )
+        requested_tools = args.get("allowed_tools")
+        if isinstance(requested_tools, list):
+            child_tools = frozenset(str(x) for x in requested_tools if str(x)) & parent_surface
+        else:
+            child_tools = frozenset(t for t in parent_surface if t in TOOLS and TOOLS[t].risk_class == "read")
+        child_tools = child_tools - forbidden - frozenset({"task"})
+
+        # Budget reservation: default to min(remaining/2, 50_000) or explicit child budget
+        coord_limits = getattr(rc.subagent_coordinator, "limits", None)
+        max_depth = int(getattr(coord_limits, "max_depth", 2))
+        max_total_subagents = int(getattr(coord_limits, "max_total_subagents", 8))
+        default_budget = 50_000
+        if rc.budget_micro_usd is not None:
+            remaining = max(0, int(rc.budget_micro_usd) - int(rc.spent_micro_usd))
+            default_budget = min(default_budget, max(0, remaining // 2))
+        raw_budget = args.get("budget_micro_usd")
+        child_budget = int(raw_budget) if isinstance(raw_budget, int) and raw_budget >= 0 else default_budget
+
+        spec = SubagentSpec(
+            subagent_id=tc_id,
+            role=role or "worker",
+            objective=objective,
+            allowed_tools=child_tools,
+            depth=1,
+            budget_micro_usd=child_budget,
+            execution_mode=ExecutionMode.CHILD_RUN,
+        )
+        store = PersistentSubagentDelegationStore()
+        try:
+            _, _, deleg_id = store.spawn_child_task_and_run(
+                rc.db,
+                tenant_id=rc.claim.tenant_id,
+                owner_user_id=rc.claim.owner_user_id,
+                workspace_id=workspace_id,
+                parent_task_id=rc.claim.task_id,
+                parent_run_id=rc.claim.run_id,
+                spec=spec,
+                profile_code=profile_code,
+                max_depth=max_depth,
+                max_total_subagents=max_total_subagents,
+                expected_lease_epoch=rc.claim.lease_epoch,
+                expected_goal_revision=rc.claim.goal_revision,
+                expected_restore_incarnation=rc.claim.restore_incarnation,
+            )
+        except DelegationError as exc:
+            err_l = str(exc).lower()
+            if "budget" in err_l:
+                raise GatewayRejected("BUDGET_EXHAUSTED") from None
+            raise GatewayRejected("DELEGATION_DENIED") from None
+        return deleg_id, None
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        tc = dict(request.tool_call or {})
+        if not self._is_durable_task_call(tc):
+            return await handler(request)
+        if self.stream.startswith("subagent:"):
+            raise GatewayRejected("DELEGATION_DEPTH_DENIED")
+
+        rc = run_ctx(getattr(getattr(request, "runtime", None), "config", None))
+        if rc.db is None:
+            raise GatewayRejected("DELEGATION_DB_UNAVAILABLE")
+
+        from aiagent_domain import canonical_json
+
+        tc_id = str(tc.get("id") or "").strip()
+        # Check if sibling durable task calls exist in the same assistant message so parallel children spawn together
+        sibling_calls: list[dict[str, Any]] = [tc]
+        state_msgs = (getattr(request, "state", None) or {}).get("messages", [])
+        for msg in reversed(state_msgs):
+            if isinstance(msg, AIMessage) and msg.tool_calls:
+                durable_siblings = [dict(c) for c in msg.tool_calls if self._is_durable_task_call(dict(c))]
+                if any(str(c.get("id") or "") == tc_id for c in durable_siblings):
+                    sibling_calls = durable_siblings
+                break
+
+        pending_delegation_ids: list[str] = []
+        current_settled: dict[str, Any] | None = None
+        for call in sibling_calls:
+            deleg_id, existing = self._spawn_one_durable_child(rc, call)
+            if existing is None or str(existing["status"]) in ("queued", "running", "paused"):
+                pending_delegation_ids.append(deleg_id)
+            elif str(call.get("id") or "") == tc_id:
+                current_settled = existing
+
+        if pending_delegation_ids:
+            raise AwaitingSubagent(pending_delegation_ids)
+
+        assert current_settled is not None
+        verdict = str(current_settled.get("verification_verdict") or "INCONCLUSIVE").upper()
+        st = str(current_settled.get("status") or "failed")
+        admitted_ok = st == "completed" and verdict == "VERIFIED"
+        payload = {
+            "status": "DONE" if admitted_ok else "FAILED",
+            "delegation_id": str(current_settled["id"]),
+            "child_task_id": current_settled.get("child_task_id"),
+            "child_run_id": current_settled.get("child_run_id"),
+            "delegation_status": st,
+            "verification_verdict": verdict,
+            "result_summary": current_settled.get("result_summary") or "",
+            "evidence_ids": list(current_settled.get("evidence_ids_json") or []),
+            "spent_micro_usd": int(current_settled.get("spent_micro_usd") or 0),
+            "error": current_settled.get("error_message"),
+        }
+        return ToolMessage(content=canonical_json(payload), tool_call_id=tc_id, name="task")
+
+
 class InternalResultAdmission(AgentMiddleware):
     """Framework-internal tool results (`task`, `read_file`) go to HEAD only via the Tool Gateway's grounded
     ChildResult admission; the framework continues with the *admitted* content (a rejection replaces it)."""
@@ -880,7 +1258,9 @@ class InternalResultAdmission(AgentMiddleware):
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         result = await handler(request)
-        if request.tool_call["name"] in TOOLS or request.tool_call["name"].startswith("mcp_"):
+        if (
+            request.tool_call["name"] in TOOLS and request.tool_call["name"] != "run_sandbox_pipeline"
+        ) or request.tool_call["name"].startswith("mcp_"):
             return result  # gateway tools record their own result
         msgs = (
             [result]
@@ -1035,6 +1415,21 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
         tool_name = str(request.tool_call.get("name") or "")
         tool_call_id = str(request.tool_call.get("id") or "")
         tool_args = dict(request.tool_call.get("args") or {})
+        # R17-05: Enforce ToolRegistry revocation and explicit allowed_tools (including built-ins & empty allowlist)
+        if tool_name:
+            from aiagent_domain.tools import get_tool_registry
+
+            if get_tool_registry().is_revoked(tool_name):
+                raise GatewayRejected("TOOL_REVOKED")
+            if rc.allowed_tools is not None and tool_name not in rc.allowed_tools:
+                raise GatewayRejected("TOOL_NOT_ALLOWED")
+            if rc.goal_spec is not None:
+                forb = frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ()) | frozenset(
+                    getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ()
+                )
+                if tool_name in forb:
+                    raise GatewayRejected("TOOL_FORBIDDEN")
+
         if rc.middleware_chain is not None:
             from .middleware import MiddlewarePhase
 
@@ -1067,13 +1462,15 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
                     tool_call_id=tool_call_id or f"replan_{tool_name}",
                 )
 
-        # R16-02: Bind tool call to executable ExecutionPlan step & enforce DAG dependencies.
+        # R17-03: Strictly bind tool call to executable ExecutionPlan step & enforce DAG dependencies (never swallow binding errors).
         from .planner import PlanValidationError as _PlanValidationError
 
         bound_step = None
         if rc.execution_plan is not None and tool_name:
             try:
-                bound_step = rc.execution_plan.next_step_for_tool(tool_name)
+                bound_step = rc.execution_plan.next_step_for_tool(
+                    tool_name, tool_args=tool_args, tool_call_id=tool_call_id or None
+                )
                 if bound_step is not None:
                     if bound_step.status.value in ("pending", "ready", "waiting_approval", "waiting_input"):
                         rc.execution_plan.mark_running(bound_step.step_id)
@@ -1082,7 +1479,7 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
             except _PlanValidationError:
                 raise GatewayRejected("PLAN_CONSTRAINT_VIOLATION") from None
             except Exception:
-                bound_step = None
+                raise GatewayRejected("PLAN_BINDING_ERROR") from None
 
         spend_before = int(rc.spent_micro_usd)
         result: Any = None
@@ -1092,12 +1489,74 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
         try:
             result = await handler(request)
             if bound_step is not None and rc.execution_plan is not None:
-                txt_summary = getattr(result, "text", None) or getattr(result, "content", None) or ""
-                rc.execution_plan.mark_completed(
-                    bound_step.step_id,
-                    summary=str(txt_summary)[:240] if isinstance(txt_summary, str) else type(result).__name__,
+                import json as _json
+
+                target_msg: Any = result
+                if not isinstance(result, ToolMessage):
+                    upd_msgs = (getattr(result, "update", None) or {}).get("messages", [])
+                    t_msgs = [m for m in upd_msgs if isinstance(m, ToolMessage)]
+                    if t_msgs:
+                        target_msg = t_msgs[-1]
+                txt_summary = getattr(target_msg, "text", None) or getattr(target_msg, "content", None) or ""
+                parsed_status = ""
+                parsed_payload: dict[str, Any] | None = None
+                if isinstance(txt_summary, str) and txt_summary.lstrip().startswith("{"):
+                    try:
+                        maybe = _json.loads(txt_summary)
+                        if isinstance(maybe, dict):
+                            parsed_payload = maybe
+                            parsed_status = str(maybe.get("status") or "").strip().upper()
+                    except ValueError:
+                        parsed_payload = None
+                has_payload_error = (
+                    parsed_payload is not None
+                    and bool(parsed_payload.get("error"))
+                    and parsed_status not in ("DONE", "CONFIRMED", "SUCCEEDED", "OK")
                 )
-                rc.execution_plan.refresh_ready_steps()
+                if (
+                    parsed_status
+                    in (
+                        "FAILED",
+                        "DENIED",
+                        "REJECTED",
+                        "UNKNOWN",
+                        "CANCELLED",
+                        "ERROR",
+                        "EXPIRED",
+                        "STALE_GOAL",
+                        "REVOKED",
+                        "BUDGET_EXHAUSTED",
+                    )
+                    or has_payload_error
+                ):
+                    rc.execution_plan.mark_failed(bound_step.step_id, f"tool_status:{parsed_status or 'ERROR'}")
+                elif parsed_status in ("PENDING_APPROVAL", "AWAITING_APPROVAL"):
+                    rc.execution_plan.mark_waiting_approval(bound_step.step_id)
+                elif parsed_status in ("WAITING_INPUT", "USER_INPUT_REQUIRED"):
+                    rc.execution_plan.mark_waiting_input(bound_step.step_id)
+                elif parsed_status in ("PENDING", "RUNNING", "SENDING", "QUEUED", "IN_PROGRESS"):
+                    pass
+                else:
+                    ev_ids: list[str] = []
+                    if parsed_payload is not None:
+                        art_id = parsed_payload.get("artifactId") or parsed_payload.get("artifact_id")
+                        if isinstance(art_id, str) and art_id:
+                            rc.execution_plan.bind_artifact(bound_step.step_id, art_id)
+                        raw_evs = parsed_payload.get("evidence_ids")
+                        if isinstance(raw_evs, list):
+                            ev_ids = [str(x) for x in raw_evs if str(x)]
+                    rc.execution_plan.mark_completed(
+                        bound_step.step_id,
+                        summary=str(txt_summary)[:240] if isinstance(txt_summary, str) else type(result).__name__,
+                        evidence_ids=ev_ids or None,
+                    )
+                    rc.execution_plan.refresh_ready_steps()
+        except AwaitingSubagent as exc:
+            tool_exc = exc
+            if bound_step is not None and rc.execution_plan is not None:
+                for did in exc.delegation_ids:
+                    rc.execution_plan.bind_subagent(bound_step.step_id, did)
+            raise
         except (AwaitingApproval, GraphInterrupt) as exc:
             tool_exc = exc
             if bound_step is not None and rc.execution_plan is not None:
@@ -1196,6 +1655,7 @@ def build_graph(
     subagents: bool = True,
     extra_tools: list[Any] | None = None,
     extra_system_prompt: str = "",
+    allowed_tools: frozenset[str] | None = None,
 ) -> Any:
     model_profile = {"max_input_tokens": max_input_tokens}
     model = GatewayChatModel(gw_stream="main", profile=model_profile)
@@ -1205,16 +1665,25 @@ def build_graph(
         create_summarization_middleware(model, backend, summarizer=_summarizer("main")),
         RuntimeGovernanceMiddleware("main"),
         InternalResultAdmission("main"),
+        DurableSubagentMiddleware("main"),
     ]
+    from aiagent_domain.tools import get_tool_registry
+
+    _reg = get_tool_registry()
+    allow_task_tool = allowed_tools is None or "task" in allowed_tools
     specs = []
-    if subagents and "search" in PROFILE_TOOLS.get(profile, ()):
+    if subagents and allow_task_tool and "search" in PROFILE_TOOLS.get(profile, ()):
         sub_model = GatewayChatModel(gw_stream="subagent:researcher", profile=model_profile)
         specs.append(
             {
                 "name": "researcher",
                 "description": "Researches facts with read-only search. Cannot send messages or delegate.",
                 "system_prompt": "You research facts using read-only search and report a short answer.",
-                "tools": [t for t in make_tools(profile) if TOOLS[t.name].risk_class == "read"],  # no inheritance
+                "tools": [
+                    t
+                    for t in make_tools(profile)
+                    if ((m := _reg.resolve(t.name, include_revoked=False)) is not None and m.risk_class == "read")
+                ],  # no inheritance; resolved through canonical ToolRegistry
                 "model": sub_model,
                 "middleware": [
                     FilesystemMiddleware(backend=_fs_backend(), tools=["read_file"]),
@@ -1224,7 +1693,14 @@ def build_graph(
                 ],
             }
         )
-    main_tools = make_tools(profile) + list(extra_tools or ())
+    filtered_extra = [
+        t
+        for t in (extra_tools or ())
+        if _reg.resolve(t.name, include_revoked=True) is None or _reg.resolve(t.name, include_revoked=False) is not None
+    ]
+    main_tools = make_tools(profile) + filtered_extra
+    if allowed_tools is not None:
+        main_tools = [t for t in main_tools if t.name in allowed_tools]
     main_prompt = SYSTEM_PROMPT + ("\n\n" + extra_system_prompt if extra_system_prompt else "")
     return create_deep_agent(
         model=model,

@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Any
 
 from aiagent_core.db import Database
-from aiagent_domain import uuid7
+from aiagent_domain import sha256_hex, uuid7
 from psycopg.types.json import Jsonb
 
 
@@ -27,6 +27,37 @@ class UnknownPipelineEffectError(RuntimeError):
 
 class PipelineError(RuntimeError):
     """Raised on invalid pipeline topology, authorization denial, or resource rejection."""
+
+
+class PipelineFenceError(PipelineError):
+    """Raised when RunFence, lease_epoch, goal_revision, or restore_incarnation fails CAS."""
+
+
+class PipelineDefinitionMismatchError(PipelineError):
+    """Raised when an existing pipeline_id checkpoint belongs to a different DAG definition."""
+
+
+class PipelineControlAbort(RuntimeError):
+    """Raised on control-plane rejection (FENCED/CANCELLED/PAUSED/BUDGET/GATEWAY_UNAVAILABLE); never retried."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class PendingPipelineApprovalError(RuntimeError):
+    """Raised when a pipeline step pauses at ToolGateway PENDING_APPROVAL (must never retry)."""
+
+    def __init__(self, approval_id: str, step_id: str) -> None:
+        super().__init__(f"awaiting_approval:{step_id}:{approval_id}")
+        self.approval_id = approval_id
+        self.step_id = step_id
+
+
+_PIPELINE_SUCCESS_STATUSES = frozenset({"DONE", "CONFIRMED", "SUCCEEDED", "COMPLETED", "OK"})
+_TERMINAL_OR_CANCELLED_RUN_STATUSES = frozenset(
+    {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "CANCELLING", "EXPIRED", "BUDGET_EXHAUSTED"}
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +78,7 @@ class PipelineCheckpoint:
     artifact_refs: dict[str, str] = field(default_factory=dict)
     attempts: dict[str, int] = field(default_factory=dict)
     effect_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    definition_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -59,6 +91,9 @@ class PipelineResult:
     failed_step_id: str | None = None
     error: str | None = None
     effect_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    awaiting_approval: bool = False
+    approval_id: str | None = None
+    unknown_effect: bool = False
 
 
 GatewayAuthorizeFn = Callable[[str, str, dict[str, Any]], Awaitable[bool | str]]
@@ -142,6 +177,7 @@ class SandboxToolPipeline:
                             failed_step_id=sid,
                             error=f"UNKNOWN_EFFECT_RECONCILIATION_REQUIRED:{sid}",
                             effect_receipts=dict(cp.effect_receipts),
+                            unknown_effect=True,
                         )
                     cached_out = receipt.get("output")
                     restored = dict(cached_out) if isinstance(cached_out, dict) else dict(receipt)
@@ -203,6 +239,7 @@ class SandboxToolPipeline:
                             failed_step_id=sid,
                             error=f"awaiting_approval: step {sid!r} ({step.tool_name})",
                             effect_receipts=dict(cp.effect_receipts),
+                            awaiting_approval=True,
                         )
                     if auth_res is not True:
                         if self._on_step_checkpoint is not None:
@@ -251,6 +288,22 @@ class SandboxToolPipeline:
                             await self._on_step_checkpoint(cp)
                         last_err = None
                         break
+                    except PendingPipelineApprovalError as exc:
+                        # R17-02: PENDING_APPROVAL pauses cleanly without retry or failure.
+                        if self._on_step_checkpoint is not None:
+                            await self._on_step_checkpoint(cp)
+                        return PipelineResult(
+                            pipeline_id=self.pipeline_id,
+                            succeeded=False,
+                            cancelled=False,
+                            outputs=dict(cp.completed_outputs),
+                            artifact_refs=dict(cp.artifact_refs),
+                            failed_step_id=sid,
+                            error=f"awaiting_approval: step {sid!r} ({step.tool_name})",
+                            effect_receipts=dict(cp.effect_receipts),
+                            awaiting_approval=True,
+                            approval_id=exc.approval_id,
+                        )
                     except UnknownPipelineEffectError as exc:
                         # R16-06: NEVER auto-retry UNKNOWN external effects; persist receipt and fail-closed.
                         cp.effect_receipts[idem_key] = {
@@ -271,7 +324,10 @@ class SandboxToolPipeline:
                             failed_step_id=sid,
                             error=f"UNKNOWN_EFFECT_RECONCILIATION_REQUIRED: {exc}",
                             effect_receipts=dict(cp.effect_receipts),
+                            unknown_effect=True,
                         )
+                    except PipelineControlAbort:
+                        raise
                     except TimeoutError:
                         cp.effect_receipts[idem_key] = {
                             "step_id": sid,
@@ -291,6 +347,7 @@ class SandboxToolPipeline:
                             failed_step_id=sid,
                             error=f"UNKNOWN_EFFECT_RECONCILIATION_REQUIRED: step {sid!r} timed out after {step.timeout_s}s",
                             effect_receipts=dict(cp.effect_receipts),
+                            unknown_effect=True,
                         )
                     except asyncio.CancelledError:
                         self._cancelled = True
@@ -350,6 +407,17 @@ def _serialize_steps(steps: list[PipelineStep]) -> list[dict[str, Any]]:
     ]
 
 
+def compute_pipeline_definition_digest(steps: list[PipelineStep]) -> str:
+    """Deterministic SHA-256 digest binding a pipeline_id to its exact DAG topology, tools, and args (R17-02)."""
+    return sha256_hex(_serialize_steps(steps))
+
+
+def _digest_of_raw_steps(raw_steps: Any) -> str:
+    if not isinstance(raw_steps, list):
+        return ""
+    return sha256_hex(raw_steps)
+
+
 class DurablePipelineStore:
     """PostgreSQL-backed durable checkpoint and effect-receipt store for SandboxToolPipeline."""
 
@@ -363,7 +431,7 @@ class DurablePipelineStore:
         """Load the persisted PipelineCheckpoint from agent.sandbox_pipeline_runs under tenant RLS."""
         with db.tx(tenant=tenant_id) as conn:
             row = conn.execute(
-                "SELECT pipeline_id, completed_outputs_json, artifact_refs_json, attempts_json, effect_receipts_json"
+                "SELECT pipeline_id, steps_json, completed_outputs_json, artifact_refs_json, attempts_json, effect_receipts_json"
                 " FROM agent.sandbox_pipeline_runs"
                 " WHERE tenant_id = %s AND run_id = %s AND pipeline_id = %s",
                 (tenant_id, run_id, pipeline_id),
@@ -376,6 +444,7 @@ class DurablePipelineStore:
                 artifact_refs={str(k): str(v) for k, v in dict(row["artifact_refs_json"] or {}).items()},
                 attempts={str(k): int(v) for k, v in dict(row["attempts_json"] or {}).items()},
                 effect_receipts=dict(row["effect_receipts_json"] or {}),
+                definition_digest=_digest_of_raw_steps(row.get("steps_json")),
             )
 
     def save_checkpoint(
@@ -391,10 +460,63 @@ class DurablePipelineStore:
         status: str = "running",
         failed_step_id: str | None = None,
         error_message: str | None = None,
+        expected_lease_epoch: int | None = None,
+        expected_goal_revision: int | None = None,
+        expected_restore_incarnation: int | None = None,
     ) -> str:
-        """Upsert a pipeline checkpoint and its effect receipts into agent.sandbox_pipeline_runs under tenant RLS."""
+        """Upsert a pipeline checkpoint with RunFence/Lease/GoalRevision CAS and DAG definition digest check (R17-02)."""
         row_id = uuid7()
+        serialized_steps = _serialize_steps(steps)
+        new_digest = sha256_hex(serialized_steps)
         with db.tx(tenant=tenant_id) as conn:
+            if (
+                expected_lease_epoch is not None
+                or expected_goal_revision is not None
+                or expected_restore_incarnation is not None
+            ):
+                fence_row = conn.execute(
+                    "SELECT r.lease_epoch, r.status_code, r.restore_incarnation, t.goal_revision"
+                    " FROM agent.runs r"
+                    " JOIN agent.tasks t ON t.tenant_id = r.tenant_id AND t.id = r.task_id"
+                    " WHERE r.tenant_id = %s AND r.id = %s"
+                    " FOR UPDATE OF r",
+                    (tenant_id, run_id),
+                ).fetchone()
+                if fence_row is None:
+                    raise PipelineFenceError(f"run not found for pipeline checkpoint: {run_id}")
+                if str(fence_row["status_code"]) in _TERMINAL_OR_CANCELLED_RUN_STATUSES:
+                    raise PipelineFenceError(
+                        f"cannot checkpoint pipeline on terminal/cancelled run: {fence_row['status_code']}"
+                    )
+                if expected_lease_epoch is not None and int(fence_row["lease_epoch"]) != int(expected_lease_epoch):
+                    raise PipelineFenceError(
+                        f"pipeline checkpoint lease_epoch mismatch: expected={expected_lease_epoch}, current={fence_row['lease_epoch']}"
+                    )
+                if expected_goal_revision is not None and int(fence_row["goal_revision"]) != int(
+                    expected_goal_revision
+                ):
+                    raise PipelineFenceError(
+                        f"pipeline checkpoint goal_revision mismatch: expected={expected_goal_revision}, current={fence_row['goal_revision']}"
+                    )
+                if expected_restore_incarnation is not None and int(fence_row["restore_incarnation"]) != int(
+                    expected_restore_incarnation
+                ):
+                    raise PipelineFenceError(
+                        f"pipeline checkpoint restore_incarnation mismatch: expected={expected_restore_incarnation}, current={fence_row['restore_incarnation']}"
+                    )
+
+            existing = conn.execute(
+                "SELECT steps_json FROM agent.sandbox_pipeline_runs"
+                " WHERE tenant_id = %s AND run_id = %s AND pipeline_id = %s FOR UPDATE",
+                (tenant_id, run_id, pipeline_id),
+            ).fetchone()
+            if existing is not None:
+                prev_digest = _digest_of_raw_steps(existing.get("steps_json"))
+                if prev_digest and prev_digest != new_digest:
+                    raise PipelineDefinitionMismatchError(
+                        f"pipeline {pipeline_id!r} definition digest mismatch: stored={prev_digest[:16]} new={new_digest[:16]}"
+                    )
+
             row = conn.execute(
                 "INSERT INTO agent.sandbox_pipeline_runs("
                 " id, tenant_id, task_id, run_id, pipeline_id, steps_json,"
@@ -402,7 +524,6 @@ class DurablePipelineStore:
                 " status, failed_step_id, error_message"
                 ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
                 " ON CONFLICT (tenant_id, run_id, pipeline_id) DO UPDATE SET"
-                "   steps_json = EXCLUDED.steps_json,"
                 "   completed_outputs_json = EXCLUDED.completed_outputs_json,"
                 "   artifact_refs_json = EXCLUDED.artifact_refs_json,"
                 "   attempts_json = EXCLUDED.attempts_json,"
@@ -418,7 +539,7 @@ class DurablePipelineStore:
                     task_id,
                     run_id,
                     pipeline_id,
-                    Jsonb(_serialize_steps(steps)),
+                    Jsonb(serialized_steps),
                     Jsonb(dict(checkpoint.completed_outputs)),
                     Jsonb(dict(checkpoint.artifact_refs)),
                     Jsonb(dict(checkpoint.attempts)),
@@ -444,28 +565,110 @@ async def execute_tool_gateway_pipeline(
     allowed_tools: frozenset[str] | None = None,
     forbidden_tools: frozenset[str] = frozenset(),
     admit_resource: ResourceAdmitFn | None = None,
+    expected_lease_epoch: int | None = None,
+    expected_goal_revision: int | None = None,
+    expected_restore_incarnation: int | None = None,
+    validate_registry_and_schema: bool = True,
+    require_registered_tools: bool = False,
 ) -> PipelineResult:
-    """Execute a durable SandboxToolPipeline through ToolGateway (never bypassing Gateway or retrying UNKNOWN) (R16-06)."""
+    """Execute a durable SandboxToolPipeline through ToolGateway with DAG digest, RunFence CAS, schema validation, and PENDING_APPROVAL pause/resume (R17-02)."""
+    if not steps:
+        raise PipelineError("pipeline must contain at least one step")
+
+    from aiagent_domain.tools import get_tool_registry
+
+    def _validate_args_against_schema(args: dict[str, Any], schema: dict[str, Any]) -> list[str]:
+        errs: list[str] = []
+        if not isinstance(args, dict):
+            return ["args must be an object"]
+        raw_props = schema.get("properties")
+        props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
+        for req_key in schema.get("required") or ():
+            if req_key not in args:
+                errs.append(f"missing required argument {req_key!r}")
+        if schema.get("additionalProperties") is False:
+            for k in args:
+                if k not in props:
+                    errs.append(f"unexpected argument {k!r}")
+        type_map: dict[str, type | tuple[type, ...]] = {
+            "string": str,
+            "integer": int,
+            "number": (int, float),
+            "boolean": bool,
+            "array": list,
+            "object": dict,
+        }
+        for k, v in args.items():
+            pschema = props.get(k)
+            if not isinstance(pschema, dict):
+                continue
+            expected_t = pschema.get("type")
+            if expected_t in type_map:
+                if expected_t == "integer" and isinstance(v, bool):
+                    errs.append(f"argument {k!r} must be integer, not bool")
+                elif not isinstance(v, type_map[expected_t]):
+                    errs.append(f"argument {k!r} must be {expected_t}")
+            enum_vals = pschema.get("enum")
+            if isinstance(enum_vals, list) and v not in enum_vals:
+                errs.append(f"argument {k!r} value {v!r} not in allowed enum")
+        return errs
+
+    registry = get_tool_registry() if validate_registry_and_schema else None
+    definition_digest = compute_pipeline_definition_digest(steps)
+
     store = DurablePipelineStore()
     existing_cp = store.load_checkpoint(db, tenant_id, run_id, pipeline_id)
+    if existing_cp is not None and existing_cp.definition_digest and existing_cp.definition_digest != definition_digest:
+        raise PipelineDefinitionMismatchError(
+            f"cannot reuse checkpoint for pipeline {pipeline_id!r} with different DAG definition "
+            f"(stored={existing_cp.definition_digest[:16]}, requested={definition_digest[:16]})"
+        )
+    if existing_cp is None:
+        existing_cp = PipelineCheckpoint(pipeline_id=pipeline_id, definition_digest=definition_digest)
+    else:
+        existing_cp.definition_digest = definition_digest
 
-    last_attempts: dict[str, int] = dict(existing_cp.attempts) if existing_cp is not None else {}
+    last_attempts: dict[str, int] = dict(existing_cp.attempts)
 
-    async def _authorize(step_id: str, tool_name: str, _args: dict[str, Any]) -> bool | str:
+    async def _authorize(step_id: str, tool_name: str, args: dict[str, Any]) -> bool | str:
         if tool_name in forbidden_tools:
-            return False
-        return not (allowed_tools is not None and tool_name not in allowed_tools)
+            return f"forbidden tool: {tool_name}"
+        if allowed_tools is not None and tool_name not in allowed_tools:
+            return f"tool not in allowed_tools: {tool_name}"
+        if registry is not None:
+            if registry.is_revoked(tool_name):
+                return f"revoked tool: {tool_name}"
+            if tool_name == "run_sandbox_pipeline":
+                return "nested run_sandbox_pipeline is forbidden"
+            manifest = registry.resolve(tool_name)
+            if manifest is None:
+                if require_registered_tools:
+                    return f"unregistered tool: {tool_name}"
+            else:
+                schema_errors = _validate_args_against_schema(args, manifest.parameters_schema)
+                if schema_errors:
+                    return f"invalid tool args for {tool_name}: {schema_errors[0]}"
+        return True
 
     async def _execute(step: PipelineStep, prev_outputs: dict[str, dict[str, Any]], idem_key: str) -> dict[str, Any]:
         merged_args = dict(step.args)
-        if step.depends_on:
-            merged_args["_depends_outputs"] = {d: prev_outputs.get(d, {}) for d in step.depends_on}
+        # Validate step args only; pass dependency outputs only if tool schema permits additionalProperties
+        if step.depends_on and registry is not None:
+            m = registry.resolve(step.tool_name)
+            if m is not None and m.parameters_schema.get("additionalProperties", True) is not False:
+                merged_args["_depends_outputs"] = {d: prev_outputs.get(d, {}) for d in step.depends_on}
         res = await tool_gateway_submit(step.tool_name, merged_args, idem_key)
-        status = str(res.get("status") or "").upper()
+        if not isinstance(res, dict):
+            raise RuntimeError(f"step {step.step_id} gateway returned non-object response")
+        status = str(res.get("status") or "").strip().upper()
         if status == "UNKNOWN":
             raise UnknownPipelineEffectError(f"step {step.step_id} returned UNKNOWN effect")
-        if status in ("PENDING_APPROVAL", "AWAITING_APPROVAL", "DENIED", "CANCELLED", "FAILED", "ERROR"):
-            raise RuntimeError(f"step {step.step_id} gateway returned {status}")
+        if status in ("PENDING_APPROVAL", "AWAITING_APPROVAL"):
+            raise PendingPipelineApprovalError(str(res.get("approvalId") or res.get("approval_id") or ""), step.step_id)
+        if status == "CANCELLED":
+            raise asyncio.CancelledError()
+        if status not in _PIPELINE_SUCCESS_STATUSES:
+            raise RuntimeError(f"step {step.step_id} gateway returned non-success status: {status or 'EMPTY'}")
         return res
 
     async def _on_checkpoint(cp: PipelineCheckpoint) -> None:
@@ -480,6 +683,9 @@ async def execute_tool_gateway_pipeline(
             steps=steps,
             checkpoint=cp,
             status="running",
+            expected_lease_epoch=expected_lease_epoch,
+            expected_goal_revision=expected_goal_revision,
+            expected_restore_incarnation=expected_restore_incarnation,
         )
 
     pipe = SandboxToolPipeline(
@@ -491,7 +697,14 @@ async def execute_tool_gateway_pipeline(
         on_step_checkpoint=_on_checkpoint,
     )
     res = await pipe.run(checkpoint=existing_cp)
-    final_status = "succeeded" if res.succeeded else ("cancelled" if res.cancelled else "failed")
+    if res.succeeded:
+        final_status = "succeeded"
+    elif res.awaiting_approval:
+        final_status = "awaiting_approval"
+    elif res.cancelled:
+        final_status = "cancelled"
+    else:
+        final_status = "failed"
     store.save_checkpoint(
         db,
         tenant_id=tenant_id,
@@ -505,9 +718,13 @@ async def execute_tool_gateway_pipeline(
             artifact_refs=dict(res.artifact_refs),
             attempts=dict(last_attempts),
             effect_receipts=dict(res.effect_receipts),
+            definition_digest=definition_digest,
         ),
         status=final_status,
         failed_step_id=res.failed_step_id,
         error_message=res.error,
+        expected_lease_epoch=expected_lease_epoch,
+        expected_goal_revision=expected_goal_revision,
+        expected_restore_incarnation=expected_restore_incarnation,
     )
     return res

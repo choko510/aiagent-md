@@ -391,10 +391,13 @@ class RuntimeWorker:
                 run_budget_micro, run_spent_micro, goal_spec = await asyncio.to_thread(
                     self._load_run_budget_and_goal, claim
                 )
-                from aiagent_domain.tools import INTERNAL_TOOLS
+                from aiagent_domain.tools import INTERNAL_TOOLS, get_tool_registry
 
+                reg_profile_tools = frozenset(
+                    m.tool_key for m in get_tool_registry().discover(profile=profile, include_revoked=False)
+                )
                 base_allowed = (
-                    frozenset(PROFILE_TOOLS.get(profile, ()))
+                    reg_profile_tools
                     | frozenset(INTERNAL_TOOLS)
                     | frozenset({"task", "ingest_file_readonly", "generate_artifact", "run_sandbox_pipeline"})
                 )
@@ -1038,11 +1041,7 @@ class RuntimeWorker:
             if cost_row is not None and cost_row.get("spend_micro_usd") is not None:
                 spent_micro = int(cost_row["spend_micro_usd"])
             child_row = c.execute(
-                "SELECT COALESCE(SUM("
-                " CASE WHEN status IN ('queued', 'running', 'paused')"
-                " THEN GREATEST(reserved_micro_usd, spent_micro_usd)"
-                " ELSE spent_micro_usd END"
-                "), 0)::bigint AS child_cost"
+                "SELECT COALESCE(SUM(GREATEST(reserved_micro_usd, spent_micro_usd)), 0)::bigint AS child_cost"
                 " FROM agent.subagent_delegations"
                 " WHERE tenant_id=%s AND parent_run_id=%s",
                 (claim.tenant_id, claim.run_id),
@@ -1075,112 +1074,60 @@ class RuntimeWorker:
         return exec_plan
 
     def _verify_final_outcome(self, claim: control.Claim, output_text: str) -> tuple[str, str | None]:
-        """Run independent ResultVerifier against authoritative PG state before FINAL -> SUCCEEDED (CAMP-A R3)."""
-        goal_spec = load_goal_spec(self.db, claim.tenant_id, claim.task_id, claim.goal_revision)
-        pending_approvals: list[str] = []
-        external_effects: list[dict[str, Any]] = []
-        tool_receipts: list[dict[str, Any]] = []
-        budget_exceeded = False
-        with self.db.tx(tenant=claim.tenant_id) as c:
-            run_row = c.execute(
-                "SELECT token_budget, tokens_used, max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
-                (claim.tenant_id, claim.run_id),
-            ).fetchone()
-            cost_row = c.execute(
-                "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
-                (claim.tenant_id, claim.run_id),
-            ).fetchone()
-            spent_micro = (
-                int(cost_row["spend_micro_usd"]) if cost_row and cost_row.get("spend_micro_usd") is not None else 0
-            )
-            if (
-                run_row is not None
-                and run_row.get("max_cost_micro_usd") is not None
-                and spent_micro > int(run_row["max_cost_micro_usd"])
-            ):
-                budget_exceeded = True
-            if goal_spec is not None and goal_spec.max_micro_usd is not None and spent_micro > goal_spec.max_micro_usd:
-                budget_exceeded = True
-            app_rows = c.execute(
-                "SELECT id::text, tool_key FROM agent.approval_records"
-                " WHERE tenant_id=%s AND run_id=%s AND decision_code='PENDING'",
-                (claim.tenant_id, claim.run_id),
-            ).fetchall()
-            pending_approvals = [f"{r['tool_key']}:{r['id']}" for r in app_rows]
-            intent_rows = c.execute(
-                "SELECT ti.id::text AS id, ti.tool_key, ti.status_code, ti.risk_class"
-                " FROM agent.tool_intents ti"
-                " WHERE ti.tenant_id=%s AND ti.run_id=%s AND ti.goal_revision=%s"
-                " AND NOT ("
-                "   ti.status_code = 'DENIED'"
-                "   AND EXISTS ("
-                "     SELECT 1 FROM agent.approval_records a"
-                "     WHERE a.tenant_id = ti.tenant_id AND a.tool_intent_id = ti.id AND a.decision_code = 'REJECTED'"
-                "   )"
-                " )",
-                (claim.tenant_id, claim.run_id, claim.goal_revision),
-            ).fetchall()
-            for r in intent_rows:
-                rec = {
-                    "id": str(r["id"]),
-                    "tool_name": str(r["tool_key"]),
-                    "action": str(r["tool_key"]),
-                    "status": str(r["status_code"]),
-                    "risk_class": str(r["risk_class"]),
-                }
-                tool_receipts.append(rec)
-                if str(r["risk_class"]) != "read":
-                    external_effects.append(rec)
+        """Run independent ResultVerifier against authoritative PG EvidenceAdmissionPort before FINAL -> SUCCEEDED (R17-03/R17-04)."""
+        from .outcome_check import PostgresEvidenceAdmissionPort
 
-        plan_incomplete_steps: list[str] = []
+        goal_spec = load_goal_spec(self.db, claim.tenant_id, claim.task_id, claim.goal_revision)
+        admission = PostgresEvidenceAdmissionPort().collect(
+            self.db,
+            tenant_id=claim.tenant_id,
+            owner_user_id=claim.owner_user_id,
+            task_id=claim.task_id,
+            run_id=claim.run_id,
+            goal_revision=claim.goal_revision,
+            goal_max_micro_usd=goal_spec.max_micro_usd if goal_spec is not None else None,
+        )
+
+        plan_incomplete_steps: list[str] = list(admission.active_subagents)
         plan_step_count = 0
-        subagent_failures: list[str] = []
         latest_plan = load_latest_execution_plan(self.db, claim.tenant_id, claim.run_id)
         if latest_plan is not None:
             plan_step_count = len(latest_plan.steps)
-            if plan_step_count > 1:
-                plan_incomplete_steps = latest_plan.incomplete_required_steps()
-        with self.db.tx(tenant=claim.tenant_id) as c:
-            sub_rows = c.execute(
-                "SELECT subagent_id, status, error_message, reserved_micro_usd, spent_micro_usd"
-                " FROM agent.subagent_delegations"
-                " WHERE tenant_id=%s AND parent_run_id=%s",
-                (claim.tenant_id, claim.run_id),
-            ).fetchall()
-            child_spend = 0
-            for sr in sub_rows:
-                st = str(sr["status"])
-                if st in ("queued", "running", "paused"):
-                    child_spend += max(int(sr["reserved_micro_usd"]), int(sr["spent_micro_usd"]))
-                    plan_incomplete_steps.append(f"subagent:{sr['subagent_id']}:{st}")
-                else:
-                    child_spend += int(sr["spent_micro_usd"])
-                if st in ("failed", "budget_exceeded", "cancelled"):
-                    subagent_failures.append(f"{sr['subagent_id']}:{st}")
-            total_spent = spent_micro + child_spend
-            if (
-                run_row is not None
-                and run_row.get("max_cost_micro_usd") is not None
-                and total_spent > int(run_row["max_cost_micro_usd"])
-            ):
-                budget_exceeded = True
-            if goal_spec is not None and goal_spec.max_micro_usd is not None and total_spent > goal_spec.max_micro_usd:
-                budget_exceeded = True
+            if plan_step_count >= 1:
+                plan_incomplete_steps.extend(latest_plan.incomplete_required_steps())
 
         report = verify_run_outcome(
             goal=goal_spec,
             output_text=output_text,
-            tool_receipts=tool_receipts,
-            external_effects=external_effects,
-            budget_exceeded=budget_exceeded,
-            pending_approvals=pending_approvals,
+            tool_receipts=admission.tool_receipts,
+            external_effects=admission.external_effects,
+            artifacts=admission.artifacts,
+            test_results=admission.test_results,
+            canonical_evidence=admission.canonical_evidence,
+            budget_exceeded=admission.budget_exceeded,
+            pending_approvals=admission.pending_approvals,
             plan_incomplete_steps=plan_incomplete_steps,
             plan_step_count=plan_step_count,
-            subagent_failures=subagent_failures,
+            subagent_failures=admission.subagent_failures,
             expected_tenant_id=claim.tenant_id,
             expected_owner_user_id=claim.owner_user_id,
+            expected_workspace_id=admission.workspace_id,
             expected_goal_revision=claim.goal_revision,
         )
+        # R17-04 TOCTOU check: ensure goal_revision and lease_epoch did not drift during verification
+        with self.db.tx(tenant=claim.tenant_id) as c:
+            chk = c.execute(
+                "SELECT r.lease_epoch, t.goal_revision"
+                " FROM agent.runs r JOIN agent.tasks t ON t.tenant_id = r.tenant_id AND t.id = r.task_id"
+                " WHERE r.tenant_id=%s AND r.id=%s",
+                (claim.tenant_id, claim.run_id),
+            ).fetchone()
+            if chk is not None:
+                if int(chk["goal_revision"]) != int(claim.goal_revision):
+                    return "STALE_GOAL", "VERIFICATION_STALE_GOAL"
+                claim_lease_epoch = getattr(claim, "lease_epoch", None)
+                if claim_lease_epoch is not None and int(chk["lease_epoch"]) != int(claim_lease_epoch):
+                    return "FENCED", "VERIFICATION_LEASE_LOST"
         persist_verification_report(
             self.db,
             claim.tenant_id,
@@ -1190,7 +1137,7 @@ class RuntimeWorker:
             report,
             verifier_kind="deterministic",
         )
-        # R16-01: Strict 6-verdict mapping — NEVER convert non-VERIFIED verdicts into SUCCEEDED.
+        # R16-01 / R17-04: Strict 6-verdict mapping — NEVER convert non-VERIFIED verdicts into SUCCEEDED.
         if report.verdict == VerificationVerdict.VERIFIED:
             return "SUCCEEDED", None
         if report.verdict == VerificationVerdict.EXTERNAL_GATE_PENDING:
@@ -1240,7 +1187,7 @@ class RuntimeWorker:
         result_summary: str | None = None,
         error_message: str | None = None,
     ) -> None:
-        """Settle parent-child subagent_delegations row when a child run reaches a terminal state (R16-05)."""
+        """Settle parent-child subagent_delegations row (rolling up grandchild cost & preserving UNKNOWN reservations) and auto-resume parent run (R17-01/R17-06)."""
         if not hasattr(self.db, "tx"):
             return
         status_map = {
@@ -1249,6 +1196,7 @@ class RuntimeWorker:
             "FAILED": "failed",
             "CANCELLED": "cancelled",
             "BUDGET_EXHAUSTED": "budget_exceeded",
+            "EXPIRED": "failed",
         }
         deleg_status = status_map.get(final_state)
         if deleg_status is None:
@@ -1259,29 +1207,49 @@ class RuntimeWorker:
             "FAILED": "FAILED",
             "CANCELLED": "FAILED",
             "BUDGET_EXHAUSTED": "FAILED",
+            "EXPIRED": "FAILED",
         }
         with self.db.tx(tenant=claim.tenant_id) as c:
             cost_row = c.execute(
-                "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
+                "SELECT settlement_status, spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
                 (claim.tenant_id, claim.run_id),
             ).fetchone()
-            actual_spent = (
+            settlement_status = str(cost_row["settlement_status"]) if cost_row is not None else "ZERO_COST"
+            own_spent = (
                 max(0, int(cost_row["spend_micro_usd"]))
                 if cost_row is not None and cost_row.get("spend_micro_usd") is not None
                 else 0
             )
-            c.execute(
+            grandchild_row = c.execute(
+                "SELECT COALESCE(SUM(GREATEST(reserved_micro_usd, spent_micro_usd)), 0)::bigint AS gc_cost"
+                " FROM agent.subagent_delegations"
+                " WHERE tenant_id = %s AND parent_run_id = %s",
+                (claim.tenant_id, claim.run_id),
+            ).fetchone()
+            gc_spent = (
+                max(0, int(grandchild_row["gc_cost"]))
+                if grandchild_row is not None and grandchild_row.get("gc_cost") is not None
+                else 0
+            )
+            actual_spent = own_spent + gc_spent
+            keep_reservation = settlement_status in ("UNKNOWN", "PENDING")
+
+            updated = c.execute(
                 "UPDATE agent.subagent_delegations"
                 " SET status = %s,"
                 "     spent_micro_usd = GREATEST(spent_micro_usd, %s),"
+                "     reserved_micro_usd = CASE WHEN %s THEN GREATEST(reserved_micro_usd, %s) ELSE 0 END,"
                 "     verification_verdict = COALESCE(verification_verdict, %s),"
                 "     result_summary = COALESCE(%s, result_summary),"
                 "     error_message = COALESCE(%s, error_message),"
                 "     settled_at = COALESCE(settled_at, now()),"
                 "     updated_at = now()"
-                " WHERE tenant_id = %s AND child_run_id = %s",
+                " WHERE tenant_id = %s AND child_run_id = %s AND settled_at IS NULL"
+                " RETURNING id::text, parent_task_id::text, parent_run_id::text",
                 (
                     deleg_status,
+                    actual_spent,
+                    keep_reservation,
                     actual_spent,
                     verdict_map.get(final_state),
                     (result_summary or "")[:1000] or None,
@@ -1289,13 +1257,70 @@ class RuntimeWorker:
                     claim.tenant_id,
                     claim.run_id,
                 ),
-            )
+            ).fetchone()
+            if updated is None:
+                return
+
+            parent_task_id = str(updated["parent_task_id"])
+            parent_run_id = str(updated["parent_run_id"])
+            remaining = c.execute(
+                "SELECT COUNT(*) AS cnt FROM agent.subagent_delegations"
+                " WHERE tenant_id = %s AND parent_run_id = %s AND status IN ('queued', 'running', 'paused')",
+                (claim.tenant_id, parent_run_id),
+            ).fetchone()
+            if remaining is not None and int(remaining["cnt"]) == 0:
+                prow = c.execute(
+                    "SELECT r.status_code, r.cancel_requested, r.pause_requested, t.goal_revision"
+                    " FROM agent.runs r JOIN agent.tasks t ON t.tenant_id = r.tenant_id AND t.id = r.task_id"
+                    " WHERE r.tenant_id = %s AND r.id = %s",
+                    (claim.tenant_id, parent_run_id),
+                ).fetchone()
+                if (
+                    prow is not None
+                    and not bool(prow["cancel_requested"])
+                    and not bool(prow["pause_requested"])
+                    and str(prow["status_code"]) in ("CREATED", "RUNNING", "WAITING_INPUT")
+                ):
+                    from aiagent_core.events import append_event, enqueue_run_job
+
+                    ev = append_event(
+                        c,
+                        tenant_id=claim.tenant_id,
+                        aggregate_type="run",
+                        aggregate_id=parent_run_id,
+                        kind="run.state_changed",
+                        payload={
+                            "from": str(prow["status_code"]),
+                            "to": str(prow["status_code"]),
+                            "cause": "subagent_settled",
+                            "childRunId": claim.run_id,
+                        },
+                        actor={"type": "service", "id": "subagent_delegation"},
+                        owner_user_id=claim.owner_user_id,
+                        task_id=parent_task_id,
+                        run_id=parent_run_id,
+                    )
+                    enqueue_run_job(
+                        c,
+                        tenant_id=claim.tenant_id,
+                        task_id=parent_task_id,
+                        run_id=parent_run_id,
+                        kind="run.resume",
+                        goal_revision=int(prow["goal_revision"]),
+                        dedupe_key=f"run:{parent_run_id}:child_settled:{claim.run_id}",
+                        event_id=ev,
+                    )
 
     def _finish(self, claim: control.Claim, o: SegmentOutcome, last_attempt: bool = False) -> str:
         fault("worker_before_finish")
         try:
             if o.status == "FINAL":
                 target_status, verify_err = self._verify_final_outcome(claim, o.text or "")
+                if target_status == "STALE_GOAL":
+                    control.release(self.db, claim)
+                    return "STALE_GOAL"
+                if target_status == "FENCED":
+                    return "FENCED"
                 if target_status == "WAITING_APPROVAL":
                     return control.finish_segment(self.db, claim, "WAITING_APPROVAL")
                 if target_status == "WAITING_INPUT":
@@ -1322,6 +1347,57 @@ class RuntimeWorker:
                 self._settle_child_delegation_if_any(claim, "SUCCEEDED", result_summary=o.text)
                 self._settle_bound_persistent_goal(claim, "SUCCEEDED")
                 return res
+            if o.status == "WAITING_SUBAGENT":
+                control.release(self.db, claim)
+                # If all child delegations settled before release finished, enqueue parent resume immediately (race-free).
+                with self.db.tx(tenant=claim.tenant_id) as c:
+                    rem = c.execute(
+                        "SELECT COUNT(*) AS cnt FROM agent.subagent_delegations"
+                        " WHERE tenant_id = %s AND parent_run_id = %s AND status IN ('queued', 'running', 'paused')",
+                        (claim.tenant_id, claim.run_id),
+                    ).fetchone()
+                    if rem is not None and int(rem["cnt"]) == 0:
+                        prow = c.execute(
+                            "SELECT r.status_code, r.cancel_requested, r.pause_requested, t.goal_revision"
+                            " FROM agent.runs r JOIN agent.tasks t ON t.tenant_id = r.tenant_id AND t.id = r.task_id"
+                            " WHERE r.tenant_id = %s AND r.id = %s",
+                            (claim.tenant_id, claim.run_id),
+                        ).fetchone()
+                        if (
+                            prow is not None
+                            and not bool(prow["cancel_requested"])
+                            and not bool(prow["pause_requested"])
+                            and str(prow["status_code"]) in ("CREATED", "RUNNING", "WAITING_INPUT")
+                        ):
+                            from aiagent_core.events import append_event, enqueue_run_job
+
+                            ev = append_event(
+                                c,
+                                tenant_id=claim.tenant_id,
+                                aggregate_type="run",
+                                aggregate_id=claim.run_id,
+                                kind="run.state_changed",
+                                payload={
+                                    "from": str(prow["status_code"]),
+                                    "to": str(prow["status_code"]),
+                                    "cause": "subagent_settled_before_release",
+                                },
+                                actor={"type": "service", "id": "subagent_delegation"},
+                                owner_user_id=claim.owner_user_id,
+                                task_id=claim.task_id,
+                                run_id=claim.run_id,
+                            )
+                            enqueue_run_job(
+                                c,
+                                tenant_id=claim.tenant_id,
+                                task_id=claim.task_id,
+                                run_id=claim.run_id,
+                                kind="run.resume",
+                                goal_revision=int(prow["goal_revision"]),
+                                dedupe_key=f"run:{claim.run_id}:child_settled_release:{o.detail or 'all'}",
+                                event_id=ev,
+                            )
+                return "WAITING_SUBAGENT"
             if o.status == "AWAITING_APPROVAL":
                 return control.finish_segment(self.db, claim, "WAITING_APPROVAL")
             if o.status == "WAITING_INPUT":
@@ -1358,11 +1434,14 @@ class RuntimeWorker:
             control.release(self.db, claim)
             return "RETRY"  # ERROR / REBUILD exhausted: queue retry with backoff
         except control.Cancelled:
+            self._settle_child_delegation_if_any(claim, "CANCELLED", error_message="CANCELLED")
             return "CANCELLED"
         except control.Paused:
             return control.finish_segment(self.db, claim, "PAUSED")
         except control.ScopeRevoked:
-            return control.settle_stopped(self.db, claim.tenant_id, claim.run_id, revoked=True)
+            res = control.settle_stopped(self.db, claim.tenant_id, claim.run_id, revoked=True)
+            self._settle_child_delegation_if_any(claim, "CANCELLED", error_message="SCOPE_REVOKED")
+            return res
         except (control.FencedOut, control.RunTerminal):
             return "FENCED"
         except control.StaleGoal:

@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from psycopg.types.json import Jsonb
 
@@ -87,7 +87,6 @@ _STOPWORDS = frozenset(
         "was",
         "were",
         "all",
-        "not",
         "into",
         "using",
         "should",
@@ -370,6 +369,43 @@ def _extract_tokens(text: str) -> set[str]:
     return ascii_toks | cjk_toks
 
 
+def _is_full_suite_passing(passing_tests: Sequence[dict[str, Any]], all_tests: Sequence[dict[str, Any]]) -> bool:
+    """Verify that a test suite genuinely passed all tests (never let 1 partial passing test satisfy 'all tests pass') (R17-04)."""
+    if not passing_tests or not all_tests:
+        return False
+    for tr in all_tests:
+        status = str(tr.get("status", "")).strip().lower()
+        if tr.get("passed") is False or status in (
+            "failed",
+            "error",
+            "skipped",
+            "incomplete",
+            "pending",
+            "running",
+            "cancelled",
+            "unknown",
+        ):
+            return False
+        explicitly_passed = tr.get("passed") is True or status in ("pass", "passed", "ok", "succeeded")
+        if not explicitly_passed:
+            return False
+        for bad_key in ("failed_count", "failed", "skipped_count", "skipped", "error_count", "errors"):
+            bad_cnt = tr.get(bad_key)
+            if isinstance(bad_cnt, int) and bad_cnt > 0:
+                return False
+        total_cnt = tr.get("total_count", tr.get("total"))
+        passed_cnt = tr.get("passed_count")
+        if isinstance(total_cnt, int) and total_cnt <= 0:
+            return False
+        if isinstance(passed_cnt, int) and passed_cnt <= 0:
+            return False
+        if isinstance(total_cnt, int) and isinstance(passed_cnt, int) and passed_cnt < total_cnt:
+            return False
+        if tr.get("suite_complete") is False:
+            return False
+    return True
+
+
 def _criterion_matches_evidence_item(
     criterion: str,
     *,
@@ -378,8 +414,9 @@ def _criterion_matches_evidence_item(
     passing_tests: Sequence[dict[str, Any]],
     valid_evidence: Sequence[tuple[str, str]],
     plan_completed: bool,
+    all_tests: Sequence[dict[str, Any]] = (),
 ) -> tuple[bool, str]:
-    """Verify one acceptance criterion strictly against independent execution evidence (NEVER LLM output_text)."""
+    """Verify one acceptance criterion strictly against independent execution evidence (NEVER LLM output_text) (R17-04)."""
     raw = criterion.strip()
     lower = raw.lower()
     if not raw:
@@ -397,16 +434,24 @@ def _criterion_matches_evidence_item(
     if lower.startswith(("artifact:", "file:")):
         target = lower.split(":", 1)[1].strip()
         for art in verified_artifacts:
+            has_digest = bool(str(art.get("sha256") or art.get("content_hash") or art.get("digest") or "").strip())
+            if not (has_digest or art.get("artifact_id")):
+                continue
             blob = json.dumps(art, sort_keys=True, default=str).lower()
             if target in blob:
                 return True, f"artifact:{target}"
-        return False, f"missing_artifact:{target}"
+        return False, f"missing_verified_artifact:{target}"
 
-    if lower.startswith("test:"):
-        target = lower.split(":", 1)[1].strip()
+    if lower.startswith("test:") or any(
+        p in lower for p in ("all tests pass", "all tests succeeded", "全テスト成功", "全テスト通過")
+    ):
+        target = lower.split(":", 1)[1].strip() if lower.startswith("test:") else "all"
+        effective_all = all_tests if all_tests else passing_tests
         if not passing_tests:
             return False, "missing_passing_tests"
         if target in ("pass", "passed", "all", "ok"):
+            if not _is_full_suite_passing(passing_tests, effective_all):
+                return False, "incomplete_or_failed_test_suite"
             return True, "tests_passed"
         for tr in passing_tests:
             blob = json.dumps(tr, sort_keys=True, default=str).lower()
@@ -424,7 +469,12 @@ def _criterion_matches_evidence_item(
     if lower.startswith("plan:"):
         return (True, "plan_completed") if plan_completed else (False, "plan_incomplete")
 
-    # General criterion: must match at least one independent verified evidence record/receipt/artifact/test
+    # Reject unverifiable numeric/comparison/negation natural-language criteria unless backed by structured evidence
+    has_comparison = bool(
+        re.search(r"(>=|<=|>|<|at least|more than|less than|no more than|以上|以下|未満|超過)", lower)
+    )
+    has_negation = bool(re.search(r"\b(no|not|never|zero|without|none)\b|なし|禁止|含まない|0件", lower))
+
     independent_items: list[tuple[str, str]] = []
     for rec in successful_receipts:
         independent_items.append(("receipt", json.dumps(rec, sort_keys=True, default=str)))
@@ -438,25 +488,25 @@ def _criterion_matches_evidence_item(
     if not independent_items:
         return False, "no_independent_evidence"
 
+    if has_comparison or has_negation:
+        # Strict check: require exact phrase match in verified evidence, otherwise INCONCLUSIVE (never token-bag match!)
+        for src, text in independent_items:
+            if lower in text.lower():
+                return True, src
+        return False, "inconclusive_structured_predicate"
+
     crit_tokens = _extract_tokens(raw)
     if not crit_tokens:
         return False, "criterion_not_verifiable_against_evidence"
 
-    # Require direct match against a single evidence item (or union of verified evidence items, never output_text).
-    # Unrelated receipts with zero token overlap are rejected.
-    matched_tokens: set[str] = set()
-    matched_sources: list[str] = []
+    # Require direct match against a single evidence item (never split across unrelated receipts, never output_text).
     for src, text in independent_items:
         item_lower = text.lower()
         if lower in item_lower:
             return True, src
         item_tokens = _extract_tokens(text)
-        overlap = crit_tokens & item_tokens
-        if overlap:
-            matched_tokens |= overlap
-            matched_sources.append(src)
-    if crit_tokens.issubset(matched_tokens):
-        return True, ",".join(matched_sources[:3])
+        if crit_tokens.issubset(item_tokens):
+            return True, src
     return False, "evidence_mismatch"
 
 
@@ -481,7 +531,7 @@ def classify_task_verification_kind(
         or canonical_evidence
         or evidence_store
         or plan_incomplete_steps
-        or plan_step_count > 1
+        or plan_step_count >= 1
     ):
         return TaskVerificationKind.EXECUTION_TASK
     if goal is not None and (
@@ -670,10 +720,11 @@ def verify_run_outcome(
             has_hash = bool(str(art.get("sha256") or art.get("content_hash") or art.get("digest") or "").strip())
             if art.get("verified") is False:
                 continue
-            if has_hash or art.get("verified") is True or art.get("artifact_id"):
+            if has_hash or bool(art.get("artifact_id")):
                 verified_artifacts.append(art)
         elif isinstance(art, str) and art.strip():
-            verified_artifacts.append({"name": art.strip()})
+            # R17-04: Bare filename strings without content digest or artifact_id are not verified artifacts.
+            continue
 
     # Validate CanonicalEvidence and EvidenceRecord entries strictly
     valid_evidence: list[tuple[str, str]] = []
@@ -790,6 +841,20 @@ def verify_run_outcome(
     ungrounded: list[str] = []
     reasons: list[str] = []
 
+    # Legacy digest-only EvidenceRecord support (when no structured receipts/artifacts/tests/canonical_evidence exist)
+    legacy_digest_only_backed = (
+        evidence_store is not None
+        and bool(evidence_store)
+        and bool(valid_evidence)
+        and not canonical_evidence
+        and not successful_receipts
+        and not verified_artifacts
+        and not passing_tests
+        and all(not str(r.summary_text or "").strip() for r in evidence_store.values() if r.verified)
+    )
+    out_lower = output_text.lower()
+    out_tokens = _extract_tokens(output_text) if output_text.strip() else set()
+
     for crit in all_criteria:
         matched, detail = _criterion_matches_evidence_item(
             crit,
@@ -798,12 +863,31 @@ def verify_run_outcome(
             passing_tests=passing_tests,
             valid_evidence=valid_evidence,
             plan_completed=plan_completed,
+            all_tests=test_results,
         )
+        crit_l = crit.lower()
+        is_typed = crit_l.startswith(("tool:", "artifact:", "file:", "test:", "evidence:", "plan:"))
+        if not matched and legacy_digest_only_backed and not is_typed and detail == "evidence_mismatch":
+            ctoks = _extract_tokens(crit)
+            if crit_l in out_lower or (ctoks and ctoks.issubset(out_tokens)):
+                matched = True
+                detail = "legacy_verified_evidence_record"
         if matched:
             satisfied.append(crit)
-        elif detail == "no_independent_evidence":
+        elif detail == "inconclusive_structured_predicate":
             ungrounded.append(crit)
-            reasons.append(f"ungrounded criterion (LLM self-attestation rejected): {crit}")
+            reasons.append(f"ungrounded criterion ({detail}): {crit}")
+        elif detail == "no_independent_evidence":
+            ctoks = _extract_tokens(crit)
+            claimed_in_output = bool(output_text.strip()) and (
+                crit_l in out_lower or (bool(ctoks) and ctoks.issubset(out_tokens))
+            )
+            if claimed_in_output:
+                ungrounded.append(crit)
+                reasons.append(f"ungrounded criterion ({detail}): {crit}")
+            else:
+                missing.append(crit)
+                reasons.append(f"unverified criterion ({detail}): {crit}")
         else:
             missing.append(crit)
             reasons.append(f"unverified criterion ({detail}): {crit}")
@@ -898,3 +982,296 @@ def persist_verification_report(
             ),
         )
     return next_seq
+
+
+# ---------------------------------------------------------------------------
+# R17-04: Authoritative Evidence Admission Port (CAMP-G CanonicalEvidence + PG Provenance)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class AdmittedEvidenceBundle:
+    """Authoritative execution evidence collected from PostgreSQL for independent ResultVerifier (R17-04)."""
+
+    tool_receipts: tuple[dict[str, Any], ...] = ()
+    external_effects: tuple[dict[str, Any], ...] = ()
+    artifacts: tuple[dict[str, Any], ...] = ()
+    test_results: tuple[dict[str, Any], ...] = ()
+    canonical_evidence: tuple[CanonicalEvidenceRef, ...] = ()
+    pending_approvals: tuple[str, ...] = ()
+    subagent_failures: tuple[str, ...] = ()
+    active_subagents: tuple[str, ...] = ()
+    child_verifications: tuple[dict[str, Any], ...] = ()
+    canonical_evidence_store_available: bool = False
+    workspace_id: str | None = None
+    total_spent_micro_usd: int = 0
+    budget_exceeded: bool = False
+
+
+class EvidenceAdmissionPort(Protocol):
+    """Typed port for admitting authoritative evidence from PG / CAMP-G CanonicalEvidenceStore."""
+
+    def collect(
+        self,
+        db: Database,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        task_id: str,
+        run_id: str,
+        goal_revision: int,
+        goal_max_micro_usd: int | None = None,
+    ) -> AdmittedEvidenceBundle: ...
+
+
+class PostgresEvidenceAdmissionPort:
+    """Default PostgreSQL EvidenceAdmissionPort reading authoritative tool intents, artifacts, tests, child verifications, and CAMP-G canonical_evidence when present (R17-04)."""
+
+    def collect(
+        self,
+        db: Database,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        task_id: str,
+        run_id: str,
+        goal_revision: int,
+        goal_max_micro_usd: int | None = None,
+    ) -> AdmittedEvidenceBundle:
+        tool_receipts: list[dict[str, Any]] = []
+        external_effects: list[dict[str, Any]] = []
+        artifacts: list[dict[str, Any]] = []
+        test_results: list[dict[str, Any]] = []
+        canonical_evidence: list[CanonicalEvidenceRef] = []
+        pending_approvals: list[str] = []
+        subagent_failures: list[str] = []
+        active_subagents: list[str] = []
+        child_verifications: list[dict[str, Any]] = []
+        canonical_store_available = False
+        workspace_id: str | None = None
+        budget_exceeded = False
+        total_spent = 0
+
+        with db.tx(tenant=tenant_id) as c:
+            task_row = c.execute(
+                "SELECT workspace_id::text FROM agent.tasks WHERE tenant_id=%s AND id=%s",
+                (tenant_id, task_id),
+            ).fetchone()
+            if task_row is not None and task_row.get("workspace_id"):
+                workspace_id = str(task_row["workspace_id"])
+
+            run_row = c.execute(
+                "SELECT token_budget, tokens_used, max_cost_micro_usd FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                (tenant_id, run_id),
+            ).fetchone()
+            cost_row = c.execute(
+                "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
+                (tenant_id, run_id),
+            ).fetchone()
+            spent_micro = (
+                int(cost_row["spend_micro_usd"]) if cost_row and cost_row.get("spend_micro_usd") is not None else 0
+            )
+
+            app_rows = c.execute(
+                "SELECT id::text, tool_key FROM agent.approval_records"
+                " WHERE tenant_id=%s AND run_id=%s AND decision_code='PENDING'",
+                (tenant_id, run_id),
+            ).fetchall()
+            pending_approvals = [f"{r['tool_key']}:{r['id']}" for r in app_rows]
+
+            intent_rows = c.execute(
+                "SELECT ti.id::text AS id, ti.tool_key, ti.status_code, ti.risk_class, ti.result_json"
+                " FROM agent.tool_intents ti"
+                " WHERE ti.tenant_id=%s AND ti.run_id=%s AND ti.goal_revision=%s"
+                " AND NOT ("
+                "   ti.status_code = 'DENIED'"
+                "   AND EXISTS ("
+                "     SELECT 1 FROM agent.approval_records a"
+                "     WHERE a.tenant_id = ti.tenant_id AND a.tool_intent_id = ti.id AND a.decision_code = 'REJECTED'"
+                "   )"
+                " )",
+                (tenant_id, run_id, goal_revision),
+            ).fetchall()
+            for r in intent_rows:
+                res_payload = dict(r.get("result_json") or {}) if isinstance(r.get("result_json"), dict) else {}
+                rec: dict[str, Any] = {
+                    "id": str(r["id"]),
+                    "tool_name": str(r["tool_key"]),
+                    "action": str(r["tool_key"]),
+                    "status": str(r["status_code"]),
+                    "risk_class": str(r["risk_class"]),
+                }
+                if res_payload:
+                    rec["result"] = res_payload
+                tool_receipts.append(rec)
+                if str(r["risk_class"]) != "read":
+                    external_effects.append(rec)
+
+                # Extract verified artifact provenance from confirmed tool intent result_json
+                if str(r["status_code"]).upper() in ("DONE", "CONFIRMED", "SUCCEEDED"):
+                    art_id = res_payload.get("artifactId") or res_payload.get("artifact_id")
+                    art_sha = (
+                        res_payload.get("sha256") or res_payload.get("content_sha256") or res_payload.get("digest")
+                    )
+                    if art_id or art_sha:
+                        artifacts.append(
+                            {
+                                "artifact_id": str(art_id) if art_id else "",
+                                "name": str(res_payload.get("fileName") or res_payload.get("name") or art_id or ""),
+                                "sha256": str(art_sha or ""),
+                                "verified": bool(art_sha or art_id),
+                                "source_intent_id": str(r["id"]),
+                            }
+                        )
+                    # Extract real test execution receipts from sandbox_exec / test runner tool results
+                    if isinstance(res_payload.get("test_results"), list):
+                        for tr in res_payload["test_results"]:
+                            if isinstance(tr, dict):
+                                test_results.append(dict(tr))
+                    elif "exit_code" in res_payload and (
+                        "tests_passed" in res_payload or "passed_count" in res_payload
+                    ):
+                        exit_ok = int(res_payload.get("exit_code", 1)) == 0
+                        failed_cnt = int(res_payload.get("tests_failed", res_payload.get("failed_count", 0)) or 0)
+                        skipped_cnt = int(res_payload.get("tests_skipped", res_payload.get("skipped_count", 0)) or 0)
+                        passed_cnt = int(res_payload.get("tests_passed", res_payload.get("passed_count", 0)) or 0)
+                        raw_total = res_payload.get("total_count", res_payload.get("total"))
+                        total_cnt = (
+                            int(raw_total) if isinstance(raw_total, int) else (passed_cnt + failed_cnt + skipped_cnt)
+                        )
+                        suite_complete = bool(res_payload.get("suite_complete", True))
+                        all_ok = (
+                            exit_ok
+                            and failed_cnt == 0
+                            and skipped_cnt == 0
+                            and passed_cnt > 0
+                            and passed_cnt >= total_cnt
+                            and suite_complete
+                        )
+                        test_results.append(
+                            {
+                                "name": str(res_payload.get("suite") or r["tool_key"]),
+                                "status": "passed" if all_ok else "failed",
+                                "passed": all_ok,
+                                "passed_count": passed_cnt,
+                                "failed_count": failed_cnt,
+                                "skipped_count": skipped_cnt,
+                                "total_count": total_cnt,
+                                "suite_complete": suite_complete,
+                            }
+                        )
+
+            # Query verified generated_artifacts table if present (Migration 0034)
+            art_tbl = c.execute("SELECT to_regclass('agent.generated_artifacts') AS tbl").fetchone()
+            if art_tbl is not None and art_tbl.get("tbl") is not None:
+                art_rows = c.execute(
+                    "SELECT id::text, file_name, content_sha256 FROM agent.generated_artifacts"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND run_id=%s"
+                    " AND status = 'verified' AND content_sha256 IS NOT NULL",
+                    (tenant_id, owner_user_id, run_id),
+                ).fetchall()
+                for ar in art_rows:
+                    artifacts.append(
+                        {
+                            "artifact_id": str(ar["id"]),
+                            "name": str(ar.get("file_name") or ""),
+                            "sha256": str(ar.get("content_sha256") or ""),
+                            "verified": True,
+                        }
+                    )
+
+            # Query CAMP-G CanonicalEvidenceStore when table is present (Wave 2 integration)
+            ce_tbl = c.execute("SELECT to_regclass('agent.canonical_evidence') AS tbl").fetchone()
+            if ce_tbl is not None and ce_tbl.get("tbl") is not None:
+                canonical_store_available = True
+                ce_rows = c.execute(
+                    "SELECT id::text AS evidence_id, tenant_id::text, owner_user_id::text, workspace_id::text,"
+                    " source_artifact_id::text, content_digest, verification_status, revoked, valid_until,"
+                    " source_locator, authority_current, goal_revision, summary_text"
+                    " FROM agent.canonical_evidence"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND run_id=%s",
+                    (tenant_id, owner_user_id, run_id),
+                ).fetchall()
+                for cr in ce_rows:
+                    valid_until = cr.get("valid_until")
+                    canonical_evidence.append(
+                        CanonicalEvidenceRef(
+                            evidence_id=str(cr["evidence_id"]),
+                            tenant_id=str(cr["tenant_id"]),
+                            owner_user_id=str(cr["owner_user_id"]),
+                            workspace_id=str(cr["workspace_id"]),
+                            source_artifact_id=str(cr["source_artifact_id"]),
+                            content_digest=str(cr["content_digest"]),
+                            verification_status=str(cr.get("verification_status") or "unverified"),
+                            revoked=bool(cr.get("revoked", False)),
+                            valid_until=valid_until.isoformat()
+                            if valid_until is not None and hasattr(valid_until, "isoformat")
+                            else (str(valid_until) if valid_until is not None else None),
+                            source_locator=str(cr.get("source_locator") or ""),
+                            authority_current=bool(cr.get("authority_current", True)),
+                            goal_revision=int(cr["goal_revision"]) if cr.get("goal_revision") is not None else None,
+                            summary_text=str(cr.get("summary_text") or ""),
+                        )
+                    )
+
+            # Query subagent delegations & child verification results
+            sub_rows = c.execute(
+                "SELECT subagent_id, status, verification_verdict, result_summary, evidence_ids_json,"
+                " error_message, reserved_micro_usd, spent_micro_usd"
+                " FROM agent.subagent_delegations"
+                " WHERE tenant_id=%s AND parent_run_id=%s",
+                (tenant_id, run_id),
+            ).fetchall()
+            child_spend = 0
+            for sr in sub_rows:
+                st = str(sr["status"])
+                if st in ("queued", "running", "paused"):
+                    child_spend += max(int(sr["reserved_micro_usd"]), int(sr["spent_micro_usd"]))
+                    active_subagents.append(f"subagent:{sr['subagent_id']}:{st}")
+                else:
+                    child_spend += int(sr["spent_micro_usd"])
+                if st in ("failed", "budget_exceeded", "cancelled"):
+                    subagent_failures.append(f"{sr['subagent_id']}:{st}")
+                elif st == "completed" and str(sr.get("verification_verdict") or "").upper() == "VERIFIED":
+                    child_verifications.append(
+                        {
+                            "subagent_id": str(sr["subagent_id"]),
+                            "verdict": "VERIFIED",
+                            "summary": str(sr.get("result_summary") or ""),
+                            "evidence_ids": list(sr.get("evidence_ids_json") or []),
+                        }
+                    )
+                    tool_receipts.append(
+                        {
+                            "id": f"subagent:{sr['subagent_id']}",
+                            "tool_name": "task",
+                            "action": "durable_subagent",
+                            "status": "CONFIRMED",
+                            "risk_class": "read",
+                            "summary": str(sr.get("result_summary") or ""),
+                        }
+                    )
+
+            total_spent = spent_micro + child_spend
+            if (
+                run_row is not None
+                and run_row.get("max_cost_micro_usd") is not None
+                and total_spent > int(run_row["max_cost_micro_usd"])
+            ):
+                budget_exceeded = True
+            if goal_max_micro_usd is not None and total_spent > goal_max_micro_usd:
+                budget_exceeded = True
+
+        return AdmittedEvidenceBundle(
+            tool_receipts=tuple(tool_receipts),
+            external_effects=tuple(external_effects),
+            artifacts=tuple(artifacts),
+            test_results=tuple(test_results),
+            canonical_evidence=tuple(canonical_evidence),
+            pending_approvals=tuple(pending_approvals),
+            subagent_failures=tuple(subagent_failures),
+            active_subagents=tuple(active_subagents),
+            child_verifications=tuple(child_verifications),
+            canonical_evidence_store_available=canonical_store_available,
+            workspace_id=workspace_id,
+            total_spent_micro_usd=total_spent,
+            budget_exceeded=budget_exceeded,
+        )

@@ -303,9 +303,19 @@ TOOLS: dict[str, ToolSpec] = {
         _obj(
             {
                 "artifactId": {"type": "string", "format": "uuid"},
+                "action": {"type": "string", "enum": ["ingest_file_readonly", "retrieve", "grounded_answer"]},
                 "question": {"type": "string", "minLength": 1, "maxLength": 2000},
                 "query": {"type": "string", "minLength": 1, "maxLength": 2000},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 16},
+                "pageRange": {"type": "string", "minLength": 1, "maxLength": 64},
+                "pageStart": {"type": "integer", "minimum": 1, "maximum": 10000},
+                "pageEnd": {"type": "integer", "minimum": 1, "maximum": 10000},
+                "sectionIndex": {"type": "integer", "minimum": 0, "maximum": 10000},
+                "sectionLabel": {"type": "string", "minLength": 1, "maxLength": 256},
+                "chunkOffset": {"type": "integer", "minimum": 0, "maximum": 100000},
+                "chunkLimit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "maxChars": {"type": "integer", "minimum": 128, "maximum": 12000},
+                "allowLocalOcr": {"type": "boolean"},
             },
             ["artifactId"],
         ),
@@ -555,6 +565,38 @@ TOOLS: dict[str, ToolSpec] = {
         "read",
         False,
         "intelligence",
+    ),
+    "run_sandbox_pipeline": ToolSpec(
+        "run_sandbox_pipeline",
+        "Execute a typed multi-step DAG sandbox tool pipeline through Tool Gateway with durable checkpoints and effect receipts.",
+        _obj(
+            {
+                "pipeline_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "step_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "tool_name": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "args": {"type": "object"},
+                            "depends_on": {"type": "array", "items": {"type": "string"}},
+                            "max_retries": {"type": "integer", "minimum": 0, "maximum": 5},
+                            "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+                            "timeout_s": {"type": "number", "minimum": 0.1, "maximum": 600},
+                        },
+                        "required": ["step_id", "tool_name", "args"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            ["pipeline_id", "steps"],
+        ),
+        "write_reversible",
+        False,
+        "camp_a_pipeline",
     ),
 }
 

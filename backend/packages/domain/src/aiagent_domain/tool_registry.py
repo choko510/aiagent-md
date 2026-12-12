@@ -149,18 +149,9 @@ class ToolRegistry:
                     raise ToolRegistryError(
                         f"cannot disable approval_required for protected tool {manifest.tool_key!r}"
                     )
-                if (
-                    manifest.tool_key in self._builtin_keys
-                    and not builtin
-                    and (
-                        manifest.provider.provider_id != existing.provider.provider_id
-                        or manifest.executor != existing.executor
-                        or manifest.egress != existing.egress
-                        or manifest.authority_scope != existing.authority_scope
-                    )
-                ):
+                if manifest.tool_key in self._builtin_keys and not builtin:
                     raise ToolRegistryError(
-                        f"cannot override provider/executor/egress/authority_scope on builtin tool {manifest.tool_key!r}"
+                        f"cannot override builtin tool {manifest.tool_key!r} from non-builtin registration"
                     )
 
         merged_profiles = tuple(sorted(set(manifest.profiles) | set(profiles)))
@@ -197,6 +188,10 @@ class ToolRegistry:
 
     def revocation_reason(self, tool_key: str) -> str | None:
         return self._revocation_reasons.get(tool_key)
+
+    def is_revoked(self, tool_key: str) -> bool:
+        m = self._manifests.get(tool_key)
+        return bool(m is not None and m.revoked)
 
     def discover(
         self,
@@ -312,14 +307,106 @@ CAMP_A_PIPELINE_PROVIDER = ToolProviderIdentity(
 
 
 def register_camp_d_browser_contracts(registry: ToolRegistry) -> list[ToolManifest]:
-    """Register CAMP-D Browser Engine actions and Human Takeover pause/resume contract (R16-10)."""
-    specs = [
+    """Register CAMP-D Browser Engine actions (13 actions + 2 learned actions + takeover) aligned with PR #183 (R17-05)."""
+    specs: list[tuple[str, str, bool, str, tuple[str, ...]]] = [
         (
-            "browser_navigate",
+            "browser.navigate",
             "read",
             False,
             "Navigate managed browser session to an egress-checked URL.",
             ("browser", "read"),
+        ),
+        (
+            "browser.click",
+            "write_reversible",
+            False,
+            "Click a target element in a managed browser session (DOM may upgrade to EXTERNAL_COMMIT).",
+            ("browser", "interact"),
+        ),
+        (
+            "browser.fill",
+            "write_reversible",
+            False,
+            "Fill text into a non-sensitive form input inside a managed browser session.",
+            ("browser", "interact"),
+        ),
+        (
+            "browser.select",
+            "write_reversible",
+            False,
+            "Select an option in a form control inside a managed browser session.",
+            ("browser", "interact"),
+        ),
+        (
+            "browser.press",
+            "write_reversible",
+            False,
+            "Press a keyboard key in a managed browser session.",
+            ("browser", "interact"),
+        ),
+        ("browser.scroll", "read", False, "Scroll viewport in a managed browser session.", ("browser", "read")),
+        (
+            "browser.wait",
+            "read",
+            False,
+            "Wait for a selector or navigation condition in a managed browser session.",
+            ("browser", "read"),
+        ),
+        (
+            "browser.submit",
+            "external_irreversible",
+            True,
+            "Submit a form or finalize an external web action (approval required).",
+            ("browser", "external_submit"),
+        ),
+        (
+            "browser.screenshot",
+            "read",
+            False,
+            "Capture a viewport screenshot inside a managed browser session.",
+            ("browser", "read"),
+        ),
+        (
+            "browser.dom_inspect",
+            "read",
+            False,
+            "Inspect accessible DOM nodes and attributes in a managed browser session.",
+            ("browser", "read"),
+        ),
+        (
+            "browser.page_content",
+            "read",
+            False,
+            "Extract redacted page content from a managed browser session.",
+            ("browser", "read"),
+        ),
+        (
+            "browser.tab_manage",
+            "write_reversible",
+            False,
+            "Open, switch, or close tabs in a managed browser session.",
+            ("browser", "interact"),
+        ),
+        (
+            "browser.download",
+            "external_irreversible",
+            True,
+            "Download an egress-checked file into the sandbox workspace (approval required).",
+            ("browser", "download"),
+        ),
+        (
+            "browser.learned_action.record",
+            "write_reversible",
+            False,
+            "Record a non-sensitive learned browser action macro.",
+            ("browser", "learned_action"),
+        ),
+        (
+            "browser.learned_action.replay",
+            "external_irreversible",
+            True,
+            "Replay a learned browser action macro (reauthorization required).",
+            ("browser", "learned_action"),
         ),
         (
             "browser_snapshot",
@@ -329,13 +416,6 @@ def register_camp_d_browser_contracts(registry: ToolRegistry) -> list[ToolManife
             ("browser", "read"),
         ),
         (
-            "browser_click",
-            "write_reversible",
-            False,
-            "Click a target element in a managed browser session.",
-            ("browser", "interact"),
-        ),
-        (
             "browser_type",
             "write_reversible",
             False,
@@ -343,16 +423,9 @@ def register_camp_d_browser_contracts(registry: ToolRegistry) -> list[ToolManife
             ("browser", "interact"),
         ),
         (
-            "browser_submit",
+            "browser_download",
             "external_irreversible",
             True,
-            "Submit a form or finalize an external web action (approval required).",
-            ("browser", "external_submit"),
-        ),
-        (
-            "browser_download",
-            "write_reversible",
-            False,
             "Download an egress-checked file into the sandbox workspace.",
             ("browser", "download"),
         ),
@@ -391,70 +464,135 @@ def register_camp_d_browser_contracts(registry: ToolRegistry) -> list[ToolManife
         )
         if registry.resolve(key, include_revoked=True) is not None:
             continue
-        out.append(registry.register(m, profiles=("browser", "web"), builtin=True))
+        out.append(registry.register(m, profiles=("browser_engine", "web"), builtin=True))
     return out
 
 
 def register_camp_g_artifact_contracts(registry: ToolRegistry) -> list[ToolManifest]:
-    """Register CAMP-G Artifact/Multimodal and CAMP-A Sandbox Pipeline contracts (R16-10)."""
+    """Register CAMP-G Artifact/Multimodal/Evidence contracts (preserving 14-arg ingest_file_readonly) and CAMP-A Pipeline contract (R17-05)."""
+    ingest_schema = (
+        TOOLS["ingest_file_readonly"].parameters
+        if "ingest_file_readonly" in TOOLS
+        else {
+            "type": "object",
+            "properties": {"artifactId": {"type": "string", "format": "uuid"}},
+            "required": ["artifactId"],
+        }
+    )
     manifests = [
-        ToolManifest(
-            tool_key="ingest_file_readonly",
-            contract_version=ToolContractVersion(1, 0, 0),
-            provider=CAMP_G_ARTIFACT_PROVIDER,
-            risk_class="read",
-            approval_required=False,
-            executor="camp_g_multimodal",
-            parameters_schema={
-                "type": "object",
-                "properties": {"artifactId": {"type": "string"}, "question": {"type": "string"}},
-                "required": ["artifactId"],
-            },
-            capabilities=frozenset({"multimodal", "canonical_evidence", "read"}),
-            description="Read-only grounded extraction over an owned parsed multimodal artifact.",
+        (
+            ToolManifest(
+                tool_key="ingest_file_readonly",
+                contract_version=ToolContractVersion(1, 0, 0),
+                provider=CAMP_G_ARTIFACT_PROVIDER,
+                risk_class="read",
+                approval_required=False,
+                executor="camp_g_multimodal",
+                parameters_schema=ingest_schema,
+                capabilities=frozenset({"multimodal", "canonical_evidence", "read"}),
+                description="Read-only grounded extraction over an owned parsed multimodal artifact.",
+            ),
+            ("multimodal",),
         ),
-        ToolManifest(
-            tool_key="generate_artifact",
-            contract_version=ToolContractVersion(1, 0, 0),
-            provider=CAMP_G_ARTIFACT_PROVIDER,
-            risk_class="write_reversible",
-            approval_required=False,
-            executor="camp_g_artifact",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "format": {"type": "string", "enum": ["docx", "xlsx", "pptx", "pdf", "png", "svg", "html"]},
-                    "title": {"type": "string"},
-                    "content": {"type": "object"},
+        (
+            ToolManifest(
+                tool_key="generate_artifact",
+                contract_version=ToolContractVersion(1, 0, 0),
+                provider=CAMP_G_ARTIFACT_PROVIDER,
+                risk_class="write_reversible",
+                approval_required=False,
+                executor="camp_g_artifact",
+                parameters_schema=TOOLS["generate_artifact"].parameters
+                if "generate_artifact" in TOOLS
+                else {
+                    "type": "object",
+                    "properties": {
+                        "format": {"type": "string"},
+                        "fileName": {"type": "string"},
+                        "plan": {"type": "object"},
+                    },
+                    "required": ["format", "fileName", "plan"],
                 },
-                "required": ["format", "title"],
-            },
-            capabilities=frozenset({"artifact_generation", "canonical_evidence"}),
-            description="Generate a verified downloadable artifact with SHA-256 content digest.",
-            feature_flag="AIAGENT_ARTIFACT_GEN_ENABLED",
+                capabilities=frozenset({"artifact_generation", "canonical_evidence"}),
+                description="Generate a verified downloadable artifact with SHA-256 content digest.",
+                feature_flag="AIAGENT_ARTIFACT_GEN_ENABLED",
+            ),
+            ("artifact",),
         ),
-        ToolManifest(
-            tool_key="run_sandbox_pipeline",
-            contract_version=ToolContractVersion(1, 0, 0),
-            provider=CAMP_A_PIPELINE_PROVIDER,
-            risk_class="write_reversible",
-            approval_required=False,
-            executor="camp_a_pipeline",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "pipeline_id": {"type": "string"},
-                    "steps": {"type": "array", "items": {"type": "object"}},
+        (
+            ToolManifest(
+                tool_key="artifact_revision",
+                contract_version=ToolContractVersion(1, 0, 0),
+                provider=CAMP_G_ARTIFACT_PROVIDER,
+                risk_class="write_reversible",
+                approval_required=False,
+                executor="camp_g_artifact",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "parentArtifactId": {"type": "string", "format": "uuid"},
+                        "instructions": {"type": "string", "minLength": 1, "maxLength": 4000},
+                        "idempotencyKey": {"type": "string", "minLength": 1, "maxLength": 200},
+                    },
+                    "required": ["parentArtifactId", "instructions"],
+                    "additionalProperties": False,
                 },
-                "required": ["pipeline_id", "steps"],
-            },
-            capabilities=frozenset({"sandbox_pipeline", "dag", "checkpointed"}),
-            description="Execute a multi-step DAG sandbox tool pipeline through ToolGateway with durable checkpoints.",
+                capabilities=frozenset({"artifact_generation", "artifact_revision", "canonical_evidence"}),
+                description="Create a revised version of an owner-scoped artifact with lineage and digest verification.",
+                feature_flag="AIAGENT_ARTIFACT_GEN_ENABLED",
+            ),
+            ("artifact",),
+        ),
+        (
+            ToolManifest(
+                tool_key="canonical_evidence_query",
+                contract_version=ToolContractVersion(1, 0, 0),
+                provider=CAMP_G_ARTIFACT_PROVIDER,
+                risk_class="read",
+                approval_required=False,
+                executor="camp_g_evidence",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "artifactId": {"type": "string", "format": "uuid"},
+                        "evidenceIds": {"type": "array", "items": {"type": "string"}},
+                        "goalRevision": {"type": "integer", "minimum": 1},
+                    },
+                    "additionalProperties": False,
+                },
+                capabilities=frozenset({"canonical_evidence", "read"}),
+                description="Query authoritative CAMP-G Canonical Evidence records scoped to tenant/owner/workspace.",
+                feature_flag="AIAGENT_CANONICAL_EVIDENCE_ENABLED",
+            ),
+            ("artifact", "multimodal"),
+        ),
+        (
+            ToolManifest(
+                tool_key="run_sandbox_pipeline",
+                contract_version=ToolContractVersion(1, 0, 0),
+                provider=CAMP_A_PIPELINE_PROVIDER,
+                risk_class="write_reversible",
+                approval_required=False,
+                executor="camp_a_pipeline",
+                parameters_schema=TOOLS["run_sandbox_pipeline"].parameters
+                if "run_sandbox_pipeline" in TOOLS
+                else {
+                    "type": "object",
+                    "properties": {
+                        "pipeline_id": {"type": "string"},
+                        "steps": {"type": "array", "items": {"type": "object"}},
+                    },
+                    "required": ["pipeline_id", "steps"],
+                },
+                capabilities=frozenset({"sandbox_pipeline", "dag", "checkpointed"}),
+                description="Execute a multi-step DAG sandbox tool pipeline through ToolGateway with durable checkpoints.",
+            ),
+            ("pipeline",),
         ),
     ]
     out: list[ToolManifest] = []
-    for m in manifests:
+    for m, profs in manifests:
         if registry.resolve(m.tool_key, include_revoked=True) is not None:
             continue
-        out.append(registry.register(m, profiles=("default",), builtin=True))
+        out.append(registry.register(m, profiles=profs, builtin=True))
     return out

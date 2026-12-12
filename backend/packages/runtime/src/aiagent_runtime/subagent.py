@@ -320,6 +320,10 @@ class PersistentSubagentDelegationStore:
         spec: SubagentSpec,
         profile_code: str = "default",
         max_depth: int = 8,
+        expected_lease_epoch: int | None = None,
+        expected_goal_revision: int | None = None,
+        expected_restore_incarnation: int | None = None,
+        max_total_subagents: int = 8,
     ) -> tuple[str, str, str]:
         """Atomically reserve parent budget and create child Task, GoalRevision, Run, seed checkpoint, and Delegation.
 
@@ -338,16 +342,38 @@ class PersistentSubagentDelegationStore:
         with db.tx(tenant=tenant_id) as conn:
             # Lock the parent run row so concurrent child spawns cannot double-spend parent budget.
             parent_run = conn.execute(
-                "SELECT id, task_id, status_code, allowed_models, restore_incarnation, max_cost_micro_usd"
-                " FROM agent.runs"
-                " WHERE tenant_id = %s AND id = %s"
-                " FOR UPDATE",
+                "SELECT r.id, r.task_id, r.status_code, r.allowed_models, r.restore_incarnation,"
+                " r.max_cost_micro_usd, r.lease_epoch, r.cancel_requested, r.pause_requested,"
+                " t.goal_revision, t.profile_code"
+                " FROM agent.runs r JOIN agent.tasks t ON t.tenant_id = r.tenant_id AND t.id = r.task_id"
+                " WHERE r.tenant_id = %s AND r.id = %s"
+                " FOR UPDATE OF r",
                 (tenant_id, parent_run_id),
             ).fetchone()
             if parent_run is None or parent_run["task_id"] != parent_task_id:
                 raise DelegationError("parent run not found for parent task")
-            if parent_run["status_code"] in _TERMINAL_RUN_STATUSES or parent_run["status_code"] == "CANCELLING":
+            if (
+                parent_run["status_code"] in _TERMINAL_RUN_STATUSES
+                or parent_run["status_code"] == "CANCELLING"
+                or bool(parent_run["cancel_requested"])
+                or bool(parent_run["pause_requested"])
+            ):
                 raise DelegationError(f"parent run status {parent_run['status_code']} cannot spawn subagents")
+            if expected_lease_epoch is not None and int(parent_run["lease_epoch"]) != int(expected_lease_epoch):
+                raise DelegationError("parent run lease_epoch fenced out")
+            if expected_goal_revision is not None and int(parent_run["goal_revision"]) != int(expected_goal_revision):
+                raise DelegationError("parent task goal_revision is stale")
+            if expected_restore_incarnation is not None and int(parent_run["restore_incarnation"]) != int(
+                expected_restore_incarnation
+            ):
+                raise DelegationError("parent run restore_incarnation mismatch")
+            profile_code = str(parent_run["profile_code"] or profile_code)
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM agent.subagent_delegations WHERE tenant_id = %s AND parent_run_id = %s",
+                (tenant_id, parent_run_id),
+            ).fetchone()
+            if total_row is not None and int(total_row["cnt"]) >= max(1, int(max_total_subagents)):
+                raise DelegationError(f"max_total_subagents ({max_total_subagents}) exceeded")
 
             # R16-05: Derive authoritative delegation depth from PostgreSQL (never trust caller-supplied depth).
             depth_row = conn.execute(
@@ -364,7 +390,7 @@ class PersistentSubagentDelegationStore:
             # Privilege narrowing against parent GoalSpec (if persisted)
             parent_spec = conn.execute(
                 "SELECT allowed_tools_json, forbidden_actions_json, hard_constraints_json,"
-                " deadline_at, required_approvals_json, evidence_requirements_json"
+                " deadline_at, required_approvals_json, evidence_requirements_json, budget_micro_usd"
                 " FROM agent.task_goal_specs"
                 " WHERE tenant_id = %s AND task_id = %s"
                 " ORDER BY goal_revision DESC LIMIT 1",
@@ -391,68 +417,69 @@ class PersistentSubagentDelegationStore:
                 if overlap:
                     raise DelegationError(f"child allowed_tools include parent forbidden actions: {overlap}")
 
-            parent_cap = parent_run["max_cost_micro_usd"]
+            spec_cap = (
+                int(parent_spec["budget_micro_usd"])
+                if parent_spec is not None and parent_spec.get("budget_micro_usd") is not None
+                else None
+            )
+            run_cap = int(parent_run["max_cost_micro_usd"]) if parent_run["max_cost_micro_usd"] is not None else None
+            caps = [c for c in (run_cap, spec_cap) if c is not None]
+            parent_cap = min(caps) if caps else None
             if parent_cap is not None:
                 budget_row = conn.execute(
-                    "SELECT"
-                    " COALESCE(SUM(CASE WHEN status IN ('queued', 'running', 'paused') THEN reserved_micro_usd ELSE 0 END), 0) AS active_reserved,"
-                    " COALESCE(SUM(spent_micro_usd), 0) AS total_spent"
+                    "SELECT COALESCE(SUM(GREATEST(reserved_micro_usd, spent_micro_usd)), 0)::bigint AS subagent_committed"
                     " FROM agent.subagent_delegations"
                     " WHERE tenant_id = %s AND parent_run_id = %s",
                     (tenant_id, parent_run_id),
                 ).fetchone()
                 assert budget_row is not None
                 parent_spend_row = conn.execute(
-                    "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
+                    "SELECT settlement_status, spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
                     (tenant_id, parent_run_id),
                 ).fetchone()
+                p_settle = str(parent_spend_row["settlement_status"]) if parent_spend_row is not None else "ZERO_COST"
+                if p_settle in ("PENDING", "UNKNOWN"):
+                    raise DelegationError(
+                        f"parent cost settlement {p_settle} blocks concurrent child budget reservation"
+                    )
                 parent_own_spent = (
                     int(parent_spend_row["spend_micro_usd"])
                     if parent_spend_row and parent_spend_row.get("spend_micro_usd") is not None
                     else 0
                 )
-                committed = parent_own_spent + int(budget_row["active_reserved"]) + int(budget_row["total_spent"])
+                committed = parent_own_spent + int(budget_row["subagent_committed"])
                 if committed + spec.budget_micro_usd > int(parent_cap):
                     raise DelegationError(
                         f"parent budget exceeded: committed={committed} + requested={spec.budget_micro_usd} > cap={int(parent_cap)}"
                     )
 
-            conn.execute(
-                "INSERT INTO agent.tasks(tenant_id, id, owner_user_id, workspace_id, parent_task_id, profile_code, status_code)"
-                " VALUES (%s, %s, %s, %s, %s, %s, 'QUEUED')",
-                (tenant_id, child_task_id, owner_user_id, workspace_id, parent_task_id, profile_code),
-            )
-            conn.execute(
-                "INSERT INTO agent.task_goal_revisions(tenant_id, task_id, revision, goal_text, goal_sha256, created_by_user_id)"
-                " VALUES (%s, %s, 1, %s, %s, %s)",
-                (tenant_id, child_task_id, spec.objective, sha256_hex(spec.objective), owner_user_id),
-            )
             allowed_models = list(parent_run["allowed_models"] or []) or ["fake-gateway"]
-            conn.execute(
-                "INSERT INTO agent.runs(tenant_id, id, task_id, attempt_no, input_goal_revision, status_code,"
-                " allowed_models, restore_incarnation, head_revision, current_checkpoint_id, max_cost_micro_usd)"
-                " VALUES (%s, %s, %s, 1, 1, 'CREATED', %s, %s, 1, %s, %s)",
-                (
-                    tenant_id,
-                    child_run_id,
-                    child_task_id,
-                    allowed_models,
-                    int(parent_run["restore_incarnation"]),
-                    cp_id,
-                    spec.budget_micro_usd,
-                ),
-            )
             seed_entry = {"kind": "user", "content": spec.objective, "tool_calls": []}
             snap = sha256_hex({"prev": None, "rev": 1, "kind": "user", "stream": "main", "payload": seed_entry})
             conn.execute(
-                "INSERT INTO agent.run_checkpoints(tenant_id, id, task_id, run_id, checkpoint_revision, stream, entry_kind,"
-                " request_key, writer_ref, writer_lease_epoch, applied_goal_revision, checkpoint_json, snapshot_sha256)"
-                " VALUES (%s, %s, %s, %s, 1, 'main', 'user', 'seed-1', 'subagent', 0, 1, %s, %s)",
-                (tenant_id, cp_id, child_task_id, child_run_id, Jsonb(seed_entry), snap),
-            )
-            conn.execute(
-                "UPDATE agent.tasks SET active_run_id = %s, updated_at = now() WHERE tenant_id = %s AND id = %s",
-                (child_run_id, tenant_id, child_task_id),
+                "SELECT agent.create_delegated_child_run_records("
+                "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid,"
+                " %s::uuid, %s::uuid, %s::uuid, %s::text, %s::text, %s::text,"
+                " %s::text[], %s::bigint, %s::bigint, %s::jsonb, %s::text, %s::bigint)",
+                (
+                    tenant_id,
+                    parent_task_id,
+                    parent_run_id,
+                    owner_user_id,
+                    workspace_id,
+                    child_task_id,
+                    child_run_id,
+                    cp_id,
+                    profile_code,
+                    spec.objective,
+                    sha256_hex(spec.objective),
+                    allowed_models,
+                    int(parent_run["restore_incarnation"]),
+                    spec.budget_micro_usd,
+                    Jsonb(seed_entry),
+                    snap,
+                    expected_lease_epoch,
+                ),
             )
             # R16-05: Persist narrowed child task_goal_specs with source='delegation' & parent_authority_json
             child_goal_id = f"subgoal:{spec.subagent_id}:{child_task_id[:8]}"

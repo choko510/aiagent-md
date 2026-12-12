@@ -1,5 +1,8 @@
 -- 0072_camp_a_agent_runtime_closure.down.sql: Rollback CAMP-A runtime tables cleanly.
 
+DROP POLICY IF EXISTS artgen_artifact_runtime_read ON agent.generated_artifacts;
+REVOKE SELECT ON agent.generated_artifacts FROM aiagent_runtime;
+DROP FUNCTION IF EXISTS agent.create_delegated_child_run_records(uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, text, text, text, text[], bigint, bigint, jsonb, text, bigint);
 DROP TABLE IF EXISTS agent.control_command_receipts CASCADE;
 DROP TABLE IF EXISTS agent.sandbox_pipeline_runs CASCADE;
 DROP TABLE IF EXISTS agent.subagent_delegations CASCADE;

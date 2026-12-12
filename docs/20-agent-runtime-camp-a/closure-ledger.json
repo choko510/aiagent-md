@@ -1263,5 +1263,47 @@
       "downstream-handoff.md",
       "closure-ledger.json"
     ]
+  },
+  "r17_reachability_closure": {
+    "release": "R17",
+    "pr": 184,
+    "audit_baseline_pr": 174,
+    "audit_baseline_sha": "8dacdc11a69049af098524333dccd3bba6a4b715",
+    "evidence_docs": [
+      "docs/20-agent-runtime-camp-a/r17-acceptance-evidence.json",
+      "docs/20-agent-runtime-camp-a/r17-independent-review.json",
+      "docs/20-agent-runtime-camp-a/r17-wave2-handoff.md"
+    ],
+    "evidence_levels": {
+      "VERIFIED_PRODUCT_PATH": [
+        "R17-01 / Scenario A (Durable Subagent real DeepAgents invocation)",
+        "R17-02 / Scenario B (Sandbox Pipeline real DeepAgents invocation + approval restart/resume)",
+        "R17-03 (Strict Executable Planner Step Binding)",
+        "R17-04 / Scenario C (Result Verifier real PG evidence admission)",
+        "R17-05 (Canonical ToolRegistry reachability & revocations)",
+        "R17-07 / Scenario D (Trivial chat 1-call / 0-plan regression)"
+      ],
+      "VERIFIED_LOCAL_AND_PG": [
+        "R17-06 (Concurrent FOR UPDATE barrier race, metered ModelGateway, grandchild rollup, UNKNOWN pin)",
+        "R17-08 (Independent 3-reviewer P0/P1 regression suite)"
+      ],
+      "INTERNAL_DEPENDENCY_PENDING": [
+        "CAMP-G live agent.canonical_evidence table (PR #182)",
+        "CAMP-D live external web/browser takeover adapters (PR #183)"
+      ]
+    },
+    "independent_review_summary": {
+      "reviewers": 3,
+      "p0_found": 4,
+      "p0_fixed": 4,
+      "p1_found": 15,
+      "p1_fixed": 15,
+      "verdict": "PASS_ALL_P0_P1_CLOSED"
+    },
+    "migration_proposal": {
+      "camp_a_pr_184": "0072",
+      "camp_g_pr_182": "0073",
+      "camp_d_pr_183": "0074"
+    }
   }
 }

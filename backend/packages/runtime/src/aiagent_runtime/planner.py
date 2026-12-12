@@ -461,6 +461,7 @@ class PlanStep:
     subagent_id: str | None = None
     artifact_ids: list[str] = field(default_factory=list)
     tool_call_ids: list[str] = field(default_factory=list)
+    expected_args: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -481,6 +482,7 @@ class PlanStep:
             "subagent_id": self.subagent_id,
             "artifact_ids": list(self.artifact_ids),
             "tool_call_ids": list(self.tool_call_ids),
+            "expected_args": dict(self.expected_args),
         }
 
     @classmethod
@@ -503,6 +505,7 @@ class PlanStep:
             subagent_id=str(d["subagent_id"]) if d.get("subagent_id") is not None else None,
             artifact_ids=[str(x) for x in d.get("artifact_ids", [])],
             tool_call_ids=[str(x) for x in d.get("tool_call_ids", [])],
+            expected_args=dict(d.get("expected_args") or {}),
         )
 
 
@@ -906,50 +909,156 @@ class ExecutionPlan:
         if artifact_id and artifact_id not in self.steps[step_id].artifact_ids:
             self.steps[step_id].artifact_ids.append(artifact_id)
 
-    def next_step_for_tool(self, tool_name: str) -> PlanStep | None:
-        """Return an active, waiting-resume, or ready step bound to tool_name, or the first ready step."""
+    @staticmethod
+    def _args_compatible(step: PlanStep, tool_args: dict[str, Any] | None) -> bool:
+        if not step.expected_args or tool_args is None:
+            return True
+        return all(tool_args.get(k) == v for k, v in step.expected_args.items())
+
+    @staticmethod
+    def _unbound_step_compatible_with_tool(step: PlanStep, tool_name: str) -> bool:
+        """Prevent unrelated read-only/search tools from being bound to artifact-generation or mutating steps (R17-03)."""
+        text = f"{step.description} {step.expected_result}".lower()
+        artifact_markers = (
+            "generate_artifact",
+            "artifact:",
+            "create file",
+            "create artifact",
+            "build report",
+            "成果物",
+            "ファイル生成",
+        )
+        if any(m in text for m in artifact_markers) and tool_name in ("search", "http_fetch", "read_file"):
+            return False
+        send_markers = ("send_message", "send email", "送信")
+        return not (any(m in text for m in send_markers) and tool_name in ("search", "http_fetch", "read_file"))
+
+    def next_step_for_tool(
+        self,
+        tool_name: str,
+        *,
+        tool_args: dict[str, Any] | None = None,
+        tool_call_id: str | None = None,
+    ) -> PlanStep | None:
+        """Strictly bind a tool call to its matching PlanStep, enforcing tool match, arg compatibility, DAG deps, and parallel-call safety (R17-03)."""
+        # 1. Exact RUNNING step match
         for step in self.steps.values():
-            if step.status == StepStatus.RUNNING and (step.tool_name in (None, tool_name)):
+            if step.status == StepStatus.RUNNING and step.tool_name == tool_name:
+                if tool_call_id and step.tool_call_ids and tool_call_id not in step.tool_call_ids:
+                    raise PlanValidationError(
+                        f"step {step.step_id!r} already has active tool_call_id {step.tool_call_ids[-1]!r}; "
+                        f"parallel conflicting call {tool_call_id!r} rejected"
+                    )
+                if not self._args_compatible(step, tool_args):
+                    raise PlanValidationError(
+                        f"tool {tool_name!r} args do not match step {step.step_id!r} expected_args"
+                    )
+                return step
+
+        # 2. Exact WAITING_APPROVAL / WAITING_INPUT resume match
+        for step in self.steps.values():
+            if step.status in (StepStatus.WAITING_APPROVAL, StepStatus.WAITING_INPUT) and step.tool_name == tool_name:
+                if not self._args_compatible(step, tool_args):
+                    raise PlanValidationError(
+                        f"tool {tool_name!r} args do not match step {step.step_id!r} expected_args"
+                    )
+                return step
+
+        # 3. Exact PENDING / READY step match — enforce DAG dependencies strictly!
+        exact_candidates = [
+            st
+            for st in self.steps.values()
+            if st.tool_name == tool_name and st.status in (StepStatus.PENDING, StepStatus.READY)
+        ]
+        if exact_candidates:
+            unmet_errors: list[str] = []
+            for st in exact_candidates:
+                unmet = [d for d in st.depends_on if self.steps[d].status != StepStatus.COMPLETED]
+                if not unmet:
+                    if not self._args_compatible(st, tool_args):
+                        raise PlanValidationError(
+                            f"tool {tool_name!r} args do not match step {st.step_id!r} expected_args"
+                        )
+                    return st
+                unmet_errors.append(f"{st.step_id}(needs {unmet})")
+            raise PlanValidationError(
+                f"tool {tool_name!r} cannot execute before dependencies complete: {', '.join(unmet_errors)}"
+            )
+
+        # 4. Unbound (tool_name=None) RUNNING/WAITING/READY step, ONLY if semantically compatible (never steal an explicit-tool step!)
+        for step in self.steps.values():
+            if step.status == StepStatus.RUNNING and step.tool_name is None:
+                if not self._unbound_step_compatible_with_tool(step, tool_name):
+                    continue
+                if tool_call_id and step.tool_call_ids and tool_call_id not in step.tool_call_ids:
+                    raise PlanValidationError(
+                        f"step {step.step_id!r} already has active tool_call_id {step.tool_call_ids[-1]!r}"
+                    )
                 return step
         for step in self.steps.values():
-            if step.status in (StepStatus.WAITING_APPROVAL, StepStatus.WAITING_INPUT) and (
-                step.tool_name in (None, tool_name)
+            if (
+                step.status in (StepStatus.WAITING_APPROVAL, StepStatus.WAITING_INPUT)
+                and step.tool_name is None
+                and self._unbound_step_compatible_with_tool(step, tool_name)
             ):
                 return step
-        ready = self.ready_steps()
-        for step in ready:
-            if step.tool_name == tool_name:
+        for step in self.ready_steps():
+            if (
+                step.tool_name is None
+                and self._unbound_step_compatible_with_tool(step, tool_name)
+                and self._args_compatible(step, tool_args)
+            ):
                 return step
-        return ready[0] if ready else None
+        return None
 
     def incomplete_required_steps(self) -> list[str]:
-        return [
-            sid
-            for sid, st in self.steps.items()
-            if st.required and st.status not in (StepStatus.COMPLETED, StepStatus.SKIPPED, StepStatus.SUPERSEDED)
-        ]
+        """Return all required steps that have not reached COMPLETED (never treat SKIPPED/SUPERSEDED required steps as done)."""
+        return [sid for sid, st in self.steps.items() if st.required and st.status != StepStatus.COMPLETED]
 
     def replan_with_strategy_shift(
-        self, reason: str, *, trigger: ReplanTrigger = ReplanTrigger.PREMISE_BROKEN
+        self,
+        reason: str,
+        *,
+        trigger: ReplanTrigger = ReplanTrigger.PREMISE_BROKEN,
+        new_evidence_summary: str = "",
+        preferred_tool: str | None = None,
     ) -> list[str]:
-        """Execute a real strategy-shifting replan while reusing COMPLETED steps (R16-08)."""
+        """Execute a grounded strategy-shifting replan carrying forward unmet required acceptance criteria while reusing COMPLETED steps (R17-03)."""
         completed_ids = tuple(sid for sid, st in self.steps.items() if st.status == StepStatus.COMPLETED)
-        superseded = [
-            sid
-            for sid, st in self.steps.items()
+        superseded_steps = [
+            st
+            for st in self.steps.values()
             if st.status not in (StepStatus.COMPLETED, StepStatus.RUNNING, StepStatus.SUPERSEDED)
         ]
+        superseded = [st.step_id for st in superseded_steps]
+        carried_criteria: list[str] = []
+        carried_approval = False
+        for st in superseded_steps:
+            if st.required:
+                cand = (st.expected_result or st.description).strip()
+                if cand and cand not in carried_criteria:
+                    carried_criteria.append(cand)
+                if st.approval_required:
+                    carried_approval = True
+        if not carried_criteria and self.goal.acceptance_criteria:
+            carried_criteria = list(self.goal.acceptance_criteria)
+        expected_str = "; ".join(carried_criteria) if carried_criteria else "Satisfy remaining goal acceptance criteria"
+        ev_note = f" [evidence: {new_evidence_summary[:100]}]" if new_evidence_summary.strip() else ""
         new_sid = f"replan_r{self.revision + 1}_alt"
         alt_step = PlanStep(
             step_id=new_sid,
-            description=f"Alternative strategy after {reason[:120]}",
+            description=f"Recover from {reason[:120]}{ev_note} — fulfill: {expected_str[:200]}",
+            tool_name=preferred_tool,
             depends_on=completed_ids,
-            expected_result="Progress with new verified evidence",
+            required=True,
+            expected_result=expected_str,
+            approval_required=carried_approval,
             verification_required=True,
         )
         self.replan_for_trigger(trigger, [alt_step], reason=reason)
         if superseded:
             self.replan_history[-1]["superseded_steps"] = superseded
+            self.replan_history[-1]["carried_criteria"] = carried_criteria
         return superseded
 
     def mark_completed(self, step_id: str, *, summary: str = "", evidence_ids: list[str] | None = None) -> None:
@@ -991,8 +1100,8 @@ class ExecutionPlan:
         if cleaned:
             self.steer_notes.append(cleaned)
 
-    def replan(self, new_pending_steps: list[PlanStep]) -> None:
-        """Replace remaining pending/failed steps while preserving completed history."""
+    def replan(self, new_pending_steps: list[PlanStep], *, allow_drop_required: bool = False) -> None:
+        """Replace remaining pending/failed steps while preserving completed history and required acceptance criteria (R17-03)."""
         if self.control_status == RunControlStatus.CANCELLED:
             raise PlanValidationError("cannot replan a cancelled execution")
         if self.replan_count >= self.goal.max_replans:
@@ -1000,6 +1109,15 @@ class ExecutionPlan:
         preserved = {
             sid: st for sid, st in self.steps.items() if st.status in (StepStatus.COMPLETED, StepStatus.RUNNING)
         }
+        dropped_required = [
+            st
+            for sid, st in self.steps.items()
+            if sid not in preserved and st.required and st.status != StepStatus.COMPLETED
+        ]
+        if dropped_required and not allow_drop_required and not any(st.required for st in new_pending_steps):
+            raise PlanValidationError(
+                "replan cannot drop all remaining required steps without a replacement required step"
+            )
         merged = dict(preserved)
         for st in new_pending_steps:
             if st.step_id in preserved:

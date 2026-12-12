@@ -274,3 +274,155 @@ CREATE TRIGGER control_command_receipts_append_only
 GRANT SELECT (id, tenant_id, run_id, tool_key, decision_code, requested_at)
     ON agent.approval_records TO aiagent_model_gateway;
 GRANT EXECUTE ON FUNCTION agent.run_cost_settlement_summary(uuid, uuid) TO aiagent_api;
+
+-- Narrow SECURITY DEFINER child-run creation helper so aiagent_runtime can spawn
+-- durable delegated child runs without gaining direct INSERT on agent.run_checkpoints,
+-- agent.runs, agent.tasks, or agent.task_goal_revisions (preserves least-privilege boundary).
+CREATE OR REPLACE FUNCTION agent.create_delegated_child_run_records(
+    p_tenant_id uuid,
+    p_parent_task_id uuid,
+    p_parent_run_id uuid,
+    p_owner_user_id uuid,
+    p_workspace_id uuid,
+    p_child_task_id uuid,
+    p_child_run_id uuid,
+    p_seed_cp_id uuid,
+    p_profile_code text,
+    p_objective text,
+    p_goal_sha256 text,
+    p_allowed_models text[],
+    p_restore_incarnation bigint,
+    p_budget_micro_usd bigint,
+    p_seed_entry jsonb,
+    p_snapshot_sha256 text,
+    p_expected_lease_epoch bigint DEFAULT NULL
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, agent
+AS $$
+DECLARE
+    v_ctx_tenant uuid;
+    v_parent_status text;
+    v_parent_task uuid;
+    v_parent_cap bigint;
+    v_parent_owner uuid;
+    v_parent_ws uuid;
+    v_parent_profile text;
+    v_parent_deadline timestamptz;
+    v_parent_models text[];
+    v_parent_incarnation bigint;
+    v_parent_lease_epoch bigint;
+    v_parent_lease_exp timestamptz;
+    v_cancel_req boolean;
+    v_pause_req boolean;
+    v_live_incarnation bigint;
+    v_parent_settle_status text;
+    v_parent_own_spent bigint;
+    v_children_committed bigint;
+    v_committed bigint;
+BEGIN
+    v_ctx_tenant := nullif(current_setting('aiagent.tenant_id', true), '')::uuid;
+    IF v_ctx_tenant IS NULL OR v_ctx_tenant <> p_tenant_id THEN
+        RAISE EXCEPTION 'tenant context mismatch for delegated child creation';
+    END IF;
+
+    SELECT restore_incarnation INTO v_live_incarnation FROM agent.schema_control LIMIT 1;
+
+    SELECT r.task_id, r.status_code, r.max_cost_micro_usd, r.allowed_models,
+           r.restore_incarnation, r.lease_epoch, r.lease_expires_at,
+           r.cancel_requested, r.pause_requested,
+           t.owner_user_id, t.workspace_id, t.profile_code, t.deadline_at
+      INTO v_parent_task, v_parent_status, v_parent_cap, v_parent_models,
+           v_parent_incarnation, v_parent_lease_epoch, v_parent_lease_exp,
+           v_cancel_req, v_pause_req,
+           v_parent_owner, v_parent_ws, v_parent_profile, v_parent_deadline
+      FROM agent.runs r
+      JOIN agent.tasks t ON t.tenant_id = r.tenant_id AND t.id = r.task_id
+     WHERE r.tenant_id = p_tenant_id AND r.id = p_parent_run_id
+       FOR UPDATE OF r;
+
+    IF NOT FOUND OR v_parent_task <> p_parent_task_id THEN
+        RAISE EXCEPTION 'parent run not found for parent task';
+    END IF;
+    IF v_parent_owner <> p_owner_user_id OR v_parent_ws <> p_workspace_id THEN
+        RAISE EXCEPTION 'child owner/workspace must match parent task';
+    END IF;
+    IF v_parent_profile <> p_profile_code THEN
+        RAISE EXCEPTION 'child profile_code must match parent task profile';
+    END IF;
+    IF v_parent_incarnation <> p_restore_incarnation OR (v_live_incarnation IS NOT NULL AND v_parent_incarnation <> v_live_incarnation) THEN
+        RAISE EXCEPTION 'restore_incarnation mismatch for delegated child creation';
+    END IF;
+    IF p_allowed_models IS NULL OR cardinality(p_allowed_models) = 0 OR NOT (p_allowed_models <@ v_parent_models) THEN
+        RAISE EXCEPTION 'child allowed_models must be a non-empty subset of parent allowed_models';
+    END IF;
+    IF v_parent_status IN ('SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'CANCELLING', 'EXPIRED', 'BUDGET_EXHAUSTED')
+       OR v_cancel_req OR v_pause_req THEN
+        RAISE EXCEPTION 'parent run status % (cancel=% pause=%) cannot spawn subagents', v_parent_status, v_cancel_req, v_pause_req;
+    END IF;
+    IF p_expected_lease_epoch IS NOT NULL THEN
+        IF v_parent_lease_epoch <> p_expected_lease_epoch THEN
+            RAISE EXCEPTION 'parent lease_epoch mismatch for delegated child creation';
+        END IF;
+        IF v_parent_lease_exp IS NOT NULL AND v_parent_lease_exp <= clock_timestamp() THEN
+            RAISE EXCEPTION 'parent lease expired for delegated child creation';
+        END IF;
+    END IF;
+    IF p_budget_micro_usd IS NULL OR p_budget_micro_usd < 0 THEN
+        RAISE EXCEPTION 'child budget_micro_usd must be non-null and >= 0';
+    END IF;
+    IF v_parent_cap IS NOT NULL THEN
+        SELECT settlement_status, COALESCE(spend_micro_usd, 0)::bigint
+          INTO v_parent_settle_status, v_parent_own_spent
+          FROM agent.run_cost_settlement_summary(p_tenant_id, p_parent_run_id);
+        IF COALESCE(v_parent_settle_status, 'ZERO_COST') IN ('PENDING', 'UNKNOWN') THEN
+            RAISE EXCEPTION 'parent cost settlement % blocks new child budget reservation', v_parent_settle_status;
+        END IF;
+        SELECT COALESCE(SUM(GREATEST(reserved_micro_usd, spent_micro_usd)), 0)::bigint
+          INTO v_children_committed
+          FROM agent.subagent_delegations
+         WHERE tenant_id = p_tenant_id AND parent_run_id = p_parent_run_id;
+        v_committed := COALESCE(v_parent_own_spent, 0) + COALESCE(v_children_committed, 0);
+        IF v_committed + p_budget_micro_usd > v_parent_cap THEN
+            RAISE EXCEPTION 'child budget exceeds parent remaining budget (committed=% requested=% cap=%)', v_committed, p_budget_micro_usd, v_parent_cap;
+        END IF;
+    END IF;
+
+    INSERT INTO agent.tasks(tenant_id, id, owner_user_id, workspace_id, parent_task_id, profile_code, status_code, deadline_at)
+    VALUES (p_tenant_id, p_child_task_id, v_parent_owner, v_parent_ws, p_parent_task_id, v_parent_profile, 'QUEUED', v_parent_deadline);
+
+    INSERT INTO agent.task_goal_revisions(tenant_id, task_id, revision, goal_text, goal_sha256, created_by_user_id)
+    VALUES (p_tenant_id, p_child_task_id, 1, p_objective, p_goal_sha256, v_parent_owner);
+
+    INSERT INTO agent.runs(
+        tenant_id, id, task_id, attempt_no, input_goal_revision, status_code,
+        allowed_models, restore_incarnation, head_revision, current_checkpoint_id, max_cost_micro_usd
+    )
+    VALUES (
+        p_tenant_id, p_child_run_id, p_child_task_id, 1, 1, 'CREATED',
+        p_allowed_models, v_parent_incarnation, 1, p_seed_cp_id, p_budget_micro_usd
+    );
+
+    INSERT INTO agent.run_checkpoints(
+        tenant_id, id, task_id, run_id, checkpoint_revision, stream, entry_kind,
+        request_key, writer_ref, writer_lease_epoch, applied_goal_revision, checkpoint_json, snapshot_sha256
+    )
+    VALUES (
+        p_tenant_id, p_seed_cp_id, p_child_task_id, p_child_run_id, 1, 'main', 'user',
+        'seed-1', 'subagent', 0, 1, p_seed_entry, p_snapshot_sha256
+    );
+
+    UPDATE agent.tasks
+       SET active_run_id = p_child_run_id, updated_at = now()
+     WHERE tenant_id = p_tenant_id AND id = p_child_task_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION agent.create_delegated_child_run_records(uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, text, text, text, text[], bigint, bigint, jsonb, text, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION agent.create_delegated_child_run_records(uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, text, text, text, text[], bigint, bigint, jsonb, text, bigint) TO aiagent_runtime, aiagent_api, aiagent_ops;
+
+-- Read-only verified artifact admission for ResultVerifier PostgresEvidenceAdmissionPort (R17-04)
+GRANT SELECT ON agent.generated_artifacts TO aiagent_runtime;
+CREATE POLICY artgen_artifact_runtime_read ON agent.generated_artifacts FOR SELECT TO aiagent_runtime
+    USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
