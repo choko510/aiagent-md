@@ -71,12 +71,24 @@ class Executor(Protocol):
 
 
 class MockSearchExecutor:
-    """Read-only, deterministic, no network."""
+    """Read-only, deterministic, no network. Strictly restricted to test profile or allow_mock=True."""
+
+    def __init__(self, *, allow_mock: bool = False) -> None:
+        self._allow_mock = allow_mock
 
     def destination(self) -> Destination | None:
         return None
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
+        from aiagent_core import config
+
+        from .search_router import CapabilityUnavailableError
+
+        if not self._allow_mock and config.profile() != "test":
+            raise CapabilityUnavailableError(
+                "mock_search_disallowed_outside_test: MockSearchExecutor is restricted to AIAGENT_PROFILE=test",
+                code="mock_search_disallowed_outside_test",
+            )
         return {"result": f"widget price is 42 (query={args['query'][:100]})"}
 
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:
@@ -344,30 +356,21 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
 
     from .browser_executor import browser_from_env
     from .mcp_executor import mcp_from_env
-    from .web_fetch import HttpFetchExecutor, SearchRouterExecutor
+    from .search_router import search_executor_from_env
+    from .web_fetch import HttpFetchExecutor
 
     proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY")
     allow_priv: frozenset[str] = frozenset()
     if config.profile() != "production" and os.environ.get("AIAGENT_WEB_FETCH_ALLOW_PRIVATE"):
         allow_priv = frozenset(x.strip() for x in os.environ["AIAGENT_WEB_FETCH_ALLOW_PRIVATE"].split(",") if x.strip())
 
-    search_url = os.environ.get("AIAGENT_SEARCH_URL")
-    if search_url:
-        search_exec: Executor = SearchRouterExecutor(
-            search_url,
-            backend_kind=os.environ.get("AIAGENT_SEARCH_BACKEND", "searxng"),
-            api_key=secret("AIAGENT_SEARCH_API_KEY", required=False),
-            proxy=proxy_url,
-            allow_private_addrs=allow_priv,
-        )
-    else:
-        search_exec = MockSearchExecutor()
+    search_exec: Executor = search_executor_from_env(proxy=proxy_url, allow_private_addrs=allow_priv, db=db)
 
     out: dict[str, Executor] = {
         "mock_search": search_exec,
         "http_fetch": HttpFetchExecutor(proxy=proxy_url, allow_private_addrs=allow_priv),
     }
-    bf = browser_from_env(db)
+    bf = browser_from_env(db, search_executor=search_exec)
     if bf is not None:
         out["browser_fixture"] = bf
     url = os.environ.get("AIAGENT_MESSAGE_RECEIVER_URL")
