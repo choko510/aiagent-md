@@ -68,7 +68,7 @@
       "status": "WIRED_IN_GITHUB_DOCKER_CI",
       "script": "backend/tools/verify_searxng_container_e2e.py",
       "workflow": ".github/workflows/docker-first-ci.yml (Real Production Compose E2E (R1-04 / R3))",
-      "pinned_image": "searxng/searxng:2025.3.1-b3619c34c",
+      "pinned_image": "searxng/searxng:2026.12.11-810901eb5",
       "verifies": [
         "core-2g default compose does not include searxng",
         "compose.searxng.yaml requires SEARXNG_SECRET",

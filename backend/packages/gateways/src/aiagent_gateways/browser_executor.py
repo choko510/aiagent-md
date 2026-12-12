@@ -1318,7 +1318,9 @@ class BrowserSessionExecutor:
         if not isinstance(sid_raw, str) or not sid_raw.strip():
             tk = ctx.get("task_id")
             if isinstance(tk, str) and tk:
-                sid_raw = self._task_sessions.get((str(ctx.get("tenant_id") or ""), tk))
+                sid_raw = self._task_sessions.get(
+                    (str(ctx.get("tenant_id") or ""), str(ctx.get("owner_user_id") or ""), tk)
+                )
         lk = self._session_control_lock(sid_raw) if isinstance(sid_raw, str) and sid_raw.strip() else None
         if lk is not None:
             acquired = await asyncio.to_thread(lk.acquire, True, 15.0)

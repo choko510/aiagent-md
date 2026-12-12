@@ -4,7 +4,7 @@
 Runs on Docker-enabled CI hosts to verify:
 1. Optional profile isolation (core-2g does NOT start SearXNG by default).
 2. Secret requirement (compose fails closed when AIAGENT_SEARXNG_SECRET is unset).
-3. Real pinned searxng/searxng:2025.3.1-b3619c34c container starts with hardened flags
+3. Real pinned searxng/searxng:2026.12.11-810901eb5 container starts with hardened flags
    (read-only rootfs, cap_drop ALL, no-new-privileges, non-root UID 977, 256m memory cap)
    and passes /healthz.
 4. Real UnifiedSearchRouter HTTP JSON search against the live SearXNG container.
@@ -38,7 +38,10 @@ def _free_port() -> int:
 
 
 def _run(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, env=env, text=True, capture_output=True, check=check)  # noqa: S603
+    cp = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)  # noqa: S603
+    if check and cp.returncode != 0:
+        raise RuntimeError(f"cmd failed ({cp.returncode}): {cmd}\nstdout={cp.stdout}\nstderr={cp.stderr}")
+    return cp
 
 
 def _wait_healthz(url: str, timeout_s: float = 60.0) -> tuple[bool, int]:
@@ -61,7 +64,7 @@ def main() -> int:
     parser.add_argument("--out", default="r18-05-searxng-container-e2e.json")
     args = parser.parse_args()
 
-    image = os.environ.get("AIAGENT_SEARXNG_IMAGE", "searxng/searxng:2025.3.1-b3619c34c")
+    image = os.environ.get("AIAGENT_SEARXNG_IMAGE", "searxng/searxng:2026.12.11-810901eb5")
     secret = secrets.token_hex(32)
     container_name = f"aiagent-r18-searxng-{secrets.token_hex(4)}"
     host_port = _free_port()
@@ -183,7 +186,9 @@ def main() -> int:
             ]
         )
         ok_hz, hz_status = _wait_healthz(f"http://127.0.0.1:{host_port}/healthz", timeout_s=60.0)
-        assert ok_hz, f"SearXNG /healthz failed (last_status={hz_status})"
+        if not ok_hz:
+            logs = _run(["docker", "logs", container_name], check=False)
+            raise RuntimeError(f"SearXNG /healthz failed (last_status={hz_status})\nlogs={logs.stdout}\n{logs.stderr}")
         report["checks"]["healthz_initial"] = {"ok": True, "status": hz_status}
 
         # 5. Execute real UnifiedSearchRouter query against the live SearXNG container
@@ -201,11 +206,15 @@ def main() -> int:
             require_proxy=False,
         )
         search_res = asyncio.run(router.search(SearchRequest(query="python", count=3)))
-        assert isinstance(search_res, dict) and "results" in search_res
+        results = search_res.get("results") if isinstance(search_res, dict) else getattr(search_res, "results", None)
+        provider_used = (
+            search_res.get("provider") if isinstance(search_res, dict) else getattr(search_res, "provider_used", None)
+        )
+        assert results is not None, f"unexpected search_res: {search_res!r}"
         report["checks"]["gateway_router_live_search"] = {
             "ok": True,
-            "result_count": len(search_res.get("results") or []),
-            "provider_used": search_res.get("provider"),
+            "result_count": len(results),
+            "provider_used": provider_used,
         }
 
         # 6. Restart container and re-verify healthz + memory usage
