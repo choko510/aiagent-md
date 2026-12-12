@@ -952,6 +952,8 @@ def main() -> None:
     from aiagent_core.fault_injection import validate_fault_injection_config
 
     validate_fault_injection_config()
+    from aiagent_core.telemetry import configure_telemetry
+    configure_telemetry(service_name="aiagent-worker")
     import sys
 
     if sys.platform == "win32":  # psycopg async needs a selector loop on Windows (development only)

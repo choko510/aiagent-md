@@ -3499,6 +3499,9 @@ def create_app(
                 async def rust_web_legacy_assets(asset_path: str) -> FileResponse:
                     return _serve_rust_asset(asset_path)
 
+    from aiagent_core.telemetry import install_observability
+
+    install_observability(app, service_name="aiagent-api", mount_metrics=True)
     return app
 
 
