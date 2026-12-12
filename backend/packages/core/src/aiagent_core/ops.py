@@ -3650,7 +3650,6 @@ def _logical_restore_db(target_dsn: str, dump_file: Path) -> None:
             c.execute("SELECT setval(%s, %s, %s)", (f"{ss}.{sn}", last_val, is_called))
 
 
-
 def _load_backup_keyring(
     *,
     encryption_key: bytes | None = None,
@@ -3689,7 +3688,9 @@ def _load_backup_keyring(
         if key_file and Path(key_file).is_file():
             raw_single = Path(key_file).read_text(encoding="utf-8").strip()
     if raw_single:
-        key_bytes = bytes.fromhex(raw_single) if len(raw_single) == 64 else hashlib.sha256(raw_single.encode("utf-8")).digest()
+        key_bytes = (
+            bytes.fromhex(raw_single) if len(raw_single) == 64 else hashlib.sha256(raw_single.encode("utf-8")).digest()
+        )
         return "env-k1", {"env-k1": key_bytes}
     return None, {}
 
@@ -3715,6 +3716,7 @@ def _backup_aead_decrypt(key: bytes, blob: bytes, aad: bytes) -> bytes:
 
 def _backup_manifest_hmac(key: bytes, manifest_bytes: bytes) -> str:
     return hmac.new(key, manifest_bytes, hashlib.sha256).hexdigest()
+
 
 def backup(
     paths: DeployPaths,
@@ -3809,7 +3811,9 @@ def backup(
     )
     if eff_key_id is None and resolve_profile() == "production":
         dump_path.unlink(missing_ok=True)
-        raise OpsError("backup refused: production profile requires AIAGENT_BACKUP_KEY/AIAGENT_BACKUP_KEYS or encryption_key")
+        raise OpsError(
+            "backup refused: production profile requires AIAGENT_BACKUP_KEY/AIAGENT_BACKUP_KEYS or encryption_key"
+        )
 
     plaintext_dump_sha = _sha256_file(dump_path)
     encryption_meta: dict[str, Any] | None = None
@@ -3968,7 +3972,9 @@ def restore(
         with connect(target_dsn) as c:
             has_agent = c.execute("SELECT to_regclass('agent.tenants') AS t").fetchone()["t"] is not None  # type: ignore[index]
             if has_agent:
-                raise OpsError("restore refused: target database already contains schema; restore into a fresh isolated DB")
+                raise OpsError(
+                    "restore refused: target database already contains schema; restore into a fresh isolated DB"
+                )
 
         if artifact_restore_dir is not None:
             if artifact_restore_dir.exists() and any(artifact_restore_dir.iterdir()):

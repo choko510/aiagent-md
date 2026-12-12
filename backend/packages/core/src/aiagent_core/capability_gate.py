@@ -328,7 +328,4 @@ def capability_matrix(
 ) -> list[dict[str, Any]]:
     """Return the complete machine-readable capability matrix for the effective profile."""
     eff_profile = resolve_effective_profile(profile=profile, env=env)
-    return [
-        evaluate_capability(fid, profile=eff_profile).to_dict()
-        for fid in sorted(CAPABILITY_CONTRACTS)
-    ]
+    return [evaluate_capability(fid, profile=eff_profile).to_dict() for fid in sorted(CAPABILITY_CONTRACTS)]

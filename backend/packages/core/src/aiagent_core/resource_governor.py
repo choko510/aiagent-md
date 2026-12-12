@@ -182,9 +182,7 @@ class HostResourceGovernor:
                 )
             if exc.reason in ("MEMORY_EMERGENCY_STOP", "WORKER_DRAINING_HIGH_PRESSURE"):
                 ram_pct = (
-                    (telemetry.used_ram_mb / self._limits.max_ram_mb) * 100.0
-                    if self._limits.max_ram_mb > 0
-                    else 100.0
+                    (telemetry.used_ram_mb / self._limits.max_ram_mb) * 100.0 if self._limits.max_ram_mb > 0 else 100.0
                 )
                 return AdmissionDecision(
                     False,

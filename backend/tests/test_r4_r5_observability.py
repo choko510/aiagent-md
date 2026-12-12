@@ -359,7 +359,10 @@ def test_prometheus_format_and_core_metrics() -> None:
 
 
 def test_cardinality_normalization_overflow_and_forbidden_labels() -> None:
-    assert metrics.normalize_route("/v1/runs/550e8400-e29b-41d4-a716-446655440000/events/12345") == "/v1/runs/:id/events/:id"
+    assert (
+        metrics.normalize_route("/v1/runs/550e8400-e29b-41d4-a716-446655440000/events/12345")
+        == "/v1/runs/:id/events/:id"
+    )
     assert metrics.normalize_route("/v1/items/abcdef0123456789abcdef0123456789?token=secret") == "/v1/items/:id"
     assert metrics.normalize_route("/v1/jobs/run_9876543210abcdef") == "/v1/jobs/:id"
     assert metrics.normalize_route("/v1/runs/{run_id}") == "/v1/runs/{run_id}"
