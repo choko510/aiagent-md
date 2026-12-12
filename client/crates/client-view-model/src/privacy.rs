@@ -6,10 +6,10 @@
 //! so no UI target (`egui`, Web WASM, Android, iOS) can ever trigger a one-click
 //! destructive delete.
 
-use crate::markdown::escape_html;
+use crate::markdown::HtmlEscaped;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 /// Minimum allowed retention period in days (matches backend `privacy_retention_policies`).
 pub const MIN_RETENTION_DAYS: u32 = 1;
@@ -1031,7 +1031,8 @@ pub struct PrivacyControlViewModel {
 /// shared by Rust/WASM Web and Mobile WebView shells.
 #[must_use]
 pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> String {
-    let mut out = String::from(
+    let mut out = String::with_capacity(2048);
+    out.push_str(
         "<section id=\"v8-settings-privacy\" data-settings-section=\"privacy\" aria-label=\"Privacy and Data Lifecycle\">",
     );
     out.push_str(
@@ -1042,10 +1043,11 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
     );
 
     if let Some(err) = &vm.error_banner {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "<p class=\"v8-error\" role=\"alert\">{}</p>",
-            escape_html(err)
-        ));
+            HtmlEscaped(err)
+        );
     }
 
     // 1. DSAR Export
@@ -1061,11 +1063,12 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
             subject_type,
             subject_id,
         } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p>Submitting DSAR export for {}: {}...</p>",
-                escape_html(subject_type),
-                escape_html(subject_id)
-            ));
+                HtmlEscaped(subject_type),
+                HtmlEscaped(subject_id)
+            );
         }
         DsarExportViewState::InProgress {
             job_id,
@@ -1073,18 +1076,23 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
             progress_pct,
             cancelable,
         } => {
-            let pct = progress_pct.map(|p| format!(" ({p}%)")).unwrap_or_default();
-            out.push_str(&format!(
-                "<p data-dsar-status=\"{}\">Job {}: {}{pct}</p>",
-                escape_html(status),
-                escape_html(job_id),
-                escape_html(status),
-            ));
+            let _ = write!(
+                out,
+                "<p data-dsar-status=\"{}\">Job {}: {}",
+                HtmlEscaped(status),
+                HtmlEscaped(job_id),
+                HtmlEscaped(status),
+            );
+            if let Some(p) = progress_pct {
+                let _ = write!(out, " ({p}%)");
+            }
+            out.push_str("</p>");
             if *cancelable {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "<button type=\"button\" class=\"v8-btn\" data-privacy-action=\"dsar-cancel\" data-job-id=\"{}\">Cancel Export</button>",
-                    escape_html(job_id)
-                ));
+                    HtmlEscaped(job_id)
+                );
             }
         }
         DsarExportViewState::Ready {
@@ -1093,40 +1101,45 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
             bundle_sha256,
             download_url,
         } => {
-            let href = download_url
-                .as_deref()
-                .filter(|u| !u.trim().is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("/v1/privacy/dsar/{job_id}/download"));
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p data-dsar-status=\"{}\">Export {} ready ({})</p>",
-                escape_html(status),
-                escape_html(job_id),
-                escape_html(status),
-            ));
+                HtmlEscaped(status),
+                HtmlEscaped(job_id),
+                HtmlEscaped(status),
+            );
             if let Some(sha) = bundle_sha256 {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "<p class=\"v8-muted\">SHA-256: <code>{}</code></p>",
-                    escape_html(sha)
-                ));
+                    HtmlEscaped(sha)
+                );
             }
-            out.push_str(&format!(
-                "<a class=\"v8-btn\" data-privacy-action=\"dsar-download\" data-job-id=\"{}\" href=\"{}\">Download Authorized Export</a>",
-                escape_html(job_id),
-                escape_html(&href),
-            ));
+            let _ = write!(
+                out,
+                "<a class=\"v8-btn\" data-privacy-action=\"dsar-download\" data-job-id=\"{}\" href=\"",
+                HtmlEscaped(job_id),
+            );
+            if let Some(u) = download_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                let _ = write!(out, "{}", HtmlEscaped(u));
+            } else {
+                let _ = write!(out, "/v1/privacy/dsar/{}/download", HtmlEscaped(job_id));
+            }
+            out.push_str("\">Download Authorized Export</a>");
         }
         DsarExportViewState::Cancelled { job_id } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p data-dsar-status=\"cancelled\">Export {} cancelled.</p>",
-                escape_html(job_id)
-            ));
+                HtmlEscaped(job_id)
+            );
         }
         DsarExportViewState::Failed { error } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p class=\"v8-error\">Export failed: {}</p>",
-                escape_html(error)
-            ));
+                HtmlEscaped(error)
+            );
         }
     }
     out.push_str("</div>");
@@ -1150,22 +1163,30 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
             subject_type,
             subject_id,
         } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p>Loading erasure preview for {}: {}...</p>",
-                escape_html(subject_type),
-                escape_html(subject_id)
-            ));
+                HtmlEscaped(subject_type),
+                HtmlEscaped(subject_id)
+            );
         }
         ErasureWorkflowState::PreviewBlockedByLegalHold {
             job_id,
             blocking_hold_ids,
             ..
         } => {
-            out.push_str(&format!(
-                "<p class=\"v8-warn\" data-erasure-state=\"blocked_legal_hold\">Erasure preview {} is blocked by active legal holds: {}</p>",
-                escape_html(job_id),
-                escape_html(&blocking_hold_ids.join(", "))
-            ));
+            let _ = write!(
+                out,
+                "<p class=\"v8-warn\" data-erasure-state=\"blocked_legal_hold\">Erasure preview {} is blocked by active legal holds: ",
+                HtmlEscaped(job_id),
+            );
+            for (i, hold_id) in blocking_hold_ids.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{}", HtmlEscaped(hold_id));
+            }
+            out.push_str("</p>");
         }
         ErasureWorkflowState::AwaitingExplicitConfirmation {
             job_id,
@@ -1174,12 +1195,13 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
             acknowledged_irreversible,
             ..
         } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p>Preview {} estimates <strong>{total_estimated_records}</strong> record(s) for permanent erasure:</p><ul>",
-                escape_html(job_id)
-            ));
+                HtmlEscaped(job_id)
+            );
             for (cat, count) in estimated_counts {
-                out.push_str(&format!("<li>{}: {count}</li>", escape_html(cat)));
+                let _ = write!(out, "<li>{}: {count}</li>", HtmlEscaped(cat));
             }
             let checked = if *acknowledged_irreversible {
                 " checked"
@@ -1191,19 +1213,21 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
             } else {
                 " disabled"
             };
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "</ul>\
                  <label><input type=\"checkbox\" data-privacy-action=\"erasure-ack\"{checked}> I understand this erasure is irreversible</label>\
                  <input type=\"text\" data-privacy-input=\"erasure-phrase\" placeholder=\"Type {ERASURE_CONFIRMATION_PHRASE} to confirm\">\
                  <button type=\"button\" class=\"v8-btn v8-danger\" data-privacy-action=\"erasure-confirm\"{disabled}>Confirm Permanent Erasure</button>\
                  <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"erasure-cancel\">Cancel</button>"
-            ));
+            );
         }
         ErasureWorkflowState::Confirming { job_id } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p>Executing erasure job {}...</p>",
-                escape_html(job_id)
-            ));
+                HtmlEscaped(job_id)
+            );
         }
         ErasureWorkflowState::PartialFailure {
             job_id,
@@ -1211,34 +1235,44 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
             failed_stores,
             retryable,
         } => {
-            out.push_str(&format!(
-                "<p class=\"v8-warn\" data-erasure-state=\"partial\">Erasure {} partially completed ({}). Failed stores: {}</p>",
-                escape_html(job_id),
-                escape_html(completed_summary),
-                escape_html(&failed_stores.join(", "))
-            ));
+            let _ = write!(
+                out,
+                "<p class=\"v8-warn\" data-erasure-state=\"partial\">Erasure {} partially completed ({}). Failed stores: ",
+                HtmlEscaped(job_id),
+                HtmlEscaped(completed_summary),
+            );
+            for (i, store) in failed_stores.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{}", HtmlEscaped(store));
+            }
+            out.push_str("</p>");
             if *retryable {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "<button type=\"button\" class=\"v8-btn\" data-privacy-action=\"erasure-retry\" data-job-id=\"{}\">Retry Failed Stores</button>",
-                    escape_html(job_id)
-                ));
+                    HtmlEscaped(job_id)
+                );
             }
         }
         ErasureWorkflowState::Completed {
             job_id,
             receipt_summary,
         } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p data-erasure-state=\"completed\">Erasure {} completed: {}</p>",
-                escape_html(job_id),
-                escape_html(receipt_summary)
-            ));
+                HtmlEscaped(job_id),
+                HtmlEscaped(receipt_summary)
+            );
         }
         ErasureWorkflowState::Failed { error, .. } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<p class=\"v8-error\">Erasure failed: {}</p>",
-                escape_html(error)
-            ));
+                HtmlEscaped(error)
+            );
         }
     }
     out.push_str("</div>");
@@ -1248,10 +1282,11 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
         "<div class=\"v8-card\" data-privacy-panel=\"retention\"><h4>Retention Policies</h4>",
     );
     if let Some(reason) = &vm.admin_gate_reason {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "<p class=\"v8-muted\" data-privacy-admin-gate=\"true\">{}</p>",
-            escape_html(reason)
-        ));
+            HtmlEscaped(reason)
+        );
     }
     if vm.retention_policies.is_empty() {
         out.push_str("<p class=\"v8-muted\">No retention policies loaded.</p>");
@@ -1260,14 +1295,13 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
         let disabled = if vm.is_privacy_admin { "" } else { " disabled" };
         for pol in &vm.retention_policies {
             let state_str = if pol.enabled { "enabled" } else { "disabled" };
-            out.push_str(&format!(
-                "<li data-retention-category=\"{}\"><strong>{}</strong>: {} days ({state_str}) \
-                 <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"retention-update\" data-category=\"{}\"{disabled}>Update</button></li>",
-                escape_html(&pol.data_category),
-                escape_html(&pol.data_category),
+            let cat = HtmlEscaped(&pol.data_category);
+            let _ = write!(
+                out,
+                "<li data-retention-category=\"{cat}\"><strong>{cat}</strong>: {} days ({state_str}) \
+                 <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"retention-update\" data-category=\"{cat}\"{disabled}>Update</button></li>",
                 pol.retention_days,
-                escape_html(&pol.data_category),
-            ));
+            );
         }
         out.push_str("</ul>");
     }
@@ -1281,30 +1315,185 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
              <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"retention-gc-run\">Run Retention GC</button>",
         );
         if let Some(summary) = &vm.last_retention_gc_summary {
-            out.push_str(&format!("<p>{}</p>", escape_html(summary)));
+            let _ = write!(out, "<p>{}</p>", HtmlEscaped(summary));
         }
         out.push_str("<ul>");
         for hold in &vm.legal_holds {
             let status = if hold.active { "active" } else { "released" };
-            let release_btn = if hold.active {
-                format!(
+            let _ = write!(
+                out,
+                "<li data-hold-id=\"{}\">{}: {} ({status}) — {}",
+                HtmlEscaped(&hold.id),
+                HtmlEscaped(&hold.subject_type),
+                HtmlEscaped(&hold.subject_id),
+                HtmlEscaped(&hold.reason),
+            );
+            if hold.active {
+                let _ = write!(
+                    out,
                     " <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"legal-hold-release\" data-hold-id=\"{}\">Release</button>",
-                    escape_html(&hold.id)
-                )
-            } else {
-                String::new()
-            };
-            out.push_str(&format!(
-                "<li data-hold-id=\"{}\">{}: {} ({status}) — {}{release_btn}</li>",
-                escape_html(&hold.id),
-                escape_html(&hold.subject_type),
-                escape_html(&hold.subject_id),
-                escape_html(&hold.reason),
-            ));
+                    HtmlEscaped(&hold.id)
+                );
+            }
+            out.push_str("</li>");
         }
         out.push_str("</ul></div>");
     }
 
     out.push_str("</section>");
     out
+}
+
+#[cfg(test)]
+mod html_regression_tests {
+    use super::*;
+
+    #[test]
+    fn privacy_html_covers_all_dsar_erasure_retention_and_legal_hold_states() {
+        let mut state = PrivacyViewModelState::new();
+        state.error_banner = Some("Err <script>&\"'".to_string());
+
+        // DSAR: Submitting
+        let _ = state.trigger_dsar_export("user", "u<1>");
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("Err &lt;script&gt;&amp;&quot;&#39;"));
+        assert!(html.contains("Submitting DSAR export for user: u&lt;1&gt;..."));
+
+        // DSAR: InProgress with pct + cancelable
+        state.apply_dsar_export_progress("job-1", "running", Some(45), true);
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("Job job-1: running (45%)"));
+        assert!(html.contains("data-privacy-action=\"dsar-cancel\""));
+
+        // DSAR: Ready with default download URL + sha256
+        state.apply_dsar_export_ready("job-1", "completed", Some("deadbeef".to_string()), None);
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("SHA-256: <code>deadbeef</code>"));
+        assert!(html.contains("href=\"/v1/privacy/dsar/job-1/download\""));
+
+        // DSAR: Ready with explicit download URL
+        state.apply_dsar_export_ready(
+            "job-1",
+            "completed",
+            None,
+            Some("https://dl.example/bundle?a=1&b=2".to_string()),
+        );
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("href=\"https://dl.example/bundle?a=1&amp;b=2\""));
+
+        // DSAR: Cancelled & Failed
+        state.apply_dsar_export_cancelled("job-1");
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Export job-1 cancelled.")
+        );
+        state.apply_dsar_export_failed("boom <1>");
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Export failed: boom &lt;1&gt;")
+        );
+
+        // Erasure: PreviewLoading -> BlockedByLegalHold -> AwaitingExplicitConfirmation -> PartialFailure -> Completed -> Failed
+        let _ = state.request_erasure_preview("user", "u-1", None);
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Loading erasure preview for user: u-1...")
+        );
+
+        state.apply_erasure_preview(ErasurePreviewInput {
+            job_id: "er-1".to_string(),
+            subject_type: "user".to_string(),
+            subject_id: "u-1".to_string(),
+            blocked_by_legal_hold: true,
+            blocking_hold_ids: vec!["lh-1".to_string(), "lh-<2>".to_string()],
+            confirm_token: None,
+            estimated_counts: BTreeMap::new(),
+        });
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("blocked by active legal holds: lh-1, lh-&lt;2&gt;")
+        );
+
+        let mut counts = BTreeMap::new();
+        counts.insert("messages".to_string(), 12);
+        counts.insert("blobs".to_string(), 3);
+        state.apply_erasure_preview(ErasurePreviewInput {
+            job_id: "er-2".to_string(),
+            subject_type: "user".to_string(),
+            subject_id: "u-1".to_string(),
+            blocked_by_legal_hold: false,
+            blocking_hold_ids: Vec::new(),
+            confirm_token: Some("tok-123".to_string()),
+            estimated_counts: counts,
+        });
+        let _ = state.set_erasure_irreversible_acknowledged(true);
+        let _ = state.set_erasure_confirmation_text("ERASE");
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("<strong>15</strong> record(s)"));
+        assert!(html.contains("<li>messages: 12</li>"));
+        assert!(html.contains("<li>blobs: 3</li>"));
+        assert!(html.contains("checked"));
+
+        state.apply_erasure_partial(
+            "er-2",
+            "db ok",
+            vec!["s3".to_string(), "search".to_string()],
+            true,
+        );
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("Failed stores: s3, search"));
+        assert!(html.contains("data-privacy-action=\"erasure-retry\""));
+
+        state.apply_erasure_confirmed("er-2", "all cleared");
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Erasure er-2 completed: all cleared")
+        );
+
+        state.apply_erasure_failed(Some("er-2".to_string()), "timeout");
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Erasure failed: timeout")
+        );
+
+        // Admin controls: Retention policies + Legal holds (active & released) + GC summary
+        state.set_privacy_admin(true);
+        state.set_retention_policies(vec![RetentionPolicyItemViewModel {
+            data_category: "chat_messages".to_string(),
+            retention_days: 90,
+            enabled: true,
+            updated_at: None,
+        }]);
+        state.set_legal_holds(vec![
+            LegalHoldItemViewModel {
+                id: "hold-active".to_string(),
+                subject_type: "user".to_string(),
+                subject_id: "u-1".to_string(),
+                reason: "audit & compliance".to_string(),
+                placed_at: None,
+                released_at: None,
+                active: true,
+                badge_tone: PrivacyBadgeTone::Warning,
+            },
+            LegalHoldItemViewModel {
+                id: "hold-released".to_string(),
+                subject_type: "user".to_string(),
+                subject_id: "u-2".to_string(),
+                reason: "closed".to_string(),
+                placed_at: None,
+                released_at: Some("2026-12-01T00:00:00Z".to_string()),
+                active: false,
+                badge_tone: PrivacyBadgeTone::Neutral,
+            },
+        ]);
+        state.apply_retention_gc_summary("deleted 42 rows");
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("chat_messages"));
+        assert!(html.contains("90 days (enabled)"));
+        assert!(html.contains("audit &amp; compliance"));
+        assert!(html.contains("data-hold-id=\"hold-active\""));
+        assert!(html.contains("data-privacy-action=\"legal-hold-release\""));
+        assert!(html.contains("hold-released"));
+        assert!(html.contains("deleted 42 rows"));
+    }
 }

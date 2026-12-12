@@ -149,13 +149,41 @@ fn prop_f64(props: Option<&Map<String, Value>>, key: &str, default: f64) -> f64 
         .unwrap_or(default)
 }
 
-fn tone_color(tone: &str, theme: &ResolvedThemeV2) -> Color32 {
-    match tone {
-        "danger" => hex_to_color32(&theme.tokens.danger),
-        "warning" => hex_to_color32(&theme.tokens.warning),
-        "success" => hex_to_color32(&theme.tokens.success),
-        "info" => hex_to_color32(&theme.tokens.accent),
-        _ => hex_to_color32(&theme.tokens.foreground),
+#[derive(Clone, Copy)]
+struct ResolvedPaletteColors {
+    fg: Color32,
+    surf: Color32,
+    elev: Color32,
+    border: Color32,
+    accent: Color32,
+    danger: Color32,
+    warning: Color32,
+    success: Color32,
+}
+
+impl ResolvedPaletteColors {
+    fn from_theme(theme: &ResolvedThemeV2) -> Self {
+        let t = &theme.tokens;
+        Self {
+            fg: hex_to_color32(&t.foreground),
+            surf: hex_to_color32(&t.surface),
+            elev: hex_to_color32(&t.surface_elevated),
+            border: hex_to_color32(&t.border),
+            accent: hex_to_color32(&t.accent),
+            danger: hex_to_color32(&t.danger),
+            warning: hex_to_color32(&t.warning),
+            success: hex_to_color32(&t.success),
+        }
+    }
+
+    fn tone_color(&self, tone: &str) -> Color32 {
+        match tone {
+            "danger" => self.danger,
+            "warning" => self.warning,
+            "success" => self.success,
+            "info" => self.accent,
+            _ => self.fg,
+        }
     }
 }
 
@@ -176,15 +204,20 @@ pub fn render_surface_v2(
         .as_ref()
         .map(|m| Value::Object(m.clone()))
         .unwrap_or(Value::Null);
+    let palette = ResolvedPaletteColors::from_theme(theme);
     let mut budget = EvalBudget::default();
-    let mut out = SurfaceV2RenderOutput::default();
+    let mut out = SurfaceV2RenderOutput {
+        rendered_nodes: 0,
+        rendered_kinds: Vec::with_capacity(surface.nodes.len()),
+        triggered_actions: Vec::new(),
+    };
 
     if let Some(title) = &surface.title {
         ui.label(
             RichText::new(title)
                 .strong()
                 .size(theme.tokens.font_size_base_px + 1.0)
-                .color(hex_to_color32(&theme.tokens.foreground)),
+                .color(palette.fg),
         );
     }
 
@@ -195,15 +228,14 @@ pub fn render_surface_v2(
             &node_map,
             &data_model,
             theme,
+            &palette,
             state,
             &mut budget,
             1,
             &mut out,
         );
     } else {
-        ui.label(
-            RichText::new(&surface.fallback_text).color(hex_to_color32(&theme.tokens.warning)),
-        );
+        ui.label(RichText::new(&surface.fallback_text).color(palette.warning));
     }
 
     out
@@ -216,6 +248,7 @@ fn render_children_v2(
     node_map: &HashMap<&str, &UiNodeV2>,
     data_model: &Value,
     theme: &ResolvedThemeV2,
+    palette: &ResolvedPaletteColors,
     state: &mut SurfaceV2RenderState,
     budget: &mut EvalBudget,
     depth: usize,
@@ -233,6 +266,7 @@ fn render_children_v2(
                     node_map,
                     data_model,
                     theme,
+                    palette,
                     state,
                     budget,
                     depth + 1,
@@ -250,6 +284,7 @@ fn render_node_v2(
     node_map: &HashMap<&str, &UiNodeV2>,
     data_model: &Value,
     theme: &ResolvedThemeV2,
+    palette: &ResolvedPaletteColors,
     state: &mut SurfaceV2RenderState,
     budget: &mut EvalBudget,
     depth: usize,
@@ -269,14 +304,26 @@ fn render_node_v2(
             .max_items
             .unwrap_or(MAX_COLLECTION_ITEMS)
             .min(MAX_COLLECTION_ITEMS);
+        if items.is_empty() || cap == 0 {
+            return;
+        }
+        let mut scoped_data = Value::Object(data_model.as_object().cloned().unwrap_or_default());
+        if let Some(map) = scoped_data.as_object_mut() {
+            map.insert(repeat.item_var.clone(), Value::Null);
+            map.insert("$index".to_string(), Value::from(0u64));
+        }
         for (idx, item) in items.iter().take(cap).enumerate() {
             if out.rendered_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
                 break;
             }
-            let mut scoped_map = data_model.as_object().cloned().unwrap_or_default();
-            scoped_map.insert(repeat.item_var.clone(), item.clone());
-            scoped_map.insert("$index".to_string(), Value::from(idx as u64));
-            let scoped_data = Value::Object(scoped_map);
+            if let Some(map) = scoped_data.as_object_mut() {
+                if let Some(slot) = map.get_mut(&repeat.item_var) {
+                    *slot = item.clone();
+                }
+                if let Some(slot) = map.get_mut("$index") {
+                    *slot = Value::from(idx as u64);
+                }
+            }
             ui.push_id((&node.id, idx), |ui| {
                 render_node_single_v2(
                     ui,
@@ -284,6 +331,7 @@ fn render_node_v2(
                     node_map,
                     &scoped_data,
                     theme,
+                    palette,
                     state,
                     budget,
                     depth,
@@ -295,7 +343,7 @@ fn render_node_v2(
     }
 
     render_node_single_v2(
-        ui, node, node_map, data_model, theme, state, budget, depth, out,
+        ui, node, node_map, data_model, theme, palette, state, budget, depth, out,
     );
 }
 
@@ -306,6 +354,7 @@ fn render_node_single_v2(
     node_map: &HashMap<&str, &UiNodeV2>,
     data_model: &Value,
     theme: &ResolvedThemeV2,
+    palette: &ResolvedPaletteColors,
     state: &mut SurfaceV2RenderState,
     budget: &mut EvalBudget,
     depth: usize,
@@ -333,11 +382,11 @@ fn render_node_single_v2(
     out.rendered_kinds.push(node.kind);
 
     let props = node.props.as_ref();
-    let fg = hex_to_color32(&theme.tokens.foreground);
-    let surf = hex_to_color32(&theme.tokens.surface);
-    let elev = hex_to_color32(&theme.tokens.surface_elevated);
-    let border = hex_to_color32(&theme.tokens.border);
-    let accent = hex_to_color32(&theme.tokens.accent);
+    let fg = palette.fg;
+    let surf = palette.surf;
+    let elev = palette.elev;
+    let border = palette.border;
+    let accent = palette.accent;
 
     match node.kind {
         ComponentKindV2::Text => {
@@ -358,14 +407,14 @@ fn render_node_single_v2(
         ComponentKindV2::Column => {
             ui.vertical(|ui| {
                 render_children_v2(
-                    ui, node, node_map, data_model, theme, state, budget, depth, out,
+                    ui, node, node_map, data_model, theme, palette, state, budget, depth, out,
                 );
             });
         }
         ComponentKindV2::Row => {
             ui.horizontal_wrapped(|ui| {
                 render_children_v2(
-                    ui, node, node_map, data_model, theme, state, budget, depth, out,
+                    ui, node, node_map, data_model, theme, palette, state, budget, depth, out,
                 );
             });
         }
@@ -385,6 +434,7 @@ fn render_node_single_v2(
                                 node_map,
                                 data_model,
                                 theme,
+                                palette,
                                 state,
                                 budget,
                                 depth + 1,
@@ -418,7 +468,7 @@ fn render_node_single_v2(
                         ui.label(RichText::new(subtitle).size(11.5).color(border));
                     }
                     render_children_v2(
-                        ui, node, node_map, data_model, theme, state, budget, depth, out,
+                        ui, node, node_map, data_model, theme, palette, state, budget, depth, out,
                     );
                 });
         }
@@ -429,7 +479,7 @@ fn render_node_single_v2(
         }
         ComponentKindV2::Badge => {
             let label = resolve_text_prop(props, "label", data_model, budget);
-            let tone = tone_color(prop_str(props, "tone"), theme);
+            let tone = palette.tone_color(prop_str(props, "tone"));
             Frame::new()
                 .fill(elev)
                 .stroke(Stroke::new(1.0, tone))
@@ -541,7 +591,7 @@ fn render_node_single_v2(
         }
         ComponentKindV2::Form => {
             render_children_v2(
-                ui, node, node_map, data_model, theme, state, budget, depth, out,
+                ui, node, node_map, data_model, theme, palette, state, budget, depth, out,
             );
             let submit = prop_str(props, "submitLabel");
             let submit_text = if submit.is_empty() { "Submit" } else { submit };
@@ -575,6 +625,7 @@ fn render_node_single_v2(
                     node_map,
                     data_model,
                     theme,
+                    palette,
                     state,
                     budget,
                     depth + 1,
@@ -584,11 +635,7 @@ fn render_node_single_v2(
         }
         ComponentKindV2::Error => {
             let msg = prop_str(props, "message");
-            ui.label(
-                RichText::new(msg)
-                    .strong()
-                    .color(hex_to_color32(&theme.tokens.danger)),
-            );
+            ui.label(RichText::new(msg).strong().color(palette.danger));
         }
         // ---------- 10 new v2 components ----------
         ComponentKindV2::Metric => {
@@ -611,14 +658,14 @@ fn render_node_single_v2(
                                 .color(fg),
                         );
                         if !delta.is_empty() {
-                            let c = tone_color(prop_str(props, "deltaTone"), theme);
+                            let c = palette.tone_color(prop_str(props, "deltaTone"));
                             ui.label(RichText::new(delta).size(12.0).color(c));
                         }
                     });
                 });
         }
         ComponentKindV2::Callout => {
-            let tone = tone_color(prop_str(props, "tone"), theme);
+            let tone = palette.tone_color(prop_str(props, "tone"));
             let title = prop_str(props, "title");
             let msg = resolve_text_prop(props, "message", data_model, budget);
             Frame::new()
@@ -634,7 +681,7 @@ fn render_node_single_v2(
                         ui.label(RichText::new(msg).color(fg));
                     }
                     render_children_v2(
-                        ui, node, node_map, data_model, theme, state, budget, depth, out,
+                        ui, node, node_map, data_model, theme, palette, state, budget, depth, out,
                     );
                 });
         }
@@ -670,7 +717,8 @@ fn render_node_single_v2(
                         .unwrap_or("Section");
                     egui::CollapsingHeader::new(title).show(ui, |ui| {
                         render_children_v2(
-                            ui, node, node_map, data_model, theme, state, budget, depth, out,
+                            ui, node, node_map, data_model, theme, palette, state, budget, depth,
+                            out,
                         );
                     });
                 }
@@ -684,7 +732,7 @@ fn render_node_single_v2(
                     }
                 }
                 render_children_v2(
-                    ui, node, node_map, data_model, theme, state, budget, depth, out,
+                    ui, node, node_map, data_model, theme, palette, state, budget, depth, out,
                 );
             });
         }
@@ -793,6 +841,7 @@ pub fn render_extension_slot_strip(
             | SlotId::ComposerShortcuts
     );
 
+    let perm_badge_fg = hex_to_color32(&theme.protected_shell.permission_badge_fg);
     let mut render_one = |ui: &mut egui::Ui, item: &SlotStripItem<'_>| {
         if slot == SlotId::NotificationsItems {
             out.provenance_chrome_rendered = true;
@@ -800,7 +849,7 @@ pub fn render_extension_slot_strip(
                 RichText::new(format!("[Extension: {}]", item.display_name))
                     .size(11.0)
                     .strong()
-                    .color(hex_to_color32(&theme.protected_shell.permission_badge_fg)),
+                    .color(perm_badge_fg),
             );
         }
         let res = render_surface_v2(ui, item.surface, theme, state);
@@ -1065,5 +1114,120 @@ mod repeat_tests {
         });
         full_out.textures_delta.clear();
         assert_eq!(output.rendered_nodes, MAX_EXPANDED_NODES_PER_SURFACE);
+    }
+
+    #[test]
+    fn egui_v2_renderer_repeat_handles_empty_array_and_shadowing() {
+        let mut data_empty = Map::new();
+        data_empty.insert("rows".to_string(), json!([]));
+        let surface_empty = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "egui_empty".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["item".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "item".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("x.v"))])),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "rows".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data_empty),
+        };
+        let (theme, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let ctx = egui::Context::default();
+        let mut state = SurfaceV2RenderState::default();
+        let mut output = SurfaceV2RenderOutput::default();
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = render_surface_v2(ui, &surface_empty, &theme, &mut state);
+            });
+        });
+        full_out.textures_delta.clear();
+        assert_eq!(output.rendered_nodes, 1);
+
+        let mut data = Map::new();
+        data.insert("outer".to_string(), json!([{"v": "O0"}, {"v": "O1"}]));
+        data.insert("inner".to_string(), json!([{"v": "I0"}, {"v": "I1"}]));
+        let surface_nested = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "egui_nested_shadow".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["outer_col".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "outer_col".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["inner_txt".to_string(), "outer_idx".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "outer".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+                UiNodeV2 {
+                    id: "inner_txt".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("x.v"))])),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "inner".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+                UiNodeV2 {
+                    id: "outer_idx".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("$index"))])),
+                    when: None,
+                    repeat: None,
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data),
+        };
+        let mut full_out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = render_surface_v2(ui, &surface_nested, &theme, &mut state);
+            });
+        });
+        full_out2.textures_delta.clear();
+        assert_eq!(output.rendered_nodes, 9);
     }
 }

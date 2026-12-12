@@ -7,9 +7,22 @@ use client_core::{Action, AppState, ComposerPlacement, PrimarySection};
 use client_render_egui::{RenderOutput, SurfaceRenderState, SurfaceRenderer, to_color32};
 use client_theme::ThemeSnapshot;
 use client_transport::MessageDto;
-use client_ui_model::{ActionIntentV1, validate_surface_value};
+use client_ui_model::{
+    ActionIntentV1, CanonicalUiSurfaceV1, ValidationResult, validate_surface_value,
+};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+const DEFAULT_MODELS: &[&str] = &["gpt-4o", "claude-3-5-sonnet", "gemini-2.5-pro"];
+const MAX_SURFACE_VALIDATION_CACHE_ENTRIES: usize = 64;
+const MAX_SURFACE_VALIDATION_CACHE_BYTES: usize = 512 * 1024;
+const MAX_SURFACE_CACHE_ENTRY_BYTES: usize = 64 * 1024;
+const MAX_SURFACE_JSON_DEPTH: usize = 32;
+const MAX_SURFACE_JSON_NODES: usize = 2048;
+const MAX_SCRATCH_SEARCH_RETAINED_CAP: usize = 4 * 1024;
+const MAX_SCRATCH_DRAFT_RETAINED_CAP: usize = 32 * 1024;
 
 #[derive(Clone)]
 pub enum ChatUiIntent {
@@ -60,12 +73,359 @@ impl std::fmt::Debug for ChatUiIntent {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SurfaceCacheScope {
+    is_live_mode: bool,
+    authenticated: bool,
+    session_epoch: u64,
+    revocation_epoch: u64,
+    tenant_id: Option<String>,
+    account_id: Option<String>,
+    workspace_id: Option<String>,
+    channel_id: Option<String>,
+    thread_id: Option<String>,
+    server_url: String,
+}
+
+impl SurfaceCacheScope {
+    fn matches_state(&self, core: &AppState, is_live_mode: bool, server_url: &str) -> bool {
+        self.is_live_mode == is_live_mode
+            && self.authenticated == core.session.is_authenticated()
+            && self.session_epoch == core.session.scope.session_epoch
+            && self.revocation_epoch == core.session.scope.revocation_epoch
+            && self.tenant_id.as_deref() == core.session.scope.tenant_id.as_deref()
+            && self.account_id.as_deref() == core.session.scope.account_id.as_deref()
+            && self.workspace_id.as_deref() == core.session.scope.workspace_id.as_deref()
+            && self.channel_id.as_deref() == core.chat.channel_id.as_deref()
+            && self.thread_id.as_deref() == core.chat.thread_id.as_deref()
+            && self.server_url == server_url
+    }
+
+    fn from_state(core: &AppState, is_live_mode: bool, server_url: &str) -> Self {
+        Self {
+            is_live_mode,
+            authenticated: core.session.is_authenticated(),
+            session_epoch: core.session.scope.session_epoch,
+            revocation_epoch: core.session.scope.revocation_epoch,
+            tenant_id: core.session.scope.tenant_id.clone(),
+            account_id: core.session.scope.account_id.clone(),
+            workspace_id: core.session.scope.workspace_id.clone(),
+            channel_id: core.chat.channel_id.clone(),
+            thread_id: core.chat.thread_id.clone(),
+            server_url: server_url.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SurfaceCacheEntry {
+    raw_value: Value,
+    result: ValidationResult<CanonicalUiSurfaceV1>,
+    /// Approximate memory budget weight (not exact allocator RSS; see MAX_SURFACE_VALIDATION_CACHE_BYTES).
+    approx_bytes: usize,
+    last_used_tick: u64,
+    last_seen_index: usize,
+}
+
+enum SurfaceValidationRef<'a> {
+    Cached(&'a ValidationResult<CanonicalUiSurfaceV1>),
+    Uncached(Box<ValidationResult<CanonicalUiSurfaceV1>>),
+}
+
+impl SurfaceValidationRef<'_> {
+    fn as_ref(&self) -> &ValidationResult<CanonicalUiSurfaceV1> {
+        match self {
+            Self::Cached(r) => r,
+            Self::Uncached(r) => r,
+        }
+    }
+}
+
+/// Bounded LRU cache for UI Surface v1 validation results.
+///
+/// `MAX_SURFACE_VALIDATION_CACHE_BYTES` (512 KiB) is an approximate budget based on
+/// `estimate_cache_entry_bytes`, not exact allocator RSS. Cached entries are verified
+/// by exact bounded structural equality (`json_eq_bounded`) and pruned whenever a
+/// message is deleted, replaced, or has its `ui_surface` cleared to `None`.
+#[derive(Clone, Default)]
+struct SurfaceValidationCache {
+    scope: SurfaceCacheScope,
+    entries: HashMap<String, SurfaceCacheEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl SurfaceValidationCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.tick = 0;
+    }
+
+    fn remove(&mut self, message_id: &str) {
+        if let Some(old) = self.entries.remove(message_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn sync_scope_and_messages(
+        &mut self,
+        core: &AppState,
+        is_live_mode: bool,
+        server_url: &str,
+        messages: &[MessageDto],
+    ) -> bool {
+        let unauthenticated_live = is_live_mode && !core.session.is_authenticated();
+        let scope_changed =
+            unauthenticated_live || !self.scope.matches_state(core, is_live_mode, server_url);
+        if scope_changed {
+            self.clear();
+            self.scope = SurfaceCacheScope::from_state(core, is_live_mode, server_url);
+        }
+        if messages.is_empty() {
+            self.clear();
+        } else if !self.entries.is_empty() {
+            // O(cache_len) fast check on unchanged frames via last_seen_index; falls back
+            // to linear lookup only for entries whose index shifted, were deleted/replaced,
+            // or whose ui_surface transitioned from Some -> None.
+            let mut total = 0usize;
+            self.entries.retain(|id, entry| {
+                let keep = if messages
+                    .get(entry.last_seen_index)
+                    .is_some_and(|m| m.id == *id && m.ui_surface.is_some())
+                {
+                    true
+                } else if let Some(new_idx) = messages
+                    .iter()
+                    .position(|m| m.id == *id && m.ui_surface.is_some())
+                {
+                    entry.last_seen_index = new_idx;
+                    true
+                } else {
+                    false
+                };
+                if keep {
+                    total = total.saturating_add(entry.approx_bytes);
+                }
+                keep
+            });
+            self.total_bytes = total;
+        }
+        scope_changed
+    }
+
+    fn evict_lru_until(&mut self, incoming_bytes: usize, max_entries_after_evict: usize) {
+        while self.entries.len() > max_entries_after_evict
+            || self.total_bytes.saturating_add(incoming_bytes) > MAX_SURFACE_VALIDATION_CACHE_BYTES
+        {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&victim_key);
+        }
+    }
+
+    fn get_or_validate<'a>(
+        &'a mut self,
+        message_id: &str,
+        msg_index: usize,
+        raw_surf: &Value,
+    ) -> SurfaceValidationRef<'a> {
+        // Fast hit path: verify exact bounded structural equality without re-estimating
+        // JSON byte size on every hit.
+        let is_exact_hit = self.entries.get(message_id).is_some_and(|entry| {
+            let mut eq_budget = MAX_SURFACE_JSON_NODES;
+            json_eq_bounded(&entry.raw_value, raw_surf, 0, &mut eq_budget) == Some(true)
+        });
+
+        if is_exact_hit {
+            self.tick = self.tick.wrapping_add(1);
+            if let Some(entry) = self.entries.get_mut(message_id) {
+                entry.last_used_tick = self.tick;
+                entry.last_seen_index = msg_index;
+            }
+            return SurfaceValidationRef::Cached(
+                &self.entries.get(message_id).expect("checked hit").result,
+            );
+        }
+
+        // Cache miss or changed surface payload for the same message ID.
+        self.remove(message_id);
+
+        let mut node_budget = MAX_SURFACE_JSON_NODES;
+        let Some(raw_bytes) = estimate_json_bytes_bounded(
+            raw_surf,
+            0,
+            &mut node_budget,
+            MAX_SURFACE_CACHE_ENTRY_BYTES,
+        ) else {
+            // Exceeded depth, node, or byte budget: never cache.
+            return SurfaceValidationRef::Uncached(Box::new(validate_surface_value(raw_surf)));
+        };
+
+        let validated = validate_surface_value(raw_surf);
+        let approx_bytes = estimate_cache_entry_bytes(message_id, raw_bytes, &validated);
+        if approx_bytes > MAX_SURFACE_CACHE_ENTRY_BYTES {
+            return SurfaceValidationRef::Uncached(Box::new(validated));
+        }
+
+        self.evict_lru_until(
+            approx_bytes,
+            MAX_SURFACE_VALIDATION_CACHE_ENTRIES.saturating_sub(1),
+        );
+        if self.total_bytes.saturating_add(approx_bytes) > MAX_SURFACE_VALIDATION_CACHE_BYTES {
+            return SurfaceValidationRef::Uncached(Box::new(validated));
+        }
+
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            message_id.to_owned(),
+            SurfaceCacheEntry {
+                raw_value: raw_surf.clone(),
+                result: validated,
+                approx_bytes,
+                last_used_tick: self.tick,
+                last_seen_index: msg_index,
+            },
+        );
+        SurfaceValidationRef::Cached(&self.entries.get(message_id).expect("inserted above").result)
+    }
+}
+
+/// Estimates the heap footprint of a `serde_json::Value` while enforcing strict depth,
+/// node-count, and byte limits. Returns `None` if any budget is exceeded.
+fn estimate_json_bytes_bounded(
+    v: &Value,
+    depth: usize,
+    node_budget: &mut usize,
+    max_bytes: usize,
+) -> Option<usize> {
+    if depth > MAX_SURFACE_JSON_DEPTH || *node_budget == 0 {
+        return None;
+    }
+    *node_budget -= 1;
+    let mut total = std::mem::size_of::<Value>();
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::String(s) => {
+            total = total.checked_add(s.len())?;
+        }
+        Value::Array(arr) => {
+            total = total.checked_add(arr.len().checked_mul(std::mem::size_of::<Value>())?)?;
+            if total > max_bytes {
+                return None;
+            }
+            for item in arr {
+                let sub = estimate_json_bytes_bounded(
+                    item,
+                    depth + 1,
+                    node_budget,
+                    max_bytes.saturating_sub(total),
+                )?;
+                total = total.checked_add(sub)?;
+                if total > max_bytes {
+                    return None;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, val) in map {
+                total = total.checked_add(k.len().checked_add(std::mem::size_of::<String>())?)?;
+                if total > max_bytes {
+                    return None;
+                }
+                let sub = estimate_json_bytes_bounded(
+                    val,
+                    depth + 1,
+                    node_budget,
+                    max_bytes.saturating_sub(total),
+                )?;
+                total = total.checked_add(sub)?;
+                if total > max_bytes {
+                    return None;
+                }
+            }
+        }
+    }
+    if total <= max_bytes {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Exact structural equality for `serde_json::Value` with strict depth and node-count bounds.
+fn json_eq_bounded(a: &Value, b: &Value, depth: usize, node_budget: &mut usize) -> Option<bool> {
+    if depth > MAX_SURFACE_JSON_DEPTH || *node_budget == 0 {
+        return None;
+    }
+    *node_budget -= 1;
+    match (a, b) {
+        (Value::Null, Value::Null) => Some(true),
+        (Value::Bool(x), Value::Bool(y)) => Some(x == y),
+        (Value::Number(x), Value::Number(y)) => Some(x == y),
+        (Value::String(x), Value::String(y)) => Some(x == y),
+        (Value::Array(x), Value::Array(y)) => {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for (ix, iy) in x.iter().zip(y.iter()) {
+                if !json_eq_bounded(ix, iy, depth + 1, node_budget)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for (k, vx) in x {
+                let Some(vy) = y.get(k) else {
+                    return Some(false);
+                };
+                if !json_eq_bounded(vx, vy, depth + 1, node_budget)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        _ => Some(false),
+    }
+}
+
+fn estimate_cache_entry_bytes(
+    message_id: &str,
+    raw_bytes: usize,
+    validated: &ValidationResult<CanonicalUiSurfaceV1>,
+) -> usize {
+    let meta_bytes = validated.message.as_ref().map_or(0, String::len);
+    // Conservative estimate: stored key + raw JSON + parsed CanonicalUiSurfaceV1 (~raw_bytes) + metadata + map overhead.
+    message_id
+        .len()
+        .saturating_add(raw_bytes.saturating_mul(2))
+        .saturating_add(meta_bytes)
+        .saturating_add(std::mem::size_of::<SurfaceCacheEntry>() + 64)
+}
+
 #[derive(Clone, Default)]
 pub struct ChatViewUiState {
     pub attachment_path_input: String,
     pub login_server_url: String,
     pub login_token: String,
     pub composer_has_focus: bool,
+    /// Reusable scratch buffer for the in-chat search input to avoid per-frame clones.
+    scratch_search: String,
+    /// Reusable scratch buffer for the multiline composer to avoid per-frame clones.
+    scratch_draft: String,
+    /// Bounded, scope-aware, exact-match LRU cache of validated UI surfaces.
+    surface_cache: SurfaceValidationCache,
 }
 
 impl std::fmt::Debug for ChatViewUiState {
@@ -84,6 +444,46 @@ impl std::fmt::Debug for ChatViewUiState {
             .field("composer_has_focus", &self.composer_has_focus)
             .finish()
     }
+}
+
+/// Synchronizes a reusable scratch buffer with `source` while capping long-term retained
+/// capacity after abnormally large transient inputs.
+fn sync_scratch_buffer(buf: &mut String, source: &str, max_retained_cap: usize) {
+    if buf.as_str() != source {
+        buf.clear();
+        if buf.capacity() > max_retained_cap && source.len() <= max_retained_cap {
+            buf.shrink_to(max_retained_cap.max(source.len()));
+        }
+        buf.push_str(source);
+    } else if buf.capacity() > max_retained_cap && buf.len() <= max_retained_cap / 2 {
+        buf.shrink_to(max_retained_cap);
+    }
+}
+
+/// Case-insensitive substring match that is behaviorally identical to
+/// `haystack.to_lowercase().contains(needle_lower)` while avoiding heap allocation
+/// on the common ASCII fast path.
+#[inline]
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() <= hb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb)) {
+            return true;
+        }
+        if haystack.is_ascii() {
+            return false;
+        }
+        // Non-ASCII haystack may contain characters whose Unicode lowercase contains ASCII
+        // bytes (e.g. Kelvin sign U+212A -> "k", Latin capital I with dot U+0130 -> "i\u{0307}").
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,11 +515,29 @@ pub fn render_chat_center_panel(
     let mut intents = Vec::new();
     let pal = &theme.palette;
 
+    // Enforce cache lifetime/invalidation on logout, session/server/channel switch, and message deletion.
+    if ui_state.surface_cache.sync_scope_and_messages(
+        core,
+        is_live_mode,
+        &ui_state.login_server_url,
+        messages,
+    ) {
+        ui_state.scratch_search.clear();
+        ui_state.scratch_search.shrink_to(0);
+        ui_state.scratch_draft.clear();
+        ui_state.scratch_draft.shrink_to(0);
+    }
+
     let is_centered_home = is_live_mode
         && core.navigation.section == PrimarySection::Home
         && core.navigation.composer_placement == ComposerPlacement::Centered;
 
     if is_centered_home {
+        sync_scratch_buffer(
+            &mut ui_state.scratch_search,
+            &core.chat.management.search_query,
+            MAX_SCRATCH_SEARCH_RETAINED_CAP,
+        );
         // 1-topic-1-chat: Centered Home composer before first send
         let avail_h = ui.available_height();
         ui.add_space((avail_h * 0.22).max(24.0));
@@ -157,9 +575,13 @@ pub fn render_chat_center_panel(
 
     // In-chat search bar & channel header
     ui.horizontal(|ui| {
-        let mut search_buf = core.chat.management.search_query.clone();
+        sync_scratch_buffer(
+            &mut ui_state.scratch_search,
+            &core.chat.management.search_query,
+            MAX_SCRATCH_SEARCH_RETAINED_CAP,
+        );
         let search_resp = ui.add(
-            egui::TextEdit::singleline(&mut search_buf)
+            egui::TextEdit::singleline(&mut ui_state.scratch_search)
                 .hint_text("Search messages...")
                 .desired_width(200.0),
         );
@@ -171,7 +593,7 @@ pub fn render_chat_center_panel(
         );
         if search_resp.changed() {
             intents.push(ChatUiIntent::CoreAction(Action::SetChatSearchQuery {
-                query: search_buf,
+                query: ui_state.scratch_search.clone(),
             }));
         }
         if !core.chat.management.search_query.trim().is_empty() {
@@ -229,7 +651,20 @@ pub fn render_chat_center_panel(
 
     let mut rendered_count = 0usize;
     let mut measured_updates: Vec<(usize, f32)> = Vec::new();
-    let search_q = core.chat.management.search_query.trim().to_lowercase();
+    let search_q_raw = core.chat.management.search_query.trim();
+    let search_q_lower = if search_q_raw.is_empty() {
+        String::new()
+    } else {
+        search_q_raw.to_lowercase()
+    };
+
+    let color_surface = to_color32(pal.surface);
+    let color_accent = to_color32(pal.accent);
+    let color_border = to_color32(pal.border);
+    let color_text = to_color32(pal.text);
+    let color_elevated = to_color32(pal.elevated);
+    let card_radius = CornerRadius::same(theme.radii.card as u8);
+    let base_font_size = theme.typography.base_font_size_px as f32;
 
     scroll.show_viewport(ui, |ui, viewport| {
         ui.set_min_width(content_w);
@@ -237,6 +672,7 @@ pub fn render_chat_center_panel(
 
         let range = virtualizer.visible_range(viewport.min.y, viewport.height(), 3);
         rendered_count = range.len();
+        measured_updates.reserve(rendered_count);
 
         if range.start < messages.len() {
             let top_pad = virtualizer.item_top(range.start);
@@ -247,27 +683,24 @@ pub fn render_chat_center_panel(
             for idx in range.clone() {
                 let msg = &messages[idx];
                 let is_pinned = core.chat.management.pinned_message_ids.contains(&msg.id);
-                let is_match = !search_q.is_empty()
-                    && msg.content.to_lowercase().contains(&search_q);
-                let border_color = if is_match {
-                    to_color32(pal.accent)
-                } else {
-                    to_color32(pal.border)
-                };
+                let is_match = !search_q_lower.is_empty()
+                    && contains_case_insensitive(&msg.content, &search_q_lower);
+                let border_color = if is_match { color_accent } else { color_border };
 
                 let card_resp = Frame::new()
-                    .fill(to_color32(pal.surface))
+                    .fill(color_surface)
                     .stroke(Stroke::new(if is_match { 1.5 } else { 1.0 }, border_color))
-                    .corner_radius(CornerRadius::same(theme.radii.card as u8))
+                    .corner_radius(card_radius)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
+                        let mut deleted_this_frame = false;
                         ui.horizontal(|ui| {
                             let pin_badge = if is_pinned { "📌 " } else { "" };
                             ui.label(
                                 RichText::new(format!("{pin_badge}{} ({})", msg.role, msg.id))
                                     .size(11.5)
                                     .strong()
-                                    .color(to_color32(pal.accent)),
+                                    .color(color_accent),
                             );
                             if ui.small_button("Copy").clicked() {
                                 copy_to_clipboard(ui.ctx(), &msg.content);
@@ -292,6 +725,8 @@ pub fn render_chat_center_panel(
                                     });
                                 }
                                 if ui.small_button("Del").clicked() {
+                                    deleted_this_frame = true;
+                                    ui_state.surface_cache.remove(&msg.id);
                                     intents.push(ChatUiIntent::CoreAction(
                                         Action::DeleteMessage {
                                             message_id: msg.id.clone(),
@@ -304,18 +739,22 @@ pub fn render_chat_center_panel(
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&msg.content)
-                                    .size(theme.typography.base_font_size_px as f32)
-                                    .color(to_color32(pal.text)),
+                                    .size(base_font_size)
+                                    .color(color_text),
                             )
                             .selectable(true),
                         );
 
-                        if let Some(raw_surf) = &msg.ui_surface {
+                        if !deleted_this_frame
+                            && let Some(raw_surf) = &msg.ui_surface
+                        {
                             ui.add_space(6.0);
-                            let val = validate_surface_value(raw_surf);
+                            let val = ui_state
+                                .surface_cache
+                                .get_or_validate(&msg.id, idx, raw_surf);
                             let out = SurfaceRenderer::render_or_fallback(
                                 ui,
-                                &val,
+                                val.as_ref(),
                                 Some("Surface fallback"),
                                 theme,
                                 surface_state,
@@ -374,21 +813,21 @@ pub fn render_chat_center_panel(
         // Active streaming delta buffers
         for stream in core.chat.active_streams.values() {
             Frame::new()
-                .fill(to_color32(pal.elevated))
-                .stroke(Stroke::new(1.0, to_color32(pal.accent)))
-                .corner_radius(CornerRadius::same(theme.radii.card as u8))
+                .fill(color_elevated)
+                .stroke(Stroke::new(1.0, color_accent))
+                .corner_radius(card_radius)
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!("assistant [{}]", stream.state))
                             .size(11.5)
                             .strong()
-                            .color(to_color32(pal.accent)),
+                            .color(color_accent),
                     );
                     ui.label(
                         RichText::new(&stream.accumulated_text)
-                            .size(theme.typography.base_font_size_px as f32)
-                            .color(to_color32(pal.text)),
+                            .size(base_font_size)
+                            .color(color_text),
                     );
                 });
             ui.add_space(6.0);
@@ -522,26 +961,29 @@ fn render_composer_box(
                 let selected_label = core
                     .chat
                     .selected_model
-                    .clone()
-                    .unwrap_or_else(|| "default-model".to_string());
+                    .as_deref()
+                    .unwrap_or("default-model");
                 egui::ComboBox::from_id_salt("desktop_model_selector")
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
-                        let models: Vec<String> = if core.chat.available_models.is_empty() {
-                            vec![
-                                "gpt-4o".to_string(),
-                                "claude-3-5-sonnet".to_string(),
-                                "gemini-2.5-pro".to_string(),
-                            ]
+                        if core.chat.available_models.is_empty() {
+                            for &m in DEFAULT_MODELS {
+                                let is_sel = core.chat.selected_model.as_deref() == Some(m);
+                                if ui.selectable_label(is_sel, m).clicked() {
+                                    intents.push(ChatUiIntent::CoreAction(Action::SelectModel {
+                                        model: m.to_owned(),
+                                    }));
+                                }
+                            }
                         } else {
-                            core.chat.available_models.clone()
-                        };
-                        for m in models {
-                            let is_sel = core.chat.selected_model.as_deref() == Some(m.as_str());
-                            if ui.selectable_label(is_sel, &m).clicked() {
-                                intents.push(ChatUiIntent::CoreAction(Action::SelectModel {
-                                    model: m,
-                                }));
+                            for m in &core.chat.available_models {
+                                let is_sel =
+                                    core.chat.selected_model.as_deref() == Some(m.as_str());
+                                if ui.selectable_label(is_sel, m).clicked() {
+                                    intents.push(ChatUiIntent::CoreAction(Action::SelectModel {
+                                        model: m.clone(),
+                                    }));
+                                }
                             }
                         }
                     });
@@ -578,8 +1020,12 @@ fn render_composer_box(
             ui.add_space(4.0);
             // Multiline IME-safe composer
             ui.horizontal(|ui| {
-                let mut draft = core.chat.draft_text.clone();
-                let edit = egui::TextEdit::multiline(&mut draft)
+                sync_scratch_buffer(
+                    &mut ui_state.scratch_draft,
+                    &core.chat.draft_text,
+                    MAX_SCRATCH_DRAFT_RETAINED_CAP,
+                );
+                let edit = egui::TextEdit::multiline(&mut ui_state.scratch_draft)
                     .hint_text("Message AI (Enter to send, Shift+Enter for newline)...")
                     .desired_rows(2)
                     .desired_width((ui.available_width() - 96.0).max(160.0));
@@ -588,7 +1034,7 @@ fn render_composer_box(
                 attach_accesskit_label(&edit_resp, egui::Role::TextInput, true, "Message Composer");
                 if edit_resp.changed() {
                     intents.push(ChatUiIntent::CoreAction(Action::UpdateDraft {
-                        text: draft,
+                        text: ui_state.scratch_draft.clone(),
                     }));
                 }
 
@@ -614,4 +1060,328 @@ fn render_composer_box(
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client_core::AuthStatus;
+
+    fn valid_surface_v1(text: &str) -> Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "catalog": "aiagent.basic.v1",
+            "surfaceId": "surf-1",
+            "revision": 1,
+            "root": "n1",
+            "fallbackText": "fallback",
+            "actions": [],
+            "nodes": [
+                {
+                    "id": "n1",
+                    "kind": "Text",
+                    "props": { "text": text }
+                }
+            ]
+        })
+    }
+
+    fn mk_msg(id: &str) -> MessageDto {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "spaceId": "sp-1",
+            "channelId": "ch-1",
+            "role": "assistant",
+            "content": "hello",
+            "createdAt": "2026-12-12T00:00:00Z"
+        }))
+        .expect("valid MessageDto")
+    }
+
+    #[test]
+    fn case_insensitive_match_differential_unicode_and_ascii() {
+        let cases: &[(&str, &str)] = &[
+            ("Hello World", "world"),
+            ("Rust/WASM Client", "wasm"),
+            ("short", "longer_needle"),
+            ("anything", ""),
+            ("", ""),
+            ("", "a"),
+            // Kelvin sign U+212A lowercases to ASCII 'k'
+            ("Temperature 300\u{212A}", "k"),
+            ("Temperature 300\u{212A}", "300k"),
+            // Latin capital I with dot above U+0130 lowercases to "i\u{0307}"
+            ("\u{0130}stanbul", "i"),
+            ("\u{0130}stanbul", "i\u{0307}stanbul"),
+            ("\u{0130}stanbul", "istanbul"),
+            // Mixed Unicode + Japanese + ASCII
+            ("日本語テスト ABC \u{212A} \u{0130}", "テスト abc"),
+            ("日本語テスト ABC \u{212A} \u{0130}", "k"),
+            ("日本語テスト ABC \u{212A} \u{0130}", "i"),
+            ("日本語テスト", "日本語"),
+            ("日本語テスト", "英語"),
+            // Uppercase needle edge case (caller contract)
+            ("abc", "A"),
+        ];
+
+        for &(haystack, needle) in cases {
+            let expected = haystack.to_lowercase().contains(needle);
+            let actual = contains_case_insensitive(haystack, needle);
+            assert_eq!(
+                actual, expected,
+                "mismatch for haystack={haystack:?}, needle={needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_validation_cache_handles_valid_invalid_transitions_and_exact_equality() {
+        let mut cache = SurfaceValidationCache::default();
+        let valid_a = valid_surface_v1("Alpha");
+        let valid_b = valid_surface_v1("Beta");
+        let invalid = serde_json::json!({"invalid": 1});
+
+        // valid -> cache hit
+        assert!(cache.get_or_validate("msg-1", 0, &valid_a).as_ref().valid);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.get_or_validate("msg-1", 0, &valid_a).as_ref().valid);
+
+        // valid -> invalid transition on same message_id
+        assert!(!cache.get_or_validate("msg-1", 0, &invalid).as_ref().valid);
+        assert_eq!(cache.entries.len(), 1);
+
+        // invalid -> valid transition on same message_id
+        let r = cache.get_or_validate("msg-1", 0, &valid_b);
+        assert!(r.as_ref().valid);
+        assert_eq!(cache.entries["msg-1"].raw_value, valid_b);
+    }
+
+    #[test]
+    fn surface_validation_cache_lru_eviction_and_budgets() {
+        let mut cache = SurfaceValidationCache::default();
+        for i in 0..MAX_SURFACE_VALIDATION_CACHE_ENTRIES {
+            let s = valid_surface_v1(&format!("item-{i}"));
+            let _ = cache.get_or_validate(&format!("m-{i}"), i, &s);
+        }
+        assert_eq!(cache.entries.len(), MAX_SURFACE_VALIDATION_CACHE_ENTRIES);
+
+        // Touch m-0 so m-1 becomes the least recently used entry.
+        let s0 = valid_surface_v1("item-0");
+        let _ = cache.get_or_validate("m-0", 0, &s0);
+
+        // Inserting one more must evict ONLY m-1 (no full-cache wipe).
+        let s_new = valid_surface_v1("item-new");
+        let _ = cache.get_or_validate("m-new", 99, &s_new);
+        assert_eq!(cache.entries.len(), MAX_SURFACE_VALIDATION_CACHE_ENTRIES);
+        assert!(cache.entries.contains_key("m-0"));
+        assert!(cache.entries.contains_key("m-new"));
+        assert!(!cache.entries.contains_key("m-1"));
+        assert!(cache.total_bytes <= MAX_SURFACE_VALIDATION_CACHE_BYTES);
+
+        // Deeply nested JSON exceeds depth budget and bypasses cache safely.
+        let mut deep = serde_json::json!("leaf");
+        for _ in 0..(MAX_SURFACE_JSON_DEPTH + 5) {
+            deep = serde_json::json!({ "nested": deep });
+        }
+        let res = cache.get_or_validate("m-deep", 100, &deep);
+        assert!(!res.as_ref().valid);
+        assert!(!cache.entries.contains_key("m-deep"));
+
+        // Oversized payload exceeds single-entry byte budget and bypasses cache safely.
+        let huge = valid_surface_v1(&"x".repeat(MAX_SURFACE_CACHE_ENTRY_BYTES + 1024));
+        let expected_huge = validate_surface_value(&huge);
+        let res_huge = cache.get_or_validate("m-huge", 101, &huge);
+        assert_eq!(res_huge.as_ref().valid, expected_huge.valid);
+        assert_eq!(res_huge.as_ref().reject_code, expected_huge.reject_code);
+        assert!(!cache.entries.contains_key("m-huge"));
+    }
+
+    #[test]
+    fn surface_validation_cache_invalidates_on_logout_server_channel_and_delete() {
+        let mut cache = SurfaceValidationCache::default();
+        let mut core = AppState::default();
+        core.session.status = AuthStatus::Authenticated;
+        core.session.scope.session_epoch = 1;
+        core.chat.channel_id = Some("ch-1".to_string());
+        let mut m1 = mk_msg("m1");
+        m1.ui_surface = Some(valid_surface_v1("one"));
+        let mut m2 = mk_msg("m2");
+        m2.ui_surface = Some(valid_surface_v1("two"));
+        let mut m3 = mk_msg("m3");
+        m3.ui_surface = Some(valid_surface_v1("three"));
+        let mut m4 = mk_msg("m4");
+        m4.ui_surface = Some(valid_surface_v1("four"));
+        let msgs = vec![m1.clone(), m2.clone(), m3.clone()];
+
+        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs);
+        let _ = cache.get_or_validate("m1", 0, m1.ui_surface.as_ref().unwrap());
+        let _ = cache.get_or_validate("m2", 1, m2.ui_surface.as_ref().unwrap());
+        let _ = cache.get_or_validate("m3", 2, m3.ui_surface.as_ref().unwrap());
+        assert_eq!(cache.entries.len(), 3);
+
+        // Middle deletion with concurrent appends (len INCREASES: 3 -> 4) still prunes m2
+        let mut m5 = mk_msg("m5");
+        m5.ui_surface = Some(valid_surface_v1("five"));
+        let msgs_mid_del_grow = vec![m1.clone(), m3.clone(), m4.clone(), m5.clone()];
+        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs_mid_del_grow);
+        assert!(cache.entries.contains_key("m1"));
+        assert!(!cache.entries.contains_key("m2"));
+        assert!(cache.entries.contains_key("m3"));
+
+        // Some -> None surface removal on existing message prunes its cache entry
+        let mut m3_cleared = m3.clone();
+        m3_cleared.ui_surface = None;
+        let msgs_surface_cleared = vec![m1.clone(), m3_cleared, m4.clone(), m5.clone()];
+        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs_surface_cleared);
+        assert!(cache.entries.contains_key("m1"));
+        assert!(!cache.entries.contains_key("m3"));
+
+        let msgs_after_del = vec![m1.clone()];
+
+        // Server switch purges cache
+        cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
+        assert!(cache.entries.is_empty());
+
+        // Repopulate then logout purges cache
+        let _ = cache.get_or_validate("m1", 0, &valid_surface_v1("one"));
+        assert_eq!(cache.entries.len(), 1);
+        core.session.status = AuthStatus::Unauthenticated;
+        cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
+        assert!(cache.entries.is_empty());
+
+        // Channel switch purges cache
+        core.session.status = AuthStatus::Authenticated;
+        cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
+        let _ = cache.get_or_validate("m1", 0, &valid_surface_v1("one"));
+        assert_eq!(cache.entries.len(), 1);
+        core.chat.channel_id = Some("ch-2".to_string());
+        cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn scratch_buffer_reuses_normal_capacity_and_shrinks_after_huge_input() {
+        let mut buf = String::new();
+        sync_scratch_buffer(&mut buf, "hello world", MAX_SCRATCH_DRAFT_RETAINED_CAP);
+        let cap_after_normal = buf.capacity();
+        sync_scratch_buffer(&mut buf, "hello again", MAX_SCRATCH_DRAFT_RETAINED_CAP);
+        assert_eq!(buf.capacity(), cap_after_normal);
+
+        let huge = "a".repeat(256 * 1024);
+        sync_scratch_buffer(&mut buf, &huge, MAX_SCRATCH_DRAFT_RETAINED_CAP);
+        assert!(buf.capacity() >= 256 * 1024);
+
+        sync_scratch_buffer(&mut buf, "", MAX_SCRATCH_DRAFT_RETAINED_CAP);
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= MAX_SCRATCH_DRAFT_RETAINED_CAP,
+            "expected capacity <= {}, got {}",
+            MAX_SCRATCH_DRAFT_RETAINED_CAP,
+            buf.capacity()
+        );
+    }
+
+    #[test]
+    #[ignore = "Release micro-benchmark for SurfaceValidationCache breakdown (R2-02/R2-06); run with: cargo test -p client-app-desktop --release bench_surface_cache_breakdown -- --ignored --nocapture"]
+    fn bench_surface_cache_breakdown() {
+        use std::time::Instant;
+
+        fn make_surface(n_nodes: usize) -> Value {
+            let mut children = Vec::with_capacity(n_nodes);
+            let mut nodes = Vec::with_capacity(n_nodes + 1);
+            for i in 0..n_nodes {
+                let id = format!("n{i}");
+                children.push(id.clone());
+                nodes.push(serde_json::json!({
+                    "id": id,
+                    "kind": "Text",
+                    "props": { "text": format!("Row #{i}: realistic UI surface payload text") }
+                }));
+            }
+            nodes.insert(
+                0,
+                serde_json::json!({
+                    "id": "root",
+                    "kind": "Column",
+                    "children": children
+                }),
+            );
+            serde_json::json!({
+                "schemaVersion": 1,
+                "catalog": "aiagent.basic.v1",
+                "surfaceId": "surf-bench",
+                "revision": 1,
+                "root": "root",
+                "fallbackText": "fallback",
+                "actions": [],
+                "nodes": nodes
+            })
+        }
+
+        fn measure(label: &str, iters: usize, mut f: impl FnMut()) {
+            for _ in 0..20 {
+                f();
+            }
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                f();
+                samples.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95) / 100];
+            let p99 = samples[(samples.len() * 99) / 100];
+            println!("{label}: iters={iters} p50={p50:.2}us p95={p95:.2}us p99={p99:.2}us");
+        }
+
+        for &n in &[1usize, 10, 30] {
+            let surf = make_surface(n);
+            let mut cache = SurfaceValidationCache::default();
+            let _ = cache.get_or_validate("m0", 0, &surf);
+
+            measure(&format!("uncached_validate_n{n}"), 500, || {
+                std::hint::black_box(validate_surface_value(&surf));
+            });
+            measure(&format!("cache_hit_n{n}"), 500, || {
+                let r = cache.get_or_validate("m0", 0, &surf);
+                std::hint::black_box(r.as_ref().valid);
+            });
+            measure(&format!("json_eq_only_n{n}"), 500, || {
+                let mut budget = MAX_SURFACE_JSON_NODES;
+                std::hint::black_box(json_eq_bounded(&surf, &surf, 0, &mut budget));
+            });
+            measure(&format!("size_est_only_n{n}"), 500, || {
+                let mut budget = MAX_SURFACE_JSON_NODES;
+                std::hint::black_box(estimate_json_bytes_bounded(
+                    &surf,
+                    0,
+                    &mut budget,
+                    MAX_SURFACE_CACHE_ENTRY_BYTES,
+                ));
+            });
+        }
+
+        // Eviction pressure with 80 distinct 10-node surfaces
+        let surfaces: Vec<Value> = (0..80)
+            .map(|i| {
+                let mut s = make_surface(10);
+                s["surfaceId"] = serde_json::json!(format!("surf-{i}"));
+                s
+            })
+            .collect();
+        let mut evict_cache = SurfaceValidationCache::default();
+        let mut idx = 0usize;
+        measure("cache_miss_evict_80_n10", 200, || {
+            let k = format!("m-{}", idx % 80);
+            let r = evict_cache.get_or_validate(&k, idx % 80, &surfaces[idx % 80]);
+            std::hint::black_box(r.as_ref().valid);
+            idx += 1;
+        });
+        println!(
+            "evict_cache_state: entries={} approx_total_bytes={}",
+            evict_cache.entries.len(),
+            evict_cache.total_bytes
+        );
+    }
 }
