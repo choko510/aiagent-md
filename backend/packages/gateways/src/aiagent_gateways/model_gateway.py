@@ -182,8 +182,9 @@ def _select_evidence_span(full_text: str, quote: str, max_chars: int = 8000) -> 
 
 
 def fault(point: str) -> None:
-    if point in os.environ.get("AIAGENT_FAULT", "").split(","):
-        os._exit(137)
+    from aiagent_core.fault_injection import maybe_fault
+
+    maybe_fault(point)
 
 
 def _coerce_message_content(raw: object) -> str:

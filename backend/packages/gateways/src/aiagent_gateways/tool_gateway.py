@@ -87,8 +87,9 @@ class NtlintDryRunService(Protocol):
 
 
 def fault(point: str) -> None:
-    if point in os.environ.get("AIAGENT_FAULT", "").split(","):
-        os._exit(137)
+    from aiagent_core.fault_injection import maybe_fault
+
+    maybe_fault(point)
 
 
 def outcome(status: str, result: dict[str, Any] | None = None, **extra: Any) -> dict[str, Any]:

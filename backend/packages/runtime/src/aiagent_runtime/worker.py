@@ -949,6 +949,9 @@ async def main_async() -> None:
 
 
 def main() -> None:
+    from aiagent_core.fault_injection import validate_fault_injection_config
+
+    validate_fault_injection_config()
     import sys
 
     if sys.platform == "win32":  # psycopg async needs a selector loop on Windows (development only)

@@ -5,11 +5,10 @@ published (their authority predates the restore)."""
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Any
 
-from . import config
+from . import config, fault_injection
 from .db import Database
 from .queue import enqueue
 
@@ -26,12 +25,12 @@ class OutboxClaim:
 
 
 def _fault(point: str) -> None:
-    if point in os.environ.get("AIAGENT_FAULT", "").split(","):
-        os._exit(137)
+    fault_injection.maybe_fault(point)
 
 
 class OutboxRelay:
     def __init__(self, db: Database, owner: str, *, lease_s: float = 30.0, batch: int = 100) -> None:
+        fault_injection.validate_fault_injection_config()
         self.db, self.owner, self.lease_s, self.batch = db, owner, lease_s, batch
 
     def claim_batch(self) -> list[OutboxClaim]:

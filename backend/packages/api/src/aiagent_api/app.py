@@ -560,6 +560,8 @@ def create_app(
     ui_task_dispatcher: Any = None,
     model_studio_invoker: Any = None,
 ) -> FastAPI:
+    from aiagent_core.fault_injection import validate_fault_injection_config
+    validate_fault_injection_config()
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
     governor = resource_governor or ResourceGovernor()
