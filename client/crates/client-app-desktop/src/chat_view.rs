@@ -88,6 +88,19 @@ struct SurfaceCacheScope {
 }
 
 impl SurfaceCacheScope {
+    fn matches_state(&self, core: &AppState, is_live_mode: bool, server_url: &str) -> bool {
+        self.is_live_mode == is_live_mode
+            && self.authenticated == core.session.is_authenticated()
+            && self.session_epoch == core.session.scope.session_epoch
+            && self.revocation_epoch == core.session.scope.revocation_epoch
+            && self.tenant_id.as_deref() == core.session.scope.tenant_id.as_deref()
+            && self.account_id.as_deref() == core.session.scope.account_id.as_deref()
+            && self.workspace_id.as_deref() == core.session.scope.workspace_id.as_deref()
+            && self.channel_id.as_deref() == core.chat.channel_id.as_deref()
+            && self.thread_id.as_deref() == core.chat.thread_id.as_deref()
+            && self.server_url == server_url
+    }
+
     fn from_state(core: &AppState, is_live_mode: bool, server_url: &str) -> Self {
         Self {
             is_live_mode,
@@ -108,8 +121,10 @@ impl SurfaceCacheScope {
 struct SurfaceCacheEntry {
     raw_value: Value,
     result: ValidationResult<CanonicalUiSurfaceV1>,
+    /// Approximate memory budget weight (not exact allocator RSS; see MAX_SURFACE_VALIDATION_CACHE_BYTES).
     approx_bytes: usize,
     last_used_tick: u64,
+    last_seen_index: usize,
 }
 
 enum SurfaceValidationRef<'a> {
@@ -126,15 +141,18 @@ impl SurfaceValidationRef<'_> {
     }
 }
 
+/// Bounded LRU cache for UI Surface v1 validation results.
+///
+/// `MAX_SURFACE_VALIDATION_CACHE_BYTES` (512 KiB) is an approximate budget based on
+/// `estimate_cache_entry_bytes`, not exact allocator RSS. Cached entries are verified
+/// by exact bounded structural equality (`json_eq_bounded`) and pruned whenever a
+/// message is deleted, replaced, or has its `ui_surface` cleared to `None`.
 #[derive(Clone, Default)]
 struct SurfaceValidationCache {
     scope: SurfaceCacheScope,
     entries: HashMap<String, SurfaceCacheEntry>,
     total_bytes: usize,
     tick: u64,
-    last_messages_len: usize,
-    last_first_id: String,
-    last_last_id: String,
 }
 
 impl SurfaceValidationCache {
@@ -142,9 +160,6 @@ impl SurfaceValidationCache {
         self.entries.clear();
         self.total_bytes = 0;
         self.tick = 0;
-        self.last_messages_len = 0;
-        self.last_first_id.clear();
-        self.last_last_id.clear();
     }
 
     fn remove(&mut self, message_id: &str) {
@@ -160,38 +175,41 @@ impl SurfaceValidationCache {
         server_url: &str,
         messages: &[MessageDto],
     ) -> bool {
-        let next_scope = SurfaceCacheScope::from_state(core, is_live_mode, server_url);
+        let unauthenticated_live = is_live_mode && !core.session.is_authenticated();
         let scope_changed =
-            (is_live_mode && !core.session.is_authenticated()) || next_scope != self.scope;
+            unauthenticated_live || !self.scope.matches_state(core, is_live_mode, server_url);
         if scope_changed {
             self.clear();
-            self.scope = next_scope;
+            self.scope = SurfaceCacheScope::from_state(core, is_live_mode, server_url);
         }
         if messages.is_empty() {
             self.clear();
-        } else {
-            let first_id = messages.first().map(|m| m.id.as_str()).unwrap_or("");
-            let last_id = messages.last().map(|m| m.id.as_str()).unwrap_or("");
-            let needs_prune = !self.entries.is_empty()
-                && (messages.len() < self.last_messages_len
-                    || (!self.last_first_id.is_empty() && first_id != self.last_first_id)
-                    || (messages.len() == self.last_messages_len
-                        && !self.last_last_id.is_empty()
-                        && last_id != self.last_last_id));
-            if needs_prune {
-                self.entries
-                    .retain(|id, _| messages.iter().any(|m| m.id == *id));
-                self.total_bytes = self.entries.values().map(|e| e.approx_bytes).sum();
-            }
-            self.last_messages_len = messages.len();
-            if self.last_first_id != first_id {
-                self.last_first_id.clear();
-                self.last_first_id.push_str(first_id);
-            }
-            if self.last_last_id != last_id {
-                self.last_last_id.clear();
-                self.last_last_id.push_str(last_id);
-            }
+        } else if !self.entries.is_empty() {
+            // O(cache_len) fast check on unchanged frames via last_seen_index; falls back
+            // to linear lookup only for entries whose index shifted, were deleted/replaced,
+            // or whose ui_surface transitioned from Some -> None.
+            let mut total = 0usize;
+            self.entries.retain(|id, entry| {
+                let keep = if messages
+                    .get(entry.last_seen_index)
+                    .is_some_and(|m| m.id == *id && m.ui_surface.is_some())
+                {
+                    true
+                } else if let Some(new_idx) = messages
+                    .iter()
+                    .position(|m| m.id == *id && m.ui_surface.is_some())
+                {
+                    entry.last_seen_index = new_idx;
+                    true
+                } else {
+                    false
+                };
+                if keep {
+                    total = total.saturating_add(entry.approx_bytes);
+                }
+                keep
+            });
+            self.total_bytes = total;
         }
         scope_changed
     }
@@ -215,20 +233,11 @@ impl SurfaceValidationCache {
     fn get_or_validate<'a>(
         &'a mut self,
         message_id: &str,
+        msg_index: usize,
         raw_surf: &Value,
     ) -> SurfaceValidationRef<'a> {
-        let mut node_budget = MAX_SURFACE_JSON_NODES;
-        let Some(raw_bytes) = estimate_json_bytes_bounded(
-            raw_surf,
-            0,
-            &mut node_budget,
-            MAX_SURFACE_CACHE_ENTRY_BYTES,
-        ) else {
-            // Exceeded depth, node, or byte budget: never cache and drop any stale entry.
-            self.remove(message_id);
-            return SurfaceValidationRef::Uncached(Box::new(validate_surface_value(raw_surf)));
-        };
-
+        // Fast hit path: verify exact bounded structural equality without re-estimating
+        // JSON byte size on every hit.
         let is_exact_hit = self.entries.get(message_id).is_some_and(|entry| {
             let mut eq_budget = MAX_SURFACE_JSON_NODES;
             json_eq_bounded(&entry.raw_value, raw_surf, 0, &mut eq_budget) == Some(true)
@@ -238,6 +247,7 @@ impl SurfaceValidationCache {
             self.tick = self.tick.wrapping_add(1);
             if let Some(entry) = self.entries.get_mut(message_id) {
                 entry.last_used_tick = self.tick;
+                entry.last_seen_index = msg_index;
             }
             return SurfaceValidationRef::Cached(
                 &self.entries.get(message_id).expect("checked hit").result,
@@ -246,6 +256,18 @@ impl SurfaceValidationCache {
 
         // Cache miss or changed surface payload for the same message ID.
         self.remove(message_id);
+
+        let mut node_budget = MAX_SURFACE_JSON_NODES;
+        let Some(raw_bytes) = estimate_json_bytes_bounded(
+            raw_surf,
+            0,
+            &mut node_budget,
+            MAX_SURFACE_CACHE_ENTRY_BYTES,
+        ) else {
+            // Exceeded depth, node, or byte budget: never cache.
+            return SurfaceValidationRef::Uncached(Box::new(validate_surface_value(raw_surf)));
+        };
+
         let validated = validate_surface_value(raw_surf);
         let approx_bytes = estimate_cache_entry_bytes(message_id, raw_bytes, &validated);
         if approx_bytes > MAX_SURFACE_CACHE_ENTRY_BYTES {
@@ -269,6 +291,7 @@ impl SurfaceValidationCache {
                 result: validated,
                 approx_bytes,
                 last_used_tick: self.tick,
+                last_seen_index: msg_index,
             },
         );
         SurfaceValidationRef::Cached(&self.entries.get(message_id).expect("inserted above").result)
@@ -670,6 +693,7 @@ pub fn render_chat_center_panel(
                     .corner_radius(card_radius)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
+                        let mut deleted_this_frame = false;
                         ui.horizontal(|ui| {
                             let pin_badge = if is_pinned { "📌 " } else { "" };
                             ui.label(
@@ -701,6 +725,7 @@ pub fn render_chat_center_panel(
                                     });
                                 }
                                 if ui.small_button("Del").clicked() {
+                                    deleted_this_frame = true;
                                     ui_state.surface_cache.remove(&msg.id);
                                     intents.push(ChatUiIntent::CoreAction(
                                         Action::DeleteMessage {
@@ -720,11 +745,13 @@ pub fn render_chat_center_panel(
                             .selectable(true),
                         );
 
-                        if let Some(raw_surf) = &msg.ui_surface {
+                        if !deleted_this_frame
+                            && let Some(raw_surf) = &msg.ui_surface
+                        {
                             ui.add_space(6.0);
                             let val = ui_state
                                 .surface_cache
-                                .get_or_validate(&msg.id, raw_surf);
+                                .get_or_validate(&msg.id, idx, raw_surf);
                             let out = SurfaceRenderer::render_or_fallback(
                                 ui,
                                 val.as_ref(),
@@ -1115,16 +1142,16 @@ mod tests {
         let invalid = serde_json::json!({"invalid": 1});
 
         // valid -> cache hit
-        assert!(cache.get_or_validate("msg-1", &valid_a).as_ref().valid);
+        assert!(cache.get_or_validate("msg-1", 0, &valid_a).as_ref().valid);
         assert_eq!(cache.entries.len(), 1);
-        assert!(cache.get_or_validate("msg-1", &valid_a).as_ref().valid);
+        assert!(cache.get_or_validate("msg-1", 0, &valid_a).as_ref().valid);
 
         // valid -> invalid transition on same message_id
-        assert!(!cache.get_or_validate("msg-1", &invalid).as_ref().valid);
+        assert!(!cache.get_or_validate("msg-1", 0, &invalid).as_ref().valid);
         assert_eq!(cache.entries.len(), 1);
 
         // invalid -> valid transition on same message_id
-        let r = cache.get_or_validate("msg-1", &valid_b);
+        let r = cache.get_or_validate("msg-1", 0, &valid_b);
         assert!(r.as_ref().valid);
         assert_eq!(cache.entries["msg-1"].raw_value, valid_b);
     }
@@ -1134,17 +1161,17 @@ mod tests {
         let mut cache = SurfaceValidationCache::default();
         for i in 0..MAX_SURFACE_VALIDATION_CACHE_ENTRIES {
             let s = valid_surface_v1(&format!("item-{i}"));
-            let _ = cache.get_or_validate(&format!("m-{i}"), &s);
+            let _ = cache.get_or_validate(&format!("m-{i}"), i, &s);
         }
         assert_eq!(cache.entries.len(), MAX_SURFACE_VALIDATION_CACHE_ENTRIES);
 
         // Touch m-0 so m-1 becomes the least recently used entry.
         let s0 = valid_surface_v1("item-0");
-        let _ = cache.get_or_validate("m-0", &s0);
+        let _ = cache.get_or_validate("m-0", 0, &s0);
 
         // Inserting one more must evict ONLY m-1 (no full-cache wipe).
         let s_new = valid_surface_v1("item-new");
-        let _ = cache.get_or_validate("m-new", &s_new);
+        let _ = cache.get_or_validate("m-new", 99, &s_new);
         assert_eq!(cache.entries.len(), MAX_SURFACE_VALIDATION_CACHE_ENTRIES);
         assert!(cache.entries.contains_key("m-0"));
         assert!(cache.entries.contains_key("m-new"));
@@ -1156,14 +1183,14 @@ mod tests {
         for _ in 0..(MAX_SURFACE_JSON_DEPTH + 5) {
             deep = serde_json::json!({ "nested": deep });
         }
-        let res = cache.get_or_validate("m-deep", &deep);
+        let res = cache.get_or_validate("m-deep", 100, &deep);
         assert!(!res.as_ref().valid);
         assert!(!cache.entries.contains_key("m-deep"));
 
         // Oversized payload exceeds single-entry byte budget and bypasses cache safely.
         let huge = valid_surface_v1(&"x".repeat(MAX_SURFACE_CACHE_ENTRY_BYTES + 1024));
         let expected_huge = validate_surface_value(&huge);
-        let res_huge = cache.get_or_validate("m-huge", &huge);
+        let res_huge = cache.get_or_validate("m-huge", 101, &huge);
         assert_eq!(res_huge.as_ref().valid, expected_huge.valid);
         assert_eq!(res_huge.as_ref().reject_code, expected_huge.reject_code);
         assert!(!cache.entries.contains_key("m-huge"));
@@ -1176,31 +1203,47 @@ mod tests {
         core.session.status = AuthStatus::Authenticated;
         core.session.scope.session_epoch = 1;
         core.chat.channel_id = Some("ch-1".to_string());
-        let msgs = vec![mk_msg("m1"), mk_msg("m2")];
+        let mut m1 = mk_msg("m1");
+        m1.ui_surface = Some(valid_surface_v1("one"));
+        let mut m2 = mk_msg("m2");
+        m2.ui_surface = Some(valid_surface_v1("two"));
+        let mut m3 = mk_msg("m3");
+        m3.ui_surface = Some(valid_surface_v1("three"));
+        let mut m4 = mk_msg("m4");
+        m4.ui_surface = Some(valid_surface_v1("four"));
+        let msgs = vec![m1.clone(), m2.clone(), m3.clone()];
 
         cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs);
-        let _ = cache.get_or_validate("m1", &valid_surface_v1("one"));
-        let _ = cache.get_or_validate("m2", &valid_surface_v1("two"));
-        assert_eq!(cache.entries.len(), 2);
+        let _ = cache.get_or_validate("m1", 0, m1.ui_surface.as_ref().unwrap());
+        let _ = cache.get_or_validate("m2", 1, m2.ui_surface.as_ref().unwrap());
+        let _ = cache.get_or_validate("m3", 2, m3.ui_surface.as_ref().unwrap());
+        assert_eq!(cache.entries.len(), 3);
 
-        // Message deletion prunes deleted message only
-        let msgs_after_del = vec![mk_msg("m1")];
-        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs_after_del);
+        // Middle deletion with concurrent appends (len INCREASES: 3 -> 4) still prunes m2
+        let mut m5 = mk_msg("m5");
+        m5.ui_surface = Some(valid_surface_v1("five"));
+        let msgs_mid_del_grow = vec![m1.clone(), m3.clone(), m4.clone(), m5.clone()];
+        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs_mid_del_grow);
         assert!(cache.entries.contains_key("m1"));
         assert!(!cache.entries.contains_key("m2"));
+        assert!(cache.entries.contains_key("m3"));
 
-        // Remote deletion with concurrent append (same len, shifted last_id) also prunes deleted entry
-        let _ = cache.get_or_validate("m1", &valid_surface_v1("one"));
-        let msgs_replaced = vec![mk_msg("m3")];
-        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs_replaced);
-        assert!(!cache.entries.contains_key("m1"));
+        // Some -> None surface removal on existing message prunes its cache entry
+        let mut m3_cleared = m3.clone();
+        m3_cleared.ui_surface = None;
+        let msgs_surface_cleared = vec![m1.clone(), m3_cleared, m4.clone(), m5.clone()];
+        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs_surface_cleared);
+        assert!(cache.entries.contains_key("m1"));
+        assert!(!cache.entries.contains_key("m3"));
+
+        let msgs_after_del = vec![m1.clone()];
 
         // Server switch purges cache
         cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
         assert!(cache.entries.is_empty());
 
         // Repopulate then logout purges cache
-        let _ = cache.get_or_validate("m1", &valid_surface_v1("one"));
+        let _ = cache.get_or_validate("m1", 0, &valid_surface_v1("one"));
         assert_eq!(cache.entries.len(), 1);
         core.session.status = AuthStatus::Unauthenticated;
         cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
@@ -1209,7 +1252,7 @@ mod tests {
         // Channel switch purges cache
         core.session.status = AuthStatus::Authenticated;
         cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
-        let _ = cache.get_or_validate("m1", &valid_surface_v1("one"));
+        let _ = cache.get_or_validate("m1", 0, &valid_surface_v1("one"));
         assert_eq!(cache.entries.len(), 1);
         core.chat.channel_id = Some("ch-2".to_string());
         cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
@@ -1235,6 +1278,110 @@ mod tests {
             "expected capacity <= {}, got {}",
             MAX_SCRATCH_DRAFT_RETAINED_CAP,
             buf.capacity()
+        );
+    }
+
+    #[test]
+    #[ignore = "Release micro-benchmark for SurfaceValidationCache breakdown (R2-02/R2-06); run with: cargo test -p client-app-desktop --release bench_surface_cache_breakdown -- --ignored --nocapture"]
+    fn bench_surface_cache_breakdown() {
+        use std::time::Instant;
+
+        fn make_surface(n_nodes: usize) -> Value {
+            let mut children = Vec::with_capacity(n_nodes);
+            let mut nodes = Vec::with_capacity(n_nodes + 1);
+            for i in 0..n_nodes {
+                let id = format!("n{i}");
+                children.push(id.clone());
+                nodes.push(serde_json::json!({
+                    "id": id,
+                    "kind": "Text",
+                    "props": { "text": format!("Row #{i}: realistic UI surface payload text") }
+                }));
+            }
+            nodes.insert(
+                0,
+                serde_json::json!({
+                    "id": "root",
+                    "kind": "Column",
+                    "children": children
+                }),
+            );
+            serde_json::json!({
+                "schemaVersion": 1,
+                "catalog": "aiagent.basic.v1",
+                "surfaceId": "surf-bench",
+                "revision": 1,
+                "root": "root",
+                "fallbackText": "fallback",
+                "actions": [],
+                "nodes": nodes
+            })
+        }
+
+        fn measure(label: &str, iters: usize, mut f: impl FnMut()) {
+            for _ in 0..20 {
+                f();
+            }
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                f();
+                samples.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95) / 100];
+            let p99 = samples[(samples.len() * 99) / 100];
+            println!("{label}: iters={iters} p50={p50:.2}us p95={p95:.2}us p99={p99:.2}us");
+        }
+
+        for &n in &[1usize, 10, 30] {
+            let surf = make_surface(n);
+            let mut cache = SurfaceValidationCache::default();
+            let _ = cache.get_or_validate("m0", 0, &surf);
+
+            measure(&format!("uncached_validate_n{n}"), 500, || {
+                std::hint::black_box(validate_surface_value(&surf));
+            });
+            measure(&format!("cache_hit_n{n}"), 500, || {
+                let r = cache.get_or_validate("m0", 0, &surf);
+                std::hint::black_box(r.as_ref().valid);
+            });
+            measure(&format!("json_eq_only_n{n}"), 500, || {
+                let mut budget = MAX_SURFACE_JSON_NODES;
+                std::hint::black_box(json_eq_bounded(&surf, &surf, 0, &mut budget));
+            });
+            measure(&format!("size_est_only_n{n}"), 500, || {
+                let mut budget = MAX_SURFACE_JSON_NODES;
+                std::hint::black_box(estimate_json_bytes_bounded(
+                    &surf,
+                    0,
+                    &mut budget,
+                    MAX_SURFACE_CACHE_ENTRY_BYTES,
+                ));
+            });
+        }
+
+        // Eviction pressure with 80 distinct 10-node surfaces
+        let surfaces: Vec<Value> = (0..80)
+            .map(|i| {
+                let mut s = make_surface(10);
+                s["surfaceId"] = serde_json::json!(format!("surf-{i}"));
+                s
+            })
+            .collect();
+        let mut evict_cache = SurfaceValidationCache::default();
+        let mut idx = 0usize;
+        measure("cache_miss_evict_80_n10", 200, || {
+            let k = format!("m-{}", idx % 80);
+            let r = evict_cache.get_or_validate(&k, idx % 80, &surfaces[idx % 80]);
+            std::hint::black_box(r.as_ref().valid);
+            idx += 1;
+        });
+        println!(
+            "evict_cache_state: entries={} approx_total_bytes={}",
+            evict_cache.entries.len(),
+            evict_cache.total_bytes
         );
     }
 }
