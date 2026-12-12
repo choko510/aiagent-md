@@ -178,10 +178,11 @@ def save_execution_plan(
             or expected_plan_revision is not None
         ):
             run_row = c.execute(
-                "SELECT lease_epoch, input_goal_revision, restore_incarnation"
-                " FROM agent.runs"
-                " WHERE tenant_id = %s AND id = %s"
-                " FOR UPDATE",
+                "SELECT r.lease_epoch, t.goal_revision AS current_goal_revision, r.restore_incarnation"
+                " FROM agent.runs r"
+                " JOIN agent.tasks t ON t.tenant_id = r.tenant_id AND t.id = r.task_id"
+                " WHERE r.tenant_id = %s AND r.id = %s"
+                " FOR UPDATE OF r",
                 (tenant_id, run_id),
             ).fetchone()
             if run_row is None:
@@ -190,9 +191,9 @@ def save_execution_plan(
                 raise PlanConcurrencyError(
                     f"stale lease_epoch: expected {expected_lease_epoch}, current {run_row['lease_epoch']}"
                 )
-            if int(run_row["input_goal_revision"]) != int(goal_revision):
+            if int(run_row["current_goal_revision"]) != int(goal_revision):
                 raise PlanConcurrencyError(
-                    f"stale goal_revision: expected {goal_revision}, current {run_row['input_goal_revision']}"
+                    f"stale goal_revision: expected {goal_revision}, current {run_row['current_goal_revision']}"
                 )
             if expected_restore_incarnation is not None and int(run_row["restore_incarnation"]) != int(
                 expected_restore_incarnation

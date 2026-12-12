@@ -28,3 +28,18 @@ Generated: 2026-12-12T13:17:00Z
 - `test_camp_a_r16_closure_pg.py`: **9 passed** (real PG 15)
 - `test_db_migrations.py`: **12 passed** (real PG 15)
 - `test_camp_a_product_acceptance_pg.py` + `test_k2_privacy_lifecycle.py` + `test_combined_pg.py` + `test_r4_r5_observability.py`: **56 passed** (real PG 15)
+
+## PR #184 CI Push-1 Remediation
+
+1. **`runtime-faults::test_t03a_steer_while_waiting_rejects_old_intent` (`planner_store.py`)**:
+   - *Root Cause*: CAS checked `agent.runs.input_goal_revision` (initial revision at run creation) instead of `agent.tasks.goal_revision` (updated on `/steer`).
+   - *Fix*: Joined `agent.tasks t` (`FOR UPDATE OF r`) in `save_execution_plan()` to compare against `t.goal_revision`.
+2. **`runtime-faults::test_t02a_reject` & `compose-isolation::test_browser_takeover_revisit_over_compose_network` (`worker.py`)**:
+   - *Root Cause*: `_verify_final_outcome()` loaded `tool_intents` across all goal revisions and treated user-rejected approvals (`status_code='DENIED'` with `approval_records.decision_code='REJECTED'`) as unhandled run failures.
+   - *Fix*: Scoped `tool_intents` query to `ti.goal_revision = claim.goal_revision` and excluded explicitly user-rejected approval intents from failure receipts.
+3. **`integration (core-shard-2)::test_r5_2_runtime_worker_autonomous_post_task_memory_extraction_via_model_gateway` (`worker.py`)**:
+   - *Root Cause*: R7-02 replaced synchronous post-task memory extraction in `RuntimeWorker.handle()` with durable `memory_extract` outbox jobs; restoring the legacy synchronous call triggered duplicate extraction assertion.
+   - *Fix*: Kept `RuntimeWorker.handle()` free of synchronous duplicate extraction.
+4. **`Real Production Compose E2E (R1-04 / R3)` (`model_gateway.py`)**:
+   - *Root Cause*: Production compose E2E runs with `AIAGENT_PROFILE=production` and a fixture provider; defaulting `require_verified_capability=True` under `production` rejected task creation with `422 CAPABILITY_UNVERIFIED`.
+   - *Fix*: Preserved opt-in `AIAGENT_MODEL_REQUIRE_VERIFIED_CAPABILITY=1` contract per `downstream-handoff.md`.

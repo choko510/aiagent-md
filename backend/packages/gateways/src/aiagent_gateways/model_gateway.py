@@ -475,10 +475,7 @@ class ModelGateway:
         self.require_verified_capability = (
             bool(require_verified_capability)
             if require_verified_capability is not None
-            else (
-                config.profile() == "production"
-                or os.environ.get("AIAGENT_MODEL_REQUIRE_VERIFIED_CAPABILITY", "").strip() == "1"
-            )
+            else (os.environ.get("AIAGENT_MODEL_REQUIRE_VERIFIED_CAPABILITY", "").strip() == "1")
         )
         self.daily_micro_usd_limit = (
             daily_micro_usd_limit

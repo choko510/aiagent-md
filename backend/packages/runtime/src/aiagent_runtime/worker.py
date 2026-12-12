@@ -560,17 +560,6 @@ class RuntimeWorker:
             )
         else:
             await asyncio.to_thread(self.queue.ack, job, result)
-        if result == "SUCCEEDED" and outcome.text:
-            try:
-                await self._run_post_task_memory_extraction(claim, final_text=outcome.text)
-            except Exception as exc:
-                log(
-                    logger,
-                    logging.WARNING,
-                    "post-task memory extraction failed (non-fatal)",
-                    run=claim.run_id,
-                    error=f"{type(exc).__name__}: {exc}",
-                )
         log(
             logger,
             logging.INFO,
@@ -1119,9 +1108,17 @@ class RuntimeWorker:
             ).fetchall()
             pending_approvals = [f"{r['tool_key']}:{r['id']}" for r in app_rows]
             intent_rows = c.execute(
-                "SELECT id::text, tool_key, status_code, risk_class FROM agent.tool_intents"
-                " WHERE tenant_id=%s AND run_id=%s",
-                (claim.tenant_id, claim.run_id),
+                "SELECT ti.id::text AS id, ti.tool_key, ti.status_code, ti.risk_class"
+                " FROM agent.tool_intents ti"
+                " WHERE ti.tenant_id=%s AND ti.run_id=%s AND ti.goal_revision=%s"
+                " AND NOT ("
+                "   ti.status_code = 'DENIED'"
+                "   AND EXISTS ("
+                "     SELECT 1 FROM agent.approval_records a"
+                "     WHERE a.tenant_id = ti.tenant_id AND a.tool_intent_id = ti.id AND a.decision_code = 'REJECTED'"
+                "   )"
+                " )",
+                (claim.tenant_id, claim.run_id, claim.goal_revision),
             ).fetchall()
             for r in intent_rows:
                 rec = {

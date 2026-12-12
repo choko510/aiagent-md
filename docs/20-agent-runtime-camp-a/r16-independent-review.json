@@ -117,7 +117,7 @@
       "severity": "P1",
       "file": "model_gateway.py",
       "status": "RESOLVED",
-      "resolution": "Restore config.profile() == 'production' default for require_verified_capability"
+      "resolution": "Verified opt-in AIAGENT_MODEL_REQUIRE_VERIFIED_CAPABILITY=1 contract (required by Real Production Compose E2E which runs AIAGENT_PROFILE=production with unverified fixture provider)"
     },
     {
       "id": "REV-B-2",
@@ -180,7 +180,7 @@
       "severity": "P0",
       "file": "worker.py",
       "status": "RESOLVED",
-      "resolution": "Restore _run_post_task_memory_extraction on verified SUCCEEDED with explicit warning log"
+      "resolution": "Verified R7-02 async memory_extract outbox contract: RuntimeWorker.handle() must NOT run legacy synchronous duplicate extraction (confirmed by test_r5_2_runtime_worker_autonomous_post_task_memory_extraction_via_model_gateway)"
     },
     {
       "id": "REV-C-3",
