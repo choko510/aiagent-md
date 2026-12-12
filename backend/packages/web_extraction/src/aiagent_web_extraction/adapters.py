@@ -7,26 +7,30 @@ import html as html_stdlib
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 from aiagent_domain import uuid7
 
 from .contracts import (
     DEFAULT_LIMITS,
+    TRUST_LEVEL_UNTRUSTED_WEB,
     ExpectedFieldSpec,
     ExtractRequest,
     ExtractResult,
     ProvenanceKind,
+    QualityState,
     ResponseArtifact,
     SelectorQuery,
     WebExtractionError,
     sanitize_url,
     utc_now_iso,
+    validate_sha256,
 )
 from .extractor import (
     _IN_STOCK_RE,
@@ -634,6 +638,73 @@ def to_observation_records(
     return records
 
 
+CANONICAL_EVIDENCE_STORAGE_OWNER: Final[Literal["CAMP-G"]] = "CAMP-G"
+PARALLEL_EVIDENCE_STORE_FORBIDDEN: Final[Literal[True]] = True
+
+
+def canonical_evidence_reference(artifact_id: str, content_hash: str) -> str:
+    """Build an immutable CAMP-G Evidence pointer bound to `artifact_id` + SHA-256 `content_hash`."""
+    if not isinstance(artifact_id, str) or not artifact_id.strip():
+        raise WebExtractionError("INVALID_REQUEST", "artifact_id is required for canonical evidence reference")
+    digest = validate_sha256(content_hash, "content_hash")
+    return f"evidence:wex:{artifact_id.strip()}:{digest[:16]}"
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceProjection:
+    """Immutable CAMP-G Canonical Evidence Boundary projection (zero duplicate Evidence Store tables).
+
+    `web_extraction` MUST NOT create or maintain a parallel Evidence Store table; it emits
+    read-only `EvidenceProjection` values and canonical `evidence_reference` pointers bound
+    cryptographically to `artifact_id` + SHA-256 `content_hash` for CAMP-G ingestion.
+    """
+
+    evidence_reference: str
+    artifact_id: str
+    content_hash: str
+    source_url: str
+    retrieved_at: str
+    extraction_method: str
+    quality_state: QualityState
+    provenance_kind: ProvenanceKind
+    verified_acquisition: bool
+    field_citations: tuple[dict[str, Any], ...]
+    prompt_injection_signals: tuple[str, ...] = ()
+    trust_level: Literal["UNTRUSTED_WEB_CONTENT"] = TRUST_LEVEL_UNTRUSTED_WEB
+    executable_instructions: Literal[False] = False
+    canonical_store_owner: Literal["CAMP-G"] = CANONICAL_EVIDENCE_STORAGE_OWNER
+    duplicate_store_forbidden: Literal[True] = PARALLEL_EVIDENCE_STORE_FORBIDDEN
+
+    def __post_init__(self) -> None:
+        validate_sha256(self.content_hash, "content_hash")
+        expected_ref = canonical_evidence_reference(self.artifact_id, self.content_hash)
+        if self.evidence_reference != expected_ref:
+            raise WebExtractionError(
+                "SOURCE_DIGEST_MISMATCH",
+                "evidence_reference is not bound to artifact_id and content_hash",
+                http_status=422,
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "evidenceReference": self.evidence_reference,
+            "artifactId": self.artifact_id,
+            "contentHash": self.content_hash,
+            "sourceUrl": self.source_url,
+            "retrievedAt": self.retrieved_at,
+            "extractionMethod": self.extraction_method,
+            "qualityState": self.quality_state,
+            "provenanceKind": self.provenance_kind,
+            "verifiedAcquisition": self.verified_acquisition,
+            "trustLevel": self.trust_level,
+            "executableInstructions": self.executable_instructions,
+            "promptInjectionSignals": list(self.prompt_injection_signals),
+            "fieldCitations": [dict(c) for c in self.field_citations],
+            "canonicalStoreOwner": self.canonical_store_owner,
+            "duplicateStoreForbidden": self.duplicate_store_forbidden,
+        }
+
+
 def to_evidence_records(
     result: ExtractResult,
     *,
@@ -641,12 +712,18 @@ def to_evidence_records(
 ) -> list[dict[str, Any]]:
     """Project verified/unverified extracted fields into grounded Evidence citation entries."""
     verified_acq = result.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER")
+    ev_ref = (
+        canonical_evidence_reference(artifact_id, result.source_digest)
+        if artifact_id
+        else result.evidence_reference
+    )
     out: list[dict[str, Any]] = []
     for f in result.fields:
         eff_verified = bool(f.verified and verified_acq)
         out.append(
             {
                 "artifactId": artifact_id,
+                "evidenceReference": ev_ref,
                 "fieldKey": f.field_key,
                 "role": f.role,
                 "valueState": f.value_state,
@@ -669,9 +746,35 @@ def to_evidence_records(
                 "unknownReason": f.unknown_reason,
                 "locator": f.locator.to_dict() if f.locator is not None else None,
                 "untrustedData": True,
+                "trustLevel": TRUST_LEVEL_UNTRUSTED_WEB,
+                "executableInstructions": False,
             }
         )
     return out
+
+
+def project_to_camp_g_evidence(
+    result: ExtractResult,
+    *,
+    artifact_id: str,
+    extraction_method: str | None = None,
+) -> EvidenceProjection:
+    """Emit an immutable CAMP-G EvidenceProjection bound to `artifact_id` + SHA-256 `content_hash`."""
+    ev_ref = canonical_evidence_reference(artifact_id, result.source_digest)
+    citations = tuple(to_evidence_records(result, artifact_id=artifact_id))
+    return EvidenceProjection(
+        evidence_reference=ev_ref,
+        artifact_id=artifact_id,
+        content_hash=result.source_digest,
+        source_url=result.base_url,
+        retrieved_at=result.fetched_at,
+        extraction_method=extraction_method or result.extraction_method,
+        quality_state=result.effective_quality_state,
+        provenance_kind=result.provenance_kind,
+        verified_acquisition=result.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER"),
+        field_citations=citations,
+        prompt_injection_signals=result.prompt_injection_signals,
+    )
 
 
 class CanonicalObservationPort(Protocol):

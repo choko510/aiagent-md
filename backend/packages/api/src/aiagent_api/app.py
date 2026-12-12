@@ -1784,12 +1784,16 @@ def create_app(
         if not is_uuid7(session_id):
             raise HTTPException(404)
         reason = "USER_REQUESTED"
+        handoff_ticket: str | None = None
         raw_body = await request.body()
         if raw_body:
             try:
                 parsed = json.loads(raw_body)
-                if isinstance(parsed, dict) and isinstance(parsed.get("reason"), str) and parsed["reason"].strip():
-                    reason = parsed["reason"].strip()[:128]
+                if isinstance(parsed, dict):
+                    if isinstance(parsed.get("reason"), str) and parsed["reason"].strip():
+                        reason = parsed["reason"].strip()[:128]
+                    if isinstance(parsed.get("ticket"), str) and parsed["ticket"].strip():
+                        handoff_ticket = parsed["ticket"].strip()
             except ValueError:
                 raise HTTPException(422, detail={"error": "INVALID_JSON"}) from None
 
@@ -1823,6 +1827,27 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_NOT_ALLOWED"})
+        if handoff_ticket is not None:
+            from aiagent_browser.takeover_controller import TakeoverError
+
+            try:
+                lease = observe_hub.takeover_manager.redeem_ticket(
+                    raw_ticket=handoff_ticket,
+                    tenant_id=s.tenant_id,
+                    owner_id=s.user_id,
+                    workspace_id=s.workspace_id,
+                    session_id=session_id,
+                )
+            except TakeoverError as exc:
+                status_map = {
+                    "TICKET_OWNER_MISMATCH": 403,
+                    "TICKET_INVALID": 403,
+                    "TICKET_EXPIRED": 410,
+                    "TICKET_REVOKED": 410,
+                }
+                raise HTTPException(status_map.get(exc.code, 409), detail={"error": exc.code}) from None
+            data["leaseId"] = lease.lease_id
+            data["agentPaused"] = lease.agent_paused
         await observe_hub.revoke_session(
             session_id,
             reason="HUMAN_TAKEOVER",
@@ -2224,6 +2249,15 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_COMPLETE_CONFLICT"})
+        if observe_hub.takeover_manager.get_active_lease(session_id) is not None:
+            with contextlib.suppress(Exception):
+                observe_hub.takeover_manager.handback(
+                    tenant_id=s.tenant_id,
+                    owner_id=s.user_id,
+                    workspace_id=s.workspace_id,
+                    session_id=session_id,
+                    storage_state_attached=(supplied_storage is not None),
+                )
         await observe_hub.reattach_session(
             session_id,
             session_generation=int(data["generation"]),

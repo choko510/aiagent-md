@@ -49,7 +49,7 @@ def test_production_capability_gate_never_blanket_unlocks_disabled_features() ->
         for fid, c in CAPABILITY_CONTRACTS.items()
         if c.category in ("intentional_safety_gate", "unimplemented_or_pending_campaign")
     ]
-    assert len(pending_or_safety) == 13
+    assert len(pending_or_safety) == 11  # CAMP-D graduated browser_live_observe & web_extraction to gated_by_contract
     for fid in pending_or_safety:
         d = evaluate_capability(fid, profile="production", env={})
         assert d.allowed is False, f"{fid} must remain fail-closed in production"
@@ -68,7 +68,7 @@ def test_production_capability_gate_never_blanket_unlocks_disabled_features() ->
 
 def test_no_static_production_ready_category_exists() -> None:
     for fid, contract in CAPABILITY_CONTRACTS.items():
-        assert contract.category != "production_ready", f"{fid} must not use static production_ready"
+        assert str(contract.category) != "production_ready", f"{fid} must not use static production_ready"
 
 
 def test_live_runtime_gated_subsystems_evaluate_live_prerequisites() -> None:
@@ -492,3 +492,53 @@ def test_multimodal_routes_and_production_gate_wired_to_capability_gate(
     # Middleware now lets the request reach the handler (which validates payload and returns 422, not 503).
     passed_gate = client_prod.post("/v1/multimodal/uploads", json={})
     assert passed_gate.status_code == 422
+
+
+def test_camp_d_required_gates_match_runtime_evaluators_verbatim() -> None:
+    from aiagent_browser.live_observe import evaluate_browser_live_observe_production_gates
+    from aiagent_web_extraction.service import evaluate_web_extraction_production_gates
+
+    # browser_live_observe: contract required_gates must match all 5 runtime gate names verbatim
+    blo_contract = CAPABILITY_CONTRACTS["browser_live_observe"]
+    blo_allowed, blo_reason, blo_unmet = evaluate_browser_live_observe_production_gates(
+        env={"AIAGENT_BROWSER_SANDBOX_ENFORCED": "0"}
+    )
+    assert blo_allowed is False
+    assert blo_reason == "BROWSER_LIVE_OBSERVE_DISABLED"
+    assert blo_contract.required_gates == blo_unmet == (
+        "live_observe_enabled",
+        "browser_sandbox_enforced",
+        "egress_proxy_configured",
+        "tool_gateway_rpc_key_valid",
+        "allowed_origins_configured",
+    )
+    blo_override = evaluate_capability(
+        "browser_live_observe",
+        profile="production",
+        env={},
+        gates_satisfied={g: True for g in blo_unmet},
+    )
+    assert blo_override.allowed is True
+    assert blo_override.unmet_gates == ()
+
+    # web_extraction: contract required_gates must match all 4 runtime gate names verbatim
+    wex_contract = CAPABILITY_CONTRACTS["web_extraction"]
+    wex_allowed, wex_reason, wex_unmet = evaluate_web_extraction_production_gates(
+        env={"AIAGENT_WEB_EXTRACTION_IN_PROCESS": "1"}
+    )
+    assert wex_allowed is False
+    assert wex_reason == "WEB_EXTRACTION_DISABLED"
+    assert wex_contract.required_gates == wex_unmet == (
+        "web_extraction_enabled",
+        "artifact_encryption_key_ring",
+        "isolated_subprocess_worker",
+        "sentinel_egress_proxy",
+    )
+    wex_override = evaluate_capability(
+        "web_extraction",
+        profile="production",
+        env={},
+        gates_satisfied={g: True for g in wex_unmet},
+    )
+    assert wex_override.allowed is True
+    assert wex_override.unmet_gates == ()

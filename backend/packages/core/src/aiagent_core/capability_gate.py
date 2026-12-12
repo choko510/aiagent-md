@@ -304,6 +304,55 @@ def _evaluate_multimodal_general_live(
     return False, "MMI_PRODUCTION_DISABLED", ("isolated_parser_sandbox_or_asr_worker_rpc",)
 
 
+
+def _evaluate_browser_live_observe_live(
+    eff_profile: str,
+    env: Mapping[str, str],
+    gates_satisfied: Mapping[str, bool] | None,
+) -> tuple[bool, str, tuple[str, ...]]:
+    """Delegate live Browser Live Observation readiness to aiagent_browser.live_observe (CAMP-D R9/R13)."""
+    if gates_satisfied is not None:
+        required = CAPABILITY_CONTRACTS["browser_live_observe"].required_gates
+        unmet = tuple(g for g in required if not gates_satisfied.get(g, False))
+        if unmet:
+            return False, "BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED", unmet
+        return True, "ok", ()
+    try:
+        from aiagent_browser.live_observe import evaluate_browser_live_observe_production_gates
+
+        return evaluate_browser_live_observe_production_gates(env=env)
+    except ImportError:
+        return (
+            False,
+            "BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED",
+            CAPABILITY_CONTRACTS["browser_live_observe"].required_gates,
+        )
+
+
+def _evaluate_web_extraction_live(
+    eff_profile: str,
+    env: Mapping[str, str],
+    gates_satisfied: Mapping[str, bool] | None,
+) -> tuple[bool, str, tuple[str, ...]]:
+    """Delegate live Web Extraction readiness to aiagent_web_extraction.service (CAMP-D R12/R13)."""
+    if gates_satisfied is not None:
+        required = CAPABILITY_CONTRACTS["web_extraction"].required_gates
+        unmet = tuple(g for g in required if not gates_satisfied.get(g, False))
+        if unmet:
+            return False, "WEB_EXTRACTION_PRODUCTION_DISABLED", unmet
+        return True, "ok", ()
+    try:
+        from aiagent_web_extraction.service import evaluate_web_extraction_production_gates
+
+        return evaluate_web_extraction_production_gates(env=env)
+    except ImportError:
+        return (
+            False,
+            "WEB_EXTRACTION_PRODUCTION_DISABLED",
+            CAPABILITY_CONTRACTS["web_extraction"].required_gates,
+        )
+
+
 CAPABILITY_CONTRACTS: dict[str, ActivationContract] = {
     # --- Intentional permanent safety gates in production ---
     "fake_embedding": ActivationContract(
@@ -406,12 +455,18 @@ CAPABILITY_CONTRACTS: dict[str, ActivationContract] = {
     ),
     "browser_live_observe": ActivationContract(
         feature_id="browser_live_observe",
-        category="unimplemented_or_pending_campaign",
+        category="gated_by_contract",
         disabled_reason="BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED",
-        required_gates=("camp_d_browser_isolation_closure",),
+        required_gates=(
+            "live_observe_enabled",
+            "browser_sandbox_enforced",
+            "egress_proxy_configured",
+            "tool_gateway_rpc_key_valid",
+            "allowed_origins_configured",
+        ),
         owner_campaign="CAMP-D",
-        description="Browser live observe remains production-disabled until CAMP-D.",
-        runtime_delegation="aiagent_browser.live_observe.browser_live_observe_availability_decision",
+        description="Browser live observation gated by browser isolation, Sentinel egress, RPC key, and origin allowlist (CAMP-D R9/R13).",
+        runtime_delegation="aiagent_browser.live_observe.evaluate_browser_live_observe_production_gates",
     ),
     "change_intelligence": ActivationContract(
         feature_id="change_intelligence",
@@ -478,12 +533,17 @@ CAPABILITY_CONTRACTS: dict[str, ActivationContract] = {
     ),
     "web_extraction": ActivationContract(
         feature_id="web_extraction",
-        category="unimplemented_or_pending_campaign",
+        category="gated_by_contract",
         disabled_reason="WEB_EXTRACTION_PRODUCTION_DISABLED",
-        required_gates=("camp_d_web_extraction_closure",),
+        required_gates=(
+            "web_extraction_enabled",
+            "artifact_encryption_key_ring",
+            "isolated_subprocess_worker",
+            "sentinel_egress_proxy",
+        ),
         owner_campaign="CAMP-D",
-        description="Web extraction remains production-disabled until CAMP-D (SPEC-GAP-0039).",
-        runtime_delegation="aiagent_web_extraction.service.web_extraction_availability_decision",
+        description="Web extraction and automatic artifact sinks gated by encryption key ring, isolated subprocess worker, and Sentinel egress (CAMP-D R12/R13).",
+        runtime_delegation="aiagent_web_extraction.service.evaluate_web_extraction_production_gates",
     ),
 }
 
@@ -497,6 +557,8 @@ _LIVE_EVALUATORS: dict[
     "device_control": _evaluate_device_control_live,
     "memory_semantic": _evaluate_memory_semantic_live,
     "multimodal_general": _evaluate_multimodal_general_live,
+    "browser_live_observe": _evaluate_browser_live_observe_live,
+    "web_extraction": _evaluate_web_extraction_live,
 }
 
 
