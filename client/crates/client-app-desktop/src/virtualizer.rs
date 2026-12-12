@@ -15,13 +15,16 @@ pub struct ScrollAnchor {
     pub item_offset: f32,
 }
 
-/// Variable-height message cache with O(log N) visible-range lookup and scroll-anchor preservation.
+/// Variable-height message cache with O(log N) visible-range lookup, O(1) incremental
+/// append synchronization, and scroll-anchor preservation.
 #[derive(Debug)]
 pub struct MessageVirtualizer {
     entries: Vec<CachedHeight>,
     offsets: Vec<f32>,
     dirty: bool,
     width_bucket: u16,
+    first_id: Option<String>,
+    last_id: Option<String>,
     pub item_spacing: f32,
 }
 
@@ -38,6 +41,8 @@ impl MessageVirtualizer {
             offsets: vec![0.0],
             dirty: false,
             width_bucket: 0,
+            first_id: None,
+            last_id: None,
             item_spacing,
         }
     }
@@ -49,9 +54,50 @@ impl MessageVirtualizer {
             self.width_bucket = bucket;
         }
 
-        if self.entries.len() != messages.len() {
+        let old_len = self.entries.len();
+        let new_len = messages.len();
+
+        let is_incremental_append = old_len > 0
+            && new_len > old_len
+            && self.first_id.as_deref() == Some(messages[0].id.as_str())
+            && self.last_id.as_deref() == Some(messages[old_len - 1].id.as_str());
+
+        if is_incremental_append {
+            // Fast path: preserve all existing measured heights & offsets and append only new items (O(k)).
+            if width_changed {
+                for (i, msg) in messages[..old_len].iter().enumerate() {
+                    if !self.entries[i].measured {
+                        self.entries[i].height = estimate_message_height(msg, content_width);
+                        self.entries[i].width_bucket = bucket;
+                        self.dirty = true;
+                    }
+                }
+            }
+            self.entries.reserve(new_len - old_len);
+            if !self.dirty {
+                self.offsets.reserve(new_len - old_len);
+            }
+            for msg in &messages[old_len..] {
+                let h = estimate_message_height(msg, content_width);
+                self.entries.push(CachedHeight {
+                    height: h,
+                    width_bucket: bucket,
+                    measured: false,
+                });
+                if !self.dirty {
+                    let prev_end = *self.offsets.last().unwrap_or(&0.0);
+                    let next_end = prev_end + self.item_spacing + h;
+                    self.offsets.push(next_end);
+                }
+            }
+            self.last_id = messages.last().map(|m| m.id.clone());
+        } else if old_len != new_len
+            || (new_len > 0
+                && (self.first_id.as_deref() != Some(messages[0].id.as_str())
+                    || self.last_id.as_deref() != messages.last().map(|m| m.id.as_str())))
+        {
             self.entries.clear();
-            self.entries.reserve(messages.len());
+            self.entries.reserve(new_len);
             for msg in messages {
                 self.entries.push(CachedHeight {
                     height: estimate_message_height(msg, content_width),
@@ -59,6 +105,8 @@ impl MessageVirtualizer {
                     measured: false,
                 });
             }
+            self.first_id = messages.first().map(|m| m.id.clone());
+            self.last_id = messages.last().map(|m| m.id.clone());
             self.dirty = true;
         } else if width_changed {
             for (i, msg) in messages.iter().enumerate() {
@@ -219,4 +267,42 @@ pub fn estimate_message_height(msg: &MessageDto, content_width: f32) -> f32 {
     }
     let surface_h = if msg.ui_surface.is_some() { 180.0 } else { 0.0 };
     (52.0 + lines * 21.0 + surface_h).max(60.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_msg(id: &str, content: &str) -> MessageDto {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "spaceId": "sp-1",
+            "channelId": "ch-1",
+            "role": "assistant",
+            "content": content,
+            "createdAt": "2026-12-12T00:00:00Z"
+        }))
+        .expect("valid MessageDto")
+    }
+
+    #[test]
+    fn incremental_append_preserves_measured_heights_and_offsets() {
+        let mut virt = MessageVirtualizer::new(8.0);
+        let mut msgs = vec![mk_msg("m1", "hello"), mk_msg("m2", "world")];
+        virt.sync_messages(&msgs, 640.0);
+        virt.record_measured_height(0, 123.0, 640.0);
+        virt.ensure_offsets();
+        let h1 = virt.item_height(1);
+
+        // Append a new message at the tail
+        msgs.push(mk_msg("m3", "new message"));
+        virt.sync_messages(&msgs, 640.0);
+
+        // Measured height of m1 must be preserved (not cleared)
+        assert!((virt.item_height(0) - 123.0).abs() < 0.01);
+        assert!((virt.item_height(1) - h1).abs() < 0.01);
+        let h2 = virt.item_height(2);
+        let expected_total = 123.0 + 8.0 + h1 + 8.0 + h2;
+        assert!((virt.total_height() - expected_total).abs() < 0.1);
+    }
 }

@@ -7,9 +7,18 @@ use client_core::{Action, AppState, ComposerPlacement, PrimarySection};
 use client_render_egui::{RenderOutput, SurfaceRenderState, SurfaceRenderer, to_color32};
 use client_theme::ThemeSnapshot;
 use client_transport::MessageDto;
-use client_ui_model::{ActionIntentV1, validate_surface_value};
+use client_ui_model::{
+    ActionIntentV1, CanonicalUiSurfaceV1, ValidationResult, validate_surface_value,
+};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+
+const DEFAULT_MODELS: &[&str] = &["gpt-4o", "claude-3-5-sonnet", "gemini-2.5-pro"];
+const MAX_SURFACE_VALIDATION_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone)]
 pub enum ChatUiIntent {
@@ -66,6 +75,13 @@ pub struct ChatViewUiState {
     pub login_server_url: String,
     pub login_token: String,
     pub composer_has_focus: bool,
+    /// Reusable scratch buffer for the in-chat search input to avoid per-frame clones.
+    scratch_search: String,
+    /// Reusable scratch buffer for the multiline composer to avoid per-frame clones.
+    scratch_draft: String,
+    /// Bounded cache of validated UI surfaces keyed by message ID + content fingerprint
+    /// so 60fps frames skip redundant JSON schema validation & AST construction.
+    surface_validation_cache: HashMap<String, (u64, ValidationResult<CanonicalUiSurfaceV1>)>,
 }
 
 impl std::fmt::Debug for ChatViewUiState {
@@ -84,6 +100,84 @@ impl std::fmt::Debug for ChatViewUiState {
             .field("composer_has_focus", &self.composer_has_focus)
             .finish()
     }
+}
+
+/// Zero-allocation case-insensitive substring match for ASCII queries, falling back
+/// to Unicode lowercase comparison only for non-ASCII search terms.
+#[inline]
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    if needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Computes a fast structural fingerprint for a `serde_json::Value` without allocating.
+fn hash_json_value(v: &Value, state: &mut DefaultHasher) {
+    std::mem::discriminant(v).hash(state);
+    match v {
+        Value::Null => {}
+        Value::Bool(b) => b.hash(state),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                0u8.hash(state);
+                i.hash(state);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(state);
+                u.hash(state);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(state);
+                f.to_bits().hash(state);
+            }
+        }
+        Value::String(s) => s.hash(state),
+        Value::Array(arr) => {
+            arr.len().hash(state);
+            for item in arr {
+                hash_json_value(item, state);
+            }
+        }
+        Value::Object(map) => {
+            map.len().hash(state);
+            for (k, val) in map {
+                k.hash(state);
+                hash_json_value(val, state);
+            }
+        }
+    }
+}
+
+fn surface_fingerprint(raw_surf: &Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash_json_value(raw_surf, &mut hasher);
+    hasher.finish()
+}
+
+fn get_or_validate_surface<'a>(
+    cache: &'a mut HashMap<String, (u64, ValidationResult<CanonicalUiSurfaceV1>)>,
+    message_id: &str,
+    raw_surf: &Value,
+) -> &'a ValidationResult<CanonicalUiSurfaceV1> {
+    let fp = surface_fingerprint(raw_surf);
+    let cache_hit = cache
+        .get(message_id)
+        .is_some_and(|(cached_fp, _)| *cached_fp == fp);
+    if !cache_hit {
+        if cache.len() >= MAX_SURFACE_VALIDATION_CACHE_ENTRIES && !cache.contains_key(message_id) {
+            cache.clear();
+        }
+        let validated = validate_surface_value(raw_surf);
+        cache.insert(message_id.to_owned(), (fp, validated));
+    }
+    &cache.get(message_id).expect("inserted above").1
 }
 
 #[derive(Debug, Clone, Default)]
@@ -157,9 +251,14 @@ pub fn render_chat_center_panel(
 
     // In-chat search bar & channel header
     ui.horizontal(|ui| {
-        let mut search_buf = core.chat.management.search_query.clone();
+        if ui_state.scratch_search != core.chat.management.search_query {
+            ui_state.scratch_search.clear();
+            ui_state
+                .scratch_search
+                .push_str(&core.chat.management.search_query);
+        }
         let search_resp = ui.add(
-            egui::TextEdit::singleline(&mut search_buf)
+            egui::TextEdit::singleline(&mut ui_state.scratch_search)
                 .hint_text("Search messages...")
                 .desired_width(200.0),
         );
@@ -171,7 +270,7 @@ pub fn render_chat_center_panel(
         );
         if search_resp.changed() {
             intents.push(ChatUiIntent::CoreAction(Action::SetChatSearchQuery {
-                query: search_buf,
+                query: ui_state.scratch_search.clone(),
             }));
         }
         if !core.chat.management.search_query.trim().is_empty() {
@@ -229,7 +328,20 @@ pub fn render_chat_center_panel(
 
     let mut rendered_count = 0usize;
     let mut measured_updates: Vec<(usize, f32)> = Vec::new();
-    let search_q = core.chat.management.search_query.trim().to_lowercase();
+    let search_q_raw = core.chat.management.search_query.trim();
+    let search_q_lower = if search_q_raw.is_empty() {
+        String::new()
+    } else {
+        search_q_raw.to_lowercase()
+    };
+
+    let color_surface = to_color32(pal.surface);
+    let color_accent = to_color32(pal.accent);
+    let color_border = to_color32(pal.border);
+    let color_text = to_color32(pal.text);
+    let color_elevated = to_color32(pal.elevated);
+    let card_radius = CornerRadius::same(theme.radii.card as u8);
+    let base_font_size = theme.typography.base_font_size_px as f32;
 
     scroll.show_viewport(ui, |ui, viewport| {
         ui.set_min_width(content_w);
@@ -237,6 +349,7 @@ pub fn render_chat_center_panel(
 
         let range = virtualizer.visible_range(viewport.min.y, viewport.height(), 3);
         rendered_count = range.len();
+        measured_updates.reserve(rendered_count);
 
         if range.start < messages.len() {
             let top_pad = virtualizer.item_top(range.start);
@@ -247,18 +360,14 @@ pub fn render_chat_center_panel(
             for idx in range.clone() {
                 let msg = &messages[idx];
                 let is_pinned = core.chat.management.pinned_message_ids.contains(&msg.id);
-                let is_match = !search_q.is_empty()
-                    && msg.content.to_lowercase().contains(&search_q);
-                let border_color = if is_match {
-                    to_color32(pal.accent)
-                } else {
-                    to_color32(pal.border)
-                };
+                let is_match = !search_q_lower.is_empty()
+                    && contains_case_insensitive(&msg.content, &search_q_lower);
+                let border_color = if is_match { color_accent } else { color_border };
 
                 let card_resp = Frame::new()
-                    .fill(to_color32(pal.surface))
+                    .fill(color_surface)
                     .stroke(Stroke::new(if is_match { 1.5 } else { 1.0 }, border_color))
-                    .corner_radius(CornerRadius::same(theme.radii.card as u8))
+                    .corner_radius(card_radius)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -267,7 +376,7 @@ pub fn render_chat_center_panel(
                                 RichText::new(format!("{pin_badge}{} ({})", msg.role, msg.id))
                                     .size(11.5)
                                     .strong()
-                                    .color(to_color32(pal.accent)),
+                                    .color(color_accent),
                             );
                             if ui.small_button("Copy").clicked() {
                                 copy_to_clipboard(ui.ctx(), &msg.content);
@@ -304,18 +413,22 @@ pub fn render_chat_center_panel(
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&msg.content)
-                                    .size(theme.typography.base_font_size_px as f32)
-                                    .color(to_color32(pal.text)),
+                                    .size(base_font_size)
+                                    .color(color_text),
                             )
                             .selectable(true),
                         );
 
                         if let Some(raw_surf) = &msg.ui_surface {
                             ui.add_space(6.0);
-                            let val = validate_surface_value(raw_surf);
+                            let val = get_or_validate_surface(
+                                &mut ui_state.surface_validation_cache,
+                                &msg.id,
+                                raw_surf,
+                            );
                             let out = SurfaceRenderer::render_or_fallback(
                                 ui,
-                                &val,
+                                val,
                                 Some("Surface fallback"),
                                 theme,
                                 surface_state,
@@ -374,21 +487,21 @@ pub fn render_chat_center_panel(
         // Active streaming delta buffers
         for stream in core.chat.active_streams.values() {
             Frame::new()
-                .fill(to_color32(pal.elevated))
-                .stroke(Stroke::new(1.0, to_color32(pal.accent)))
-                .corner_radius(CornerRadius::same(theme.radii.card as u8))
+                .fill(color_elevated)
+                .stroke(Stroke::new(1.0, color_accent))
+                .corner_radius(card_radius)
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!("assistant [{}]", stream.state))
                             .size(11.5)
                             .strong()
-                            .color(to_color32(pal.accent)),
+                            .color(color_accent),
                     );
                     ui.label(
                         RichText::new(&stream.accumulated_text)
-                            .size(theme.typography.base_font_size_px as f32)
-                            .color(to_color32(pal.text)),
+                            .size(base_font_size)
+                            .color(color_text),
                     );
                 });
             ui.add_space(6.0);
@@ -522,26 +635,29 @@ fn render_composer_box(
                 let selected_label = core
                     .chat
                     .selected_model
-                    .clone()
-                    .unwrap_or_else(|| "default-model".to_string());
+                    .as_deref()
+                    .unwrap_or("default-model");
                 egui::ComboBox::from_id_salt("desktop_model_selector")
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
-                        let models: Vec<String> = if core.chat.available_models.is_empty() {
-                            vec![
-                                "gpt-4o".to_string(),
-                                "claude-3-5-sonnet".to_string(),
-                                "gemini-2.5-pro".to_string(),
-                            ]
+                        if core.chat.available_models.is_empty() {
+                            for &m in DEFAULT_MODELS {
+                                let is_sel = core.chat.selected_model.as_deref() == Some(m);
+                                if ui.selectable_label(is_sel, m).clicked() {
+                                    intents.push(ChatUiIntent::CoreAction(Action::SelectModel {
+                                        model: m.to_owned(),
+                                    }));
+                                }
+                            }
                         } else {
-                            core.chat.available_models.clone()
-                        };
-                        for m in models {
-                            let is_sel = core.chat.selected_model.as_deref() == Some(m.as_str());
-                            if ui.selectable_label(is_sel, &m).clicked() {
-                                intents.push(ChatUiIntent::CoreAction(Action::SelectModel {
-                                    model: m,
-                                }));
+                            for m in &core.chat.available_models {
+                                let is_sel =
+                                    core.chat.selected_model.as_deref() == Some(m.as_str());
+                                if ui.selectable_label(is_sel, m).clicked() {
+                                    intents.push(ChatUiIntent::CoreAction(Action::SelectModel {
+                                        model: m.clone(),
+                                    }));
+                                }
                             }
                         }
                     });
@@ -578,8 +694,11 @@ fn render_composer_box(
             ui.add_space(4.0);
             // Multiline IME-safe composer
             ui.horizontal(|ui| {
-                let mut draft = core.chat.draft_text.clone();
-                let edit = egui::TextEdit::multiline(&mut draft)
+                if ui_state.scratch_draft != core.chat.draft_text {
+                    ui_state.scratch_draft.clear();
+                    ui_state.scratch_draft.push_str(&core.chat.draft_text);
+                }
+                let edit = egui::TextEdit::multiline(&mut ui_state.scratch_draft)
                     .hint_text("Message AI (Enter to send, Shift+Enter for newline)...")
                     .desired_rows(2)
                     .desired_width((ui.available_width() - 96.0).max(160.0));
@@ -588,7 +707,7 @@ fn render_composer_box(
                 attach_accesskit_label(&edit_resp, egui::Role::TextInput, true, "Message Composer");
                 if edit_resp.changed() {
                     intents.push(ChatUiIntent::CoreAction(Action::UpdateDraft {
-                        text: draft,
+                        text: ui_state.scratch_draft.clone(),
                     }));
                 }
 
@@ -614,4 +733,36 @@ fn render_composer_box(
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_insensitive_match_handles_ascii_and_unicode() {
+        assert!(contains_case_insensitive("Hello World", "world"));
+        assert!(contains_case_insensitive("Rust/WASM Client", "wasm"));
+        assert!(!contains_case_insensitive("short", "longer_needle"));
+        assert!(!contains_case_insensitive("anything", ""));
+        assert!(contains_case_insensitive("日本語テスト ABC", "テスト abc"));
+    }
+
+    #[test]
+    fn surface_validation_cache_hits_and_invalidates_on_change() {
+        let mut cache = HashMap::new();
+        let surf_a = serde_json::json!({"invalid": 1});
+        let surf_b = serde_json::json!({"invalid": 2});
+
+        let r1 = get_or_validate_surface(&mut cache, "msg-1", &surf_a).valid;
+        assert_eq!(cache.len(), 1);
+        let fp1 = cache["msg-1"].0;
+
+        let r2 = get_or_validate_surface(&mut cache, "msg-1", &surf_a).valid;
+        assert_eq!(r1, r2);
+        assert_eq!(cache["msg-1"].0, fp1);
+
+        let _ = get_or_validate_surface(&mut cache, "msg-1", &surf_b);
+        assert_ne!(cache["msg-1"].0, fp1);
+    }
 }

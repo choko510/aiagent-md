@@ -1,10 +1,11 @@
-use crate::markdown::escape_html;
+use crate::markdown::{HtmlEscaped, escape_html};
 use crate::surface::{resolve_binding, value_to_display_string};
 use client_ui_model::{
     ComponentKindV2, EvalBudget, MAX_COLLECTION_ITEMS, MAX_DEPTH, SlotId, SurfaceV2, UiNodeV2,
     eval_expr, parse_expr_value,
 };
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -79,16 +80,36 @@ fn prop_f64(props: Option<&Map<String, Value>>, key: &str, default: f64) -> f64 
         .unwrap_or(default)
 }
 
-fn sanitize_token_class(raw: &str, default: &str) -> String {
+fn sanitize_token_class<'a>(raw: &'a str, default: &'a str) -> Cow<'a, str> {
     if !raw.is_empty()
         && raw.len() <= 32
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        raw.to_ascii_lowercase()
+        if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(raw.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(raw)
+        }
     } else {
-        default.to_string()
+        Cow::Borrowed(default)
+    }
+}
+
+struct ActionAttrs<'a>(&'a str);
+
+impl std::fmt::Display for ActionAttrs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            let escaped = HtmlEscaped(self.0);
+            write!(
+                f,
+                " data-action=\"{escaped}\" data-v2-ext-action=\"{escaped}\""
+            )
+        }
     }
 }
 
@@ -96,8 +117,8 @@ fn sanitize_token_class(raw: &str, default: &str) -> String {
 pub fn render_unsupported_component_badge(kind_name: &str, ext_id: &str) -> String {
     format!(
         "<span class=\"cui-badge cui-badge-warning cui-unsupported\" role=\"status\" data-ext-id=\"{}\">Unsupported component: {}</span>",
-        escape_html(ext_id),
-        escape_html(kind_name)
+        HtmlEscaped(ext_id),
+        HtmlEscaped(kind_name)
     )
 }
 
@@ -123,8 +144,8 @@ pub fn render_surface_v2_html(surface: &SurfaceV2, ctx: &HtmlRenderContext) -> S
     let mut budget = EvalBudget::default();
 
     let ext_attr = escape_html(&ctx.extension_id);
-    let surface_attr = escape_html(&surface.surface_id);
-    let mut out = String::with_capacity(512);
+    let surface_attr = HtmlEscaped(&surface.surface_id);
+    let mut out = String::with_capacity(512 + surface.nodes.len().saturating_mul(128));
 
     let _ = write!(
         out,
@@ -136,7 +157,7 @@ pub fn render_surface_v2_html(surface: &SurfaceV2, ctx: &HtmlRenderContext) -> S
         let _ = write!(
             out,
             "<div class=\"cui-provenance-chrome\" role=\"note\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\">[Extension: {}]</div>",
-            escape_html(&ctx.display_name)
+            HtmlEscaped(&ctx.display_name)
         );
     }
 
@@ -144,7 +165,7 @@ pub fn render_surface_v2_html(surface: &SurfaceV2, ctx: &HtmlRenderContext) -> S
         let _ = write!(
             out,
             "<h3 class=\"cui-surface-title\">{}</h3>",
-            escape_html(title)
+            HtmlEscaped(title)
         );
     }
 
@@ -228,14 +249,23 @@ fn render_node_html(
             .max_items
             .unwrap_or(MAX_COLLECTION_ITEMS)
             .min(MAX_COLLECTION_ITEMS);
+        let mut scoped_data = Value::Object(data_model.as_object().cloned().unwrap_or_default());
+        if let Some(map) = scoped_data.as_object_mut() {
+            map.insert(repeat.item_var.clone(), Value::Null);
+            map.insert("$index".to_string(), Value::from(0u64));
+        }
         for (idx, item) in items.iter().take(cap).enumerate() {
             if *expanded_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
                 break;
             }
-            let mut scoped_map = data_model.as_object().cloned().unwrap_or_default();
-            scoped_map.insert(repeat.item_var.clone(), item.clone());
-            scoped_map.insert("$index".to_string(), Value::from(idx as u64));
-            let scoped_data = Value::Object(scoped_map);
+            if let Some(map) = scoped_data.as_object_mut() {
+                if let Some(slot) = map.get_mut(&repeat.item_var) {
+                    *slot = item.clone();
+                }
+                if let Some(slot) = map.get_mut("$index") {
+                    *slot = Value::from(idx as u64);
+                }
+            }
             render_node_single_html(
                 node,
                 node_map,
@@ -293,14 +323,8 @@ fn render_node_single_html(
 
     *expanded_nodes += 1;
     let props = node.props.as_ref();
-    let id_attr = escape_html(&node.id);
-    let action_id = prop_str(props, "actionId");
-    let action_attr = if action_id.is_empty() {
-        String::new()
-    } else {
-        let escaped = escape_html(action_id);
-        format!(" data-action=\"{escaped}\" data-v2-ext-action=\"{escaped}\"")
-    };
+    let id_attr = HtmlEscaped(&node.id);
+    let action_attr = ActionAttrs(prop_str(props, "actionId"));
 
     match node.kind {
         ComponentKindV2::Text => {
@@ -309,7 +333,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<p class=\"cui-text cui-text-{variant}\" data-node-id=\"{id_attr}\">{}</p>",
-                escape_html(&text)
+                HtmlEscaped(&text)
             );
         }
         ComponentKindV2::RichText => {
@@ -317,7 +341,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<div class=\"cui-richtext\" data-node-id=\"{id_attr}\">{}</div>",
-                escape_html(&md)
+                HtmlEscaped(&md)
             );
         }
         ComponentKindV2::Column => {
@@ -389,7 +413,7 @@ fn render_node_single_html(
                 let _ = write!(
                     out,
                     "<div class=\"cui-divider-labeled\" role=\"separator\" data-node-id=\"{id_attr}\">{}</div>",
-                    escape_html(label)
+                    HtmlEscaped(label)
                 );
             }
         }
@@ -404,7 +428,7 @@ fn render_node_single_html(
                 let _ = write!(
                     out,
                     "<h4 class=\"cui-card-title\">{}</h4>",
-                    escape_html(title)
+                    HtmlEscaped(title)
                 );
             }
             let subtitle = prop_str(props, "subtitle");
@@ -412,7 +436,7 @@ fn render_node_single_html(
                 let _ = write!(
                     out,
                     "<p class=\"cui-card-subtitle\">{}</p>",
-                    escape_html(subtitle)
+                    HtmlEscaped(subtitle)
                 );
             }
             render_children_html(
@@ -433,9 +457,9 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<figure class=\"cui-image\" data-node-id=\"{id_attr}\" data-artifact-ref=\"{}\"><span class=\"cui-image-alt\" role=\"img\" aria-label=\"{}\">{}</span></figure>",
-                escape_html(artifact_ref),
-                escape_html(alt),
-                escape_html(alt)
+                HtmlEscaped(artifact_ref),
+                HtmlEscaped(alt),
+                HtmlEscaped(alt)
             );
         }
         ComponentKindV2::Badge => {
@@ -444,7 +468,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<span class=\"cui-badge cui-badge-{tone}\" role=\"status\" data-node-id=\"{id_attr}\">{}</span>",
-                escape_html(&label)
+                HtmlEscaped(&label)
             );
         }
         ComponentKindV2::Progress => {
@@ -454,7 +478,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<div class=\"cui-progress\" role=\"progressbar\" aria-valuenow=\"{val:.0}\" aria-valuemax=\"{max:.0}\" aria-label=\"{}\" data-node-id=\"{id_attr}\"><progress value=\"{val}\" max=\"{max}\"></progress></div>",
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::Table => {
@@ -473,7 +497,7 @@ fn render_node_single_html(
                         .and_then(Value::as_str)
                         .or_else(|| col.as_str())
                         .unwrap_or("");
-                    let _ = write!(out, "<th scope=\"col\">{}</th>", escape_html(lbl));
+                    let _ = write!(out, "<th scope=\"col\">{}</th>", HtmlEscaped(lbl));
                 }
                 out.push_str("</tr></thead>");
             }
@@ -486,7 +510,7 @@ fn render_node_single_html(
                             let _ = write!(
                                 out,
                                 "<td>{}</td>",
-                                escape_html(&value_to_display_string(cell))
+                                HtmlEscaped(&value_to_display_string(cell))
                             );
                         }
                     } else if let Some(obj) = row.as_object() {
@@ -494,7 +518,7 @@ fn render_node_single_html(
                             let _ = write!(
                                 out,
                                 "<td>{}</td>",
-                                escape_html(&value_to_display_string(val))
+                                HtmlEscaped(&value_to_display_string(val))
                             );
                         }
                     }
@@ -509,8 +533,8 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<figure class=\"cui-chart cui-chart-{chart_type}\" role=\"img\" aria-label=\"{}\" data-node-id=\"{id_attr}\"><figcaption>{}</figcaption></figure>",
-                escape_html(title),
-                escape_html(title)
+                HtmlEscaped(title),
+                HtmlEscaped(title)
             );
         }
         ComponentKindV2::Button => {
@@ -524,7 +548,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<button type=\"button\" class=\"cui-button cui-button-{variant} cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}{disabled}>{}</button>",
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::Toggle => {
@@ -537,7 +561,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<label class=\"cui-toggle cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><input type=\"checkbox\" role=\"switch\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}{checked} /><span>{}</span></label>",
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::Select => {
@@ -545,7 +569,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<label class=\"cui-select cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><select data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>",
-                escape_html(label)
+                HtmlEscaped(label)
             );
             if let Some(opts) = props
                 .and_then(|p| p.get("options"))
@@ -557,8 +581,8 @@ fn render_node_single_html(
                     let _ = write!(
                         out,
                         "<option value=\"{}\">{}</option>",
-                        escape_html(v),
-                        escape_html(l)
+                        HtmlEscaped(v),
+                        HtmlEscaped(l)
                     );
                 }
             }
@@ -571,9 +595,9 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<label class=\"cui-text-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"text\" value=\"{}\" placeholder=\"{}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /></label>",
-                escape_html(label),
-                escape_html(&val),
-                escape_html(placeholder)
+                HtmlEscaped(label),
+                HtmlEscaped(&val),
+                HtmlEscaped(placeholder)
             );
         }
         ComponentKindV2::Form => {
@@ -596,7 +620,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<button type=\"submit\" class=\"cui-button cui-button-primary cui-touch-target v2-touch-44\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>{}</button></form>",
-                escape_html(submit_text)
+                HtmlEscaped(submit_text)
             );
         }
         ComponentKindV2::Tabs => {
@@ -611,8 +635,8 @@ fn render_node_single_html(
                     let _ = write!(
                         out,
                         "<button type=\"button\" role=\"tab\" class=\"cui-tab cui-touch-target v2-touch-44\" data-tab-id=\"{}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr}>{}</button>",
-                        escape_html(tid),
-                        escape_html(lbl)
+                        HtmlEscaped(tid),
+                        HtmlEscaped(lbl)
                     );
                 }
             }
@@ -635,8 +659,8 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<div class=\"cui-error\" role=\"alert\" data-node-id=\"{id_attr}\"><strong>{}</strong><span>{}</span></div>",
-                escape_html(title),
-                escape_html(msg)
+                HtmlEscaped(title),
+                HtmlEscaped(msg)
             );
         }
         // ---------- 10 new v2 components ----------
@@ -648,17 +672,17 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<div class=\"cui-metric\" role=\"group\" aria-label=\"{}\" data-node-id=\"{id_attr}\"><span class=\"cui-metric-label\">{}</span><strong class=\"cui-metric-value\">{}{}</strong>",
-                escape_html(label),
-                escape_html(label),
-                escape_html(&value),
-                escape_html(unit)
+                HtmlEscaped(label),
+                HtmlEscaped(label),
+                HtmlEscaped(&value),
+                HtmlEscaped(unit)
             );
             if !delta.is_empty() {
                 let tone = sanitize_token_class(prop_str(props, "deltaTone"), "neutral");
                 let _ = write!(
                     out,
                     "<span class=\"cui-metric-delta cui-tone-{tone}\">{}</span>",
-                    escape_html(delta)
+                    HtmlEscaped(delta)
                 );
             }
             out.push_str("</div>");
@@ -675,14 +699,14 @@ fn render_node_single_html(
                 let _ = write!(
                     out,
                     "<strong class=\"cui-callout-title\">{}</strong>",
-                    escape_html(title)
+                    HtmlEscaped(title)
                 );
             }
             if !msg.is_empty() {
                 let _ = write!(
                     out,
                     "<p class=\"cui-callout-message\">{}</p>",
-                    escape_html(&msg)
+                    HtmlEscaped(&msg)
                 );
             }
             render_children_html(
@@ -713,8 +737,8 @@ fn render_node_single_html(
                     let _ = write!(
                         out,
                         "<dt>{}</dt><dd>{}</dd>",
-                        escape_html(k),
-                        escape_html(&v)
+                        HtmlEscaped(k),
+                        HtmlEscaped(&v)
                     );
                 }
             }
@@ -734,7 +758,7 @@ fn render_node_single_html(
                     let _ = write!(
                         out,
                         "<details class=\"cui-accordion-section\"><summary class=\"cui-touch-target v2-touch-44\">{}</summary></details>",
-                        escape_html(title)
+                        HtmlEscaped(title)
                     );
                 }
             }
@@ -765,7 +789,7 @@ fn render_node_single_html(
                     let _ = write!(
                         out,
                         "<li role=\"listitem\">{}</li>",
-                        escape_html(&value_to_display_string(item))
+                        HtmlEscaped(&value_to_display_string(item))
                     );
                 }
             }
@@ -789,7 +813,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<label class=\"cui-slider cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"range\" min=\"{min}\" max=\"{max}\" value=\"{val}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /></label>",
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::NumberInput => {
@@ -798,7 +822,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<label class=\"cui-number-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"number\" value=\"{val}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /></label>",
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::DateTimeInput => {
@@ -812,8 +836,8 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<label class=\"cui-datetime-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"{input_type}\" value=\"{}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /></label>",
-                escape_html(label),
-                escape_html(val)
+                HtmlEscaped(label),
+                HtmlEscaped(val)
             );
         }
         ComponentKindV2::ChoiceGroup => {
@@ -826,7 +850,7 @@ fn render_node_single_html(
             let _ = write!(
                 out,
                 "<fieldset class=\"cui-choice-group\" role=\"radiogroup\" data-node-id=\"{id_attr}\"><legend>{}</legend>",
-                escape_html(label)
+                HtmlEscaped(label)
             );
             if let Some(opts) = props
                 .and_then(|p| p.get("options"))
@@ -838,8 +862,8 @@ fn render_node_single_html(
                     let _ = write!(
                         out,
                         "<label class=\"cui-choice cui-touch-target v2-touch-44\"><input type=\"{input_type}\" name=\"{id_attr}\" value=\"{}\" data-ext-id=\"{ext_attr}\" data-v2-ext=\"{ext_attr}\"{action_attr} /><span>{}</span></label>",
-                        escape_html(v),
-                        escape_html(l)
+                        HtmlEscaped(v),
+                        HtmlEscaped(l)
                     );
                 }
             }
@@ -857,13 +881,13 @@ fn render_node_single_html(
                 let _ = write!(
                     out,
                     "<div class=\"cui-codeblock-title\">{}</div>",
-                    escape_html(title)
+                    HtmlEscaped(title)
                 );
             }
             let _ = write!(
                 out,
                 "<pre class=\"cui-code cui-lang-{lang}\"><code>{}</code></pre></div>",
-                escape_html(&code)
+                HtmlEscaped(&code)
             );
         }
     }
