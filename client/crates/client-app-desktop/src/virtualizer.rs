@@ -143,13 +143,13 @@ impl MessageVirtualizer {
     }
 
     pub fn item_height(&self, index: usize) -> f32 {
-        self.entries.get(index).map(|e| e.height).unwrap_or(60.0)
+        self.entries.get(index).map_or(0.0, |e| e.height)
     }
 
     pub fn visible_range(
         &mut self,
         scroll_y: f32,
-        viewport_height: f32,
+        viewport_h: f32,
         overscan: usize,
     ) -> Range<usize> {
         self.ensure_offsets();
@@ -157,56 +157,82 @@ impl MessageVirtualizer {
         if n == 0 {
             return 0..0;
         }
-        let start_y = scroll_y.max(0.0);
-        let end_y = start_y + viewport_height.max(1.0);
-
-        // Binary search first index whose bottom offset > start_y
-        let first = self
-            .offsets
-            .partition_point(|&off| off <= start_y)
-            .saturating_sub(1)
-            .min(n.saturating_sub(1));
-        let last = self.offsets.partition_point(|&off| off < end_y).min(n);
-
-        let start = first.saturating_sub(overscan);
-        let end = (last + overscan).min(n);
-        start..end
+        let top_y = scroll_y.max(0.0);
+        let bottom_y = (top_y + viewport_h.max(1.0)).max(top_y);
+        let first_visible = self.offsets[1..]
+            .partition_point(|&bottom| bottom <= top_y)
+            .min(n - 1);
+        let past_last = self.offsets[..n].partition_point(|&top| top < bottom_y);
+        let start = first_visible.saturating_sub(overscan);
+        let end = (past_last + overscan).min(n);
+        start..end.max(start)
     }
 
-    pub fn capture_anchor(&mut self, scroll_y: f32, viewport_height: f32) -> ScrollAnchor {
+    pub fn capture_anchor(&mut self, scroll_y: f32, viewport_h: f32) -> ScrollAnchor {
         self.ensure_offsets();
         let total = self.total_height();
-        let at_bottom = scroll_y + viewport_height >= (total - 24.0).max(0.0);
-        let range = self.visible_range(scroll_y, viewport_height, 0);
-        let idx = range.start;
-        let top = self.item_top(idx);
+        let at_bottom = total <= viewport_h + 4.0 || (scroll_y + viewport_h + 24.0 >= total);
+        if self.entries.is_empty() {
+            return ScrollAnchor {
+                at_bottom: true,
+                item_index: 0,
+                item_offset: 0.0,
+            };
+        }
+        let idx = self.offsets[1..]
+            .partition_point(|&bottom| bottom <= scroll_y.max(0.0))
+            .min(self.entries.len() - 1);
+        let item_top = self.offsets[idx];
         ScrollAnchor {
             at_bottom,
             item_index: idx,
-            item_offset: (scroll_y - top).max(0.0),
+            item_offset: (scroll_y - item_top).max(0.0),
         }
     }
 
-    pub fn resolve_anchor(&mut self, anchor: &ScrollAnchor, viewport_height: f32) -> f32 {
+    pub fn resolve_anchor(&mut self, anchor: &ScrollAnchor, viewport_h: f32) -> f32 {
         self.ensure_offsets();
+        let total = self.total_height();
+        if total <= viewport_h {
+            return 0.0;
+        }
         if anchor.at_bottom {
-            return (self.total_height() - viewport_height).max(0.0);
+            return (total - viewport_h).max(0.0);
         }
         let idx = anchor.item_index.min(self.entries.len().saturating_sub(1));
-        (self.item_top(idx) + anchor.item_offset).max(0.0)
+        let new_top = self.offsets[idx];
+        (new_top + anchor.item_offset).clamp(0.0, (total - viewport_h).max(0.0))
     }
 }
 
 pub fn estimate_message_height(msg: &MessageDto, content_width: f32) -> f32 {
-    let chars_per_line = ((content_width - 48.0).max(160.0) / 7.5).max(20.0);
-    let mut lines = 0usize;
+    let text_width = (content_width - 76.0).max(180.0);
+    let approx_chars_per_line = (text_width / 11.5).max(14.0);
+    let mut lines = 0.0f32;
+    let mut in_code = false;
+
     for raw_line in msg.content.lines() {
-        let wrapped = ((raw_line.chars().count() as f32) / chars_per_line).ceil() as usize;
-        lines += wrapped.max(1);
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            lines += 1.2;
+            continue;
+        }
+        if in_code {
+            lines += 1.0;
+        } else {
+            let units: f32 = raw_line
+                .chars()
+                .map(|c| if c.is_ascii() { 0.6 } else { 1.15 })
+                .sum();
+            lines += (units / approx_chars_per_line).ceil().max(1.0);
+        }
     }
-    let text_h = (lines.max(1) as f32) * 19.0;
+    if lines == 0.0 {
+        lines = 1.0;
+    }
     let surface_h = if msg.ui_surface.is_some() { 180.0 } else { 0.0 };
-    (44.0 + text_h + surface_h).clamp(64.0, 960.0)
+    (52.0 + lines * 21.0 + surface_h).max(60.0)
 }
 
 #[cfg(test)]
@@ -348,6 +374,81 @@ mod tests {
     }
 
     #[test]
+    fn base_behavior_compat_empty_anchor_clamp_long_japanese_and_code_blocks() {
+        // Empty list compatibility
+        let mut empty = MessageVirtualizer::new(8.0);
+        empty.sync_messages(&[], 800.0);
+        assert_eq!(empty.total_height(), 0.0);
+        assert_eq!(empty.item_height(0), 0.0);
+        assert_eq!(empty.visible_range(0.0, 400.0, 2), 0..0);
+        assert_eq!(
+            empty.capture_anchor(120.0, 400.0),
+            ScrollAnchor {
+                at_bottom: true,
+                item_index: 0,
+                item_offset: 0.0,
+            }
+        );
+        assert_eq!(
+            empty.resolve_anchor(
+                &ScrollAnchor {
+                    at_bottom: false,
+                    item_index: 0,
+                    item_offset: 50.0,
+                },
+                400.0
+            ),
+            0.0
+        );
+
+        // Scroll anchor upper bound clamping (when total <= viewport and when offset overshoots)
+        let mut virt = MessageVirtualizer::new(8.0);
+        let msgs: Vec<MessageDto> = (0..10)
+            .map(|i| mk_msg(&format!("m{i}"), "short line"))
+            .collect();
+        virt.sync_messages(&msgs, 800.0);
+        let total = virt.total_height();
+        let viewport_h = 300.0;
+        let max_scroll = (total - viewport_h).max(0.0);
+        let overshoot = ScrollAnchor {
+            at_bottom: false,
+            item_index: 9,
+            item_offset: 500.0,
+        };
+        assert_eq!(virt.resolve_anchor(&overshoot, viewport_h), max_scroll);
+        assert_eq!(virt.resolve_anchor(&overshoot, total + 100.0), 0.0);
+
+        // Long text (no artificial 960.0 upper clamp)
+        let long_msg = mk_msg("long", &vec!["line"; 80].join("\n"));
+        let expected_long = 52.0 + 80.0 * 21.0;
+        assert_eq!(estimate_message_height(&long_msg, 800.0), expected_long);
+        assert!(expected_long > 960.0);
+
+        // Japanese wide-character weighting (1.15 vs ASCII 0.6)
+        let ascii_msg = mk_msg("ascii", &"a".repeat(60));
+        let jp_msg = mk_msg("jp", &"あ".repeat(60));
+        let ascii_h = estimate_message_height(&ascii_msg, 400.0);
+        let jp_h = estimate_message_height(&jp_msg, 400.0);
+        assert!(
+            jp_h > ascii_h,
+            "expected jp_h ({jp_h}) > ascii_h ({ascii_h})"
+        );
+
+        // Code block fence handling (1.2 per fence + 1.0 per inner line, no wrapping inside code)
+        let code_msg = mk_msg(
+            "code",
+            "```rust\nlet very_long_code_line = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";\n```",
+        );
+        let expected_code = 52.0 + (1.2 + 1.0 + 1.2) * 21.0;
+        assert!(
+            (estimate_message_height(&code_msg, 300.0) - expected_code).abs() < 1e-4,
+            "got {}, expected {}",
+            estimate_message_height(&code_msg, 300.0),
+            expected_code
+        );
+    }
+
+    #[test]
     #[ignore = "Release micro-benchmark for 1k/10k sync_messages + visible_range (R2-01/R2-06); run with: cargo test -p client-app-desktop --release bench_virtualizer_unchanged_and_scroll_1k_10k -- --ignored --nocapture"]
     fn bench_virtualizer_unchanged_and_scroll_1k_10k() {
         use std::time::Instant;
@@ -379,8 +480,7 @@ mod tests {
                     };
                     mk_msg_with_surface(
                         &format!("msg-{i:05}"),
-                        "Sample message line one
-second line 日本語",
+                        "Sample message line one\nsecond line 日本語",
                         surf,
                     )
                 })
