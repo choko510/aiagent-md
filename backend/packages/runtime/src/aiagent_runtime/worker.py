@@ -1092,8 +1092,22 @@ class RuntimeWorker:
         plan_step_count = 0
         latest_plan = load_latest_execution_plan(self.db, claim.tenant_id, claim.run_id)
         if latest_plan is not None:
+            from .planner import StepStatus
+
             plan_step_count = len(latest_plan.steps)
-            if plan_step_count >= 1:
+            generic_single_fallback = (
+                plan_step_count == 1
+                and "execute" in latest_plan.steps
+                and latest_plan.steps["execute"].tool_name is None
+                and latest_plan.steps["execute"].status in (StepStatus.PENDING, StepStatus.READY)
+                and not latest_plan.steps["execute"].tool_call_ids
+                and (goal_spec is None or not goal_spec.acceptance_criteria)
+                and not admission.tool_receipts
+                and not admission.external_effects
+                and not admission.artifacts
+                and not admission.test_results
+            )
+            if plan_step_count >= 1 and not generic_single_fallback:
                 plan_incomplete_steps.extend(latest_plan.incomplete_required_steps())
 
         report = verify_run_outcome(

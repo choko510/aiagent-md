@@ -572,19 +572,39 @@ def test_r16_10_camp_d_and_camp_g_tool_registry_contracts() -> None:
 
 
 def test_r16_11_camp_a_runtime_state_privacy_erasure_and_restore(
-    pg: Any,
-    dbs: dict[str, Database],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from aiagent_core import ops
+    from conftest import drop_database, make_database
 
     monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    fresh_pg = make_database("aiagent_r1611")
+    fresh_owner = Database(fresh_pg.owner)
+    fresh_api = fresh_pg.db("api")
+    fresh_runtime = fresh_pg.db("runtime")
+    try:
+        _run_r16_11_erasure_restore_body(fresh_pg, fresh_owner, fresh_api, fresh_runtime, tmp_path, ops)
+    finally:
+        fresh_runtime.close()
+        fresh_api.close()
+        fresh_owner.close()
+        drop_database(fresh_pg.name)
+
+
+def _run_r16_11_erasure_restore_body(
+    pg: Any,
+    owner_db: Database,
+    api_db: Database,
+    runtime_db: Database,
+    tmp_path: Path,
+    ops: Any,
+) -> None:
     t = admin.provision_tenant(pg.owner)
     tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
-    task_id, run_id = _seed_task_and_run(pg.owner, dbs["api"], tid, uid, wid, prompt="Erase my CAMP-A runtime state")
+    task_id, run_id = _seed_task_and_run(pg.owner, api_db, tid, uid, wid, prompt="Erase my CAMP-A runtime state")
     save_execution_plan(
-        dbs["runtime"],
+        runtime_db,
         tenant_id=tid,
         task_id=task_id,
         run_id=run_id,
@@ -609,7 +629,7 @@ def test_r16_11_camp_a_runtime_state_privacy_erasure_and_restore(
     assert b_res["backupSucceeded"] is True
 
     # Execute Privacy Erasure
-    svc = PrivacyService(dbs["owner"])
+    svc = PrivacyService(owner_db)
     prev = svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=tmp_path / "blobs")
     conf = svc.confirm_erasure(
         tid,
