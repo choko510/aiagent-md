@@ -1,0 +1,153 @@
+-- 0072_camp_g_canonical_evidence: CAMP-G R7 Canonical Artifact / Observation / Evidence (SPEC-GAP-0068, EVD-001..EVD-017).
+-- Defines tenant-isolated, FORCE-RLS-enforced canonical tables for observations, evidence, and claim relation edges
+-- without duplicating raw artifact bytes.
+
+CREATE TABLE IF NOT EXISTS agent.canonical_observations (
+    observation_id text NOT NULL CHECK (length(observation_id) BETWEEN 1 AND 128),
+    tenant_id uuid NOT NULL,
+    owner_id uuid NOT NULL,
+    workspace_id uuid NOT NULL,
+    source_artifact_id text NOT NULL CHECK (length(source_artifact_id) BETWEEN 1 AND 256),
+    source_artifact_kind text NOT NULL CHECK (source_artifact_kind IN (
+        'mmi_artifact', 'generated_artifact', 'web_extraction', 'audio_video',
+        'external_source', 'tool_output', 'connector_item'
+    )),
+    content_hash char(64) NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'),
+    parser_version text NOT NULL CHECK (length(parser_version) BETWEEN 1 AND 128),
+    observation_type text NOT NULL CHECK (observation_type IN (
+        'text_span', 'table', 'ocr_region', 'audio_transcript',
+        'video_keyframe', 'claim_candidate', 'structured_metric'
+    )),
+    payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    locator_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    confidence double precision NOT NULL DEFAULT 0.0 CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    quality_flags_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+    provenance_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    observed_at timestamptz NOT NULL DEFAULT now(),
+    fetched_at timestamptz,
+    published_at timestamptz,
+    valid_until timestamptz,
+    revision_number integer NOT NULL DEFAULT 1 CHECK (revision_number >= 1),
+    superseded_by_id text,
+    revoked_at timestamptz,
+    revocation_reason text,
+    retention_until timestamptz,
+    access_authority text NOT NULL DEFAULT 'owner_private' CHECK (length(access_authority) BETWEEN 1 AND 64),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, observation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_observations_artifact
+    ON agent.canonical_observations (tenant_id, source_artifact_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_observations_owner
+    ON agent.canonical_observations (tenant_id, owner_id, workspace_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_observations_type
+    ON agent.canonical_observations (tenant_id, observation_type)
+    WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS agent.canonical_evidence (
+    evidence_id text NOT NULL CHECK (length(evidence_id) BETWEEN 1 AND 128),
+    tenant_id uuid NOT NULL,
+    owner_id uuid NOT NULL,
+    workspace_id uuid NOT NULL,
+    observation_id text NOT NULL,
+    source_artifact_id text NOT NULL CHECK (length(source_artifact_id) BETWEEN 1 AND 256),
+    claim_key text NOT NULL CHECK (length(claim_key) BETWEEN 1 AND 256),
+    claim_summary text NOT NULL DEFAULT '',
+    normalized_value_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    verification_status text NOT NULL DEFAULT 'unverified' CHECK (verification_status IN (
+        'verified', 'unverified', 'low_confidence', 'revoked', 'superseded'
+    )),
+    confidence double precision NOT NULL DEFAULT 0.0 CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    provenance_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    observed_at timestamptz NOT NULL DEFAULT now(),
+    valid_until timestamptz,
+    revision_number integer NOT NULL DEFAULT 1 CHECK (revision_number >= 1),
+    superseded_by_id text,
+    revoked_at timestamptz,
+    revocation_reason text,
+    retention_until timestamptz,
+    access_authority text NOT NULL DEFAULT 'owner_private' CHECK (length(access_authority) BETWEEN 1 AND 64),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, evidence_id),
+    FOREIGN KEY (tenant_id, observation_id)
+        REFERENCES agent.canonical_observations(tenant_id, observation_id) ON DELETE CASCADE,
+    CHECK ((verification_status = 'revoked') = (revoked_at IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_evidence_artifact
+    ON agent.canonical_evidence (tenant_id, source_artifact_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_evidence_claim
+    ON agent.canonical_evidence (tenant_id, claim_key, verification_status);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_evidence_owner
+    ON agent.canonical_evidence (tenant_id, owner_id, workspace_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent.canonical_evidence_claim_edges (
+    edge_id text NOT NULL CHECK (length(edge_id) BETWEEN 1 AND 128),
+    tenant_id uuid NOT NULL,
+    claim_key text NOT NULL CHECK (length(claim_key) BETWEEN 1 AND 256),
+    source_evidence_id text NOT NULL,
+    target_evidence_id text NOT NULL,
+    relation text NOT NULL CHECK (relation IN ('supports', 'refutes', 'supersedes', 'corroborates')),
+    rationale text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, edge_id),
+    FOREIGN KEY (tenant_id, source_evidence_id)
+        REFERENCES agent.canonical_evidence(tenant_id, evidence_id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, target_evidence_id)
+        REFERENCES agent.canonical_evidence(tenant_id, evidence_id) ON DELETE CASCADE,
+    CHECK (source_evidence_id <> target_evidence_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_evidence_claim_edges_claim
+    ON agent.canonical_evidence_claim_edges (tenant_id, claim_key, relation);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_evidence_claim_edges_source
+    ON agent.canonical_evidence_claim_edges (tenant_id, source_evidence_id);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_evidence_claim_edges_target
+    ON agent.canonical_evidence_claim_edges (tenant_id, target_evidence_id);
+
+-- Strict tenant isolation with FORCE ROW LEVEL SECURITY on all canonical evidence tables.
+ALTER TABLE agent.canonical_observations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent.canonical_observations FORCE ROW LEVEL SECURITY;
+ALTER TABLE agent.canonical_evidence ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent.canonical_evidence FORCE ROW LEVEL SECURITY;
+ALTER TABLE agent.canonical_evidence_claim_edges ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent.canonical_evidence_claim_edges FORCE ROW LEVEL SECURITY;
+
+REVOKE ALL ON agent.canonical_observations, agent.canonical_evidence, agent.canonical_evidence_claim_edges FROM PUBLIC;
+
+DROP POLICY IF EXISTS canonical_observations_tenant_iso ON agent.canonical_observations;
+CREATE POLICY canonical_observations_tenant_iso ON agent.canonical_observations
+    TO aiagent_api, aiagent_runtime, aiagent_ops, aiagent_tool_gateway, aiagent_model_gateway
+    USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
+
+DROP POLICY IF EXISTS canonical_evidence_tenant_iso ON agent.canonical_evidence;
+CREATE POLICY canonical_evidence_tenant_iso ON agent.canonical_evidence
+    TO aiagent_api, aiagent_runtime, aiagent_ops, aiagent_tool_gateway, aiagent_model_gateway
+    USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
+
+DROP POLICY IF EXISTS canonical_evidence_claim_edges_tenant_iso ON agent.canonical_evidence_claim_edges;
+CREATE POLICY canonical_evidence_claim_edges_tenant_iso ON agent.canonical_evidence_claim_edges
+    TO aiagent_api, aiagent_runtime, aiagent_ops, aiagent_tool_gateway, aiagent_model_gateway
+    USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON agent.canonical_observations TO aiagent_api, aiagent_runtime, aiagent_ops;
+GRANT SELECT, INSERT, UPDATE, DELETE ON agent.canonical_evidence TO aiagent_api, aiagent_runtime, aiagent_ops;
+GRANT SELECT, INSERT, UPDATE, DELETE ON agent.canonical_evidence_claim_edges TO aiagent_api, aiagent_runtime, aiagent_ops;
+
+GRANT SELECT, INSERT, UPDATE ON agent.canonical_observations TO aiagent_tool_gateway;
+GRANT SELECT, INSERT, UPDATE ON agent.canonical_evidence TO aiagent_tool_gateway;
+GRANT SELECT, INSERT ON agent.canonical_evidence_claim_edges TO aiagent_tool_gateway;
+
+GRANT SELECT ON agent.canonical_observations TO aiagent_model_gateway;
+GRANT SELECT ON agent.canonical_evidence TO aiagent_model_gateway;
+GRANT SELECT ON agent.canonical_evidence_claim_edges TO aiagent_model_gateway;

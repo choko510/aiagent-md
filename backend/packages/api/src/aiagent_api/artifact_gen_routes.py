@@ -18,6 +18,7 @@ from aiagent_artifact_generation.contracts import (
     RevisionRequestV1,
     artgen_availability_decision,
 )
+from aiagent_artifact_generation.inspector import detect_visual_qa_capabilities
 from aiagent_artifact_generation.renderers import deck_backend_status
 from aiagent_artifact_generation.service import ArtifactGenerationService
 from aiagent_artifact_generation.store import (
@@ -168,6 +169,8 @@ def build_artifact_gen_router(
             runtime_probe=_artgen_runtime_probe,
         )
         deck_info = deck_backend_status()
+        vqa_caps = detect_visual_qa_capabilities()
+        any_visual_qa = bool(vqa_caps.get("pdftoppmAvailable"))
         if not decision.allowed:
             return JSONResponse(
                 {
@@ -180,6 +183,11 @@ def build_artifact_gen_router(
                     "roundTripEditSupported": False,
                     "deckBackends": deck_info,
                     "visualQaPerformed": False,
+                    "visualQaCapabilities": vqa_caps,
+                    "repairSupported": False,
+                    "revisionInstructionSupported": False,
+                    "versionCompareSupported": False,
+                    "rollbackSupported": False,
                     "metadataEncryptionSupported": True,
                     "encryptedAtRest": False,
                     "resourceGoverned": resource_governor is not None,
@@ -197,7 +205,12 @@ def build_artifact_gen_router(
                 "reviseModes": ["plan_regeneration"],
                 "roundTripEditSupported": False,
                 "deckBackends": deck_info,
-                "visualQaPerformed": False,
+                "visualQaPerformed": any_visual_qa,
+                "visualQaCapabilities": vqa_caps,
+                "repairSupported": True,
+                "revisionInstructionSupported": True,
+                "versionCompareSupported": True,
+                "rollbackSupported": True,
                 "metadataEncryptionSupported": True,
                 "encryptedAtRest": svc.blobs.encrypted_at_rest,
                 "keyVersion": svc.blobs.active_key_id,
@@ -303,6 +316,46 @@ def build_artifact_gen_router(
             res = await asyncio.to_thread(svc.revise, p, artifact_id, rev)
         except ArtifactGenError as exc:
             raise _http(exc) from None
+        finally:
+            if resource_governor is not None and lease is not None:
+                resource_governor.release(lease, run_id=op_id, lease_epoch=0)
+        return JSONResponse(res, status_code=201)
+
+    @router.get("/{artifact_id}/compare")
+    async def compare_artifacts(
+        artifact_id: str,
+        p: P,
+        other_id: str = Query(..., min_length=1, max_length=128),
+    ) -> JSONResponse:
+        svc = get_service()
+        try:
+            res = await asyncio.to_thread(svc.compare_versions, p, artifact_id, other_id)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        return JSONResponse(res)
+
+    @router.post("/{artifact_id}/rollback", status_code=201)
+    async def rollback_artifact(artifact_id: str, request: Request, p: P) -> JSONResponse:
+        svc = get_service()
+        body = await _json_body(request)
+        target_version = body.get("targetVersion")
+        target_artifact_id = body.get("targetArtifactId")
+        idem = body.get("idempotencyKey")
+        op_id = str(idem) if idem else f"rollback:{artifact_id}"
+        lease = _admit_governor("build", p, op_id)
+        try:
+            res = await asyncio.to_thread(
+                svc.rollback_version,
+                p,
+                artifact_id,
+                target_version=int(target_version) if target_version is not None else None,
+                target_artifact_id=str(target_artifact_id) if target_artifact_id is not None else None,
+                idempotency_key=str(idem) if idem is not None else None,
+            )
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, detail={"error": "INVALID_REQUEST", "message": str(exc)}) from None
         finally:
             if resource_governor is not None and lease is not None:
                 resource_governor.release(lease, run_id=op_id, lease_epoch=0)

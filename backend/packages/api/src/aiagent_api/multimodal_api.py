@@ -7,6 +7,7 @@ request body.
 """
 
 import asyncio
+import shutil
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable, Mapping
@@ -19,6 +20,7 @@ from aiagent_core.capability_gate import (
     evaluate_capability,
     require_capability,
 )
+from aiagent_core.evidence import CanonicalEvidenceStore
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_multimodal.blobstore import QuarantineBlobStore, load_key_ring_from_env
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
@@ -30,6 +32,11 @@ from aiagent_multimodal.parsers.audio_video import AUDIO_VIDEO_FORMATS
 from aiagent_multimodal.pipeline import AsrWorkerOnlyParserExecutor, InProcessParserExecutor, ParserExecutor
 from aiagent_multimodal.service import MultimodalService, ServiceConfig
 from aiagent_multimodal.store import PostgresStore, Principal
+from aiagent_multimodal.vision_fallback import (
+    DECISION_PROVIDER_UNAVAILABLE,
+    ModelGatewayVisionAdapter,
+    VisionFallbackPolicy,
+)
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
@@ -70,10 +77,18 @@ def build_router(
     allow_inprocess: bool | None = None,
     profile: str = "test",
     resource_governor: ResourceGovernor | None = None,
+    vision_gateway: ModelGatewayVisionAdapter | None = None,
+    vision_policy: VisionFallbackPolicy | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/multimodal", tags=["multimodal"])
     lock = threading.Lock()
     holder: dict[str, MultimodalService] = {}
+
+    def _external_vision_capability(*, allow_ready: bool) -> tuple[bool, dict[str, Any]]:
+        eff_policy = vision_policy or (vision_gateway.policy if vision_gateway is not None else VisionFallbackPolicy())
+        if not allow_ready or vision_gateway is None:
+            return False, eff_policy.to_capability_dict(enabled=False, reason=DECISION_PROVIDER_UNAVAILABLE)
+        return vision_gateway.capability_metadata()
 
     def _root() -> Path:
         if blob_root is not None:
@@ -106,6 +121,12 @@ def build_router(
                 if chosen is None:
                     if profile == "production" and reason == "OK_ASR_WORKER_ONLY":
                         chosen = AsrWorkerOnlyParserExecutor()
+                    elif profile == "production" and reason == "OK_ISOLATED_PARSER":
+                        # Refuse InProcessParserExecutor unconditionally in production (R15-SEC-002).
+                        strict_linux = os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
+                        chosen = SubprocessJailParserExecutor(strict_linux=strict_linux)
+                    elif profile == "production":
+                        chosen = None
                     else:
                         enabled = allow_inprocess
                         if enabled is None:
@@ -130,13 +151,15 @@ def build_router(
                     note = "in-process executor is development-only; production requires an isolated worker"
                 elif isinstance(chosen, SubprocessJailParserExecutor):
                     note = f"isolated child worker ({chosen.isolation_label})"
+                db = get_db()
                 holder["service"] = MultimodalService(
-                    store=PostgresStore(get_db()),
+                    store=PostgresStore(db),
                     blobs=blobs,
                     executor=chosen,
                     limits=limits,
                     config=ServiceConfig(),
                     isolation_note=note,
+                    evidence_store=CanonicalEvidenceStore(db=db),
                 )
             return holder["service"]
 
@@ -189,12 +212,14 @@ def build_router(
             runtime_probe=_mmi_runtime_probe,
         )
         if profile == "production":
+            ext_vision_ready, ext_vision_policy = _external_vision_capability(allow_ready=False)
             if decision.allowed and decision.reason == "OK_ASR_WORKER_ONLY":
                 keyring = load_key_ring_from_env(profile=profile)
                 return JSONResponse(
                     {
                         "parserIsolation": "asr_worker_rpc",
-                        "externalVision": False,
+                        "externalVision": ext_vision_ready,
+                        "externalVisionPolicy": ext_vision_policy,
                         "localOcr": "unavailable",
                         "encryptedAtRest": keyring is not None,
                         "supportedFormats": sorted(AUDIO_VIDEO_FORMATS),
@@ -206,10 +231,31 @@ def build_router(
                         "note": "isolated ASR worker RPC (audio/video only)",
                     }
                 )
+            if decision.allowed and decision.reason == "OK_ISOLATED_PARSER":
+                keyring = load_key_ring_from_env(profile=profile)
+                return JSONResponse(
+                    {
+                        "parserIsolation": "subprocess_jail",
+                        "externalVision": ext_vision_ready,
+                        "externalVisionPolicy": ext_vision_policy,
+                        "localOcr": "tesseract" if shutil.which("tesseract") else "unavailable",
+                        "encryptedAtRest": keyring is not None,
+                        "supportedFormats": sorted(
+                            {"pdf", "png", "jpeg", "webp", "docx", "xlsx", "pptx", "csv", "txt", "md", *AUDIO_VIDEO_FORMATS}
+                        ),
+                        "unsupportedFormats": _unsupported_formats,
+                        "ocrVerificationPolicy": "unverified_without_independent_verification",
+                        "formulaEvaluationPolicy": "unknown_unless_independently_evaluated",
+                        "resourceGoverned": resource_governor is not None,
+                        "capabilityGate": decision.to_dict(),
+                        "note": "attested isolated parser sandbox active in production",
+                    }
+                )
             return JSONResponse(
                 {
                     "parserIsolation": "unavailable",
-                    "externalVision": False,
+                    "externalVision": ext_vision_ready,
+                    "externalVisionPolicy": ext_vision_policy,
                     "localOcr": "unavailable",
                     "encryptedAtRest": False,
                     "supportedFormats": [],
@@ -233,10 +279,12 @@ def build_router(
         else:
             # A custom executor's OS-level confinement is not attested here.
             isolation = "unverified"
+        ext_vision_ready, ext_vision_policy = _external_vision_capability(allow_ready=service.pipeline is not None)
         return JSONResponse(
             {
                 "parserIsolation": isolation,
-                "externalVision": False,
+                "externalVision": ext_vision_ready,
+                "externalVisionPolicy": ext_vision_policy,
                 "localOcr": "optional",
                 "encryptedAtRest": service.blobs.encrypted_at_rest,
                 "supportedFormats": sorted(supported_formats()),

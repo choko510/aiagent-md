@@ -50,15 +50,25 @@ def mmi_availability_decision(
     tool_enabled: bool | None = None,
     require_worker_rpc_secret: bool = True,
 ) -> tuple[bool, str]:
-    """Single fail-closed availability policy shared across API, Gateways, and Runtime (MMI-J03)."""
+    """Single fail-closed availability policy shared across API, Gateways, and Runtime (MMI-J03 / SPEC-GAP-0066)."""
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if eff_profile == "production":
-        if not asr_worker_production_ready(require_rpc_secret=require_worker_rpc_secret):
+        isolated_parser_ok = False
+        if os.environ.get("AIAGENT_MULTIMODAL_ISOLATED_PARSER", "").strip().lower() in {"1", "true", "yes", "on"}:
+            from aiagent_core.capability_gate import verify_isolated_worker_attestation
+
+            isolated_parser_ok, _unmet = verify_isolated_worker_attestation(
+                os.environ.get("AIAGENT_MULTIMODAL_PARSER_ATTESTATION", "")
+            )
+        asr_ok = asr_worker_production_ready(require_rpc_secret=require_worker_rpc_secret)
+        if not isolated_parser_ok and not asr_ok:
             return False, "MMI_PRODUCTION_DISABLED"
         if tool_enabled is False:
             return False, "MMI_TOOL_DISABLED"
         if tool_enabled is None and os.environ.get("AIAGENT_MULTIMODAL_TOOL_ENABLED", "1").strip() != "1":
             return False, "MMI_TOOL_DISABLED"
+        if isolated_parser_ok:
+            return True, "OK_ISOLATED_PARSER"
         return True, "OK_ASR_WORKER_ONLY"
     if tool_enabled is False:
         return False, "MMI_TOOL_DISABLED"

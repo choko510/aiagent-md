@@ -39,6 +39,7 @@ _ENV_ALLOWLIST = (
     "WINDIR",
     "FONTCONFIG_PATH",
     "AIAGENT_ARTIFACT_GEN_CJK_FONT_PATH",
+    "AIAGENT_ARTIFACT_GEN_DISABLE_VISUAL_QA",
     "AIAGENT_DECKCRAFT_MCP_BIN",
     "AIAGENT_DECKCRAFT_MCP_SHA256",
     "AIAGENT_DECKCRAFT_ISOLATED",
@@ -63,6 +64,7 @@ class ArtifactWorker(Protocol):
         limits: GenerationLimits,
         timeout_seconds: float,
         cancel_event: threading.Event | None = None,
+        allow_defects: bool = False,
     ) -> WorkerResult: ...
 
 
@@ -153,6 +155,7 @@ class SubprocessArtifactWorker:
         limits: GenerationLimits,
         timeout_seconds: float,
         cancel_event: threading.Event | None = None,
+        allow_defects: bool = False,
     ) -> WorkerResult:
         eff_timeout = min(max(0.1, float(timeout_seconds)), limits.wall_timeout_seconds)
         deadline = time.monotonic() + eff_timeout
@@ -305,7 +308,9 @@ class SubprocessArtifactWorker:
             manifest = ArtifactManifestV1.from_dict(resp["manifest"])
             inspection = InspectionReportV1.from_dict(resp["inspection"])
             actual_sha = hashlib.sha256(content).hexdigest()
-            if actual_sha != manifest.sha256 or len(content) != manifest.byte_size or not inspection.passed:
+            if actual_sha != manifest.sha256 or len(content) != manifest.byte_size:
+                raise ArtifactGenError("VERIFICATION_FAILED", "generated artifact failed parent integrity check")
+            if not allow_defects and not inspection.passed:
                 raise ArtifactGenError("VERIFICATION_FAILED", "generated artifact failed parent integrity check")
             return WorkerResult(content=content, manifest=manifest, inspection=inspection)
 

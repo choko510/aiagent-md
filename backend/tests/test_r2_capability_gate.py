@@ -49,7 +49,11 @@ def test_production_capability_gate_never_blanket_unlocks_disabled_features() ->
         for fid, c in CAPABILITY_CONTRACTS.items()
         if c.category in ("intentional_safety_gate", "unimplemented_or_pending_campaign")
     ]
-    assert len(pending_or_safety) == 13
+    # CAMP-G promoted artifact_generation to gated_by_contract (still fail-closed in production
+    # without attested isolated worker), leaving 12 pending/intentional_safety_gate capabilities.
+    assert len(pending_or_safety) == 12
+    assert CAPABILITY_CONTRACTS['artifact_generation'].category == 'gated_by_contract'
+    assert evaluate_capability('artifact_generation', profile='production', env={}).allowed is False
     for fid in pending_or_safety:
         d = evaluate_capability(fid, profile="production", env={})
         assert d.allowed is False, f"{fid} must remain fail-closed in production"

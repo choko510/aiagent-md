@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from aiagent_core.evidence import (
+    CanonicalEvidenceStore,
+    CanonicalEvidenceV1,
+    CanonicalObservationV1,
+)
+
 from .blobstore import QuarantineBlobStore
 from .context import grounded_answer, retrieve
 from .contracts import MmiCandidate, MmiRequestV1, canonical_parse_key
@@ -103,6 +109,7 @@ class MultimodalService:
         limits: MmiLimits | None = None,
         config: ServiceConfig | None = None,
         isolation_note: str = "",
+        evidence_store: CanonicalEvidenceStore | None = None,
     ) -> None:
         self.store = store
         self.blobs = blobs
@@ -111,6 +118,11 @@ class MultimodalService:
         self.executor = executor
         self.pipeline = Pipeline(self.limits, executor) if executor is not None else None
         self.isolation_note = isolation_note
+        if evidence_store is not None:
+            self.evidence_store = evidence_store
+        else:
+            store_db = getattr(store, 'db', None)
+            self.evidence_store = CanonicalEvidenceStore(db=store_db)
         self._complete_lock = threading.Lock()
         self._parse_slots = threading.BoundedSemaphore(max(1, int(self.limits.max_parallel_host)))
         self._cancel_lock = threading.Lock()
@@ -314,6 +326,11 @@ class MultimodalService:
                     ev.set()
         artifact = self.store.revoke_artifact(principal, artifact_id)
         self.blobs.delete(artifact.storage_key)
+        self.evidence_store.revoke_evidence(
+            principal.tenant_id,
+            source_artifact_id=artifact_id,
+            reason="owner_revoked",
+        )
         return _artifact_projection(artifact)
 
     def purge_expired(self, principal: Principal) -> int:
@@ -528,6 +545,14 @@ class MultimodalService:
                 )
                 if not ok:
                     raise MmiError("STALE_LEASE", "lease was lost before commit")
+                project_parse_to_canonical_evidence(
+                    self.evidence_store,
+                    principal=principal,
+                    artifact=artifact,
+                    job_id=job.id,
+                    document=result.document,
+                    outcome=outcome_with_prov,
+                )
                 finished = self.store.get_job(principal, job.id)
                 if finished is None:
                     raise MmiError("STALE_LEASE", "job disappeared")
@@ -713,3 +738,237 @@ def _job_projection(
             outcome, fmt=artifact.detected_format, artifact_id=artifact.id, sha=artifact.content_sha256
         )
     return payload
+
+
+def _stable_canonical_id(prefix: str, *parts: str) -> str:
+    h = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+    return f"{prefix}_{h}"
+
+
+def project_parse_to_canonical_evidence(
+    evidence_store: CanonicalEvidenceStore,
+    *,
+    principal: Principal,
+    artifact: ArtifactRecord,
+    job_id: str,
+    document: Document,
+    outcome: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Project committed MMI parse outputs into CanonicalEvidenceStore without duplicating raw bytes."""
+    source_kind = "audio_video" if artifact.detected_format in AUDIO_VIDEO_FORMATS else "mmi_artifact"
+    parser_version = document.parser_revision or "aiagent-multimodal/1.0.0"
+    ocr_meta = document.metadata.get("ocr") if isinstance(document.metadata.get("ocr"), dict) else {}
+    quality_report = (
+        document.metadata.get("qualityReport") if isinstance(document.metadata.get("qualityReport"), dict) else {}
+    )
+    quality_warnings = tuple(str(w) for w in (quality_report.get("warnings") or ()))
+    now_iso = _now()
+
+    observation_ids: list[str] = []
+    evidence_ids: list[str] = []
+
+    for idx, block in enumerate(document.blocks(), start=1):
+        if block.extraction_method == "ocr":
+            obs_type = "ocr_region"
+        elif block.locator.kind == "media_time":
+            obs_type = "audio_transcript"
+        else:
+            obs_type = "text_span"
+
+        loc_dict = block.locator.to_dict()
+        if obs_type == "ocr_region":
+            if block.locator.normalized_bbox is not None:
+                loc_dict["bbox"] = list(block.locator.normalized_bbox)
+            if block.locator.source_width_px and block.locator.source_height_px:
+                loc_dict["image_size"] = [block.locator.source_width_px, block.locator.source_height_px]
+            if ocr_meta.get("transformId"):
+                loc_dict["transform_id"] = ocr_meta["transformId"]
+            if ocr_meta.get("transformMatrix"):
+                loc_dict["transform_matrix"] = ocr_meta["transformMatrix"]
+        elif block.locator.kind == "media_time":
+            loc_dict["timestamp_ms"] = block.locator.start_ms
+            loc_dict["segment_id"] = block.block_id
+        elif block.locator.kind == "pdf":
+            loc_dict["page"] = block.locator.page1
+
+        if block.recognition_confidence_raw is not None:
+            conf = max(0.0, min(1.0, float(block.recognition_confidence_raw) / 100.0))
+        else:
+            conf = 1.0 if block.extraction_method != "ocr" else 0.0
+
+        flags = tuple(dict.fromkeys([*block.flags, *quality_warnings]))
+        obs_id = _stable_canonical_id("obs", principal.tenant_id, job_id, "block", str(idx), block.block_id)
+        obs = CanonicalObservationV1(
+            observation_id=obs_id,
+            tenant_id=principal.tenant_id,
+            owner_id=principal.owner_user_id,
+            workspace_id=principal.workspace_id,
+            source_artifact_id=artifact.id,
+            source_artifact_kind=source_kind,
+            content_hash=artifact.content_sha256,
+            parser_version=parser_version,
+            observation_type=obs_type,
+            payload_json={
+                "blockId": block.block_id,
+                "kind": block.kind,
+                "text": block.text[:2000],
+                "extractionMethod": block.extraction_method,
+            },
+            locator_json=loc_dict,
+            confidence=conf,
+            quality_flags_json=flags,
+            provenance_json={
+                "jobId": job_id,
+                "format": artifact.detected_format,
+                "buildDigest": document.build_digest,
+                "metadataStripped": True,
+            },
+            observed_at=now_iso,
+            retention_until=artifact.retention_expires_at or artifact.expires_at,
+            created_at=now_iso,
+        )
+        evidence_store.record_observation(obs)
+        observation_ids.append(obs_id)
+
+        if obs_type == "ocr_region":
+            # OCR regions are NEVER promoted to verified/anchored evidence.
+            ev_status = "low_confidence" if (conf < 0.60 or "low_confidence" in flags) else "unverified"
+            ev_id = _stable_canonical_id("evd", principal.tenant_id, job_id, "ocr", str(idx), block.block_id)
+            ev = CanonicalEvidenceV1(
+                evidence_id=ev_id,
+                tenant_id=principal.tenant_id,
+                owner_id=principal.owner_user_id,
+                workspace_id=principal.workspace_id,
+                observation_id=obs_id,
+                source_artifact_id=artifact.id,
+                claim_key=f"ocr:{block.block_id}",
+                claim_summary=block.text[:500],
+                normalized_value_json={"text": block.text[:500], "extractionMethod": "ocr"},
+                verification_status=ev_status,
+                confidence=conf,
+                provenance_json={
+                    "jobId": job_id,
+                    "extractionMethod": "ocr",
+                    "transformId": loc_dict.get("transform_id"),
+                    "transformMatrix": loc_dict.get("transform_matrix"),
+                },
+                observed_at=now_iso,
+                retention_until=artifact.retention_expires_at or artifact.expires_at,
+                created_at=now_iso,
+            )
+            evidence_store.record_evidence(ev)
+            evidence_ids.append(ev_id)
+
+    for tidx, table in enumerate(document.tables(), start=1):
+        obs_id = _stable_canonical_id("obs", principal.tenant_id, job_id, "table", str(tidx), table.table_id)
+        obs = CanonicalObservationV1(
+            observation_id=obs_id,
+            tenant_id=principal.tenant_id,
+            owner_id=principal.owner_user_id,
+            workspace_id=principal.workspace_id,
+            source_artifact_id=artifact.id,
+            source_artifact_kind=source_kind,
+            content_hash=artifact.content_sha256,
+            parser_version=parser_version,
+            observation_type="table",
+            payload_json={
+                "tableId": table.table_id,
+                "rowCount": table.row_count,
+                "columnCount": table.column_count,
+                "headers": list(table.headers)[:64],
+            },
+            locator_json=table.locator.to_dict(),
+            confidence=1.0,
+            quality_flags_json=tuple(table.warnings),
+            provenance_json={
+                "jobId": job_id,
+                "format": artifact.detected_format,
+                "buildDigest": document.build_digest,
+            },
+            observed_at=now_iso,
+            retention_until=artifact.retention_expires_at or artifact.expires_at,
+            created_at=now_iso,
+        )
+        evidence_store.record_observation(obs)
+        observation_ids.append(obs_id)
+
+    for cidx, cand in enumerate(outcome.get("candidates") or (), start=1):
+        if not isinstance(cand, dict):
+            continue
+        field_key = str(cand.get("fieldKey") or f"candidate_{cidx}")
+        extraction_method = str(cand.get("extractionMethod") or "native")
+        conditions = tuple(str(x) for x in (cand.get("conditions") or ()))
+        raw_conf = cand.get("recognitionConfidenceRaw")
+        if raw_conf is not None:
+            conf = max(0.0, min(1.0, float(raw_conf) / 100.0))
+        elif cand.get("verification") == "anchored":
+            conf = 1.0
+        else:
+            conf = 0.5
+
+        is_ocr = extraction_method == "ocr" or "ocr_unverified" in conditions
+        if is_ocr:
+            ev_status = "low_confidence" if (conf < 0.60 or "low_confidence" in conditions) else "unverified"
+        elif cand.get("verification") == "anchored":
+            ev_status = "verified"
+        else:
+            ev_status = "unverified"
+
+        obs_id = _stable_canonical_id("obs", principal.tenant_id, job_id, "cand", str(cidx), field_key)
+        cand_loc = dict(cand.get("locator") or {})
+        if is_ocr and ocr_meta.get("transformMatrix"):
+            cand_loc["transform_matrix"] = ocr_meta["transformMatrix"]
+        obs = CanonicalObservationV1(
+            observation_id=obs_id,
+            tenant_id=principal.tenant_id,
+            owner_id=principal.owner_user_id,
+            workspace_id=principal.workspace_id,
+            source_artifact_id=artifact.id,
+            source_artifact_kind=source_kind,
+            content_hash=artifact.content_sha256,
+            parser_version=parser_version,
+            observation_type="claim_candidate",
+            payload_json={
+                "fieldKey": field_key,
+                "rawText": cand.get("rawText"),
+                "valueState": cand.get("valueState"),
+                "extractionMethod": extraction_method,
+            },
+            locator_json=cand_loc,
+            confidence=conf,
+            quality_flags_json=conditions,
+            provenance_json=dict(cand.get("provenance") or {}),
+            observed_at=now_iso,
+            retention_until=artifact.retention_expires_at or artifact.expires_at,
+            created_at=now_iso,
+        )
+        evidence_store.record_observation(obs)
+        observation_ids.append(obs_id)
+
+        ev_id = _stable_canonical_id("evd", principal.tenant_id, job_id, "cand", str(cidx), field_key)
+        ev_prov = dict(cand.get("provenance") or {})
+        ev_prov["jobId"] = job_id
+        ev_prov["mmiVerification"] = cand.get("verification")
+        if cand.get("verification") == "contradicted":
+            ev_prov["contradicted"] = True
+        ev = CanonicalEvidenceV1(
+            evidence_id=ev_id,
+            tenant_id=principal.tenant_id,
+            owner_id=principal.owner_user_id,
+            workspace_id=principal.workspace_id,
+            observation_id=obs_id,
+            source_artifact_id=artifact.id,
+            claim_key=field_key,
+            claim_summary=str(cand.get("rawText") or field_key)[:500],
+            normalized_value_json=dict(cand.get("normalized") or {}),
+            verification_status=ev_status,
+            confidence=conf,
+            provenance_json=ev_prov,
+            observed_at=now_iso,
+            retention_until=artifact.retention_expires_at or artifact.expires_at,
+            created_at=now_iso,
+        )
+        evidence_store.record_evidence(ev)
+        evidence_ids.append(ev_id)
+
+    return observation_ids, evidence_ids

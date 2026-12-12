@@ -33,7 +33,8 @@
 | **ExcelJS** `master@5bed18b45e824f409b08456b59b87430ded023ab`, package 4.4.0 | `lib/stream/xlsx/workbook-reader.js` の `parse`/ZIP entry走査、`worksheet-reader.js`、`lib/xlsx/xlsx.js`; `spec/integration/workbook-xlsx-reader.spec.js` の行/列制限・formula/error/XML欠損系 | MIT LICENSE確認。Issue #3074：formula cached errorがstream readerでNaN/blankになる報告、Issueは未再現。shared stringsキャッシュによるRSS増の可能性、ZIP自体は信頼しない | **条件付き採用**：行・セルの参照。formulaエラーは独立XML属性検査でunknownに戻す |
 | **Apache Tika** `main@20676c0c3d0abfef3122cb0c243cb831b3ea536a` (`4.3.0-SNAPSHOT`)、4.1.x公式security docs | `AutoDetectParser.java::parse` と `config/EmbeddedLimits.java` の深さ・個数制限、`CHANGES.txt` のzipBombRatio変更。in-process parseはCPU/heap枯渇しうると公式Securityが警告 | Apache-2.0。依存が多く、制限値デフォルト（unlimited箇所あり）とサンドボックス挙動を個別固定する必要 | **v1一般導入を却下**。未知形式向けの後日隔離Adapter候補 |
 | **Tesseract OCR** `main@7e548e6eff172f38f97664afe7f7ce40db36c8d6` | `src/api/baseapi.cpp` `TessBaseAPI::GetUTF8Text/GetTSVText/MeanTextConf`、`unittest/baseapi_test.cc` のOCR文字とhOCR出力検査を閲覧 | Apache-2.0 LICENSE確認。字体・言語・低解像度・表罫線で誤る。confidenceは真実確率でない | **採用候補**：日本語+英語language pack固定、TSV語bbox検証。初期精度はfixture実測待ち |
-| **PyMuPDF** 公式page/API/licensing（コード未精査） | `Page.get_text` / `get_textpage_ocr` のDocs確認 | AGPLv3 or 商用ライセンス。ライセンス適合と配布モデル未決 | **代替候補として保留**、初期MUST依存から除外 |
+| **PyMuPDF** 公式page/API/licensing（コード未精査） | `Page.get_text` / `get_textpage_ocr` のDocs確認 | AGPLv3 or 商用ライセンス。ライセンス適合と配布モデル未決 | **CANDIDATE_ONLY（未採用・未導入）**、初期MUST依存から除外 |
+| **PaddleOCR**（未精査） | 検討のみ（実装・モデル重み未導入） | Apache-2.0 だが大型MLランタイム・モデル重み負荷が大きい | **CANDIDATE_ONLY（未採用・未導入）**、本番は Tesseract OCR（eng+jpn）を採用 |
 
 **対立設計:** (A) LLMへrawファイル一括送信→機密・費用・根拠位置を担保できず**不採用**。(B) Tika/LibreOfficeに全て丸投げ→広範囲だがparser脆弱性・変換の副作用・リソース制御が重く**初期不採用**。(C)形式別parser＋uniform evidence locator＋隔離予算＋独立再検証→**採用**。(D) PDF全ページOCR→文字PDFの誤変換・費用が増えるため**選択式**。OCRはtext coverage・画像面積・構造整合で追加し、ネイティブ文字を上書きしない。
 

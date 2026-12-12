@@ -19,6 +19,7 @@ Design invariants (R16-06):
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -281,6 +282,102 @@ def _evaluate_memory_semantic_live(
     return False, reason, ("memory_semantic_enabled",)
 
 
+_INVALID_CELL_IDS = frozenset({"", "0", "false", "no", "off", "none", "null", "default", "true", "1"})
+
+
+def verify_isolated_worker_attestation(raw: str | None) -> tuple[bool, tuple[str, ...]]:
+    """Verify structured non-root, no-network, resource-bounded isolated worker/parser attestation.
+
+    Rejects empty strings, bare boolean self-assertions (e.g. "1" or "true"), and any
+    attestation missing a worker cell identifier or any confinement claim (SPEC-GAP-0066).
+    """
+    text = (raw or "").strip()
+    if not text or text.lower() in _TRUTHY or text.lower() in _FALSY:
+        return False, ("worker_cell_id", "non_root", "no_network", "resource_bounded")
+
+    parsed: dict[str, Any] = {}
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+        except (ValueError, TypeError):
+            return False, ("worker_cell_id", "non_root", "no_network", "resource_bounded")
+        if not isinstance(loaded, dict):
+            return False, ("worker_cell_id", "non_root", "no_network", "resource_bounded")
+        parsed = loaded
+    else:
+        for token in text.replace(";", ",").split(","):
+            part = token.strip()
+            if not part or "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            parsed[k.strip()] = v.strip()
+
+    normalized: dict[str, Any] = {
+        str(k).strip().lower().replace("_", "").replace("-", ""): v for k, v in parsed.items()
+    }
+
+    def _is_true_claim(val: Any) -> bool:
+        if isinstance(val, bool):
+            return val is True
+        if isinstance(val, int):
+            return val == 1
+        if isinstance(val, str):
+            return val.strip().lower() in _TRUTHY
+        return False
+
+    cell_raw = (
+        normalized.get("cellid")
+        or normalized.get("workercell")
+        or normalized.get("sandboxid")
+        or normalized.get("attestationid")
+        or ""
+    )
+    cell_str = str(cell_raw).strip() if isinstance(cell_raw, str) else ""
+    unmet: list[str] = []
+    if not cell_str or cell_str.lower() in _INVALID_CELL_IDS:
+        unmet.append("worker_cell_id")
+    if not _is_true_claim(normalized.get("nonroot")):
+        unmet.append("non_root")
+    if not _is_true_claim(normalized.get("nonetwork")):
+        unmet.append("no_network")
+    if not _is_true_claim(normalized.get("resourcebounded")):
+        unmet.append("resource_bounded")
+    if unmet:
+        return False, tuple(unmet)
+    return True, ()
+
+
+def _evaluate_artifact_generation_live(
+    eff_profile: str,
+    env: Mapping[str, str],
+    gates_satisfied: Mapping[str, bool] | None,
+) -> tuple[bool, str, tuple[str, ...]]:
+    """Live runtime probe mirroring aiagent_artifact_generation.contracts.artgen_availability_decision()."""
+    enabled = env.get("AIAGENT_ARTIFACT_GEN_ENABLED", "0").strip().lower() in _TRUTHY
+    if eff_profile != "production":
+        if not enabled:
+            return False, "ARTGEN_DISABLED", ("artifact_gen_enabled",)
+        return True, "OK", ()
+    if gates_satisfied is not None:
+        required = CAPABILITY_CONTRACTS["artifact_generation"].required_gates
+        unmet = tuple(g for g in required if not gates_satisfied.get(g, False))
+        if unmet:
+            return False, "ARTGEN_PRODUCTION_DISABLED", unmet
+        return True, "OK_ISOLATED_WORKER", ()
+    unmet_live: list[str] = []
+    if not enabled:
+        unmet_live.append("artifact_gen_enabled")
+    isolated_flag = env.get("AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER", "").strip().lower() in _TRUTHY
+    attested_ok, _attested_unmet = verify_isolated_worker_attestation(
+        env.get("AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION", "")
+    )
+    if not (isolated_flag and attested_ok):
+        unmet_live.append("isolated_worker_attested")
+    if unmet_live:
+        return False, "ARTGEN_PRODUCTION_DISABLED", tuple(unmet_live)
+    return True, "OK_ISOLATED_WORKER", ()
+
+
 def _evaluate_multimodal_general_live(
     eff_profile: str,
     env: Mapping[str, str],
@@ -298,6 +395,12 @@ def _evaluate_multimodal_general_live(
         if unmet:
             return False, "MMI_PRODUCTION_DISABLED", unmet
         return True, "ok", ()
+    isolated_parser = env.get("AIAGENT_MULTIMODAL_ISOLATED_PARSER", "").strip().lower() in _TRUTHY
+    parser_attested, _parser_unmet = verify_isolated_worker_attestation(
+        env.get("AIAGENT_MULTIMODAL_PARSER_ATTESTATION", "")
+    )
+    if isolated_parser and parser_attested:
+        return True, "OK_ISOLATED_PARSER", ()
     asr_ok, _asr_reason, _asr_unmet = _evaluate_kanaria_asr_worker_live(eff_profile, env, None)
     if asr_ok:
         return True, "OK_ASR_WORKER_ONLY", ()
@@ -397,11 +500,11 @@ CAPABILITY_CONTRACTS: dict[str, ActivationContract] = {
     # --- Unimplemented or pending domain campaigns (MUST remain closed in production) ---
     "artifact_generation": ActivationContract(
         feature_id="artifact_generation",
-        category="unimplemented_or_pending_campaign",
+        category="gated_by_contract",
         disabled_reason="ARTGEN_PRODUCTION_DISABLED",
-        required_gates=("camp_g_sandbox_and_qa_closure",),
+        required_gates=("artifact_gen_enabled", "isolated_worker_attested"),
         owner_campaign="CAMP-G",
-        description="Artifact generation remains production-disabled until CAMP-G completes sandbox/QA gates.",
+        description="Artifact generation requires AIAGENT_ARTIFACT_GEN_ENABLED=1 and attested non-root/no-network/resource-bounded isolated worker confinement in production (CAMP-G / SPEC-GAP-0066).",
         runtime_delegation="aiagent_artifact_generation.contracts.artgen_availability_decision",
     ),
     "browser_live_observe": ActivationContract(
@@ -497,6 +600,7 @@ _LIVE_EVALUATORS: dict[
     "device_control": _evaluate_device_control_live,
     "memory_semantic": _evaluate_memory_semantic_live,
     "multimodal_general": _evaluate_multimodal_general_live,
+    "artifact_generation": _evaluate_artifact_generation_live,
 }
 
 
