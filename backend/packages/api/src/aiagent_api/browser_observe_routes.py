@@ -2118,14 +2118,17 @@ def build_default_observe_hub(tool_gateway: Any = None, *, profile: str = "produ
                 if callable(candidate):
                     wired_sink = candidate
                     break
-    if relay is None and wired_sink is None:
+    if relay is None and wired_sink is None and browser_live_observe_availability_decision(profile=profile)[0]:
         if tool_gateway is not None and hasattr(tool_gateway, "browser_takeover_input"):
             relay = RpcLiveObservationRelay(tool_gateway=tool_gateway)
         else:
             endpoint = (os.environ.get("AIAGENT_TOOL_GATEWAY_ENDPOINT") or "").strip()
-            rpc_key = config.secret("AIAGENT_API_TOOL_GATEWAY_RPC_KEY", required=False) or config.secret(
-                "AIAGENT_API_TOOL_RPC_KEY", required=False
-            )
+            try:
+                rpc_key = config.secret("AIAGENT_API_TOOL_GATEWAY_RPC_KEY", required=False) or config.secret(
+                    "AIAGENT_API_TOOL_RPC_KEY", required=False
+                )
+            except config.ConfigError:
+                rpc_key = None
             if endpoint and rpc_key is not None:
                 try:
                     key_bytes = bytes.fromhex(rpc_key.reveal().strip())

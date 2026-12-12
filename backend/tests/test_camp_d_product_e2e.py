@@ -15,6 +15,7 @@ import os
 import secrets
 import socketserver
 import threading
+from contextlib import contextmanager as _contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -67,6 +68,24 @@ from aiagent_web_extraction.worker import SubprocessWebExtractionWorker
 from psycopg.rows import dict_row
 
 PG_URL = os.environ.get("AIAGENT_TEST_PG_URL", "").strip()
+
+
+@_contextmanager
+def _migrated_pg_url(base_url: str):
+    with psycopg.connect(base_url) as _chk:
+        row = _chk.execute("SELECT to_regclass('agent.web_extraction_artifacts')").fetchone()
+    if row and row[0] is not None:
+        yield base_url
+        return
+    from tests.conftest import drop_database, make_database
+
+    env = make_database("camp_d_e2e")
+    try:
+        yield env.url
+    finally:
+        drop_database(env.name)
+
+
 CHROMIUM_EXE = os.environ.get("AIAGENT_CHROMIUM_EXECUTABLE", "/usr/bin/chromium")
 
 
@@ -424,103 +443,106 @@ async def test_r14_real_chromium_orchestration_extraction_and_pg_persistence(loc
         principal = OwnerPrincipal(tenant_id=tenant_id, owner_user_id=owner_id, workspace_id=workspace_id)
 
         if PG_URL:
-            db = Database(PG_URL)
-            artifact_store = PostgresWebArtifactStore(db, key_ring=key_ring)
-            job_store = PostgresWebJobStore(db)
-            wex_svc = WebExtractionService(
-                store=artifact_store,
-                job_store=job_store,
-                worker=SubprocessWebExtractionWorker(),
-            )
-            sink = WebExtractionArtifactSink(wex_svc)
-            ctx = {
-                "tenant_id": str(tenant_id),
-                "owner_user_id": str(owner_id),
-                "workspace_id": str(workspace_id),
-                "task_id": str(uuid7()),
-            }
-            artifact_id = sink.sink_browser(
-                ctx,
-                {"url": f"{local_fixture_server}/js-spa", "title": "CAMP-D JS Fixture v1"},
-                base_url=f"{local_fixture_server}/js-spa",
-                html_bytes=raw_html,
-            )
-            assert artifact_id is not None
-            res = wex_svc.extract_artifact(principal, artifact_id)
-            assert res.trust_level == "UNTRUSTED_WEB_CONTENT"
-            assert res.executable_instructions is False
-            assert res.prompt_injection_signals, "expected prompt injection signal flagged"
-            assert res.evidence_reference is not None
-            assert res.evidence_reference.startswith("evidence:wex:")
+            with _migrated_pg_url(PG_URL) as _effective_pg_url:
+                db = Database(_effective_pg_url)
+                artifact_store = PostgresWebArtifactStore(db, key_ring=key_ring)
+                job_store = PostgresWebJobStore(db)
+                wex_svc = WebExtractionService(
+                    store=artifact_store,
+                    job_store=job_store,
+                    worker=SubprocessWebExtractionWorker(),
+                )
+                sink = WebExtractionArtifactSink(wex_svc)
+                ctx = {
+                    "tenant_id": str(tenant_id),
+                    "owner_user_id": str(owner_id),
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(uuid7()),
+                }
+                artifact_id = sink.sink_browser(
+                    ctx,
+                    {"url": f"{local_fixture_server}/js-spa", "title": "CAMP-D JS Fixture v1"},
+                    base_url=f"{local_fixture_server}/js-spa",
+                    html_bytes=raw_html,
+                )
+                assert artifact_id is not None
+                res = wex_svc.extract_artifact(principal, artifact_id)
+                assert res.trust_level == "UNTRUSTED_WEB_CONTENT"
+                assert res.executable_instructions is False
+                assert res.prompt_injection_signals, "expected prompt injection signal flagged"
+                assert res.evidence_reference is not None
+                assert res.evidence_reference.startswith("evidence:wex:")
 
-            # CAMP-G Evidence Boundary check
-            assert CANONICAL_EVIDENCE_STORAGE_OWNER == "CAMP-G"
-            assert PARALLEL_EVIDENCE_STORE_FORBIDDEN is True
-            assert wex_svc.get_artifact(principal, artifact_id) is not None
-            assert res.source_digest == hashlib.sha256(raw_html).hexdigest()
-            ev_proj = project_to_camp_g_evidence(res, artifact_id=artifact_id)
-            assert ev_proj.content_hash == res.source_digest
+                # CAMP-G Evidence Boundary check
+                assert CANONICAL_EVIDENCE_STORAGE_OWNER == "CAMP-G"
+                assert PARALLEL_EVIDENCE_STORE_FORBIDDEN is True
+                assert wex_svc.get_artifact(principal, artifact_id) is not None
+                assert res.source_digest == hashlib.sha256(raw_html).hexdigest()
+                ev_proj = project_to_camp_g_evidence(res, artifact_id=artifact_id)
+                assert ev_proj.content_hash == res.source_digest
 
-            # Privacy Erasure on real PostgreSQL
-            erasure = wex_svc.erase_owner_data(principal)
-            assert len(erasure.deleted_artifact_ids) >= 1
+                # Privacy Erasure on real PostgreSQL
+                erasure = wex_svc.erase_owner_data(principal)
+                assert len(erasure.deleted_artifact_ids) >= 1
 
-            # Learned Browser Actions on real PostgreSQL: save, restart recovery, drift detection
-            browser_svc = _make_browser_service(worker)
-            with psycopg.connect(PG_URL, autocommit=True, row_factory=dict_row) as conn:
-                action_id = browser_svc.save_learned_action_pg(
-                    conn,
-                    tenant_id=str(tenant_id),
-                    owner_user_id=str(owner_id),
-                    workspace_id=str(workspace_id),
-                    origin=local_fixture_server,
-                    action_name="click_action",
-                    dom_fingerprint=fp_v1,
-                    steps=[{"action": "click", "selector": "#btn-action"}],
-                    preconditions=ActionPreconditions(
+                # Learned Browser Actions on real PostgreSQL: save, restart recovery, drift detection
+                browser_svc = _make_browser_service(worker)
+                with psycopg.connect(_effective_pg_url, autocommit=True, row_factory=dict_row) as conn:
+                    action_id = browser_svc.save_learned_action_pg(
+                        conn,
+                        tenant_id=str(tenant_id),
+                        owner_user_id=str(owner_id),
+                        workspace_id=str(workspace_id),
                         origin=local_fixture_server,
-                        url_path_pattern="/js-spa",
-                        required_selectors=("#btn-action",),
-                    ),
-                    postconditions=ActionPostcondition(required_text_substrings=("CLICKED_V1",)),
-                )
-                # Simulate restart with fresh BrowserSessionService
-                restarted_svc = _make_browser_service(worker)
-                loaded = restarted_svc.load_learned_actions_pg(
-                    conn,
-                    tenant_id=str(tenant_id),
-                    owner_user_id=str(owner_id),
-                    workspace_id=str(workspace_id),
-                    origin=local_fixture_server,
-                )
-                assert any(a.action_id == action_id for a in loaded)
+                        action_name="click_action",
+                        dom_fingerprint=fp_v1,
+                        steps=[{"action": "click", "selector": "#btn-action"}],
+                        preconditions=ActionPreconditions(
+                            origin=local_fixture_server,
+                            url_path_pattern="/js-spa",
+                            required_selectors=("#btn-action",),
+                        ),
+                        postconditions=ActionPostcondition(required_text_substrings=("CLICKED_V1",)),
+                    )
+                    # Simulate restart with fresh BrowserSessionService
+                    restarted_svc = _make_browser_service(worker)
+                    loaded = restarted_svc.load_learned_actions_pg(
+                        conn,
+                        tenant_id=str(tenant_id),
+                        owner_user_id=str(owner_id),
+                        workspace_id=str(workspace_id),
+                        origin=local_fixture_server,
+                    )
+                    assert any(a.action_id == action_id for a in loaded)
 
-                # Mutate DOM to v2 and verify drift detection triggers safe fallback
-                _LocalFixtureHandler.state["dom_version"] = 2
-                await worker.navigate_live(session_id, f"{local_fixture_server}/js-spa")
-                dom_v2 = await worker.dom_inspect(session_id)
-                fp_v2 = compute_structural_dom_fingerprint(
-                    origin=local_fixture_server,
-                    url_path="/js-spa",
-                    elements=[
-                        {"tag": e.tag, "selector": e.ref_id, "role": e.role or "", "text": e.name or ""}
-                        for e in dom_v2.elements
-                    ],
-                ).dom_hash
-                replay_drifted = restarted_svc.replay_learned_action_pg(
-                    conn,
-                    tenant_id=str(tenant_id),
-                    owner_user_id=str(owner_id),
-                    workspace_id=str(workspace_id),
-                    origin=local_fixture_server,
-                    action_name="click_action",
-                    current_dom_fingerprint=fp_v2,
-                )
-                assert replay_drifted["status"] == "DOM_DRIFT_FALLBACK" and replay_drifted["fallbackRequired"] is True
+                    # Mutate DOM to v2 and verify drift detection triggers safe fallback
+                    _LocalFixtureHandler.state["dom_version"] = 2
+                    await worker.navigate_live(session_id, f"{local_fixture_server}/js-spa")
+                    dom_v2 = await worker.dom_inspect(session_id)
+                    fp_v2 = compute_structural_dom_fingerprint(
+                        origin=local_fixture_server,
+                        url_path="/js-spa",
+                        elements=[
+                            {"tag": e.tag, "selector": e.ref_id, "role": e.role or "", "text": e.name or ""}
+                            for e in dom_v2.elements
+                        ],
+                    ).dom_hash
+                    replay_drifted = restarted_svc.replay_learned_action_pg(
+                        conn,
+                        tenant_id=str(tenant_id),
+                        owner_user_id=str(owner_id),
+                        workspace_id=str(workspace_id),
+                        origin=local_fixture_server,
+                        action_name="click_action",
+                        current_dom_fingerprint=fp_v2,
+                    )
+                    assert (
+                        replay_drifted["status"] == "DOM_DRIFT_FALLBACK" and replay_drifted["fallbackRequired"] is True
+                    )
 
-                # Cleanup test row
-                conn.execute("DELETE FROM agent.learned_browser_actions WHERE id = %s", (action_id,))
-            db.close()
+                    # Cleanup test row
+                    conn.execute("DELETE FROM agent.learned_browser_actions WHERE id = %s", (action_id,))
+                db.close()
     finally:
         await worker.close(session_id)
         await worker.shutdown()
