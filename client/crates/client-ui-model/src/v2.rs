@@ -11,7 +11,7 @@ use crate::types::{
 };
 use crate::validator::{
     contains_external_url, has_unsafe_control_char, is_safe_binding_path, is_valid_artifact_ref,
-    is_valid_identifier, scan_values_recursive, validate_surface_value,
+    is_valid_identifier, scan_map_recursive, validate_surface_map,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1276,7 +1276,7 @@ fn is_dynamic_expr_or_ref(v: &Value) -> bool {
 fn validate_node_props_v2(
     kind: ComponentKindV2,
     props_val: &Value,
-    action_ids: &HashSet<String>,
+    action_ids: &HashSet<&str>,
     expr_count: &mut usize,
 ) -> Result<(), V2Reject> {
     let props = props_val
@@ -2337,8 +2337,7 @@ fn validate_node_props_v2(
 }
 
 fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reject> {
-    let val_obj = Value::Object(obj.clone());
-    scan_values_recursive(&val_obj, 0).map_err(|e| V2Reject::new(e.code, e.message))?;
+    scan_map_recursive(obj, 0).map_err(|e| V2Reject::new(e.code, e.message))?;
 
     for fk in FORBIDDEN_AUTHORITY_KEYS {
         if obj.contains_key(*fk) {
@@ -2352,17 +2351,9 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
     // Strict integer schemaVersion: 1 | 2 ONLY (strings & other ints fail closed)
     let schema_version = match obj.get("schemaVersion").and_then(Value::as_i64) {
         Some(SCHEMA_VERSION_V1) => {
-            let v1_res = validate_surface_value(&val_obj);
-            return match (v1_res.valid, v1_res.value) {
-                (true, Some(v1)) => Ok(upgrade_v1_to_v2(&v1)),
-                _ => Err(V2Reject::new(
-                    v1_res
-                        .reject_code
-                        .unwrap_or(RejectCode::INVALID_SURFACE_META),
-                    v1_res
-                        .message
-                        .unwrap_or_else(|| "v1 surface validation failed".to_string()),
-                )),
+            return match validate_surface_map(obj) {
+                Ok(v1) => Ok(upgrade_v1_to_v2(&v1)),
+                Err(e) => Err(V2Reject::new(e.code, e.message)),
             };
         }
         Some(SCHEMA_VERSION_V2) => SCHEMA_VERSION_V2,
@@ -2505,7 +2496,7 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
     }
 
     let mut expr_count = 0usize;
-    let mut action_ids = HashSet::new();
+    let mut action_ids: HashSet<&str> = HashSet::with_capacity(actions_arr.len());
     let mut parsed_actions = Vec::with_capacity(actions_arr.len());
 
     for act_val in actions_arr {
@@ -2542,18 +2533,18 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
                 ));
             }
         }
-        let aid = act
+        let aid_str = act
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| is_valid_identifier(s))
-            .ok_or_else(|| V2Reject::new(RejectCode::INVALID_SURFACE_META, "invalid action id"))?
-            .to_string();
-        if !action_ids.insert(aid.clone()) {
+            .ok_or_else(|| V2Reject::new(RejectCode::INVALID_SURFACE_META, "invalid action id"))?;
+        if !action_ids.insert(aid_str) {
             return Err(V2Reject::new(
                 RejectCode::INVALID_SURFACE_META,
-                format!("duplicate action id: {aid}"),
+                format!("duplicate action id: {aid_str}"),
             ));
         }
+        let aid = aid_str.to_string();
 
         let capability = if let Some(cap_val) = act.get("capability") {
             let cap = cap_val.as_str().ok_or_else(|| {
@@ -2688,8 +2679,7 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
         });
     }
 
-    let mut node_map: HashMap<String, UiNodeV2> = HashMap::with_capacity(nodes_arr.len());
-    let mut node_order: Vec<String> = Vec::with_capacity(nodes_arr.len());
+    let mut node_index: HashMap<&str, usize> = HashMap::with_capacity(nodes_arr.len());
     let mut parsed_nodes: Vec<UiNodeV2> = Vec::with_capacity(nodes_arr.len());
 
     for node_val in nodes_arr {
@@ -2703,9 +2693,8 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| is_valid_identifier(s))
-            .ok_or_else(|| V2Reject::new(RejectCode::INVALID_SURFACE_META, "invalid node id"))?
-            .to_string();
-        if node_map.contains_key(&nid) {
+            .ok_or_else(|| V2Reject::new(RejectCode::INVALID_SURFACE_META, "invalid node id"))?;
+        if node_index.contains_key(nid) {
             return Err(V2Reject::new(
                 RejectCode::DUPLICATE_NODE_ID,
                 format!("duplicate node id: {nid}"),
@@ -2942,33 +2931,32 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
             }
         }
 
-        let ui_node = UiNodeV2 {
-            id: nid.clone(),
+        let idx = parsed_nodes.len();
+        node_index.insert(nid, idx);
+        parsed_nodes.push(UiNodeV2 {
+            id: nid.to_string(),
             kind,
             children,
             props,
             when,
             repeat,
-        };
-        node_map.insert(nid.clone(), ui_node.clone());
-        node_order.push(nid);
-        parsed_nodes.push(ui_node);
+        });
     }
 
-    if !node_map.contains_key(&root) {
+    let Some(&root_idx) = node_index.get(root.as_str()) else {
         return Err(V2Reject::new(
             RejectCode::MISSING_ROOT,
             format!("root node '{root}' not found in nodes"),
         ));
-    }
+    };
 
-    for nid in &node_order {
-        if let Some(children) = &node_map[nid].children {
+    for node in &parsed_nodes {
+        if let Some(children) = &node.children {
             for cid in children {
-                if !node_map.contains_key(cid) {
+                if !node_index.contains_key(cid.as_str()) {
                     return Err(V2Reject::new(
                         RejectCode::DANGLING_NODE_REF,
-                        format!("dangling child ref '{cid}' on '{nid}'"),
+                        format!("dangling child ref '{cid}' on '{}'", node.id),
                     ));
                 }
             }
@@ -2976,49 +2964,51 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
     }
 
     // Iterative DFS for cycle, shared-parent, depth, and reachability checks (zero recursion)
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    let mut stack: Vec<(&str, usize, usize)> = Vec::with_capacity(node_map.len());
-    visiting.insert(root.as_str());
-    stack.push((root.as_str(), 1, 0));
+    // 0 = unvisited, 1 = visiting, 2 = visited
+    let mut state = vec![0u8; parsed_nodes.len()];
+    let mut visited_count = 0usize;
+    let mut stack: Vec<(usize, usize, usize)> = Vec::with_capacity(parsed_nodes.len());
+    state[root_idx] = 1;
+    stack.push((root_idx, 1, 0));
 
-    while let Some((nid, depth, next_idx)) = stack.pop() {
+    while let Some((idx, depth, next_idx)) = stack.pop() {
         if depth > MAX_DEPTH {
             return Err(V2Reject::new(
                 RejectCode::MAX_DEPTH_EXCEEDED,
                 format!("tree depth {depth} exceeds max {MAX_DEPTH}"),
             ));
         }
-        let children_slice: &[String] = node_map[nid].children.as_deref().unwrap_or(&[]);
+        let children_slice: &[String] = parsed_nodes[idx].children.as_deref().unwrap_or(&[]);
         if next_idx < children_slice.len() {
-            stack.push((nid, depth, next_idx + 1));
+            stack.push((idx, depth, next_idx + 1));
             let cid = children_slice[next_idx].as_str();
-            if visiting.contains(cid) {
+            let cidx = node_index[cid];
+            if state[cidx] == 1 {
                 return Err(V2Reject::new(
                     RejectCode::CYCLE_DETECTED,
                     format!("cycle detected at '{cid}'"),
                 ));
             }
-            if visited.contains(cid) {
+            if state[cidx] == 2 {
                 return Err(V2Reject::new(
                     RejectCode::SHARED_PARENT_FORBIDDEN,
                     format!("shared parent detected for '{cid}'"),
                 ));
             }
-            visiting.insert(cid);
-            stack.push((cid, depth + 1, 0));
+            state[cidx] = 1;
+            stack.push((cidx, depth + 1, 0));
         } else {
-            visiting.remove(nid);
-            visited.insert(nid);
+            state[idx] = 2;
+            visited_count += 1;
         }
     }
 
-    if visited.len() != node_map.len() {
-        for nid in &node_order {
-            if !visited.contains(nid.as_str()) {
+    if visited_count != parsed_nodes.len() {
+        for (idx, node) in parsed_nodes.iter().enumerate() {
+            if state[idx] != 2 {
                 return Err(V2Reject::new(
                     RejectCode::UNREACHABLE_NODE,
-                    format!("unreachable node '{nid}'"),
+                    format!("unreachable node '{}'", node.id),
                 ));
             }
         }
@@ -3161,8 +3151,7 @@ fn validate_settings_schema(val: &Value) -> Result<Map<String, Value>, V2Reject>
 }
 
 fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Reject> {
-    let val_obj = Value::Object(obj.clone());
-    scan_values_recursive(&val_obj, 0).map_err(|e| V2Reject::new(e.code, e.message))?;
+    scan_map_recursive(obj, 0).map_err(|e| V2Reject::new(e.code, e.message))?;
 
     for fk in FORBIDDEN_AUTHORITY_KEYS {
         if obj.contains_key(*fk) {

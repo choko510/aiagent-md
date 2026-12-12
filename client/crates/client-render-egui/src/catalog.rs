@@ -10,6 +10,7 @@ use egui::{
     StrokeKind, TextEdit, Vec2,
 };
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, Clone)]
@@ -119,7 +120,11 @@ impl SurfaceRenderer {
         let action_map: HashMap<&str, &UiActionV1> =
             surface.actions.iter().map(|a| (a.id.as_str(), a)).collect();
 
-        let mut output = RenderOutput::default();
+        let mut output = RenderOutput {
+            emitted_intents: Vec::new(),
+            rendered_kinds: Vec::with_capacity(surface.nodes.len()),
+            rendered_fallback: false,
+        };
         let mut ctx = RenderCtx {
             surface,
             node_map: &node_map,
@@ -127,7 +132,7 @@ impl SurfaceRenderer {
             theme,
             state,
             output: &mut output,
-            visited: HashSet::new(),
+            visited: HashSet::with_capacity(surface.nodes.len()),
         };
 
         if let Some(title) = &surface.title {
@@ -152,7 +157,7 @@ struct RenderCtx<'a> {
     theme: &'a ThemeSnapshot,
     state: &'a mut SurfaceRenderState,
     output: &'a mut RenderOutput,
-    visited: HashSet<String>,
+    visited: HashSet<&'a str>,
 }
 
 impl<'a> RenderCtx<'a> {
@@ -176,17 +181,21 @@ impl<'a> RenderCtx<'a> {
 
     fn resolve_text_or_binding(
         &self,
-        props: Option<&Map<String, Value>>,
+        props: Option<&'a Map<String, Value>>,
         literal_key: &str,
-    ) -> String {
+    ) -> Cow<'a, str> {
         if let Some(binding_path) = self.prop_str(props, "binding")
             && let Some(bound_val) = resolve_binding(self.surface.data_model.as_ref(), binding_path)
         {
-            return value_to_display_string(bound_val);
+            return match bound_val {
+                Value::String(s) => Cow::Borrowed(s.as_str()),
+                Value::Null => Cow::Borrowed(""),
+                Value::Bool(true) => Cow::Borrowed("true"),
+                Value::Bool(false) => Cow::Borrowed("false"),
+                other => Cow::Owned(value_to_display_string(other)),
+            };
         }
-        self.prop_str(props, literal_key)
-            .unwrap_or_default()
-            .to_string()
+        Cow::Borrowed(self.prop_str(props, literal_key).unwrap_or_default())
     }
 
     fn emit_action(&mut self, action_id: &str, payload: Map<String, Value>) {
@@ -208,8 +217,8 @@ impl<'a> RenderCtx<'a> {
         });
     }
 
-    fn render_node(&mut self, node_id: &str, ui: &mut egui::Ui, depth: usize) {
-        if depth >= 16 || !self.visited.insert(node_id.to_string()) {
+    fn render_node(&mut self, node_id: &'a str, ui: &mut egui::Ui, depth: usize) {
+        if depth >= 16 || !self.visited.insert(node_id) {
             return;
         }
         let Some(&node) = self.node_map.get(node_id) else {
@@ -254,7 +263,7 @@ impl<'a> RenderCtx<'a> {
         let display_text = if truncate && raw_text.chars().count() > 120 {
             let mut s: String = raw_text.chars().take(117).collect();
             s.push_str("...");
-            s
+            Cow::Owned(s)
         } else {
             raw_text
         };
@@ -351,7 +360,7 @@ impl<'a> RenderCtx<'a> {
         &mut self,
         ui: &mut egui::Ui,
         props: Option<&Map<String, Value>>,
-        children: &[String],
+        children: &'a [String],
         depth: usize,
     ) {
         let gap = self.spacing_px(self.prop_str(props, "gap"));
@@ -383,7 +392,7 @@ impl<'a> RenderCtx<'a> {
         &mut self,
         ui: &mut egui::Ui,
         props: Option<&Map<String, Value>>,
-        children: &[String],
+        children: &'a [String],
         depth: usize,
     ) {
         let gap = self.spacing_px(self.prop_str(props, "gap"));
@@ -419,7 +428,7 @@ impl<'a> RenderCtx<'a> {
         &mut self,
         ui: &mut egui::Ui,
         props: Option<&Map<String, Value>>,
-        children: &[String],
+        children: &'a [String],
         depth: usize,
     ) {
         let cols = props
@@ -484,7 +493,7 @@ impl<'a> RenderCtx<'a> {
         &mut self,
         ui: &mut egui::Ui,
         props: Option<&Map<String, Value>>,
-        children: &[String],
+        children: &'a [String],
         depth: usize,
     ) {
         let p = &self.theme.palette;
@@ -1040,7 +1049,7 @@ impl<'a> RenderCtx<'a> {
         ui: &mut egui::Ui,
         node_id: &str,
         props: Option<&Map<String, Value>>,
-        children: &[String],
+        children: &'a [String],
         depth: usize,
     ) {
         let p = &self.theme.palette;
@@ -1077,7 +1086,7 @@ impl<'a> RenderCtx<'a> {
         ui: &mut egui::Ui,
         node_id: &str,
         props: Option<&Map<String, Value>>,
-        children: &[String],
+        children: &'a [String],
         depth: usize,
     ) {
         let tabs = props
@@ -1172,5 +1181,143 @@ impl<'a> RenderCtx<'a> {
                 });
                 ui.label(RichText::new(msg).color(to_color32(p.text)));
             });
+    }
+}
+
+#[cfg(test)]
+mod r2_catalog_tests {
+    use super::*;
+    use client_theme::builtin_dark;
+    use client_ui_model::validate_surface_value;
+    use serde_json::json;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn sample_surface_v1(node_count: usize) -> CanonicalUiSurfaceV1 {
+        let mut children = Vec::with_capacity(node_count.saturating_sub(1));
+        let mut nodes = Vec::with_capacity(node_count);
+        for i in 1..node_count {
+            let id = format!("n{i}");
+            children.push(Value::String(id.clone()));
+            nodes.push(json!({
+                "id": id,
+                "kind": if i % 4 == 0 { "Badge" } else { "Text" },
+                "props": if i % 4 == 0 {
+                    json!({ "label": format!("Tag {i}"), "tone": "info" })
+                } else {
+                    json!({ "text": format!("Row {i}: 日本語テキスト rendering") })
+                }
+            }));
+        }
+        nodes.insert(
+            0,
+            json!({
+                "id": "root",
+                "kind": "Column",
+                "props": { "gap": "sm" },
+                "children": children
+            }),
+        );
+        let val = json!({
+            "schemaVersion": 1,
+            "catalog": "aiagent.basic.v1",
+            "surfaceId": "surf_egui_bench",
+            "revision": 1,
+            "root": "root",
+            "nodes": nodes,
+            "actions": [],
+            "fallbackText": "fallback"
+        });
+        validate_surface_value(&val)
+            .value
+            .expect("valid sample v1 surface")
+    }
+
+    #[test]
+    fn catalog_resolve_text_or_binding_cow_parity() {
+        let mut surface = sample_surface_v1(2);
+        let mut data = Map::new();
+        data.insert("str_key".into(), json!("hello"));
+        data.insert("num_key".into(), json!(42));
+        data.insert("bool_key".into(), json!(true));
+        data.insert("null_key".into(), Value::Null);
+        surface.data_model = Some(data);
+
+        let theme = builtin_dark();
+        let node_map: HashMap<&str, &UiNodeV1> =
+            surface.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let action_map: HashMap<&str, &UiActionV1> = HashMap::new();
+        let mut state = SurfaceRenderState::default();
+        let mut output = RenderOutput::default();
+        let ctx = RenderCtx {
+            surface: &surface,
+            node_map: &node_map,
+            action_map: &action_map,
+            theme: &theme,
+            state: &mut state,
+            output: &mut output,
+            visited: HashSet::new(),
+        };
+
+        let p_lit = json!({ "text": "literal" });
+        assert_eq!(
+            ctx.resolve_text_or_binding(p_lit.as_object(), "text"),
+            "literal"
+        );
+        let p_str = json!({ "text": "fallback", "binding": "str_key" });
+        assert_eq!(
+            ctx.resolve_text_or_binding(p_str.as_object(), "text"),
+            "hello"
+        );
+        let p_num = json!({ "binding": "num_key" });
+        assert_eq!(ctx.resolve_text_or_binding(p_num.as_object(), "text"), "42");
+        let p_bool = json!({ "binding": "bool_key" });
+        assert_eq!(
+            ctx.resolve_text_or_binding(p_bool.as_object(), "text"),
+            "true"
+        );
+        let p_null = json!({ "binding": "null_key" });
+        assert_eq!(ctx.resolve_text_or_binding(p_null.as_object(), "text"), "");
+        let p_miss = json!({ "text": "fb", "binding": "missing" });
+        assert_eq!(
+            ctx.resolve_text_or_binding(p_miss.as_object(), "text"),
+            "fb"
+        );
+    }
+
+    #[test]
+    #[ignore = "Release micro-benchmark for egui v1 surface catalog rendering; run with: cargo test -p client-render-egui --release bench_egui_catalog_surface_render -- --ignored --nocapture"]
+    fn bench_egui_catalog_surface_render() {
+        let surface = sample_surface_v1(40);
+        let theme = builtin_dark();
+        let ctx = egui::Context::default();
+        let mut state = SurfaceRenderState::default();
+        let iters = 300usize;
+
+        for _ in 0..20 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                black_box(SurfaceRenderer::render_surface(
+                    ui, &surface, &theme, &mut state,
+                ));
+            });
+        }
+
+        let mut times = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                black_box(SurfaceRenderer::render_surface(
+                    ui, &surface, &theme, &mut state,
+                ));
+            });
+            times.push(t0.elapsed().as_nanos() as u64);
+        }
+        times.sort_unstable();
+        println!(
+            "egui_catalog_render_40nodes: iters={iters} P50={:.2}us P95={:.2}us P99={:.2}us",
+            times[iters / 2] as f64 / 1000.0,
+            times[(iters * 95) / 100] as f64 / 1000.0,
+            times[(iters * 99) / 100] as f64 / 1000.0
+        );
     }
 }

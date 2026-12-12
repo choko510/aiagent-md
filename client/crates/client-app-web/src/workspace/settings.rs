@@ -2,10 +2,11 @@
 //! `GET /v1/step4/capabilities`), plus Settings -> Privacy & Data Lifecycle (`R16-08`).
 
 use client_core::{CapabilityBadge, ProductWorkspaceState, SettingsSectionId};
+use client_view_model::markdown::HtmlEscaped;
 use client_view_model::{
-    PrivacyControlViewModel, PrivacyViewModelState, escape_html,
-    render_privacy_settings_section_html,
+    PrivacyControlViewModel, PrivacyViewModelState, render_privacy_settings_section_html,
 };
+use std::fmt::Write as _;
 
 #[must_use]
 pub fn render_settings_tab_html(
@@ -40,14 +41,15 @@ pub fn render_settings_tab_html_with_privacy(
     let mut section_tabs_html = String::new();
     for &sec in SettingsSectionId::all() {
         let active = ws.active_settings_section == sec;
-        section_tabs_html.push_str(&format!(
+        let _ = write!(
+            section_tabs_html,
             "<button type=\"button\" role=\"tab\" tabindex=\"{}\" class=\"v8-tab-btn\" data-settings-section-tab=\"{}\" data-testid=\"settings-section-{}\" aria-selected=\"{}\">{}</button>",
             if active { "0" } else { "-1" },
             sec.as_str(),
             sec.as_str(),
             if active { "true" } else { "false" },
-            escape_html(sec.label()),
-        ));
+            HtmlEscaped(sec.label()),
+        );
     }
 
     let section_body_html = match ws.active_settings_section {
@@ -81,7 +83,7 @@ pub fn render_settings_tab_html_with_privacy(
 
             let mut hints_html = String::new();
             for hint in &ws.system_status.recovery_hints {
-                hints_html.push_str(&format!("<li>{}</li>", escape_html(hint)));
+                let _ = write!(hints_html, "<li>{}</li>", HtmlEscaped(hint));
             }
             let hints_section = if hints_html.is_empty() {
                 String::new()
@@ -96,22 +98,23 @@ pub fn render_settings_tab_html_with_privacy(
                 );
             } else {
                 for cap in &ws.capabilities {
-                    caps_html.push_str(&format!(
+                    let _ = write!(
+                        caps_html,
                         "<li data-capability=\"{}\"><strong>{}</strong>: <span>{}</span> ({})</li>",
-                        escape_html(&cap.name),
-                        escape_html(&cap.name),
-                        escape_html(&cap.status),
-                        escape_html(&cap.detail),
-                    ));
+                        HtmlEscaped(&cap.name),
+                        HtmlEscaped(&cap.name),
+                        HtmlEscaped(&cap.status),
+                        HtmlEscaped(&cap.detail),
+                    );
                 }
             }
 
             format!(
                 "<div id=\"v8-settings-general\" data-settings-section=\"general\">                   <div class=\"v8-toolbar\">                     <button type=\"button\" class=\"v8-btn\" data-workspace-refresh=\"settings\">システム状態を再読込</button>                     <button type=\"button\" class=\"v8-btn\" data-workspace-emergency-reset=\"1\">Safe-Start リセット (Ctrl+Alt+Shift+R)</button>                   </div>                   <div class=\"v8-toolbar\" role=\"group\" aria-label=\"Theme Switcher\" data-testid=\"settings-theme-switcher\">                     <button type=\"button\" class=\"v8-btn\" data-set-theme=\"dark\" data-testid=\"settings-theme-dark\">Dark</button>                     <button type=\"button\" class=\"v8-btn\" data-set-theme=\"light\" data-testid=\"settings-theme-light\">Light</button>                     <button type=\"button\" class=\"v8-btn\" data-set-theme=\"warm-light\" data-testid=\"settings-theme-warm-light\">Warm Light</button>                   </div>                   <dl class=\"v8-kv-list\">                     <dt>Workspace</dt><dd>{}</dd>                     <dt>Schema Version</dt><dd>{}</dd>                     <dt>Database / Gateway</dt><dd>{db_badge} / {gw_badge}</dd>                     <dt>Dispatch / Memory Pressure</dt><dd>{dispatch_badge} / {}</dd>                     <dt>Session / Revocation Epoch</dt><dd>{session_epoch} / {revocation_epoch}</dd>                     <dt>Active Theme</dt><dd>{}</dd>                     <dt>Safe Mode</dt><dd>{}</dd>                     <dt>Quarantined Releases</dt><dd>{}</dd>                   </dl>                   {hints_section}                   <h3>Capabilities</h3>                   <ul class=\"v8-cap-list\">{caps_html}</ul>                   <p class=\"v8-muted\">秘密情報（APIキー・トークン・パスワード）はブラウザへ表示・永続化しません。</p>                 </div>",
-                escape_html(ws_name),
-                escape_html(&schema),
-                escape_html(pressure),
-                escape_html(theme_label),
+                HtmlEscaped(ws_name),
+                HtmlEscaped(&schema),
+                HtmlEscaped(pressure),
+                HtmlEscaped(theme_label),
                 if ws.safe_start.safe_mode { "ON" } else { "OFF" },
                 ws.safe_start.quarantined_ids.len(),
             )

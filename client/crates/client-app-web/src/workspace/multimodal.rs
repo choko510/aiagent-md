@@ -1,7 +1,8 @@
 //! Multimodal Ingestion, Parse Job Lifecycle, Grounded Q&A & Task Handoff renderer.
 
 use client_core::ProductWorkspaceState;
-use client_view_model::escape_html;
+use client_view_model::markdown::HtmlEscaped;
+use std::fmt::Write as _;
 
 #[must_use]
 pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
@@ -11,7 +12,7 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
         .map(|s| {
             format!(
                 "<p class=\"v8-hub-meta\" data-testid=\"multimodal-status-summary\">{}</p>",
-                escape_html(s)
+                HtmlEscaped(s)
             )
         })
         .unwrap_or_default();
@@ -30,7 +31,7 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
         } else {
             art.preview_chunks
                 .iter()
-                .map(|c| format!("<li>{}</li>", escape_html(c)))
+                .map(|c| format!("<li>{}</li>", HtmlEscaped(c)))
                 .collect::<Vec<_>>()
                 .join("")
         };
@@ -40,7 +41,7 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
             let items = art
                 .citations
                 .iter()
-                .map(|c| format!("<li>{}</li>", escape_html(c)))
+                .map(|c| format!("<li>{}</li>", HtmlEscaped(c)))
                 .collect::<Vec<_>>()
                 .join("");
             format!("<ul class=\"v8-list v8-mm-citations\">{items}</ul>")
@@ -51,7 +52,7 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
             .map(|a| {
                 format!(
                     "<div class=\"v8-mm-answer\"><h4>Grounded Answer</h4><p>{}</p>{citations_html}</div>",
-                    escape_html(a)
+                    HtmlEscaped(a)
                 )
             })
             .unwrap_or_default();
@@ -71,11 +72,11 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
                </form>\
                {answer_html}\
              </div>",
-            aid = escape_html(&art.artifact_id),
-            fname = escape_html(&art.filename),
-            mime = escape_html(&art.mime_type),
+            aid = HtmlEscaped(&art.artifact_id),
+            fname = HtmlEscaped(&art.filename),
+            mime = HtmlEscaped(&art.mime_type),
             sz = art.size_bytes,
-            st = escape_html(&art.parse_status),
+            st = HtmlEscaped(&art.parse_status),
             anc = art.anchored_count,
             unv = art.unverified_count,
         )
@@ -88,15 +89,16 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
     } else {
         let mut rows = String::new();
         for j in &ws.multimodal_jobs {
-            rows.push_str(&format!(
+            let _ = write!(
+                rows,
                 "<li data-mm-job-id=\"{jid}\"><strong>{jid}</strong> [{st}] — {sum}\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mm_run_job\" data-target-id=\"{jid}\">実行 (Run)</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mm_cancel_job\" data-target-id=\"{jid}\">キャンセル</button>\
                  </li>",
-                jid = escape_html(&j.job_id),
-                st = escape_html(&j.status),
-                sum = escape_html(&j.summary),
-            ));
+                jid = HtmlEscaped(&j.job_id),
+                st = HtmlEscaped(&j.status),
+                sum = HtmlEscaped(&j.summary),
+            );
         }
         format!(
             "<div class=\"v8-panel\"><h3>Multimodal Parse Jobs</h3><ul class=\"v8-list\">{rows}</ul></div>"

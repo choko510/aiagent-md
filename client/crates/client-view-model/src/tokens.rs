@@ -407,16 +407,19 @@ impl DesignTokensProjection {
 
     /// Renders a deterministic CSS `:root { ... }` block suitable for Web / Mobile WebView DOM injection.
     pub fn to_css_root_block(&self) -> String {
-        let mut out = String::new();
-        out.push_str(":root {\n");
-        let scheme = match self.color_scheme {
+        let mut out = String::with_capacity(64 + self.css_custom_properties.len() * 44);
+        out.push_str(":root {\n  color-scheme: ");
+        out.push_str(match self.color_scheme {
             ColorScheme::Dark => "dark",
             ColorScheme::Light => "light",
-        };
-        out.push_str(&format!("  color-scheme: {scheme};\n"));
+        });
+        out.push_str(";\n");
         for (k, v) in &self.css_custom_properties {
-            let safe_v = sanitize_css_value(v);
-            out.push_str(&format!("  {k}: {safe_v};\n"));
+            out.push_str("  ");
+            out.push_str(k);
+            out.push_str(": ");
+            write_sanitized_css_value(&mut out, v);
+            out.push_str(";\n");
         }
         out.push_str("}\n");
         out
@@ -432,7 +435,9 @@ pub fn rgba_to_css_hex(c: RgbaColor) -> String {
 }
 
 fn px(v: f32) -> String {
-    format!("{}px", format_float(v))
+    let mut s = format_float(v);
+    s.push_str("px");
+    s
 }
 
 fn format_float(v: f32) -> String {
@@ -446,8 +451,69 @@ fn format_float(v: f32) -> String {
     }
 }
 
+fn write_sanitized_css_value(out: &mut String, raw: &str) {
+    if !raw
+        .bytes()
+        .any(|b| matches!(b, b';' | b'{' | b'}' | b'\n' | b'\r' | b'\0'))
+    {
+        out.push_str(raw);
+        return;
+    }
+    for c in raw.chars() {
+        if !matches!(c, ';' | '{' | '}' | '\n' | '\r' | '\0') {
+            out.push(c);
+        }
+    }
+}
+
 fn sanitize_css_value(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !matches!(c, ';' | '{' | '}' | '\n' | '\r' | '\0'))
-        .collect()
+    let mut out = String::with_capacity(raw.len());
+    write_sanitized_css_value(&mut out, raw);
+    out
+}
+
+#[cfg(test)]
+mod r2_tokens_tests {
+    use super::*;
+    use client_theme::builtin_dark;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    fn tokens_css_root_block_sanitization_and_parity() {
+        let mut theme = builtin_dark();
+        theme.typography.font_family = "Inter; } body { display:none\r\n\0, sans-serif".to_string();
+        let proj = DesignTokensProjection::from_theme(&theme);
+        let css = proj.to_css_root_block();
+        assert!(css.starts_with(":root {\n"));
+        assert!(css.ends_with("}\n"));
+        assert!(!css.contains("display:none\r"));
+        assert!(!css.contains('\0'));
+        assert!(css.contains("  --aiagent-font-family: Inter  body  display:none, sans-serif;\n"));
+        assert!(css.contains("  --aiagent-radius-card: "));
+    }
+
+    #[test]
+    #[ignore = "Release micro-benchmark for DesignTokensProjection::to_css_root_block; run with: cargo test -p client-view-model --release bench_tokens_css_root_block -- --ignored --nocapture"]
+    fn bench_tokens_css_root_block() {
+        let theme = builtin_dark();
+        let proj = DesignTokensProjection::from_theme(&theme);
+        let iters = 5000usize;
+        for _ in 0..100 {
+            black_box(proj.to_css_root_block());
+        }
+        let mut times = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            black_box(proj.to_css_root_block());
+            times.push(t0.elapsed().as_nanos() as u64);
+        }
+        times.sort_unstable();
+        println!(
+            "to_css_root_block: iters={iters} P50={:.2}us P95={:.2}us P99={:.2}us",
+            times[iters / 2] as f64 / 1000.0,
+            times[(iters * 95) / 100] as f64 / 1000.0,
+            times[(iters * 99) / 100] as f64 / 1000.0
+        );
+    }
 }

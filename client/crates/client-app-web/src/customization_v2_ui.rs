@@ -37,8 +37,10 @@ use client_view_model::escape_html;
 use client_view_model::html_surface::{
     HtmlRenderContext, render_surface_v2_html as render_shared_surface_v2_html,
 };
+use client_view_model::markdown::HtmlEscaped;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 // =============================================================================
 // 1. CSP-Safe CSSOM Theme v2 Applicator
@@ -412,8 +414,6 @@ fn render_web_declarative_node_single(
     depth: usize,
     out: &mut String,
 ) {
-    use std::fmt::Write as _;
-
     if depth > MAX_DEPTH || *expanded >= 512 {
         return;
     }
@@ -450,11 +450,11 @@ fn render_web_declarative_node_single(
         .unwrap_or_default();
     let msg_attr = rctx
         .message_id
-        .map(|m| format!(r#" data-v2-message-id="{}""#, escape_html(m)))
+        .map(|m| format!(r#" data-v2-message-id="{}""#, HtmlEscaped(m)))
         .unwrap_or_default();
     let scope_key_attr = rctx
         .message_scope
-        .map(|s| format!(r#" data-v2-scope-key="{}""#, escape_html(s)))
+        .map(|s| format!(r#" data-v2-scope-key="{}""#, HtmlEscaped(s)))
         .unwrap_or_default();
     let field_name = declarative_field_name(node);
     let field_attr = escape_html(&field_name);
@@ -477,7 +477,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<p class="cui-text cui-text-{variant}" data-node-id="{id_attr}" data-v2-node-id="{id_attr}">{}</p>"#,
-                escape_html(&text)
+                HtmlEscaped(&text)
             );
         }
         ComponentKindV2::RichText => {
@@ -485,7 +485,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<div class="cui-richtext" data-node-id="{id_attr}" data-v2-node-id="{id_attr}">{}</div>"#,
-                escape_html(&md)
+                HtmlEscaped(&md)
             );
         }
         ComponentKindV2::Column => {
@@ -560,7 +560,7 @@ fn render_web_declarative_node_single(
                 let _ = write!(
                     out,
                     r#"<div class="cui-divider-labeled" role="separator" data-node-id="{id_attr}">{}</div>"#,
-                    escape_html(label)
+                    HtmlEscaped(label)
                 );
             }
         }
@@ -575,7 +575,7 @@ fn render_web_declarative_node_single(
                 let _ = write!(
                     out,
                     r#"<h4 class="cui-card-title">{}</h4>"#,
-                    escape_html(title)
+                    HtmlEscaped(title)
                 );
             }
             let subtitle = v2_prop_str(props, "subtitle");
@@ -583,7 +583,7 @@ fn render_web_declarative_node_single(
                 let _ = write!(
                     out,
                     r#"<p class="cui-card-subtitle">{}</p>"#,
-                    escape_html(subtitle)
+                    HtmlEscaped(subtitle)
                 );
             }
             render_web_declarative_children(
@@ -605,9 +605,9 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<figure class="cui-image" data-node-id="{id_attr}" data-artifact-ref="{}"><span class="cui-image-alt" role="img" aria-label="{}">{}</span></figure>"#,
-                escape_html(artifact_ref),
-                escape_html(alt),
-                escape_html(alt)
+                HtmlEscaped(artifact_ref),
+                HtmlEscaped(alt),
+                HtmlEscaped(alt)
             );
         }
         ComponentKindV2::Badge => {
@@ -616,7 +616,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<span class="cui-badge cui-badge-{tone}" role="status" data-node-id="{id_attr}">{}</span>"#,
-                escape_html(&label)
+                HtmlEscaped(&label)
             );
         }
         ComponentKindV2::Progress => {
@@ -626,7 +626,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<div class="cui-progress" role="progressbar" aria-valuenow="{val:.0}" aria-valuemax="{max:.0}" aria-label="{}" data-node-id="{id_attr}"><progress value="{val}" max="{max}"></progress></div>"#,
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::Table => {
@@ -642,7 +642,7 @@ fn render_web_declarative_node_single(
                         .and_then(serde_json::Value::as_str)
                         .or_else(|| col.as_str())
                         .unwrap_or("");
-                    let _ = write!(out, r#"<th scope="col">{}</th>"#, escape_html(lbl));
+                    let _ = write!(out, r#"<th scope="col">{}</th>"#, HtmlEscaped(lbl));
                 }
                 out.push_str("</tr></thead>");
             }
@@ -656,11 +656,11 @@ fn render_web_declarative_node_single(
                     if let Some(arr) = row.as_array() {
                         for cell in arr {
                             let _ =
-                                write!(out, "<td>{}</td>", escape_html(&v2_val_to_string(cell)));
+                                write!(out, "<td>{}</td>", HtmlEscaped(&v2_val_to_string(cell)));
                         }
                     } else if let Some(obj) = row.as_object() {
                         for val in obj.values() {
-                            let _ = write!(out, "<td>{}</td>", escape_html(&v2_val_to_string(val)));
+                            let _ = write!(out, "<td>{}</td>", HtmlEscaped(&v2_val_to_string(val)));
                         }
                     }
                     out.push_str("</tr>");
@@ -674,8 +674,8 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<figure class="cui-chart cui-chart-{chart_type}" role="img" aria-label="{}" data-node-id="{id_attr}"><figcaption>{}</figcaption></figure>"#,
-                escape_html(title),
-                escape_html(title)
+                HtmlEscaped(title),
+                HtmlEscaped(title)
             );
         }
         ComponentKindV2::Button => {
@@ -694,7 +694,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<button type="{btn_type}" class="cui-button cui-button-{variant} cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}" data-v2-node-id="{id_attr}"{action_id_attr}{msg_attr}{scope_key_attr}{disabled}>{}</button>"#,
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::Toggle => {
@@ -706,7 +706,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<label class="cui-toggle cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-node-id="{id_attr}"><input type="checkbox" role="switch" name="{field_attr}" {common_ctrl_attrs}{checked} /><span>{}</span></label>"#,
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::Select => {
@@ -717,7 +717,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<label class="cui-select cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-node-id="{id_attr}"><span>{}</span><select name="{field_attr}" {common_ctrl_attrs}>"#,
-                escape_html(label)
+                HtmlEscaped(label)
             );
             if let Some(opts) = props
                 .and_then(|p| p.get("options"))
@@ -741,8 +741,8 @@ fn render_web_declarative_node_single(
                     let _ = write!(
                         out,
                         r#"<option value="{}"{sel_attr}>{}</option>"#,
-                        escape_html(v),
-                        escape_html(l)
+                        HtmlEscaped(v),
+                        HtmlEscaped(l)
                     );
                 }
             }
@@ -769,17 +769,17 @@ fn render_web_declarative_node_single(
                 let _ = write!(
                     out,
                     r#"<label class="cui-text-input cui-textarea cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-node-id="{id_attr}"><span>{}</span><textarea name="{field_attr}" rows="{rows}" placeholder="{}" {common_ctrl_attrs}>{}</textarea></label>"#,
-                    escape_html(label),
-                    escape_html(placeholder),
-                    escape_html(&val)
+                    HtmlEscaped(label),
+                    HtmlEscaped(placeholder),
+                    HtmlEscaped(&val)
                 );
             } else {
                 let _ = write!(
                     out,
                     r#"<label class="cui-text-input cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-node-id="{id_attr}"><span>{}</span><input type="text" name="{field_attr}" value="{}" placeholder="{}" {common_ctrl_attrs} /></label>"#,
-                    escape_html(label),
-                    escape_html(&val),
-                    escape_html(placeholder)
+                    HtmlEscaped(label),
+                    HtmlEscaped(&val),
+                    HtmlEscaped(placeholder)
                 );
             }
         }
@@ -804,7 +804,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<button type="submit" class="cui-button cui-button-primary cui-touch-target v2-touch-44" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}" data-v2-node-id="{id_attr}-submit"{action_id_attr}{msg_attr}{scope_key_attr}>{}</button></form>"#,
-                escape_html(submit_text)
+                HtmlEscaped(submit_text)
             );
         }
         ComponentKindV2::Tabs => {
@@ -828,8 +828,8 @@ fn render_web_declarative_node_single(
                     let _ = write!(
                         out,
                         r#"<button type="button" role="tab" class="cui-tab cui-touch-target v2-touch-44" data-tab-id="{}" data-v2-surface-id="{surf_attr}" data-v2-extension-id="{ext_attr}" data-ext-id="{ext_attr}" data-v2-ext="{ext_attr}"{action_id_attr}{msg_attr}{scope_key_attr}>{}</button>"#,
-                        escape_html(tid),
-                        escape_html(lbl)
+                        HtmlEscaped(tid),
+                        HtmlEscaped(lbl)
                     );
                 }
             }
@@ -853,8 +853,8 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<div class="cui-error" role="alert" data-node-id="{id_attr}"><strong>{}</strong><span>{}</span></div>"#,
-                escape_html(title),
-                escape_html(msg)
+                HtmlEscaped(title),
+                HtmlEscaped(msg)
             );
         }
         ComponentKindV2::Metric => {
@@ -865,17 +865,17 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<div class="cui-metric" role="group" aria-label="{}" data-node-id="{id_attr}"><span class="cui-metric-label">{}</span><strong class="cui-metric-value">{}{}</strong>"#,
-                escape_html(label),
-                escape_html(label),
-                escape_html(&value),
-                escape_html(unit)
+                HtmlEscaped(label),
+                HtmlEscaped(label),
+                HtmlEscaped(&value),
+                HtmlEscaped(unit)
             );
             if !delta.is_empty() {
                 let tone = v2_sanitize_class(v2_prop_str(props, "deltaTone"), "neutral");
                 let _ = write!(
                     out,
                     r#"<span class="cui-metric-delta cui-tone-{tone}">{}</span>"#,
-                    escape_html(delta)
+                    HtmlEscaped(delta)
                 );
             }
             out.push_str("</div>");
@@ -892,14 +892,14 @@ fn render_web_declarative_node_single(
                 let _ = write!(
                     out,
                     r#"<strong class="cui-callout-title">{}</strong>"#,
-                    escape_html(title)
+                    HtmlEscaped(title)
                 );
             }
             if !msg.is_empty() {
                 let _ = write!(
                     out,
                     r#"<p class="cui-callout-message">{}</p>"#,
-                    escape_html(&msg)
+                    HtmlEscaped(&msg)
                 );
             }
             render_web_declarative_children(
@@ -934,8 +934,8 @@ fn render_web_declarative_node_single(
                     let _ = write!(
                         out,
                         "<dt>{}</dt><dd>{}</dd>",
-                        escape_html(k),
-                        escape_html(&v)
+                        HtmlEscaped(k),
+                        HtmlEscaped(&v)
                     );
                 }
             }
@@ -958,7 +958,7 @@ fn render_web_declarative_node_single(
                     let _ = write!(
                         out,
                         r#"<details class="cui-accordion-section"><summary class="cui-touch-target v2-touch-44">{}</summary></details>"#,
-                        escape_html(title)
+                        HtmlEscaped(title)
                     );
                 }
             }
@@ -993,7 +993,7 @@ fn render_web_declarative_node_single(
                     let _ = write!(
                         out,
                         r#"<li role="listitem">{}</li>"#,
-                        escape_html(&v2_val_to_string(item))
+                        HtmlEscaped(&v2_val_to_string(item))
                     );
                 }
             }
@@ -1021,7 +1021,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<label class="cui-slider cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-node-id="{id_attr}"><span>{}</span><input type="range" name="{field_attr}" min="{min}" max="{max}" step="{step}" value="{val}" {common_ctrl_attrs} /></label>"#,
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::NumberInput => {
@@ -1032,7 +1032,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<label class="cui-number-input cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-node-id="{id_attr}"><span>{}</span><input type="number" name="{field_attr}" value="{val}" {common_ctrl_attrs} /></label>"#,
-                escape_html(label)
+                HtmlEscaped(label)
             );
         }
         ComponentKindV2::DateTimeInput => {
@@ -1043,8 +1043,8 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<label class="cui-datetime-input cui-touch-target v2-touch-44" data-node-id="{id_attr}" data-v2-node-id="{id_attr}"><span>{}</span><input type="datetime-local" name="{field_attr}" value="{}" {common_ctrl_attrs} /></label>"#,
-                escape_html(label),
-                escape_html(&val)
+                HtmlEscaped(label),
+                HtmlEscaped(&val)
             );
         }
         ComponentKindV2::ChoiceGroup => {
@@ -1055,7 +1055,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<fieldset class="cui-choice-group" data-node-id="{id_attr}" data-v2-node-id="{id_attr}"><legend>{}</legend>"#,
-                escape_html(label)
+                HtmlEscaped(label)
             );
             if let Some(opts) = props
                 .and_then(|p| p.get("options"))
@@ -1079,8 +1079,8 @@ fn render_web_declarative_node_single(
                     let _ = write!(
                         out,
                         r#"<label class="cui-choice cui-touch-target v2-touch-44"><input type="radio" name="{field_attr}" value="{}" {common_ctrl_attrs}{checked} /><span>{}</span></label>"#,
-                        escape_html(v),
-                        escape_html(l)
+                        HtmlEscaped(v),
+                        HtmlEscaped(l)
                     );
                 }
             }
@@ -1092,7 +1092,7 @@ fn render_web_declarative_node_single(
             let _ = write!(
                 out,
                 r#"<pre class="cui-codeblock" data-node-id="{id_attr}" data-language="{lang}"><code>{}</code></pre>"#,
-                escape_html(&code)
+                HtmlEscaped(&code)
             );
         }
     }
@@ -1115,7 +1115,7 @@ pub fn render_surface_v2_html_for_slot_scoped(
     let safe_surf = escape_html(&surface.surface_id);
     let safe_prov = escape_html(provenance_display_name);
     let msg_attr = message_id
-        .map(|m| format!(r#" data-v2-message-id="{}""#, escape_html(m)))
+        .map(|m| format!(r#" data-v2-message-id="{}""#, HtmlEscaped(m)))
         .unwrap_or_default();
 
     let inner = if surface_has_declarative_form_controls(surface) {
@@ -1130,19 +1130,22 @@ pub fn render_surface_v2_html_for_slot_scoped(
             .unwrap_or(serde_json::Value::Null);
         let mut budget = EvalBudget::default();
         let mut out = String::with_capacity(512);
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             r#"<section class="cui-surface cui-v2" role="region" data-surface-id="{safe_surf}" data-v2-surface-id="{safe_surf}" data-ext-id="{safe_ext}" data-v2-ext="{safe_ext}" data-v2-extension-id="{safe_ext}"{msg_attr}>"#
-        ));
+        );
         if slot == Some(SlotId::NotificationsItems) {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 r#"<div class="cui-provenance-chrome" role="note" data-ext-id="{safe_ext}" data-v2-ext="{safe_ext}">[Extension: {safe_prov}]</div>"#
-            ));
+            );
         }
         if let Some(title) = &surface.title {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 r#"<h3 class="cui-surface-title">{}</h3>"#,
-                escape_html(title)
-            ));
+                HtmlEscaped(title)
+            );
         }
         let rctx = WebDeclarativeRenderCtx {
             surface_id: &surface.surface_id,
@@ -1250,9 +1253,10 @@ pub fn render_slot_html(
         render_single_slot_html(slot_plan, &surfaces_by_key, &mut out);
     } else {
         let slot_name = escape_html(slot.as_str());
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="true" role="region" aria-label="Slot {slot_name}"></section>"#
-        ));
+        );
     }
     out
 }
@@ -1476,7 +1480,7 @@ pub fn render_trusted_confirm_modal_html_with_guard(
             r#"<div class="v2-confirm-side-effects" data-confirm-field="sideEffects"><h5>Side Effects</h5><ul>"#,
         );
         for se in &pv.side_effects {
-            side_effects_html.push_str(&format!("<li>{}</li>", escape_html(se)));
+            let _ = write!(side_effects_html, "<li>{}</li>", HtmlEscaped(se));
         }
         side_effects_html.push_str("</ul></div>");
     }
@@ -1487,12 +1491,13 @@ pub fn render_trusted_confirm_modal_html_with_guard(
             r#"<dl class="v2-confirm-structured-fields" data-confirm-field="structuredFields">"#,
         );
         for field in &pv.structured_fields {
-            structured_fields_html.push_str(&format!(
+            let _ = write!(
+                structured_fields_html,
                 r#"<dt>{}</dt><dd data-structured-label="{}">{}</dd>"#,
-                escape_html(&field.label),
-                escape_html(&field.label),
-                escape_html(&field.value)
-            ));
+                HtmlEscaped(&field.label),
+                HtmlEscaped(&field.label),
+                HtmlEscaped(&field.value)
+            );
         }
         structured_fields_html.push_str("</dl>");
     }
@@ -1500,7 +1505,7 @@ pub fn render_trusted_confirm_modal_html_with_guard(
     let err_html = p.error.as_deref().map_or_else(String::new, |e| {
         format!(
             r#"<p class="v2-confirm-error" role="alert">{}</p>"#,
-            escape_html(e)
+            HtmlEscaped(e)
         )
     });
     format!(
@@ -1567,9 +1572,10 @@ pub fn render_v2_unresolved_capability_recovery_html(
         let op_key = escape_html(&op.idempotency_key);
         let ext_id = escape_html(&exp.extension_id);
         let cap_id = escape_html(&exp.capability_id);
-        items_html.push_str(&format!(
+        let _ = write!(
+            items_html,
             r#"<li class="v2-recovery-item"><span>{ext_id} / {cap_id}</span> <button type="button" class="v2-btn v2-btn-primary v2-touch-44" data-v2-reconcile-capability-receipt="true" data-logical-op-id="{logical_id}" data-operation-key="{op_key}" data-extension-id="{ext_id}">Check Capability Receipt</button></li>"#
-        ));
+        );
     }
     format!(
         r#"<div class="v2-capability-recovery-banner" role="alert" data-protected-shell="true" data-v2-unresolved-count="{}"><p class="v2-recovery-title">Unresolved extension capability outcome — verify receipt before retrying:</p><ul class="v2-recovery-list">{items_html}</ul></div>"#,
@@ -1749,9 +1755,10 @@ fn render_single_slot_html(
     } else {
         "false"
     };
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         r#"<section class="v2-slot" data-slot="{slot_name}" data-standard-ui="{std_flag}" role="region" aria-label="Slot {slot_name}">"#
-    ));
+    );
 
     for contrib in &slot_plan.visible {
         if let Some(surf_id) = &contrib.surface_id
@@ -1767,23 +1774,26 @@ fn render_single_slot_html(
         } else {
             let ext = escape_html(&contrib.extension_id);
             let prov = escape_html(&contrib.provenance_display_name);
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 r#"<div class="v2-contrib-placeholder" data-v2-ext="{ext}">[Extension: {prov}]</div>"#
-            ));
+            );
         }
     }
 
     if !slot_plan.overflow.is_empty() {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             r#"<details class="v2-slot-overflow"><summary class="v2-touch-44">More ({})</summary><ul>"#,
             slot_plan.overflow.len()
-        ));
+        );
         for ov in &slot_plan.overflow {
             let ext = escape_html(&ov.extension_id);
             let prov = escape_html(&ov.provenance_display_name);
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 r#"<li class="v2-overflow-item v2-touch-44" data-v2-ext="{ext}">[Extension: {prov}]</li>"#
-            ));
+            );
         }
         out.push_str("</ul></details>");
     }
@@ -1847,28 +1857,32 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
         let safe_base = escape_html(base_id);
         let safe_base_sha =
             escape_html(state.expected_base_artifact_sha256.as_deref().unwrap_or(""));
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="patch" data-base-release="{safe_base}" data-base-sha="{safe_base_sha}"{busy_disabled}>CAS Patch</button>"#
-        ));
+        );
     }
     html.push_str("</div>");
 
     if let Some(pending) = &state.pending_operation {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="v2-studio-status v2-pending" data-v2-pending="true" role="status" aria-live="polite">Pending: {}...</div>"#,
-            escape_html(pending)
-        ));
+            HtmlEscaped(pending)
+        );
     } else if let Some(status) = &state.last_status {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="v2-studio-status" data-v2-pending="false" role="status" aria-live="polite">{}</div>"#,
-            escape_html(status)
-        ));
+            HtmlEscaped(status)
+        );
     }
     if let Some(err) = &state.last_error {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="v2-studio-error" role="alert">{}</div>"#,
-            escape_html(err)
-        ));
+            HtmlEscaped(err)
+        );
     }
 
     if !state.diff_lines.is_empty() {
@@ -1877,7 +1891,7 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
         );
         for line in &state.diff_lines {
             let safe = escape_html(line);
-            html.push_str(&format!(r#"<li><code>{safe}</code></li>"#));
+            let _ = write!(html, r#"<li><code>{safe}</code></li>"#);
         }
         html.push_str("</ul></div>");
     }
@@ -1888,9 +1902,10 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
             let sev = escape_html(&format!("{:?}", diag.severity));
             let code = escape_html(&diag.code);
             let msg = escape_html(&diag.message);
-            html.push_str(&format!(
+            let _ = write!(
+                html,
                 r#"<li class="v2-diag" data-severity="{sev}"><strong>{sev}</strong> [{code}] {msg}</li>"#
-            ));
+            );
         }
         html.push_str("</ul>");
     }
@@ -1905,9 +1920,10 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
             }
             Err(violation) => {
                 let safe_reason = escape_html(&format!("{violation}"));
-                html.push_str(&format!(
+                let _ = write!(
+                    html,
                     r#"<div class="v2-studio-preview v2-preview-blocked" role="alert">Preview blocked by CUI-T18 strict CSP policy: {safe_reason}</div>"#
-                ));
+                );
             }
         }
     }
@@ -1926,13 +1942,15 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
         };
     if !state.candidate_requested_capabilities.is_empty() {
         let caps_joined = escape_html(&state.candidate_requested_capabilities.join(", "));
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="v2-studio-caps" data-v2-requested-caps="{caps_joined}">Requested capabilities: <code>{caps_joined}</code></div>"#
-        ));
+        );
     }
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         r#"<div class="v2-studio-actions"><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="approve" data-release-id="{rel_id}" data-v2-approve-sha="{sha}"{disabled_attr}>Approve Digest</button><button type="button" class="v2-btn v2-touch-44" data-v2-studio-action="activate" data-release-id="{rel_id}" data-v2-approve-sha="{sha}"{activate_disabled}>Activate Release</button></div></section>"#
-    ));
+    );
     html
 }
 
@@ -1973,9 +1991,10 @@ pub fn render_extension_manager_html(state: &ExtensionManagerWebState) -> String
             "disabled"
         };
         let rel_attr = escape_html(inst.active_release_id.as_deref().unwrap_or(""));
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<li class="v2-installed-item" data-v2-ext="{ext}" data-release-id="{rel_attr}" data-status="{status}"><span>{ext} ({kind})</span><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="toggle" data-v2-ext="{ext}" data-release-id="{rel_attr}">Toggle</button><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="quarantine" data-v2-ext="{ext}" data-release-id="{rel_attr}">Quarantine</button><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="revoke" data-v2-ext="{ext}" data-release-id="{rel_attr}">Revoke</button></li>"#
-        ));
+        );
     }
     html.push_str("</ul>");
 
@@ -1985,10 +2004,11 @@ pub fn render_extension_manager_html(state: &ExtensionManagerWebState) -> String
         let ver = escape_html(&pkg.version);
         let vis = escape_html(&pkg.visibility);
         let pub_name = escape_html(&pkg.publisher);
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<li class="v2-marketplace-pkg" data-v2-ext="{ext}" data-visibility="{vis}"><span>{ext} v{ver} by {pub_name}</span><button type="button" class="v2-btn v2-touch-44" data-v2-mgr-action="install-pkg" data-pkg-id="{}">Install</button></li>"#,
-            escape_html(&pkg.id)
-        ));
+            HtmlEscaped(&pkg.id)
+        );
     }
     html.push_str("</ul></div></section>");
     html
@@ -2021,7 +2041,7 @@ pub fn render_safe_mode_bisect_html(state: &SafeModeBisectWebState) -> String {
     if state.bisect_active {
         html.push_str(r#"<div class="v2-bisect-panel" role="region" aria-label="Extension Bisect"><h4>Extension Bisect Active</h4><ul role="list">"#);
         for ext in &state.bisect_testing_extensions {
-            html.push_str(&format!(r#"<li>{}</li>"#, escape_html(ext)));
+            let _ = write!(html, r#"<li>{}</li>"#, HtmlEscaped(ext));
         }
         html.push_str(
             r#"</ul><div class="v2-bisect-controls"><button type="button" class="v2-btn v2-touch-44" data-v2-bisect-action="good">Mark Good</button><button type="button" class="v2-btn v2-touch-44" data-v2-bisect-action="bad">Mark Bad</button><button type="button" class="v2-btn v2-touch-44" data-v2-bisect-action="abort">Abort Bisect</button></div></div>"#,
@@ -2030,9 +2050,10 @@ pub fn render_safe_mode_bisect_html(state: &SafeModeBisectWebState) -> String {
 
     if let Some(culprit) = &state.bisect_culprit {
         let safe = escape_html(culprit);
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="v2-bisect-culprit" data-culprit="{safe}">Culprit isolated: <strong>{safe}</strong></div>"#
-        ));
+        );
     }
 
     html.push_str("</section>");
@@ -2303,9 +2324,10 @@ impl WebCustomizationV2Runtime {
             let label = escape_html(m.payload_label.as_deref().unwrap_or(&m.target_id));
             match m.op {
                 WebHostMutationOp::Insert => {
-                    inserts.push_str(&format!(
+                    let _ = write!(
+                        inserts,
                         r#"<div class="v2-host-mutation" data-v2-ext="{ext}" data-host-op="insert"><span class="v2-provenance-badge">[Extension: {ext}]</span><span>{label}</span></div>"#
-                    ));
+                    );
                     let mut_ms = (monotonic_now_ms() - mut_t0).max(0.0);
                     if let Some(existing) = per_ext_timings
                         .iter_mut()
@@ -2318,9 +2340,10 @@ impl WebCustomizationV2Runtime {
                     }
                 }
                 WebHostMutationOp::Append => {
-                    appends.push_str(&format!(
+                    let _ = write!(
+                        appends,
                         r#"<div class="v2-host-mutation" data-v2-ext="{ext}" data-host-op="append"><span class="v2-provenance-badge">[Extension: {ext}]</span><span>{label}</span></div>"#
-                    ));
+                    );
                     let mut_ms = (monotonic_now_ms() - mut_t0).max(0.0);
                     if let Some(existing) = per_ext_timings
                         .iter_mut()
@@ -2432,9 +2455,10 @@ impl WebCustomizationV2Runtime {
             let safe_ext = escape_html(ext_id);
             let safe_prov = escape_html(&contrib.provenance_display_name);
             if self.watchdog.is_extension_quarantined(ext_id) {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     r#"<div class="v2-quarantined-badge" data-v2-ext="{safe_ext}" data-watchdog-state="quarantined" role="status"><span>[Quarantined: {safe_prov}]</span><button type="button" class="v2-btn v2-touch-44" data-v2-watchdog-recover="{safe_ext}">Re-enable</button></div>"#
-                ));
+                );
                 continue;
             }
             if let Some(surf_id) = &contrib.surface_id
@@ -2470,32 +2494,36 @@ impl WebCustomizationV2Runtime {
                     let safe_mid = escape_html(&scope_key.message_id);
                     let safe_role = escape_html(role);
                     let safe_scope = escape_html(&scope_key.canonical_id());
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         r#"<div class="v2-msg-ext-item" data-v2-ext="{safe_ext}" data-v2-message-id="{safe_mid}" data-v2-message-role="{safe_role}" data-v2-scope-key="{safe_scope}">{rendered}</div>"#
-                    ));
+                    );
                 } else {
                     out.push_str(&rendered);
                 }
             } else {
                 let ext_t0 = monotonic_now_ms();
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     r#"<div class="v2-contrib-placeholder" data-v2-ext="{safe_ext}">[Extension: {safe_prov}]</div>"#
-                ));
+                );
                 let ext_html_ms = (monotonic_now_ms() - ext_t0).max(0.0);
                 per_ext_timings.push((ext_id.to_string(), ext_html_ms, 1, 0));
             }
         }
         if !slot_plan.overflow.is_empty() {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 r#"<details class="v2-slot-overflow"><summary class="v2-touch-44">More ({})</summary><ul>"#,
                 slot_plan.overflow.len()
-            ));
+            );
             for ov in &slot_plan.overflow {
                 let ext = escape_html(&ov.extension_id);
                 let prov = escape_html(&ov.provenance_display_name);
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     r#"<li class="v2-overflow-item v2-touch-44" data-v2-ext="{ext}">[Extension: {prov}]</li>"#
-                ));
+                );
             }
             out.push_str("</ul></details>");
         }
