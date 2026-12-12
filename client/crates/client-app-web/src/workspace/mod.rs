@@ -4,13 +4,15 @@
 //! Strictly CSP-compliant: zero inline `style="..."`, zero inline `<script>`, all dynamic text
 //! escaped via [`client_view_model::escape_html`].
 
+use client_view_model::markdown::HtmlEscaped;
+use std::fmt::Write as _;
 pub mod console;
 pub mod marketplace;
 pub mod multimodal;
 pub mod settings;
 
 use client_core::{ProductWorkspaceState, WorkspaceTab};
-use client_view_model::{PrivacyControlViewModel, PrivacyViewModelState, escape_html};
+use client_view_model::{PrivacyControlViewModel, PrivacyViewModelState};
 
 pub use console::{
     ALL_CONSOLE_SUBTABS, apply_console_subtab_payload, console_subtab_route,
@@ -74,7 +76,7 @@ pub fn render_workspace_hub_html_with_privacy(
     let safe_mode_banner = if ws.safe_start.safe_mode {
         format!(
             "<div class=\"v8-warning-banner\" role=\"status\">Safe-Start 有効 ({}) — 拡張テーマを分離し内蔵ダークテーマで起動中</div>",
-            escape_html(
+            HtmlEscaped(
                 ws.safe_start
                     .last_recovery_reason
                     .as_deref()
@@ -91,7 +93,7 @@ pub fn render_workspace_hub_html_with_privacy(
         .map(|msg| {
             format!(
                 "<div class=\"v8-status-banner\" role=\"status\" data-testid=\"workspace-feedback\">{}</div>",
-                escape_html(msg)
+                HtmlEscaped(msg)
             )
         })
         .unwrap_or_default();
@@ -102,7 +104,7 @@ pub fn render_workspace_hub_html_with_privacy(
         .map(|msg| {
             format!(
                 "<div class=\"v8-error-banner\" role=\"alert\" data-testid=\"workspace-error\">{}</div>",
-                escape_html(msg)
+                HtmlEscaped(msg)
             )
         })
         .unwrap_or_default();
@@ -113,11 +115,12 @@ pub fn render_workspace_hub_html_with_privacy(
         } else {
             let mut items = String::new();
             for (k, v) in &c.summary_rows {
-                items.push_str(&format!(
+                let _ = write!(
+                    items,
                     "<dt>{}</dt><dd>{}</dd>",
-                    escape_html(k),
-                    escape_html(v),
-                ));
+                    HtmlEscaped(k),
+                    HtmlEscaped(v),
+                );
             }
             format!("<dl class=\"v8-confirm-summary\">{items}</dl>")
         };
@@ -126,7 +129,7 @@ pub fn render_workspace_hub_html_with_privacy(
         } else {
             format!(
                 "<p class=\"v8-muted\" data-testid=\"confirm-payload-sha256\">Intent SHA-256: <code>{}</code></p>",
-                escape_html(&c.payload_sha256),
+                HtmlEscaped(&c.payload_sha256),
             )
         };
         format!(
@@ -140,8 +143,8 @@ pub fn render_workspace_hub_html_with_privacy(
                  <button type=\"button\" class=\"v8-btn\" data-ws-confirm-cancel=\"1\" data-testid=\"confirm-dialog-cancel\">キャンセル</button>\
                </div>\
              </div>",
-            title = escape_html(&c.title),
-            detail = escape_html(&c.detail),
+            title = HtmlEscaped(&c.title),
+            detail = HtmlEscaped(&c.detail),
         )
     } else {
         String::new()
@@ -156,13 +159,14 @@ pub fn render_workspace_hub_html_with_privacy(
     ] {
         let active = ws.active_tab == tab
             || (tab == WorkspaceTab::Marketplace && ws.active_tab == WorkspaceTab::Installed);
-        tabs_html.push_str(&format!(
+        let _ = write!(
+            tabs_html,
             "<button type=\"button\" role=\"tab\" tabindex=\"{}\" class=\"v8-tab-btn\" data-workspace-tab=\"{}\" aria-selected=\"{}\">{}</button>",
             if active { "0" } else { "-1" },
             tab.as_str(),
             if active { "true" } else { "false" },
-            escape_html(workspace_tab_label(tab)),
-        ));
+            HtmlEscaped(workspace_tab_label(tab)),
+        );
     }
 
     let body_html = match ws.active_tab {
@@ -194,7 +198,7 @@ pub fn render_workspace_hub_html_with_privacy(
            <div class=\"v8-workspace-content\">{body_html}</div>\
          </div>",
         ws.active_tab.as_str(),
-        escape_html(ws_name),
+        HtmlEscaped(ws_name),
     )
 }
 

@@ -557,31 +557,42 @@ pub(crate) fn scan_values_recursive(val: &Value, depth: usize) -> Result<(), Rej
             }
             Ok(())
         }
-        Value::Object(map) => {
-            for (k, v) in map {
-                if has_unsafe_control_char(k) {
-                    return Err(RejectError::new(
-                        RejectCode::UNSAFE_CONTROL_CHAR,
-                        "unsafe control or bidi character detected",
-                    ));
-                }
-                if k.len() > MAX_STRING_BYTES_UTF8 {
-                    return Err(RejectError::new(
-                        RejectCode::STRING_TOO_LARGE,
-                        format!("string exceeds {MAX_STRING_BYTES_UTF8} UTF-8 bytes"),
-                    ));
-                }
-                scan_values_recursive(v, depth + 1)?;
-            }
-            Ok(())
-        }
+        Value::Object(map) => scan_map_recursive(map, depth),
     }
+}
+
+pub(crate) fn scan_map_recursive(
+    map: &Map<String, Value>,
+    depth: usize,
+) -> Result<(), RejectError> {
+    if depth > 64 {
+        return Err(RejectError::new(
+            RejectCode::INVALID_JSON,
+            "object nesting exceeds safety depth",
+        ));
+    }
+    for (k, v) in map {
+        if has_unsafe_control_char(k) {
+            return Err(RejectError::new(
+                RejectCode::UNSAFE_CONTROL_CHAR,
+                "unsafe control or bidi character detected",
+            ));
+        }
+        if k.len() > MAX_STRING_BYTES_UTF8 {
+            return Err(RejectError::new(
+                RejectCode::STRING_TOO_LARGE,
+                format!("string exceeds {MAX_STRING_BYTES_UTF8} UTF-8 bytes"),
+            ));
+        }
+        scan_values_recursive(v, depth + 1)?;
+    }
+    Ok(())
 }
 
 fn validate_node_props(
     kind: ComponentKind,
     props_val: &Value,
-    action_ids: &HashSet<String>,
+    action_ids: &HashSet<&str>,
 ) -> Result<(), RejectError> {
     let props = props_val.as_object().ok_or_else(|| {
         RejectError::new(RejectCode::INVALID_PROPS, "node.props must be an object")
@@ -1456,8 +1467,7 @@ fn validate_node_props(
 pub(crate) fn validate_surface_map(
     obj: &Map<String, Value>,
 ) -> Result<CanonicalUiSurfaceV1, RejectError> {
-    let val_obj = Value::Object(obj.clone());
-    scan_values_recursive(&val_obj, 0)?;
+    scan_map_recursive(obj, 0)?;
 
     for fk in FORBIDDEN_AUTHORITY_KEYS {
         if obj.contains_key(*fk) {
@@ -1604,7 +1614,7 @@ pub(crate) fn validate_surface_map(
         ));
     }
 
-    let mut action_ids = HashSet::new();
+    let mut action_ids: HashSet<&str> = HashSet::with_capacity(actions_arr.len());
     let mut parsed_actions = Vec::with_capacity(actions_arr.len());
     for act_val in actions_arr {
         let act = act_val.as_object().ok_or_else(|| {
@@ -1640,18 +1650,20 @@ pub(crate) fn validate_surface_map(
                 ));
             }
         }
-        let aid = act
+        let aid_str = act
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| is_valid_identifier(s))
-            .ok_or_else(|| RejectError::new(RejectCode::INVALID_SURFACE_META, "invalid action id"))?
-            .to_string();
-        if !action_ids.insert(aid.clone()) {
+            .ok_or_else(|| {
+                RejectError::new(RejectCode::INVALID_SURFACE_META, "invalid action id")
+            })?;
+        if !action_ids.insert(aid_str) {
             return Err(RejectError::new(
                 RejectCode::INVALID_SURFACE_META,
-                format!("duplicate action id: {aid}"),
+                format!("duplicate action id: {aid_str}"),
             ));
         }
+        let aid = aid_str.to_string();
         let tool_key = if let Some(tk_val) = act.get("toolKey") {
             let tk = tk_val
                 .as_str()
@@ -1685,8 +1697,7 @@ pub(crate) fn validate_surface_map(
         });
     }
 
-    let mut node_map: HashMap<String, UiNodeV1> = HashMap::with_capacity(nodes_arr.len());
-    let mut node_order: Vec<String> = Vec::with_capacity(nodes_arr.len());
+    let mut node_index: HashMap<&str, usize> = HashMap::with_capacity(nodes_arr.len());
     let mut parsed_nodes: Vec<UiNodeV1> = Vec::with_capacity(nodes_arr.len());
 
     for node_val in nodes_arr {
@@ -1700,9 +1711,8 @@ pub(crate) fn validate_surface_map(
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| is_valid_identifier(s))
-            .ok_or_else(|| RejectError::new(RejectCode::INVALID_SURFACE_META, "invalid node id"))?
-            .to_string();
-        if node_map.contains_key(&nid) {
+            .ok_or_else(|| RejectError::new(RejectCode::INVALID_SURFACE_META, "invalid node id"))?;
+        if node_index.contains_key(nid) {
             return Err(RejectError::new(
                 RejectCode::DUPLICATE_NODE_ID,
                 format!("duplicate node id: {nid}"),
@@ -1793,46 +1803,47 @@ pub(crate) fn validate_surface_map(
             }
         }
 
-        let ui_node = UiNodeV1 {
-            id: nid.clone(),
+        let idx = parsed_nodes.len();
+        node_index.insert(nid, idx);
+        parsed_nodes.push(UiNodeV1 {
+            id: nid.to_string(),
             kind,
             children,
             props,
-        };
-        node_map.insert(nid.clone(), ui_node.clone());
-        node_order.push(nid);
-        parsed_nodes.push(ui_node);
+        });
     }
 
-    if !node_map.contains_key(&root) {
+    let Some(&root_idx) = node_index.get(root.as_str()) else {
         return Err(RejectError::new(
             RejectCode::MISSING_ROOT,
             format!("root node '{root}' not found in nodes"),
         ));
-    }
+    };
 
-    for nid in &node_order {
-        if let Some(children) = &node_map[nid].children {
+    for node in &parsed_nodes {
+        if let Some(children) = &node.children {
             for cid in children {
-                if !node_map.contains_key(cid) {
+                if !node_index.contains_key(cid.as_str()) {
                     return Err(RejectError::new(
                         RejectCode::DANGLING_NODE_REF,
-                        format!("dangling child ref '{cid}' on '{nid}'"),
+                        format!("dangling child ref '{cid}' on '{}'", node.id),
                     ));
                 }
             }
         }
     }
 
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
+    // 0 = unvisited, 1 = visiting, 2 = visited
+    let mut state = vec![0u8; parsed_nodes.len()];
+    let mut visited_count = 0usize;
 
     fn dfs(
-        nid: &str,
+        idx: usize,
         depth: usize,
-        node_map: &HashMap<String, UiNodeV1>,
-        visiting: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
+        parsed_nodes: &[UiNodeV1],
+        node_index: &HashMap<&str, usize>,
+        state: &mut [u8],
+        visited_count: &mut usize,
     ) -> Result<(), RejectError> {
         if depth > MAX_DEPTH {
             return Err(RejectError::new(
@@ -1840,43 +1851,59 @@ pub(crate) fn validate_surface_map(
                 format!("tree depth {depth} exceeds max {MAX_DEPTH}"),
             ));
         }
-        visiting.insert(nid.to_string());
-        if let Some(children) = &node_map[nid].children {
+        state[idx] = 1;
+        if let Some(children) = &parsed_nodes[idx].children {
             for cid in children {
-                if visiting.contains(cid.as_str()) {
+                let cidx = node_index[cid.as_str()];
+                if state[cidx] == 1 {
                     return Err(RejectError::new(
                         RejectCode::CYCLE_DETECTED,
                         format!("cycle detected at '{cid}'"),
                     ));
                 }
-                if visited.contains(cid.as_str()) {
+                if state[cidx] == 2 {
                     return Err(RejectError::new(
                         RejectCode::SHARED_PARENT_FORBIDDEN,
                         format!("shared parent detected for '{cid}'"),
                     ));
                 }
-                dfs(cid, depth + 1, node_map, visiting, visited)?;
+                dfs(
+                    cidx,
+                    depth + 1,
+                    parsed_nodes,
+                    node_index,
+                    state,
+                    visited_count,
+                )?;
             }
         }
-        visiting.remove(nid);
-        visited.insert(nid.to_string());
+        state[idx] = 2;
+        *visited_count += 1;
         Ok(())
     }
 
-    dfs(&root, 1, &node_map, &mut visiting, &mut visited)?;
+    dfs(
+        root_idx,
+        1,
+        &parsed_nodes,
+        &node_index,
+        &mut state,
+        &mut visited_count,
+    )?;
 
-    if visited.len() != node_map.len() {
-        for nid in &node_order {
-            if !visited.contains(nid.as_str()) {
-                if let Some(children) = &node_map[nid].children {
+    if visited_count != parsed_nodes.len() {
+        for (idx, node) in parsed_nodes.iter().enumerate() {
+            if state[idx] != 2 {
+                if let Some(children) = &node.children {
                     for cid in children {
-                        if visited.contains(cid.as_str()) {
+                        let cidx = node_index[cid.as_str()];
+                        if state[cidx] == 2 {
                             return Err(RejectError::new(
                                 RejectCode::SHARED_PARENT_FORBIDDEN,
                                 format!("shared parent detected for '{cid}'"),
                             ));
                         }
-                        if cid == nid {
+                        if cid == &node.id {
                             return Err(RejectError::new(
                                 RejectCode::CYCLE_DETECTED,
                                 format!("cycle detected at '{cid}'"),
@@ -1886,7 +1913,7 @@ pub(crate) fn validate_surface_map(
                 }
                 return Err(RejectError::new(
                     RejectCode::UNREACHABLE_NODE,
-                    format!("unreachable node '{nid}'"),
+                    format!("unreachable node '{}'", node.id),
                 ));
             }
         }
@@ -1957,8 +1984,7 @@ pub fn contrast_ratio(fg_hex: &str, bg_hex: &str) -> f64 {
 }
 
 pub(crate) fn validate_theme_map(obj: &Map<String, Value>) -> Result<ThemeManifestV1, RejectError> {
-    let val_obj = Value::Object(obj.clone());
-    scan_values_recursive(&val_obj, 0)?;
+    scan_map_recursive(obj, 0)?;
 
     let sv = obj.get("schemaVersion").and_then(is_strict_int);
     if sv != Some(SCHEMA_VERSION) {
@@ -2520,8 +2546,7 @@ pub fn validate_theme_value(val: &Value) -> ValidationResult<ThemeManifestV1> {
 pub(crate) fn validate_action_intent_map(
     obj: &Map<String, Value>,
 ) -> Result<ActionIntentV1, RejectError> {
-    let val_obj = Value::Object(obj.clone());
-    scan_values_recursive(&val_obj, 0)?;
+    scan_map_recursive(obj, 0)?;
 
     for fk in FORBIDDEN_AUTHORITY_KEYS {
         if obj.contains_key(*fk) {
@@ -2639,5 +2664,224 @@ pub fn validate_action_intent(intent: &ActionIntentV1) -> ValidationResult<Actio
     match serde_json::to_value(intent) {
         Ok(v) => validate_action_intent_value(&v),
         Err(e) => ValidationResult::err(RejectCode::INVALID_ACTION_INTENT, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod r2_perf_and_regression_tests {
+    use super::*;
+    use crate::v2::{CATALOG_ID_V2, validate_surface_v2};
+    use serde_json::json;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn sample_v1_surface_json(node_count: usize) -> Value {
+        let mut children = Vec::with_capacity(node_count.saturating_sub(1));
+        let mut nodes = Vec::with_capacity(node_count);
+        for i in 1..node_count {
+            let id = format!("n{i}");
+            children.push(Value::String(id.clone()));
+            nodes.push(json!({
+                "id": id,
+                "kind": if i % 3 == 0 { "Button" } else { "Text" },
+                "props": if i % 3 == 0 {
+                    json!({ "label": format!("Action {i}"), "actionId": "act_main" })
+                } else {
+                    json!({ "text": format!("日本語テキスト行 {i} — status ok") })
+                }
+            }));
+        }
+        nodes.insert(
+            0,
+            json!({
+                "id": "root",
+                "kind": "Column",
+                "props": { "gap": "sm" },
+                "children": children
+            }),
+        );
+        json!({
+            "schemaVersion": 1,
+            "catalog": "aiagent.basic.v1",
+            "surfaceId": "surf_r2_bench",
+            "revision": 1,
+            "root": "root",
+            "nodes": nodes,
+            "actions": [
+                { "id": "act_main", "kind": "ReadProjection", "label": "Submit" }
+            ],
+            "fallbackText": "fallback"
+        })
+    }
+
+    fn sample_v2_surface_json(node_count: usize) -> Value {
+        let mut children = Vec::with_capacity(node_count.saturating_sub(1));
+        let mut nodes = Vec::with_capacity(node_count);
+        for i in 1..node_count {
+            let id = format!("v2n{i}");
+            children.push(Value::String(id.clone()));
+            nodes.push(json!({
+                "id": id,
+                "kind": if i % 3 == 0 { "Button" } else { "Text" },
+                "props": if i % 3 == 0 {
+                    json!({ "label": format!("Run {i}"), "actionId": "act_v2" })
+                } else {
+                    json!({ "text": format!("Extension v2 node {i} (日本語)") })
+                }
+            }));
+        }
+        nodes.insert(
+            0,
+            json!({
+                "id": "root",
+                "kind": "Column",
+                "props": { "gap": "sm" },
+                "children": children
+            }),
+        );
+        json!({
+            "schemaVersion": 2,
+            "catalog": CATALOG_ID_V2,
+            "surfaceId": "surf_v2_r2_bench",
+            "revision": 1,
+            "root": "root",
+            "nodes": nodes,
+            "actions": [
+                { "id": "act_v2", "kind": "LocalSelect", "label": "Select" }
+            ],
+            "fallbackText": "fallback"
+        })
+    }
+
+    #[test]
+    fn r2_validator_graph_and_zero_clone_scan_regression() {
+        let v1_ok = validate_surface_value(&sample_v1_surface_json(40));
+        assert!(v1_ok.valid, "v1 valid surface failed: {:?}", v1_ok.message);
+        let v2_ok = validate_surface_v2(&sample_v2_surface_json(40));
+        assert!(v2_ok.valid, "v2 valid surface failed: {:?}", v2_ok.message);
+
+        // Cycle detection in v1 & v2.
+        let v1_cycle = json!({
+            "schemaVersion": 1,
+            "catalog": "aiagent.basic.v1",
+            "surfaceId": "s_cyc",
+            "revision": 1,
+            "root": "a",
+            "nodes": [
+                { "id": "a", "kind": "Column", "props": {}, "children": ["b"] },
+                { "id": "b", "kind": "Column", "props": {}, "children": ["a"] }
+            ],
+            "actions": [],
+            "fallbackText": "fb"
+        });
+        let r = validate_surface_value(&v1_cycle);
+        assert!(!r.valid);
+        assert_eq!(r.reject_code.unwrap(), RejectCode::CYCLE_DETECTED);
+
+        let v2_cycle = json!({
+            "schemaVersion": 2,
+            "catalog": CATALOG_ID_V2,
+            "surfaceId": "s_cyc_v2",
+            "revision": 1,
+            "root": "a",
+            "nodes": [
+                { "id": "a", "kind": "Column", "props": {}, "children": ["b"] },
+                { "id": "b", "kind": "Column", "props": {}, "children": ["a"] }
+            ],
+            "actions": [],
+            "fallbackText": "fb"
+        });
+        let r2 = validate_surface_v2(&v2_cycle);
+        assert!(!r2.valid);
+        assert_eq!(r2.reject_code.unwrap(), RejectCode::CYCLE_DETECTED);
+
+        // Shared parent (DAG) rejected as SHARED_PARENT_FORBIDDEN.
+        let v1_dag = json!({
+            "schemaVersion": 1,
+            "catalog": "aiagent.basic.v1",
+            "surfaceId": "s_dag",
+            "revision": 1,
+            "root": "root",
+            "nodes": [
+                { "id": "root", "kind": "Column", "props": {}, "children": ["c1", "c2"] },
+                { "id": "c1", "kind": "Column", "props": {}, "children": ["shared"] },
+                { "id": "c2", "kind": "Column", "props": {}, "children": ["shared"] },
+                { "id": "shared", "kind": "Text", "props": { "text": "x" } }
+            ],
+            "actions": [],
+            "fallbackText": "fb"
+        });
+        let r_dag = validate_surface_value(&v1_dag);
+        assert!(!r_dag.valid);
+        assert_eq!(
+            r_dag.reject_code.unwrap(),
+            RejectCode::SHARED_PARENT_FORBIDDEN
+        );
+
+        // Unreachable node rejected as UNREACHABLE_NODE.
+        let v1_orphan = json!({
+            "schemaVersion": 1,
+            "catalog": "aiagent.basic.v1",
+            "surfaceId": "s_orphan",
+            "revision": 1,
+            "root": "root",
+            "nodes": [
+                { "id": "root", "kind": "Text", "props": { "text": "ok" } },
+                { "id": "orphan", "kind": "Text", "props": { "text": "lost" } }
+            ],
+            "actions": [],
+            "fallbackText": "fb"
+        });
+        let r_orphan = validate_surface_value(&v1_orphan);
+        assert!(!r_orphan.valid);
+        assert_eq!(r_orphan.reject_code.unwrap(), RejectCode::UNREACHABLE_NODE);
+
+        // Unsafe bidi control char inside nested key rejected by zero-clone scan_map_recursive.
+        let mut v1_bidi = sample_v1_surface_json(3);
+        v1_bidi["nodes"][1]["props"]["bad\u{202E}key"] = json!("x");
+        let r_bidi = validate_surface_value(&v1_bidi);
+        assert!(!r_bidi.valid);
+        assert_eq!(r_bidi.reject_code.unwrap(), RejectCode::UNSAFE_CONTROL_CHAR);
+    }
+
+    #[test]
+    #[ignore = "Release micro-benchmark for v1/v2 surface & theme validators; run with: cargo test -p client-ui-model --release bench_validate_surface_v1_v2_and_theme -- --ignored --nocapture"]
+    fn bench_validate_surface_v1_v2_and_theme() {
+        let v1 = sample_v1_surface_json(40);
+        let v2 = sample_v2_surface_json(40);
+        let theme: Value = serde_json::from_str(r##"{"schemaVersion": 1, "id": "builtin.dark", "name": "Dark (V8 Default)", "base": "dark", "colors": {"background": "#25262c", "surface": "#202126", "elevated": "#2d2e36", "rail": "#17181c", "hover": "#ffffff08", "selected": "#383941", "border": "#ffffff0d", "text": "#e7e7eb", "muted": "#9b9da8", "accent": "#aaa8fa", "accentSolid": "#7773ce", "onAccent": "#ffffff", "success": "#80c9ab", "warning": "#e1ab69", "danger": "#ef9999", "info": "#82a7da", "focus": "#aaa8fa", "selection": "#7773ce4d"}, "radii": {"none": 0, "badge": 3, "indicator": 4, "control": 6, "chip": 7, "card": 8, "composer": 9, "glyph": 10, "spaceActive": 12, "dialog": 13, "avatar": 13, "threadAvatar": 9, "composerWelcome": 16, "spaceIdle": 18}, "spacing": {"xxs": 2, "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "xxl": 28}, "typography": {"fontFamily": "system-ui, -apple-system, 'Segoe UI', sans-serif", "baseFontSizePx": 14, "baseLineHeight": 1.65}, "density": "comfortable", "motion": {"reducedMotion": false, "transitionMs": 150, "toastDurationMs": 2400}, "opacity": {"surface": 1.0, "elevated": 1.0, "backdrop": 0.53, "disabled": 0.5}, "assetRefs": {}, "protectedShell": {"minTextContrastRatio": 4.5, "minFocusOutlineWidthPx": 2, "minProtectedButtonFontSizePx": 13, "minProtectedButtonOpacity": 1.0, "allowHideApprovalOrStop": false, "allowMutateLayoutShell": false}}"##).unwrap();
+
+        let measure = |name: &str, iters: usize, f: &dyn Fn()| {
+            for _ in 0..50 {
+                f();
+            }
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                f();
+                times.push(t0.elapsed().as_nanos() as u64);
+            }
+            times.sort_unstable();
+            let p50 = times[iters / 2] as f64 / 1000.0;
+            let p95 = times[(iters * 95) / 100] as f64 / 1000.0;
+            let p99 = times[(iters * 99) / 100] as f64 / 1000.0;
+            println!("{name}: iters={iters} P50={p50:.2}us P95={p95:.2}us P99={p99:.2}us");
+        };
+
+        measure("validate_surface_v1_40nodes", 2000, &|| {
+            let res = validate_surface_value(black_box(&v1));
+            assert!(res.valid);
+            black_box(res);
+        });
+        measure("validate_surface_v2_40nodes", 2000, &|| {
+            let res = validate_surface_v2(black_box(&v2));
+            assert!(res.valid);
+            black_box(res);
+        });
+        measure("validate_theme_value", 2000, &|| {
+            let res = validate_theme_value(black_box(&theme));
+            assert!(res.valid, "theme err: {:?}", res.message);
+            black_box(res);
+        });
     }
 }

@@ -1,7 +1,9 @@
 //! Marketplace Catalog, Skill Ingestion/Staging/Approval/Install, Installed Skills Lifecycle,
 //! and MCP Provider Management renderer & parsers.
 
+use client_view_model::markdown::HtmlEscaped;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use client_core::product_workspace::{
     InstalledSkillItem, MarketplaceCatalogItem, MarketplaceDetailSnapshot, McpProviderItem,
@@ -80,19 +82,20 @@ fn render_catalog_section(ws: &ProductWorkspaceState) -> String {
         rows.push_str("<li class=\"v8-muted\">カタログ項目がありません。検索または再読込を実行してください。</li>");
     } else {
         for item in &ws.marketplace_items {
-            rows.push_str(&format!(
+            let _ = write!(
+                rows,
                 "<li class=\"v8-mkt-row\" data-mkt-item-id=\"{id}\">\
                    <strong>{name}</strong> <span>({kind} / {source} / v{ver})</span> — {summary}\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mkt_detail\" data-target-id=\"{id}\">詳細</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mkt_stage_item\" data-target-id=\"{id}\">ステージ</button>\
                  </li>",
-                id = escape_html(&item.id),
-                name = escape_html(&item.name),
-                kind = escape_html(&item.kind),
-                source = escape_html(&item.source),
-                ver = escape_html(&item.version),
-                summary = escape_html(&item.summary),
-            ));
+                id = HtmlEscaped(&item.id),
+                name = HtmlEscaped(&item.name),
+                kind = HtmlEscaped(&item.kind),
+                source = HtmlEscaped(&item.source),
+                ver = HtmlEscaped(&item.version),
+                summary = HtmlEscaped(&item.summary),
+            );
         }
     }
 
@@ -104,7 +107,7 @@ fn render_catalog_section(ws: &ProductWorkspaceState) -> String {
              </div>",
             ws.marketplace_items.len(),
             ws.marketplace_total.max(ws.marketplace_items.len()),
-            escape_html(next_cur),
+            HtmlEscaped(next_cur),
         )
     } else {
         String::new()
@@ -126,13 +129,13 @@ fn render_catalog_section(ws: &ProductWorkspaceState) -> String {
                  <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mkt_close_detail\" data-target-id=\"{id}\">閉じる</button>\
                </div>\
              </div>",
-            id = escape_html(&det.id),
-            name = escape_html(&det.name),
-            ver = escape_html(&det.version),
-            summary = escape_html(&det.summary),
-            source = escape_html(&det.source),
-            kind = escape_html(&det.kind),
-            caps = escape_html(&caps),
+            id = HtmlEscaped(&det.id),
+            name = HtmlEscaped(&det.name),
+            ver = HtmlEscaped(&det.version),
+            summary = HtmlEscaped(&det.summary),
+            source = HtmlEscaped(&det.source),
+            kind = HtmlEscaped(&det.kind),
+            caps = HtmlEscaped(&caps),
         )
     } else {
         String::new()
@@ -160,7 +163,7 @@ fn render_catalog_section(ws: &ProductWorkspaceState) -> String {
            {pagination_html}\
            {detail_html}\
          </div>",
-        q = escape_html(&ws.marketplace_query),
+        q = HtmlEscaped(&ws.marketplace_query),
     )
 }
 
@@ -172,15 +175,15 @@ fn render_skill_ingest_section(ws: &ProductWorkspaceState) -> String {
         let err_line = job
             .error
             .as_deref()
-            .map(|e| format!("<p class=\"v8-error\">Error: {}</p>", escape_html(e)))
+            .map(|e| format!("<p class=\"v8-error\">Error: {}</p>", HtmlEscaped(e)))
             .unwrap_or_default();
         let release_actions = if !stage_id.is_empty() {
             format!(
                 "<button type=\"button\" class=\"v8-btn\" data-ws-action=\"skill_list_files\" data-target-id=\"{sid}\">ファイル一覧</button>\
                  <button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_approve\" data-target-id=\"{sid}\" data-confirm-title=\"スキル承認の確認\" data-confirm-detail=\"リリース {sid} を承認しますか？\">承認 (Approve)</button>\
                  <button type=\"button\" class=\"v8-btn\" data-ws-action=\"skill_install_release\" data-target-id=\"{sid}\" data-approval-id=\"{aid}\">インストール</button>",
-                sid = escape_html(stage_id),
-                aid = escape_html(approval_id),
+                sid = HtmlEscaped(stage_id),
+                aid = HtmlEscaped(approval_id),
             )
         } else {
             String::new()
@@ -195,10 +198,10 @@ fn render_skill_ingest_section(ws: &ProductWorkspaceState) -> String {
                  {release_actions}\
                </div>\
              </div>",
-            jid = escape_html(&job.job_id),
-            status = escape_html(&job.status),
-            src = escape_html(&job.source_type),
-            risk = escape_html(risk),
+            jid = HtmlEscaped(&job.job_id),
+            status = HtmlEscaped(&job.status),
+            src = HtmlEscaped(&job.source_type),
+            risk = HtmlEscaped(risk),
         )
     } else {
         String::new()
@@ -214,15 +217,16 @@ fn render_skill_ingest_section(ws: &ProductWorkspaceState) -> String {
             .unwrap_or("");
         let mut items = String::new();
         for f in &ws.staged_files {
-            items.push_str(&format!(
+            let _ = write!(
+                items,
                 "<li><code>{}</code> ({} B)\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"skill_preview_file\" data-target-id=\"{}\" data-extra=\"{}\">プレビュー</button>\
                  </li>",
-                escape_html(&f.path),
+                HtmlEscaped(&f.path),
                 f.size_bytes,
-                escape_html(release_id),
-                escape_html(&f.path),
-            ));
+                HtmlEscaped(release_id),
+                HtmlEscaped(&f.path),
+            );
         }
         format!("<h4>Staged Files</h4><ul class=\"v8-list\">{items}</ul>")
     };
@@ -233,9 +237,9 @@ fn render_skill_ingest_section(ws: &ProductWorkspaceState) -> String {
                <h4>File Preview: <code>{}</code> {}</h4>\
                <pre class=\"v8-code-preview\">{}</pre>\
              </div>",
-            escape_html(&prev.path),
+            HtmlEscaped(&prev.path),
             if prev.truncated { "(truncated)" } else { "" },
-            escape_html(&prev.content),
+            HtmlEscaped(&prev.content),
         )
     } else {
         String::new()
@@ -335,7 +339,7 @@ fn render_skill_update_picker(ws: &ProductWorkspaceState) -> String {
     let body_html = if candidates.is_empty() {
         format!(
             "<p class=\"v8-muted\">スキル <strong>{}</strong> に適用可能な別リリース（ステージ済みまたは履歴内）がありません。先に新しいリリースをステージしてください。</p>",
-            escape_html(&sk.name),
+            HtmlEscaped(&sk.name),
         )
     } else {
         let mut items = String::new();
@@ -350,19 +354,20 @@ fn render_skill_update_picker(ws: &ProductWorkspaceState) -> String {
             } else {
                 format!(
                     " | Digest: <code>{}</code>",
-                    escape_html(&truncate_digest(cand.content_digest)),
+                    HtmlEscaped(&truncate_digest(cand.content_digest)),
                 )
             };
-            items.push_str(&format!(
+            let _ = write!(
+                items,
                 "<li class=\"v8-skill-update-candidate\" data-release-id=\"{rel_id}\">\
                    <strong>v{ver}</strong> (<code>{rel_id}</code>){digest_html} | Risk: {risk} | Capabilities: {caps}\
                    <button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_update\" data-target-id=\"{escaped_inst_id}\" data-extra=\"{rel_id}\">このリリースへ更新</button>\
                  </li>",
-                rel_id = escape_html(cand.release_id),
-                ver = escape_html(cand.version),
-                risk = escape_html(&cand.risk_class),
-                caps = escape_html(&caps),
-            ));
+                rel_id = HtmlEscaped(cand.release_id),
+                ver = HtmlEscaped(cand.version),
+                risk = HtmlEscaped(&cand.risk_class),
+                caps = HtmlEscaped(&caps),
+            );
         }
         format!("<ul class=\"v8-list\">{items}</ul>")
     };
@@ -375,8 +380,8 @@ fn render_skill_update_picker(ws: &ProductWorkspaceState) -> String {
              <button type=\"button\" class=\"v8-btn\" data-ws-action=\"skill_close_update_picker\" data-target-id=\"{escaped_inst_id}\">閉じる</button>\
            </div>\
          </div>",
-        name = escape_html(&sk.name),
-        cur_ver = escape_html(&sk.version),
+        name = HtmlEscaped(&sk.name),
+        cur_ver = HtmlEscaped(&sk.version),
     )
 }
 
@@ -389,17 +394,18 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
             let toggle_btn = if sk.enabled {
                 format!(
                     "<button type=\"button\" class=\"v8-btn\" data-ws-action=\"skill_disable\" data-target-id=\"{id}\">無効化</button>",
-                    id = escape_html(&sk.id),
+                    id = HtmlEscaped(&sk.id),
                 )
             } else {
                 format!(
                     "<button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_enable\" data-target-id=\"{id}\" data-confirm-title=\"スキル有効化の確認\" data-confirm-detail=\"スキル {name} (rev {rev}) を承認して有効化しますか？\">有効化</button>",
-                    id = escape_html(&sk.id),
-                    name = escape_html(&sk.name),
+                    id = HtmlEscaped(&sk.id),
+                    name = HtmlEscaped(&sk.name),
                     rev = sk.record_version,
                 )
             };
-            rows.push_str(&format!(
+            let _ = write!(
+                rows,
                 "<li class=\"v8-skill-row\" data-skill-id=\"{id}\" data-record-version=\"{rev}\">\
                    <strong>{name}</strong> v{ver} [{status}] (rev {rev})\
                    {toggle_btn}\
@@ -408,12 +414,12 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
                    <button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_remove\" data-target-id=\"{id}\" data-confirm-title=\"スキル削除の確認\" data-confirm-detail=\"スキル {name} を削除しますか？\">削除</button>\
                    <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-confirm-kind=\"skill_revoke\" data-target-id=\"{id}\" data-confirm-title=\"スキル失効の確認\" data-confirm-detail=\"スキル {name} を即時失効させますか？\">失効 (Revoke)</button>\
                  </li>",
-                id = escape_html(&sk.id),
-                name = escape_html(&sk.name),
-                ver = escape_html(&sk.version),
-                status = escape_html(&sk.status),
+                id = HtmlEscaped(&sk.id),
+                name = HtmlEscaped(&sk.name),
+                ver = HtmlEscaped(&sk.version),
+                status = HtmlEscaped(&sk.status),
                 rev = sk.record_version,
-            ));
+            );
         }
     }
 
@@ -445,14 +451,14 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
                 let rel_html = if v.release_id.is_empty() {
                     String::new()
                 } else {
-                    format!(" (<code>{}</code>)", escape_html(&v.release_id))
+                    format!(" (<code>{}</code>)", HtmlEscaped(&v.release_id))
                 };
                 let digest_html = if v.content_digest.is_empty() {
                     String::new()
                 } else {
                     format!(
                         " Digest: <code>{}</code>",
-                        escape_html(&truncate_digest(&v.content_digest)),
+                        HtmlEscaped(&truncate_digest(&v.content_digest)),
                     )
                 };
                 let rollback_btn = if !is_active
@@ -461,23 +467,24 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
                 {
                     format!(
                         "<button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_rollback\" data-target-id=\"{}\" data-extra=\"{}\" data-confirm-title=\"ロールバック確認\" data-confirm-detail=\"バージョン {} へロールバックしますか？\">ロールバック</button>",
-                        escape_html(sid),
-                        escape_html(&v.release_id),
-                        escape_html(&v.version),
+                        HtmlEscaped(sid),
+                        HtmlEscaped(&v.release_id),
+                        HtmlEscaped(&v.version),
                     )
                 } else {
                     String::new()
                 };
-                vrows.push_str(&format!(
+                let _ = write!(
+                    vrows,
                     "<li>v{ver}{rel_html} [{status}]{active_badge}{digest_html} ({installed_at}){rollback_btn}</li>",
-                    ver = escape_html(&v.version),
-                    status = escape_html(&v.status),
-                    installed_at = escape_html(&v.installed_at),
-                ));
+                    ver = HtmlEscaped(&v.version),
+                    status = HtmlEscaped(&v.status),
+                    installed_at = HtmlEscaped(&v.installed_at),
+                );
             }
             format!(
                 "<div class=\"v8-detail-card\" id=\"v8-skill-history-card\"><h4>Version History ({})</h4><ul class=\"v8-list\">{vrows}</ul></div>",
-                escape_html(sid),
+                HtmlEscaped(sid),
             )
         }
     } else {
@@ -516,7 +523,7 @@ fn render_mcp_discovery_card(ws: &ProductWorkspaceState) -> String {
         } else {
             format!(
                 " | Schema: <code>{}</code>",
-                escape_html(&truncate_digest(&snap.schema_digest)),
+                HtmlEscaped(&truncate_digest(&snap.schema_digest)),
             )
         };
         let tools_html = if snap.tool_names.is_empty() {
@@ -524,18 +531,19 @@ fn render_mcp_discovery_card(ws: &ProductWorkspaceState) -> String {
         } else {
             snap.tool_names
                 .iter()
-                .map(|t| format!("<li><code>{}</code></li>", escape_html(t)))
+                .map(|t| format!("<li><code>{}</code></li>", HtmlEscaped(t)))
                 .collect::<Vec<_>>()
                 .join("")
         };
-        sections.push_str(&format!(
+        let _ = write!(
+            sections,
             "<div class=\"v8-mcp-discovery-entry\" data-mcp-id=\"{pid}\">\
                <p><strong>{pid}</strong> ({ep}){digest_html}{match_badge}</p>\
                <ul class=\"v8-list\">{tools_html}</ul>\
              </div>",
-            pid = escape_html(pid),
-            ep = escape_html(&snap.endpoint_url),
-        ));
+            pid = HtmlEscaped(pid),
+            ep = HtmlEscaped(&snap.endpoint_url),
+        );
     }
 
     if let Some(ref adhoc) = ws.mcp_adhoc_discovery {
@@ -544,7 +552,7 @@ fn render_mcp_discovery_card(ws: &ProductWorkspaceState) -> String {
         } else {
             format!(
                 " | Schema: <code>{}</code>",
-                escape_html(&truncate_digest(&adhoc.schema_digest)),
+                HtmlEscaped(&truncate_digest(&adhoc.schema_digest)),
             )
         };
         let tools_html = if adhoc.tool_names.is_empty() {
@@ -553,23 +561,24 @@ fn render_mcp_discovery_card(ws: &ProductWorkspaceState) -> String {
             adhoc
                 .tool_names
                 .iter()
-                .map(|t| format!("<li><code>{}</code></li>", escape_html(t)))
+                .map(|t| format!("<li><code>{}</code></li>", HtmlEscaped(t)))
                 .collect::<Vec<_>>()
                 .join("")
         };
-        sections.push_str(&format!(
+        let _ = write!(
+            sections,
             "<div class=\"v8-mcp-discovery-entry\" data-mcp-adhoc=\"1\">\
                <p><strong>Ad-hoc Discovery</strong> ({ep}){digest_html}</p>\
                <ul class=\"v8-list\">{tools_html}</ul>\
              </div>",
-            ep = escape_html(&adhoc.endpoint_url),
-        ));
+            ep = HtmlEscaped(&adhoc.endpoint_url),
+        );
     } else if has_adhoc_tools {
         let ep_html = ws
             .mcp_discovered_endpoint_url
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|ep| format!(" ({})", escape_html(ep)))
+            .map(|ep| format!(" ({})", HtmlEscaped(ep)))
             .unwrap_or_default();
         let digest_html = ws
             .mcp_discovered_schema_digest
@@ -578,22 +587,23 @@ fn render_mcp_discovery_card(ws: &ProductWorkspaceState) -> String {
             .map(|d| {
                 format!(
                     " | Schema: <code>{}</code>",
-                    escape_html(&truncate_digest(d))
+                    HtmlEscaped(&truncate_digest(d))
                 )
             })
             .unwrap_or_default();
         let tools_html = ws
             .mcp_discovered_tools
             .iter()
-            .map(|t| format!("<li><code>{}</code></li>", escape_html(t)))
+            .map(|t| format!("<li><code>{}</code></li>", HtmlEscaped(t)))
             .collect::<Vec<_>>()
             .join("");
-        sections.push_str(&format!(
+        let _ = write!(
+            sections,
             "<div class=\"v8-mcp-discovery-entry\" data-mcp-adhoc=\"1\">\
                <p><strong>Discovered MCP Tools</strong>{ep_html}{digest_html}</p>\
                <ul class=\"v8-list\">{tools_html}</ul>\
              </div>"
-        ));
+        );
     }
 
     format!(
@@ -646,7 +656,7 @@ fn render_mcp_upgrade_panel(ws: &ProductWorkspaceState) -> String {
         } else {
             format!(
                 "<p class=\"v8-muted\">Discovered Schema Digest: <code>{}</code></p>",
-                escape_html(&truncate_digest(&disc.schema_digest)),
+                HtmlEscaped(&truncate_digest(&disc.schema_digest)),
             )
         };
         format!(
@@ -654,8 +664,8 @@ fn render_mcp_upgrade_panel(ws: &ProductWorkspaceState) -> String {
                {digest_line}\
                <p>Added tools: <code>{added}</code> | Removed tools: <code>{removed}</code></p>\
              </div>",
-            added = escape_html(&added_text),
-            removed = escape_html(&removed_text),
+            added = HtmlEscaped(&added_text),
+            removed = HtmlEscaped(&removed_text),
         )
     } else {
         String::new()
@@ -673,8 +683,8 @@ fn render_mcp_upgrade_panel(ws: &ProductWorkspaceState) -> String {
            </form>\
            {diff_html}\
          </div>",
-        ep = escape_html(&draft.endpoint_url),
-        ver = escape_html(&draft.pinned_version),
+        ep = HtmlEscaped(&draft.endpoint_url),
+        ver = HtmlEscaped(&draft.pinned_version),
     )
 }
 
@@ -696,14 +706,14 @@ fn render_mcp_providers_section(ws: &ProductWorkspaceState) -> String {
             let ver_html = if p.pinned_version.is_empty() {
                 String::new()
             } else {
-                format!(" v{}", escape_html(&p.pinned_version))
+                format!(" v{}", HtmlEscaped(&p.pinned_version))
             };
             let manifest_html = if p.manifest_digest.is_empty() {
                 String::new()
             } else {
                 format!(
                     " Manifest: <code>{}</code>",
-                    escape_html(&truncate_digest(&p.manifest_digest)),
+                    HtmlEscaped(&truncate_digest(&p.manifest_digest)),
                 )
             };
             let schema_html = if p.schema_digest.is_empty() {
@@ -711,7 +721,7 @@ fn render_mcp_providers_section(ws: &ProductWorkspaceState) -> String {
             } else {
                 format!(
                     " Schema: <code>{}</code>",
-                    escape_html(&truncate_digest(&p.schema_digest)),
+                    HtmlEscaped(&truncate_digest(&p.schema_digest)),
                 )
             };
             let toggle_btn = if p.enabled {
@@ -723,7 +733,8 @@ fn render_mcp_providers_section(ws: &ProductWorkspaceState) -> String {
                     "<button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"mcp_enable\" data-target-id=\"{id}\" data-confirm-title=\"MCP有効化\" data-confirm-detail=\"プロバイダ {name} を有効化しますか？\">有効化</button>"
                 )
             };
-            rows.push_str(&format!(
+            let _ = write!(
+                rows,
                 "<li class=\"v8-mcp-row\" data-mcp-id=\"{id}\" data-record-version=\"{rev}\">\
                    <strong>{name}</strong>{ver_html} ({ep}) [{status}] (rev {rev}){manifest_html}{schema_html}\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mcp_verify\" data-target-id=\"{id}\">検証 (Discover)</button>\
@@ -735,7 +746,7 @@ fn render_mcp_providers_section(ws: &ProductWorkspaceState) -> String {
                    <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-confirm-kind=\"mcp_revoke\" data-target-id=\"{id}\" data-confirm-title=\"MCP失効\" data-confirm-detail=\"プロバイダ {name} を失効しますか？\">失効</button>\
                  </li>",
                 rev = p.record_version,
-            ));
+            );
         }
     }
 
@@ -749,7 +760,7 @@ fn render_mcp_providers_section(ws: &ProductWorkspaceState) -> String {
                <input id=\"v8-mcp-cred-secret\" type=\"password\" autocomplete=\"off\" placeholder=\"シークレット値 (送信後即消去)\" required />\
                <button type=\"submit\" class=\"v8-btn\">認証情報を登録 ({pid})</button>\
              </form>",
-            pid = escape_html(pid),
+            pid = HtmlEscaped(pid),
         )
     } else {
         String::new()
@@ -1159,5 +1170,92 @@ mod tests {
         assert!(html.contains("type=\"password\" autocomplete=\"off\""));
         assert!(!html.contains("style="));
         assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn marketplace_html_escaping_xss_and_unicode_regression() {
+        let mut ws = ProductWorkspaceState::default();
+        ws.marketplace_items.push(MarketplaceCatalogItem {
+            id: "cat\"'><script>".into(),
+            name: "日本語 & <script>alert(1)</script>".into(),
+            summary: "Desc \"quoted\" & <b>bold</b>".into(),
+            kind: "skill".into(),
+            source: "community".into(),
+            version: "1.0.0".into(),
+            owner_handle: "pub_<img src=x>".into(),
+            slug: "slug-1".into(),
+        });
+        let html = render_marketplace_tab_html(&ws);
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img src=x>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("日本語 &amp; "));
+    }
+
+    #[test]
+    #[ignore = "Release micro-benchmark for Web marketplace HTML rendering; run with: cargo test -p client-app-web --release bench_web_marketplace_html_render -- --ignored --nocapture"]
+    fn bench_web_marketplace_html_render() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut ws = ProductWorkspaceState::default();
+        for i in 0..50 {
+            ws.marketplace_items.push(MarketplaceCatalogItem {
+                id: format!("cat-{i}"),
+                name: format!("Skill Package #{i} (日本語)"),
+                summary: format!("Description for package {i} with safe & clean text"),
+                kind: "skill".into(),
+                source: "verified".into(),
+                version: "1.2.0".into(),
+                owner_handle: format!("publisher_{i}"),
+                slug: format!("skill-pkg-{i}"),
+            });
+        }
+        for i in 0..20 {
+            ws.installed_skills.push(InstalledSkillItem {
+                id: format!("skill-{i}"),
+                name: format!("Installed Skill {i}"),
+                version: "1.0.0".into(),
+                enabled: i % 2 == 0,
+                status: "active".into(),
+                release_id: format!("rel-{i}"),
+                record_version: 3,
+                ..Default::default()
+            });
+        }
+        for i in 0..10 {
+            ws.mcp_providers.push(McpProviderItem {
+                id: format!("mcp-{i}"),
+                provider_id: format!("mcp-{i}"),
+                name: format!("Provider {i}"),
+                endpoint: format!("https://mcp{i}.example.test/v1"),
+                enabled: i % 2 == 0,
+                approved: true,
+                status: "enabled".into(),
+                pinned_version: "1.0.0".into(),
+                record_version: 2,
+                manifest_digest: "sha256:1234567890abcdef1234567890".into(),
+                schema_digest: "sha256:fedcba0987654321fedcba0987".into(),
+                pinned_tools_json: r#"[{"name":"search_docs"}]"#.into(),
+            });
+        }
+
+        let iters = 1000usize;
+        for _ in 0..50 {
+            black_box(render_marketplace_tab_html(&ws));
+        }
+        let mut times = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            black_box(render_marketplace_tab_html(&ws));
+            times.push(t0.elapsed().as_nanos() as u64);
+        }
+        times.sort_unstable();
+        println!(
+            "web_marketplace_html_50cat_20skills_10mcp: iters={iters} P50={:.2}us P95={:.2}us P99={:.2}us",
+            times[iters / 2] as f64 / 1000.0,
+            times[(iters * 95) / 100] as f64 / 1000.0,
+            times[(iters * 99) / 100] as f64 / 1000.0
+        );
     }
 }

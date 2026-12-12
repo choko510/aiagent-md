@@ -4,6 +4,7 @@ use client_render_egui::to_color32;
 use client_theme::ThemeSnapshot;
 use client_transport::{ActivityResponseDto, StudioStateDto};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke};
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone)]
 pub enum NavUiIntent {
@@ -182,6 +183,9 @@ pub fn render_left_navigation_sidebar(
         .id_salt("nav_sidebar_scroll")
         .max_height(ui.available_height() - 95.0)
         .show(ui, |ui| {
+            // Single reusable scratch buffer for sidebar row labels & AccessKit names.
+            let mut label_buf = String::with_capacity(64);
+
             ui.label(
                 RichText::new("Personal Chats")
                     .size(12.0)
@@ -196,14 +200,14 @@ pub fn render_left_navigation_sidebar(
                     &core.navigation.section,
                     PrimarySection::PersonalChat { chat_id, .. } if chat_id == &chat.chat_id
                 );
-                let prefix = if chat.pinned { "📌 " } else { "💬 " };
-                let resp = ui.selectable_label(selected, format!("{prefix}{}", chat.title));
-                attach_accesskit_label(
-                    &resp,
-                    egui::Role::ListItem,
-                    true,
-                    &format!("Chat {}", chat.title),
-                );
+                label_buf.clear();
+                label_buf.push_str(if chat.pinned { "📌 " } else { "💬 " });
+                label_buf.push_str(&chat.title);
+                let resp = ui.selectable_label(selected, label_buf.as_str());
+                label_buf.clear();
+                label_buf.push_str("Chat ");
+                label_buf.push_str(&chat.title);
+                attach_accesskit_label(&resp, egui::Role::ListItem, true, &label_buf);
                 if resp.clicked() {
                     intents.push(NavUiIntent::SwitchCenterToMessages);
                     intents.push(NavUiIntent::CoreAction(Action::SelectPersonalChat {
@@ -228,14 +232,14 @@ pub fn render_left_navigation_sidebar(
                     &core.navigation.section,
                     PrimarySection::Space { space_id, .. } if space_id == &sp.space_id
                 );
-                let prefix = if sp.pinned { "📌 " } else { "📁 " };
-                let resp = ui.selectable_label(selected, format!("{prefix}{}", sp.name));
-                attach_accesskit_label(
-                    &resp,
-                    egui::Role::ListItem,
-                    true,
-                    &format!("Space {}", sp.name),
-                );
+                label_buf.clear();
+                label_buf.push_str(if sp.pinned { "📌 " } else { "📁 " });
+                label_buf.push_str(&sp.name);
+                let resp = ui.selectable_label(selected, label_buf.as_str());
+                label_buf.clear();
+                label_buf.push_str("Space ");
+                label_buf.push_str(&sp.name);
+                attach_accesskit_label(&resp, egui::Role::ListItem, true, &label_buf);
                 if resp.clicked() {
                     intents.push(NavUiIntent::SwitchCenterToMessages);
                     intents.push(NavUiIntent::CoreAction(Action::SelectSpace {
@@ -263,9 +267,9 @@ pub fn render_left_navigation_sidebar(
             }
 
             // Discord-style channel list for the active space
-            let active_space_id = match &core.navigation.section {
-                PrimarySection::Space { space_id, .. } => Some(space_id.clone()),
-                _ => core.navigation.spaces.first().map(|s| s.space_id.clone()),
+            let active_space_id: Option<&str> = match &core.navigation.section {
+                PrimarySection::Space { space_id, .. } => Some(space_id.as_str()),
+                _ => core.navigation.spaces.first().map(|s| s.space_id.as_str()),
             };
             if let Some(space_id) = active_space_id {
                 ui.add_space(6.0);
@@ -275,31 +279,31 @@ pub fn render_left_navigation_sidebar(
                         .strong()
                         .color(to_color32(pal.muted)),
                 );
-                if let Some(channels) = core.navigation.channels_by_space.get(&space_id) {
+                if let Some(channels) = core.navigation.channels_by_space.get(space_id) {
                     for ch in channels {
                         if ch.archived && !drafts.show_archived {
                             continue;
                         }
                         let selected =
                             core.chat.channel_id.as_deref() == Some(ch.channel_id.as_str());
-                        let badge = if ch.unread_count > 0 {
-                            format!(" ({})", ch.unread_count)
-                        } else {
-                            String::new()
-                        };
-                        let pin = if ch.pinned { "📌 " } else { "" };
-                        let resp =
-                            ui.selectable_label(selected, format!("{pin}# {}{badge}", ch.name));
-                        attach_accesskit_label(
-                            &resp,
-                            egui::Role::ListItem,
-                            true,
-                            &format!("Channel {}", ch.name),
-                        );
+                        label_buf.clear();
+                        if ch.pinned {
+                            label_buf.push_str("📌 ");
+                        }
+                        label_buf.push_str("# ");
+                        label_buf.push_str(&ch.name);
+                        if ch.unread_count > 0 {
+                            let _ = write!(label_buf, " ({})", ch.unread_count);
+                        }
+                        let resp = ui.selectable_label(selected, label_buf.as_str());
+                        label_buf.clear();
+                        label_buf.push_str("Channel ");
+                        label_buf.push_str(&ch.name);
+                        attach_accesskit_label(&resp, egui::Role::ListItem, true, &label_buf);
                         if resp.clicked() {
                             intents.push(NavUiIntent::SwitchCenterToMessages);
                             intents.push(NavUiIntent::CoreAction(Action::SelectChannel {
-                                space_id: space_id.clone(),
+                                space_id: space_id.to_string(),
                                 channel_id: ch.channel_id.clone(),
                             }));
                         }
@@ -316,7 +320,7 @@ pub fn render_left_navigation_sidebar(
                             && !drafts.new_channel_name.trim().is_empty()
                         {
                             intents.push(NavUiIntent::CreateChannel {
-                                space_id,
+                                space_id: space_id.to_string(),
                                 name: drafts.new_channel_name.trim().to_string(),
                             });
                             drafts.new_channel_name.clear();

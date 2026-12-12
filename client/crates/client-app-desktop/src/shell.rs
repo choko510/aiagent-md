@@ -874,7 +874,10 @@ pub fn render_desktop_slot_with_scope(
         .iter()
         .filter(|m| {
             !is_protected_desktop_anchor(&m.target_anchor)
-                && (m.target_anchor == anchor || m.target_anchor.starts_with(&format!("{anchor}.")))
+                && (m.target_anchor == anchor
+                    || m.target_anchor
+                        .strip_prefix(anchor)
+                        .is_some_and(|rest| rest.starts_with('.')))
         })
         .cloned()
         .collect();
