@@ -72,6 +72,57 @@ def _resolve_subject_id(scope: Any, subject_type: str, explicit_subject_id: str 
     return str(scope.user_id)
 
 
+
+_PRIVACY_ADMIN_ROLES = frozenset({"admin", "owner", "compliance", "system"})
+
+
+def _is_privacy_admin(db: Any, scope: Any) -> bool:
+    role = str(getattr(scope, "role_code", "") or getattr(scope, "role", "") or "").strip().lower()
+    if role in _PRIVACY_ADMIN_ROLES:
+        return True
+    scopes = getattr(scope, "scopes", ()) or ()
+    if any(str(sc).strip().lower() in ("privacy:admin", "admin", "*") for sc in scopes):
+        return True
+    if db is not None and hasattr(db, "tx"):
+        with db.tx(tenant=str(scope.tenant_id)) as conn:
+            row = conn.execute(
+                """
+                SELECT role_code
+                FROM agent.tenant_memberships
+                WHERE tenant_id = %s AND user_id = %s AND disabled_at IS NULL
+                """,
+                (str(scope.tenant_id), str(scope.user_id)),
+            ).fetchone()
+            if row is not None and str(row["role_code"]).strip().lower() in _PRIVACY_ADMIN_ROLES:
+                return True
+    return False
+
+
+def _require_privacy_auth(
+    db: Any,
+    scope: Any,
+    *,
+    subject_type: str | None = None,
+    subject_id: str | None = None,
+    admin_only: bool = False,
+) -> None:
+    if _is_privacy_admin(db, scope):
+        return
+    if admin_only:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "PRIVACY_ADMIN_REQUIRED", "message": "Admin or compliance role required"},
+        )
+    if subject_type != "user" or str(subject_id) != str(scope.user_id):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "PRIVACY_SUBJECT_FORBIDDEN",
+                "message": "Non-admin callers may only access their own user privacy lifecycle",
+            },
+        )
+
+
 def build_privacy_router(
     get_db: Callable[[], Any],
     auth_scope: Callable[..., Any],
@@ -93,9 +144,11 @@ def build_privacy_router(
     @router.get("/inventory")
     def get_inventory(s: S) -> dict[str, Any]:
         svc = _service()
+        inv = svc.get_inventory()
         return {
             "tenantId": str(s.tenant_id),
-            "inventory": svc.get_inventory(),
+            "inventory": inv,
+            "categories": inv,
         }
 
     # ------------------------------------------------------------------
@@ -136,14 +189,19 @@ def build_privacy_router(
     ) -> dict[str, Any]:
         req = body or _SubjectRequest()
         subject_id = _resolve_subject_id(s, req.subject_type, req.subject_id)
+        _require_privacy_auth(get_db(), s, subject_type=req.subject_type, subject_id=subject_id)
         svc = _service()
         try:
-            return svc.create_dsar_export(
+            res = svc.create_dsar_export(
                 str(s.tenant_id),
                 req.subject_type,
                 subject_id,
                 str(s.user_id),
             )
+            res.setdefault("status", "completed")
+            res.setdefault("subjectType", req.subject_type)
+            res.setdefault("subjectId", subject_id)
+            return res
         except PrivacyError as exc:
             raise _http_error(exc) from exc
 
@@ -158,15 +216,22 @@ def build_privacy_router(
     ) -> dict[str, Any]:
         req = body or _SubjectRequest()
         subject_id = _resolve_subject_id(s, req.subject_type, req.subject_id)
+        _require_privacy_auth(get_db(), s, subject_type=req.subject_type, subject_id=subject_id)
         svc = _service()
         try:
-            return svc.preview_erasure(
+            res = svc.preview_erasure(
                 str(s.tenant_id),
                 req.subject_type,
                 subject_id,
                 str(s.user_id),
                 blob_root=blob_root,
             )
+            preview = res.get("preview") or {}
+            res.setdefault("subjectType", req.subject_type)
+            res.setdefault("subjectId", subject_id)
+            res.setdefault("blockingHoldIds", [h["id"] for h in (res.get("activeLegalHolds") or []) if "id" in h])
+            res.setdefault("estimatedCounts", preview.get("tableCounts") or {})
+            return res
         except PrivacyError as exc:
             raise _http_error(exc) from exc
 
@@ -212,6 +277,7 @@ def build_privacy_router(
         s: S,
     ) -> dict[str, Any]:
         subject_id = _resolve_subject_id(s, body.subject_type, body.subject_id)
+        _require_privacy_auth(get_db(), s, admin_only=True)
         svc = _service()
         try:
             hold = svc.place_legal_hold(
@@ -224,11 +290,12 @@ def build_privacy_router(
             )
         except PrivacyError as exc:
             raise _http_error(exc) from exc
-        return {"legalHold": hold}
+        return {**hold, "legalHold": hold}
 
     @router.post("/legal-holds/{hold_id}/release")
     def release_legal_hold(hold_id: str, s: S) -> dict[str, Any]:
         svc = _service()
+        _require_privacy_auth(get_db(), s, admin_only=True)
         try:
             hold = svc.release_legal_hold(str(s.tenant_id), hold_id, str(s.user_id))
         except PrivacyError as exc:
@@ -254,6 +321,7 @@ def build_privacy_router(
         s: S,
     ) -> dict[str, Any]:
         svc = _service()
+        _require_privacy_auth(get_db(), s, admin_only=True)
         try:
             policy = svc.upsert_retention_policy(
                 str(s.tenant_id),
@@ -264,7 +332,7 @@ def build_privacy_router(
             )
         except PrivacyError as exc:
             raise _http_error(exc) from exc
-        return {"retentionPolicy": policy}
+        return {**policy, "retentionPolicy": policy}
 
     @router.post("/retention-gc/run")
     def run_retention_gc(
@@ -272,6 +340,7 @@ def build_privacy_router(
         body: _RunRetentionGcRequest | None = None,
     ) -> JSONResponse:
         req = body or _RunRetentionGcRequest()
+        _require_privacy_auth(get_db(), s, admin_only=True)
         svc = _service()
         try:
             result = svc.run_retention_gc(

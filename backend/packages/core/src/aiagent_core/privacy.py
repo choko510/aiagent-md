@@ -650,10 +650,18 @@ class PrivacyService:
               AND (
                   (subject_type = 'tenant' AND subject_id = %s)
                   OR (subject_type = %s AND subject_id = %s)
+                  OR (
+                      %s = 'user'
+                      AND subject_type = 'workspace'
+                      AND subject_id IN (
+                          SELECT id FROM agent.workspaces
+                          WHERE tenant_id = %s AND owner_user_id = %s
+                      )
+                  )
               )
             ORDER BY placed_at ASC
             """,
-            (tenant_id, tenant_id, subject_type, subject_id),
+            (tenant_id, tenant_id, subject_type, subject_id, subject_type, tenant_id, subject_id),
         ).fetchall()
         return [_serialize_hold(r) for r in rows]
 
@@ -1457,17 +1465,18 @@ class PrivacyService:
                 )
                 deleted_counts["memory_records"] += max(0, cur_mem.rowcount)
 
-            # 4. Delete matching blob files under blob_root (if provided)
-            deleted_blobs: list[str] = []
+            # 4. Collect matching blob files to unlink strictly AFTER PG commit (K2-REV-004)
+            pending_blobs: list[tuple[Path, str]] = []
             if blob_root is not None:
                 resolved_root = blob_root.resolve()
                 for blob_path in _discover_subject_blobs(blob_root, tid, stype, sid, storage_keys):
                     try:
                         rel = blob_path.relative_to(resolved_root).as_posix()
-                        blob_path.unlink(missing_ok=True)
-                        deleted_blobs.append(rel)
-                    except OSError:
+                        pending_blobs.append((blob_path, rel))
+                    except ValueError:
                         continue
+            deleted_blobs: list[str] = []
+            failed_blobs: list[str] = []
 
             completed_at = datetime.now(UTC)
             receipt_core: dict[str, Any] = {
@@ -1503,14 +1512,46 @@ class PrivacyService:
             assert updated is not None
             job_dict = _serialize_job(updated)
 
+        # Post-commit blob unlink so DB rollback can never cause irreversible blob loss (K2-REV-004)
+        if pending_blobs:
+            for blob_path, rel in pending_blobs:
+                try:
+                    blob_path.unlink(missing_ok=True)
+                    deleted_blobs.append(rel)
+                except OSError:
+                    failed_blobs.append(rel)
+            receipt["deletedBlobs"] = deleted_blobs
+            receipt["failedBlobs"] = failed_blobs
+            receipt_core["deletedBlobs"] = deleted_blobs
+            receipt_core["failedBlobs"] = failed_blobs
+            receipt_sha256 = sha256_bytes(_canonical_json(receipt_core).encode("utf-8"))
+            receipt["receiptSha256"] = receipt_sha256
+            with self._db.tx(tenant=tid) as conn:
+                updated_post = conn.execute(
+                    """
+                    UPDATE agent.privacy_jobs
+                    SET receipt_json = %s::jsonb
+                    WHERE tenant_id = %s AND id = %s
+                    RETURNING id, tenant_id, kind, subject_type, subject_id, status,
+                              preview_json, receipt_json, error_code, created_by,
+                              created_at, started_at, completed_at
+                    """,
+                    (json.dumps(receipt), tid, jid),
+                ).fetchone()
+                if updated_post is not None:
+                    job_dict = _serialize_job(updated_post)
+
         metrics.record_privacy_job("erasure", "completed")
         return {
             "jobId": jid,
             "status": "completed",
+            "subjectType": stype,
+            "subjectId": sid,
             "blockedByLegalHold": False,
             "activeLegalHolds": [],
             "deletedCounts": deleted_counts,
             "deletedBlobs": deleted_blobs,
+            "failedBlobs": failed_blobs,
             "receipt": receipt,
             "receiptSha256": receipt_sha256,
             "job": job_dict,
@@ -1836,6 +1877,7 @@ class PrivacyService:
                 ).fetchall()
 
                 deleted_counts: dict[str, int] = {}
+                skipped_retained_categories: list[str] = []
                 remaining = batch_limit
                 truncated = False
 
@@ -1997,6 +2039,8 @@ class PrivacyService:
                             cat_deleted += n_mem
                             remaining -= n_mem
 
+                    if category not in ("messages", "artifacts", "memories"):
+                        skipped_retained_categories.append(category)
                     deleted_counts[category] = cat_deleted
 
                 total_deleted = sum(deleted_counts.values())
@@ -2012,6 +2056,7 @@ class PrivacyService:
                     "batchLimit": batch_limit,
                     "truncatedByBatchLimit": truncated,
                     "deletedCounts": deleted_counts,
+                    "skippedRetainedCategories": skipped_retained_categories,
                     "totalDeleted": total_deleted,
                     "executedAt": effective_now.isoformat(),
                 }

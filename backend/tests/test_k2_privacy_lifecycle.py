@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 from aiagent_api.privacy_routes import build_privacy_router
 from aiagent_core import admin, metrics
@@ -632,6 +633,32 @@ def test_privacy_api_routes_auth_and_end_to_end(
     # Tenant B cannot fetch Tenant A's job
     assert client.get(f"/v1/privacy/jobs/{dsar_body['jobId']}", headers=headers_b).status_code == 404
     assert client.get(f"/v1/privacy/jobs/{dsar_body['jobId']}", headers=headers_a).status_code == 200
+
+    # Non-admin member is denied admin-only legal hold / retention / cross-subject privacy calls (K2-REV-002)
+    assert (
+        client.post(
+            "/v1/privacy/legal-holds",
+            headers=headers_a,
+            json={"subjectType": "user", "subjectId": ta["userId"], "reason": "Unauthorized hold"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/v1/privacy/dsar/export",
+            headers=headers_a,
+            json={"subjectType": "tenant", "subjectId": ta["tenantId"]},
+        ).status_code
+        == 403
+    )
+    assert client.post("/v1/privacy/retention-gc/run", headers=headers_a, json={}).status_code == 403
+
+    # Promote Tenant A caller to admin for legal hold / retention policy / retention GC e2e verification
+    with psycopg.connect(pg.owner, autocommit=True) as oconn:
+        oconn.execute(
+            "UPDATE agent.tenant_memberships SET role_code = 'admin' WHERE tenant_id = %s AND user_id = %s",
+            (ta["tenantId"], ta["userId"]),
+        )
 
     # Legal holds place -> list -> release
     r_hold = client.post(

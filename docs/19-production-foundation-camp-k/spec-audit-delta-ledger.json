@@ -1,0 +1,349 @@
+{
+  "campaign_id": "CAMP-K",
+  "round": "R15",
+  "generated_at_utc": "2026-12-12T02:30:00Z",
+  "audit_baseline_pr": 174,
+  "audit_baseline_commit": "8dacdc11a69049af098524333dccd3bba6a4b715",
+  "prior_main_commit_at_audit": "64cc9948cdb4f5ebab8084e2358809a7da663ceb",
+  "camp_k_base_main_commit": "93d55bbb11f8e5ab97ca509ba9e3a8d66e5cc7ff",
+  "k1_head_commit": "35b457f96cc95a3e0f4ca107c7d4d3984f657842",
+  "k2_head_commit": "264d51fc99badf6867713efaedf0fc7dc6fafe72",
+  "total_findings": 12,
+  "post_camp_k_status_counts": {
+    "CLOSED_IN_CODE_AND_TESTS": 6,
+    "CLOSED_WITH_RESIDUAL_EXTERNAL_GATE": 4,
+    "PARTIALLY_CLOSED_PENDING_OWNING_CAMPAIGNS": 1,
+    "IMPLEMENTED_PENDING_K2_REVIEW_REMEDIATION": 1
+  },
+  "findings": [
+    {
+      "finding_id": "SPEC-GAP-0007",
+      "severity": "P1",
+      "workstream": "K-WS4",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_WITH_RESIDUAL_EXTERNAL_GATE",
+      "commits": [
+        "5519402ae81481ad3f2370a2a628a07ad8a7357c",
+        "35b457f96cc95a3e0f4ca107c7d4d3984f657842"
+      ],
+      "files": [
+        "backend/packages/core/src/aiagent_core/telemetry.py",
+        "backend/packages/api/src/aiagent_api/app.py",
+        "backend/packages/core/src/aiagent_core/relay.py",
+        "backend/packages/runtime/src/aiagent_runtime/worker.py",
+        "docs/19-production-foundation-camp-k/observability-spec.md"
+      ],
+      "test_ids": [
+        "tests/test_r4_r5_observability.py::test_w3c_traceparent_parse_inject_and_validation",
+        "tests/test_r4_r5_observability.py::test_trace_roundtrip_api_outbox_relay_worker_gateway",
+        "tests/test_r4_r5_observability.py::test_redact_span_attributes_strips_secrets_prompts_and_pii",
+        "tests/test_r4_r5_observability.py::test_otlp_disabled_by_default_and_when_endpoint_missing",
+        "tests/test_r4_r5_observability.py::test_otlp_exporter_fail_open_and_non_blocking_on_unreachable_endpoint",
+        "tests/test_r4_r5_observability.py::test_otlp_exporter_sends_valid_json_to_mock_collector",
+        "tests/test_r4_r5_observability.py::test_bounded_span_queue_drops_overflow_without_blocking",
+        "tests/test_r4_r5_observability.py::test_k1_rev_003_non_ascii_tracestate_does_not_500"
+      ],
+      "summary": "Implemented W3C Trace Context propagation (API -> Outbox -> Relay -> Worker -> Gateway), span attribute secret/PII redaction, bounded non-blocking OTLP JSON/HTTP exporter, and K1-REV-001/003 fixes (configure_telemetry wired in install_observability; non-ASCII tracestate sanitization).",
+      "residual_external_gate": "PARKED_EXTERNAL: End-to-end ingestion verification against a live external OpenTelemetry Collector / Jaeger / Tempo deployment in production infrastructure."
+    },
+    {
+      "finding_id": "SPEC-GAP-0103",
+      "severity": "P2",
+      "workstream": "K-WS5",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_IN_CODE_AND_TESTS",
+      "commits": [
+        "53cc742221c2b1cbfad6d912f9b61b7b51cc768a"
+      ],
+      "files": [
+        "backend/packages/gateways/src/aiagent_gateways/model_gateway.py",
+        "backend/packages/gateways/src/aiagent_gateways/model_catalog.py",
+        "docs/19-production-foundation-camp-k/cost-guard-verification.md"
+      ],
+      "test_ids": [
+        "tests/test_r6_cost_guard.py::test_known_priced_model_observed_and_estimated_budget_enforcement",
+        "tests/test_r6_cost_guard.py::test_verified_free_local_and_fake_models_allowed_under_budget_cap",
+        "tests/test_r6_cost_guard.py::test_unknown_paid_model_blocked_fail_closed_under_budget_caps",
+        "tests/test_r6_cost_guard.py::test_unknown_paid_model_with_explicit_fallback_rate_uses_estimated",
+        "tests/test_r6_cost_guard.py::test_unknown_paid_model_without_budget_cap_tagged_unknown_never_zero",
+        "tests/test_r6_cost_guard.py::test_studio_complete_fail_closed_for_unknown_and_allows_verified_free",
+        "tests/test_r6_cost_guard.py::test_background_extraction_and_retrieve_memories_cost_guard"
+      ],
+      "summary": "Introduced PricingSource taxonomy (OBSERVED, ESTIMATED, UNKNOWN, VERIFIED_FREE) and fail-closed COST_UNKNOWN_MODEL_BLOCKED enforcement under budget caps across all 5 ModelGateway call sites while preserving verified-free local/fake models.",
+      "residual_external_gate": null
+    },
+    {
+      "finding_id": "SPEC-GAP-0104",
+      "severity": "P1",
+      "workstream": "K-WS4",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_WITH_RESIDUAL_EXTERNAL_GATE",
+      "commits": [
+        "5519402ae81481ad3f2370a2a628a07ad8a7357c",
+        "35b457f96cc95a3e0f4ca107c7d4d3984f657842"
+      ],
+      "files": [
+        "backend/packages/core/src/aiagent_core/metrics.py",
+        "backend/packages/core/src/aiagent_core/telemetry.py",
+        "backend/packages/core/src/aiagent_core/service.py",
+        "docs/19-production-foundation-camp-k/prometheus-metrics-catalog.md"
+      ],
+      "test_ids": [
+        "tests/test_r4_r5_observability.py::test_prometheus_format_and_core_metrics",
+        "tests/test_r4_r5_observability.py::test_cardinality_normalization_overflow_and_forbidden_labels",
+        "tests/test_r4_r5_observability.py::test_metrics_endpoint_auth_protection_in_production",
+        "tests/test_r4_r5_observability.py::test_middleware_never_leaks_path_ids_into_metrics",
+        "tests/test_r4_r5_observability.py::test_metrics_registry_thread_safety_under_concurrency",
+        "tests/test_r4_r5_observability.py::test_metrics_token_file_auth_in_production"
+      ],
+      "summary": "Added zero-dependency thread-safe Prometheus text exposition at /metrics with 9 core metrics, strict cardinality caps, forbidden-label rejection, path-ID normalization, and production bearer-token / 403 fail-closed authentication.",
+      "residual_external_gate": "PARKED_EXTERNAL: Live Prometheus scrape target configuration, Grafana dashboards, and alert rule firing tests in production environment. Note: 4 low-priority helper recorders (K1-REV-006) remain optional hot-path wiring follow-ups; record_privacy_job is wired in K2."
+    },
+    {
+      "finding_id": "SPEC-GAP-0105",
+      "severity": "P1",
+      "workstream": "K-WS7",
+      "phase": "K2",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_IN_CODE_AND_TESTS",
+      "commits": [
+        "a33a697b1e195dcdce36c828dd9b724548ebf413",
+        "00a71063e6eefc77ee64a6b0a2c6608f312dcfc4",
+        "264d51fc99badf6867713efaedf0fc7dc6fafe72"
+      ],
+      "files": [
+        "backend/migrations/0071_camp_k2_privacy_lifecycle.up.sql",
+        "backend/migrations/0071_camp_k2_privacy_lifecycle.down.sql",
+        "backend/packages/core/src/aiagent_core/migrate.py",
+        "backend/packages/core/src/aiagent_core/privacy.py",
+        "backend/packages/api/src/aiagent_api/privacy_routes.py",
+        "backend/packages/api/src/aiagent_api/app.py",
+        "client/crates/client-transport/src/privacy.rs",
+        "client/crates/client-transport/src/product_http.rs",
+        "client/crates/client-transport/src/routes.rs",
+        "client/crates/client-view-model/src/privacy.rs",
+        "docs/19-production-foundation-camp-k/privacy-data-inventory.json",
+        "docs/19-production-foundation-camp-k/k2-independent-review.json"
+      ],
+      "test_ids": [
+        "tests/test_k2_privacy_lifecycle.py::test_migration_0071_schema_and_rls_cross_tenant_isolation",
+        "tests/test_k2_privacy_lifecycle.py::test_privacy_data_inventory_and_secret_scrubbing",
+        "tests/test_k2_privacy_lifecycle.py::test_dsar_export_streams_real_pg_records_scrubs_secrets_and_isolates_tenants",
+        "tests/test_k2_privacy_lifecycle.py::test_erasure_workflow_legal_hold_token_validation_and_blob_deletion",
+        "tests/test_k2_privacy_lifecycle.py::test_retention_gc_respects_legal_holds_batch_limit_and_resource_governor",
+        "tests/test_k2_privacy_lifecycle.py::test_privacy_api_routes_auth_and_end_to_end",
+        "client-transport::privacy_transport_tests::erasure_preview_and_confirm_redact_confirm_token_in_debug",
+        "client-transport::privacy_transport_tests::privacy_dtos_roundtrip_camel_and_snake_case_payloads",
+        "client-transport::privacy_transport_tests::privacy_routes_match_v1_contract_and_reject_traversal",
+        "client-transport::privacy_transport_tests::product_client_executes_privacy_lifecycle_endpoints_and_fail_closes_invalid_writes",
+        "client-view-model::privacy_viewmodel_tests::erasure_preview_blocked_by_legal_hold_cannot_be_confirmed",
+        "client-view-model::privacy_viewmodel_tests::privacy_view_model_projects_jobs_active_holds_dsar_and_retention_updates",
+        "client-view-model::privacy_viewmodel_tests::two_step_erasure_forbids_one_click_confirm_and_requires_explicit_acknowledgment"
+      ],
+      "summary": "Implemented Migration 0071 (APP_SCHEMA_VERSION=71, FORCE RLS, least-privilege grants), 15-store Privacy Data Inventory, tenant-isolated secret-scrubbed DSAR export, two-step SHA-256 multi-store erasure with legal holds, bounded global retention GC with ResourceGovernor backpressure, /v1/privacy/* FastAPI routes, and additive Rust client transport/ViewModel crates. K2 independent review identified 2 P1 (K2-REV-001 DTO mismatch, K2-REV-002 caller-to-subject/admin RBAC) and 3 P2 defects requiring remediation before opening K2 Draft PR.",
+      "residual_external_gate": "Internal K2 review remediation (K2-REV-001..005) before K2 Draft PR; PARKED_EXTERNAL: scheduled cron/K8s CronJob orchestration for automated periodic retention GC and external legal-counsel sign-off on retention periods."
+    },
+    {
+      "finding_id": "SPEC-GAP-0106",
+      "severity": "P1",
+      "workstream": "K-WS3",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_IN_CODE_AND_TESTS",
+      "commits": [
+        "5a1e4a81df8e68597c5037665282b1dfaf24f0cc",
+        "5f1019d33453e3e2529c0466992a7ed9fcb14040"
+      ],
+      "files": [
+        "backend/packages/core/src/aiagent_core/resources.py",
+        "docs/19-production-foundation-camp-k/resource-benchmark.md"
+      ],
+      "test_ids": [
+        "tests/test_r3_resource_governor.py::test_admit_refreshes_stale_snapshot_without_readyz",
+        "tests/test_r3_resource_governor.py::test_admit_triggers_emergency_stop_503_on_oom_without_readyz",
+        "tests/test_r3_resource_governor.py::test_fd_pressure_rejects_and_recovers",
+        "tests/test_r3_resource_governor.py::test_cpu_pressure_explicit_and_cgroup_delta_rejects_and_recovers",
+        "tests/test_r3_resource_governor.py::test_queue_depth_and_concurrency_backpressure_and_recovery",
+        "tests/test_r3_resource_governor.py::test_lease_context_manager_releases_on_exception_and_expired_leases_reclaimed",
+        "tests/test_r3_resource_governor.py::test_thread_safe_concurrent_admit_and_release",
+        "tests/test_r3_resource_governor.py::test_low_memory_4g_8g_and_kanaria_asr_admission_coexistence",
+        "tests/test_r3_resource_governor.py::test_host_resource_governor_deprecated_and_delegates_to_resource_governor"
+      ],
+      "summary": "ResourceGovernor.admit() now refreshes stale host pressure in real time without waiting for /readyz, enforces CPU/FD/memory/queue-depth/drain backpressure, supports 2g/4g/8g/16g tiers, and deprecates HostResourceGovernor as a thin delegating shim.",
+      "residual_external_gate": null
+    },
+    {
+      "finding_id": "SPEC-GAP-0107",
+      "severity": "P0",
+      "workstream": "K-WS1",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_IN_CODE_AND_TESTS",
+      "commits": [
+        "684191fc2461a58e3c8ce003bb3a5fe322f99847"
+      ],
+      "files": [
+        "backend/packages/core/src/aiagent_core/fault_injection.py",
+        "backend/packages/core/src/aiagent_core/config.py",
+        "backend/packages/core/src/aiagent_core/relay.py",
+        "backend/packages/core/src/aiagent_core/service.py",
+        "backend/packages/gateways/src/aiagent_gateways/model_gateway.py",
+        "backend/packages/gateways/src/aiagent_gateways/tool_gateway.py",
+        "backend/packages/runtime/src/aiagent_runtime/agent.py",
+        "backend/packages/runtime/src/aiagent_runtime/worker.py",
+        "backend/packages/api/src/aiagent_api/app.py"
+      ],
+      "test_ids": [
+        "tests/test_r1_fault_injection_isolation.py::test_validate_fault_injection_rejects_non_test_profiles[production]",
+        "tests/test_r1_fault_injection_isolation.py::test_validate_fault_injection_rejects_non_test_profiles[development]",
+        "tests/test_r1_fault_injection_isolation.py::test_lifecycle_startup_rejects_aiagent_fault_in_production",
+        "tests/test_r1_fault_injection_isolation.py::test_subprocess_fault_triggers_137_in_test_profile",
+        "tests/test_r1_fault_injection_isolation.py::test_create_app_rejects_fault_in_production"
+      ],
+      "summary": "Isolated AIAGENT_FAULT kill-switch strictly to AIAGENT_PROFILE=test via centralized aiagent_core.fault_injection.maybe_fault() and startup fail-closed validation across API, worker, Lifecycle, and OutboxRelay.",
+      "residual_external_gate": null
+    },
+    {
+      "finding_id": "SPEC-GAP-0108",
+      "severity": "P2",
+      "workstream": "K-WS2",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_IN_CODE_AND_TESTS",
+      "commits": [
+        "ad6fc08dd68eddb34c63090d4a54080366807d68"
+      ],
+      "files": [
+        "backend/packages/core/src/aiagent_core/capability_gate.py",
+        "backend/packages/core/src/aiagent_core/ops.py",
+        "backend/packages/gateways/src/aiagent_gateways/device_gates.py",
+        "backend/packages/api/src/aiagent_api/change_routes.py",
+        "backend/packages/artifact_generation/src/aiagent_artifact_generation/contracts.py",
+        "backend/packages/browser/src/aiagent_browser/live_observe.py",
+        "backend/packages/browser/src/aiagent_browser/worker.py",
+        "backend/packages/intelligence/src/aiagent_intelligence/contracts.py",
+        "backend/packages/multimodal/src/aiagent_multimodal/limits.py",
+        "backend/packages/multimodal/src/aiagent_multimodal/service.py",
+        "backend/packages/web_extraction/src/aiagent_web_extraction/service.py"
+      ],
+      "test_ids": [
+        "tests/test_r2_capability_gate.py::test_resolve_effective_profile_defaults_to_production_fail_closed",
+        "tests/test_r2_capability_gate.py::test_fail_closed_profile_defaults_when_env_unset"
+      ],
+      "summary": "Replaced all fail-open AIAGENT_PROFILE='development' defaults (including PR #177's device_gates.py:418) with fail-closed 'production' defaults via resolve_effective_profile().",
+      "residual_external_gate": null
+    },
+    {
+      "finding_id": "SPEC-GAP-0109",
+      "severity": "P2",
+      "workstream": "K-WS2",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_IN_CODE_AND_TESTS",
+      "commits": [
+        "ad6fc08dd68eddb34c63090d4a54080366807d68"
+      ],
+      "files": [
+        "backend/packages/api/src/aiagent_api/artifact_gen_routes.py",
+        "backend/packages/api/src/aiagent_api/extraction_routes.py",
+        "backend/packages/api/src/aiagent_api/multimodal_api.py"
+      ],
+      "test_ids": [
+        "tests/test_r2_capability_gate.py::test_capabilities_endpoints_require_auth"
+      ],
+      "summary": "Required authenticated principal on all 3 previously unauthenticated /capabilities endpoints (artifact_gen_routes, extraction_routes, multimodal_api) and audited all remaining /capabilities routes.",
+      "residual_external_gate": null
+    },
+    {
+      "finding_id": "SPEC-GAP-0110",
+      "severity": "P2",
+      "workstream": "K-WS6",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_WITH_RESIDUAL_EXTERNAL_GATE",
+      "commits": [
+        "7e98775d73d76c0da17fdb7502df880a27086c04",
+        "35b457f96cc95a3e0f4ca107c7d4d3984f657842"
+      ],
+      "files": [
+        "backend/packages/core/src/aiagent_core/ops.py",
+        "docs/19-production-foundation-camp-k/backup-restore-and-outbox-verification.md"
+      ],
+      "test_ids": [
+        "tests/test_r7_backup_restore_outbox.py::test_backup_production_refuses_plaintext_without_key",
+        "tests/test_r7_backup_restore_outbox.py::test_encrypted_backup_aead_hmac_tamper_detection_and_key_rotation",
+        "tests/test_r7_backup_restore_outbox.py::test_k1_rev_002_and_005_hmac_strip_and_retired_k1_keyring"
+      ],
+      "summary": "Implemented AES-256-GCM encrypted backup bundles with keyed manifest.hmac authentication, production fail-closed plaintext refusal, key rotation support, and K1-REV-002/004/005 fixes (anti-HMAC-stripping, try/finally temp cleanup, retired k1 keyring support).",
+      "residual_external_gate": "PARKED_EXTERNAL: Continuous PostgreSQL WAL archiving (archive_mode/archive_command) and off-host object-storage PITR target provisioning."
+    },
+    {
+      "finding_id": "SPEC-GAP-0111",
+      "severity": "P2",
+      "workstream": "K-WS6",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_WITH_RESIDUAL_EXTERNAL_GATE",
+      "commits": [
+        "7e98775d73d76c0da17fdb7502df880a27086c04"
+      ],
+      "files": [
+        "deploy/compose/egress.json.example",
+        "docs/17-backend-completion/production-activation-checklist.md",
+        "docs/19-production-foundation-camp-k/backup-restore-and-outbox-verification.md"
+      ],
+      "test_ids": [
+        "tests/test_r7_backup_restore_outbox.py::test_compose_egress_and_checklist_reconciled"
+      ],
+      "summary": "Reconciled egress.json.example and production-activation-checklist.md with live runtime architecture, removing stale dead-code references and aligning compose/secret/runbook documentation.",
+      "residual_external_gate": "PARKED_EXTERNAL: Real multi-provider API key provisioning and Docker Compose production E2E verification in CI."
+    },
+    {
+      "finding_id": "SPEC-GAP-0112",
+      "severity": "P3",
+      "workstream": "K-WS6",
+      "phase": "K1",
+      "baseline_status": "STILL_OPEN",
+      "post_camp_k_status": "CLOSED_IN_CODE_AND_TESTS",
+      "commits": [
+        "7e98775d73d76c0da17fdb7502df880a27086c04"
+      ],
+      "files": [
+        "backend/packages/core/src/aiagent_core/relay.py",
+        "docs/19-production-foundation-camp-k/backup-restore-and-outbox-verification.md"
+      ],
+      "test_ids": [
+        "tests/test_r7_backup_restore_outbox.py::test_outbox_relay_terminally_retires_restore_stale_without_repolling"
+      ],
+      "summary": "OutboxRelay now terminally retires RESTORE_STALE rows (setting dispatched_at so they are never re-claimed every 300s) and emits Prometheus outbox metrics.",
+      "residual_external_gate": null
+    },
+    {
+      "finding_id": "SPEC-GAP-0115",
+      "severity": "P1",
+      "workstream": "K-WS2",
+      "phase": "K1",
+      "baseline_status": "PARTIALLY_FIXED",
+      "post_camp_k_status": "PARTIALLY_CLOSED_PENDING_OWNING_CAMPAIGNS",
+      "commits": [
+        "ad6fc08dd68eddb34c63090d4a54080366807d68"
+      ],
+      "files": [
+        "backend/packages/core/src/aiagent_core/capability_gate.py",
+        "docs/19-production-foundation-camp-k/capability-gate-matrix.json"
+      ],
+      "test_ids": [
+        "tests/test_r2_capability_gate.py::test_production_capability_gate_never_blanket_unlocks_disabled_features",
+        "tests/test_r2_capability_gate.py::test_production_ready_upstream_prs_remain_enabled",
+        "tests/test_r2_capability_gate.py::test_gated_by_contract_requires_explicit_gates_in_production",
+        "tests/test_r2_capability_gate.py::test_unknown_capability_fails_closed",
+        "tests/test_r2_capability_gate.py::test_capability_matrix_returns_all_contracts"
+      ],
+      "summary": "Built unified aiagent_core.capability_gate ActivationContract/CapabilityDecision framework covering 19 capabilities with fail-closed unknown-capability handling. Preserves the 3 production-ready upstream subsystems (x_connector_v2, kanaria_asr_worker, universal_connectivity) and keeps all 16 gated/safety/pending subsystems closed without blanket unlocking.",
+      "residual_external_gate": "By design, the 10 unimplemented_or_pending_campaign and 3 gated_by_contract capabilities remain closed until their owning campaigns (CAMP-B, CAMP-C, CAMP-D, CAMP-E, CAMP-F, CAMP-G, CAMP-H) satisfy their explicit ActivationContracts."
+    }
+  ]
+}
