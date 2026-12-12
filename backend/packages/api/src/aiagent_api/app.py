@@ -729,6 +729,9 @@ def create_app(
 
     if config.profile() == "production":
         app.middleware("http")(production_gate)
+    from aiagent_core.telemetry import install_observability
+
+    install_observability(app, service_name="aiagent-api", mount_metrics=True)
     # Registered last so ConnectivityASGIMiddleware runs outermost (Starlette LIFO ordering)
     app.add_middleware(ConnectivityASGIMiddleware)
     app.include_router(build_connectivity_router())
@@ -3500,9 +3503,6 @@ def create_app(
                 async def rust_web_legacy_assets(asset_path: str) -> FileResponse:
                     return _serve_rust_asset(asset_path)
 
-    from aiagent_core.telemetry import install_observability
-
-    install_observability(app, service_name="aiagent-api", mount_metrics=True)
     return app
 
 

@@ -31,6 +31,8 @@ from typing import Any, ClassVar, Literal, Protocol, cast
 
 from aiagent_browser import BrowserError, browser_live_observe_availability_decision
 from aiagent_core import config, control
+from aiagent_core import metrics as core_metrics
+from aiagent_core import telemetry as core_telemetry
 from aiagent_core.control import Claim
 from aiagent_core.db import Database, Row
 from aiagent_core.events import append_event, enqueue_run_job
@@ -1180,6 +1182,25 @@ class ToolGateway:
 
     # ------------------------------------------------------------------ submit
     async def submit(self, claim: Claim, tool_call_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        with core_telemetry.start_span(
+            "gateway.tool.execute",
+            kind="CLIENT",
+            tracer_name="aiagent.tool_gateway",
+            attributes={"gateway.name": "tool_gateway", "tool.name": tool},
+        ) as span:
+            try:
+                res = await self._submit_impl(claim, tool_call_id, tool, args)
+            except BaseException:
+                core_metrics.record_gateway_call("tool_gateway", "error")
+                raise
+            raw_status = str(res.get("status", "ok")).lower()
+            span.set_attribute("tool.status", raw_status)
+            if res.get("replayed"):
+                span.set_attribute("tool.replayed", True)
+            core_metrics.record_gateway_call("tool_gateway", raw_status)
+            return res
+
+    async def _submit_impl(self, claim: Claim, tool_call_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         self._require_attestation()
         with self.db.conn() as c:
             prop = control.find_proposal(c, claim.tenant_id, claim.run_id, tool_call_id)
@@ -2057,7 +2078,9 @@ class ToolGateway:
                     run_id=claim.run_id,
                     lease_epoch=claim.lease_epoch,
                 )
+                core_metrics.record_resource_admission("allow")
             except ResourceExhaustedError as exc:
+                core_metrics.record_resource_admission("deny")
                 return self._settle(
                     claim,
                     intent,

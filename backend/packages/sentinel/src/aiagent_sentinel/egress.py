@@ -23,6 +23,8 @@ from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
 from aiagent_core import config as core_config
+from aiagent_core import metrics as core_metrics
+from aiagent_core import telemetry as core_telemetry
 
 from .authority import EgressConfig, Sentinel
 from .netpolicy import EgressDenied, normalize_host, vet_addresses
@@ -96,6 +98,7 @@ class EgressProxy:
         port = None
         auth_token: str | None = None
         upstream_connected = False
+        egress_span: core_telemetry.Span | None = None
         try:
             head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=10)
             if len(head) > MAX_HEAD:
@@ -108,6 +111,13 @@ class EgressProxy:
                     k, _, v = ln.partition(":")
                     headers.append((k.strip(), v.strip()))
             hmap = {k.lower(): v for k, v in headers}
+            egress_span = core_telemetry.start_span(
+                "sentinel.egress.check",
+                parent=core_telemetry.extract_trace_context(hmap),
+                kind="SERVER",
+                tracer_name="aiagent.sentinel",
+                attributes={"egress.method": method},
+            )
             auth = hmap.get("proxy-authorization", "")
             if auth.startswith("Aiagent ") and ":" in auth:
                 _, auth_token = auth[8:].split(":", 1)
@@ -248,6 +258,17 @@ class EgressProxy:
                 ur, uw = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=self.connect_timeout_s)
             upstream_connected = True
             await asyncio.to_thread(self.sentinel.receipt, tenant, pid, "ALLOWED", "FORWARDED", host, port, ip)
+            if egress_span is not None:
+                egress_span.set_attributes(
+                    {
+                        "egress.scheme": scheme,
+                        "egress.host": host,
+                        "egress.port": port,
+                        "egress.decision": "allowed",
+                    }
+                )
+                egress_span.end()
+            core_metrics.record_gateway_call("sentinel_egress", "allowed")
             # Static Model Gateway egress has no Tool permit/receipt, so emit a
             # metadata-only record at the actual forwarding boundary. Never log
             # URL paths, request headers/body, provider keys or proxy tokens.
@@ -297,10 +318,20 @@ class EgressProxy:
             else:
                 await self._forward_http_response_and_splice(r, w, ur, uw)
         except EgressDenied as e:
+            if egress_span is not None:
+                egress_span.set_attributes({"egress.decision": "denied", "egress.reason": e.code})
+                egress_span.set_status("ERROR", e.code)
+                egress_span.end()
+            core_metrics.record_gateway_call("sentinel_egress", "denied")
             await asyncio.to_thread(self.sentinel.receipt, tenant, pid, "DENIED", e.code, host, port, ip)
             await self._deny(w, e.code, proof=self._deny_proof(auth_token, e.code))
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError, ValueError, OSError) as e:
+            if egress_span is not None:
+                egress_span.set_attribute("egress.decision", "error")
+                egress_span.set_status("ERROR", type(e).__name__)
+                egress_span.end()
             if host is not None:  # a bare TCP probe (health check) is not an egress attempt
+                core_metrics.record_gateway_call("sentinel_egress", "error")
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(self.sentinel.receipt, tenant, pid, "DENIED", "PROXY_ERROR", host, port, ip)
             log.info("egress error", extra={"fields": {"exc": type(e).__name__}})
@@ -311,6 +342,8 @@ class EgressProxy:
             else:
                 await self._deny(w, "PROXY_ERROR", proof=self._deny_proof(auth_token, "PROXY_ERROR"))
         finally:
+            if egress_span is not None:
+                egress_span.end()
             with contextlib.suppress(Exception):
                 w.close()
 

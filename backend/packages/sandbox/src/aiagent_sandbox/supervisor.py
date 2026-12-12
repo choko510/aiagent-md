@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -289,12 +290,20 @@ def _remount_cgroup_rw(cg_root: Path) -> bool:
         return False
 
 
-def _prepare_cgroup_v2_delegation(cg_root: Path | None = None) -> Path | None:
-    """Prepare a delegated cgroup v2 subtree for Browser Cells inside a Docker container (R1-02).
+def _prepare_cgroup_v2_delegation(
+    cg_root: Path | None = None,
+    *,
+    proc_self_cgroup: Path | None = None,
+    max_attempts: int = 10,
+    retry_delay_s: float = 0.05,
+) -> Path | None:
+    """Prepare a delegated cgroup v2 subtree for Browser Cells inside a Docker container (R1-02, R16-10).
 
     Handles Linux cgroup v2's 'no internal processes' rule inside `cgroup: private` containers:
     1. Remounts `/sys/fs/cgroup` rw if mounted read-only (requires CAP_SYS_ADMIN in private cgroupns).
-    2. Moves PID 1 / supervisor processes into a `supervisor/` leaf cgroup so controllers can be enabled.
+    2. Moves all internal processes (PID 1 supervisor and any transient healthcheck/exec PIDs) into a
+       `supervisor/` leaf cgroup, draining and retrying on `EBUSY` so concurrent `runc exec` probes
+       cannot race with `cgroup.subtree_control` activation.
     3. Enables `+memory +pids +cpu` in `cgroup.subtree_control` and creates a `browser-cells/` subtree.
     Returns the writable delegated directory for per-cell cgroups, or None if unavailable.
     """
@@ -303,15 +312,20 @@ def _prepare_cgroup_v2_delegation(cg_root: Path | None = None) -> Path | None:
     if not controllers_file.exists():
         return None
     _remount_cgroup_rw(root)
+    proc_cg = proc_self_cgroup or Path("/proc/self/cgroup")
     rel = ""
     with contextlib.suppress(OSError):
-        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+        for line in proc_cg.read_text(encoding="utf-8").splitlines():
             if line.startswith("0::"):
                 rel = line[3:].strip().lstrip("/")
                 break
     base = (root / rel) if rel else root
     if not (base / "cgroup.controllers").exists():
         base = root
+    # If an earlier attempt already migrated PID 1 into `<parent>/supervisor` before hitting EBUSY,
+    # step back to `<parent>` so a subsequent retry enables controllers at the container cgroup root.
+    if base.name == "supervisor" and base != root and (base.parent / "cgroup.controllers").exists():
+        base = base.parent
     try:
         available = set((base / "cgroup.controllers").read_text(encoding="utf-8").split())
     except OSError:
@@ -320,26 +334,52 @@ def _prepare_cgroup_v2_delegation(cg_root: Path | None = None) -> Path | None:
     if not desired:
         return None
 
-    # Check if subtree_control already exposes desired controllers
-    current_subtree: set[str] = set()
-    with contextlib.suppress(OSError):
-        current_subtree = set((base / "cgroup.subtree_control").read_text(encoding="utf-8").split())
+    def _read_subtree(path: Path) -> set[str]:
+        with contextlib.suppress(OSError):
+            return set((path / "cgroup.subtree_control").read_text(encoding="utf-8").split())
+        return set()
 
-    if not set(desired).issubset(current_subtree):
-        # Move internal processes (e.g. PID 1 supervisor) into a leaf cgroup first
+    def _drain_procs(src: Path, leaf: Path) -> list[str]:
+        remaining: list[str] = []
+        for _ in range(3):
+            procs_text = (src / "cgroup.procs").read_text(encoding="utf-8").strip()
+            pids = [p.strip() for p in procs_text.splitlines() if p.strip().isdigit()]
+            if not pids:
+                return []
+            leaf.mkdir(exist_ok=True)
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    (leaf / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
+            after_text = (src / "cgroup.procs").read_text(encoding="utf-8").strip()
+            remaining = [p.strip() for p in after_text.splitlines() if p.strip().isdigit()]
+            if not remaining:
+                return []
+        return remaining
+
+    attempts = max(1, int(max_attempts))
+    enable_str = " ".join(f"+{c}" for c in desired)
+    sup_leaf = base / "supervisor"
+    for attempt in range(attempts):
+        if set(desired).issubset(_read_subtree(base)):
+            break
+        remaining: list[str] = []
         try:
-            procs_text = (base / "cgroup.procs").read_text(encoding="utf-8").strip()
-            pids = [p for p in procs_text.splitlines() if p.strip().isdigit()]
-            if pids:
-                sup_leaf = base / "supervisor"
-                sup_leaf.mkdir(exist_ok=True)
-                for pid in pids:
-                    with contextlib.suppress(OSError):
-                        (sup_leaf / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
-            enable_str = " ".join(f"+{c}" for c in desired)
+            remaining = _drain_procs(base, sup_leaf)
             (base / "cgroup.subtree_control").write_text(f"{enable_str}\n", encoding="utf-8")
+            break
         except OSError as exc:
-            log.warning("cgroup v2 delegation setup failed at %s: %s", base, exc)
+            if exc.errno == errno.EBUSY and attempt < attempts - 1:
+                if retry_delay_s > 0:
+                    time.sleep(retry_delay_s)
+                continue
+            log.warning(
+                "cgroup v2 delegation setup failed at %s (attempt %d/%d, remaining_procs=%s): %s",
+                base,
+                attempt + 1,
+                attempts,
+                remaining,
+                exc,
+            )
             return None
 
     browser_root = base / "browser-cells"
@@ -694,6 +734,8 @@ class Supervisor:
         # `browser_debug_worker` creates `ws/tmp` immediately after dropping to `cell_uid`.
         tmp_dir = ws / "tmp"
 
+        if self.cgroup_root is None and self.require_browser_cgroup:
+            self.cgroup_root = _prepare_cgroup_v2_delegation()
         cgroup = _BrowserCgroup.create(
             name=f"aiagent-prv-{cap.capability_id[:16]}",
             memory_bytes=cap.memory_bytes,
