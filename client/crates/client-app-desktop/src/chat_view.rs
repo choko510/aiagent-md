@@ -13,12 +13,16 @@ use client_ui_model::{
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 const DEFAULT_MODELS: &[&str] = &["gpt-4o", "claude-3-5-sonnet", "gemini-2.5-pro"];
 const MAX_SURFACE_VALIDATION_CACHE_ENTRIES: usize = 64;
+const MAX_SURFACE_VALIDATION_CACHE_BYTES: usize = 512 * 1024;
+const MAX_SURFACE_CACHE_ENTRY_BYTES: usize = 64 * 1024;
+const MAX_SURFACE_JSON_DEPTH: usize = 32;
+const MAX_SURFACE_JSON_NODES: usize = 2048;
+const MAX_SCRATCH_SEARCH_RETAINED_CAP: usize = 4 * 1024;
+const MAX_SCRATCH_DRAFT_RETAINED_CAP: usize = 32 * 1024;
 
 #[derive(Clone)]
 pub enum ChatUiIntent {
@@ -69,6 +73,324 @@ impl std::fmt::Debug for ChatUiIntent {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SurfaceCacheScope {
+    is_live_mode: bool,
+    authenticated: bool,
+    session_epoch: u64,
+    revocation_epoch: u64,
+    tenant_id: Option<String>,
+    account_id: Option<String>,
+    workspace_id: Option<String>,
+    channel_id: Option<String>,
+    thread_id: Option<String>,
+    server_url: String,
+}
+
+impl SurfaceCacheScope {
+    fn from_state(core: &AppState, is_live_mode: bool, server_url: &str) -> Self {
+        Self {
+            is_live_mode,
+            authenticated: core.session.is_authenticated(),
+            session_epoch: core.session.scope.session_epoch,
+            revocation_epoch: core.session.scope.revocation_epoch,
+            tenant_id: core.session.scope.tenant_id.clone(),
+            account_id: core.session.scope.account_id.clone(),
+            workspace_id: core.session.scope.workspace_id.clone(),
+            channel_id: core.chat.channel_id.clone(),
+            thread_id: core.chat.thread_id.clone(),
+            server_url: server_url.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SurfaceCacheEntry {
+    raw_value: Value,
+    result: ValidationResult<CanonicalUiSurfaceV1>,
+    approx_bytes: usize,
+    last_used_tick: u64,
+}
+
+enum SurfaceValidationRef<'a> {
+    Cached(&'a ValidationResult<CanonicalUiSurfaceV1>),
+    Uncached(Box<ValidationResult<CanonicalUiSurfaceV1>>),
+}
+
+impl SurfaceValidationRef<'_> {
+    fn as_ref(&self) -> &ValidationResult<CanonicalUiSurfaceV1> {
+        match self {
+            Self::Cached(r) => r,
+            Self::Uncached(r) => r,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SurfaceValidationCache {
+    scope: SurfaceCacheScope,
+    entries: HashMap<String, SurfaceCacheEntry>,
+    total_bytes: usize,
+    tick: u64,
+    last_messages_len: usize,
+    last_first_id: String,
+    last_last_id: String,
+}
+
+impl SurfaceValidationCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.tick = 0;
+        self.last_messages_len = 0;
+        self.last_first_id.clear();
+        self.last_last_id.clear();
+    }
+
+    fn remove(&mut self, message_id: &str) {
+        if let Some(old) = self.entries.remove(message_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn sync_scope_and_messages(
+        &mut self,
+        core: &AppState,
+        is_live_mode: bool,
+        server_url: &str,
+        messages: &[MessageDto],
+    ) -> bool {
+        let next_scope = SurfaceCacheScope::from_state(core, is_live_mode, server_url);
+        let scope_changed =
+            (is_live_mode && !core.session.is_authenticated()) || next_scope != self.scope;
+        if scope_changed {
+            self.clear();
+            self.scope = next_scope;
+        }
+        if messages.is_empty() {
+            self.clear();
+        } else {
+            let first_id = messages.first().map(|m| m.id.as_str()).unwrap_or("");
+            let last_id = messages.last().map(|m| m.id.as_str()).unwrap_or("");
+            let needs_prune = !self.entries.is_empty()
+                && (messages.len() < self.last_messages_len
+                    || (!self.last_first_id.is_empty() && first_id != self.last_first_id)
+                    || (messages.len() == self.last_messages_len
+                        && !self.last_last_id.is_empty()
+                        && last_id != self.last_last_id));
+            if needs_prune {
+                self.entries
+                    .retain(|id, _| messages.iter().any(|m| m.id == *id));
+                self.total_bytes = self.entries.values().map(|e| e.approx_bytes).sum();
+            }
+            self.last_messages_len = messages.len();
+            if self.last_first_id != first_id {
+                self.last_first_id.clear();
+                self.last_first_id.push_str(first_id);
+            }
+            if self.last_last_id != last_id {
+                self.last_last_id.clear();
+                self.last_last_id.push_str(last_id);
+            }
+        }
+        scope_changed
+    }
+
+    fn evict_lru_until(&mut self, incoming_bytes: usize, max_entries_after_evict: usize) {
+        while self.entries.len() > max_entries_after_evict
+            || self.total_bytes.saturating_add(incoming_bytes) > MAX_SURFACE_VALIDATION_CACHE_BYTES
+        {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&victim_key);
+        }
+    }
+
+    fn get_or_validate<'a>(
+        &'a mut self,
+        message_id: &str,
+        raw_surf: &Value,
+    ) -> SurfaceValidationRef<'a> {
+        let mut node_budget = MAX_SURFACE_JSON_NODES;
+        let Some(raw_bytes) = estimate_json_bytes_bounded(
+            raw_surf,
+            0,
+            &mut node_budget,
+            MAX_SURFACE_CACHE_ENTRY_BYTES,
+        ) else {
+            // Exceeded depth, node, or byte budget: never cache and drop any stale entry.
+            self.remove(message_id);
+            return SurfaceValidationRef::Uncached(Box::new(validate_surface_value(raw_surf)));
+        };
+
+        let is_exact_hit = self.entries.get(message_id).is_some_and(|entry| {
+            let mut eq_budget = MAX_SURFACE_JSON_NODES;
+            json_eq_bounded(&entry.raw_value, raw_surf, 0, &mut eq_budget) == Some(true)
+        });
+
+        if is_exact_hit {
+            self.tick = self.tick.wrapping_add(1);
+            if let Some(entry) = self.entries.get_mut(message_id) {
+                entry.last_used_tick = self.tick;
+            }
+            return SurfaceValidationRef::Cached(
+                &self.entries.get(message_id).expect("checked hit").result,
+            );
+        }
+
+        // Cache miss or changed surface payload for the same message ID.
+        self.remove(message_id);
+        let validated = validate_surface_value(raw_surf);
+        let approx_bytes = estimate_cache_entry_bytes(message_id, raw_bytes, &validated);
+        if approx_bytes > MAX_SURFACE_CACHE_ENTRY_BYTES {
+            return SurfaceValidationRef::Uncached(Box::new(validated));
+        }
+
+        self.evict_lru_until(
+            approx_bytes,
+            MAX_SURFACE_VALIDATION_CACHE_ENTRIES.saturating_sub(1),
+        );
+        if self.total_bytes.saturating_add(approx_bytes) > MAX_SURFACE_VALIDATION_CACHE_BYTES {
+            return SurfaceValidationRef::Uncached(Box::new(validated));
+        }
+
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            message_id.to_owned(),
+            SurfaceCacheEntry {
+                raw_value: raw_surf.clone(),
+                result: validated,
+                approx_bytes,
+                last_used_tick: self.tick,
+            },
+        );
+        SurfaceValidationRef::Cached(&self.entries.get(message_id).expect("inserted above").result)
+    }
+}
+
+/// Estimates the heap footprint of a `serde_json::Value` while enforcing strict depth,
+/// node-count, and byte limits. Returns `None` if any budget is exceeded.
+fn estimate_json_bytes_bounded(
+    v: &Value,
+    depth: usize,
+    node_budget: &mut usize,
+    max_bytes: usize,
+) -> Option<usize> {
+    if depth > MAX_SURFACE_JSON_DEPTH || *node_budget == 0 {
+        return None;
+    }
+    *node_budget -= 1;
+    let mut total = std::mem::size_of::<Value>();
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::String(s) => {
+            total = total.checked_add(s.len())?;
+        }
+        Value::Array(arr) => {
+            total = total.checked_add(arr.len().checked_mul(std::mem::size_of::<Value>())?)?;
+            if total > max_bytes {
+                return None;
+            }
+            for item in arr {
+                let sub = estimate_json_bytes_bounded(
+                    item,
+                    depth + 1,
+                    node_budget,
+                    max_bytes.saturating_sub(total),
+                )?;
+                total = total.checked_add(sub)?;
+                if total > max_bytes {
+                    return None;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, val) in map {
+                total = total.checked_add(k.len().checked_add(std::mem::size_of::<String>())?)?;
+                if total > max_bytes {
+                    return None;
+                }
+                let sub = estimate_json_bytes_bounded(
+                    val,
+                    depth + 1,
+                    node_budget,
+                    max_bytes.saturating_sub(total),
+                )?;
+                total = total.checked_add(sub)?;
+                if total > max_bytes {
+                    return None;
+                }
+            }
+        }
+    }
+    if total <= max_bytes {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Exact structural equality for `serde_json::Value` with strict depth and node-count bounds.
+fn json_eq_bounded(a: &Value, b: &Value, depth: usize, node_budget: &mut usize) -> Option<bool> {
+    if depth > MAX_SURFACE_JSON_DEPTH || *node_budget == 0 {
+        return None;
+    }
+    *node_budget -= 1;
+    match (a, b) {
+        (Value::Null, Value::Null) => Some(true),
+        (Value::Bool(x), Value::Bool(y)) => Some(x == y),
+        (Value::Number(x), Value::Number(y)) => Some(x == y),
+        (Value::String(x), Value::String(y)) => Some(x == y),
+        (Value::Array(x), Value::Array(y)) => {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for (ix, iy) in x.iter().zip(y.iter()) {
+                if !json_eq_bounded(ix, iy, depth + 1, node_budget)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for (k, vx) in x {
+                let Some(vy) = y.get(k) else {
+                    return Some(false);
+                };
+                if !json_eq_bounded(vx, vy, depth + 1, node_budget)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        _ => Some(false),
+    }
+}
+
+fn estimate_cache_entry_bytes(
+    message_id: &str,
+    raw_bytes: usize,
+    validated: &ValidationResult<CanonicalUiSurfaceV1>,
+) -> usize {
+    let meta_bytes = validated.message.as_ref().map_or(0, String::len);
+    // Conservative estimate: stored key + raw JSON + parsed CanonicalUiSurfaceV1 (~raw_bytes) + metadata + map overhead.
+    message_id
+        .len()
+        .saturating_add(raw_bytes.saturating_mul(2))
+        .saturating_add(meta_bytes)
+        .saturating_add(std::mem::size_of::<SurfaceCacheEntry>() + 64)
+}
+
 #[derive(Clone, Default)]
 pub struct ChatViewUiState {
     pub attachment_path_input: String,
@@ -79,9 +401,8 @@ pub struct ChatViewUiState {
     scratch_search: String,
     /// Reusable scratch buffer for the multiline composer to avoid per-frame clones.
     scratch_draft: String,
-    /// Bounded cache of validated UI surfaces keyed by message ID + content fingerprint
-    /// so 60fps frames skip redundant JSON schema validation & AST construction.
-    surface_validation_cache: HashMap<String, (u64, ValidationResult<CanonicalUiSurfaceV1>)>,
+    /// Bounded, scope-aware, exact-match LRU cache of validated UI surfaces.
+    surface_cache: SurfaceValidationCache,
 }
 
 impl std::fmt::Debug for ChatViewUiState {
@@ -102,82 +423,44 @@ impl std::fmt::Debug for ChatViewUiState {
     }
 }
 
-/// Zero-allocation case-insensitive substring match for ASCII queries, falling back
-/// to Unicode lowercase comparison only for non-ASCII search terms.
+/// Synchronizes a reusable scratch buffer with `source` while capping long-term retained
+/// capacity after abnormally large transient inputs.
+fn sync_scratch_buffer(buf: &mut String, source: &str, max_retained_cap: usize) {
+    if buf.as_str() != source {
+        buf.clear();
+        if buf.capacity() > max_retained_cap && source.len() <= max_retained_cap {
+            buf.shrink_to(max_retained_cap.max(source.len()));
+        }
+        buf.push_str(source);
+    } else if buf.capacity() > max_retained_cap && buf.len() <= max_retained_cap / 2 {
+        buf.shrink_to(max_retained_cap);
+    }
+}
+
+/// Case-insensitive substring match that is behaviorally identical to
+/// `haystack.to_lowercase().contains(needle_lower)` while avoiding heap allocation
+/// on the common ASCII fast path.
 #[inline]
 fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
-        return false;
+        return true;
     }
-    if needle_lower.is_ascii() {
+    if needle_lower
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
         let nb = needle_lower.as_bytes();
         let hb = haystack.as_bytes();
-        if nb.len() > hb.len() {
+        if nb.len() <= hb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb)) {
+            return true;
+        }
+        if haystack.is_ascii() {
             return false;
         }
-        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+        // Non-ASCII haystack may contain characters whose Unicode lowercase contains ASCII
+        // bytes (e.g. Kelvin sign U+212A -> "k", Latin capital I with dot U+0130 -> "i\u{0307}").
     }
     haystack.to_lowercase().contains(needle_lower)
-}
-
-/// Computes a fast structural fingerprint for a `serde_json::Value` without allocating.
-fn hash_json_value(v: &Value, state: &mut DefaultHasher) {
-    std::mem::discriminant(v).hash(state);
-    match v {
-        Value::Null => {}
-        Value::Bool(b) => b.hash(state),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                0u8.hash(state);
-                i.hash(state);
-            } else if let Some(u) = n.as_u64() {
-                1u8.hash(state);
-                u.hash(state);
-            } else if let Some(f) = n.as_f64() {
-                2u8.hash(state);
-                f.to_bits().hash(state);
-            }
-        }
-        Value::String(s) => s.hash(state),
-        Value::Array(arr) => {
-            arr.len().hash(state);
-            for item in arr {
-                hash_json_value(item, state);
-            }
-        }
-        Value::Object(map) => {
-            map.len().hash(state);
-            for (k, val) in map {
-                k.hash(state);
-                hash_json_value(val, state);
-            }
-        }
-    }
-}
-
-fn surface_fingerprint(raw_surf: &Value) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hash_json_value(raw_surf, &mut hasher);
-    hasher.finish()
-}
-
-fn get_or_validate_surface<'a>(
-    cache: &'a mut HashMap<String, (u64, ValidationResult<CanonicalUiSurfaceV1>)>,
-    message_id: &str,
-    raw_surf: &Value,
-) -> &'a ValidationResult<CanonicalUiSurfaceV1> {
-    let fp = surface_fingerprint(raw_surf);
-    let cache_hit = cache
-        .get(message_id)
-        .is_some_and(|(cached_fp, _)| *cached_fp == fp);
-    if !cache_hit {
-        if cache.len() >= MAX_SURFACE_VALIDATION_CACHE_ENTRIES && !cache.contains_key(message_id) {
-            cache.clear();
-        }
-        let validated = validate_surface_value(raw_surf);
-        cache.insert(message_id.to_owned(), (fp, validated));
-    }
-    &cache.get(message_id).expect("inserted above").1
 }
 
 #[derive(Debug, Clone, Default)]
@@ -209,11 +492,29 @@ pub fn render_chat_center_panel(
     let mut intents = Vec::new();
     let pal = &theme.palette;
 
+    // Enforce cache lifetime/invalidation on logout, session/server/channel switch, and message deletion.
+    if ui_state.surface_cache.sync_scope_and_messages(
+        core,
+        is_live_mode,
+        &ui_state.login_server_url,
+        messages,
+    ) {
+        ui_state.scratch_search.clear();
+        ui_state.scratch_search.shrink_to(0);
+        ui_state.scratch_draft.clear();
+        ui_state.scratch_draft.shrink_to(0);
+    }
+
     let is_centered_home = is_live_mode
         && core.navigation.section == PrimarySection::Home
         && core.navigation.composer_placement == ComposerPlacement::Centered;
 
     if is_centered_home {
+        sync_scratch_buffer(
+            &mut ui_state.scratch_search,
+            &core.chat.management.search_query,
+            MAX_SCRATCH_SEARCH_RETAINED_CAP,
+        );
         // 1-topic-1-chat: Centered Home composer before first send
         let avail_h = ui.available_height();
         ui.add_space((avail_h * 0.22).max(24.0));
@@ -251,12 +552,11 @@ pub fn render_chat_center_panel(
 
     // In-chat search bar & channel header
     ui.horizontal(|ui| {
-        if ui_state.scratch_search != core.chat.management.search_query {
-            ui_state.scratch_search.clear();
-            ui_state
-                .scratch_search
-                .push_str(&core.chat.management.search_query);
-        }
+        sync_scratch_buffer(
+            &mut ui_state.scratch_search,
+            &core.chat.management.search_query,
+            MAX_SCRATCH_SEARCH_RETAINED_CAP,
+        );
         let search_resp = ui.add(
             egui::TextEdit::singleline(&mut ui_state.scratch_search)
                 .hint_text("Search messages...")
@@ -401,6 +701,7 @@ pub fn render_chat_center_panel(
                                     });
                                 }
                                 if ui.small_button("Del").clicked() {
+                                    ui_state.surface_cache.remove(&msg.id);
                                     intents.push(ChatUiIntent::CoreAction(
                                         Action::DeleteMessage {
                                             message_id: msg.id.clone(),
@@ -421,14 +722,12 @@ pub fn render_chat_center_panel(
 
                         if let Some(raw_surf) = &msg.ui_surface {
                             ui.add_space(6.0);
-                            let val = get_or_validate_surface(
-                                &mut ui_state.surface_validation_cache,
-                                &msg.id,
-                                raw_surf,
-                            );
+                            let val = ui_state
+                                .surface_cache
+                                .get_or_validate(&msg.id, raw_surf);
                             let out = SurfaceRenderer::render_or_fallback(
                                 ui,
-                                val,
+                                val.as_ref(),
                                 Some("Surface fallback"),
                                 theme,
                                 surface_state,
@@ -694,10 +993,11 @@ fn render_composer_box(
             ui.add_space(4.0);
             // Multiline IME-safe composer
             ui.horizontal(|ui| {
-                if ui_state.scratch_draft != core.chat.draft_text {
-                    ui_state.scratch_draft.clear();
-                    ui_state.scratch_draft.push_str(&core.chat.draft_text);
-                }
+                sync_scratch_buffer(
+                    &mut ui_state.scratch_draft,
+                    &core.chat.draft_text,
+                    MAX_SCRATCH_DRAFT_RETAINED_CAP,
+                );
                 let edit = egui::TextEdit::multiline(&mut ui_state.scratch_draft)
                     .hint_text("Message AI (Enter to send, Shift+Enter for newline)...")
                     .desired_rows(2)
@@ -738,31 +1038,203 @@ fn render_composer_box(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use client_core::AuthStatus;
 
-    #[test]
-    fn case_insensitive_match_handles_ascii_and_unicode() {
-        assert!(contains_case_insensitive("Hello World", "world"));
-        assert!(contains_case_insensitive("Rust/WASM Client", "wasm"));
-        assert!(!contains_case_insensitive("short", "longer_needle"));
-        assert!(!contains_case_insensitive("anything", ""));
-        assert!(contains_case_insensitive("日本語テスト ABC", "テスト abc"));
+    fn valid_surface_v1(text: &str) -> Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "catalog": "aiagent.basic.v1",
+            "surfaceId": "surf-1",
+            "revision": 1,
+            "root": "n1",
+            "fallbackText": "fallback",
+            "actions": [],
+            "nodes": [
+                {
+                    "id": "n1",
+                    "kind": "Text",
+                    "props": { "text": text }
+                }
+            ]
+        })
+    }
+
+    fn mk_msg(id: &str) -> MessageDto {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "spaceId": "sp-1",
+            "channelId": "ch-1",
+            "role": "assistant",
+            "content": "hello",
+            "createdAt": "2026-12-12T00:00:00Z"
+        }))
+        .expect("valid MessageDto")
     }
 
     #[test]
-    fn surface_validation_cache_hits_and_invalidates_on_change() {
-        let mut cache = HashMap::new();
-        let surf_a = serde_json::json!({"invalid": 1});
-        let surf_b = serde_json::json!({"invalid": 2});
+    fn case_insensitive_match_differential_unicode_and_ascii() {
+        let cases: &[(&str, &str)] = &[
+            ("Hello World", "world"),
+            ("Rust/WASM Client", "wasm"),
+            ("short", "longer_needle"),
+            ("anything", ""),
+            ("", ""),
+            ("", "a"),
+            // Kelvin sign U+212A lowercases to ASCII 'k'
+            ("Temperature 300\u{212A}", "k"),
+            ("Temperature 300\u{212A}", "300k"),
+            // Latin capital I with dot above U+0130 lowercases to "i\u{0307}"
+            ("\u{0130}stanbul", "i"),
+            ("\u{0130}stanbul", "i\u{0307}stanbul"),
+            ("\u{0130}stanbul", "istanbul"),
+            // Mixed Unicode + Japanese + ASCII
+            ("日本語テスト ABC \u{212A} \u{0130}", "テスト abc"),
+            ("日本語テスト ABC \u{212A} \u{0130}", "k"),
+            ("日本語テスト ABC \u{212A} \u{0130}", "i"),
+            ("日本語テスト", "日本語"),
+            ("日本語テスト", "英語"),
+            // Uppercase needle edge case (caller contract)
+            ("abc", "A"),
+        ];
 
-        let r1 = get_or_validate_surface(&mut cache, "msg-1", &surf_a).valid;
-        assert_eq!(cache.len(), 1);
-        let fp1 = cache["msg-1"].0;
+        for &(haystack, needle) in cases {
+            let expected = haystack.to_lowercase().contains(needle);
+            let actual = contains_case_insensitive(haystack, needle);
+            assert_eq!(
+                actual, expected,
+                "mismatch for haystack={haystack:?}, needle={needle:?}"
+            );
+        }
+    }
 
-        let r2 = get_or_validate_surface(&mut cache, "msg-1", &surf_a).valid;
-        assert_eq!(r1, r2);
-        assert_eq!(cache["msg-1"].0, fp1);
+    #[test]
+    fn surface_validation_cache_handles_valid_invalid_transitions_and_exact_equality() {
+        let mut cache = SurfaceValidationCache::default();
+        let valid_a = valid_surface_v1("Alpha");
+        let valid_b = valid_surface_v1("Beta");
+        let invalid = serde_json::json!({"invalid": 1});
 
-        let _ = get_or_validate_surface(&mut cache, "msg-1", &surf_b);
-        assert_ne!(cache["msg-1"].0, fp1);
+        // valid -> cache hit
+        assert!(cache.get_or_validate("msg-1", &valid_a).as_ref().valid);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.get_or_validate("msg-1", &valid_a).as_ref().valid);
+
+        // valid -> invalid transition on same message_id
+        assert!(!cache.get_or_validate("msg-1", &invalid).as_ref().valid);
+        assert_eq!(cache.entries.len(), 1);
+
+        // invalid -> valid transition on same message_id
+        let r = cache.get_or_validate("msg-1", &valid_b);
+        assert!(r.as_ref().valid);
+        assert_eq!(cache.entries["msg-1"].raw_value, valid_b);
+    }
+
+    #[test]
+    fn surface_validation_cache_lru_eviction_and_budgets() {
+        let mut cache = SurfaceValidationCache::default();
+        for i in 0..MAX_SURFACE_VALIDATION_CACHE_ENTRIES {
+            let s = valid_surface_v1(&format!("item-{i}"));
+            let _ = cache.get_or_validate(&format!("m-{i}"), &s);
+        }
+        assert_eq!(cache.entries.len(), MAX_SURFACE_VALIDATION_CACHE_ENTRIES);
+
+        // Touch m-0 so m-1 becomes the least recently used entry.
+        let s0 = valid_surface_v1("item-0");
+        let _ = cache.get_or_validate("m-0", &s0);
+
+        // Inserting one more must evict ONLY m-1 (no full-cache wipe).
+        let s_new = valid_surface_v1("item-new");
+        let _ = cache.get_or_validate("m-new", &s_new);
+        assert_eq!(cache.entries.len(), MAX_SURFACE_VALIDATION_CACHE_ENTRIES);
+        assert!(cache.entries.contains_key("m-0"));
+        assert!(cache.entries.contains_key("m-new"));
+        assert!(!cache.entries.contains_key("m-1"));
+        assert!(cache.total_bytes <= MAX_SURFACE_VALIDATION_CACHE_BYTES);
+
+        // Deeply nested JSON exceeds depth budget and bypasses cache safely.
+        let mut deep = serde_json::json!("leaf");
+        for _ in 0..(MAX_SURFACE_JSON_DEPTH + 5) {
+            deep = serde_json::json!({ "nested": deep });
+        }
+        let res = cache.get_or_validate("m-deep", &deep);
+        assert!(!res.as_ref().valid);
+        assert!(!cache.entries.contains_key("m-deep"));
+
+        // Oversized payload exceeds single-entry byte budget and bypasses cache safely.
+        let huge = valid_surface_v1(&"x".repeat(MAX_SURFACE_CACHE_ENTRY_BYTES + 1024));
+        let expected_huge = validate_surface_value(&huge);
+        let res_huge = cache.get_or_validate("m-huge", &huge);
+        assert_eq!(res_huge.as_ref().valid, expected_huge.valid);
+        assert_eq!(res_huge.as_ref().reject_code, expected_huge.reject_code);
+        assert!(!cache.entries.contains_key("m-huge"));
+    }
+
+    #[test]
+    fn surface_validation_cache_invalidates_on_logout_server_channel_and_delete() {
+        let mut cache = SurfaceValidationCache::default();
+        let mut core = AppState::default();
+        core.session.status = AuthStatus::Authenticated;
+        core.session.scope.session_epoch = 1;
+        core.chat.channel_id = Some("ch-1".to_string());
+        let msgs = vec![mk_msg("m1"), mk_msg("m2")];
+
+        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs);
+        let _ = cache.get_or_validate("m1", &valid_surface_v1("one"));
+        let _ = cache.get_or_validate("m2", &valid_surface_v1("two"));
+        assert_eq!(cache.entries.len(), 2);
+
+        // Message deletion prunes deleted message only
+        let msgs_after_del = vec![mk_msg("m1")];
+        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs_after_del);
+        assert!(cache.entries.contains_key("m1"));
+        assert!(!cache.entries.contains_key("m2"));
+
+        // Remote deletion with concurrent append (same len, shifted last_id) also prunes deleted entry
+        let _ = cache.get_or_validate("m1", &valid_surface_v1("one"));
+        let msgs_replaced = vec![mk_msg("m3")];
+        cache.sync_scope_and_messages(&core, true, "https://a.example", &msgs_replaced);
+        assert!(!cache.entries.contains_key("m1"));
+
+        // Server switch purges cache
+        cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
+        assert!(cache.entries.is_empty());
+
+        // Repopulate then logout purges cache
+        let _ = cache.get_or_validate("m1", &valid_surface_v1("one"));
+        assert_eq!(cache.entries.len(), 1);
+        core.session.status = AuthStatus::Unauthenticated;
+        cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
+        assert!(cache.entries.is_empty());
+
+        // Channel switch purges cache
+        core.session.status = AuthStatus::Authenticated;
+        cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
+        let _ = cache.get_or_validate("m1", &valid_surface_v1("one"));
+        assert_eq!(cache.entries.len(), 1);
+        core.chat.channel_id = Some("ch-2".to_string());
+        cache.sync_scope_and_messages(&core, true, "https://b.example", &msgs_after_del);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn scratch_buffer_reuses_normal_capacity_and_shrinks_after_huge_input() {
+        let mut buf = String::new();
+        sync_scratch_buffer(&mut buf, "hello world", MAX_SCRATCH_DRAFT_RETAINED_CAP);
+        let cap_after_normal = buf.capacity();
+        sync_scratch_buffer(&mut buf, "hello again", MAX_SCRATCH_DRAFT_RETAINED_CAP);
+        assert_eq!(buf.capacity(), cap_after_normal);
+
+        let huge = "a".repeat(256 * 1024);
+        sync_scratch_buffer(&mut buf, &huge, MAX_SCRATCH_DRAFT_RETAINED_CAP);
+        assert!(buf.capacity() >= 256 * 1024);
+
+        sync_scratch_buffer(&mut buf, "", MAX_SCRATCH_DRAFT_RETAINED_CAP);
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= MAX_SCRATCH_DRAFT_RETAINED_CAP,
+            "expected capacity <= {}, got {}",
+            MAX_SCRATCH_DRAFT_RETAINED_CAP,
+            buf.capacity()
+        );
     }
 }

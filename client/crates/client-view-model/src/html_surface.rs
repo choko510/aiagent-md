@@ -249,6 +249,9 @@ fn render_node_html(
             .max_items
             .unwrap_or(MAX_COLLECTION_ITEMS)
             .min(MAX_COLLECTION_ITEMS);
+        if items.is_empty() || cap == 0 {
+            return;
+        }
         let mut scoped_data = Value::Object(data_model.as_object().cloned().unwrap_or_default());
         if let Some(map) = scoped_data.as_object_mut() {
             map.insert(repeat.item_var.clone(), Value::Null);
@@ -1027,5 +1030,184 @@ mod repeat_tests {
             rendered_nodes
         );
         assert_eq!(rendered_nodes, MAX_EXPANDED_NODES_PER_SURFACE);
+    }
+
+    #[test]
+    fn html_surface_repeat_handles_empty_array_shadowing_and_index() {
+        // 1. Empty array renders zero repeated nodes
+        let mut data_empty = Map::new();
+        data_empty.insert("items".to_string(), json!([]));
+        let surface_empty = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "empty_repeat".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["row".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "row".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("x.v"))])),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "items".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data_empty),
+        };
+        let ctx = HtmlRenderContext::new("ext.test", "Test", None);
+        let empty_html = render_surface_v2_html(&surface_empty, &ctx);
+        assert_eq!(empty_html.matches("data-node-id=\"row\"").count(), 0);
+
+        // 2. Nested repeat with shadowed item_var ("x") and $index preservation
+        let mut data = Map::new();
+        data.insert("outer".to_string(), json!([{"v": "O0"}, {"v": "O1"}]));
+        data.insert("inner".to_string(), json!([{"v": "I0"}, {"v": "I1"}]));
+        let surface_shadow = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "shadow_repeat".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["outer_col".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "outer_col".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec![
+                        "outer_before".to_string(),
+                        "inner_txt".to_string(),
+                        "outer_after".to_string(),
+                        "outer_idx".to_string(),
+                    ]),
+                    props: None,
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "outer".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+                UiNodeV2 {
+                    id: "outer_before".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("x.v"))])),
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "inner_txt".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("x.v"))])),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "inner".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+                UiNodeV2 {
+                    id: "outer_after".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("x.v"))])),
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "outer_idx".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([(
+                        "expr".to_string(),
+                        json!({"op": "ref", "path": "$index"}),
+                    )])),
+                    when: None,
+                    repeat: None,
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data),
+        };
+        let html = render_surface_v2_html(&surface_shadow, &ctx);
+        assert_eq!(html.matches(">O0<").count(), 2);
+        assert_eq!(html.matches(">O1<").count(), 2);
+        assert_eq!(html.matches(">I0<").count(), 2);
+        assert_eq!(html.matches(">I1<").count(), 2);
+        // `$index` is bound in scoped_data on each iteration for parity with
+        // pre-optimization behavior (resolve_binding/eval_expr reject `$` paths,
+        // so outer_idx renders empty without panicking).
+        assert_eq!(html.matches("data-node-id=\"outer_idx\"></p>").count(), 2);
+
+        // 3. Expansion cap via max_items and MAX_EXPANDED_NODES_PER_SURFACE
+        let mut many_items = Vec::new();
+        for i in 0..300 {
+            many_items.push(json!({"label": format!("Item{i}")}));
+        }
+        let mut cap_data = Map::new();
+        cap_data.insert("many".to_string(), Value::Array(many_items));
+        let surface_cap = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "s-cap".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["row".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "row".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("it.label"))])),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "many".to_string(),
+                        item_var: "it".to_string(),
+                        max_items: Some(5),
+                    }),
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(cap_data),
+        };
+        let html_cap = render_surface_v2_html(&surface_cap, &ctx);
+        assert_eq!(html_cap.matches("data-node-id=\"row\"").count(), 5);
+        assert!(html_cap.contains(">Item4<"));
+        assert!(!html_cap.contains(">Item5<"));
     }
 }

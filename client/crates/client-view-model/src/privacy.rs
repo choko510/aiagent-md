@@ -1343,3 +1343,157 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
     out.push_str("</section>");
     out
 }
+
+#[cfg(test)]
+mod html_regression_tests {
+    use super::*;
+
+    #[test]
+    fn privacy_html_covers_all_dsar_erasure_retention_and_legal_hold_states() {
+        let mut state = PrivacyViewModelState::new();
+        state.error_banner = Some("Err <script>&\"'".to_string());
+
+        // DSAR: Submitting
+        let _ = state.trigger_dsar_export("user", "u<1>");
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("Err &lt;script&gt;&amp;&quot;&#39;"));
+        assert!(html.contains("Submitting DSAR export for user: u&lt;1&gt;..."));
+
+        // DSAR: InProgress with pct + cancelable
+        state.apply_dsar_export_progress("job-1", "running", Some(45), true);
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("Job job-1: running (45%)"));
+        assert!(html.contains("data-privacy-action=\"dsar-cancel\""));
+
+        // DSAR: Ready with default download URL + sha256
+        state.apply_dsar_export_ready("job-1", "completed", Some("deadbeef".to_string()), None);
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("SHA-256: <code>deadbeef</code>"));
+        assert!(html.contains("href=\"/v1/privacy/dsar/job-1/download\""));
+
+        // DSAR: Ready with explicit download URL
+        state.apply_dsar_export_ready(
+            "job-1",
+            "completed",
+            None,
+            Some("https://dl.example/bundle?a=1&b=2".to_string()),
+        );
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("href=\"https://dl.example/bundle?a=1&amp;b=2\""));
+
+        // DSAR: Cancelled & Failed
+        state.apply_dsar_export_cancelled("job-1");
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Export job-1 cancelled.")
+        );
+        state.apply_dsar_export_failed("boom <1>");
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Export failed: boom &lt;1&gt;")
+        );
+
+        // Erasure: PreviewLoading -> BlockedByLegalHold -> AwaitingExplicitConfirmation -> PartialFailure -> Completed -> Failed
+        let _ = state.request_erasure_preview("user", "u-1", None);
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Loading erasure preview for user: u-1...")
+        );
+
+        state.apply_erasure_preview(ErasurePreviewInput {
+            job_id: "er-1".to_string(),
+            subject_type: "user".to_string(),
+            subject_id: "u-1".to_string(),
+            blocked_by_legal_hold: true,
+            blocking_hold_ids: vec!["lh-1".to_string(), "lh-<2>".to_string()],
+            confirm_token: None,
+            estimated_counts: BTreeMap::new(),
+        });
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("blocked by active legal holds: lh-1, lh-&lt;2&gt;")
+        );
+
+        let mut counts = BTreeMap::new();
+        counts.insert("messages".to_string(), 12);
+        counts.insert("blobs".to_string(), 3);
+        state.apply_erasure_preview(ErasurePreviewInput {
+            job_id: "er-2".to_string(),
+            subject_type: "user".to_string(),
+            subject_id: "u-1".to_string(),
+            blocked_by_legal_hold: false,
+            blocking_hold_ids: Vec::new(),
+            confirm_token: Some("tok-123".to_string()),
+            estimated_counts: counts,
+        });
+        let _ = state.set_erasure_irreversible_acknowledged(true);
+        let _ = state.set_erasure_confirmation_text("ERASE");
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("<strong>15</strong> record(s)"));
+        assert!(html.contains("<li>messages: 12</li>"));
+        assert!(html.contains("<li>blobs: 3</li>"));
+        assert!(html.contains("checked"));
+
+        state.apply_erasure_partial(
+            "er-2",
+            "db ok",
+            vec!["s3".to_string(), "search".to_string()],
+            true,
+        );
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("Failed stores: s3, search"));
+        assert!(html.contains("data-privacy-action=\"erasure-retry\""));
+
+        state.apply_erasure_confirmed("er-2", "all cleared");
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Erasure er-2 completed: all cleared")
+        );
+
+        state.apply_erasure_failed(Some("er-2".to_string()), "timeout");
+        assert!(
+            render_privacy_settings_section_html(&state.project())
+                .contains("Erasure failed: timeout")
+        );
+
+        // Admin controls: Retention policies + Legal holds (active & released) + GC summary
+        state.set_privacy_admin(true);
+        state.set_retention_policies(vec![RetentionPolicyItemViewModel {
+            data_category: "chat_messages".to_string(),
+            retention_days: 90,
+            enabled: true,
+            updated_at: None,
+        }]);
+        state.set_legal_holds(vec![
+            LegalHoldItemViewModel {
+                id: "hold-active".to_string(),
+                subject_type: "user".to_string(),
+                subject_id: "u-1".to_string(),
+                reason: "audit & compliance".to_string(),
+                placed_at: None,
+                released_at: None,
+                active: true,
+                badge_tone: PrivacyBadgeTone::Warning,
+            },
+            LegalHoldItemViewModel {
+                id: "hold-released".to_string(),
+                subject_type: "user".to_string(),
+                subject_id: "u-2".to_string(),
+                reason: "closed".to_string(),
+                placed_at: None,
+                released_at: Some("2026-12-01T00:00:00Z".to_string()),
+                active: false,
+                badge_tone: PrivacyBadgeTone::Neutral,
+            },
+        ]);
+        state.apply_retention_gc_summary("deleted 42 rows");
+        let html = render_privacy_settings_section_html(&state.project());
+        assert!(html.contains("chat_messages"));
+        assert!(html.contains("90 days (enabled)"));
+        assert!(html.contains("audit &amp; compliance"));
+        assert!(html.contains("data-hold-id=\"hold-active\""));
+        assert!(html.contains("data-privacy-action=\"legal-hold-release\""));
+        assert!(html.contains("hold-released"));
+        assert!(html.contains("deleted 42 rows"));
+    }
+}

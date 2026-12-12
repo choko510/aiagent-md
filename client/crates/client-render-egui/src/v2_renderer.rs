@@ -304,6 +304,9 @@ fn render_node_v2(
             .max_items
             .unwrap_or(MAX_COLLECTION_ITEMS)
             .min(MAX_COLLECTION_ITEMS);
+        if items.is_empty() || cap == 0 {
+            return;
+        }
         let mut scoped_data = Value::Object(data_model.as_object().cloned().unwrap_or_default());
         if let Some(map) = scoped_data.as_object_mut() {
             map.insert(repeat.item_var.clone(), Value::Null);
@@ -1111,5 +1114,120 @@ mod repeat_tests {
         });
         full_out.textures_delta.clear();
         assert_eq!(output.rendered_nodes, MAX_EXPANDED_NODES_PER_SURFACE);
+    }
+
+    #[test]
+    fn egui_v2_renderer_repeat_handles_empty_array_and_shadowing() {
+        let mut data_empty = Map::new();
+        data_empty.insert("rows".to_string(), json!([]));
+        let surface_empty = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "egui_empty".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["item".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "item".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("x.v"))])),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "rows".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data_empty),
+        };
+        let (theme, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let ctx = egui::Context::default();
+        let mut state = SurfaceV2RenderState::default();
+        let mut output = SurfaceV2RenderOutput::default();
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = render_surface_v2(ui, &surface_empty, &theme, &mut state);
+            });
+        });
+        full_out.textures_delta.clear();
+        assert_eq!(output.rendered_nodes, 1);
+
+        let mut data = Map::new();
+        data.insert("outer".to_string(), json!([{"v": "O0"}, {"v": "O1"}]));
+        data.insert("inner".to_string(), json!([{"v": "I0"}, {"v": "I1"}]));
+        let surface_nested = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "egui_nested_shadow".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["outer_col".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "outer_col".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["inner_txt".to_string(), "outer_idx".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "outer".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+                UiNodeV2 {
+                    id: "inner_txt".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("x.v"))])),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "inner".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: None,
+                    }),
+                },
+                UiNodeV2 {
+                    id: "outer_idx".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(Map::from_iter([("binding".to_string(), json!("$index"))])),
+                    when: None,
+                    repeat: None,
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data),
+        };
+        let mut full_out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = render_surface_v2(ui, &surface_nested, &theme, &mut state);
+            });
+        });
+        full_out2.textures_delta.clear();
+        assert_eq!(output.rendered_nodes, 9);
     }
 }
