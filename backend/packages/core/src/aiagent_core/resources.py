@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,7 +26,6 @@ from typing import Any, Literal
 
 from .config import ConfigError
 from .config import profile as security_profile
-from .resource_governor import HostResourceGovernor, ResourceLimits
 
 if sys.platform != "win32":
     import resource as _posix_resource
@@ -35,7 +34,7 @@ else:  # pragma: no cover - Windows host fallback
 
 PressureLevel = Literal["NORMAL", "SOFT_PRESSURE", "DRAINING", "EMERGENCY_STOP", "UNAVAILABLE"]
 ResourceClass = Literal["run", "tool", "browser", "parser", "build", "embedding"]
-ResourceProfileName = Literal["development-core-2g", "development-4g", "standard-8g"]
+ResourceProfileName = Literal["development-core-2g", "development-4g", "standard-8g", "expanded-16g"]
 
 RESOURCE_CLASSES: tuple[ResourceClass, ...] = ("run", "tool", "browser", "parser", "build", "embedding")
 HEAVY_RESOURCE_CLASSES: frozenset[ResourceClass] = frozenset({"browser", "parser", "build", "embedding"})
@@ -98,6 +97,9 @@ class ResourceProfile:
     soft_max_age_s: float = 3600.0
     min_uptime_before_recycle_s: float = 30.0
     recycle_cooldown_s: float = 60.0
+    max_cpu_pct: float = 90.0
+    fd_pressure_ratio: float = 0.85
+    max_open_fds: int | None = None
 
     @property
     def effective_budget_mib(self) -> int:
@@ -199,6 +201,36 @@ RESOURCE_PROFILES: dict[ResourceProfileName, ResourceProfile] = {
         soft_max_jobs=200,
         soft_max_age_s=3600.0,
     ),
+    "expanded-16g": ResourceProfile(
+        name="expanded-16g",
+        total_ram_mib=16384,
+        os_vm_reserve_mib=1536,
+        db_reserve_mib=4096,
+        control_plane_reserve_mib=2560,
+        runtime_workers=4,
+        runtime_memory_mib=2048,
+        cell_headroom_mib=3072,
+        worker_concurrency=4,
+        optional_workers_default=True,
+        db_pools={
+            "api": 24,
+            "runtime": 24,
+            "model_gateway": 12,
+            "tool_gateway": 12,
+            "relay": 8,
+            "checkpointer": 12,
+        },
+        class_limits={
+            "run": ResourceClassPolicy(max_concurrency=8, max_per_owner=4, max_queue_depth=32, deadline_s=30.0),
+            "tool": ResourceClassPolicy(max_concurrency=16, max_per_owner=8, max_queue_depth=64, deadline_s=15.0),
+            "browser": ResourceClassPolicy(max_concurrency=4, max_per_owner=2, max_queue_depth=16, deadline_s=20.0),
+            "parser": ResourceClassPolicy(max_concurrency=8, max_per_owner=4, max_queue_depth=16, deadline_s=15.0),
+            "build": ResourceClassPolicy(max_concurrency=4, max_per_owner=2, max_queue_depth=16, deadline_s=30.0),
+            "embedding": ResourceClassPolicy(max_concurrency=8, max_per_owner=4, max_queue_depth=32, deadline_s=10.0),
+        },
+        soft_max_jobs=400,
+        soft_max_age_s=3600.0,
+    ),
 }
 
 
@@ -206,6 +238,7 @@ RESOURCE_PROFILE_ALIASES: dict[str, ResourceProfileName] = {
     "core-2g": "development-core-2g",
     "standard-4g": "development-4g",
     "expanded-8g": "standard-8g",
+    "standard-16g": "expanded-16g",
 }
 
 
@@ -325,6 +358,7 @@ class ResourceSnapshot:
     host_mem_available_bytes: int | None = None
     memory_source: Literal["cgroup_v2", "proc_meminfo", "process_only", "unavailable"] = "unavailable"
     observed_ram_limit_bytes: int | None = None
+    cpu_pct: float | None = None
 
 
 def _read_text(path: Path) -> str | None:
@@ -711,6 +745,8 @@ class GovernorDecision:
     blocked: bool
     block_reason: str | None
     retry_after_s: int | None
+    cpu_pct: float | None = None
+    fd_ratio: float | None = None
 
 
 class LeakDetector:
@@ -819,11 +855,14 @@ class ResourceGovernor:
         profile: ResourceProfile | None = None,
         *,
         snapshot_provider: Callable[[], ResourceSnapshot] | None = None,
+        decision_max_age_s: float = 1.0,
     ) -> None:
         self.profile = profile or active_resource_profile()
         self._snapshot_provider = snapshot_provider or collect_resource_snapshot
+        self._decision_max_age_s = max(0.0, float(decision_max_age_s))
         self._lock = threading.Lock()
         self._pressure: PressureLevel = "NORMAL"
+        self._manual_drain = False
         self._above_soft_streak = 0
         self._above_drain_streak = 0
         self._above_emerg_streak = 0
@@ -832,6 +871,10 @@ class ResourceGovernor:
         self._last_decision: GovernorDecision | None = None
         self._last_oom_total: int | None = None
         self._last_oom_kill_total: int | None = None
+        self._last_cpu_usage_usec: int | None = None
+        self._last_cpu_sample_at: float | None = None
+        self._last_cpu_source_explicit: bool | None = None
+        self._last_cpu_pct: float | None = None
         self._last_snapshot: ResourceSnapshot | None = None
         self._history: collections.deque[tuple[float, PressureLevel, float | None]] = collections.deque(
             maxlen=_DEFAULT_HISTORY_MAX
@@ -843,7 +886,45 @@ class ResourceGovernor:
         self._recycle_count = 0
         self.leak_detector = LeakDetector()
 
-        self._host_governor = HostResourceGovernor(ResourceLimits())
+    @property
+    def is_draining(self) -> bool:
+        with self._lock:
+            return self._manual_drain or self._pressure in ("DRAINING", "EMERGENCY_STOP")
+
+    def enter_drain(self) -> None:
+        """Manually place the governor into draining mode, rejecting new admissions."""
+        with self._lock:
+            self._manual_drain = True
+
+    def exit_drain(self) -> None:
+        """Clear manual draining mode."""
+        with self._lock:
+            self._manual_drain = False
+
+    def set_queue_depth(self, resource_class: ResourceClass, depth: int) -> None:
+        """Set the observed queue depth for `resource_class`."""
+        with self._lock:
+            self._queued[resource_class] = max(0, int(depth))
+
+    def increment_queue(self, resource_class: ResourceClass, delta: int = 1) -> int:
+        """Adjust the tracked queue depth for `resource_class` by `delta` and return the new depth."""
+        with self._lock:
+            new_val = max(0, self._queued[resource_class] + int(delta))
+            self._queued[resource_class] = new_val
+            return new_val
+
+    def queue_depth(self, resource_class: ResourceClass) -> int:
+        with self._lock:
+            return self._queued[resource_class]
+
+    def active_leases(self, resource_class: ResourceClass | None = None, *, now: float | None = None) -> int:
+        """Return count of active (non-expired) leases, optionally filtered by `resource_class`."""
+        t_now = time.monotonic() if now is None else now
+        with self._lock:
+            self._reap_expired_locked(t_now)
+            if resource_class is None:
+                return len(self._leases)
+            return sum(1 for ls in self._leases.values() if ls.resource_class == resource_class)
 
     def _compute_usage_ratio(self, snap: ResourceSnapshot) -> tuple[float | None, bool]:
         """Return (usage_ratio, oom_triggered)."""
@@ -876,22 +957,95 @@ class ResourceGovernor:
 
         return None, oom_triggered
 
+    def _compute_cpu_pct(self, snap: ResourceSnapshot, t_now: float, *, explicit_snapshot: bool = False) -> float | None:
+        """Compute CPU percentage from explicit snapshot field or cgroup v2 usage_usec delta."""
+        if snap.cpu_pct is not None:
+            self._last_cpu_pct = float(snap.cpu_pct)
+            self._last_cpu_source_explicit = explicit_snapshot
+            return self._last_cpu_pct
+
+        if snap.cgroup.available and snap.cgroup.cpu_usage_usec is not None:
+            cur_usec = snap.cgroup.cpu_usage_usec
+            prev_usec = self._last_cpu_usage_usec
+            prev_t = self._last_cpu_sample_at
+            prev_explicit = self._last_cpu_source_explicit
+            if prev_explicit is not None and prev_explicit != explicit_snapshot:
+                self._last_cpu_usage_usec = cur_usec
+                self._last_cpu_sample_at = t_now
+                self._last_cpu_source_explicit = explicit_snapshot
+                self._last_cpu_pct = None
+                return None
+            if prev_usec is None or prev_t is None:
+                self._last_cpu_usage_usec = cur_usec
+                self._last_cpu_sample_at = t_now
+                self._last_cpu_source_explicit = explicit_snapshot
+                return self._last_cpu_pct
+            dt = t_now - prev_t
+            if dt < 0.05:
+                return self._last_cpu_pct
+            delta_usec = cur_usec - prev_usec
+            self._last_cpu_usage_usec = cur_usec
+            self._last_cpu_sample_at = t_now
+            self._last_cpu_source_explicit = explicit_snapshot
+            if delta_usec >= 0:
+                if (
+                    snap.cgroup.cpu_quota_us is not None
+                    and snap.cgroup.cpu_period_us is not None
+                    and snap.cgroup.cpu_quota_us > 0
+                    and snap.cgroup.cpu_period_us > 0
+                ):
+                    eff_cores = snap.cgroup.cpu_quota_us / snap.cgroup.cpu_period_us
+                else:
+                    eff_cores = float(os.cpu_count() or 1)
+                pct = (delta_usec / (dt * 1_000_000.0 * max(0.01, eff_cores))) * 100.0
+                self._last_cpu_pct = pct
+                return pct
+            return self._last_cpu_pct
+
+        self._last_cpu_pct = None
+        self._last_cpu_source_explicit = explicit_snapshot
+        return None
+
+    def _compute_fd_pressure(self, snap: ResourceSnapshot) -> tuple[float | None, bool]:
+        """Return (fd_ratio, fd_exceeded) from process open_fds against profile and OS limits."""
+        open_fds = snap.process.open_fds
+        if open_fds is None or open_fds < 0:
+            return None, False
+        fd_limit = snap.process.fd_limit
+        ratio: float | None = None
+        exceeded = False
+        if fd_limit is not None and fd_limit > 0:
+            ratio = open_fds / fd_limit
+            if ratio >= self.profile.fd_pressure_ratio:
+                exceeded = True
+        if self.profile.max_open_fds is not None and open_fds >= self.profile.max_open_fds:
+            exceeded = True
+            if ratio is None and self.profile.max_open_fds > 0:
+                ratio = open_fds / self.profile.max_open_fds
+        return ratio, exceeded
+
     def evaluate(self, snapshot: ResourceSnapshot | None = None, *, now: float | None = None) -> GovernorDecision:
+        explicit_snapshot = snapshot is not None
         snap = snapshot or self._snapshot_provider()
         t_now = time.monotonic() if now is None else now
         with self._lock:
             self._last_snapshot = snap
             ratio, oom_triggered = self._compute_usage_ratio(snap)
+            cpu_pct = self._compute_cpu_pct(snap, t_now, explicit_snapshot=explicit_snapshot)
+            fd_ratio, _ = self._compute_fd_pressure(snap)
+
             if ratio is None and not oom_triggered:
-                self._pressure = "UNAVAILABLE"
+                self._pressure = "DRAINING" if self._manual_drain else "UNAVAILABLE"
                 self._history.append((t_now, self._pressure, None))
                 dec = GovernorDecision(
-                    pressure_level="UNAVAILABLE",
+                    pressure_level=self._pressure,
                     usage_ratio=None,
-                    draining=False,
+                    draining=self._manual_drain,
                     blocked=False,
-                    block_reason=None,
-                    retry_after_s=None,
+                    block_reason="MANUAL_DRAIN" if self._manual_drain else None,
+                    retry_after_s=int(max(5, self.profile.cooldown_s)) if self._manual_drain else None,
+                    cpu_pct=cpu_pct,
+                    fd_ratio=fd_ratio,
                 )
                 self._last_evaluated_at = t_now
                 self._last_decision = dec
@@ -939,36 +1093,47 @@ class ResourceGovernor:
                     self._pressure = "NORMAL"
                     self._last_transition_at = t_now
 
-            self._history.append((t_now, self._pressure, ratio))
-            draining = self._pressure in ("DRAINING", "EMERGENCY_STOP")
-            blocked = self._pressure == "EMERGENCY_STOP"
+            eff_pressure: PressureLevel = (
+                "DRAINING" if self._manual_drain and self._pressure != "EMERGENCY_STOP" else self._pressure
+            )
+            self._history.append((t_now, eff_pressure, ratio))
+            draining = eff_pressure in ("DRAINING", "EMERGENCY_STOP")
+            blocked = eff_pressure == "EMERGENCY_STOP"
             reason = (
                 "MEMORY_OOM_OR_CRITICAL_PRESSURE"
-                if self._pressure == "EMERGENCY_STOP"
-                else ("MEMORY_DRAIN_PRESSURE" if self._pressure == "DRAINING" else None)
+                if eff_pressure == "EMERGENCY_STOP"
+                else (
+                    "MANUAL_DRAIN"
+                    if self._manual_drain
+                    else ("MEMORY_DRAIN_PRESSURE" if eff_pressure == "DRAINING" else None)
+                )
             )
-            retry_after = int(max(5, self.profile.cooldown_s)) if self._pressure != "NORMAL" else None
+            retry_after = int(max(5, self.profile.cooldown_s)) if eff_pressure != "NORMAL" else None
             dec = GovernorDecision(
-                pressure_level=self._pressure,
+                pressure_level=eff_pressure,
                 usage_ratio=ratio,
                 draining=draining,
                 blocked=blocked,
                 block_reason=reason,
                 retry_after_s=retry_after,
+                cpu_pct=cpu_pct,
+                fd_ratio=fd_ratio,
             )
             self._last_evaluated_at = t_now
             self._last_decision = dec
             return dec
 
-    def current_decision(self, *, max_age_s: float = 1.0) -> GovernorDecision:
+    def current_decision(self, *, max_age_s: float | None = None, now: float | None = None) -> GovernorDecision:
+        eff_max_age = self._decision_max_age_s if max_age_s is None else max(0.0, float(max_age_s))
+        t_now = time.monotonic() if now is None else now
         with self._lock:
             if (
                 self._last_decision is not None
                 and self._last_evaluated_at is not None
-                and (time.monotonic() - self._last_evaluated_at) <= max_age_s
+                and 0.0 <= (t_now - self._last_evaluated_at) <= eff_max_age
             ):
                 return self._last_decision
-        return self.evaluate()
+        return self.evaluate(now=t_now)
 
     def _reap_expired_locked(self, t_now: float) -> int:
         expired = [tok for tok, lease in self._leases.items() if lease.expires_at <= t_now]
@@ -997,11 +1162,17 @@ class ResourceGovernor:
         lease_epoch: int,
         deadline_s: float | None = None,
         now: float | None = None,
+        max_age_s: float | None = None,
+        refresh: bool = True,
+        queue_depth: int | None = None,
     ) -> ResourceLease:
-        """Reserve an ownership-bound slot for `resource_class`, enforcing concurrency, fairness, and pressure."""
+        """Reserve an ownership-bound slot for `resource_class`, refreshing stale pressure automatically."""
         policy = self.profile.class_limits[resource_class]
         t_now = time.monotonic() if now is None else now
         eff_deadline = policy.deadline_s if deadline_s is None else max(0.5, float(deadline_s))
+
+        if refresh:
+            self.current_decision(max_age_s=max_age_s, now=t_now)
 
         with self._lock:
             self._reap_expired_locked(t_now)
@@ -1011,6 +1182,13 @@ class ResourceGovernor:
                     retry_after_s=int(max(5, self.profile.cooldown_s)),
                     pressure_level=self._pressure,
                     http_status=503,
+                )
+            if self._manual_drain:
+                raise ResourceExhaustedError(
+                    "MANUAL_DRAIN",
+                    retry_after_s=int(max(5, self.profile.cooldown_s)),
+                    pressure_level="DRAINING",
+                    http_status=429,
                 )
             if self._pressure == "DRAINING":
                 raise ResourceExhaustedError(
@@ -1023,6 +1201,33 @@ class ResourceGovernor:
                 raise ResourceExhaustedError(
                     f"SOFT_PRESSURE_THROTTLED:{resource_class}",
                     retry_after_s=int(max(3, self.profile.cooldown_s // 2)),
+                    pressure_level=self._pressure,
+                    http_status=429,
+                )
+
+            if self._last_snapshot is not None:
+                _, fd_exceeded = self._compute_fd_pressure(self._last_snapshot)
+                if fd_exceeded:
+                    raise ResourceExhaustedError(
+                        "FD_LIMIT_PRESSURE",
+                        retry_after_s=int(max(5, self.profile.cooldown_s)),
+                        pressure_level=self._pressure,
+                        http_status=429,
+                    )
+
+            if self._last_cpu_pct is not None and self._last_cpu_pct >= self.profile.max_cpu_pct:
+                raise ResourceExhaustedError(
+                    "CPU_PRESSURE_LIMIT",
+                    retry_after_s=int(max(3, self.profile.cooldown_s // 2)),
+                    pressure_level=self._pressure,
+                    http_status=429,
+                )
+
+            eff_queue = self._queued[resource_class] if queue_depth is None else max(0, int(queue_depth))
+            if eff_queue >= policy.max_queue_depth:
+                raise ResourceExhaustedError(
+                    f"QUEUE_DEPTH_LIMIT:{resource_class}",
+                    retry_after_s=2,
                     pressure_level=self._pressure,
                     http_status=429,
                 )
@@ -1057,6 +1262,73 @@ class ResourceGovernor:
             )
             self._leases[token] = lease
             return lease
+
+    @contextlib.contextmanager
+    def lease(
+        self,
+        resource_class: ResourceClass,
+        *,
+        owner_key: str,
+        task_id: str,
+        run_id: str,
+        lease_epoch: int,
+        deadline_s: float | None = None,
+        now: float | None = None,
+        max_age_s: float | None = None,
+        refresh: bool = True,
+        queue_depth: int | None = None,
+    ) -> Iterator[ResourceLease]:
+        """Context manager that admits a slot and guarantees release even if the work raises."""
+        acquired = self.admit(
+            resource_class,
+            owner_key=owner_key,
+            task_id=task_id,
+            run_id=run_id,
+            lease_epoch=lease_epoch,
+            deadline_s=deadline_s,
+            now=now,
+            max_age_s=max_age_s,
+            refresh=refresh,
+            queue_depth=queue_depth,
+        )
+        try:
+            yield acquired
+        finally:
+            self.release(acquired, run_id=run_id, lease_epoch=lease_epoch)
+
+    def renew_lease(
+        self,
+        lease: ResourceLease,
+        *,
+        extend_s: float,
+        run_id: str | None = None,
+        lease_epoch: int | None = None,
+        now: float | None = None,
+    ) -> ResourceLease | None:
+        """Extend an active lease's TTL if ownership matches and it has not expired."""
+        t_now = time.monotonic() if now is None else now
+        ext = max(0.5, float(extend_s))
+        with self._lock:
+            self._reap_expired_locked(t_now)
+            existing = self._leases.get(lease.token)
+            if existing is None:
+                return None
+            if run_id is not None and existing.run_id != run_id:
+                return None
+            if lease_epoch is not None and existing.lease_epoch != lease_epoch:
+                return None
+            updated = ResourceLease(
+                token=existing.token,
+                resource_class=existing.resource_class,
+                owner_key=existing.owner_key,
+                task_id=existing.task_id,
+                run_id=existing.run_id,
+                lease_epoch=existing.lease_epoch,
+                acquired_at=existing.acquired_at,
+                expires_at=t_now + ext,
+            )
+            self._leases[existing.token] = updated
+            return updated
 
     def release(
         self,
@@ -1161,6 +1433,7 @@ class ResourceGovernor:
                     "fdLimit": snap.process.fd_limit,
                     "childProcesses": snap.process.child_processes,
                     "threads": snap.process.threads,
+                    "cpuPct": round(self._last_cpu_pct, 2) if self._last_cpu_pct is not None else None,
                 },
                 "pools": {
                     "dbPoolMax": db_pool_max_size(role),
@@ -1183,7 +1456,6 @@ class ResourceGovernor:
                     "reason": feas.reason,
                 },
             }
-
 
 def build_resource_projection(
     *,
