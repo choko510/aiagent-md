@@ -138,6 +138,7 @@ def main() -> int:
         is_explicit_searxng_service_url,
     )
 
+    os.environ.setdefault("AIAGENT_PROFILE", "test")
     os.environ["AIAGENT_SEARXNG_INTERNAL_HOST"] = "searxng:8080"
     assert is_explicit_searxng_service_url("http://searxng:8080/search") is True
     assert is_explicit_searxng_service_url("http://127.0.0.1:5432/search") is False
