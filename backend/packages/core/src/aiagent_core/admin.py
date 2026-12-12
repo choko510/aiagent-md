@@ -11,6 +11,8 @@ python -m aiagent_core.admin gc --days 30
 python -m aiagent_core.admin memory-tombstone-init (once, before Memory APIs are enabled)
 python -m aiagent_core.admin memory-tombstone-reseal (after inspecting a valid log with a stale/missing seal)
 python -m aiagent_core.admin memory-reconcile   (after restore-bump/adopt-runs: external tombstone replay)
+python -m aiagent_core.admin erasure-tombstone-init (initialize empty gen-0 external erasure tombstone log)
+python -m aiagent_core.admin erasure-reconcile  (re-apply external erasure tombstones after restore)
 """
 
 from __future__ import annotations
@@ -294,9 +296,88 @@ def quarantine_after_restore(owner_dsn: str) -> dict[str, int]:
     }
 
 
+def assert_erasure_reconciliation_complete(owner_dsn: str) -> dict[str, Any]:
+    """Fail-closed quarantine gate: refuse resuming dispatch or services until erasure reconciliation is complete.
+
+    Checks `agent.privacy_restore_state` for the current `restore_incarnation` and verifies no unresolved
+    `RESTORE_TOMBSTONE_LEGAL_HOLD_CONFLICT` rows remain in `agent.privacy_jobs`.
+    """
+    with connect(owner_dsn) as c:
+        sc = c.execute("SELECT restore_incarnation FROM agent.schema_control LIMIT 1").fetchone()
+        incarnation = int(sc["restore_incarnation"]) if sc and sc.get("restore_incarnation") is not None else 1
+
+        has_state_tbl = (c.execute("SELECT to_regclass('agent.privacy_restore_state') AS t").fetchone() or {}).get(
+            "t"
+        ) is not None
+        state_status = "not_applicable"
+        ext_gen = 0
+
+        if has_state_tbl:
+            row = c.execute(
+                """
+                SELECT status, external_generation, tombstone_chain_head,
+                       tombstones_processed, conflict_count, reconciled_at
+                FROM agent.privacy_restore_state
+                WHERE restore_incarnation = %s
+                """,
+                (incarnation,),
+            ).fetchone()
+            if row is not None:
+                state_status = str(row["status"])
+                ext_gen = int(row["external_generation"])
+                conflict_count = int(row["conflict_count"])
+                if state_status != "reconciled" or conflict_count > 0:
+                    raise RuntimeError(
+                        f"erasure reconciliation incomplete for restore_incarnation={incarnation}: "
+                        f"status={state_status!r}, conflict_count={conflict_count}"
+                    )
+            else:
+                is_prod = os.environ.get("AIAGENT_PROFILE", "").strip().lower() == "production"
+                has_tombstone_env = bool(os.environ.get("AIAGENT_ERASURE_TOMBSTONE_LOG", "").strip())
+                if incarnation > 1 and (is_prod or has_tombstone_env):
+                    raise RuntimeError(
+                        f"erasure reconciliation state missing for restore_incarnation={incarnation}; "
+                        "run `aiagent-ops erasure-reconcile` or `aiagent-admin erasure-reconcile` first"
+                    )
+
+        has_jobs_tbl = (c.execute("SELECT to_regclass('agent.privacy_jobs') AS t").fetchone() or {}).get(
+            "t"
+        ) is not None
+        if has_jobs_tbl:
+            tenants = c.execute("SELECT id FROM agent.tenants").fetchall()
+            conflict_jobs = 0
+            for trow in tenants:
+                tid = str(trow["id"])
+                with c.transaction():
+                    c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (tid,))
+                    cnt_row = c.execute(
+                        """
+                        SELECT count(*) AS cnt
+                        FROM agent.privacy_jobs
+                        WHERE tenant_id = %s
+                          AND error_code = 'RESTORE_TOMBSTONE_LEGAL_HOLD_CONFLICT'
+                        """,
+                        (tid,),
+                    ).fetchone()
+                    conflict_jobs += int(cnt_row["cnt"]) if cnt_row else 0
+            if conflict_jobs > 0:
+                raise RuntimeError(
+                    f"erasure reconciliation blocked: {conflict_jobs} unresolved "
+                    "RESTORE_TOMBSTONE_LEGAL_HOLD_CONFLICT job(s) in agent.privacy_jobs"
+                )
+
+    return {
+        "ok": True,
+        "incarnation": incarnation,
+        "status": state_status,
+        "externalGeneration": ext_gen,
+    }
+
+
 def adopt_runs_after_restore(owner_dsn: str) -> int:
     """Operator step after verifying a restore: non-terminal runs move to the new incarnation with their lease
     cleared; SENDING tool effects become UNKNOWN (they may or may not have happened) and are never auto-resent."""
+    assert_erasure_reconciliation_complete(owner_dsn)
     with connect(owner_dsn) as c, c.transaction():
         c.execute("UPDATE agent.tool_intents SET status_code='UNKNOWN', updated_at=now() WHERE status_code='SENDING'")
         c.execute(
@@ -346,6 +427,8 @@ def main(argv: list[str] | None = None) -> int:
             "memory-tombstone-init",
             "memory-tombstone-reseal",
             "memory-reconcile",
+            "erasure-tombstone-init",
+            "erasure-reconcile",
         ],
     )
     ap.add_argument("--days", type=int, default=30)
@@ -355,7 +438,30 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace-id", default=None)
     ap.add_argument("--token-sha256", default=None)
     ap.add_argument("--stdin", action="store_true", help="Read raw token from stdin to compute SHA-256")
+    ap.add_argument("--tombstone-log-path", type=Path, default=None)
+    ap.add_argument("--tombstone-hmac-key-file", type=Path, default=None)
+    ap.add_argument("--blob-root", type=Path, default=None)
     a = ap.parse_args(argv)
+    if a.cmd == "erasure-tombstone-init":
+        from . import privacy as _privacy
+
+        eff_log = a.tombstone_log_path or _privacy._resolve_tombstone_log_path()
+        if eff_log is None:
+            print(
+                "erasure-tombstone-init requires --tombstone-log-path or AIAGENT_ERASURE_TOMBSTONE_LOG",
+                file=sys.stderr,
+            )
+            return 2
+        eff_key: str | None = None
+        if a.tombstone_hmac_key_file is not None:
+            eff_key = a.tombstone_hmac_key_file.read_text(encoding="utf-8").strip()
+        res = _privacy.ErasureTombstoneLog(eff_log, hmac_key=eff_key).initialize()
+        print(
+            f"external erasure tombstone log initialized: path={res['path']} "
+            f"generation={res['generation']} already_initialized={res['alreadyInitialized']}"
+        )
+        return 0
+
     s = secret("AIAGENT_MIGRATE_DSN")
     assert s is not None
     dsn = s.reveal()
@@ -441,6 +547,29 @@ def main(argv: list[str] | None = None) -> int:
             f"memory reconciled: incarnation={report.incarnation} generation={report.generation}"
             f" replayed={report.replayed} reflected={report.reflected}"
         )
+    elif a.cmd == "erasure-reconcile":
+        from . import privacy as _privacy
+
+        eff_key = None
+        if a.tombstone_hmac_key_file is not None:
+            eff_key = a.tombstone_hmac_key_file.read_text(encoding="utf-8").strip()
+        is_prod = os.environ.get("AIAGENT_PROFILE", "").strip().lower() == "production"
+        erasure_report = _privacy.reapply_erasure_tombstones(
+            dsn,
+            tombstone_log_path=a.tombstone_log_path,
+            hmac_key=eff_key,
+            blob_root=a.blob_root,
+            require_log=is_prod
+            or a.tombstone_log_path is not None
+            or bool(os.environ.get("AIAGENT_ERASURE_TOMBSTONE_LOG", "").strip()),
+            reconciled_by=os.environ.get("AIAGENT_OPERATOR", "operator"),
+        )
+        print(
+            f"erasure reconciled={erasure_report['reconciled']} status={erasure_report['status']} "
+            f"incarnation={erasure_report.get('restoreIncarnation')} generation={erasure_report.get('externalGeneration')} "
+            f"processed={erasure_report['tombstonesProcessed']} conflicts={erasure_report['skippedLegalHoldCount']}"
+        )
+        return 0 if erasure_report["reconciled"] else 2
     else:
         print(gc(dsn, a.days))
     return 0

@@ -1,5 +1,8 @@
 -- 0071 down: Roll back CAMP-K Phase K2 privacy lifecycle tables, policies, grants, and functions (dev/test only).
 
+REVOKE ALL ON agent.privacy_restore_state FROM aiagent_api, aiagent_runtime, aiagent_ops;
+DROP TABLE IF EXISTS agent.privacy_restore_state;
+
 REVOKE ALL ON FUNCTION agent.privacy_list_pending_work(integer) FROM aiagent_runtime, aiagent_ops;
 DROP FUNCTION IF EXISTS agent.privacy_list_pending_work(integer);
 

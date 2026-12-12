@@ -315,3 +315,21 @@ $$;
 
 REVOKE ALL ON FUNCTION agent.privacy_list_pending_work(integer) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION agent.privacy_list_pending_work(integer) TO aiagent_runtime, aiagent_ops;
+
+-- System-wide post-restore erasure tombstone reconciliation state (mirrors agent.memory_restore_state).
+CREATE TABLE IF NOT EXISTS agent.privacy_restore_state (
+    restore_incarnation bigint PRIMARY KEY CHECK (restore_incarnation >= 1),
+    status text NOT NULL CHECK (status IN ('pending', 'reconciled', 'conflict_legal_hold', 'failed')),
+    external_generation bigint NOT NULL DEFAULT 0 CHECK (external_generation >= 0),
+    tombstone_chain_head char(64) NOT NULL CHECK (tombstone_chain_head ~ '^[0-9a-f]{64}$'),
+    tombstones_processed integer NOT NULL DEFAULT 0 CHECK (tombstones_processed >= 0),
+    conflict_count integer NOT NULL DEFAULT 0 CHECK (conflict_count >= 0),
+    conflicts_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+    reconciled_at timestamptz,
+    reconciled_by text NOT NULL DEFAULT 'ops-restore' CHECK (length(reconciled_by) BETWEEN 1 AND 200),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+REVOKE ALL ON agent.privacy_restore_state FROM PUBLIC;
+GRANT SELECT ON agent.privacy_restore_state TO aiagent_api, aiagent_runtime, aiagent_ops;
+GRANT INSERT, UPDATE ON agent.privacy_restore_state TO aiagent_ops;

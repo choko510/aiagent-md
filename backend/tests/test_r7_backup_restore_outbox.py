@@ -37,6 +37,64 @@ def _make_paths(tmp_path: Path) -> DeployPaths:
     )
 
 
+def _provision_prod_tombstone_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    hmac_key: bytes,
+    owner_dsn: str | None = None,
+) -> Path:
+    """Provision an initialized external erasure tombstone log for production restore tests.
+
+    When running in a shared session database (e.g. combined CI shards), seeds the
+    provisioned external ledger with any pre-existing ``agent.privacy_erasure_tombstones``
+    rows already in ``owner_dsn`` so DB-vs-external anti-rewind verification remains strict.
+    """
+    from aiagent_core.privacy import ErasureTombstoneLog
+
+    log_path = tmp_path / "erasure-tombstones.jsonl"
+    tombstone_log = ErasureTombstoneLog(log_path, hmac_key=hmac_key)
+    tombstone_log.initialize()
+    if owner_dsn:
+        with psycopg.connect(owner_dsn) as conn:
+            has_table = conn.execute("SELECT to_regclass('agent.privacy_erasure_tombstones')").fetchone()
+            if has_table and has_table[0] is not None:
+                rows = conn.execute(
+                    """
+                    SELECT t.tenant_id, t.subject_type, t.subject_id, t.job_id,
+                           t.receipt_sha256, MIN(t.erased_at) AS erased_at,
+                           ARRAY_AGG(DISTINCT t.store_id ORDER BY t.store_id) AS stores,
+                           j.receipt_json
+                    FROM agent.privacy_erasure_tombstones t
+                    LEFT JOIN agent.privacy_jobs j
+                        ON j.tenant_id = t.tenant_id AND j.id = t.job_id
+                    GROUP BY t.tenant_id, t.subject_type, t.subject_id, t.job_id,
+                             t.receipt_sha256, j.receipt_json
+                    ORDER BY MIN(t.erased_at) ASC, t.job_id ASC
+                    """
+                ).fetchall()
+                for row in rows:
+                    rec_json = row[7]
+                    approved_scope = (
+                        dict(rec_json["approvedScope"])
+                        if isinstance(rec_json, dict) and isinstance(rec_json.get("approvedScope"), dict)
+                        else None
+                    )
+                    tombstone_log.append(
+                        tenant_id=str(row[0]),
+                        subject_type=str(row[1]),
+                        subject_id=str(row[2]),
+                        job_id=str(row[3]),
+                        receipt_sha256=str(row[4]),
+                        erased_at=row[5].isoformat() if hasattr(row[5], "isoformat") else str(row[5]),
+                        stores=[str(s) for s in (row[6] or [])],
+                        approved_scope=approved_scope,
+                    )
+    monkeypatch.setenv("AIAGENT_ERASURE_TOMBSTONE_LOG", str(log_path))
+    monkeypatch.setenv("AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY", hmac_key.hex())
+    return log_path
+
+
 def test_backup_production_refuses_plaintext_without_key(pg, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
     monkeypatch.delenv("AIAGENT_BACKUP_KEY", raising=False)
@@ -57,6 +115,7 @@ def test_encrypted_backup_aead_hmac_tamper_detection_and_key_rotation(
     paths = _make_paths(tmp_path)
     k1 = os.urandom(32)
     k2 = os.urandom(32)
+    _provision_prod_tombstone_log(tmp_path, monkeypatch, hmac_key=k1, owner_dsn=pg.owner)
     bdir = tmp_path / "b_enc"
 
     summary = backup(
@@ -213,6 +272,7 @@ def test_k1_rev_002_and_005_hmac_strip_and_retired_k1_keyring(
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
     paths = _make_paths(tmp_path)
     k2 = os.urandom(32)
+    _provision_prod_tombstone_log(tmp_path, monkeypatch, hmac_key=k2, owner_dsn=pg.owner)
     bdir = tmp_path / "b_k2_only"
 
     backup(paths, pg.owner, bdir, db_format="logical", keyring={"k2": k2}, active_key_id="k2")
@@ -246,6 +306,7 @@ def test_logical_backup_restore_preserves_jsonb_scalars(
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
     paths = _make_paths(tmp_path)
     k1 = os.urandom(32)
+    _provision_prod_tombstone_log(tmp_path, monkeypatch, hmac_key=k1, owner_dsn=pg.owner)
     bdir = tmp_path / "b_jsonb_scalars"
     tid = tenant["tenantId"]
     uid = tenant["userId"]
@@ -338,6 +399,7 @@ def test_backup_restore_tamper_downgrade_and_temp_cleanup(pg, tmp_path: Path, mo
         restore(paths, bdir_plain, target_dsn=pg.owner, ack_isolated_target=True, keyring={"k1": k1})
 
     # 2. Encrypted backup: HMAC tamper + AEAD ciphertext bit-flip (past outer sha256) + temp decrypt dir cleanup
+    _provision_prod_tombstone_log(tmp_path, monkeypatch, hmac_key=k1, owner_dsn=pg.owner)
     bdir_enc = tmp_path / "b_enc_hardening"
     backup(paths, pg.owner, bdir_enc, db_format="logical", keyring={"k1": k1}, active_key_id="k1")
 
@@ -570,6 +632,7 @@ def test_r17_artifact_encryption_at_rest_tamper_and_reuse_verification(
     paths = _make_paths(tmp_path)
     k1 = os.urandom(32)
     monkeypatch.setenv("AIAGENT_BACKUP_ENCRYPTION_KEY", k1.hex())
+    _provision_prod_tombstone_log(tmp_path, monkeypatch, hmac_key=k1, owner_dsn=pg.owner)
 
     blobs_dir = tmp_path / "src_blobs"
     ws_dir = tmp_path / "src_workspace"
@@ -740,6 +803,7 @@ def test_r17_mid_backup_and_mid_restore_oserror_leaves_zero_plaintext_temp_files
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
     paths = _make_paths(tmp_path)
     k1 = os.urandom(32)
+    _provision_prod_tombstone_log(tmp_path, monkeypatch, hmac_key=k1, owner_dsn=pg.owner)
 
     temp_root = tmp_path / "io_fail_tmp"
     temp_root.mkdir()
@@ -823,6 +887,7 @@ def test_r17_large_dump_and_artifact_bounded_streaming_memory(
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
     paths = _make_paths(tmp_path)
     k1 = os.urandom(32)
+    _provision_prod_tombstone_log(tmp_path, monkeypatch, hmac_key=k1, owner_dsn=pg.owner)
     payload_size = 16 * 1024 * 1024  # 16 MiB
 
     # 1. Direct streaming AES-256-GCM encrypt/decrypt of a 16 MiB synthetic DB dump

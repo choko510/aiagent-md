@@ -2529,3 +2529,878 @@ def test_r17_04_7_retained_and_unsupported_stores_excluded_from_success_counts(
     assert "pg_audit_records" in receipt["retainedWithJustificationStores"]
     assert "pg_privacy_jobs" in receipt["retainedWithJustificationStores"]
     assert {"pg_audit_records", "pg_privacy_jobs", "unsupported_custom_store"}.issubset(set(receipt["excludedStores"]))
+
+
+# ---------------------------------------------------------------------------
+# 15. CAMP-K2 Final Restore Integrity Hotfix Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def _create_isolated_pg_db(owner_dsn: str, prefix: str) -> tuple[str, str, str]:
+    base_url = owner_dsn.rsplit("/", 1)[0]
+    admin_url = f"{base_url}/postgres"
+    db_name = f"{prefix}_{uuid7().replace('-', '')[:12]}"
+    with psycopg.connect(admin_url, autocommit=True) as aconn:
+        aconn.execute(f'CREATE DATABASE "{db_name}"')
+    return admin_url, db_name, f"{base_url}/{db_name}"
+
+
+def _drop_isolated_pg_db(admin_url: str, db_name: str) -> None:
+    with psycopg.connect(admin_url, autocommit=True) as aconn:
+        aconn.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+            (db_name,),
+        )
+        aconn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+
+
+def _seed_memory_and_vector_row(
+    owner_dsn: str,
+    *,
+    tenant_id: str,
+    user_id: str,
+    task_id: str,
+    created_at: datetime,
+    label: str,
+    attempt_no: int = 1,
+) -> str:
+    mem_id = uuid7()
+    run_id = uuid7()
+    ctx_art_id = uuid7()
+    digest64 = sha256_bytes(f"mem-{label}-{mem_id}".encode())
+    with psycopg.connect(owner_dsn, autocommit=True) as oconn:
+        oconn.execute(
+            """
+            INSERT INTO agent.runs (tenant_id, id, task_id, attempt_no, status_code, input_goal_revision)
+            VALUES (%s, %s, %s, %s, 'SUCCEEDED', 1)
+            """,
+            (tenant_id, run_id, task_id, attempt_no),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.context_artifacts (
+                tenant_id, id, task_id, run_id, owner_user_id, kind,
+                content_sha256, byte_length, nonce, ciphertext, expires_at, created_at
+            )
+            VALUES (%s, %s, %s, %s, %s, 'raw', %s, 12, %s, %s, %s, %s)
+            """,
+            (
+                tenant_id,
+                ctx_art_id,
+                task_id,
+                run_id,
+                user_id,
+                digest64,
+                b"123456789012",
+                b"encryptedmem",
+                created_at + timedelta(days=30),
+                created_at,
+            ),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_scope_epochs (tenant_id, owner_user_id, task_id, source_epoch)
+            VALUES (%s, %s, %s, 1)
+            ON CONFLICT DO NOTHING
+            """,
+            (tenant_id, user_id, task_id),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_records (
+                tenant_id, owner_user_id, task_id, id, source_artifact_id, projection_artifact_id,
+                recipient, consent_basis, observed_at, expires_at, created_at, updated_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, 'user', 'user_explicit', %s, %s, %s, %s)
+            """,
+            (
+                tenant_id,
+                user_id,
+                task_id,
+                mem_id,
+                ctx_art_id,
+                ctx_art_id,
+                created_at,
+                created_at + timedelta(days=30),
+                created_at,
+                created_at,
+            ),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_semantic_vectors (
+                tenant_id, owner_user_id, task_id, memory_id, revision, source_epoch,
+                restore_incarnation, embedding_model_version, content_digest, vector_dims, embedding_json
+            )
+            VALUES (%s, %s, %s, %s, 1, 1, 1, 'embed-v1', %s, 3, '[0.1, 0.2, 0.3]'::jsonb)
+            """,
+            (tenant_id, user_id, task_id, mem_id, digest64),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_index_cursors (
+                tenant_id, owner_user_id, task_id, embedding_model_version,
+                last_indexed_source_epoch, restore_incarnation, status
+            )
+            VALUES (%s, %s, %s, 'embed-v1', 1, 1, 'ready')
+            ON CONFLICT (tenant_id, owner_user_id, task_id, embedding_model_version) DO NOTHING
+            """,
+            (tenant_id, user_id, task_id),
+        )
+    return mem_id
+
+
+def test_k2_hotfix_1_erasure_scope_integrity_preserves_post_erasure_data_b(
+    pg: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hotfix #1: Data A -> Backup A -> Erasure -> Restore A (A erased); Erasure -> New Data B -> Backup B -> Restore B (B preserved!)."""
+    from aiagent_core import migrate, ops
+    from aiagent_core.privacy import ErasureTombstoneLog
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    src_admin_url, src_db_name, src_dsn = _create_isolated_pg_db(pg.owner, "aiagent_k2_scope_src")
+    src_db: Database | None = None
+    try:
+        migrate.up(src_dsn)
+        src_db = Database(src_dsn)
+        t = admin.provision_tenant(src_dsn)
+        tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+
+        t_a = datetime.now(UTC) - timedelta(minutes=10)
+        t_erase = datetime.now(UTC) - timedelta(minutes=5)
+        t_b = datetime.now(UTC) + timedelta(minutes=5)
+
+        # 1. Seed Data A across DB, Memory, Embedding, and Blob A
+        _seed_ui_message_and_note(
+            src_db,
+            tenant_id=tid,
+            user_id=uid,
+            workspace_id=wid,
+            message_content="Data A message before erasure",
+            note_body="Data A note before erasure",
+            created_at=t_a,
+        )
+        task_id = _seed_task_with_goal(src_db, tenant_id=tid, user_id=uid, workspace_id=wid, goal_text="Scope task")
+        mem_a_id = _seed_memory_and_vector_row(
+            src_dsn, tenant_id=tid, user_id=uid, task_id=task_id, created_at=t_a, label="data-a"
+        )
+        blob_root = tmp_path / "live_blobs"
+        blob_a = blob_root / tid / uid / "data_a.bin"
+        blob_a.parent.mkdir(parents=True, exist_ok=True)
+        blob_a.write_bytes(b"BLOB-A-PRE-ERASURE")
+
+        repo_root = tmp_path / "repo"
+        (repo_root / "deploy" / "compose").mkdir(parents=True, exist_ok=True)
+        paths = ops.DeployPaths.from_repo(
+            repo_root,
+            secrets_dir=tmp_path / "secrets",
+            isolation_file=tmp_path / "isolation.json",
+            audit_log_file=tmp_path / "ops-audit.jsonl",
+        )
+        backup_key = os.urandom(32)
+        tomb_key = os.urandom(32)
+        tomb_log = tmp_path / "external_tombstones" / "erasure.jsonl"
+        ErasureTombstoneLog(tomb_log, hmac_key=tomb_key).initialize()
+
+        # 2. Take Backup A before Erasure
+        backup_a_dir = tmp_path / "backup_a"
+        assert (
+            ops.backup(
+                paths,
+                src_dsn,
+                backup_a_dir,
+                artifact_dirs={"blobs": blob_root},
+                db_format="logical",
+                encryption_key=backup_key,
+            )["backupSucceeded"]
+            is True
+        )
+
+        # 3. Execute Erasure at t_erase and verify approvedScope in both receipt_json & external tombstone log
+        owner_svc = PrivacyService(src_db)
+        prev = owner_svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=blob_root, now=t_erase)
+        conf = owner_svc.confirm_erasure(
+            tid,
+            prev["jobId"],
+            prev["confirmToken"],
+            uid,
+            workspace_id=wid,
+            blob_root=blob_root,
+            now=t_erase,
+            tombstone_log_path=tomb_log,
+            tombstone_hmac_key=tomb_key,
+        )
+        assert conf["status"] == "completed"
+        assert not blob_a.exists()
+
+        receipt_scope = conf["receipt"]["approvedScope"]
+        ext_scope = conf["externalTombstone"]["approvedScope"]
+        assert receipt_scope["erasedAt"] == t_erase.isoformat()
+        assert ext_scope == receipt_scope
+        assert f"{tid}/{uid}/data_a.bin" in receipt_scope["deletedBlobPaths"]
+        assert mem_a_id in receipt_scope["deletedRecordIds"]["pg_memory_records"]
+        assert mem_a_id in receipt_scope["deletedRecordIds"]["pg_memory_semantic_vectors"]
+        assert len(receipt_scope["deletedRecordIds"]["pg_ui_messages"]) >= 1
+        assert len(receipt_scope["deletedRecordIds"]["pg_ui_notes"]) >= 1
+
+        # 4. Restore Backup A -> verify Data A is completely erased across DB, Memory, Embedding, and Blob A
+        admin_url_a, db_a_name, dsn_a = _create_isolated_pg_db(pg.owner, "aiagent_k2_scope_a")
+        restored_a_dir = tmp_path / "restored_a"
+        try:
+            rep_a = ops.restore(
+                paths,
+                backup_a_dir,
+                target_dsn=dsn_a,
+                artifact_restore_dir=restored_a_dir,
+                ack_isolated_target=True,
+                encryption_key=backup_key,
+                tombstone_log_path=tomb_log,
+                tombstone_hmac_key=tomb_key,
+                require_tombstone_log=True,
+            )
+            assert rep_a["erasureReconciliationComplete"] is True
+            assert not (restored_a_dir / "blobs" / tid / uid / "data_a.bin").exists()
+            with psycopg.connect(dsn_a) as rc:
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.ui_messages WHERE tenant_id=%s AND owner_user_id=%s", (tid, uid)
+                    ).fetchone()[0]
+                    == 0
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.ui_notes WHERE tenant_id=%s AND owner_user_id=%s", (tid, uid)
+                    ).fetchone()[0]
+                    == 0
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_records WHERE tenant_id=%s AND owner_user_id=%s AND revoked_at IS NULL",
+                        (tid, uid),
+                    ).fetchone()[0]
+                    == 0
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_semantic_vectors WHERE tenant_id=%s AND owner_user_id=%s",
+                        (tid, uid),
+                    ).fetchone()[0]
+                    == 0
+                )
+        finally:
+            _drop_isolated_pg_db(admin_url_a, db_a_name)
+
+        # 5. Create New Data B strictly AFTER erasure cutoff -> Take Backup B -> Restore Backup B -> Data B MUST BE PRESERVED!
+        _seed_ui_message_and_note(
+            src_db,
+            tenant_id=tid,
+            user_id=uid,
+            workspace_id=wid,
+            message_content="Data B NEW message after erasure",
+            note_body="Data B NEW note after erasure",
+            created_at=t_b,
+        )
+        mem_b_id = _seed_memory_and_vector_row(
+            src_dsn, tenant_id=tid, user_id=uid, task_id=task_id, created_at=t_b, label="data-b", attempt_no=2
+        )
+        blob_b = blob_root / tid / uid / "data_b.bin"
+        blob_b.parent.mkdir(parents=True, exist_ok=True)
+        blob_b.write_bytes(b"BLOB-B-POST-ERASURE-MUST-SURVIVE")
+
+        backup_b_dir = tmp_path / "backup_b"
+        assert (
+            ops.backup(
+                paths,
+                src_dsn,
+                backup_b_dir,
+                artifact_dirs={"blobs": blob_root},
+                db_format="logical",
+                encryption_key=backup_key,
+            )["backupSucceeded"]
+            is True
+        )
+
+        admin_url_b, db_b_name, dsn_b = _create_isolated_pg_db(pg.owner, "aiagent_k2_scope_b")
+        restored_b_dir = tmp_path / "restored_b"
+        try:
+            rep_b = ops.restore(
+                paths,
+                backup_b_dir,
+                target_dsn=dsn_b,
+                artifact_restore_dir=restored_b_dir,
+                ack_isolated_target=True,
+                encryption_key=backup_key,
+                tombstone_log_path=tomb_log,
+                tombstone_hmac_key=tomb_key,
+                require_tombstone_log=True,
+            )
+            assert rep_b["erasureReconciliationComplete"] is True
+            restored_blob_b = restored_b_dir / "blobs" / tid / uid / "data_b.bin"
+            assert restored_blob_b.is_file(), "Post-erasure Blob B must be preserved after restoring Backup B!"
+            assert restored_blob_b.read_bytes() == b"BLOB-B-POST-ERASURE-MUST-SURVIVE"
+
+            with psycopg.connect(dsn_b) as rc:
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.ui_messages WHERE tenant_id=%s AND owner_user_id=%s", (tid, uid)
+                    ).fetchone()[0]
+                    == 1
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.ui_notes WHERE tenant_id=%s AND owner_user_id=%s", (tid, uid)
+                    ).fetchone()[0]
+                    == 1
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_records WHERE tenant_id=%s AND id=%s AND revoked_at IS NULL",
+                        (tid, mem_b_id),
+                    ).fetchone()[0]
+                    == 1
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_semantic_vectors WHERE tenant_id=%s AND memory_id=%s",
+                        (tid, mem_b_id),
+                    ).fetchone()[0]
+                    == 1
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_index_cursors WHERE tenant_id=%s AND owner_user_id=%s AND task_id=%s",
+                        (tid, uid, task_id),
+                    ).fetchone()[0]
+                    == 1
+                )
+        finally:
+            _drop_isolated_pg_db(admin_url_b, db_b_name)
+    finally:
+        if src_db is not None:
+            src_db.close()
+        _drop_isolated_pg_db(src_admin_url, src_db_name)
+
+
+def test_k2_hotfix_2_mandatory_production_reconciliation_anti_rewind_and_cli_e2e(
+    pg: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hotfix #2: Production restore fails closed on unset/missing/missing-head/truncated/rewound/DB-rewind; gen-0 & full CLI E2E succeed."""
+    from aiagent_core import migrate, ops
+    from aiagent_core.privacy import ErasureTombstoneLog
+
+    # Create a clean isolated source DB so production DB-vs-external anti-rewind check has zero cross-test DB tombstones
+    src_admin_url, src_db_name, src_dsn = _create_isolated_pg_db(pg.owner, "aiagent_k2_prod_src")
+    try:
+        migrate.up(src_dsn)
+        src_db = Database(src_dsn)
+        t = admin.provision_tenant(src_dsn)
+        tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+
+        repo_root = tmp_path / "repo"
+        (repo_root / "deploy" / "compose").mkdir(parents=True, exist_ok=True)
+        paths = ops.DeployPaths.from_repo(
+            repo_root,
+            secrets_dir=tmp_path / "secrets",
+            isolation_file=tmp_path / "isolation.json",
+            audit_log_file=tmp_path / "ops-audit.jsonl",
+        )
+        backup_key = os.urandom(32)
+        tomb_key = os.urandom(32)
+        tomb_key_file = tmp_path / "tombstone.key"
+        tomb_key_file.write_text(tomb_key.hex(), encoding="utf-8")
+        src_dsn_file = tmp_path / "src.dsn"
+        src_dsn_file.write_text(src_dsn, encoding="utf-8")
+
+        monkeypatch.setenv("AIAGENT_PROFILE", "production")
+        monkeypatch.setenv("AIAGENT_BACKUP_ENCRYPTION_KEY", backup_key.hex())
+        monkeypatch.delenv("AIAGENT_ERASURE_TOMBSTONE_LOG", raising=False)
+        monkeypatch.delenv("AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY", raising=False)
+
+        bdir = tmp_path / "prod_backup_0"
+        assert (
+            ops.backup(paths, src_dsn, bdir, db_format="logical", encryption_key=backup_key)["backupSucceeded"] is True
+        )
+
+        # 1. Unset tombstone log in production -> fail-closed
+        with pytest.raises(ops.OpsError, match="external erasure tombstone log is required"):
+            ops.restore(paths, bdir, target_dsn=src_dsn, ack_isolated_target=True, encryption_key=backup_key)
+
+        # 2. Missing tombstone log file -> fail-closed
+        missing_log = tmp_path / "missing.jsonl"
+        with pytest.raises(ops.OpsError, match="erasure tombstone log verification failed"):
+            ops.restore(
+                paths,
+                bdir,
+                target_dsn=src_dsn,
+                ack_isolated_target=True,
+                encryption_key=backup_key,
+                tombstone_log_path=missing_log,
+                tombstone_hmac_key=tomb_key,
+            )
+
+        # 3. Missing .head sidecar -> fail-closed (TOMBSTONE_HEAD_MISSING)
+        no_head_log = tmp_path / "no_head.jsonl"
+        no_head_log.write_text("", encoding="utf-8")
+        with pytest.raises(ErasureTombstoneError) as e_head_miss:
+            ErasureTombstoneLog(no_head_log, hmac_key=tomb_key).read_verified_snapshot(
+                require_exists=True, require_head=True
+            )
+        assert e_head_miss.value.code == "TOMBSTONE_HEAD_MISSING"
+
+        # 4. Truncated log & tampered/rewound .head -> fail-closed
+        chain_log = tmp_path / "chain.jsonl"
+        elog = ErasureTombstoneLog(chain_log, hmac_key=tomb_key)
+        elog.initialize()
+        elog.append(
+            tenant_id=tid,
+            subject_type="user",
+            subject_id=uid,
+            job_id=uuid7(),
+            receipt_sha256="a" * 64,
+            erased_at=datetime.now(UTC).isoformat(),
+            stores=["pg_ui_messages"],
+        )
+        snap1 = elog.read_verified_snapshot(require_exists=True, require_head=True)
+        assert snap1["generation"] == 1
+        head1_bytes = elog.head_path.read_bytes()
+
+        elog.append(
+            tenant_id=tid,
+            subject_type="user",
+            subject_id=uid,
+            job_id=uuid7(),
+            receipt_sha256="b" * 64,
+            erased_at=datetime.now(UTC).isoformat(),
+            stores=["pg_ui_notes"],
+        )
+        lines2 = chain_log.read_text(encoding="utf-8").splitlines()
+        assert len(lines2) == 2
+
+        # Truncate line 2 while .head still says generation=2 -> TOMBSTONE_LOG_REWIND_OR_TRUNCATED
+        chain_log.write_text(lines2[0] + "\n", encoding="utf-8")
+        with pytest.raises(ErasureTombstoneError) as e_trunc:
+            elog.read_verified_snapshot(require_exists=True, require_head=True)
+        assert e_trunc.value.code == "TOMBSTONE_LOG_REWIND_OR_TRUNCATED"
+
+        # Restore 2 lines, then rewind .head back to generation 1 -> TOMBSTONE_LOG_REWIND_OR_TRUNCATED
+        chain_log.write_text("\n".join(lines2) + "\n", encoding="utf-8")
+        elog.head_path.write_bytes(head1_bytes)
+        with pytest.raises(ErasureTombstoneError) as e_rewind_head:
+            elog.read_verified_snapshot(require_exists=True, require_head=True)
+        assert e_rewind_head.value.code == "TOMBSTONE_LOG_REWIND_OR_TRUNCATED"
+
+        # Tamper .head HMAC -> TOMBSTONE_HEAD_INVALID
+        bad_head = json.loads(head1_bytes.decode("utf-8"))
+        bad_head["hmac"] = "f" * 64
+        elog.head_path.write_text(json.dumps(bad_head) + "\n", encoding="utf-8")
+        with pytest.raises(ErasureTombstoneError) as e_bad_head:
+            elog.read_verified_snapshot(require_exists=True, require_head=True)
+        assert e_bad_head.value.code == "TOMBSTONE_HEAD_INVALID"
+
+        # 5. Legitimate initialized gen-0 empty ledger succeeds in production restore!
+        gen0_log = tmp_path / "gen0.jsonl"
+        ErasureTombstoneLog(gen0_log, hmac_key=tomb_key).initialize()
+        adm0, db0_name, dsn0 = _create_isolated_pg_db(pg.owner, "aiagent_k2_gen0")
+        try:
+            rep0 = ops.restore(
+                paths,
+                bdir,
+                target_dsn=dsn0,
+                ack_isolated_target=True,
+                encryption_key=backup_key,
+                tombstone_log_path=gen0_log,
+                tombstone_hmac_key=tomb_key,
+            )
+            assert rep0["restoreSucceeded"] is True
+            assert rep0["erasureReconciliationComplete"] is True
+            assert rep0["erasureReconciliation"]["externalGeneration"] == 0
+        finally:
+            _drop_isolated_pg_db(adm0, db0_name)
+
+        # 6. Full Production Restore CLI E2E: erasure-tombstone-init -> backup -> erasure -> restore -> adopt-runs + DB-vs-external anti-rewind!
+        cli_log = tmp_path / "cli_erasure.jsonl"
+        rc_init = ops.main(
+            [
+                "--repo-root",
+                str(repo_root),
+                "--secrets-dir",
+                str(tmp_path / "secrets"),
+                "erasure-tombstone-init",
+                "--tombstone-log-path",
+                str(cli_log),
+                "--tombstone-hmac-key-file",
+                str(tomb_key_file),
+            ]
+        )
+        assert rc_init == 0
+        assert cli_log.is_file() and Path(f"{cli_log}.head").is_file()
+
+        blob_root = tmp_path / "cli_blobs"
+        user_blob = blob_root / tid / uid / "cli_secret.bin"
+        user_blob.parent.mkdir(parents=True, exist_ok=True)
+        user_blob.write_bytes(b"CLI-PROD-BLOB")
+
+        cli_backup_dir = tmp_path / "cli_backup"
+        rc_bak = ops.main(
+            [
+                "--repo-root",
+                str(repo_root),
+                "--secrets-dir",
+                str(tmp_path / "secrets"),
+                "--dsn-file",
+                str(src_dsn_file),
+                "backup",
+                "--out-dir",
+                str(cli_backup_dir),
+                "--db-format",
+                "logical",
+                "--artifact-dir",
+                f"blobs={blob_root}",
+            ]
+        )
+        assert rc_bak == 0
+
+        # Erase user (writes generation 1 to cli_log)
+        src_svc = PrivacyService(src_db)
+        prev = src_svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=blob_root)
+        conf = src_svc.confirm_erasure(
+            tid,
+            prev["jobId"],
+            prev["confirmToken"],
+            uid,
+            workspace_id=wid,
+            blob_root=blob_root,
+            tombstone_log_path=cli_log,
+            tombstone_hmac_key=tomb_key,
+        )
+        assert conf["status"] == "completed"
+
+        # CLI restore into isolated target DB
+        adm_cli, db_cli_name, dsn_cli = _create_isolated_pg_db(pg.owner, "aiagent_k2_cli_res")
+        dsn_cli_file = tmp_path / "cli_target.dsn"
+        dsn_cli_file.write_text(dsn_cli, encoding="utf-8")
+        cli_art_restore = tmp_path / "cli_restored_art"
+        try:
+            rc_res = ops.main(
+                [
+                    "--repo-root",
+                    str(repo_root),
+                    "--secrets-dir",
+                    str(tmp_path / "secrets"),
+                    "restore",
+                    "--backup-dir",
+                    str(cli_backup_dir),
+                    "--target-dsn-file",
+                    str(dsn_cli_file),
+                    "--artifact-restore-dir",
+                    str(cli_art_restore),
+                    "--tombstone-log-path",
+                    str(cli_log),
+                    "--tombstone-hmac-key-file",
+                    str(tomb_key_file),
+                    "--ack-isolated-target",
+                ]
+            )
+            assert rc_res == 0
+            assert not (cli_art_restore / "blobs" / tid / uid / "cli_secret.bin").exists()
+
+            # DB-vs-external rewind check: re-running reconcile against an empty gen-0 log MUST fail with TOMBSTONE_LOG_REWIND_DETECTED!
+            with pytest.raises(ErasureTombstoneError) as e_db_rewind:
+                reapply_erasure_tombstones(
+                    dsn_cli,
+                    tombstone_log_path=gen0_log,
+                    hmac_key=tomb_key,
+                    require_log=True,
+                )
+            assert e_db_rewind.value.code == "TOMBSTONE_LOG_REWIND_DETECTED"
+
+            # CLI adopt-runs succeeds cleanly because privacy_restore_state is 'reconciled'
+            rc_adopt = ops.main(
+                [
+                    "--repo-root",
+                    str(repo_root),
+                    "--secrets-dir",
+                    str(tmp_path / "secrets"),
+                    "--dsn-file",
+                    str(dsn_cli_file),
+                    "adopt-runs",
+                ]
+            )
+            assert rc_adopt == 0
+            with psycopg.connect(dsn_cli) as rc:
+                assert rc.execute("SELECT dispatch_paused FROM agent.schema_control").fetchone()[0] is False
+        finally:
+            _drop_isolated_pg_db(adm_cli, db_cli_name)
+            src_db.close()
+    finally:
+        _drop_isolated_pg_db(src_admin_url, src_db_name)
+
+
+def test_k2_hotfix_3_legal_hold_conflict_quarantine_gate_and_recovery(
+    pg: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hotfix #3: Active Legal Hold on restored DB blocks deletion & adopt-runs/start_services until released and reconciled."""
+    from aiagent_core import migrate, ops
+    from aiagent_core.privacy import ErasureTombstoneLog
+
+    src_admin_url, src_db_name, src_dsn = _create_isolated_pg_db(pg.owner, "aiagent_k2_lh_src")
+    try:
+        migrate.up(src_dsn)
+        src_db = Database(src_dsn)
+        t = admin.provision_tenant(src_dsn)
+        tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+        now = datetime.now(UTC)
+
+        # 1. Seed Data A + place active Legal Hold H1 -> Take Backup A (contains Data A + active Legal Hold H1)
+        _seed_ui_message_and_note(
+            src_db,
+            tenant_id=tid,
+            user_id=uid,
+            workspace_id=wid,
+            message_content="Held user message must NOT be deleted while hold is active",
+            note_body="Held user note",
+            created_at=now - timedelta(minutes=5),
+        )
+        task_id = _seed_task_with_goal(src_db, tenant_id=tid, user_id=uid, workspace_id=wid, goal_text="LH task")
+        mem_id = _seed_memory_and_vector_row(
+            src_dsn, tenant_id=tid, user_id=uid, task_id=task_id, created_at=now - timedelta(minutes=5), label="lh"
+        )
+        blob_root = tmp_path / "lh_blobs"
+        blob_a = blob_root / tid / uid / "held_doc.bin"
+        blob_a.parent.mkdir(parents=True, exist_ok=True)
+        blob_a.write_bytes(b"HELD-BLOB-MUST-SURVIVE-CONFLICT")
+
+        src_svc = PrivacyService(src_db)
+        hold = src_svc.place_legal_hold(tid, "user", uid, "Litigation hold H1", uid)
+
+        repo_root = tmp_path / "repo"
+        (repo_root / "deploy" / "compose").mkdir(parents=True, exist_ok=True)
+        paths = ops.DeployPaths.from_repo(
+            repo_root,
+            secrets_dir=tmp_path / "secrets",
+            isolation_file=tmp_path / "isolation.json",
+            audit_log_file=tmp_path / "ops-audit.jsonl",
+        )
+        backup_key = os.urandom(32)
+        tomb_key = os.urandom(32)
+        tomb_key_file = tmp_path / "lh_tomb.key"
+        tomb_key_file.write_text(tomb_key.hex(), encoding="utf-8")
+        tomb_log = tmp_path / "lh_tombstones.jsonl"
+        ErasureTombstoneLog(tomb_log, hmac_key=tomb_key).initialize()
+
+        monkeypatch.setenv("AIAGENT_PROFILE", "production")
+        monkeypatch.setenv("AIAGENT_BACKUP_ENCRYPTION_KEY", backup_key.hex())
+
+        backup_a_dir = tmp_path / "lh_backup_a"
+        assert (
+            ops.backup(
+                paths,
+                src_dsn,
+                backup_a_dir,
+                artifact_dirs={"blobs": blob_root},
+                db_format="logical",
+                encryption_key=backup_key,
+            )["backupSucceeded"]
+            is True
+        )
+
+        # 2. Release Legal Hold H1 on live DB & execute Erasure (writes external tombstone!)
+        src_svc.release_legal_hold(tid, hold["id"], uid)
+        prev = src_svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=blob_root, now=now)
+        conf = src_svc.confirm_erasure(
+            tid,
+            prev["jobId"],
+            prev["confirmToken"],
+            uid,
+            workspace_id=wid,
+            blob_root=blob_root,
+            now=now,
+            tombstone_log_path=tomb_log,
+            tombstone_hmac_key=tomb_key,
+        )
+        assert conf["status"] == "completed"
+        erasure_job_id = prev["jobId"]
+
+        # 3. Restore Backup A (which still has active Legal Hold H1 + Data A!)
+        adm_res, db_res_name, dsn_res = _create_isolated_pg_db(pg.owner, "aiagent_k2_lh_res")
+        dsn_res_file = tmp_path / "lh_target.dsn"
+        dsn_res_file.write_text(dsn_res, encoding="utf-8")
+        restored_art = tmp_path / "lh_restored_art"
+        try:
+            rep = ops.restore(
+                paths,
+                backup_a_dir,
+                target_dsn=dsn_res,
+                artifact_restore_dir=restored_art,
+                ack_isolated_target=True,
+                encryption_key=backup_key,
+                tombstone_log_path=tomb_log,
+                tombstone_hmac_key=tomb_key,
+            )
+            assert rep["restoreSucceeded"] is True
+            assert rep["erasureReconciliationComplete"] is False
+            recon = rep["erasureReconciliation"]
+            assert recon["reconciled"] is False
+            assert recon["status"] == "conflict_legal_hold"
+            assert recon["skippedLegalHoldCount"] == 1
+            assert len(recon["legalHoldConflicts"]) == 1
+
+            # Held data MUST NOT be deleted!
+            restored_blob_a = restored_art / "blobs" / tid / uid / "held_doc.bin"
+            assert restored_blob_a.is_file()
+            with psycopg.connect(dsn_res) as rc:
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.ui_messages WHERE tenant_id=%s AND owner_user_id=%s", (tid, uid)
+                    ).fetchone()[0]
+                    == 1
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_records WHERE tenant_id=%s AND id=%s AND revoked_at IS NULL",
+                        (tid, mem_id),
+                    ).fetchone()[0]
+                    == 1
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_semantic_vectors WHERE tenant_id=%s AND memory_id=%s",
+                        (tid, mem_id),
+                    ).fetchone()[0]
+                    == 1
+                )
+
+                # privacy_restore_state is conflict_legal_hold
+                prs = rc.execute(
+                    "SELECT status, conflict_count FROM agent.privacy_restore_state WHERE restore_incarnation = %s",
+                    (rep["incarnation"],),
+                ).fetchone()
+                assert prs is not None and prs[0] == "conflict_legal_hold" and prs[1] == 1
+
+                # privacy_jobs recorded blocked_legal_hold with RESTORE_TOMBSTONE_LEGAL_HOLD_CONFLICT
+                rc.execute("SELECT set_config('aiagent.tenant_id', %s, false)", (tid,))
+                pj = rc.execute(
+                    "SELECT status, error_code FROM agent.privacy_jobs WHERE tenant_id = %s AND id = %s",
+                    (tid, erasure_job_id),
+                ).fetchone()
+                assert (
+                    pj is not None
+                    and pj[0] == "blocked_legal_hold"
+                    and pj[1] == "RESTORE_TOMBSTONE_LEGAL_HOLD_CONFLICT"
+                )
+
+                # audit_records recorded PRIVACY_RESTORE_TOMBSTONE_LEGAL_HOLD_CONFLICT
+                ac = rc.execute(
+                    "SELECT count(*) FROM agent.audit_records WHERE tenant_id = %s AND action_code = 'PRIVACY_RESTORE_TOMBSTONE_LEGAL_HOLD_CONFLICT'",
+                    (tid,),
+                ).fetchone()[0]
+                assert ac >= 1
+
+            # Quarantine gate: adopt_runs_after_restore, CLI adopt-runs, and ops.start_services MUST ALL BE REFUSED!
+            with pytest.raises(
+                RuntimeError, match="erasure reconciliation incomplete|RESTORE_TOMBSTONE_LEGAL_HOLD_CONFLICT"
+            ):
+                admin.adopt_runs_after_restore(dsn_res)
+
+            rc_adopt_blocked = ops.main(
+                [
+                    "--repo-root",
+                    str(repo_root),
+                    "--secrets-dir",
+                    str(tmp_path / "secrets"),
+                    "--dsn-file",
+                    str(dsn_res_file),
+                    "adopt-runs",
+                ]
+            )
+            assert rc_adopt_blocked != 0
+
+            with pytest.raises(ops.OpsError, match="start refused: erasure reconciliation incomplete"):
+                ops.start_services(paths, owner_dsn=dsn_res)
+
+            # 4. Operator releases Legal Hold H1 on restored DB -> runs `aiagent-ops erasure-reconcile` -> succeeds!
+            res_db = Database(dsn_res)
+            try:
+                PrivacyService(res_db).release_legal_hold(tid, hold["id"], uid)
+            finally:
+                res_db.close()
+
+            rc_reconcile = ops.main(
+                [
+                    "--repo-root",
+                    str(repo_root),
+                    "--secrets-dir",
+                    str(tmp_path / "secrets"),
+                    "--dsn-file",
+                    str(dsn_res_file),
+                    "erasure-reconcile",
+                    "--tombstone-log-path",
+                    str(tomb_log),
+                    "--tombstone-hmac-key-file",
+                    str(tomb_key_file),
+                    "--blob-root",
+                    str(restored_art / "blobs"),
+                ]
+            )
+            assert rc_reconcile == 0
+            assert not restored_blob_a.exists()
+
+            with psycopg.connect(dsn_res) as rc:
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.ui_messages WHERE tenant_id=%s AND owner_user_id=%s", (tid, uid)
+                    ).fetchone()[0]
+                    == 0
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_records WHERE tenant_id=%s AND id=%s AND revoked_at IS NULL",
+                        (tid, mem_id),
+                    ).fetchone()[0]
+                    == 0
+                )
+                assert (
+                    rc.execute(
+                        "SELECT count(*) FROM agent.memory_semantic_vectors WHERE tenant_id=%s AND memory_id=%s",
+                        (tid, mem_id),
+                    ).fetchone()[0]
+                    == 0
+                )
+                prs2 = rc.execute(
+                    "SELECT status, conflict_count FROM agent.privacy_restore_state WHERE restore_incarnation = %s",
+                    (rep["incarnation"],),
+                ).fetchone()
+                assert prs2 is not None and prs2[0] == "reconciled" and prs2[1] == 0
+                rc.execute("SELECT set_config('aiagent.tenant_id', %s, false)", (tid,))
+                pj2 = rc.execute(
+                    "SELECT status, error_code FROM agent.privacy_jobs WHERE tenant_id = %s AND id = %s",
+                    (tid, erasure_job_id),
+                ).fetchone()
+                assert pj2 is not None and pj2[0] == "completed" and pj2[1] is None
+
+            # 5. Now `aiagent-ops adopt-runs` succeeds & clears dispatch_paused!
+            rc_adopt_ok = ops.main(
+                [
+                    "--repo-root",
+                    str(repo_root),
+                    "--secrets-dir",
+                    str(tmp_path / "secrets"),
+                    "--dsn-file",
+                    str(dsn_res_file),
+                    "adopt-runs",
+                ]
+            )
+            assert rc_adopt_ok == 0
+            with psycopg.connect(dsn_res) as rc:
+                assert rc.execute("SELECT dispatch_paused FROM agent.schema_control").fetchone()[0] is False
+        finally:
+            _drop_isolated_pg_db(adm_res, db_res_name)
+            src_db.close()
+    finally:
+        _drop_isolated_pg_db(src_admin_url, src_db_name)
