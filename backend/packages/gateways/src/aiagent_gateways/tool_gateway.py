@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -51,6 +52,7 @@ from psycopg.types.json import Jsonb
 from .executors import Destination, Executor, ExecutorFailed, ExecutorUnknown, valid_receipt
 from .mcp_authority import RunAdmission
 from .mcp_executor import McpCallContext
+from .search_router import PostgresSearchBudgetReserver
 
 log = logging.getLogger("aiagent.tool_gateway")
 SERVICE = {"type": "service", "id": "tool_gateway"}
@@ -2236,6 +2238,7 @@ class ToolGateway:
                 "tool": tool,
                 "tenant_id": claim.tenant_id,
                 "owner_user_id": claim.owner_user_id,
+                "workspace_id": str(intent.get("workspace_id") or args.get("workspaceId") or ""),
                 "task_id": claim.task_id,
                 "run_id": claim.run_id,
                 "intent_id": intent["id"],
@@ -2247,6 +2250,7 @@ class ToolGateway:
                 "restore_incarnation": claim.restore_incarnation,
                 "permit_issuer": _issue_hop_permit,
                 "reconcile_permit_issuer": _issue_reconcile_permit,
+                "budget_reserver": PostgresSearchBudgetReserver(self.db) if isinstance(self.db, Database) else None,
                 "bound_form": bound_form,
             }
         if tool == "git.commit":
@@ -3016,6 +3020,204 @@ class ToolGateway:
             return res
         except BrowserError as exc:
             raise RpcError(exc.code) from None
+
+    async def browser_takeover_input(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+        event: dict[str, Any],
+        workspace_id: str | None = None,
+        lease_id: str | None = None,
+        generation: int | None = None,
+        sequence: int | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """Authenticated cross-process Human Takeover input RPC with pre-side-effect authority check (R17-02)."""
+        from urllib.parse import urlsplit
+
+        from aiagent_browser.takeover_controller import (
+            ALLOWED_TAKEOVER_INPUT_KINDS,
+            TakeoverError,
+            TakeoverHandoffManager,
+            TakeoverInputEvent,
+            compute_input_request_digest,
+        )
+
+        if not tenant_id.strip() or not owner_user_id.strip() or not is_uuid7(session_id):
+            raise RpcError("BAD_REQUEST")
+        kind = str(event.get("kind") or "").strip().lower()
+        if kind not in ALLOWED_TAKEOVER_INPUT_KINDS:
+            raise RpcError("UNSUPPORTED_INPUT_KIND")
+        raw_url = str(event["url"]) if event.get("url") is not None else None
+        if kind == "navigate" and raw_url is not None:
+            try:
+                scheme = urlsplit(raw_url.strip()).scheme.lower()
+            except ValueError:
+                scheme = ""
+            if scheme not in ("http", "https"):
+                raise RpcError("FORBIDDEN_NAVIGATION_SCHEME")
+
+        evt = TakeoverInputEvent(
+            kind=kind,  # type: ignore[arg-type]
+            x=float(event["x"]) if event.get("x") is not None else None,
+            y=float(event["y"]) if event.get("y") is not None else None,
+            selector=str(event["selector"]) if event.get("selector") is not None else None,
+            text=str(event["text"]) if event.get("text") is not None else None,
+            key=str(event["key"]) if event.get("key") is not None else None,
+            delta_x=int(event["deltaX"]) if event.get("deltaX") is not None else None,
+            delta_y=int(event["deltaY"]) if event.get("deltaY") is not None else None,
+            url=raw_url,
+            sensitive=bool(event.get("sensitive", False)),
+            sequence=sequence,
+            idempotency_key=idempotency_key,
+        )
+
+        ex = self._browser_executor()
+        if ex is None or not hasattr(ex, "forward_takeover_input"):
+            raise RpcError("UNAVAILABLE", "TAKEOVER_INPUT_SINK_UNAVAILABLE")
+
+        del compute_input_request_digest
+        exec_owner = f"gw:{secrets.token_hex(8)}"
+        claim_info: dict[str, Any] | None = None
+        if isinstance(self.db, Database):
+            if (
+                not lease_id
+                or not workspace_id
+                or generation is None
+                or sequence is None
+                or not idempotency_key
+                or not request_digest
+            ):
+                raise RpcError("TAKEOVER_LEASE_MISMATCH")
+
+            def _claim_gateway_execution() -> dict[str, Any]:
+                mgr = TakeoverHandoffManager(db=self.db)
+                return mgr.claim_gateway_input_execution(
+                    tenant_id=tenant_id,
+                    owner_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    session_id=session_id,
+                    lease_id=lease_id,
+                    generation=generation,
+                    sequence=sequence,
+                    idempotency_key=idempotency_key,
+                    request_digest=request_digest,
+                    execution_owner=exec_owner,
+                    event=evt,
+                )
+
+            try:
+                claim_info = await asyncio.to_thread(_claim_gateway_execution)
+            except TakeoverError as exc:
+                raise RpcError(exc.code) from None
+
+            if claim_info.get("alreadyApplied"):
+                cached = dict(claim_info.get("cachedResult") or {})
+                return {
+                    "accepted": bool(cached.get("accepted", True)),
+                    "executed": bool(cached.get("executed", True)),
+                    "deduplicated": True,
+                    "kind": kind,
+                    "safeUrl": cached.get("safeUrl"),
+                    "executionOwner": claim_info.get("executionOwner"),
+                }
+
+        def _invoke_browser() -> Any:
+            try:
+                return ex.forward_takeover_input(
+                    session_id,
+                    evt,
+                    tenant_id=tenant_id,
+                    expected_generation=generation,
+                )
+            except TypeError:
+                return ex.forward_takeover_input(session_id, evt)
+
+        try:
+            result = await asyncio.to_thread(_invoke_browser)
+        except BrowserError as exc:
+            if isinstance(self.db, Database) and lease_id and workspace_id and idempotency_key and request_digest:
+                try:
+                    mgr = TakeoverHandoffManager(db=self.db)
+                    await asyncio.to_thread(
+                        mgr.finalize_human_input,
+                        tenant_id=tenant_id,
+                        owner_id=owner_user_id,
+                        workspace_id=workspace_id,
+                        session_id=session_id,
+                        lease_id=lease_id,
+                        idempotency_key=idempotency_key,
+                        request_digest=request_digest,
+                        event=evt,
+                        input_count=int((claim_info or {}).get("inputCount", sequence or 1)),
+                        status="REJECTED" if exc.code in ("TAKEOVER_GENERATION_STALE", "SESSION_CLOSED") else "UNKNOWN",
+                        sink_result=None,
+                        expected_generation=generation,
+                        execution_owner=exec_owner,
+                    )
+                except Exception:
+                    pass
+            raise RpcError(exc.code) from None
+        except Exception as exc:
+            if isinstance(self.db, Database) and lease_id and workspace_id and idempotency_key and request_digest:
+                try:
+                    mgr = TakeoverHandoffManager(db=self.db)
+                    await asyncio.to_thread(
+                        mgr.finalize_human_input,
+                        tenant_id=tenant_id,
+                        owner_id=owner_user_id,
+                        workspace_id=workspace_id,
+                        session_id=session_id,
+                        lease_id=lease_id,
+                        idempotency_key=idempotency_key,
+                        request_digest=request_digest,
+                        event=evt,
+                        input_count=int((claim_info or {}).get("inputCount", sequence or 1)),
+                        status="UNKNOWN",
+                        sink_result=None,
+                        expected_generation=generation,
+                        execution_owner=exec_owner,
+                    )
+                except Exception:
+                    pass
+            raise RpcError("TAKEOVER_INPUT_EXECUTION_FAILED", str(exc)[:200]) from None
+
+        out_res = (
+            {
+                "accepted": bool(result.get("accepted", True)),
+                "executed": bool(result.get("executed", True)),
+                "kind": kind,
+                "safeUrl": result.get("safeUrl"),
+                "executionOwner": exec_owner,
+            }
+            if isinstance(result, dict)
+            else {"accepted": True, "executed": True, "kind": kind, "executionOwner": exec_owner}
+        )
+        if isinstance(self.db, Database) and lease_id and workspace_id and idempotency_key and request_digest:
+            try:
+                mgr = TakeoverHandoffManager(db=self.db)
+                await asyncio.to_thread(
+                    mgr.finalize_human_input,
+                    tenant_id=tenant_id,
+                    owner_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    session_id=session_id,
+                    lease_id=lease_id,
+                    idempotency_key=idempotency_key,
+                    request_digest=request_digest,
+                    event=evt,
+                    input_count=int((claim_info or {}).get("inputCount", sequence or 1)),
+                    status="APPLIED",
+                    sink_result=out_res,
+                    expected_generation=generation,
+                    execution_owner=exec_owner,
+                )
+            except TakeoverError as exc:
+                raise RpcError(exc.code) from None
+        return out_res
 
     # ------------------------------------------------------------------ reconciliation (operator / api)
     async def reconcile(self, tenant_id: str, intent_id: str, *, owner_user_id: str | None = None) -> dict[str, Any]:

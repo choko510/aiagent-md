@@ -327,7 +327,13 @@ fn render_browser_subtab(ws: &ProductWorkspaceState) -> String {
                 "<li data-browser-session-id=\"{sid}\" data-testid=\"browser-session-{sid}\">\
                    <strong>{sid}</strong> [{st}] — {url}\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_observe\" data-target-id=\"{sid}\">観測</button>\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_status\" data-target-id=\"{sid}\">状態</button>\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_ticket\" data-target-id=\"{sid}\">Ticket発行</button>\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_redeem\" data-target-id=\"{sid}\">Ticket適用</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_start\" data-target-id=\"{sid}\">Takeover開始</button>\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_authenticate\" data-target-id=\"{sid}\">ログイン認証</button>\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_input\" data-target-id=\"{sid}\">操作入力</button>\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_handback\" data-target-id=\"{sid}\">返却</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_complete\" data-target-id=\"{sid}\">完了</button>\
                    <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"browser_takeover_abort\" data-target-id=\"{sid}\">中断</button>\
                  </li>",

@@ -11387,14 +11387,56 @@ pub mod wasm_net {
                             "refresh_console",
                         ))
                         .map_err(|e| e.to_owned()),
-                    // Console: Browser Takeover
-                    "browser_takeover_start" | "browser_takeover_complete" | "browser_takeover_abort" => {
+                    // Console: Browser Takeover & Login Handoff (R9/R10)
+                    "browser_takeover_status" => check_seg(&target_id)
+                        .map(|()| (
+                            HttpMethod::Get,
+                            client_transport::routes::route_browser_takeover(&target_id, "status"),
+                            None,
+                            "refresh_console",
+                        ))
+                        .map_err(|e| e.to_owned()),
+                    "browser_takeover_ticket" => check_seg(&target_id)
+                        .map(|()| (
+                            HttpMethod::Post,
+                            client_transport::routes::route_browser_takeover(&target_id, "ticket"),
+                            Some(payload_json.unwrap_or_else(|| r#"{"reason":"NEEDS_LOGIN"}"#.to_owned())),
+                            "refresh_console",
+                        ))
+                        .map_err(|e| e.to_owned()),
+                    "browser_takeover_handback" => check_seg(&target_id)
+                        .map(|()| (
+                            HttpMethod::Post,
+                            client_transport::routes::route_browser_takeover(&target_id, "handback"),
+                            Some(payload_json.unwrap_or_else(|| r#"{"storageStateAttached":false}"#.to_owned())),
+                            "refresh_console",
+                        ))
+                        .map_err(|e| e.to_owned()),
+                    "browser_takeover_redeem"
+                    | "browser_takeover_authenticate"
+                    | "browser_takeover_input" => {
+                        let sub_act = action.trim_start_matches("browser_takeover_");
+                        check_seg(&target_id).map_err(|e| e.to_owned()).and_then(|()| {
+                            let body = payload_json.ok_or_else(|| {
+                                format!("Protocol error ({action}): missing JSON payload for takeover/{sub_act}")
+                            })?;
+                            Ok((
+                                HttpMethod::Post,
+                                client_transport::routes::route_browser_takeover(&target_id, sub_act),
+                                Some(body),
+                                "refresh_console",
+                            ))
+                        })
+                    }
+                    "browser_takeover_start"
+                    | "browser_takeover_complete"
+                    | "browser_takeover_abort" => {
                         let sub_act = action.trim_start_matches("browser_takeover_");
                         check_seg(&target_id)
                             .map(|()| (
                                 HttpMethod::Post,
                                 client_transport::routes::route_browser_takeover(&target_id, sub_act),
-                                Some("{}".to_owned()),
+                                Some(payload_json.unwrap_or_else(|| "{}".to_owned())),
                                 "refresh_console",
                             ))
                             .map_err(|e| e.to_owned())

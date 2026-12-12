@@ -474,6 +474,32 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
             session_generation=gen,
         )
 
+    async def takeover_input(_caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        tenant_id = str(body.get("tenantId") or "")
+        owner_user_id = str(body.get("ownerUserId") or "")
+        workspace_id = str(body["workspaceId"]) if body.get("workspaceId") is not None else None
+        session_id = str(body.get("sessionId") or "")
+        lease_id = str(body["leaseId"]) if body.get("leaseId") is not None else None
+        generation = int(body["generation"]) if body.get("generation") is not None else None
+        sequence = int(body["sequence"]) if body.get("sequence") is not None else None
+        idempotency_key = str(body["idempotencyKey"]) if body.get("idempotencyKey") is not None else None
+        request_digest = str(body["requestDigest"]) if body.get("requestDigest") is not None else None
+        event = body.get("event")
+        if not isinstance(event, dict):
+            raise RpcError("BAD_REQUEST")
+        return await gw.browser_takeover_input(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            session_id=session_id,
+            lease_id=lease_id,
+            generation=generation,
+            sequence=sequence,
+            idempotency_key=idempotency_key,
+            request_digest=request_digest,
+            event=event,
+        )
+
     srv.register("tool.submit", submit, {"runtime"})
     srv.register("tool.list_mcp_tools", list_mcp_tools, {"runtime"})
     srv.register("tool.list_run_skills", list_run_skills, {"runtime"})
@@ -500,6 +526,7 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("browser.observe.subscribe", observe_subscribe, {"api"}, streaming=True)
     srv.register("browser.observe.revoke", observe_revoke, {"api"})
     srv.register("browser.observe.reattach", observe_reattach, {"api"})
+    srv.register("browser.takeover.input", takeover_input, {"api"})
     return srv
 
 
