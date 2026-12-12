@@ -1645,6 +1645,7 @@ class ToolGateway:
                 assert run is not None
                 from aiagent_artifact_generation.contracts import artgen_availability_decision
                 from aiagent_connectors.service import connector_availability_decision
+                from aiagent_core.capability_gate import evaluate_capability
                 from aiagent_intelligence import intelligence_availability_decision
                 from aiagent_multimodal.limits import mmi_availability_decision
                 from aiagent_web_extraction.service import web_extraction_availability_decision
@@ -1655,6 +1656,7 @@ class ToolGateway:
                     stream == "main"
                     and tool == "ingest_file_readonly"
                     and "multimodal" in self.executors
+                    and evaluate_capability("multimodal_general", profile=config.profile()).allowed
                     and mmi_availability_decision(profile=config.profile(), require_worker_rpc_secret=False)[0]
                 )
                 device_exec = self.executors.get("device")

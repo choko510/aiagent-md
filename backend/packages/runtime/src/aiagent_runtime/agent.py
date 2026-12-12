@@ -511,7 +511,7 @@ async def ingest_file_readonly(
 ) -> str:
     """Query or answer questions against an owner-uploaded, quarantine-admitted, verified document artifact (untrusted data only)."""
     args: dict[str, Any] = {"artifactId": artifactId}
-    for k, v in (
+    for key, val in (
         ("action", action),
         ("question", question),
         ("query", query),
@@ -526,8 +526,8 @@ async def ingest_file_readonly(
         ("maxChars", maxChars),
         ("allowLocalOcr", allowLocalOcr),
     ):
-        if v is not None:
-            args[k] = v
+        if val is not None:
+            args[key] = val
     return await gateway_tool(run_ctx(config), tool_call_id, "ingest_file_readonly", args)
 
 

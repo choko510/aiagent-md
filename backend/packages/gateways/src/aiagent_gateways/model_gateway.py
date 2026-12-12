@@ -16,7 +16,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -4006,3 +4006,397 @@ class ModelGateway:
         finally:
             if self.governor is not None and emb_lease is not None:
                 self.governor.release(emb_lease)
+
+    # ------------------------------------------------- R17-01/02/03 Vision RPC
+    def _find_vision_provider(
+        self,
+        *,
+        provider_id: str | None = None,
+        model: str | None = None,
+    ) -> tuple[str, str, Any] | None:
+        """Resolve an authorized vision-capable provider from the live ModelGateway registry."""
+        for route_list in self.routes.values():
+            for route in route_list:
+                prov = self.providers.get(route.provider)
+                if prov is None:
+                    continue
+                if provider_id and route.provider != provider_id:
+                    continue
+                if model and route.provider_model != model:
+                    continue
+                if getattr(prov, "supports_vision", False) or callable(getattr(prov, "complete_vision", None)):
+                    return route.provider, route.provider_model, prov
+        for pname, prov in self.providers.items():
+            if provider_id and pname != provider_id:
+                continue
+            if getattr(prov, "supports_vision", False) or callable(getattr(prov, "complete_vision", None)):
+                pmodel = model or str(
+                    getattr(prov, "vision_model", None) or getattr(prov, "default_model", "vision-v1")
+                )
+                return pname, pmodel, prov
+        return None
+
+    def attest_vision(
+        self,
+        *,
+        tenant_id: str = "*",
+        owner_user_id: str = "",
+        workspace_id: str = "",
+        provider_id: str | None = None,
+        model: str | None = None,
+        crop_count: int = 1,
+        max_tokens: int = 4096,
+    ) -> dict[str, Any]:
+        """R17-01: Formal ModelGateway vision capability, pricing & retention attestation."""
+        del tenant_id, owner_user_id, workspace_id
+        found = self._find_vision_provider(provider_id=provider_id, model=model)
+        if found is None:
+            return {
+                "available": False,
+                "provider": provider_id or "",
+                "model": model or "",
+                "viaModelGateway": True,
+                "supportsVision": False,
+                "authorized": False,
+                "retentionPolicy": "",
+                "estimatedCostUsd": None,
+                "estimatedTokens": 0,
+                "reason": "VISION_PROVIDER_UNAVAILABLE",
+            }
+        pname, mname, prov = found
+        if getattr(prov, "authorized", True) is False:
+            return {
+                "available": False,
+                "provider": pname,
+                "model": mname,
+                "viaModelGateway": True,
+                "supportsVision": True,
+                "authorized": False,
+                "retentionPolicy": "",
+                "estimatedCostUsd": None,
+                "estimatedTokens": 0,
+                "reason": "VISION_PROVIDER_UNAUTHORIZED",
+            }
+        retention_policy = str(getattr(prov, "retention_policy", "") or "").strip()
+        if not retention_policy:
+            return {
+                "available": False,
+                "provider": pname,
+                "model": mname,
+                "viaModelGateway": True,
+                "supportsVision": True,
+                "authorized": True,
+                "retentionPolicy": "",
+                "estimatedCostUsd": None,
+                "estimatedTokens": 0,
+                "reason": "VISION_RETENTION_POLICY_UNKNOWN",
+            }
+        raw_cost = getattr(prov, "estimated_vision_cost_usd", None)
+        est_tokens = int(getattr(prov, "estimated_vision_tokens", min(1024 * max(1, int(crop_count)), max_tokens)))
+        if raw_cost is None:
+            # Try route pricing table; fail closed if unknown
+            route_rates = None
+            for alias, rlist in self.routes.items():
+                for r in rlist:
+                    if r.provider == pname and r.provider_model == mname:
+                        route_rates = self._resolve_route_pricing(alias, r)[0]
+                        break
+            if route_rates is not None and (
+                route_rates.input_micro_usd_per_1m > 0 or route_rates.output_micro_usd_per_1m > 0
+            ):
+                micro = (
+                    est_tokens * (route_rates.input_micro_usd_per_1m + route_rates.output_micro_usd_per_1m)
+                ) // 1_000_000
+                raw_cost = f"{micro / 1_000_000:.6f}"
+        if raw_cost is None:
+            return {
+                "available": False,
+                "provider": pname,
+                "model": mname,
+                "viaModelGateway": True,
+                "supportsVision": True,
+                "authorized": True,
+                "retentionPolicy": retention_policy,
+                "estimatedCostUsd": None,
+                "estimatedTokens": est_tokens,
+                "reason": "VISION_PRICING_UNKNOWN",
+            }
+        return {
+            "available": True,
+            "provider": pname,
+            "model": mname,
+            "viaModelGateway": True,
+            "supportsVision": True,
+            "authorized": True,
+            "retentionPolicy": retention_policy,
+            "estimatedCostUsd": str(raw_cost),
+            "estimatedTokens": est_tokens,
+            "reason": "OK",
+        }
+
+    async def invoke_vision(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        artifact_id: str,
+        job_id: str = "",
+        task_id: str | None = None,
+        run_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        requested_fields: Sequence[str] = (),
+        crops: Sequence[Mapping[str, Any]] = (),
+        consent_token: str = "",
+        consent_id: str | None = None,
+        content_hash: str | None = None,
+        effect_id: str | None = None,
+        timeout_ms: int = 15_000,
+        parent_run_budget_micro_usd: int | None = None,
+    ) -> dict[str, Any]:
+        """R17-01/02/03: Formal ModelGateway vision invocation with durable PG consent + PG cost ledger."""
+        from decimal import Decimal
+
+        from aiagent_multimodal.vision_authority import (
+            PostgresVisionBudgetLedger,
+            PostgresVisionConsentStore,
+            compute_crop_scope_hash,
+            usd_to_micro_usd,
+        )
+        from aiagent_multimodal.vision_fallback import (
+            DEFAULT_VISION_CONSENT_SCOPE,
+            VisionConsent,
+            VisionConsentVerifier,
+        )
+
+        if not tenant_id or not owner_user_id or not workspace_id or not artifact_id:
+            raise RpcError("BAD_REQUEST", "tenantId, ownerUserId, workspaceId, and artifactId are required")
+        if not crops or len(crops) > 3:
+            raise RpcError("BAD_REQUEST", "vision invocation requires 1..3 sanitized crops")
+        for c_item in crops:
+            if (
+                not c_item.get("exifStripped")
+                or not c_item.get("residualPiiRiskDisclosed")
+                or c_item.get("piiFullyRemoved")
+            ):
+                raise RpcError("VISION_INVALID_IMAGE", "crop failed EXIF/redaction invariant")
+
+        att = self.attest_vision(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            provider_id=provider,
+            model=model,
+            crop_count=len(crops),
+        )
+        if not att.get("available"):
+            raise RpcError("VISION_PROVIDER_UNAVAILABLE", str(att.get("reason") or "provider unavailable"))
+
+        pname = str(att["provider"])
+        mname = str(att["model"])
+        found = self._find_vision_provider(provider_id=pname, model=mname)
+        if found is None:
+            raise RpcError("VISION_PROVIDER_UNAVAILABLE", "vision provider not registered")
+        _, _, prov = found
+
+        # Verify durable consent in PostgreSQL when consent_token or consent_id is provided (or required)
+        consent_store = PostgresVisionConsentStore(self.db)
+        if consent_token:
+            verifier = VisionConsentVerifier(consent_store=consent_store, profile=config.profile())
+            consent_env = VisionConsent(
+                granted=True,
+                consent_token=consent_token,
+                granted_by_user_id=owner_user_id,
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                artifact_id=artifact_id,
+                provider_id=pname,
+                scope=DEFAULT_VISION_CONSENT_SCOPE,
+                consent_id=consent_id,
+            )
+            crop_hash = compute_crop_scope_hash(crops)
+            ok_c, reason_c = await asyncio.to_thread(
+                verifier.verify,
+                consent_env,
+                expected_user_id=owner_user_id,
+                expected_tenant_id=tenant_id,
+                expected_workspace_id=workspace_id,
+                expected_artifact_id=artifact_id,
+                expected_provider_id=pname,
+                expected_content_hash=content_hash,
+                expected_crop_scope_hash=crop_hash,
+            )
+            if not ok_c:
+                raise RpcError("VISION_CONSENT_REQUIRED", reason_c)
+            if not consent_env.allows_retention_policy(str(att.get("retentionPolicy") or "")):
+                raise RpcError("VISION_RETENTION_POLICY_BLOCKED", "retention policy not consented")
+        elif consent_id:
+            rec = await asyncio.to_thread(consent_store.get_consent, tenant_id, consent_id)
+            if rec is None or rec.revoked_at is not None:
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent missing or revoked")
+            if rec.owner_user_id != owner_user_id or rec.workspace_id != workspace_id or rec.artifact_id != artifact_id:
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent scope mismatch")
+            if rec.provider_id != pname:
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent provider mismatch")
+            if rec.scope != DEFAULT_VISION_CONSENT_SCOPE:
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent scope mismatch")
+            if not rec.expires_at:
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent missing expiration")
+            from datetime import UTC, datetime
+
+            try:
+                exp_dt = datetime.fromisoformat(rec.expires_at.replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=UTC)
+            except ValueError:
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent invalid expiration") from None
+            if datetime.now(UTC) >= exp_dt:
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent expired")
+            if content_hash and rec.content_hash != "0" * 64 and rec.content_hash != content_hash.lower():
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent content_hash mismatch")
+            crop_hash = compute_crop_scope_hash(crops)
+            if rec.crop_scope_hash and rec.crop_scope_hash not in ("0" * 64, crop_hash):
+                raise RpcError("VISION_CONSENT_REQUIRED", "durable consent crop_scope_hash mismatch")
+            att_ret = str(att.get("retentionPolicy") or "").strip().lower()
+            consented_rets = {str(p).strip().lower() for p in rec.retention_policies if str(p).strip()}
+            if att_ret != "zero_retention" and att_ret not in consented_rets:
+                raise RpcError("VISION_RETENTION_POLICY_BLOCKED", "retention policy not consented")
+        else:
+            raise RpcError("VISION_CONSENT_REQUIRED", "explicit durable vision consent is required")
+
+        # Atomic PostgreSQL budget reservation (reuses agent.background_cost_reservations + agent.cost_usage_records)
+        def _safe_usd_decimal(raw_val: Any) -> Decimal | None:
+            if raw_val is None or isinstance(raw_val, bool):
+                return None
+            try:
+                dec = Decimal(str(raw_val))
+            except Exception:
+                return None
+            if not dec.is_finite() or dec < Decimal("0"):
+                return None
+            return dec
+
+        est_usd = _safe_usd_decimal(att.get("estimatedCostUsd"))
+        if est_usd is None:
+            raise RpcError("VISION_PRICING_UNKNOWN", "invalid estimated vision cost")
+        est_micro = usd_to_micro_usd(est_usd)
+        ledger = PostgresVisionBudgetLedger(self.db)
+        reserved_ok, res_reason, res_id = await asyncio.to_thread(
+            ledger.reserve,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            artifact_id=artifact_id,
+            job_id=job_id or None,
+            task_id=task_id,
+            run_id=run_id,
+            effect_id=effect_id,
+            provider_id=pname,
+            model_id=mname,
+            reserved_micro_usd=est_micro,
+            parent_run_budget_micro_usd=parent_run_budget_micro_usd,
+        )
+        if not reserved_ok or res_id is None:
+            raise RpcError("MODEL_BUDGET", res_reason)
+
+        # Invoke registered provider adapter with timeout & safe settlement
+        attempt_id = str(uuid7())
+        dispatched = False
+        try:
+            complete_vision = getattr(prov, "complete_vision", None)
+            if not callable(complete_vision):
+                await asyncio.to_thread(
+                    ledger.settle,
+                    tenant_id=tenant_id,
+                    reservation_id=res_id,
+                    actual_micro_usd=None,
+                    status="RELEASED",
+                )
+                raise RpcError("VISION_PROVIDER_UNAVAILABLE", "provider lacks complete_vision implementation")
+            dispatched = True
+            raw_resp = await asyncio.wait_for(
+                complete_vision(
+                    model=mname,
+                    crops=list(crops),
+                    requested_fields=list(requested_fields),
+                    tenant_id=tenant_id,
+                    artifact_id=artifact_id,
+                ),
+                timeout=max(0.5, float(timeout_ms) / 1000.0),
+            )
+        except RpcError:
+            raise
+        except TimeoutError:
+            await asyncio.to_thread(
+                ledger.settle,
+                tenant_id=tenant_id,
+                reservation_id=res_id,
+                actual_micro_usd=None,
+                status="UNKNOWN" if dispatched else "RELEASED",
+                task_id=task_id,
+                run_id=run_id,
+                provider_key=pname,
+            )
+            raise RpcError("PROVIDER_TIMEOUT", "vision provider timed out") from None
+        except asyncio.CancelledError:
+            await asyncio.to_thread(
+                ledger.settle,
+                tenant_id=tenant_id,
+                reservation_id=res_id,
+                actual_micro_usd=None,
+                status="UNKNOWN" if dispatched else "RELEASED",
+                task_id=task_id,
+                run_id=run_id,
+                provider_key=pname,
+            )
+            raise
+        except Exception as exc:
+            await asyncio.to_thread(
+                ledger.settle,
+                tenant_id=tenant_id,
+                reservation_id=res_id,
+                actual_micro_usd=None,
+                status="UNKNOWN" if dispatched else "RELEASED",
+                task_id=task_id,
+                run_id=run_id,
+                provider_key=pname,
+            )
+            raise RpcError("PROVIDER_ERROR", f"vision provider failed: {type(exc).__name__}") from None
+
+        has_actual_cost = isinstance(raw_resp, dict) and "actualCostUsd" in raw_resp
+        parsed_actual_usd = _safe_usd_decimal(raw_resp.get("actualCostUsd")) if has_actual_cost else est_usd
+        if parsed_actual_usd is None:
+            actual_micro = est_micro
+            settle_status = "UNKNOWN"
+        else:
+            actual_micro = usd_to_micro_usd(parsed_actual_usd)
+            settle_status = "SETTLED"
+        raw_tokens = raw_resp.get("actualTokens") if isinstance(raw_resp, dict) else None
+        try:
+            actual_tokens = int(raw_tokens) if raw_tokens is not None else int(att["estimatedTokens"])
+        except (TypeError, ValueError):
+            actual_tokens = int(att["estimatedTokens"])
+        await asyncio.to_thread(
+            ledger.settle,
+            tenant_id=tenant_id,
+            reservation_id=res_id,
+            actual_micro_usd=actual_micro if settle_status == "SETTLED" else None,
+            status=settle_status,
+            task_id=task_id,
+            run_id=run_id,
+            provider_key=pname,
+            input_units=actual_tokens,
+            output_units=0,
+        )
+        raw_proposals = raw_resp.get("proposals", []) if isinstance(raw_resp, dict) else []
+        return {
+            "provider": pname,
+            "model": mname,
+            "proposals": list(raw_proposals),
+            "actualCostUsd": f"{Decimal(actual_micro) / Decimal('1000000'):.6f}",
+            "actualTokens": actual_tokens,
+            "attemptId": str(raw_resp.get("attemptId") or attempt_id) if isinstance(raw_resp, dict) else attempt_id,
+            "reservationId": res_id,
+            "verification": "unverified",
+        }

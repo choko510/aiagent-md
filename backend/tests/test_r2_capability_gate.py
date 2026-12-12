@@ -49,7 +49,11 @@ def test_production_capability_gate_never_blanket_unlocks_disabled_features() ->
         for fid, c in CAPABILITY_CONTRACTS.items()
         if c.category in ("intentional_safety_gate", "unimplemented_or_pending_campaign")
     ]
-    assert len(pending_or_safety) == 13
+    # CAMP-G promoted artifact_generation to gated_by_contract (still fail-closed in production
+    # without attested isolated worker), leaving 12 pending/intentional_safety_gate capabilities.
+    assert len(pending_or_safety) == 12
+    assert CAPABILITY_CONTRACTS["artifact_generation"].category == "gated_by_contract"
+    assert evaluate_capability("artifact_generation", profile="production", env={}).allowed is False
     for fid in pending_or_safety:
         d = evaluate_capability(fid, profile="production", env={})
         assert d.allowed is False, f"{fid} must remain fail-closed in production"
@@ -492,3 +496,40 @@ def test_multimodal_routes_and_production_gate_wired_to_capability_gate(
     # Middleware now lets the request reach the handler (which validates payload and returns 422, not 503).
     passed_gate = client_prod.post("/v1/multimodal/uploads", json={})
     assert passed_gate.status_code == 422
+
+
+def test_r16_c002_capability_gate_requires_binding_env_vars_in_production(tmp_path: Any) -> None:
+    """R16-C-002: Missing worker/deployment/digest binding env vars fail closed in capability_gate."""
+    import json
+
+    from aiagent_core.capability_gate import issue_worker_isolation_attestation
+
+    key = b"r2-capability-gate-test-hmac-key-32bytes!"
+    key_file = tmp_path / "verify.key"
+    key_file.write_bytes(key)
+
+    att = issue_worker_isolation_attestation(
+        signing_key=key,
+        worker_identity="artgen-worker-r2",
+        deployment_identity="deploy-r2",
+        container_id="ctr-r2",
+        runtime_config_digest="c" * 64,
+        worker_endpoint="subprocess://aiagent_artifact_generation.worker",
+    )
+    base_env = {
+        "AIAGENT_ARTIFACT_GEN_ENABLED": "1",
+        "AIAGENT_ARTIFACT_GEN_ISOLATED_WORKER": "1",
+        "AIAGENT_ARTIFACT_GEN_WORKER_ATTESTATION": json.dumps(att),
+        "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(key_file),
+    }
+    # Without bindings -> fail closed
+    assert evaluate_capability("artifact_generation", profile="production", env=base_env).allowed is False
+
+    # With all 3 bindings -> allowed
+    full_env = {
+        **base_env,
+        "AIAGENT_ARTIFACT_GEN_WORKER_IDENTITY": "artgen-worker-r2",
+        "AIAGENT_DEPLOYMENT_IDENTITY": "deploy-r2",
+        "AIAGENT_ARTIFACT_GEN_RUNTIME_CONFIG_DIGEST": "c" * 64,
+    }
+    assert evaluate_capability("artifact_generation", profile="production", env=full_env).allowed is True

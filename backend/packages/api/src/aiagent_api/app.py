@@ -541,6 +541,7 @@ def create_app(
     rust_web_enabled: bool | None = None,
     multimodal_blob_root: Path | None = None,
     multimodal_executor: ParserExecutor | None = None,
+    multimodal_vision_gateway: Any = None,
     browser_observe_hub: BrowserObserveHub | None = None,
     web_extraction_service: Any = None,
     connector_service: Any = None,
@@ -778,14 +779,61 @@ def create_app(
     app.include_router(build_idempotency_receipt_router(get_db, scope))
     app.include_router(build_asr_router(scope, container=asr_container))
 
+    resolved_multimodal_executor = multimodal_executor
+    if resolved_multimodal_executor is None:
+        from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
+        from aiagent_multimodal.limits import mmi_availability_decision
+        from aiagent_multimodal.pipeline import AsrWorkerOnlyParserExecutor
+
+        _mmi_profile = config.profile()
+        _mmi_ok, _mmi_reason = mmi_availability_decision(profile=_mmi_profile, require_worker_rpc_secret=False)
+        if _mmi_profile == "production":
+            if _mmi_ok and _mmi_reason == "OK_ISOLATED_PARSER":
+                resolved_multimodal_executor = SubprocessJailParserExecutor(
+                    strict_linux=os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
+                )
+            elif _mmi_ok and _mmi_reason == "OK_ASR_WORKER_ONLY":
+                resolved_multimodal_executor = AsrWorkerOnlyParserExecutor()
+        elif os.environ.get("AIAGENT_MMI_ALLOW_INPROCESS") != "1":
+            resolved_multimodal_executor = SubprocessJailParserExecutor(
+                strict_linux=os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
+            )
+
+    resolved_vision_gateway = multimodal_vision_gateway
+    if resolved_vision_gateway is None:
+        _mg_endpoint = os.environ.get("AIAGENT_MODEL_GATEWAY_ENDPOINT", "").strip()
+        _mg_rpc_key = config.secret("AIAGENT_API_MODEL_RPC_KEY", required=False)
+        if _mg_endpoint and _mg_rpc_key is not None:
+            _mg_key_hex = _mg_rpc_key.reveal().strip()
+            if _mg_key_hex:
+                with contextlib.suppress(ValueError):
+                    from aiagent_core.rpc import RpcClient as _VisionRpcClient
+                    from aiagent_multimodal.vision_fallback import (
+                        ModelGatewayVisionAdapter as _MgVisionAdapter,
+                    )
+                    from aiagent_multimodal.vision_fallback import (
+                        VisionConsentVerifier as _VisionConsentVerifier,
+                    )
+
+                    _mg_key_bytes = bytes.fromhex(_mg_key_hex)
+                    _vision_verifier = None
+                    with contextlib.suppress(ValueError):
+                        _vision_verifier = _VisionConsentVerifier(profile=config.profile())
+                    if _vision_verifier is not None:
+                        resolved_vision_gateway = _MgVisionAdapter.from_rpc_client(
+                            _VisionRpcClient(_mg_endpoint, "api", _mg_key_bytes, timeout_s=30.0),
+                            consent_verifier=_vision_verifier,
+                        )
+
     app.include_router(
         build_router(
             get_db,
             scope,
             blob_root=multimodal_blob_root,
-            executor=multimodal_executor,
+            executor=resolved_multimodal_executor,
             profile=config.profile(),
             resource_governor=governor,
+            vision_gateway=resolved_vision_gateway,
         )
     )
     observe_hub = browser_observe_hub or build_default_observe_hub(tool_gateway, profile=config.profile())

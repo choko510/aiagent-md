@@ -316,6 +316,28 @@ class SandboxCellExecutor:
         return None
 
 
+def build_multimodal_executor_from_env(db: Any) -> Executor | None:
+    """Build the unified trusted MultimodalToolExecutor wired with SubprocessJailParserExecutor (R16-05)."""
+    from aiagent_core import config
+    from aiagent_multimodal.limits import mmi_availability_decision
+
+    mmi_profile = config.profile()
+    mmi_ok, mmi_reason = mmi_availability_decision(profile=mmi_profile, require_worker_rpc_secret=False)
+    if db is None or not mmi_ok:
+        return None
+    from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
+    from aiagent_multimodal.pipeline import AsrWorkerOnlyParserExecutor
+
+    from .multimodal_executor import MultimodalToolExecutor
+
+    if mmi_profile == "production" and mmi_reason == "OK_ASR_WORKER_ONLY":
+        parser_exec: Any = AsrWorkerOnlyParserExecutor()
+    else:
+        strict_linux = os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
+        parser_exec = SubprocessJailParserExecutor(strict_linux=strict_linux)
+    return MultimodalToolExecutor(db, parser_executor=parser_exec)
+
+
 def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     from aiagent_core import config
     from aiagent_core.config import secret
@@ -381,13 +403,9 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
             os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
         ).expanduser()
         out["skill"] = SkillToolExecutor(db, QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)))
-    from aiagent_multimodal.limits import mmi_availability_decision
-
-    mmi_ok, _ = mmi_availability_decision(profile=config.profile(), require_worker_rpc_secret=False)
-    if db is not None and mmi_ok:
-        from .multimodal_executor import MultimodalToolExecutor
-
-        out["multimodal"] = MultimodalToolExecutor(db)
+    mmi_exec = build_multimodal_executor_from_env(db)
+    if mmi_exec is not None:
+        out["multimodal"] = mmi_exec
     from .device_dispatch import DeviceAuthoritySigner, RpcDeviceDispatcher
     from .device_executor import (
         DeviceExecutor,
