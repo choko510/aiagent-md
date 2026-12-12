@@ -138,7 +138,7 @@ def _resolve_dev_chromium_executable(default_executable: str | None) -> str | No
     """In non-production profiles, locate an installed ms-playwright Chromium revision if Playwright's default is absent."""
     if default_executable and Path(default_executable).is_file():
         return None
-    if os.environ.get("AIAGENT_PROFILE", "development").strip().lower() == "production":
+    if os.environ.get("AIAGENT_PROFILE", "production").strip().lower() == "production":
         return None
     cache_roots: list[Path] = []
     if (env_cache := os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()) and env_cache != "0":

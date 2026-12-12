@@ -33,7 +33,7 @@ def change_intelligence_availability_decision(*, profile: str | None = None) -> 
     """Default-off everywhere and hard-off in production while scheduler wiring is incomplete."""
     if os.environ.get("AIAGENT_CHANGE_INTELLIGENCE_ENABLED", "0").strip().lower() not in {"1", "true", "yes", "on"}:
         return False, "CHANGE_INTELLIGENCE_DISABLED"
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if eff_profile == "production":
         return False, "CHANGE_INTELLIGENCE_PRODUCTION_DISABLED"
     return True, "OK"

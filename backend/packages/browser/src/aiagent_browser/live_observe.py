@@ -36,7 +36,7 @@ def browser_live_observe_availability_decision(*, profile: str | None = None) ->
     raw = os.environ.get("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", "").strip().lower()
     if raw not in ("1", "true", "yes", "on"):
         return False, "BROWSER_LIVE_OBSERVE_DISABLED"
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if eff_profile == "production":
         return False, "BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED"
     return True, "OK"

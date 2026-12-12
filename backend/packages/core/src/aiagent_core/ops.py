@@ -812,7 +812,7 @@ class DeployPaths:
 
 
 def resolve_profile(explicit: str | None = None) -> str:
-    raw = (explicit if explicit is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    raw = (explicit if explicit is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if raw not in ("development", "production", "test"):
         raise OpsError(f"unknown deployment profile {raw!r}; expected 'development' or 'production'")
     return raw

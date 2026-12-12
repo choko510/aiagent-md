@@ -152,7 +152,7 @@ def build_extraction_router(
         }
 
     @router.get("/capabilities")
-    async def capabilities() -> JSONResponse:
+    async def capabilities(_p: P) -> JSONResponse:
         allowed, reason = web_extraction_availability_decision(profile=profile)
         svc = holder.get("service")
         isolation = (

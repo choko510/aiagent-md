@@ -155,7 +155,8 @@ def test_multimodal_http_default_jail_encryption_and_purge(pg, tenant, tmp_path,
     app = create_app(db=db, multimodal_blob_root=tmp_path)
     try:
         with TestClient(app) as client:
-            caps = client.get("/v1/multimodal/capabilities")
+            assert client.get("/v1/multimodal/capabilities").status_code == 401
+            caps = client.get("/v1/multimodal/capabilities", headers=_headers(tenant["token"]))
             assert caps.status_code == 200
             body = caps.json()
             assert body["parserIsolation"] in ("linux_jail", "subprocess_rlimit")

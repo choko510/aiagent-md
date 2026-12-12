@@ -146,7 +146,7 @@ def build_artifact_gen_router(
         return parsed
 
     @router.get("/capabilities")
-    async def capabilities() -> JSONResponse:
+    async def capabilities(_p: P) -> JSONResponse:
         allowed, reason = artgen_availability_decision(profile=profile)
         deck_info = deck_backend_status()
         if not allowed:

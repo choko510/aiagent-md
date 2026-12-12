@@ -162,7 +162,7 @@ def build_router(
     _unsupported_formats = ["html", "doc", "xls", "ppt", "docm", "xlsm", "pptm", "svg", "zip", "rtf"]
 
     @router.get("/capabilities")
-    async def capabilities() -> JSONResponse:
+    async def capabilities(_p: P) -> JSONResponse:
         if profile == "production":
             allowed, reason = mmi_availability_decision(profile=profile)
             if allowed and reason == "OK_ASR_WORKER_ONLY":

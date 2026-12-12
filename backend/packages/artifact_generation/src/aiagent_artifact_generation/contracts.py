@@ -87,7 +87,7 @@ def artgen_availability_decision(
     )
     if enabled not in {"1", "true", "yes", "on"}:
         return False, "ARTGEN_DISABLED"
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if eff_profile == "production":
         return False, "ARTGEN_PRODUCTION_DISABLED"
     return True, "OK"
