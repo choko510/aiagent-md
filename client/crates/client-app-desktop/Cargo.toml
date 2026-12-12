@@ -8,6 +8,7 @@ license.workspace = true
 client-ui-model = { path = "../client-ui-model" }
 client-theme = { path = "../client-theme" }
 client-render-egui = { path = "../client-render-egui" }
+client-view-model = { path = "../client-view-model" }
 client-transport = { path = "../client-transport" }
 client-core = { path = "../client-core" }
 client-runtime = { path = "../client-runtime" }

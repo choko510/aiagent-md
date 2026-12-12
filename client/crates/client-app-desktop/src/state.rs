@@ -16,10 +16,12 @@ use crate::navigation_view::{
 };
 use crate::observe_panel::{ObservePanelAction, ObservePanelState, render_observe_panel};
 use crate::product_bridge::{
-    BridgeCommand, BridgeEvent, PersistedDesktopUiState, ProductBridge, core_to_dto_message,
-    dto_to_core_activity, dto_to_core_channel, dto_to_core_chat, dto_to_core_message,
-    dto_to_core_note, dto_to_core_page_info, dto_to_core_space, dto_to_core_thread, is_stale_epoch,
-    load_persisted_ui_state, make_login_action, save_persisted_ui_state,
+    BridgeCommand, BridgeEvent, PersistedDesktopUiState, PrivacyBridgeOutcome, ProductBridge,
+    core_to_dto_message, dto_to_core_activity, dto_to_core_channel, dto_to_core_chat,
+    dto_to_core_message, dto_to_core_note, dto_to_core_page_info, dto_to_core_space,
+    dto_to_core_thread, is_stale_epoch, load_persisted_ui_state, make_login_action,
+    privacy_data_category_str, privacy_job_kind_str, privacy_job_status_is_in_progress,
+    privacy_subject_type_str, save_persisted_ui_state,
 };
 use crate::sample_data::{build_offline_dataset, sample_preview_surface};
 use crate::shell::{
@@ -36,8 +38,9 @@ use client_core::{
     reduce,
 };
 use client_render_egui::{
-    AuthStatus, PendingApprovalBanner, RenderOutput, SurfaceRenderState, SurfaceRenderer,
-    TrustedShellState, apply_theme_to_egui, to_color32,
+    AuthStatus, PendingApprovalBanner, RenderOutput, SettingsPrivacyDraft, SettingsPrivacyEvents,
+    SettingsPrivacyPanel, SurfaceRenderState, SurfaceRenderer, TrustedShellState,
+    apply_theme_to_egui, render_settings_section_bar, to_color32,
 };
 use client_theme::{
     ProtectedShellInvariants, SafeStartController, SafeStartOutcome, SafeStartSource,
@@ -48,7 +51,12 @@ use client_transport::{
     SpaceDto, SseCoalescingQueue, StudioStateDto,
 };
 use client_ui_model::{
-    ActionIntentV1, CanonicalUiSurfaceV1, ValidationResult, validate_surface_value,
+    ActionIntentV1, CanonicalUiSurfaceV1, SettingsSectionId, ValidationResult,
+    validate_surface_value,
+};
+use client_view_model::{
+    ErasurePreviewInput, LegalHoldItemViewModel, PrivacyActionIntent, PrivacyBadgeTone,
+    PrivacyJobItemViewModel, PrivacyViewModelState, RetentionPolicyItemViewModel,
 };
 use egui::{Frame, Margin, RichText, ScrollArea, Stroke};
 use std::path::PathBuf;
@@ -63,6 +71,7 @@ pub enum CenterView {
     Studio,
     WorkspaceLinks,
     Device,
+    Settings,
     SurfacePreview,
 }
 
@@ -117,6 +126,9 @@ pub struct DesktopAppState {
     pub studio_panel: StudioPanelState,
     pub platform_v2_shell: DesktopPlatformV2ShellState,
     pub studio_v2: DesktopStudioV2Controller,
+    pub privacy_state: PrivacyViewModelState,
+    pub privacy_draft: SettingsPrivacyDraft,
+    pub last_privacy_events: SettingsPrivacyEvents,
     bridge: ProductBridge,
     live_sync_pending: bool,
     state_dir: PathBuf,
@@ -325,6 +337,9 @@ impl DesktopAppState {
             studio_panel: StudioPanelState::default(),
             platform_v2_shell: DesktopPlatformV2ShellState::default(),
             studio_v2: DesktopStudioV2Controller::default(),
+            privacy_state: PrivacyViewModelState::new(),
+            privacy_draft: SettingsPrivacyDraft::default(),
+            last_privacy_events: SettingsPrivacyEvents::default(),
             bridge,
             live_sync_pending,
             state_dir: theme_dir,
@@ -984,13 +999,254 @@ impl DesktopAppState {
                 });
                 self.status_notice = format!("Remote device request failed: {error}");
             }
+            BridgeEvent::PrivacyOutcome { outcome, .. } => {
+                self.apply_privacy_bridge_outcome(outcome);
+            }
             BridgeEvent::LoggedOut { .. } => {
+                self.privacy_state = PrivacyViewModelState::new();
+                self.privacy_draft = SettingsPrivacyDraft::default();
+                self.last_privacy_events = SettingsPrivacyEvents::default();
                 self.studio_v2.purge_on_logout();
                 self.device_panel.purge_on_logout();
                 self.platform_v2_shell.form_store.clear();
                 self.platform_v2_shell.scoped_surface_states.clear();
                 self.platform_v2_shell.message_scoped_bindings.clear();
                 self.status_notice = "Signed out.".to_string();
+            }
+        }
+    }
+
+    /// Opens the Desktop Settings view directly on the Privacy & Data Lifecycle section (`R16-08`).
+    pub fn open_privacy_settings(&mut self) {
+        self.center_view = CenterView::Settings;
+        self.core.workspace.open_privacy_settings();
+        self.privacy_state
+            .set_privacy_admin(self.core.workspace.privacy_admin);
+    }
+
+    /// Routes an emitted [`PrivacyActionIntent`] to the live [`ProductBridge`] when connected,
+    /// or surfaces a clear offline notice when running without `--server`.
+    pub fn handle_privacy_intent(&mut self, intent: PrivacyActionIntent) {
+        if self.is_live_mode {
+            self.privacy_state.loading = true;
+            self.privacy_state.error_banner = None;
+            self.bridge.send(BridgeCommand::ExecutePrivacy {
+                session_epoch: self.core.session.scope.session_epoch,
+                intent,
+            });
+            self.status_notice = "Dispatched privacy lifecycle request to backend...".to_string();
+        } else {
+            self.status_notice =
+                "Privacy lifecycle commands require a live backend connection (--server)."
+                    .to_string();
+        }
+    }
+
+    /// Applies a [`PrivacyBridgeOutcome`] returned by the transport worker onto `self.privacy_state`.
+    pub fn apply_privacy_bridge_outcome(&mut self, outcome: PrivacyBridgeOutcome) {
+        self.privacy_state.loading = false;
+        match outcome {
+            PrivacyBridgeOutcome::Refreshed {
+                jobs,
+                retention_policies,
+                legal_holds,
+            } => {
+                self.privacy_state.set_jobs(
+                    jobs.into_iter()
+                        .map(|j| {
+                            let status = j.status.as_str().to_string();
+                            let badge_tone = PrivacyJobItemViewModel::tone_for_status(&status);
+                            PrivacyJobItemViewModel {
+                                id: j.id,
+                                kind: privacy_job_kind_str(j.kind).to_string(),
+                                subject_type: privacy_subject_type_str(j.subject_type).to_string(),
+                                subject_id: j.subject_id,
+                                status,
+                                badge_tone,
+                                error_code: j.error_code,
+                                created_at: j.created_at,
+                                completed_at: j.completed_at,
+                            }
+                        })
+                        .collect(),
+                );
+                self.privacy_state.set_retention_policies(
+                    retention_policies
+                        .into_iter()
+                        .map(|p| RetentionPolicyItemViewModel {
+                            data_category: privacy_data_category_str(p.data_category).to_string(),
+                            retention_days: p.retention_days,
+                            enabled: p.enabled,
+                            updated_at: p.updated_at,
+                        })
+                        .collect(),
+                );
+                self.privacy_state.set_legal_holds(
+                    legal_holds
+                        .into_iter()
+                        .map(|h| {
+                            let active = h.is_active();
+                            LegalHoldItemViewModel {
+                                id: h.id,
+                                subject_type: privacy_subject_type_str(h.subject_type).to_string(),
+                                subject_id: h.subject_id,
+                                reason: h.reason,
+                                placed_at: h.placed_at,
+                                released_at: h.released_at,
+                                active,
+                                badge_tone: if active {
+                                    PrivacyBadgeTone::Warning
+                                } else {
+                                    PrivacyBadgeTone::Neutral
+                                },
+                            }
+                        })
+                        .collect(),
+                );
+                self.privacy_state.error_banner = None;
+                self.status_notice = "Privacy lifecycle status refreshed.".to_string();
+            }
+            PrivacyBridgeOutcome::DsarExportRequested(resp) => {
+                let status = resp.status.as_str().to_string();
+                if privacy_job_status_is_in_progress(resp.status) {
+                    self.privacy_state.apply_dsar_export_progress(
+                        resp.job_id.clone(),
+                        status,
+                        resp.progress_pct,
+                        resp.cancelable,
+                    );
+                    self.status_notice = format!("DSAR export '{}' in progress.", resp.job_id);
+                } else {
+                    self.privacy_state.apply_dsar_export_ready(
+                        resp.job_id.clone(),
+                        status,
+                        resp.bundle_sha256,
+                        resp.download_url,
+                    );
+                    self.status_notice = format!("DSAR export '{}' ready.", resp.job_id);
+                }
+            }
+            PrivacyBridgeOutcome::DsarExportCancelled(resp) => {
+                self.privacy_state
+                    .apply_dsar_export_cancelled(resp.job_id.clone());
+                self.status_notice = format!("DSAR export '{}' cancelled.", resp.job_id);
+            }
+            PrivacyBridgeOutcome::DsarExportDownloaded(resp) => {
+                self.status_notice = format!(
+                    "Authorized DSAR export '{}' downloaded ({} bytes).",
+                    resp.job_id,
+                    resp.bytes_size.unwrap_or(0)
+                );
+            }
+            PrivacyBridgeOutcome::ErasurePreviewed(resp) => {
+                let job_id = resp.job_id.clone();
+                let mut blocking_hold_ids = resp.blocking_hold_ids;
+                if blocking_hold_ids.is_empty() {
+                    blocking_hold_ids = resp
+                        .active_legal_holds
+                        .iter()
+                        .filter(|h| h.is_active())
+                        .map(|h| h.id.clone())
+                        .collect();
+                }
+                self.privacy_state
+                    .apply_erasure_preview(ErasurePreviewInput {
+                        job_id: resp.job_id,
+                        subject_type: privacy_subject_type_str(resp.subject_type).to_string(),
+                        subject_id: resp.subject_id,
+                        blocked_by_legal_hold: resp.blocked_by_legal_hold,
+                        blocking_hold_ids,
+                        confirm_token: resp.confirm_token,
+                        estimated_counts: resp.estimated_counts,
+                    });
+                self.status_notice = format!("Erasure preview '{job_id}' loaded.");
+            }
+            PrivacyBridgeOutcome::ErasureConfirmed(resp)
+            | PrivacyBridgeOutcome::ErasureRetried(resp) => {
+                let status = resp.status.as_str();
+                if status == "partial" || !resp.failed_stores.is_empty() {
+                    self.privacy_state.apply_erasure_partial(
+                        resp.job_id.clone(),
+                        resp.receipt.to_string(),
+                        resp.failed_stores,
+                        resp.retryable,
+                    );
+                    self.status_notice = format!(
+                        "Erasure '{}' partially completed; retry available.",
+                        resp.job_id
+                    );
+                } else if status == "failed" || resp.blocked_by_legal_hold {
+                    self.privacy_state.apply_erasure_failed(
+                        Some(resp.job_id.clone()),
+                        resp.error_code
+                            .unwrap_or_else(|| "erasure_failed".to_string()),
+                    );
+                    self.status_notice = format!("Erasure '{}' failed or blocked.", resp.job_id);
+                } else {
+                    self.privacy_state
+                        .apply_erasure_confirmed(resp.job_id.clone(), resp.receipt.to_string());
+                    self.status_notice = format!("Erasure '{}' completed.", resp.job_id);
+                }
+            }
+            PrivacyBridgeOutcome::RetentionPolicyUpdated(policy) => {
+                let category = privacy_data_category_str(policy.data_category).to_string();
+                self.privacy_state
+                    .apply_retention_policy_updated(RetentionPolicyItemViewModel {
+                        data_category: category.clone(),
+                        retention_days: policy.retention_days,
+                        enabled: policy.enabled,
+                        updated_at: policy.updated_at,
+                    });
+                self.status_notice = format!(
+                    "Retention policy '{}' updated ({} days).",
+                    category, policy.retention_days
+                );
+            }
+            PrivacyBridgeOutcome::LegalHoldPlaced(hold) => {
+                let active = hold.is_active();
+                let hold_id = hold.id.clone();
+                let mut holds = self.privacy_state.legal_holds.clone();
+                holds.push(LegalHoldItemViewModel {
+                    id: hold.id,
+                    subject_type: privacy_subject_type_str(hold.subject_type).to_string(),
+                    subject_id: hold.subject_id,
+                    reason: hold.reason,
+                    placed_at: hold.placed_at,
+                    released_at: hold.released_at,
+                    active,
+                    badge_tone: if active {
+                        PrivacyBadgeTone::Warning
+                    } else {
+                        PrivacyBadgeTone::Neutral
+                    },
+                });
+                self.privacy_state.set_legal_holds(holds);
+                self.status_notice = format!("Legal hold '{hold_id}' placed.");
+            }
+            PrivacyBridgeOutcome::LegalHoldReleased(resp) => {
+                let released = resp.legal_hold;
+                let hold_id = released.id.clone();
+                for existing in &mut self.privacy_state.legal_holds {
+                    if existing.id == hold_id {
+                        existing.active = false;
+                        existing.released_at = released.released_at.clone();
+                        existing.badge_tone = PrivacyBadgeTone::Neutral;
+                    }
+                }
+                self.status_notice = format!("Legal hold '{hold_id}' released.");
+            }
+            PrivacyBridgeOutcome::RetentionGcTriggered(resp) => {
+                let summary = format!(
+                    "Retention GC deleted {} rows (deferred={}, skipped_legal_hold={})",
+                    resp.total_deleted_rows, resp.deferred, resp.skipped_legal_hold
+                );
+                self.privacy_state
+                    .apply_retention_gc_summary(summary.clone());
+                self.status_notice = summary;
+            }
+            PrivacyBridgeOutcome::Failed { context, message } => {
+                self.privacy_state.error_banner = Some(format!("{context}: {message}"));
+                self.status_notice = format!("Privacy request failed ({context}): {message}");
             }
         }
     }
@@ -1148,6 +1404,9 @@ impl DesktopAppState {
             Effect::PurgeSecretStore => {
                 self.last_bearer_token = None;
                 self.chat_ui.login_token.clear();
+                self.privacy_state = PrivacyViewModelState::new();
+                self.privacy_draft = SettingsPrivacyDraft::default();
+                self.last_privacy_events = SettingsPrivacyEvents::default();
                 self.studio_v2.purge_on_logout();
                 self.device_panel.purge_on_logout();
                 self.platform_v2_shell.form_store.clear();
@@ -1312,6 +1571,9 @@ impl DesktopAppState {
         self.studio_panel.last_generate = None;
         self.studio_panel.last_preview = None;
         self.studio_panel.proposal_approved = false;
+        self.privacy_state = PrivacyViewModelState::new();
+        self.privacy_draft = SettingsPrivacyDraft::default();
+        self.last_privacy_events = SettingsPrivacyEvents::default();
         self.studio_v2.purge_on_logout();
         self.device_panel.purge_on_logout();
         self.platform_v2_shell.form_store.clear();
@@ -1612,6 +1874,7 @@ impl DesktopAppState {
                         ("Studio", CenterView::Studio),
                         ("Workspace", CenterView::WorkspaceLinks),
                         ("Device", CenterView::Device),
+                        ("Settings", CenterView::Settings),
                         ("Preview", CenterView::SurfacePreview),
                     ] {
                         if ui.selectable_label(self.center_view == target, label).clicked() {
@@ -1961,6 +2224,80 @@ impl DesktopAppState {
                                     {
                                         self.status_notice = msg.clone();
                                     }
+                                }
+                            }
+                        }
+                    }
+                    CenterView::Settings => {
+                        v2_triggered_actions.extend(
+                            render_desktop_slot(
+                                ui,
+                                &mut self.platform_v2_shell,
+                                client_ui_model::SlotId::SettingsSections,
+                            )
+                            .triggered_actions,
+                        );
+                        render_settings_section_bar(
+                            ui,
+                            &mut self.core.workspace.active_settings_section,
+                        );
+                        ui.separator();
+                        match self.core.workspace.active_settings_section {
+                            SettingsSectionId::General => {
+                                ScrollArea::vertical()
+                                    .id_salt("desktop_settings_general_scroll")
+                                    .show(ui, |ui| {
+                                        ui.heading("General & System Status");
+                                        ui.add_space(6.0);
+                                        ui.label(format!(
+                                            "Connection Mode: {}",
+                                            if self.is_live_mode {
+                                                "Live Backend"
+                                            } else {
+                                                "Offline / Local Preview"
+                                            }
+                                        ));
+                                        ui.label(format!(
+                                            "Active Theme: {}",
+                                            self.theme.name
+                                        ));
+                                        ui.label(format!(
+                                            "Session / Revocation Epoch: {} / {}",
+                                            self.core.session.scope.session_epoch,
+                                            self.studio.revocation_epoch
+                                        ));
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .button("Open Privacy & Data Lifecycle")
+                                            .clicked()
+                                        {
+                                            self.open_privacy_settings();
+                                        }
+                                    });
+                            }
+                            SettingsSectionId::Privacy => {
+                                self.privacy_state
+                                    .set_privacy_admin(self.core.workspace.privacy_admin);
+                                let mut emitted_intents = Vec::new();
+                                let mut validation_err = None;
+                                ScrollArea::vertical()
+                                    .id_salt("desktop_settings_privacy_scroll")
+                                    .show(ui, |ui| {
+                                        let events = SettingsPrivacyPanel::render(
+                                            ui,
+                                            &mut self.privacy_state,
+                                            &mut self.privacy_draft,
+                                            &self.invariants,
+                                        );
+                                        emitted_intents = events.emitted_intents.clone();
+                                        validation_err = events.validation_error.clone();
+                                        self.last_privacy_events = events;
+                                    });
+                                if let Some(err) = validation_err {
+                                    self.status_notice = format!("Privacy action blocked: {err:?}");
+                                }
+                                for intent in emitted_intents {
+                                    self.handle_privacy_intent(intent);
                                 }
                             }
                         }

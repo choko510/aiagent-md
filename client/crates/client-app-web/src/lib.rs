@@ -348,6 +348,7 @@ pub struct WebAppController {
     pub last_synced_draft_key: Option<String>,
     pub target_drafts: BTreeMap<String, String>,
     pub customization_v2: customization_v2_ui::WebCustomizationV2Runtime,
+    pub privacy_state: client_view_model::PrivacyViewModelState,
 }
 
 impl Default for WebAppController {
@@ -421,6 +422,7 @@ impl WebAppController {
             last_synced_draft_key: None,
             target_drafts: BTreeMap::new(),
             customization_v2: customization_v2_ui::WebCustomizationV2Runtime::new_empty(),
+            privacy_state: client_view_model::PrivacyViewModelState::new(),
         }
     }
 
@@ -500,6 +502,7 @@ impl WebAppController {
         self.last_synced_draft_key = None;
         self.target_drafts.clear();
         self.state.workspace.purge_for_session_change();
+        self.privacy_state = client_view_model::PrivacyViewModelState::new();
         self.customization_v2.purge_on_logout();
         urls
     }
@@ -540,6 +543,7 @@ impl WebAppController {
             self.state.session.scope.bump_session_epoch();
         }
         if is_logout_or_switch || self.state.session.scope.session_epoch != prev_session_epoch {
+            self.privacy_state = client_view_model::PrivacyViewModelState::new();
             self.customization_v2.purge_on_logout();
         }
         // Enforce CUI-T18 invariant even if any external state attempted mutation.
@@ -1469,13 +1473,32 @@ impl WebAppController {
 
     #[must_use]
     pub fn render_workspace_body_html(&self) -> String {
-        workspace_hub::render_workspace_hub_html(
+        let mut privacy_vm = self.privacy_state.project();
+        if self.state.workspace.privacy_admin != privacy_vm.is_privacy_admin {
+            let mut synced = self.privacy_state.clone();
+            synced.set_privacy_admin(self.state.workspace.privacy_admin);
+            privacy_vm = synced.project();
+        }
+        workspace_hub::render_workspace_hub_html_with_privacy(
             &self.active_workspace_label,
             self.state.session.scope.session_epoch,
             self.state.session.scope.revocation_epoch,
             self.theme_preset.label(),
             &self.state.workspace,
+            &privacy_vm,
         )
+    }
+
+    /// Switches to the Settings tab and selects the specified Settings section.
+    pub fn select_settings_section(&mut self, section: client_core::SettingsSectionId) {
+        self.state.workspace.open_settings_section(section);
+        self.privacy_state
+            .set_privacy_admin(self.state.workspace.privacy_admin);
+    }
+
+    /// Navigates directly to Settings -> Privacy & Data Lifecycle (`R16-08`).
+    pub fn open_privacy_settings(&mut self) {
+        self.select_settings_section(client_core::SettingsSectionId::Privacy);
     }
 
     /// Applies legacy React URL query parameters (`?ui=classic|v8|v8-sandbox`, `?tab=...`,
@@ -1490,6 +1513,9 @@ impl WebAppController {
         }
         if let Some(tab) = route.workspace_tab {
             self.state.workspace.active_tab = tab;
+        }
+        if let Some(settings_section) = route.settings_section {
+            self.select_settings_section(settings_section);
         }
         if let Some(sub) = route.console_sub_tab {
             self.state.workspace.active_console_sub_tab = sub;
@@ -3352,7 +3378,7 @@ mod wasm_entry {
             return;
         };
         let Some(btn) = target
-            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-confirm-approve], [data-v2-confirm-cancel], [data-v2-reconcile-capability-receipt], [data-v2-watchdog-recover], [data-v2-action], [data-v2-action-id], [data-v2-capability], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
+            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-v2-studio-action], [data-v2-mgr-action], [data-v2-safe-action], [data-v2-bisect-action], [data-v2-confirm-approve], [data-v2-confirm-cancel], [data-v2-reconcile-capability-receipt], [data-v2-watchdog-recover], [data-v2-action], [data-v2-action-id], [data-v2-capability], [data-v2-ext-action], [data-v2-slot-action], [data-action][data-ext-id], [data-workspace-tab], [data-settings-section-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
             .ok()
             .flatten()
         else {
@@ -4359,6 +4385,15 @@ mod wasm_entry {
                         wasm_net::spawn_refresh_multimodal(with_controller, patch_dom);
                     }
                 }
+            }
+            return;
+        }
+        if let Some(sec_str) = btn.get_attribute("data-settings-section-tab") {
+            if let Some(sec) = client_core::SettingsSectionId::parse(&sec_str) {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().select_settings_section(sec);
+                });
+                patch_dom();
             }
             return;
         }

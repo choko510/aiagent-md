@@ -18,12 +18,13 @@ services:
       AIAGENT_RUST_WEB_DIST_DIR: ${AIAGENT_RUST_WEB_DIST_DIR:-/opt/aiagent/rust-web-dist}
     volumes:
       - "memory_tombstones:/var/lib/aiagent/memory-tombstones"
+      - "privacy_storage:/var/lib/aiagent/privacy-storage"
       - "${AIAGENT_RUST_WEB_DIST_HOST_DIR:-../../client/dist/rust-web}:/opt/aiagent/rust-web-dist:ro"
   edge: {image: "aiagent/all:${TAG:-dev}"}
   relay: {image: "aiagent/all:${TAG:-dev}", environment: {AIAGENT_PROFILE: development}, volumes: !reset []}
   runtime:
     image: "aiagent/all:${TAG:-dev}"
-    volumes: !reset []
+    volumes: !override ["memory_tombstones:/var/lib/aiagent/memory-tombstones", "privacy_storage:/var/lib/aiagent/privacy-storage"]
     environment: {AIAGENT_PROFILE: development, AIAGENT_MODEL: fake-gateway}
     deploy: {replicas: 1}
   model-gateway:

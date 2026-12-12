@@ -33,6 +33,15 @@ use crate::dto::{
     WatchDto,
 };
 use crate::error::{TransportError, redact_secret_text};
+use crate::privacy::{
+    CreateLegalHoldRequest, DsarCancelResponse, DsarDownloadResponse, DsarExportRequest,
+    DsarExportResponse, ErasureConfirmRequest, ErasureConfirmResponse, ErasurePreviewRequest,
+    ErasurePreviewResponse, LegalHoldSummary, LegalHoldsListResponse, PRIVACY_MAX_RETENTION_DAYS,
+    PRIVACY_MIN_RETENTION_DAYS, PrivacyInventoryResponse, PrivacyJobDetailResponse,
+    PrivacyJobsListResponse, ReleaseLegalHoldResponse, RetentionPoliciesListResponse,
+    RetentionPolicySummary, RunRetentionGcRequest, RunRetentionGcResponse,
+    UpdateRetentionPolicyRequest,
+};
 use crate::profiles::{
     ConnectivityDiagnostics, ServerDiscoveryDocument, validate_discovery_origin,
 };
@@ -45,7 +54,10 @@ use crate::remote_devices::{
 };
 use crate::routes::{
     ROUTE_DEVICES, ROUTE_DEVICES_CAPABILITIES, ROUTE_DEVICES_PAIR_APPROVE,
-    ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, ROUTE_TASKS, ROUTE_WELL_KNOWN_DISCOVERY,
+    ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, ROUTE_PRIVACY_DSAR_EXPORT,
+    ROUTE_PRIVACY_ERASURE_PREVIEW, ROUTE_PRIVACY_INVENTORY, ROUTE_PRIVACY_JOBS,
+    ROUTE_PRIVACY_LEGAL_HOLDS, ROUTE_PRIVACY_RETENTION_GC_RUN, ROUTE_PRIVACY_RETENTION_POLICIES,
+    ROUTE_TASKS, ROUTE_WELL_KNOWN_DISCOVERY,
 };
 use crate::secret_store::{
     SECRET_KEY_BEARER_TOKEN, SECRET_KEY_CSRF_TOKEN, SECRET_KEY_SESSION_COOKIE, SecretStore,
@@ -1455,6 +1467,208 @@ impl ProductClient {
             req,
             Some(idempotency_key),
             "device.task.submit",
+            true,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // CAMP-K Phase K2 Privacy Lifecycle (`/v1/privacy/*`)
+    // -----------------------------------------------------------------------
+
+    /// `GET /v1/privacy/inventory`
+    pub fn get_privacy_inventory(&self) -> Result<PrivacyInventoryResponse, TransportError> {
+        self.get_json(ROUTE_PRIVACY_INVENTORY)
+    }
+
+    /// `GET /v1/privacy/jobs`
+    pub fn list_privacy_jobs(&self) -> Result<PrivacyJobsListResponse, TransportError> {
+        self.get_json(ROUTE_PRIVACY_JOBS)
+    }
+
+    /// `POST /v1/privacy/dsar/export`
+    pub fn request_dsar_export(
+        &self,
+        req: &DsarExportRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<DsarExportResponse, TransportError> {
+        self.post_json(
+            ROUTE_PRIVACY_DSAR_EXPORT,
+            req,
+            idempotency_key,
+            "privacy.dsar.export",
+            true,
+        )
+    }
+
+    /// `POST /v1/privacy/erasure/preview`
+    pub fn preview_privacy_erasure(
+        &self,
+        req: &ErasurePreviewRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<ErasurePreviewResponse, TransportError> {
+        self.post_json(
+            ROUTE_PRIVACY_ERASURE_PREVIEW,
+            req,
+            idempotency_key,
+            "privacy.erasure.preview",
+            false,
+        )
+    }
+
+    /// `POST /v1/privacy/erasure/{job_id}/confirm`
+    ///
+    /// Enforces two-step confirmation: rejects empty `confirm_token` and invalid `job_id`
+    /// fail-closed before issuing any network request.
+    pub fn confirm_privacy_erasure(
+        &self,
+        job_id: &str,
+        req: &ErasureConfirmRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<ErasureConfirmResponse, TransportError> {
+        validate_path_id(job_id, "job_id")?;
+        if req.confirm_token.trim().is_empty() {
+            return Err(TransportError::Protocol(
+                "erasure confirmation requires a non-empty confirm_token from preview".to_string(),
+            ));
+        }
+        self.post_json(
+            &format!("/v1/privacy/erasure/{job_id}/confirm"),
+            req,
+            idempotency_key,
+            "privacy.erasure.confirm",
+            true,
+        )
+    }
+
+    /// `GET /v1/privacy/legal-holds`
+    pub fn list_privacy_legal_holds(&self) -> Result<LegalHoldsListResponse, TransportError> {
+        self.get_json(ROUTE_PRIVACY_LEGAL_HOLDS)
+    }
+
+    /// `POST /v1/privacy/legal-holds`
+    pub fn create_privacy_legal_hold(
+        &self,
+        req: &CreateLegalHoldRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<LegalHoldSummary, TransportError> {
+        self.post_json(
+            ROUTE_PRIVACY_LEGAL_HOLDS,
+            req,
+            idempotency_key,
+            "privacy.legal_hold.create",
+            true,
+        )
+    }
+
+    /// `GET /v1/privacy/retention-policies`
+    pub fn list_privacy_retention_policies(
+        &self,
+    ) -> Result<RetentionPoliciesListResponse, TransportError> {
+        self.get_json(ROUTE_PRIVACY_RETENTION_POLICIES)
+    }
+
+    /// `PUT /v1/privacy/retention-policies`
+    pub fn update_privacy_retention_policy(
+        &self,
+        req: &UpdateRetentionPolicyRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<RetentionPolicySummary, TransportError> {
+        if !(PRIVACY_MIN_RETENTION_DAYS..=PRIVACY_MAX_RETENTION_DAYS).contains(&req.retention_days)
+        {
+            return Err(TransportError::Protocol(format!(
+                "retention_days must be between {PRIVACY_MIN_RETENTION_DAYS} and {PRIVACY_MAX_RETENTION_DAYS}"
+            )));
+        }
+        self.request_json(
+            Method::PUT,
+            ROUTE_PRIVACY_RETENTION_POLICIES,
+            Some(req),
+            idempotency_key,
+            "privacy.retention_policy.update",
+            true,
+        )
+    }
+
+    /// `GET /v1/privacy/jobs/{job_id}`
+    pub fn get_privacy_job(
+        &self,
+        job_id: &str,
+    ) -> Result<PrivacyJobDetailResponse, TransportError> {
+        validate_path_id(job_id, "job_id")?;
+        self.get_json(&format!("{ROUTE_PRIVACY_JOBS}/{job_id}"))
+    }
+
+    /// `POST /v1/privacy/dsar/{job_id}/cancel`
+    pub fn cancel_dsar_export(
+        &self,
+        job_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<DsarCancelResponse, TransportError> {
+        validate_path_id(job_id, "job_id")?;
+        let empty = serde_json::json!({});
+        self.post_json(
+            &format!("/v1/privacy/dsar/{job_id}/cancel"),
+            &empty,
+            idempotency_key,
+            "privacy.dsar.cancel",
+            true,
+        )
+    }
+
+    /// `GET /v1/privacy/dsar/{job_id}/download`
+    pub fn download_dsar_export(
+        &self,
+        job_id: &str,
+    ) -> Result<DsarDownloadResponse, TransportError> {
+        validate_path_id(job_id, "job_id")?;
+        self.get_json(&format!("/v1/privacy/dsar/{job_id}/download"))
+    }
+
+    /// `POST /v1/privacy/erasure/{job_id}/retry`
+    pub fn retry_privacy_erasure(
+        &self,
+        job_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<ErasureConfirmResponse, TransportError> {
+        validate_path_id(job_id, "job_id")?;
+        let empty = serde_json::json!({});
+        self.post_json(
+            &format!("/v1/privacy/erasure/{job_id}/retry"),
+            &empty,
+            idempotency_key,
+            "privacy.erasure.retry",
+            true,
+        )
+    }
+
+    /// `POST /v1/privacy/legal-holds/{hold_id}/release`
+    pub fn release_privacy_legal_hold(
+        &self,
+        hold_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<ReleaseLegalHoldResponse, TransportError> {
+        validate_path_id(hold_id, "hold_id")?;
+        let empty = serde_json::json!({});
+        self.post_json(
+            &format!("{ROUTE_PRIVACY_LEGAL_HOLDS}/{hold_id}/release"),
+            &empty,
+            idempotency_key,
+            "privacy.legal_hold.release",
+            true,
+        )
+    }
+
+    /// `POST /v1/privacy/retention-gc/run`
+    pub fn run_privacy_retention_gc(
+        &self,
+        req: &RunRetentionGcRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<RunRetentionGcResponse, TransportError> {
+        self.post_json(
+            ROUTE_PRIVACY_RETENTION_GC_RUN,
+            req,
+            idempotency_key,
+            "privacy.retention_gc.run",
             true,
         )
     }

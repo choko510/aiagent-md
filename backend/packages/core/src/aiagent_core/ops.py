@@ -3162,6 +3162,12 @@ def start_services(
         eff_env = _compose_env_for(paths, prof, state=eff_state, extra_env=env)
         mode = eff_state.deploymentMode if eff_state is not None else config.deployment_mode(eff_env)
 
+        if owner_dsn is not None:
+            try:
+                admin.assert_erasure_reconciliation_complete(owner_dsn)
+            except RuntimeError as exc:
+                raise OpsError(f"start refused: {exc}") from exc
+
         builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
         eff_env = builder.build_env(eff_env)
 
@@ -4314,6 +4320,11 @@ def restore(
     encryption_key: bytes | None = None,
     keyring: dict[str, bytes] | None = None,
     active_key_id: str = "k1",
+    tombstone_log_path: Path | None = None,
+    tombstone_hmac_key: bytes | str | None = None,
+    blob_root: Path | None = None,
+    restore_artifact_dirs: Mapping[str, Path] | list[Path] | None = None,
+    require_tombstone_log: bool | None = None,
 ) -> dict[str, Any]:
     """Verify manifest integrity, restore into an isolated target DB, and force post-restore quarantine (DEP-05)."""
     if not ack_isolated_target:
@@ -4356,6 +4367,36 @@ def restore(
         actual_mac = _backup_manifest_hmac(hmac_secret, manifest_raw_bytes)
         if not hmac.compare_digest(expected_mac, actual_mac):
             raise OpsError("restore refused: manifest.hmac mismatch (tampered manifest or wrong key)")
+
+    # R17-03: Pre-flight verification of external erasure tombstone ledger (fail-closed before mutating target DB)
+    if is_prod and require_tombstone_log is False:
+        raise OpsError("restore refused: require_tombstone_log=False is forbidden in production profile")
+    eff_require_tombstone_log = True if is_prod else bool(require_tombstone_log)
+    env_tomb_log = os.environ.get("AIAGENT_ERASURE_TOMBSTONE_LOG", "").strip()
+    eff_tombstone_log: Path | None = (
+        Path(tombstone_log_path) if tombstone_log_path is not None else (Path(env_tomb_log) if env_tomb_log else None)
+    )
+    eff_tombstone_hmac_key: bytes | str | Mapping[str, bytes] | None = (
+        tombstone_hmac_key if tombstone_hmac_key is not None else (resolved_keyring if resolved_keyring else None)
+    )
+    preflight_tombstone_gen = 0
+    preflight_tombstone_head = "0" * 64
+    if eff_tombstone_log is not None or eff_require_tombstone_log:
+        from . import privacy as _privacy
+
+        if eff_tombstone_log is None:
+            raise OpsError("restore refused: external erasure tombstone log is required but not configured")
+        try:
+            snap = _privacy.ErasureTombstoneLog(
+                eff_tombstone_log, hmac_key=eff_tombstone_hmac_key
+            ).read_verified_snapshot(
+                require_exists=eff_require_tombstone_log,
+                require_head=eff_require_tombstone_log,
+            )
+            preflight_tombstone_gen = int(snap["generation"])
+            preflight_tombstone_head = str(snap["chainHead"])
+        except _privacy.PrivacyError as exc:
+            raise OpsError(f"restore refused: erasure tombstone log verification failed: {exc.message}") from exc
 
     _temp_decrypt_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
@@ -4516,7 +4557,76 @@ def restore(
                 "SELECT count(*) AS n FROM agent.side_effect_records WHERE outcome_code = 'UNKNOWN'"
             ).fetchone()
             unknown_cnt = int(unknown_effects["n"]) if unknown_effects else 0
+            has_privacy_restore_state = (
+                c.execute("SELECT to_regclass('agent.privacy_restore_state') AS t").fetchone() or {}
+            ).get("t") is not None
+            if has_privacy_restore_state and (eff_tombstone_log is not None or eff_require_tombstone_log):
+                with c.transaction():
+                    c.execute(
+                        """
+                        INSERT INTO agent.privacy_restore_state (
+                            restore_incarnation, status, external_generation, tombstone_chain_head,
+                            tombstones_processed, conflict_count, conflicts_json,
+                            reconciled_at, reconciled_by, updated_at
+                        )
+                        VALUES (%s, 'pending', %s, %s, 0, 0, '[]'::jsonb, NULL, 'ops-restore', now())
+                        ON CONFLICT (restore_incarnation) DO UPDATE
+                        SET status = 'pending',
+                            external_generation = EXCLUDED.external_generation,
+                            tombstone_chain_head = EXCLUDED.tombstone_chain_head,
+                            tombstones_processed = 0,
+                            conflict_count = 0,
+                            conflicts_json = '[]'::jsonb,
+                            reconciled_at = NULL,
+                            reconciled_by = 'ops-restore',
+                            updated_at = now()
+                        """,
+                        (quarantine["incarnation"], preflight_tombstone_gen, preflight_tombstone_head),
+                    )
 
+        # R17-03: Post-restore erasure tombstone reconciliation BEFORE service resume (fail-closed)
+        erasure_reconciliation: dict[str, Any] | None = None
+        if eff_tombstone_log is not None or eff_require_tombstone_log:
+            from . import privacy as _privacy
+
+            recon_blob_roots: list[Path] = []
+            if blob_root is not None:
+                recon_blob_roots.append(Path(blob_root))
+            if restore_artifact_dirs is not None:
+                if isinstance(restore_artifact_dirs, Mapping):
+                    recon_blob_roots.extend(Path(p) for p in restore_artifact_dirs.values())
+                else:
+                    recon_blob_roots.extend(Path(p) for p in restore_artifact_dirs)
+            if artifact_restore_dir is not None and artifact_restore_dir.is_dir():
+                recon_blob_roots.append(artifact_restore_dir)
+                for child in sorted(artifact_restore_dir.iterdir()):
+                    if child.is_dir():
+                        recon_blob_roots.append(child)
+            try:
+                erasure_reconciliation = _privacy.reapply_erasure_tombstones(
+                    target_dsn,
+                    tombstone_log_path=eff_tombstone_log,
+                    hmac_key=eff_tombstone_hmac_key,
+                    blob_root=recon_blob_roots or None,
+                    require_log=eff_require_tombstone_log,
+                    reconciled_by="ops-restore",
+                )
+            except Exception as exc:
+                raise OpsError(f"restore refused: erasure tombstone reconciliation failed: {exc}") from exc
+
+        erasure_complete = (
+            bool(erasure_reconciliation["reconciled"])
+            if erasure_reconciliation is not None
+            else (not eff_require_tombstone_log)
+        )
+        next_step = (
+            "Reconcile UNKNOWN side effects and run `aiagent-admin memory-reconcile` before `aiagent-admin adopt-runs`."
+            if erasure_complete
+            else (
+                "Erasure reconciliation has unresolved Legal Hold conflict(s); resolve Legal Holds and run "
+                "`aiagent-ops erasure-reconcile` before `aiagent-ops adopt-runs`."
+            )
+        )
         report = {
             "kind": "ops_restore",
             "backupId": manifest["backupId"],
@@ -4526,11 +4636,12 @@ def restore(
             "incarnation": quarantine["incarnation"],
             "quarantineDetails": quarantine,
             "unknownEffectsCount": unknown_cnt,
+            "erasureReconciliationComplete": erasure_complete,
             "targetDatabase": redact_dsn(target_dsn),
-            "nextStep": (
-                "Reconcile UNKNOWN side effects and run `aiagent-admin memory-reconcile` before `aiagent-admin adopt-runs`."
-            ),
+            "nextStep": next_step,
         }
+        if erasure_reconciliation is not None:
+            report["erasureReconciliation"] = erasure_reconciliation
         _record_ops_audit(paths, "restore", report)
         assert_secret_free_payload(report)
         return report
@@ -6073,6 +6184,11 @@ def restart_services(
         }
 
     with _attestation_lifecycle_lock(paths, blocking=True):
+        if owner_dsn is not None:
+            try:
+                admin.assert_erasure_reconciliation_complete(owner_dsn)
+            except RuntimeError as exc:
+                raise OpsError(f"restart refused: {exc}") from exc
 
         def exec_cmd(
             cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
@@ -6534,9 +6650,21 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--target-dsn-file", type=Path, default=None)
     p_res.add_argument("--artifact-restore-dir", type=Path, default=None)
     p_res.add_argument("--ack-isolated-target", action="store_true")
+    p_res.add_argument("--tombstone-log-path", type=Path, default=None)
+    p_res.add_argument("--tombstone-hmac-key-file", type=Path, default=None)
+    p_res.add_argument("--blob-root", type=Path, default=None)
 
     sub.add_parser("quarantine-restore", parents=[common])
     sub.add_parser("adopt-runs", parents=[common])
+
+    p_et_init = sub.add_parser("erasure-tombstone-init", parents=[common])
+    p_et_init.add_argument("--tombstone-log-path", type=Path, default=None)
+    p_et_init.add_argument("--tombstone-hmac-key-file", type=Path, default=None)
+
+    p_et_rec = sub.add_parser("erasure-reconcile", parents=[common])
+    p_et_rec.add_argument("--tombstone-log-path", type=Path, default=None)
+    p_et_rec.add_argument("--tombstone-hmac-key-file", type=Path, default=None)
+    p_et_rec.add_argument("--blob-root", type=Path, default=None)
 
     p_pdoc = sub.add_parser("platform-doctor", parents=[common])
     p_pdoc.add_argument("--port", type=int, default=None)
@@ -6933,12 +7061,18 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "restore":
             target_dsn = _resolve_dsn(args.target_dsn_file or args.dsn_file, required=True)
             assert target_dsn is not None
+            tomb_key: str | None = None
+            if args.tombstone_hmac_key_file is not None:
+                tomb_key = args.tombstone_hmac_key_file.read_text(encoding="utf-8").strip()
             out = restore(
                 paths,
                 args.backup_dir,
                 target_dsn=target_dsn,
                 artifact_restore_dir=args.artifact_restore_dir,
                 ack_isolated_target=bool(args.ack_isolated_target),
+                tombstone_log_path=args.tombstone_log_path,
+                tombstone_hmac_key=tomb_key,
+                blob_root=args.blob_root,
             )
         elif args.cmd == "quarantine-restore":
             req_dsn = dsn or _resolve_dsn(args.dsn_file, required=True)
@@ -6947,8 +7081,52 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "adopt-runs":
             req_dsn = dsn or _resolve_dsn(args.dsn_file, required=True)
             assert req_dsn is not None
-            adopted = admin.adopt_runs_after_restore(req_dsn)
+            try:
+                adopted = admin.adopt_runs_after_restore(req_dsn)
+            except RuntimeError as exc:
+                raise OpsError(f"adopt-runs refused: {exc}") from exc
             out = {"kind": "ops_adopt_runs", "adoptedRuns": adopted, "dispatchPaused": False}
+        elif args.cmd == "erasure-tombstone-init":
+            from . import privacy as _privacy
+
+            eff_log = args.tombstone_log_path or _privacy._resolve_tombstone_log_path()
+            if eff_log is None:
+                raise OpsError("erasure-tombstone-init requires --tombstone-log-path or AIAGENT_ERASURE_TOMBSTONE_LOG")
+            tomb_key = None
+            if args.tombstone_hmac_key_file is not None:
+                tomb_key = args.tombstone_hmac_key_file.read_text(encoding="utf-8").strip()
+            try:
+                init_res = _privacy.ErasureTombstoneLog(eff_log, hmac_key=tomb_key).initialize()
+            except _privacy.PrivacyError as exc:
+                raise OpsError(f"erasure-tombstone-init failed: {exc.message}") from exc
+            out = {"kind": "ops_erasure_tombstone_init", **init_res}
+        elif args.cmd == "erasure-reconcile":
+            from . import privacy as _privacy
+
+            req_dsn = dsn or _resolve_dsn(args.dsn_file, required=True)
+            assert req_dsn is not None
+            tomb_key = None
+            if args.tombstone_hmac_key_file is not None:
+                tomb_key = args.tombstone_hmac_key_file.read_text(encoding="utf-8").strip()
+            is_prod_cli = resolve_profile() == "production"
+            try:
+                rec = _privacy.reapply_erasure_tombstones(
+                    req_dsn,
+                    tombstone_log_path=args.tombstone_log_path,
+                    hmac_key=tomb_key,
+                    blob_root=args.blob_root,
+                    require_log=(
+                        is_prod_cli
+                        or args.tombstone_log_path is not None
+                        or bool(os.environ.get("AIAGENT_ERASURE_TOMBSTONE_LOG", "").strip())
+                    ),
+                    reconciled_by=os.environ.get("AIAGENT_OPERATOR", "ops-reconcile"),
+                )
+            except _privacy.PrivacyError as exc:
+                raise OpsError(f"erasure-reconcile failed: {exc.message}") from exc
+            out = {"kind": "ops_erasure_reconcile", **rec}
+            if not rec.get("reconciled"):
+                exit_code = 2
         elif args.cmd == "platform-doctor":
             eff_port = args.port if args.port is not None else (saved_state.port if saved_state else 8080)
             out = platform_doctor.run_platform_doctor(

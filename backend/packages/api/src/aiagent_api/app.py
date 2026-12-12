@@ -3503,6 +3503,25 @@ def create_app(
                 async def rust_web_legacy_assets(asset_path: str) -> FileResponse:
                     return _serve_rust_asset(asset_path)
 
+    from aiagent_core.privacy_storage import resolve_privacy_storage_root
+
+    privacy_storage_root = resolve_privacy_storage_root(
+        profile=config.profile(),
+        fallback_blob_root=multimodal_blob_root,
+    )
+    app.state.privacy_storage_root = privacy_storage_root
+
+    from .privacy_routes import build_privacy_router
+
+    app.include_router(
+        build_privacy_router(
+            get_db,
+            scope,
+            resource_governor=governor,
+            blob_root=privacy_storage_root,
+            require_storage_configured=(config.profile() == "production"),
+        )
+    )
     return app
 
 

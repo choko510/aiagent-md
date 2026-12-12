@@ -34,3 +34,34 @@ deploy/scripts/aiagent-ops quarantine-restore --dsn-file deploy/compose/secrets/
 # 3. After operator review of UNKNOWN/pending effects, explicitly adopt safe runs
 deploy/scripts/aiagent-ops adopt-runs --dsn-file deploy/compose/secrets/migrate_dsn
 ```
+
+## 4. Production Erasure Tombstone Ledger & Legal Hold Conflict Resolution
+
+In `production` profile, `aiagent-ops restore` enforces fail-closed external erasure tombstone verification and post-restore reconciliation before service resume:
+
+```bash
+# 0. One-time initialization of the generation-0 external erasure tombstone ledger + sealed `.head`
+deploy/scripts/aiagent-ops erasure-tombstone-init \
+  --tombstone-log-path /var/lib/aiagent/memory-tombstones/erasure.jsonl \
+  --tombstone-hmac-key-file deploy/compose/secrets/memory_tombstone_hmac_key
+
+# 1. Restore with explicit external erasure tombstone ledger and blob root
+deploy/scripts/aiagent-ops restore \
+  --backup-dir ./backups/aiagent-<timestamp> \
+  --target-dsn-file deploy/compose/secrets/migrate_dsn \
+  --tombstone-log-path /var/lib/aiagent/memory-tombstones/erasure.jsonl \
+  --tombstone-hmac-key-file deploy/compose/secrets/memory_tombstone_hmac_key \
+  --blob-root /var/lib/aiagent/privacy-storage \
+  --ack-isolated-target
+
+# 2. If active Legal Hold conflicts blocked reconciliation (`erasureReconciliationComplete: false`),
+#    resolve/release the Legal Hold(s) and re-run reconciliation before `adopt-runs`:
+deploy/scripts/aiagent-ops erasure-reconcile \
+  --dsn-file deploy/compose/secrets/migrate_dsn \
+  --tombstone-log-path /var/lib/aiagent/memory-tombstones/erasure.jsonl \
+  --tombstone-hmac-key-file deploy/compose/secrets/memory_tombstone_hmac_key \
+  --blob-root /var/lib/aiagent/privacy-storage
+
+# 3. `adopt-runs` and `start` fail closed until `agent.privacy_restore_state.status = 'reconciled'`
+deploy/scripts/aiagent-ops adopt-runs --dsn-file deploy/compose/secrets/migrate_dsn
+```

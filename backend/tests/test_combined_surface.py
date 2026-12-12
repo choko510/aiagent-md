@@ -37,8 +37,9 @@ def test_migrations_sequential_0001_to_latest() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 70
-    expected = list(range(1, 71))
+    latest = migrate.APP_SCHEMA_VERSION
+    assert latest >= 71
+    expected = list(range(1, latest + 1))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -77,6 +78,8 @@ def test_migrations_sequential_0001_to_latest() -> None:
     assert ups[67] == "r17_x_connector_sentinel_authority"
     assert ups[68] == "device_consents_workspace_read_native"
     assert ups[69] == "mmi_artifacts_audio_video_formats"
+    assert ups[70] == "device_gateway_pairing_rls"
+    assert ups[71] == "camp_k2_privacy_lifecycle"
 
 
 def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

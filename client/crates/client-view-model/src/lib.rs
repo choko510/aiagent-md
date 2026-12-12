@@ -4,6 +4,7 @@
 pub mod host_projection;
 pub mod html_surface;
 pub mod markdown;
+pub mod privacy;
 pub mod remote_devices;
 pub mod shell;
 pub mod surface;
@@ -63,4 +64,12 @@ pub use remote_devices::{
     RemoteDeviceItemViewModel, RemoteDevicePairingInput, RemoteDevicePairingViewModel,
     RemoteDeviceProjectionInput, RemoteDeviceStatusView, RemoteDevicesProjectionInput,
     RemoteDevicesViewModel, RemoteManagementMode, project_remote_devices,
+};
+
+pub use privacy::{
+    DsarExportViewState, ERASURE_CONFIRMATION_PHRASE, ErasurePreviewInput, ErasureWorkflowState,
+    LegalHoldItemViewModel, MAX_RETENTION_DAYS, MIN_RETENTION_DAYS, PRIVACY_ADMIN_GATE_MESSAGE,
+    PrivacyActionIntent, PrivacyBadgeTone, PrivacyControlViewModel, PrivacyJobItemViewModel,
+    PrivacyViewModelState, PrivacyWorkflowError, RetentionPolicyItemViewModel,
+    render_privacy_settings_section_html,
 };

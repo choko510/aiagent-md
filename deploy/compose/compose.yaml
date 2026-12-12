@@ -157,9 +157,11 @@ services:
       AIAGENT_LOGIN_PASSWORDS_FILE: /run/secrets/login_passwords
       AIAGENT_MEMORY_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/memory.jsonl
       AIAGENT_MEMORY_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
+      AIAGENT_ERASURE_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/erasure.jsonl
+      AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
     volumes:
       - memory_tombstones:/var/lib/aiagent/memory-tombstones
-    entrypoint: ["sh", "-c", "python -m aiagent_core.migrate up && python -m aiagent_core.admin logins && ([ -f /var/lib/aiagent/memory-tombstones/memory.jsonl ] || python -m aiagent_core.admin memory-tombstone-init)"]
+    entrypoint: ["sh", "-c", "python -m aiagent_core.migrate up && python -m aiagent_core.admin logins && ([ -f /var/lib/aiagent/memory-tombstones/memory.jsonl ] || python -m aiagent_core.admin memory-tombstone-init) && ([ -f /var/lib/aiagent/memory-tombstones/erasure.jsonl ] || [ -f /var/lib/aiagent/memory-tombstones/erasure.jsonl.head ] || python -m aiagent_core.admin erasure-tombstone-init)"]
     healthcheck: {disable: true}
 
   api:
@@ -188,6 +190,10 @@ services:
       AIAGENT_BROWSER_ALLOWED_WEB_HOSTS: ${AIAGENT_BROWSER_ALLOWED_WEB_HOSTS:-}
       AIAGENT_MEMORY_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/memory.jsonl
       AIAGENT_MEMORY_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
+      AIAGENT_ERASURE_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/erasure.jsonl
+      AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
+      AIAGENT_PRIVACY_STORAGE_DIR: /var/lib/aiagent/privacy-storage
+      AIAGENT_BLOB_DIR: /var/lib/aiagent/privacy-storage
       AIAGENT_API_HOST: 0.0.0.0
       AIAGENT_API_PORT: "8080"
       AIAGENT_PUBLIC_ORIGIN: ${AIAGENT_PUBLIC_ORIGIN:-}
@@ -201,6 +207,7 @@ services:
     volumes:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones
+      - privacy_storage:/var/lib/aiagent/privacy-storage
     command: ["python", "-m", "aiagent_api.app"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3).status == 200 else 1)"]
@@ -245,7 +252,7 @@ services:
       migrate: {condition: service_completed_successfully}
       model-gateway: {condition: service_healthy}
       tool-gateway: {condition: service_healthy}
-    secrets: [runtime_dsn, checkpointer_dsn, runtime_model_rpc_key, runtime_tool_rpc_key, attestation_verify_key]
+    secrets: [runtime_dsn, checkpointer_dsn, runtime_model_rpc_key, runtime_tool_rpc_key, memory_tombstone_hmac_key, attestation_verify_key]
     environment:
       <<: *env
       AIAGENT_RUNTIME_DSN_FILE: /run/secrets/runtime_dsn
@@ -256,6 +263,14 @@ services:
       AIAGENT_TOOL_GATEWAY_ENDPOINT: tcp:tool-gateway:7102
       AIAGENT_MODEL: ${AIAGENT_MODEL:-claude-sonnet-5-5}
       AIAGENT_WORKER_CONCURRENCY: ${AIAGENT_WORKER_CONCURRENCY:-2}
+      AIAGENT_ERASURE_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/erasure.jsonl
+      AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
+      AIAGENT_PRIVACY_STORAGE_DIR: /var/lib/aiagent/privacy-storage
+      AIAGENT_BLOB_DIR: /var/lib/aiagent/privacy-storage
+    volumes:
+      - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
+      - memory_tombstones:/var/lib/aiagent/memory-tombstones
+      - privacy_storage:/var/lib/aiagent/privacy-storage
     command: ["python", "-m", "aiagent_runtime.worker"]
     deploy: {replicas: 1, resources: {limits: {cpus: "1.0", memory: 640m, pids: 256}}}
 
@@ -381,3 +396,6 @@ volumes:
   # External to PostgreSQL backups/PITR. Back up independently; never restore from the same PITR snapshot as PG.
   memory_tombstones:
     name: ${AIAGENT_MEMORY_TOMBSTONE_VOLUME:-aiagent-memory-tombstones}
+  # Shared persistent privacy & blob storage mounted identically into `api` and `runtime` (R17-02).
+  privacy_storage:
+    name: ${AIAGENT_PRIVACY_STORAGE_VOLUME:-aiagent-privacy-storage}

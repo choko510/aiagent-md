@@ -344,6 +344,8 @@ class ProdComposeE2EHarness:
         self.bearer_token: str | None = None
         self.task_id: str | None = None
         self.memory_id: str | None = None
+        self.privacy_dsar_job_id: str | None = None
+        self.privacy_dsar_sha256: str | None = None
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._torn_down = False
         self._engine_identity: str | None = None
@@ -368,6 +370,7 @@ class ProdComposeE2EHarness:
                 "AIAGENT_ATTESTATION_HOST_DIR": str(self.compose_dir / "attestation"),
                 "AIAGENT_ISOLATION_HOST_FILE": str(self.compose_dir / "isolation.json"),
                 "AIAGENT_MEMORY_TOMBSTONE_VOLUME": f"{self.project}-memory-tombstones",
+                "AIAGENT_PRIVACY_STORAGE_VOLUME": f"{self.project}-privacy-storage",
                 "AIAGENT_E2E_CA_BUNDLE_FILE": str(self.compose_dir / "e2e-ca-bundle.pem"),
                 "AIAGENT_E2E_CERTIFI_PATH": self.certifi_path,
                 "AIAGENT_E2E_MOCK_PROVIDER_FILE": str(self.compose_dir / "mock_llm_provider.py"),
@@ -1524,6 +1527,60 @@ class ProdComposeE2EHarness:
                 f"PostgreSQL task persistence check failed: {pg_cnt.stdout.strip()} {pg_cnt.stderr.strip()}"
             )
 
+        # R17-02: Cross-container Privacy Shared Storage check (API queues -> runtime worker writes -> API downloads)
+        dsar_headers = {
+            "Authorization": f"Bearer {self.bearer_token}",
+            "Content-Type": "application/json",
+        }
+        dsar_code, _, dsar_body = _http_request(
+            f"{self.base_url}/v1/privacy/dsar/export",
+            method="POST",
+            headers=dsar_headers,
+            body=json.dumps({"subjectType": "user", "asyncMode": True}).encode("utf-8"),
+        )
+        if dsar_code != 200:
+            raise RuntimeError(
+                f"R17-02 DSAR export queue failed (HTTP {dsar_code}): {dsar_body.decode('utf-8', 'replace')}"
+            )
+        dsar_job_id = str(json.loads(dsar_body.decode("utf-8"))["jobId"])
+
+        worker_maint_script = (
+            "import json; "
+            "from aiagent_core import config; "
+            "from aiagent_core.db import Database; "
+            "from aiagent_runtime.worker import RuntimeWorker; "
+            "db = Database(config.require_secret('AIAGENT_RUNTIME_DSN'), max_size=2, name='r17-e2e'); "
+            "w = RuntimeWorker(db, None, worker_id='r17-e2e-worker'); "
+            "res = w.run_scheduled_privacy_maintenance(batch_limit=100, max_items=20); "
+            "db.close(); "
+            "print(json.dumps({'storageRoot': str(w.privacy_storage_root), 'summary': res}))"
+        )
+        maint_proc = self._dc("exec", "-T", "runtime", "python", "-c", worker_maint_script, timeout_s=60)
+        if maint_proc.returncode != 0:
+            raise RuntimeError(f"R17-02 runtime privacy maintenance failed: {maint_proc.stderr.strip()}")
+        maint_out = json.loads(maint_proc.stdout.strip().splitlines()[-1])
+
+        dl_code, dl_hdrs, dl_body = _http_request(
+            f"{self.base_url}/v1/privacy/dsar/{dsar_job_id}/download",
+            headers=dsar_headers,
+        )
+        if dl_code != 200 or not dl_body:
+            raise RuntimeError(
+                f"R17-02 DSAR cross-container download failed (HTTP {dl_code}): {dl_body.decode('utf-8', 'replace')}"
+            )
+        import gzip as _gzip
+        import hashlib as _hashlib
+
+        dl_sha = _hashlib.sha256(dl_body).hexdigest()
+        hdr_sha = str(dl_hdrs.get("x-artifact-sha256") or "")
+        if hdr_sha and hdr_sha != dl_sha:
+            raise RuntimeError(f"R17-02 DSAR SHA-256 mismatch: header={hdr_sha} body={dl_sha}")
+        first_line = json.loads(_gzip.decompress(dl_body).decode("utf-8").splitlines()[0])
+        if first_line.get("jobId") != dsar_job_id:
+            raise RuntimeError(f"R17-02 DSAR gzip header jobId mismatch: {first_line}")
+        self.privacy_dsar_job_id = dsar_job_id
+        self.privacy_dsar_sha256 = dl_sha
+
         return {
             "taskId": task_id,
             "artifactId": artifact_id,
@@ -1531,6 +1588,9 @@ class ProdComposeE2EHarness:
             "relayRunning": True,
             "relayPgConnections": int(relay_db.stdout.strip()),
             "postgresTaskCount": int(pg_cnt.stdout.strip()),
+            "privacyDsarJobId": dsar_job_id,
+            "privacyDsarSha256": dl_sha,
+            "privacyStorageRoot": maint_out.get("storageRoot"),
         }
 
     def step_17_graceful_stop(self) -> dict[str, Any]:
@@ -1565,11 +1625,68 @@ class ProdComposeE2EHarness:
         mem_found = any(str(it.get("id") or it.get("memoryId")) == self.memory_id for it in items)
         if not mem_found:
             raise RuntimeError(f"memory {self.memory_id} missing after restart")
+        privacy_evidence: dict[str, Any] = {}
+        if self.privacy_dsar_job_id is not None:
+            import hashlib as _hashlib
+
+            dl_code, _, dl_body = _http_request(
+                f"{self.base_url}/v1/privacy/dsar/{self.privacy_dsar_job_id}/download",
+                headers=headers,
+            )
+            if dl_code != 200:
+                raise RuntimeError(
+                    f"R17-02 DSAR artifact not downloadable after restart (HTTP {dl_code}): "
+                    f"{dl_body.decode('utf-8', 'replace')}"
+                )
+            after_sha = _hashlib.sha256(dl_body).hexdigest()
+            if after_sha != self.privacy_dsar_sha256:
+                raise RuntimeError(
+                    f"R17-02 DSAR artifact SHA-256 changed across restart: "
+                    f"before={self.privacy_dsar_sha256} after={after_sha}"
+                )
+            # Advance expiry in PostgreSQL and run worker GC -> subsequent download must return 410
+            self._psql(
+                f"UPDATE agent.privacy_jobs SET artifact_expires_at = now() - interval '1 hour' "
+                f"WHERE id = '{self.privacy_dsar_job_id}'::uuid;"
+            )
+            gc_script = (
+                "import json; "
+                "from aiagent_core import config; "
+                "from aiagent_core.db import Database; "
+                "from aiagent_runtime.worker import RuntimeWorker; "
+                "db = Database(config.require_secret('AIAGENT_RUNTIME_DSN'), max_size=2, name='r17-gc'); "
+                "w = RuntimeWorker(db, None, worker_id='r17-gc-worker'); "
+                "res = w.run_scheduled_privacy_maintenance(batch_limit=100, max_items=20); "
+                "db.close(); "
+                "print(json.dumps(res))"
+            )
+            gc_proc = self._dc("exec", "-T", "runtime", "python", "-c", gc_script, timeout_s=60)
+            if gc_proc.returncode != 0:
+                raise RuntimeError(f"R17-02 expired DSAR GC failed: {gc_proc.stderr.strip()}")
+            gc_res = json.loads(gc_proc.stdout.strip().splitlines()[-1])
+            if int(gc_res.get("expiredArtifactsDeleted", 0)) < 1:
+                raise RuntimeError(f"R17-02 expected expiredArtifactsDeleted >= 1, got {gc_res}")
+            exp_code, _, exp_body = _http_request(
+                f"{self.base_url}/v1/privacy/dsar/{self.privacy_dsar_job_id}/download",
+                headers=headers,
+            )
+            if exp_code != 410:
+                raise RuntimeError(
+                    f"R17-02 expected HTTP 410 after expiry + GC, got {exp_code}: {exp_body.decode('utf-8', 'replace')}"
+                )
+            privacy_evidence = {
+                "privacyDsarReadableAfterRestart": True,
+                "privacyDsarJobId": self.privacy_dsar_job_id,
+                "privacyDsarExpiredGcDeleted": int(gc_res.get("expiredArtifactsDeleted", 0)),
+                "privacyDsarPostGcStatus": exp_code,
+            }
+
         return {
             "taskReadableAfterRestart": True,
             "taskId": self.task_id,
             "memoryReadableAfterRestart": True,
             "memoryId": self.memory_id,
+            **privacy_evidence,
         }
 
     def _read_secret_file(self, path: Path) -> bytes:

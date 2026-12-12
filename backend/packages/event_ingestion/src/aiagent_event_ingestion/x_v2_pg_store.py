@@ -229,13 +229,21 @@ class PostgresXMonitorStore:
             return None
         return self._row_to_monitor_sub(dict(row))
 
-    def list_subscriptions(self) -> list[XMonitorSubscription]:
-        with self._db.tx(tenant=self._tenant_id) as c:
+    def list_subscriptions(self, *, tenant_id: str | None = None) -> list[XMonitorSubscription]:
+        if self._tenant_id == "__global__":
+            if tenant_id is None or tenant_id == "__global__":
+                return []
+            eff_tenant = tenant_id
+        else:
+            if tenant_id is not None and tenant_id != self._tenant_id:
+                return []
+            eff_tenant = self._tenant_id
+        with self._db.tx(tenant=eff_tenant) as c:
             rows = c.execute(
                 "SELECT id, generation, filter_rules_json FROM agent.event_subscriptions"
                 " WHERE tenant_id=%s AND provider='x' AND transport='connector_poll'"
                 " ORDER BY created_at ASC",
-                (self._tenant_id,),
+                (eff_tenant,),
             ).fetchall()
         out: list[XMonitorSubscription] = []
         for row in rows:

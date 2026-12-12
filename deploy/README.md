@@ -75,15 +75,25 @@ sudo bash deploy/kvm/verify-topology.sh   # -> /etc/aiagent/isolation.json
   --out-dir /var/backups/aiagent/$(date -u +%Y%m%dT%H%M%SZ) \
   --artifact-dir memory_tombstones=/var/lib/aiagent/memory-tombstones
 
-# 隔離ターゲットへのリストア（復元後に自動 quarantine: incarnation+1 / dispatch_paused / queue paused / SENDING->UNKNOWN）
+# 初回のみ: 外部 Erasure Tombstone Ledger（generation 0 + 封印 `.head`）初期化
+./deploy/scripts/aiagent-ops erasure-tombstone-init \
+  --tombstone-log-path /var/lib/aiagent/memory-tombstones/erasure.jsonl \
+  --tombstone-hmac-key-file deploy/compose/secrets/memory_tombstone_hmac_key
+
+# 隔離ターゲットへのリストア（復元後に自動 quarantine + 外部 Erasure Tombstone 検証・再適用）
 ./deploy/scripts/aiagent-ops restore \
   --backup-dir /var/backups/aiagent/<snapshot> \
   --target-dsn-file /run/secrets/quarantine_migrate_dsn \
+  --tombstone-log-path /var/lib/aiagent/memory-tombstones/erasure.jsonl \
+  --tombstone-hmac-key-file deploy/compose/secrets/memory_tombstone_hmac_key \
   --ack-isolated-target
 
-# 隔離検査（read-only）→ UNKNOWN 副作用照合 → Memory 照合 → 明示的な採用
+# 隔離検査（read-only）→ UNKNOWN 副作用照合 → Memory/Erasure 照合（Legal Hold 競合解消後）→ 明示的な採用
 AIAGENT_HV_RESTORE_DSN="postgresql://..." python3 deploy/kvm/restore_probe.py --inspect
 python -m aiagent_core.admin memory-reconcile
+./deploy/scripts/aiagent-ops --dsn-file /run/secrets/quarantine_migrate_dsn erasure-reconcile \
+  --tombstone-log-path /var/lib/aiagent/memory-tombstones/erasure.jsonl \
+  --tombstone-hmac-key-file deploy/compose/secrets/memory_tombstone_hmac_key
 ./deploy/scripts/aiagent-ops --dsn-file /run/secrets/quarantine_migrate_dsn adopt-runs
 ```
 

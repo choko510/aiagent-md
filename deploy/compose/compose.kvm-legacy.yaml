@@ -10,6 +10,7 @@ services:
     volumes:
       - /etc/aiagent/isolation.json:/run/aiagent/isolation.json:ro
       - memory_tombstones:/var/lib/aiagent/memory-tombstones
+      - privacy_storage:/var/lib/aiagent/privacy-storage
   relay:
     environment:
       AIAGENT_DEPLOYMENT_MODE: kvm
@@ -24,6 +25,8 @@ services:
       AIAGENT_ISOLATION_ATTESTATION_FILE: /run/aiagent/isolation.json
     volumes:
       - /etc/aiagent/isolation.json:/run/aiagent/isolation.json:ro
+      - memory_tombstones:/var/lib/aiagent/memory-tombstones
+      - privacy_storage:/var/lib/aiagent/privacy-storage
   model-gateway:
     environment:
       AIAGENT_DEPLOYMENT_MODE: kvm

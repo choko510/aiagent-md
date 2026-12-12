@@ -23,6 +23,14 @@ use client_runtime::{
 };
 use client_transport::ProductClientConfig;
 use client_transport::customization_v2::CustomizationV2HttpClient;
+use client_transport::privacy::{
+    CreateLegalHoldRequest, DsarCancelResponse, DsarDownloadResponse, DsarExportRequest,
+    DsarExportResponse, ErasureConfirmRequest, ErasureConfirmResponse, ErasurePreviewRequest,
+    ErasurePreviewResponse, LegalHoldSummary, PrivacyDataCategory, PrivacyJobKind,
+    PrivacyJobStatus, PrivacyJobSummary, PrivacySubjectType, ReleaseLegalHoldResponse,
+    RetentionPolicySummary, RunRetentionGcRequest, RunRetentionGcResponse,
+    UpdateRetentionPolicyRequest,
+};
 use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse,
     AuthCredentials, ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest,
@@ -35,6 +43,7 @@ use client_transport::{
     TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest, UpdateNoteRequest,
     UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto,
 };
+use client_view_model::PrivacyActionIntent;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{
@@ -82,6 +91,30 @@ pub fn save_persisted_ui_state(dir: &Path, state: &PersistedDesktopUiState) {
     if let Ok(json) = serde_json::to_string_pretty(state) {
         let _ = std::fs::write(path, json);
     }
+}
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum PrivacyBridgeOutcome {
+    Refreshed {
+        jobs: Vec<PrivacyJobSummary>,
+        retention_policies: Vec<RetentionPolicySummary>,
+        legal_holds: Vec<LegalHoldSummary>,
+    },
+    DsarExportRequested(DsarExportResponse),
+    DsarExportCancelled(DsarCancelResponse),
+    DsarExportDownloaded(DsarDownloadResponse),
+    ErasurePreviewed(ErasurePreviewResponse),
+    ErasureConfirmed(ErasureConfirmResponse),
+    ErasureRetried(ErasureConfirmResponse),
+    RetentionPolicyUpdated(RetentionPolicySummary),
+    LegalHoldPlaced(LegalHoldSummary),
+    LegalHoldReleased(ReleaseLegalHoldResponse),
+    RetentionGcTriggered(RunRetentionGcResponse),
+    Failed {
+        context: String,
+        message: String,
+    },
 }
 
 #[derive(Clone)]
@@ -287,6 +320,10 @@ pub enum BridgeCommand {
     ExecuteStudioV2 {
         session_epoch: u64,
         command: StudioV2Command,
+    },
+    ExecutePrivacy {
+        session_epoch: u64,
+        intent: PrivacyActionIntent,
     },
     FetchRemoteDevices {
         session_epoch: u64,
@@ -559,6 +596,10 @@ pub enum BridgeEvent {
         logical_op_id: Option<String>,
         error: String,
     },
+    PrivacyOutcome {
+        session_epoch: u64,
+        outcome: PrivacyBridgeOutcome,
+    },
     LoggedOut {
         session_epoch: u64,
     },
@@ -607,6 +648,7 @@ impl BridgeEvent {
             | Self::RemoteDeviceTaskAccepted { session_epoch, .. }
             | Self::RemoteDeviceOperationOutcomeUnknown { session_epoch, .. }
             | Self::RemoteDeviceRequestFailed { session_epoch, .. }
+            | Self::PrivacyOutcome { session_epoch, .. }
             | Self::LoggedOut { session_epoch, .. } => *session_epoch,
         }
     }
@@ -1616,6 +1658,27 @@ fn run_worker_loop(
                 }
                 ctx.request_repaint();
             }
+            BridgeCommand::ExecutePrivacy {
+                session_epoch,
+                intent,
+            } => {
+                if let Some(c) = &client {
+                    let outcome = execute_privacy_intent(c.as_ref(), intent);
+                    let _ = event_tx.send(BridgeEvent::PrivacyOutcome {
+                        session_epoch,
+                        outcome,
+                    });
+                } else {
+                    let _ = event_tx.send(BridgeEvent::PrivacyOutcome {
+                        session_epoch,
+                        outcome: PrivacyBridgeOutcome::Failed {
+                            context: "privacy".to_string(),
+                            message: "not connected to backend server".to_string(),
+                        },
+                    });
+                }
+                ctx.request_repaint();
+            }
             BridgeCommand::FetchModels { session_epoch } => {
                 if let Some(c) = &client {
                     match fetch_model_catalog(c.as_ref()) {
@@ -2349,6 +2412,264 @@ fn send_err(tx: &IdentityEventSender, session_epoch: u64, context: &str, err: Tr
                 context: context.to_string(),
                 message: other.to_string(),
             });
+        }
+    }
+}
+
+fn parse_privacy_subject_type(raw: &str) -> Result<PrivacySubjectType, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user" => Ok(PrivacySubjectType::User),
+        "workspace" => Ok(PrivacySubjectType::Workspace),
+        "tenant" => Ok(PrivacySubjectType::Tenant),
+        other => Err(format!("unsupported privacy subject_type: {other}")),
+    }
+}
+
+fn parse_privacy_data_category(raw: &str) -> Result<PrivacyDataCategory, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "messages" => Ok(PrivacyDataCategory::Messages),
+        "runs" => Ok(PrivacyDataCategory::Runs),
+        "domain_events" => Ok(PrivacyDataCategory::DomainEvents),
+        "artifacts" => Ok(PrivacyDataCategory::Artifacts),
+        "memories" => Ok(PrivacyDataCategory::Memories),
+        "audit_logs" => Ok(PrivacyDataCategory::AuditLogs),
+        "privacy_jobs" => Ok(PrivacyDataCategory::PrivacyJobs),
+        other => Err(format!("unsupported privacy data_category: {other}")),
+    }
+}
+
+pub fn privacy_subject_type_str(subject_type: PrivacySubjectType) -> &'static str {
+    match subject_type {
+        PrivacySubjectType::User => "user",
+        PrivacySubjectType::Workspace => "workspace",
+        PrivacySubjectType::Tenant => "tenant",
+    }
+}
+
+pub fn privacy_job_kind_str(kind: PrivacyJobKind) -> &'static str {
+    match kind {
+        PrivacyJobKind::DsarExport => "dsar_export",
+        PrivacyJobKind::Erasure => "erasure",
+        PrivacyJobKind::RetentionGc => "retention_gc",
+    }
+}
+
+pub fn privacy_data_category_str(category: PrivacyDataCategory) -> &'static str {
+    match category {
+        PrivacyDataCategory::Messages => "messages",
+        PrivacyDataCategory::Runs => "runs",
+        PrivacyDataCategory::DomainEvents => "domain_events",
+        PrivacyDataCategory::Artifacts => "artifacts",
+        PrivacyDataCategory::Memories => "memories",
+        PrivacyDataCategory::AuditLogs => "audit_logs",
+        PrivacyDataCategory::PrivacyJobs => "privacy_jobs",
+    }
+}
+
+pub fn privacy_job_status_is_in_progress(status: PrivacyJobStatus) -> bool {
+    matches!(status, PrivacyJobStatus::Queued | PrivacyJobStatus::Running)
+}
+
+fn execute_privacy_intent(
+    client: &ProductClient,
+    intent: PrivacyActionIntent,
+) -> PrivacyBridgeOutcome {
+    match intent {
+        PrivacyActionIntent::RefreshAll => {
+            let jobs = match client.list_privacy_jobs() {
+                Ok(resp) => resp.jobs,
+                Err(e) => {
+                    return PrivacyBridgeOutcome::Failed {
+                        context: "privacy.refresh.jobs".to_string(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+            let retention_policies = match client.list_privacy_retention_policies() {
+                Ok(resp) => resp.policies,
+                Err(e) => {
+                    return PrivacyBridgeOutcome::Failed {
+                        context: "privacy.refresh.retention".to_string(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+            let legal_holds = client
+                .list_privacy_legal_holds()
+                .map(|resp| resp.legal_holds)
+                .unwrap_or_default();
+            PrivacyBridgeOutcome::Refreshed {
+                jobs,
+                retention_policies,
+                legal_holds,
+            }
+        }
+        PrivacyActionIntent::TriggerDsarExport {
+            subject_type,
+            subject_id,
+        } => {
+            let parsed = match parse_privacy_subject_type(&subject_type) {
+                Ok(v) => v,
+                Err(message) => {
+                    return PrivacyBridgeOutcome::Failed {
+                        context: "privacy.dsar.export".to_string(),
+                        message,
+                    };
+                }
+            };
+            let req = DsarExportRequest {
+                subject_type: parsed,
+                subject_id,
+                categories: None,
+            };
+            match client.request_dsar_export(&req, None) {
+                Ok(resp) => PrivacyBridgeOutcome::DsarExportRequested(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.dsar.export".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::CancelDsarExport { job_id } => {
+            match client.cancel_dsar_export(&job_id, None) {
+                Ok(resp) => PrivacyBridgeOutcome::DsarExportCancelled(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.dsar.cancel".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::DownloadDsarExport { job_id, .. } => {
+            match client.download_dsar_export(&job_id) {
+                Ok(resp) => PrivacyBridgeOutcome::DsarExportDownloaded(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.dsar.download".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::PreviewErasure {
+            subject_type,
+            subject_id,
+            reason,
+        } => {
+            let parsed = match parse_privacy_subject_type(&subject_type) {
+                Ok(v) => v,
+                Err(message) => {
+                    return PrivacyBridgeOutcome::Failed {
+                        context: "privacy.erasure.preview".to_string(),
+                        message,
+                    };
+                }
+            };
+            let req = ErasurePreviewRequest {
+                subject_type: parsed,
+                subject_id,
+                categories: None,
+                reason,
+            };
+            match client.preview_privacy_erasure(&req, None) {
+                Ok(resp) => PrivacyBridgeOutcome::ErasurePreviewed(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.erasure.preview".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::ConfirmErasure {
+            job_id,
+            confirm_token,
+        } => {
+            let req = ErasureConfirmRequest { confirm_token };
+            match client.confirm_privacy_erasure(&job_id, &req, None) {
+                Ok(resp) => PrivacyBridgeOutcome::ErasureConfirmed(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.erasure.confirm".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::RetryErasure { job_id } => {
+            match client.retry_privacy_erasure(&job_id, None) {
+                Ok(resp) => PrivacyBridgeOutcome::ErasureRetried(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.erasure.retry".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::UpdateRetentionPolicy {
+            data_category,
+            retention_days,
+            enabled,
+        } => {
+            let parsed = match parse_privacy_data_category(&data_category) {
+                Ok(v) => v,
+                Err(message) => {
+                    return PrivacyBridgeOutcome::Failed {
+                        context: "privacy.retention.update".to_string(),
+                        message,
+                    };
+                }
+            };
+            let req = UpdateRetentionPolicyRequest {
+                data_category: parsed,
+                retention_days,
+                enabled,
+            };
+            match client.update_privacy_retention_policy(&req, None) {
+                Ok(resp) => PrivacyBridgeOutcome::RetentionPolicyUpdated(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.retention.update".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::PlaceLegalHold {
+            subject_type,
+            subject_id,
+            reason,
+        } => {
+            let parsed = match parse_privacy_subject_type(&subject_type) {
+                Ok(v) => v,
+                Err(message) => {
+                    return PrivacyBridgeOutcome::Failed {
+                        context: "privacy.legal_hold.place".to_string(),
+                        message,
+                    };
+                }
+            };
+            let req = CreateLegalHoldRequest {
+                subject_type: parsed,
+                subject_id,
+                reason,
+            };
+            match client.create_privacy_legal_hold(&req, None) {
+                Ok(resp) => PrivacyBridgeOutcome::LegalHoldPlaced(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.legal_hold.place".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::ReleaseLegalHold { hold_id } => {
+            match client.release_privacy_legal_hold(&hold_id, None) {
+                Ok(resp) => PrivacyBridgeOutcome::LegalHoldReleased(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.legal_hold.release".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivacyActionIntent::TriggerRetentionGc { batch_limit } => {
+            let req = RunRetentionGcRequest { batch_limit };
+            match client.run_privacy_retention_gc(&req, None) {
+                Ok(resp) => PrivacyBridgeOutcome::RetentionGcTriggered(resp),
+                Err(e) => PrivacyBridgeOutcome::Failed {
+                    context: "privacy.retention_gc.run".to_string(),
+                    message: e.to_string(),
+                },
+            }
         }
     }
 }

@@ -36,7 +36,7 @@ LABEL org.opencontainers.image.source="https://github.com/choko510/aiagent-md" \
       org.opencontainers.image.created="${OCI_CREATED}" \
       org.opencontainers.image.title="aiagent-md-backend"
 RUN groupadd -g 10001 aiagent && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin aiagent && \
-    install -d -o 10001 -g 10001 -m 0750 /var/lib/aiagent/memory-tombstones
+    install -d -o 10001 -g 10001 -m 0750 /var/lib/aiagent/memory-tombstones /var/lib/aiagent/privacy-storage
 COPY --from=build /opt/venv /opt/venv
 COPY backend/migrations /opt/aiagent/migrations
 ENV PATH=/opt/venv/bin:$PATH \
